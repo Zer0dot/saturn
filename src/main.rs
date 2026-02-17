@@ -12,8 +12,8 @@ use components::card::AgentCard;
 use components::shell::{DevPanel, StatusBar, Toolbar};
 use components::sim_loop::SimLoop;
 use models::{
-    AgentNode, AgentStatus, ConnectionState, Edge, GraphState, ParticleState, SimState, UiState,
-    WorkstreamInfo, WorkstreamState,
+    AgentNode, AgentStatus, ConnectionState, Edge, GraphState, HistoryStreamState, ParticleState,
+    SimState, UiState, WorkstreamInfo, WorkstreamState,
 };
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
@@ -32,6 +32,7 @@ fn App() -> Element {
     let conn = use_context_provider(|| Signal::new(ConnectionState::default()));
     let mut workstreams = use_context_provider(|| Signal::new(WorkstreamState::default()));
     let particles = use_context_provider(|| Signal::new(ParticleState::default()));
+    let history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
 
     let dev_panel_open = ui.read().dev_panel_open;
 
@@ -68,7 +69,7 @@ fn App() -> Element {
                     }
 
                     // Connect SSE
-                    net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles);
+                    net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream);
                     sim.write().running = true;
                 }
                 Err(_) => {
@@ -76,7 +77,7 @@ fn App() -> Element {
                     *graph.write() = mock_graph();
                     sim.write().running = true;
                     // Still try to connect SSE (will show disconnected)
-                    net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles);
+                    net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream);
                 }
             }
         });

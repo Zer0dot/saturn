@@ -3,8 +3,8 @@ use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use crate::helpers::format::relative_time;
-use crate::models::{HistoryEntry, SimState};
+use crate::helpers::format::{relative_time, truncate_text};
+use crate::models::{HistoryEntry, HistoryStreamState, SimState};
 use crate::net::api;
 
 #[component]
@@ -18,13 +18,27 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut loading = use_signal(|| false);
     let mut initial_loaded = use_signal(|| false);
     let mut needs_scroll_bottom = use_signal(|| false);
+    let mut history_stream = use_context::<Signal<HistoryStreamState>>();
+    let mut is_at_bottom = use_signal(|| true);
+    let mut current_agent = use_signal(String::new);
 
-    // Initial fetch
-    let aid = agent_id.clone();
+    // Reset state when agent changes (component is reused, not remounted)
+    if *current_agent.read() != agent_id {
+        current_agent.set(agent_id.clone());
+        entries.set(Vec::new());
+        offset.set(0);
+        all_loaded.set(false);
+        loading.set(false);
+        initial_loaded.set(false);
+        needs_scroll_bottom.set(false);
+        is_at_bottom.set(true);
+    }
+
+    // Initial fetch (re-runs when current_agent changes)
     let _initial = use_resource(move || {
-        let id = aid.clone();
+        let id = current_agent.read().clone();
         async move {
-            if initial_loaded() {
+            if id.is_empty() || initial_loaded() {
                 return;
             }
             loading.set(true);
@@ -62,13 +76,48 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     });
 
+    // Drain SSE buffer for matching entries
+    let aid_drain = agent_id.clone();
+    use_effect(move || {
+        let buf = history_stream.read().buffer.clone();
+        if buf.is_empty() || !initial_loaded() {
+            return;
+        }
+
+        let last_ts = entries.read().last().map(|e| e.created_at).unwrap_or(0.0);
+        let matching: Vec<HistoryEntry> = buf
+            .iter()
+            .filter(|(id, entry)| id == &aid_drain && entry.created_at > last_ts)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+
+        // Only write (and trigger re-run) if this agent actually has buffered entries;
+        // writing when nothing changes would loop forever on other agents' entries.
+        if buf.iter().any(|(id, _)| id == &aid_drain) {
+            history_stream.write().buffer.retain(|(id, _)| id != &aid_drain);
+        }
+
+        if !matching.is_empty() {
+            let new_count = matching.len() as u32;
+            entries.write().extend(matching);
+            offset.set(offset() + new_count);
+            if is_at_bottom() {
+                needs_scroll_bottom.set(true);
+            }
+        }
+    });
+
     let aid2 = agent_id.clone();
     let onscroll = move |_evt: Event<ScrollData>| {
-        // Check if scrolled near top
+        // Check scroll position
         let window = web_sys::window().unwrap();
         let document = window.document().unwrap();
         if let Some(el) = document.get_element_by_id("history-scroll-container") {
             let scroll_top = el.scroll_top();
+            let client_height = el.client_height();
+            let scroll_height = el.scroll_height();
+            let at_bottom = scroll_top + client_height >= scroll_height - 30;
+            is_at_bottom.set(at_bottom);
             if scroll_top < 40 && !all_loaded() && !loading() {
                 let id = aid2.clone();
                 loading.set(true);
@@ -313,12 +362,7 @@ fn render_tool_call(value: &Value) -> Element {
         serde_json::to_string_pretty(&args).unwrap_or_default()
     };
 
-    let truncated = args_str.len() > 200;
-    let display_args = if truncated {
-        format!("{}...", &args_str[..200])
-    } else {
-        args_str.clone()
-    };
+    let display_args = truncate_text(&args_str, 200);
 
     rsx! {
         div {
@@ -350,12 +394,7 @@ fn render_tool_response(value: &Value) -> Element {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let truncated = content.len() > 300;
-    let display = if truncated {
-        format!("{}...", &content[..300])
-    } else {
-        content.to_string()
-    };
+    let display = truncate_text(content, 300);
 
     rsx! {
         div {

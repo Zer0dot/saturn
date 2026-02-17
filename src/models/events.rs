@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use super::HistoryEntry;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 #[allow(dead_code)]
@@ -61,5 +63,11 @@ pub enum SseEvent {
     CallbackFailed {
         id: String,
         reason: String,
+    },
+
+    #[serde(rename = "agent_history_updated")]
+    AgentHistoryUpdated {
+        agent_id: String,
+        entry: HistoryEntry,
     },
 }

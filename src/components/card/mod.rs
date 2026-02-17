@@ -3,6 +3,9 @@ mod history;
 mod message_input;
 mod message_list;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -52,11 +55,20 @@ pub fn AgentCard() -> Element {
     // Tab state: "history" or "inbox"
     let mut active_tab = use_signal(|| "history");
 
-    // Fetch inbox when card opens
-    let agent_id = selected_id.clone();
+    // Track current agent to detect switches (component is reused, not remounted)
+    let mut current_agent = use_signal(String::new);
+    if *current_agent.read() != selected_id {
+        current_agent.set(selected_id.clone());
+        active_tab.set("history");
+    }
+
+    // Fetch inbox when card opens or agent changes
     let inbox = use_resource(move || {
-        let id = agent_id.clone();
+        let id = current_agent.read().clone(); // reactive: re-runs when agent changes
         async move {
+            if id.is_empty() {
+                return Vec::new();
+            }
             api::fetch_inbox(&id).await.unwrap_or_default()
         }
     });
@@ -84,6 +96,12 @@ pub fn AgentCard() -> Element {
     let h = card_height();
 
     // Window-level mousemove/mouseup for resize dragging
+    let mousemove_fn: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+    let mouseup_fn: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+
+    let mm_fn = mousemove_fn.clone();
+    let mu_fn = mouseup_fn.clone();
+
     use_effect(move || {
         let window = web_sys::window().unwrap();
 
@@ -109,15 +127,33 @@ pub fn AgentCard() -> Element {
             }
         });
 
+        let mm_js: js_sys::Function = on_mousemove.as_ref().unchecked_ref::<js_sys::Function>().clone();
+        let mu_js: js_sys::Function = on_mouseup.as_ref().unchecked_ref::<js_sys::Function>().clone();
+
         window
-            .add_event_listener_with_callback("mousemove", on_mousemove.as_ref().unchecked_ref())
+            .add_event_listener_with_callback("mousemove", &mm_js)
             .unwrap();
         window
-            .add_event_listener_with_callback("mouseup", on_mouseup.as_ref().unchecked_ref())
+            .add_event_listener_with_callback("mouseup", &mu_js)
             .unwrap();
+
+        *mm_fn.borrow_mut() = Some(mm_js);
+        *mu_fn.borrow_mut() = Some(mu_js);
 
         on_mousemove.forget();
         on_mouseup.forget();
+    });
+
+    // Remove listeners on unmount
+    use_drop(move || {
+        if let Some(window) = web_sys::window() {
+            if let Some(f) = mousemove_fn.borrow().as_ref() {
+                let _ = window.remove_event_listener_with_callback("mousemove", f);
+            }
+            if let Some(f) = mouseup_fn.borrow().as_ref() {
+                let _ = window.remove_event_listener_with_callback("mouseup", f);
+            }
+        }
     });
 
     rsx! {

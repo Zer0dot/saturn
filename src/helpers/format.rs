@@ -16,9 +16,14 @@ pub fn relative_time(timestamp: f64) -> String {
 
 /// Truncate text to max_len characters, appending "..." if truncated.
 pub fn truncate_text(text: &str, max_len: usize) -> String {
-    if text.len() <= max_len {
+    if text.chars().count() <= max_len {
         text.to_string()
     } else {
-        format!("{}...", &text[..max_len])
+        let end = text
+            .char_indices()
+            .nth(max_len)
+            .map(|(i, _)| i)
+            .unwrap_or(text.len());
+        format!("{}...", &text[..end])
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{AgentNode, Camera, Edge, WorkstreamInfo};
+use super::{AgentNode, Camera, Edge, HistoryEntry, WorkstreamInfo};
 
 #[derive(Debug, Clone, PartialEq)]
 #[derive(Default)]
@@ -126,4 +126,9 @@ impl WorkstreamState {
     pub fn count(&self) -> usize {
         self.workstreams.len()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HistoryStreamState {
+    pub buffer: Vec<(String, HistoryEntry)>,
 }

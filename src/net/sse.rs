@@ -14,6 +14,7 @@ pub fn connect_sse(
     mut workstreams: Signal<WorkstreamState>,
     mut ui: Signal<UiState>,
     mut particles: Signal<ParticleState>,
+    mut history_stream: Signal<HistoryStreamState>,
 ) {
     let url = format!("{BASE_URL}/events");
     let es = match web_sys::EventSource::new(&url) {
@@ -211,6 +212,20 @@ pub fn connect_sse(
                 }
             }
             let _ = id;
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "agent.history_updated", move |data: &str| {
+        if let Ok(SseEvent::AgentHistoryUpdated { agent_id, entry }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut stream = history_stream.write();
+            stream.buffer.push((agent_id, entry));
+            // Cap buffer when no card is draining it
+            if stream.buffer.len() > 100 {
+                stream.buffer.drain(..50);
+            }
         }
         update_timestamp(&mut conn);
     });
