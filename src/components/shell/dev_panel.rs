@@ -1,0 +1,116 @@
+use dioxus::prelude::*;
+
+use crate::models::SimState;
+
+#[component]
+pub fn DevPanel() -> Element {
+    let mut sim = use_context::<Signal<SimState>>();
+    let params = sim.read().params.clone();
+    let is_running = sim.read().running;
+
+    let status_text = if is_running { "running" } else { "sleeping" };
+    let status_class = if is_running { "text-green-400" } else { "text-yellow-400" };
+    let btn_text = if is_running { "Pause" } else { "Wake" };
+
+    rsx! {
+        div {
+            class: "fixed top-12 right-4 w-72 bg-gray-900 border border-gray-700 rounded-lg p-4 text-xs text-gray-300 z-50 shadow-xl",
+            h3 {
+                class: "text-sm font-bold text-white mb-3",
+                "Force Sim Parameters"
+            }
+
+            div {
+                class: "flex items-center justify-between mb-3",
+                div {
+                    class: "flex items-center gap-1",
+                    span { "Simulation: " }
+                    span { class: "{status_class}", "{status_text}" }
+                }
+                button {
+                    class: "px-2 py-0.5 bg-blue-600 hover:bg-blue-500 rounded text-white",
+                    onclick: move |_| {
+                        let mut s = sim.write();
+                        s.running = !s.running;
+                    },
+                    "{btn_text}"
+                }
+            }
+
+            ParamSlider { label: "Repulsion", value: params.repulsion_strength, min: 0.0, max: 1000.0, field: "repulsion_strength" }
+            ParamSlider { label: "Spring K", value: params.spring_stiffness, min: 0.0, max: 0.2, field: "spring_stiffness" }
+            ParamSlider { label: "Rest Length", value: params.spring_rest_length, min: 50.0, max: 500.0, field: "spring_rest_length" }
+            ParamSlider { label: "Damping", value: params.damping, min: 0.5, max: 1.0, field: "damping" }
+            ParamSlider { label: "WS Attraction", value: params.workstream_attraction, min: 0.0, max: 0.1, field: "workstream_attraction" }
+            ParamSlider { label: "Parent Attract", value: params.parent_child_attraction, min: 0.0, max: 0.1, field: "parent_child_attraction" }
+            ParamSlider { label: "Max Velocity", value: params.max_velocity, min: 1.0, max: 20.0, field: "max_velocity" }
+            ParamSlider { label: "Sleep Velocity", value: params.equilibrium_threshold, min: 0.001, max: 1.0, field: "equilibrium_threshold" }
+
+            // History batch size (integer slider)
+            div {
+                class: "mb-2",
+                div {
+                    class: "flex justify-between mb-0.5",
+                    span { "History Batch" }
+                    span { class: "text-gray-500", "{params.history_batch_size}" }
+                }
+                input {
+                    r#type: "range",
+                    class: "w-full h-1 accent-blue-500",
+                    min: "50",
+                    max: "500",
+                    step: "50",
+                    value: "{params.history_batch_size}",
+                    oninput: move |evt| {
+                        if let Ok(v) = evt.value().parse::<u32>() {
+                            sim.write().params.history_batch_size = v;
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ParamSlider(label: String, value: f64, min: f64, max: f64, field: String) -> Element {
+    let mut sim = use_context::<Signal<SimState>>();
+    let step = (max - min) / 200.0;
+    let display_val = format!("{value:.3}");
+
+    rsx! {
+        div {
+            class: "mb-2",
+            div {
+                class: "flex justify-between mb-0.5",
+                span { "{label}" }
+                span { class: "text-gray-500", "{display_val}" }
+            }
+            input {
+                r#type: "range",
+                class: "w-full h-1 accent-blue-500",
+                min: "{min}",
+                max: "{max}",
+                step: "{step}",
+                value: "{value}",
+                oninput: move |evt| {
+                    if let Ok(v) = evt.value().parse::<f64>() {
+                        let mut s = sim.write();
+                        match field.as_str() {
+                            "repulsion_strength" => s.params.repulsion_strength = v,
+                            "spring_stiffness" => s.params.spring_stiffness = v,
+                            "spring_rest_length" => s.params.spring_rest_length = v,
+                            "damping" => s.params.damping = v,
+                            "workstream_attraction" => s.params.workstream_attraction = v,
+                            "parent_child_attraction" => s.params.parent_child_attraction = v,
+                            "max_velocity" => s.params.max_velocity = v,
+                            "equilibrium_threshold" => s.params.equilibrium_threshold = v,
+                            _ => {}
+                        }
+                        s.running = true;
+                    }
+                },
+            }
+        }
+    }
+}

@@ -1,0 +1,241 @@
+use dioxus::prelude::*;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::helpers::color::workstream_color;
+use crate::models::*;
+use crate::net::api::BASE_URL;
+
+/// Connect to the SSE event stream and dispatch events to state signals.
+pub fn connect_sse(
+    mut graph: Signal<GraphState>,
+    mut sim: Signal<SimState>,
+    mut conn: Signal<ConnectionState>,
+    mut workstreams: Signal<WorkstreamState>,
+    mut ui: Signal<UiState>,
+    mut particles: Signal<ParticleState>,
+) {
+    let url = format!("{BASE_URL}/events");
+    let es = match web_sys::EventSource::new(&url) {
+        Ok(es) => es,
+        Err(_) => {
+            conn.write().sse_connected = false;
+            return;
+        }
+    };
+
+    // On open
+    let mut conn_open = conn;
+    let on_open = Closure::<dyn FnMut()>::new(move || {
+        let mut c = conn_open.write();
+        c.sse_connected = true;
+        c.reconnect_attempts = 0;
+    });
+    es.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+    on_open.forget();
+
+    // On error — mark disconnected
+    let on_error = Closure::<dyn FnMut()>::new(move || {
+        conn.write().sse_connected = false;
+    });
+    es.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    on_error.forget();
+
+    // Register event listeners for all 9 event types
+    register_event(&es, "agent.spawned", move |data: &str| {
+        if let Ok(SseEvent::AgentSpawned { id, parent_id, title, role }) = serde_json::from_str::<SseEvent>(data) {
+            let mut g = graph.write();
+            let mut node = AgentNode::new(id.clone(), title, role, parent_id.clone());
+
+            // Spawn near parent (or centroid if no parent) with a small random offset
+            let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+            let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
+            let offset = 30.0 + (hash % 40) as f64;
+
+            let (base_x, base_y) = if let Some(ref pid) = parent_id {
+                g.nodes.get(pid)
+                    .map(|p| (p.x, p.y))
+                    .unwrap_or((0.0, 0.0))
+            } else {
+                // Use centroid of existing nodes
+                let count = g.nodes.len() as f64;
+                if count > 0.0 {
+                    let cx = g.nodes.values().map(|n| n.x).sum::<f64>() / count;
+                    let cy = g.nodes.values().map(|n| n.y).sum::<f64>() / count;
+                    (cx, cy)
+                } else {
+                    (0.0, 0.0)
+                }
+            };
+
+            node.x = base_x + angle.cos() * offset;
+            node.y = base_y + angle.sin() * offset;
+
+            if let Some(ref pid) = parent_id {
+                g.ensure_edge(pid.clone(), id.clone());
+            }
+            g.nodes.insert(id, node);
+            drop(g);
+            sim.write().running = true;
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "agent.terminated", move |data: &str| {
+        if let Ok(SseEvent::AgentTerminated { id, .. }) = serde_json::from_str::<SseEvent>(data) {
+            let mut g = graph.write();
+            if let Some(node) = g.nodes.get_mut(&id) {
+                node.status = AgentStatus::Terminated;
+            }
+            drop(g);
+            // Close card if this agent's card was open
+            let selected = ui.read().selected_node.clone();
+            if selected.as_deref() == Some(id.as_str()) {
+                ui.write().selected_node = None;
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "agent.workstream_entered", move |data: &str| {
+        if let Ok(SseEvent::AgentWorkstreamEntered { id, workstream }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut g = graph.write();
+            if let Some(node) = g.nodes.get_mut(&id) {
+                node.workstream = Some(workstream.clone());
+            }
+            drop(g);
+            // Update workstream state
+            let mut ws = workstreams.write();
+            let entry = ws.workstreams.entry(workstream.clone()).or_insert_with(|| {
+                WorkstreamInfo {
+                    id: workstream.clone(),
+                    agent_count: 0,
+                    color: workstream_color(&workstream),
+                }
+            });
+            entry.agent_count += 1;
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "agent.workstream_exited", move |data: &str| {
+        if let Ok(SseEvent::AgentWorkstreamExited { id, workstream }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut g = graph.write();
+            if let Some(node) = g.nodes.get_mut(&id) {
+                node.workstream = None;
+            }
+            drop(g);
+            let mut ws = workstreams.write();
+            if let Some(info) = ws.workstreams.get_mut(&workstream) {
+                info.agent_count = info.agent_count.saturating_sub(1);
+                if info.agent_count == 0 {
+                    ws.workstreams.remove(&workstream);
+                }
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "message.sent", move |data: &str| {
+        if let Ok(SseEvent::MessageSent { from, to, msg_type, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let from_id = from.unwrap_or_else(|| "user".to_string());
+            let color = crate::helpers::color::message_type_color(&msg_type).to_string();
+
+            let mut g = graph.write();
+            let edge = g.ensure_edge(from_id.clone(), to.clone());
+            edge.message_count += 1;
+            edge.last_message_at = Some(js_sys::Date::now() / 1000.0);
+            drop(g);
+
+            // Spawn particle
+            particles.write().particles.push(
+                ActiveParticle::new(from_id, to, color)
+            );
+
+            sim.write().running = true;
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "message.processed", move |data: &str| {
+        if let Ok(SseEvent::MessageProcessed { agent_id, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut g = graph.write();
+            if let Some(node) = g.nodes.get_mut(&agent_id) {
+                node.inbox_count = node.inbox_count.saturating_sub(1);
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "callback.created", move |data: &str| {
+        if let Ok(SseEvent::CallbackCreated { from, to, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut g = graph.write();
+            if let Some(edge) = g.find_edge_mut(&from, &to) {
+                edge.pending_callback = true;
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "callback.fulfilled", move |data: &str| {
+        if let Ok(SseEvent::CallbackFulfilled { id }) = serde_json::from_str::<SseEvent>(data) {
+            // Clear pending callback on any edge that matches this callback id
+            // Since we don't track callback IDs on edges, clear all pending for now
+            let mut g = graph.write();
+            for edge in &mut g.edges {
+                if edge.pending_callback {
+                    edge.pending_callback = false;
+                }
+            }
+            let _ = id; // callback id for future use
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es, "callback.failed", move |data: &str| {
+        if let Ok(SseEvent::CallbackFailed { id, .. }) = serde_json::from_str::<SseEvent>(data) {
+            let mut g = graph.write();
+            for edge in &mut g.edges {
+                if edge.pending_callback {
+                    edge.pending_callback = false;
+                }
+            }
+            let _ = id;
+        }
+        update_timestamp(&mut conn);
+    });
+}
+
+fn register_event(
+    es: &web_sys::EventSource,
+    event_name: &str,
+    handler: impl FnMut(&str) + 'static,
+) {
+    let handler = std::cell::RefCell::new(handler);
+    let name = event_name.to_string();
+    let closure = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |evt: web_sys::MessageEvent| {
+        if let Some(data) = evt.data().as_string() {
+            web_sys::console::log_1(
+                &format!("[SSE] {name}: {data}").into(),
+            );
+            handler.borrow_mut()(&data);
+        }
+    });
+    es.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref())
+        .unwrap();
+    closure.forget();
+}
+
+fn update_timestamp(conn: &mut Signal<ConnectionState>) {
+    conn.write().last_event_at = Some(js_sys::Date::now() / 1000.0);
+}

@@ -1,0 +1,33 @@
+[package]
+name = "ams-vizualizer"
+version = "0.1.0"
+authors = ["zer0dot <zer0dot.dev@gmail.com>"]
+edition = "2021"
+
+[dependencies]
+dioxus = { version = "0.7.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+web-sys = { version = "0.3", features = [
+    "EventSource",
+    "MessageEvent",
+    "Event",
+    "EventTarget",
+    "MouseEvent",
+    "WheelEvent",
+    "HtmlElement",
+    "DomRect",
+    "Window",
+    "Document",
+    "KeyboardEvent",
+    "console",
+] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+gloo-timers = { version = "0.3", features = ["futures"] }
+gloo-net = "0.6"
+js-sys = "0.3"
+
+[features]
+default = ["web"]
+web = ["dioxus/web"]

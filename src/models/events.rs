@@ -1,0 +1,65 @@
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+#[allow(dead_code)]
+pub enum SseEvent {
+    #[serde(rename = "agent_spawned")]
+    AgentSpawned {
+        id: String,
+        parent_id: Option<String>,
+        title: String,
+        role: Option<String>,
+    },
+
+    #[serde(rename = "agent_terminated")]
+    AgentTerminated {
+        id: String,
+        reason: String,
+    },
+
+    #[serde(rename = "agent_workstream_entered")]
+    AgentWorkstreamEntered {
+        id: String,
+        workstream: String,
+    },
+
+    #[serde(rename = "agent_workstream_exited")]
+    AgentWorkstreamExited {
+        id: String,
+        workstream: String,
+    },
+
+    #[serde(rename = "message_sent")]
+    MessageSent {
+        id: String,
+        from: Option<String>,
+        to: String,
+        msg_type: String,
+        workstream: Option<String>,
+    },
+
+    #[serde(rename = "message_processed")]
+    MessageProcessed {
+        id: String,
+        agent_id: String,
+    },
+
+    #[serde(rename = "callback_created")]
+    CallbackCreated {
+        id: String,
+        from: String,
+        to: String,
+    },
+
+    #[serde(rename = "callback_fulfilled")]
+    CallbackFulfilled {
+        id: String,
+    },
+
+    #[serde(rename = "callback_failed")]
+    CallbackFailed {
+        id: String,
+        reason: String,
+    },
+}

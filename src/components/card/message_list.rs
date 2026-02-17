@@ -1,0 +1,94 @@
+use dioxus::prelude::*;
+
+use crate::helpers::color::message_type_color;
+use crate::helpers::format::{relative_time, truncate_text};
+use crate::models::InboxMessage;
+use crate::net::api;
+
+#[component]
+pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
+    rsx! {
+        div {
+            class: "h-full overflow-y-auto p-2",
+            if messages.is_empty() {
+                p { class: "text-xs text-gray-500 text-center py-4", "No messages" }
+            }
+            for msg in messages {
+                MessageRow {
+                    key: "{msg.id}",
+                    msg: msg.clone(),
+                    agent_id: agent_id.clone(),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn MessageRow(msg: InboxMessage, agent_id: String) -> Element {
+    let mut expanded = use_signal(|| false);
+
+    let from_label = msg.from.clone().unwrap_or_else(|| "user".to_string());
+    let type_label = msg.msg_type.label();
+    let type_color = message_type_color(type_label);
+    let time_str = relative_time(msg.timestamp);
+
+    let content = if expanded() {
+        msg.payload.clone()
+    } else {
+        truncate_text(&msg.payload, 80)
+    };
+
+    let is_truncated = msg.payload.len() > 80;
+    let msg_id = msg.id.clone();
+    let aid = agent_id.clone();
+
+    rsx! {
+        div {
+            class: "mb-2 p-2 bg-gray-800 rounded text-xs",
+            // Header row
+            div {
+                class: "flex items-center justify-between mb-1",
+                div {
+                    class: "flex items-center gap-2",
+                    span { class: "text-gray-300 font-medium", "{from_label}" }
+                    span {
+                        class: "px-1 py-0.5 rounded text-white",
+                        style: "background-color: {type_color}; font-size: 9px;",
+                        "{type_label}"
+                    }
+                }
+                div {
+                    class: "flex items-center gap-2",
+                    span { class: "text-gray-500", "{time_str}" }
+                    // Delete button for unprocessed messages
+                    if !msg.processed {
+                        button {
+                            class: "text-gray-500 hover:text-red-400 text-xs",
+                            onclick: move |_| {
+                                let id = msg_id.clone();
+                                let agent = aid.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    let _ = api::delete_message(&agent, &id).await;
+                                });
+                            },
+                            "x"
+                        }
+                    }
+                }
+            }
+            // Content
+            p {
+                class: "text-gray-400 break-words",
+                onclick: move |_| {
+                    if is_truncated {
+                        let current = expanded();
+                        expanded.set(!current);
+                    }
+                },
+                cursor: if is_truncated { "pointer" } else { "default" },
+                "{content}"
+            }
+        }
+    }
+}

@@ -1,0 +1,167 @@
+use gloo_net::http::Request;
+use serde::Deserialize;
+
+use crate::models::{AgentNode, AgentStatus, GraphEdgeData, HistoryEntry, InboxMessage, WorkstreamData};
+
+pub const BASE_URL: &str = "http://localhost:3000/api/v1";
+
+#[derive(Debug, Deserialize)]
+pub struct GraphResponse {
+    pub nodes: Vec<GraphNodeData>,
+    pub edges: Vec<GraphEdgeData>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GraphNodeData {
+    pub id: String,
+    pub title: String,
+    pub role: Option<String>,
+    pub status: String,
+    pub workstream: Option<String>,
+    pub parent_id: Option<String>,
+}
+
+impl From<GraphNodeData> for AgentNode {
+    fn from(data: GraphNodeData) -> Self {
+        let status = match data.status.as_str() {
+            "idle" => AgentStatus::Idle,
+            "executing" => AgentStatus::Executing,
+            "terminated" => AgentStatus::Terminated,
+            _ => AgentStatus::Idle,
+        };
+        // Random-ish initial positions based on ID hash
+        let hash = data.id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
+        let radius = 100.0 + (hash % 200) as f64;
+
+        AgentNode {
+            id: data.id,
+            title: data.title,
+            role: data.role,
+            status,
+            workstream: data.workstream,
+            parent_id: data.parent_id,
+            x: angle.cos() * radius,
+            y: angle.sin() * radius,
+            vx: 0.0,
+            vy: 0.0,
+            mass: 1.0,
+            pinned: false,
+            inbox_count: 0,
+        }
+    }
+}
+
+pub async fn fetch_graph() -> Result<GraphResponse, String> {
+    let resp = Request::get(&format!("{BASE_URL}/graph"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_graph request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_graph returned status {}", resp.status()));
+    }
+
+    resp.json::<GraphResponse>()
+        .await
+        .map_err(|e| format!("fetch_graph parse failed: {e}"))
+}
+
+pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
+    let resp = Request::get(&format!("{BASE_URL}/workstreams"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_workstreams request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_workstreams returned status {}", resp.status()));
+    }
+
+    resp.json::<Vec<WorkstreamData>>()
+        .await
+        .map_err(|e| format!("fetch_workstreams parse failed: {e}"))
+}
+
+pub async fn fetch_history(agent_id: &str, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, String> {
+    let resp = Request::get(&format!("{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_history request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_history returned status {}", resp.status()));
+    }
+
+    resp.json::<Vec<HistoryEntry>>()
+        .await
+        .map_err(|e| format!("fetch_history parse failed: {e}"))
+}
+
+pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
+    let resp = Request::get(&format!("{BASE_URL}/agents/{agent_id}/inbox?include_processed=true"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_inbox request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_inbox returned status {}", resp.status()));
+    }
+
+    resp.json::<Vec<InboxMessage>>()
+        .await
+        .map_err(|e| format!("fetch_inbox parse failed: {e}"))
+}
+
+pub async fn send_message(agent_id: &str, payload: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "payload": payload });
+    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/inbox"))
+        .json(&body)
+        .map_err(|e| format!("send_message serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("send_message request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("send_message returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+pub async fn send_priority_message(agent_id: &str, payload: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "payload": payload });
+    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/priority"))
+        .json(&body)
+        .map_err(|e| format!("send_priority serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("send_priority request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("send_priority returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+pub async fn terminate_agent(agent_id: &str) -> Result<(), String> {
+    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/terminate"))
+        .send()
+        .await
+        .map_err(|e| format!("terminate_agent request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("terminate_agent returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> {
+    let resp = Request::delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}"))
+        .send()
+        .await
+        .map_err(|e| format!("delete_message request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("delete_message returned status {}", resp.status()));
+    }
+    Ok(())
+}
