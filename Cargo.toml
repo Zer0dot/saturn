@@ -1,5 +1,5 @@
 [package]
-name = "ams-vizualizer"
+name = "ams-visualizer"
 version = "0.1.0"
 authors = ["zer0dot <zer0dot.dev@gmail.com>"]
 edition = "2021"

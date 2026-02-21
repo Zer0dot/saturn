@@ -85,10 +85,26 @@ pub fn connect_sse(
     register_event(&es, "agent.terminated", move |data: &str| {
         if let Ok(SseEvent::AgentTerminated { id, .. }) = serde_json::from_str::<SseEvent>(data) {
             let mut g = graph.write();
-            if let Some(node) = g.nodes.get_mut(&id) {
+            let ws_to_cleanup = if let Some(node) = g.nodes.get_mut(&id) {
+                let ws = node.workstream.take();
                 node.status = AgentStatus::Terminated;
-            }
+                ws
+            } else {
+                None
+            };
             drop(g);
+
+            // Clean up workstream count
+            if let Some(ws_id) = ws_to_cleanup {
+                let mut ws = workstreams.write();
+                if let Some(info) = ws.workstreams.get_mut(&ws_id) {
+                    info.agent_count = info.agent_count.saturating_sub(1);
+                    if info.agent_count == 0 {
+                        ws.workstreams.remove(&ws_id);
+                    }
+                }
+            }
+
             // Close card if this agent's card was open
             let selected = ui.read().selected_node.clone();
             if selected.as_deref() == Some(id.as_str()) {
@@ -152,6 +168,9 @@ pub fn connect_sse(
             let edge = g.ensure_edge(from_id.clone(), to.clone());
             edge.message_count += 1;
             edge.last_message_at = Some(js_sys::Date::now() / 1000.0);
+            if let Some(target) = g.nodes.get_mut(&to) {
+                target.inbox_count += 1;
+            }
             drop(g);
 
             // Spawn particle
@@ -177,12 +196,12 @@ pub fn connect_sse(
     });
 
     register_event(&es, "callback.created", move |data: &str| {
-        if let Ok(SseEvent::CallbackCreated { from, to, .. }) =
+        if let Ok(SseEvent::CallbackCreated { id, from, to }) =
             serde_json::from_str::<SseEvent>(data)
         {
             let mut g = graph.write();
             if let Some(edge) = g.find_edge_mut(&from, &to) {
-                edge.pending_callback = true;
+                edge.pending_callbacks.insert(id);
             }
         }
         update_timestamp(&mut conn);
@@ -190,15 +209,10 @@ pub fn connect_sse(
 
     register_event(&es, "callback.fulfilled", move |data: &str| {
         if let Ok(SseEvent::CallbackFulfilled { id }) = serde_json::from_str::<SseEvent>(data) {
-            // Clear pending callback on any edge that matches this callback id
-            // Since we don't track callback IDs on edges, clear all pending for now
             let mut g = graph.write();
             for edge in &mut g.edges {
-                if edge.pending_callback {
-                    edge.pending_callback = false;
-                }
+                edge.pending_callbacks.remove(&id);
             }
-            let _ = id; // callback id for future use
         }
         update_timestamp(&mut conn);
     });
@@ -207,11 +221,8 @@ pub fn connect_sse(
         if let Ok(SseEvent::CallbackFailed { id, .. }) = serde_json::from_str::<SseEvent>(data) {
             let mut g = graph.write();
             for edge in &mut g.edges {
-                if edge.pending_callback {
-                    edge.pending_callback = false;
-                }
+                edge.pending_callbacks.remove(&id);
             }
-            let _ = id;
         }
         update_timestamp(&mut conn);
     });

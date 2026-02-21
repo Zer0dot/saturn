@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6,7 +8,7 @@ pub struct Edge {
     pub to: String,
     pub message_count: u32,
     pub last_message_at: Option<f64>,
-    pub pending_callback: bool,
+    pub pending_callbacks: HashSet<String>,
 }
 
 impl Edge {
@@ -16,8 +18,12 @@ impl Edge {
             to,
             message_count: 0,
             last_message_at: None,
-            pending_callback: false,
+            pending_callbacks: HashSet::new(),
         }
+    }
+
+    pub fn has_pending_callback(&self) -> bool {
+        !self.pending_callbacks.is_empty()
     }
 
     #[allow(dead_code)]
@@ -42,7 +48,7 @@ impl From<GraphEdgeData> for Edge {
             to: data.to,
             message_count: data.message_count,
             last_message_at: data.last_message_at,
-            pending_callback: false,
+            pending_callbacks: HashSet::new(),
         }
     }
 }

@@ -1,5 +1,5 @@
 use dioxus::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod components;
 mod helpers;
@@ -67,19 +67,14 @@ fn App() -> Element {
                         }
                         *workstreams.write() = ws;
                     }
-
-                    // Connect SSE
-                    net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream);
-                    sim.write().running = true;
                 }
                 Err(_) => {
                     // No AMS server — use mock data
                     *graph.write() = mock_graph();
-                    sim.write().running = true;
-                    // Still try to connect SSE (will show disconnected)
-                    net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream);
                 }
             }
+            sim.write().running = true;
+            net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream);
         });
     });
 
@@ -211,12 +206,12 @@ fn mock_graph() -> GraphState {
     nodes.insert("a5".into(), deployer);
 
     let edges = vec![
-        Edge { from: "user".into(), to: "a1".into(), message_count: 5, last_message_at: None, pending_callback: false },
-        Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callback: false },
-        Edge { from: "a1".into(), to: "a3".into(), message_count: 8, last_message_at: None, pending_callback: false },
-        Edge { from: "a2".into(), to: "a4".into(), message_count: 3, last_message_at: None, pending_callback: true },
-        Edge { from: "a1".into(), to: "a5".into(), message_count: 2, last_message_at: None, pending_callback: false },
-        Edge { from: "a2".into(), to: "a3".into(), message_count: 1, last_message_at: None, pending_callback: false },
+        Edge { from: "user".into(), to: "a1".into(), message_count: 5, last_message_at: None, pending_callbacks: HashSet::new() },
+        Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callbacks: HashSet::new() },
+        Edge { from: "a1".into(), to: "a3".into(), message_count: 8, last_message_at: None, pending_callbacks: HashSet::new() },
+        Edge { from: "a2".into(), to: "a4".into(), message_count: 3, last_message_at: None, pending_callbacks: HashSet::from(["mock-cb-1".into()]) },
+        Edge { from: "a1".into(), to: "a5".into(), message_count: 2, last_message_at: None, pending_callbacks: HashSet::new() },
+        Edge { from: "a2".into(), to: "a3".into(), message_count: 1, last_message_at: None, pending_callbacks: HashSet::new() },
     ];
 
     GraphState { nodes, edges }

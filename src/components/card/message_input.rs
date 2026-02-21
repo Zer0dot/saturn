@@ -19,17 +19,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 value: "{input_text}",
                 oninput: move |evt| input_text.set(evt.value()),
                 onkeydown: move |evt| {
-                    if evt.key() == Key::Enter && evt.modifiers().shift() {
-                        evt.prevent_default();
-                        let text = input_text.read().clone();
-                        if !text.trim().is_empty() {
-                            let id = aid_send.clone();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                let _ = api::send_priority_message(&id, &text).await;
-                            });
-                            input_text.set(String::new());
-                        }
-                    } else if evt.key() == Key::Enter && !evt.modifiers().shift() {
+                    if evt.key() == Key::Enter && !evt.modifiers().shift() {
                         evt.prevent_default();
                         let text = input_text.read().clone();
                         if !text.trim().is_empty() {
@@ -45,6 +35,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                             input_text.set(String::new());
                         }
                     }
+                    // Shift+Enter: browser default inserts newline in textarea
                 },
             }
             div {

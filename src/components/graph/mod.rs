@@ -51,7 +51,7 @@ pub fn GraphLayer() -> Element {
                 from_id: edge.from.clone(),
                 to_id: edge.to.clone(),
                 message_count: edge.message_count,
-                pending_callback: edge.pending_callback,
+                pending_callback: edge.has_pending_callback(),
             }
         }
 
