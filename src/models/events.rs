@@ -70,4 +70,10 @@ pub enum SseEvent {
         agent_id: String,
         entry: HistoryEntry,
     },
+
+    #[serde(rename = "agent_status_changed")]
+    AgentStatusChanged {
+        id: String,
+        status: String,
+    },
 }

@@ -216,6 +216,23 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
+    register_event(&es, "agent.status_changed", move |data: &str| {
+        if let Ok(SseEvent::AgentStatusChanged { id, status }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let new_status = match status.as_str() {
+                "executing" => AgentStatus::Executing,
+                "idle" => AgentStatus::Idle,
+                _ => AgentStatus::Idle,
+            };
+            let mut g = graph.write();
+            if let Some(node) = g.nodes.get_mut(&id) {
+                node.status = new_status;
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
     register_event(&es, "agent.history_updated", move |data: &str| {
         if let Ok(SseEvent::AgentHistoryUpdated { agent_id, entry }) =
             serde_json::from_str::<SseEvent>(data)
