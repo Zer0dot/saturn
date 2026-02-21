@@ -100,7 +100,7 @@ pub fn apply_workstream_clustering(nodes: &mut [&mut AgentNode], params: &SimPar
 
 /// Parent-child attraction — agents with parent_id spring toward their parent.
 pub fn apply_parent_child(
-    nodes_map: &mut std::collections::HashMap<String, AgentNode>,
+    nodes_map: &mut HashMap<String, AgentNode>,
     params: &SimParams,
 ) {
     // Collect parent-child pairs
