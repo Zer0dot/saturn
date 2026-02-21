@@ -2,11 +2,13 @@ use std::collections::HashMap;
 
 use super::{AgentNode, Camera, Edge, HistoryEntry, WorkstreamInfo};
 
+pub type EdgeKey = (String, String);
+
 #[derive(Debug, Clone, PartialEq)]
 #[derive(Default)]
 pub struct GraphState {
     pub nodes: HashMap<String, AgentNode>,
-    pub edges: Vec<Edge>,
+    pub edges: HashMap<EdgeKey, Edge>,
 }
 
 
@@ -16,20 +18,15 @@ impl GraphState {
     }
 
     pub fn message_count(&self) -> u32 {
-        self.edges.iter().map(|e| e.message_count).sum()
+        self.edges.values().map(|e| e.message_count).sum()
     }
 
     pub fn find_edge_mut(&mut self, from: &str, to: &str) -> Option<&mut Edge> {
-        self.edges.iter_mut().find(|e| e.from == from && e.to == to)
+        self.edges.get_mut(&(from.to_string(), to.to_string()))
     }
 
     pub fn ensure_edge(&mut self, from: String, to: String) -> &mut Edge {
-        if let Some(idx) = self.edges.iter().position(|e| e.from == from && e.to == to) {
-            &mut self.edges[idx]
-        } else {
-            self.edges.push(Edge::new(from, to));
-            self.edges.last_mut().unwrap()
-        }
+        self.edges.entry((from.clone(), to.clone())).or_insert_with(|| Edge::new(from, to))
     }
 }
 
@@ -112,6 +109,7 @@ pub struct ConnectionState {
     pub sse_connected: bool,
     pub last_event_at: Option<f64>,
     pub reconnect_attempts: u32,
+    pub reconnecting: bool,
 }
 
 

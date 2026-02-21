@@ -1,4 +1,5 @@
-use crate::models::{AgentNode, Edge, SimParams};
+use crate::models::{AgentNode, Edge, EdgeKey, SimParams};
+use std::collections::HashMap;
 
 /// Node-node repulsion (inverse-square falloff).
 pub fn apply_repulsion(nodes: &mut [&mut AgentNode], params: &SimParams) {
@@ -29,11 +30,11 @@ pub fn apply_repulsion(nodes: &mut [&mut AgentNode], params: &SimParams) {
 
 /// Link spring force — connected nodes attract toward rest distance.
 pub fn apply_springs(
-    nodes_map: &mut std::collections::HashMap<String, AgentNode>,
-    edges: &[Edge],
+    nodes_map: &mut HashMap<String, AgentNode>,
+    edges: &HashMap<EdgeKey, Edge>,
     params: &SimParams,
 ) {
-    for edge in edges {
+    for edge in edges.values() {
         let (x1, y1, m1, p1, x2, y2, m2, p2) = {
             let from = match nodes_map.get(&edge.from) {
                 Some(n) => n,

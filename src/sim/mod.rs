@@ -1,6 +1,6 @@
 pub mod forces;
 
-use crate::models::{AgentNode, Edge, SimParams};
+use crate::models::{AgentNode, Edge, EdgeKey, SimParams};
 use forces::*;
 use std::collections::HashMap;
 
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 /// Returns max node speed (used to decide when to sleep).
 pub fn tick(
     nodes: &mut HashMap<String, AgentNode>,
-    edges: &[Edge],
+    edges: &HashMap<EdgeKey, Edge>,
     params: &SimParams,
 ) -> f64 {
     // Collect mutable references for array-based forces

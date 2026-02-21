@@ -46,12 +46,13 @@ pub fn SimLoop() -> Element {
                 let dragging = ui.read().dragging_node.is_some();
 
                 let mut graph_w = graph.write();
-                let edges = graph_w.edges.clone();
+                let edges = std::mem::take(&mut graph_w.edges);
                 let max_speed = sim::tick(
                     &mut graph_w.nodes,
                     &edges,
                     &params,
                 );
+                graph_w.edges = edges;
                 drop(graph_w);
 
                 if max_speed < params.equilibrium_threshold && !dragging {

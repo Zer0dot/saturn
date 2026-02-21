@@ -21,7 +21,7 @@ pub fn GraphLayer() -> Element {
     let graph_read = graph.read();
     let selected = ui.read().selected_node.clone();
 
-    let edges: Vec<_> = graph_read.edges.to_vec();
+    let edges: Vec<_> = graph_read.edges.values().cloned().collect();
     let nodes: Vec<_> = graph_read.nodes.values().cloned().collect();
 
     rsx! {

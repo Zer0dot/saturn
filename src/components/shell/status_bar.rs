@@ -8,9 +8,11 @@ pub fn StatusBar() -> Element {
     let conn_read = conn.read();
 
     let (status_text, dot_color) = if conn_read.sse_connected {
-        ("connected", "#22c55e")
+        ("connected".to_string(), "#22c55e")
+    } else if conn_read.reconnecting {
+        (format!("reconnecting ({})...", conn_read.reconnect_attempts), "#f59e0b")
     } else {
-        ("disconnected", "#ef4444")
+        ("disconnected".to_string(), "#ef4444")
     };
 
     let last_event_text = match conn_read.last_event_at {

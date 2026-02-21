@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -5,6 +7,9 @@ use wasm_bindgen::JsCast;
 use crate::helpers::color::workstream_color;
 use crate::models::*;
 use crate::net::api::BASE_URL;
+
+const BASE_DELAY_MS: u32 = 1_000;
+const MAX_BACKOFF_MS: u32 = 30_000;
 
 /// Connect to the SSE event stream and dispatch events to state signals.
 pub fn connect_sse(
@@ -21,29 +26,40 @@ pub fn connect_sse(
         Ok(es) => es,
         Err(_) => {
             conn.write().sse_connected = false;
+            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream);
             return;
         }
     };
 
-    // On open
+    let es_rc = Rc::new(es);
+
+    // On open — reset counters
     let mut conn_open = conn;
     let on_open = Closure::<dyn FnMut()>::new(move || {
         let mut c = conn_open.write();
         c.sse_connected = true;
         c.reconnect_attempts = 0;
+        c.reconnecting = false;
     });
-    es.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+    es_rc.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     on_open.forget();
 
-    // On error — mark disconnected
+    // On error — check if permanently closed, schedule reconnect
+    let es_for_error = es_rc.clone();
     let on_error = Closure::<dyn FnMut()>::new(move || {
+        let ready_state = es_for_error.ready_state();
         conn.write().sse_connected = false;
+        if ready_state == 2 {
+            // CLOSED — browser gave up, we need to reconnect manually
+            es_for_error.close();
+            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream);
+        }
     });
-    es.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    es_rc.set_onerror(Some(on_error.as_ref().unchecked_ref()));
     on_error.forget();
 
     // Register event listeners for all 9 event types
-    register_event(&es, "agent.spawned", move |data: &str| {
+    register_event(&es_rc, "agent.spawned", move |data: &str| {
         if let Ok(SseEvent::AgentSpawned { id, parent_id, title, role }) = serde_json::from_str::<SseEvent>(data) {
             let mut g = graph.write();
             let mut node = AgentNode::new(id.clone(), title, role, parent_id.clone());
@@ -82,7 +98,7 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "agent.terminated", move |data: &str| {
+    register_event(&es_rc, "agent.terminated", move |data: &str| {
         if let Ok(SseEvent::AgentTerminated { id, .. }) = serde_json::from_str::<SseEvent>(data) {
             let mut g = graph.write();
             let ws_to_cleanup = if let Some(node) = g.nodes.get_mut(&id) {
@@ -114,7 +130,7 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "agent.workstream_entered", move |data: &str| {
+    register_event(&es_rc, "agent.workstream_entered", move |data: &str| {
         if let Ok(SseEvent::AgentWorkstreamEntered { id, workstream }) =
             serde_json::from_str::<SseEvent>(data)
         {
@@ -137,7 +153,7 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "agent.workstream_exited", move |data: &str| {
+    register_event(&es_rc, "agent.workstream_exited", move |data: &str| {
         if let Ok(SseEvent::AgentWorkstreamExited { id, workstream }) =
             serde_json::from_str::<SseEvent>(data)
         {
@@ -157,7 +173,7 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "message.sent", move |data: &str| {
+    register_event(&es_rc, "message.sent", move |data: &str| {
         if let Ok(SseEvent::MessageSent { from, to, msg_type, .. }) =
             serde_json::from_str::<SseEvent>(data)
         {
@@ -183,7 +199,7 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "message.processed", move |data: &str| {
+    register_event(&es_rc, "message.processed", move |data: &str| {
         if let Ok(SseEvent::MessageProcessed { agent_id, .. }) =
             serde_json::from_str::<SseEvent>(data)
         {
@@ -195,7 +211,7 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "callback.created", move |data: &str| {
+    register_event(&es_rc, "callback.created", move |data: &str| {
         if let Ok(SseEvent::CallbackCreated { id, from, to }) =
             serde_json::from_str::<SseEvent>(data)
         {
@@ -207,27 +223,27 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "callback.fulfilled", move |data: &str| {
+    register_event(&es_rc, "callback.fulfilled", move |data: &str| {
         if let Ok(SseEvent::CallbackFulfilled { id }) = serde_json::from_str::<SseEvent>(data) {
             let mut g = graph.write();
-            for edge in &mut g.edges {
+            for edge in g.edges.values_mut() {
                 edge.pending_callbacks.remove(&id);
             }
         }
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "callback.failed", move |data: &str| {
+    register_event(&es_rc, "callback.failed", move |data: &str| {
         if let Ok(SseEvent::CallbackFailed { id, .. }) = serde_json::from_str::<SseEvent>(data) {
             let mut g = graph.write();
-            for edge in &mut g.edges {
+            for edge in g.edges.values_mut() {
                 edge.pending_callbacks.remove(&id);
             }
         }
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "agent.status_changed", move |data: &str| {
+    register_event(&es_rc, "agent.status_changed", move |data: &str| {
         if let Ok(SseEvent::AgentStatusChanged { id, status }) =
             serde_json::from_str::<SseEvent>(data)
         {
@@ -244,7 +260,7 @@ pub fn connect_sse(
         update_timestamp(&mut conn);
     });
 
-    register_event(&es, "agent.history_updated", move |data: &str| {
+    register_event(&es_rc, "agent.history_updated", move |data: &str| {
         if let Ok(SseEvent::AgentHistoryUpdated { agent_id, entry }) =
             serde_json::from_str::<SseEvent>(data)
         {
@@ -277,6 +293,50 @@ fn register_event(
     es.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref())
         .unwrap();
     closure.forget();
+}
+
+fn schedule_reconnect(
+    graph: Signal<GraphState>,
+    sim: Signal<SimState>,
+    mut conn: Signal<ConnectionState>,
+    workstreams: Signal<WorkstreamState>,
+    ui: Signal<UiState>,
+    particles: Signal<ParticleState>,
+    history_stream: Signal<HistoryStreamState>,
+) {
+    {
+        let mut c = conn.write();
+        if c.reconnecting {
+            return;
+        }
+        c.reconnecting = true;
+    }
+
+    wasm_bindgen_futures::spawn_local(async move {
+        let attempts = {
+            let mut c = conn.write();
+            c.reconnect_attempts += 1;
+            c.reconnect_attempts
+        };
+
+        let delay = BASE_DELAY_MS
+            .saturating_mul(2u32.saturating_pow(attempts.saturating_sub(1)))
+            .min(MAX_BACKOFF_MS);
+
+        web_sys::console::log_1(
+            &format!("[SSE] reconnecting in {delay}ms (attempt {attempts})").into(),
+        );
+
+        gloo_timers::future::TimeoutFuture::new(delay).await;
+
+        if conn.read().sse_connected {
+            conn.write().reconnecting = false;
+            return;
+        }
+
+        conn.write().reconnecting = false;
+        connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream);
+    });
 }
 
 fn update_timestamp(conn: &mut Signal<ConnectionState>) {

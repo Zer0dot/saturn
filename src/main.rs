@@ -12,8 +12,8 @@ use components::card::AgentCard;
 use components::shell::{DevPanel, StatusBar, Toolbar};
 use components::sim_loop::SimLoop;
 use models::{
-    AgentNode, AgentStatus, ConnectionState, Edge, GraphState, HistoryStreamState, ParticleState,
-    SimState, UiState, WorkstreamInfo, WorkstreamState,
+    AgentNode, AgentStatus, ConnectionState, Edge, EdgeKey, GraphState, HistoryStreamState,
+    ParticleState, SimState, UiState, WorkstreamInfo, WorkstreamState,
 };
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
@@ -52,7 +52,10 @@ fn App() -> Element {
                         let node: AgentNode = node_data.into();
                         nodes.insert(node.id.clone(), node);
                     }
-                    let edges: Vec<Edge> = resp.edges.into_iter().map(|e| e.into()).collect();
+                    let edges: HashMap<EdgeKey, Edge> = resp.edges.into_iter().map(|e| {
+                        let edge: Edge = e.into();
+                        ((edge.from.clone(), edge.to.clone()), edge)
+                    }).collect();
                     *graph.write() = GraphState { nodes, edges };
 
                     // Fetch workstreams
@@ -205,7 +208,7 @@ fn mock_graph() -> GraphState {
     deployer.workstream = Some("ws-deploy".into());
     nodes.insert("a5".into(), deployer);
 
-    let edges = vec![
+    let edge_list = vec![
         Edge { from: "user".into(), to: "a1".into(), message_count: 5, last_message_at: None, pending_callbacks: HashSet::new() },
         Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callbacks: HashSet::new() },
         Edge { from: "a1".into(), to: "a3".into(), message_count: 8, last_message_at: None, pending_callbacks: HashSet::new() },
@@ -213,6 +216,9 @@ fn mock_graph() -> GraphState {
         Edge { from: "a1".into(), to: "a5".into(), message_count: 2, last_message_at: None, pending_callbacks: HashSet::new() },
         Edge { from: "a2".into(), to: "a3".into(), message_count: 1, last_message_at: None, pending_callbacks: HashSet::new() },
     ];
+    let edges: HashMap<EdgeKey, Edge> = edge_list.into_iter()
+        .map(|e| ((e.from.clone(), e.to.clone()), e))
+        .collect();
 
     GraphState { nodes, edges }
 }
