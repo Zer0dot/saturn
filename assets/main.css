@@ -69,6 +69,16 @@ html, body {
     animation: glow-ring 1.5s linear infinite;
 }
 
+/* Compaction ring for compacting nodes */
+@keyframes compaction-ring {
+    0%, 100% { opacity: 0.4; }
+    50% { opacity: 0.9; }
+}
+
+.compaction-ring {
+    animation: compaction-ring 1s ease-in-out infinite;
+}
+
 /* Particle animation */
 @keyframes particle-fade {
     0% { opacity: 1; }

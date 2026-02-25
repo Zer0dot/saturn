@@ -98,48 +98,4 @@ pub fn apply_workstream_clustering(nodes: &mut [&mut AgentNode], params: &SimPar
     }
 }
 
-/// Parent-child attraction — agents with parent_id spring toward their parent.
-pub fn apply_parent_child(
-    nodes_map: &mut HashMap<String, AgentNode>,
-    params: &SimParams,
-) {
-    // Collect parent-child pairs
-    let pairs: Vec<(String, String)> = nodes_map
-        .values()
-        .filter_map(|n| n.parent_id.as_ref().map(|pid| (n.id.clone(), pid.clone())))
-        .collect();
-
-    for (child_id, parent_id) in pairs {
-        let (cx, cy, cm, cp, px, py, pm, pp) = {
-            let child = match nodes_map.get(&child_id) {
-                Some(n) => n,
-                None => continue,
-            };
-            let parent = match nodes_map.get(&parent_id) {
-                Some(n) => n,
-                None => continue,
-            };
-            (child.x, child.y, child.mass, child.pinned, parent.x, parent.y, parent.mass, parent.pinned)
-        };
-
-        let dx = px - cx;
-        let dy = py - cy;
-        let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-        let fx = params.parent_child_attraction * dx / dist;
-        let fy = params.parent_child_attraction * dy / dist;
-
-        if !cp {
-            if let Some(child) = nodes_map.get_mut(&child_id) {
-                child.vx += fx / cm;
-                child.vy += fy / cm;
-            }
-        }
-        if !pp {
-            if let Some(parent) = nodes_map.get_mut(&parent_id) {
-                parent.vx -= fx / pm;
-                parent.vy -= fy / pm;
-            }
-        }
-    }
-}
 

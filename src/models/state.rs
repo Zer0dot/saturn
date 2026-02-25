@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{AgentNode, Camera, Edge, HistoryEntry, WorkstreamInfo};
+use super::{AgentNode, Camera, Edge, HistoryEntry, InboxMessage, WorkstreamInfo};
 
 pub type EdgeKey = (String, String);
 
@@ -70,7 +70,7 @@ pub struct SimParams {
     pub damping: f64,
     pub equilibrium_threshold: f64,
     pub workstream_attraction: f64,
-    pub parent_child_attraction: f64,
+
     pub max_velocity: f64,
     pub node_mass: f64,
     pub pinned_mass: f64,
@@ -86,7 +86,7 @@ impl Default for SimParams {
             damping: 0.9,
             equilibrium_threshold: 0.05,
             workstream_attraction: 0.03,
-            parent_child_attraction: 0.02,
+
             max_velocity: 5.0,
             node_mass: 1.0,
             pinned_mass: 50.0,
@@ -129,4 +129,10 @@ impl WorkstreamState {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryStreamState {
     pub buffer: Vec<(String, HistoryEntry)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InboxStreamState {
+    pub new_messages: Vec<(String, InboxMessage)>,
+    pub processed_ids: Vec<(String, String)>,
 }

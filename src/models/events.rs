@@ -35,9 +35,11 @@ pub enum SseEvent {
     #[serde(rename = "message_sent")]
     MessageSent {
         id: String,
-        from: Option<String>,
+        from: String,
         to: String,
         msg_type: String,
+        payload: String,
+        created_at: i64,
         workstream: Option<String>,
     },
 
@@ -75,5 +77,22 @@ pub enum SseEvent {
     AgentStatusChanged {
         id: String,
         status: String,
+    },
+
+    #[serde(rename = "workstream_dissolved")]
+    WorkstreamDissolved {
+        workstream: String,
+    },
+
+    #[serde(rename = "agent_compaction_started")]
+    AgentCompactionStarted {
+        agent_id: String,
+        token_count: u64,
+    },
+
+    #[serde(rename = "agent_compaction_completed")]
+    AgentCompactionCompleted {
+        agent_id: String,
+        summary_len: u64,
     },
 }

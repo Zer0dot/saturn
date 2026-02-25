@@ -1,0 +1,309 @@
+# AMS HTTP API Reference
+
+All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schemas, enums, and error format.
+
+## Agents
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /agents | List agents with optional filters |
+| GET | /agents/{id} | Get single agent |
+| POST | /agents/{id}/terminate | Terminate agent |
+
+### GET /agents
+
+**Query params:**
+- `status` (optional): filter by AgentStatus (`idle`, `executing`, `terminated`)
+- `include_terminated` (optional, bool, default `false`): include terminated agents
+
+**Response:** `Agent[]`
+
+**Status:** 200, 400 (`invalid_status`), 500
+
+---
+
+### GET /agents/{id}
+
+**Response:** `Agent`
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+### POST /agents/{id}/terminate
+
+Terminates the agent and fails any pending callback obligations it holds.
+
+**Response:**
+```json
+{
+  "terminated": true,
+  "obligations_failed": 0
+}
+```
+
+**Status:** 200, 403 (`forbidden` — root agent), 404 (`not_found`), 409 (`already_terminated`), 500
+
+**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents.
+
+---
+
+## Messages
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /agents/{id}/inbox | Get agent's inbox |
+| POST | /agents/{id}/inbox | Send standard message |
+| GET | /agents/{id}/outbox | Get agent's sent messages |
+| POST | /agents/{id}/priority | Send priority message (interrupts agent) |
+| DELETE | /agents/{id}/inbox/{msg_id} | Delete unprocessed message |
+
+### GET /agents/{id}/inbox
+
+**Query params:**
+- `include_processed` (optional, bool, default `false`)
+
+**Response:** `Message[]`
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+### POST /agents/{id}/inbox
+
+**Request:**
+```json
+{
+  "payload": "string"
+}
+```
+
+**Response:** `Message` (201)
+
+**Status:** 201, 404 (`not_found`), 409 (`agent_terminated`), 500
+
+**Behavior:** Creates a `standard` type message with `from_agent: null`. Emits `message.sent` with `from: "user"`.
+
+---
+
+### GET /agents/{id}/outbox
+
+**Query params:**
+- `limit` (optional, i64, default `50`)
+- `offset` (optional, i64, default `0`)
+
+**Response:** `Message[]`
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+### POST /agents/{id}/priority
+
+**Request:**
+```json
+{
+  "payload": "string"
+}
+```
+
+**Response:** `Message` (201)
+
+**Status:** 201, 404 (`not_found`), 409 (`agent_terminated`), 500
+
+**Behavior:** Creates a `user_priority` type message. If the agent is currently executing, signals its interrupt channel — the agent will stop its current LLM call/tool loop and process this message next. Emits `message.sent` with `from: "user"`, `msg_type: "user_priority"`.
+
+---
+
+### DELETE /agents/{id}/inbox/{msg_id}
+
+Deletes an unprocessed message from the agent's inbox.
+
+**Response:**
+```json
+{
+  "deleted": true
+}
+```
+
+**Status:** 200, 403 (`wrong_agent`), 404 (`not_found`), 409 (`already_processed`), 500
+
+**Behavior:** If the deleted message was a `callback_request`, the associated callback is failed and a `callback_failed` message is sent to the waiting agent.
+
+---
+
+## Callbacks
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /agents/{id}/callbacks | Get agent's callback state |
+
+### GET /agents/{id}/callbacks
+
+**Response:**
+```json
+{
+  "obligations": "Callback[]",
+  "awaiting": "Callback[]"
+}
+```
+
+- `obligations`: callbacks this agent must fulfill (it is the `to_agent`)
+- `awaiting`: callbacks this agent is waiting for (it is the `from_agent`)
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+## Workstreams
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /workstreams | List active workstreams |
+| GET | /workstreams/{id}/agents | Get agents in a workstream |
+
+### GET /workstreams
+
+**Response:**
+```json
+[
+  {
+    "id": "string",
+    "agent_count": 0
+  }
+]
+```
+
+**Status:** 200, 500
+
+---
+
+### GET /workstreams/{id}/agents
+
+**Response:** `Agent[]`
+
+**Status:** 200, 500
+
+---
+
+## Graph
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /graph | Get agent graph with message edges |
+
+### GET /graph
+
+**Response:**
+```json
+{
+  "nodes": [
+    {
+      "id": "string",
+      "title": "string",
+      "role": "string | null",
+      "status": "AgentStatus",
+      "workstream": "string | null",
+      "parent_id": "string | null"
+    }
+  ],
+  "edges": [
+    {
+      "from": "string",
+      "to": "string",
+      "message_count": 0,
+      "last_message_at": 0
+    }
+  ]
+}
+```
+
+- `nodes`: all non-terminated agents
+- `edges`: message flow between agents (aggregated count + last activity)
+
+**Status:** 200, 500
+
+---
+
+## History
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /agents/{id}/history | Get agent's conversation history |
+
+### GET /agents/{id}/history
+
+**Query params:**
+- `limit` (optional, i64, default `200`)
+- `offset` (optional, i64, default `0`)
+
+**Response:** Array of ChatMessage JSON objects stored in the agent's history. Each entry has:
+```json
+{
+  "role": "system | user | assistant | tool",
+  "content": "string | ContentPart[]",
+  "created_at": 0
+}
+```
+
+Content can be a plain string or an array of structured parts (text, tool_call, tool_response). The `created_at` timestamp is added at storage time.
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+## Settings
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /settings/system-prompt | Get global system prompt addendum |
+| PUT | /settings/system-prompt | Set global system prompt addendum |
+
+### GET /settings/system-prompt
+
+**Response:**
+```json
+{
+  "value": "string | null"
+}
+```
+
+**Status:** 200, 500
+
+---
+
+### PUT /settings/system-prompt
+
+**Request:**
+```json
+{
+  "value": "string"
+}
+```
+
+**Response:**
+```json
+{
+  "ok": true
+}
+```
+
+**Status:** 200, 500
+
+**Behavior:** The addendum is appended to every agent's system prompt at the start of each turn. Read fresh from DB each time — changes take effect on the next message any agent processes.
+
+---
+
+## Events
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /events | Server-Sent Events stream |
+
+### GET /events
+
+See [sse.md](sse.md) for the full event reference.
+
+**Response:** `text/event-stream` (Server-Sent Events)
+
+**Behavior:** Long-lived connection. Sends keepalive comments. Subscribers that fall behind the buffer (4096 events) receive a lagged error and may miss events.

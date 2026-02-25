@@ -23,7 +23,6 @@ pub fn tick(
 
     // Apply forces that need map lookups
     apply_springs(nodes, edges, params);
-    apply_parent_child(nodes, params);
 
     // Integrate velocities + apply damping
     let mut max_speed = 0.0_f64;

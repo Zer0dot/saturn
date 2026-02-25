@@ -10,7 +10,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use crate::models::{GraphState, InboxMessage, UiState};
+use crate::models::{GraphState, InboxMessage, InboxStreamState, UiState};
 use crate::net::api;
 use header::CardHeader;
 use history::HistoryView;
@@ -57,23 +57,86 @@ pub fn AgentCard() -> Element {
 
     // Track current agent to detect switches (component is reused, not remounted)
     let mut current_agent = use_signal(String::new);
+    let mut inbox_messages = use_signal(Vec::<InboxMessage>::new);
+    let mut inbox_loaded = use_signal(|| false);
+    let mut inbox_stream = use_context::<Signal<InboxStreamState>>();
+
     if *current_agent.read() != selected_id {
         current_agent.set(selected_id.clone());
         active_tab.set("history");
+        inbox_messages.set(Vec::new());
+        inbox_loaded.set(false);
     }
 
-    // Fetch inbox when card opens or agent changes
-    let inbox = use_resource(move || {
-        let id = current_agent.read().clone(); // reactive: re-runs when agent changes
+    // Initial inbox fetch (once per agent)
+    let _inbox_fetch = use_resource(move || {
+        let id = current_agent.read().clone();
         async move {
-            if id.is_empty() {
-                return Vec::new();
+            if id.is_empty() || inbox_loaded() {
+                return;
             }
-            api::fetch_inbox(&id).await.unwrap_or_default()
+            match api::fetch_inbox(&id).await {
+                Ok(msgs) => {
+                    inbox_messages.set(msgs);
+                    inbox_loaded.set(true);
+                }
+                Err(e) => {
+                    web_sys::console::warn_1(&format!("fetch_inbox failed: {e}").into());
+                }
+            }
         }
     });
 
-    let messages: Vec<InboxMessage> = inbox.read().clone().unwrap_or_default();
+    // Drain SSE inbox buffer: new messages + processed markers
+    let aid_inbox = selected_id.clone();
+    use_effect(move || {
+        let buf_new = inbox_stream.read().new_messages.clone();
+        let buf_proc = inbox_stream.read().processed_ids.clone();
+        if (buf_new.is_empty() && buf_proc.is_empty()) || !inbox_loaded() {
+            return;
+        }
+
+        // New messages for this agent
+        let current = inbox_messages.read().clone();
+        let new_msgs: Vec<InboxMessage> = buf_new
+            .iter()
+            .filter(|(to, msg)| to == &aid_inbox && !current.iter().any(|m| m.id == msg.id))
+            .map(|(_, msg)| msg.clone())
+            .collect();
+
+        if buf_new.iter().any(|(to, _)| to == &aid_inbox) {
+            inbox_stream.write().new_messages.retain(|(to, _)| to != &aid_inbox);
+        }
+
+        if !new_msgs.is_empty() {
+            let mut msgs = inbox_messages.write();
+            for msg in new_msgs {
+                msgs.insert(0, msg); // newest first
+            }
+        }
+
+        // Processed messages for this agent
+        let proc_ids: Vec<String> = buf_proc
+            .iter()
+            .filter(|(agent, _)| agent == &aid_inbox)
+            .map(|(_, id)| id.clone())
+            .collect();
+
+        if buf_proc.iter().any(|(agent, _)| agent == &aid_inbox) {
+            inbox_stream.write().processed_ids.retain(|(agent, _)| agent != &aid_inbox);
+        }
+
+        if !proc_ids.is_empty() {
+            let mut msgs = inbox_messages.write();
+            for msg in msgs.iter_mut() {
+                if proc_ids.contains(&msg.id) {
+                    msg.processed = true;
+                }
+            }
+        }
+    });
+
+    let messages: Vec<InboxMessage> = inbox_messages.read().clone();
 
     let status_str = format!("{:?}", node.status).to_lowercase();
 
@@ -171,6 +234,7 @@ pub fn AgentCard() -> Element {
                     status: status_str,
                     workstream: node.workstream.clone(),
                     agent_id: selected_id.clone(),
+                    compacting: node.compacting,
                 }
                 // Tab bar
                 div {

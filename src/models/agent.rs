@@ -31,6 +31,7 @@ pub struct AgentNode {
 
     // UI
     pub inbox_count: u32,
+    pub compacting: bool,
 }
 
 impl AgentNode {
@@ -49,6 +50,7 @@ impl AgentNode {
             mass: 1.0,
             pinned: false,
             inbox_count: 0,
+            compacting: false,
         }
     }
 

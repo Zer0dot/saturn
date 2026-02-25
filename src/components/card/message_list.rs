@@ -28,10 +28,10 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
 fn MessageRow(msg: InboxMessage, agent_id: String) -> Element {
     let mut expanded = use_signal(|| false);
 
-    let from_label = msg.from.clone().unwrap_or_else(|| "user".to_string());
+    let from_label = msg.from_agent.clone().unwrap_or_else(|| "user".to_string());
     let type_label = msg.msg_type.label();
     let type_color = message_type_color(type_label);
-    let time_str = relative_time(msg.timestamp);
+    let time_str = relative_time(msg.created_at as f64);
 
     let content = if expanded() {
         msg.payload.clone()

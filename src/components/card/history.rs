@@ -84,10 +84,15 @@ pub fn HistoryView(agent_id: String) -> Element {
             return;
         }
 
-        let last_ts = entries.read().last().map(|e| e.created_at).unwrap_or(0.0);
+        let current = entries.read().clone();
+        let last_ts = current.last().map(|e| e.created_at).unwrap_or(0.0);
         let matching: Vec<HistoryEntry> = buf
             .iter()
-            .filter(|(id, entry)| id == &aid_drain && entry.created_at > last_ts)
+            .filter(|(id, entry)| {
+                id == &aid_drain
+                    && entry.created_at >= last_ts
+                    && !current.contains(entry)
+            })
             .map(|(_, entry)| entry.clone())
             .collect();
 

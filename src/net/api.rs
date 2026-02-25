@@ -48,6 +48,7 @@ impl From<GraphNodeData> for AgentNode {
             mass: 1.0,
             pinned: false,
             inbox_count: 0,
+            compacting: false,
         }
     }
 }
@@ -98,18 +99,31 @@ pub async fn fetch_history(agent_id: &str, limit: u32, offset: u32) -> Result<Ve
 }
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
-    let resp = Request::get(&format!("{BASE_URL}/agents/{agent_id}/inbox?include_processed=true"))
+    let url = format!("{BASE_URL}/agents/{agent_id}/inbox?include_processed=true");
+    web_sys::console::log_1(&format!("[fetch_inbox] GET {url}").into());
+
+    let resp = Request::get(&url)
         .send()
         .await
         .map_err(|e| format!("fetch_inbox request failed: {e}"))?;
 
     if !resp.ok() {
-        return Err(format!("fetch_inbox returned status {}", resp.status()));
+        let msg = format!("fetch_inbox returned status {}", resp.status());
+        web_sys::console::warn_1(&msg.clone().into());
+        return Err(msg);
     }
 
-    resp.json::<Vec<InboxMessage>>()
-        .await
-        .map_err(|e| format!("fetch_inbox parse failed: {e}"))
+    let text = resp.text().await.map_err(|e| format!("fetch_inbox read body failed: {e}"))?;
+    web_sys::console::log_1(&format!("[fetch_inbox] {} items in response body ({} bytes)", {
+        serde_json::from_str::<Vec<serde_json::Value>>(&text).map(|v| v.len()).unwrap_or(0)
+    }, text.len()).into());
+
+    serde_json::from_str::<Vec<InboxMessage>>(&text)
+        .map_err(|e| {
+            let msg = format!("fetch_inbox parse failed: {e}");
+            web_sys::console::warn_1(&msg.clone().into());
+            msg
+        })
 }
 
 pub async fn send_message(agent_id: &str, payload: &str) -> Result<(), String> {
@@ -162,6 +176,42 @@ pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> 
 
     if !resp.ok() {
         return Err(format!("delete_message returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SystemPromptResponse {
+    pub value: Option<String>,
+}
+
+pub async fn fetch_system_prompt() -> Result<Option<String>, String> {
+    let resp = Request::get(&format!("{BASE_URL}/settings/system-prompt"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_system_prompt request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_system_prompt returned status {}", resp.status()));
+    }
+
+    let data = resp.json::<SystemPromptResponse>()
+        .await
+        .map_err(|e| format!("fetch_system_prompt parse failed: {e}"))?;
+    Ok(data.value)
+}
+
+pub async fn set_system_prompt(value: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "value": value });
+    let resp = Request::put(&format!("{BASE_URL}/settings/system-prompt"))
+        .json(&body)
+        .map_err(|e| format!("set_system_prompt serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("set_system_prompt request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("set_system_prompt returned status {}", resp.status()));
     }
     Ok(())
 }

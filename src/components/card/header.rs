@@ -11,6 +11,7 @@ pub fn CardHeader(
     status: String,
     workstream: Option<String>,
     agent_id: String,
+    compacting: bool,
 ) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
@@ -33,11 +34,20 @@ pub fn CardHeader(
                     class: "text-sm font-bold text-white",
                     "{title}"
                 }
-                // Status badge
-                span {
-                    class: "text-xs px-1.5 py-0.5 rounded",
-                    style: "background-color: {status_col}; color: white;",
-                    "{status}"
+                div {
+                    class: "flex items-center gap-1",
+                    // Status badge
+                    span {
+                        class: "text-xs px-1.5 py-0.5 rounded",
+                        style: "background-color: {status_col}; color: white;",
+                        "{status}"
+                    }
+                    if compacting {
+                        span {
+                            class: "text-xs px-1.5 py-0.5 rounded bg-amber-600 text-white",
+                            "compacting..."
+                        }
+                    }
                 }
             }
             if !role.is_empty() {

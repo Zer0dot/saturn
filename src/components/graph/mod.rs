@@ -70,6 +70,7 @@ pub fn GraphLayer() -> Element {
                 y: node.y,
                 inbox_count: node.inbox_count,
                 selected: selected.as_deref() == Some(node.id.as_str()),
+                compacting: node.compacting,
             }
         }
     }

@@ -15,6 +15,7 @@ pub fn NodeCircle(
     y: f64,
     inbox_count: u32,
     selected: bool,
+    compacting: bool,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
@@ -50,8 +51,20 @@ pub fn NodeCircle(
         g {
             opacity: "{opacity}",
 
-            // Executing glow ring (animated dashed stroke)
-            if is_executing {
+            // Compaction ring (amber pulse, takes priority over executing glow)
+            if compacting {
+                circle {
+                    cx: "{x}",
+                    cy: "{y}",
+                    r: "{NODE_RADIUS + 4.0}",
+                    fill: "none",
+                    stroke: "#f59e0b",
+                    stroke_width: "2",
+                    stroke_dasharray: "{glow_circumference * 0.25},{glow_circumference * 0.75}",
+                    class: "compaction-ring",
+                    opacity: "0.7",
+                }
+            } else if is_executing {
                 circle {
                     cx: "{x}",
                     cy: "{y}",

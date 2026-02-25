@@ -1,0 +1,326 @@
+# AMS Server-Sent Events Reference
+
+## Connection
+
+**Endpoint:** `GET /api/v1/events`
+**Content-Type:** `text/event-stream`
+**Buffer:** 4096 events. Subscribers that fall behind are dropped.
+**Keepalive:** periodic `:keepalive` comments.
+
+## Event Format
+
+```
+event: <event_name>
+data: <json>
+
+```
+
+The JSON payload always includes a `type` field (snake_case version of the event variant).
+
+## Event Summary
+
+| Event | Key Fields | Trigger |
+|-------|------------|---------|
+| `agent.spawned` | id, parent_id, title, role | Agent created (root init or spawn_agent tool) |
+| `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
+| `agent.status_changed` | id, status | Agent transitions: idle/executing |
+| `agent.workstream_entered` | id, workstream | Agent joins workstream |
+| `agent.workstream_exited` | id, workstream | Agent leaves workstream (tool or auto-dissolve) |
+| `message.sent` | id, from, to, msg_type, payload, created_at, workstream | Message created (any source) |
+| `message.processed` | id, agent_id | Executor finished processing message |
+| `callback.created` | id, from, to | Callback obligation created |
+| `callback.fulfilled` | id | Callback response received |
+| `callback.failed` | id, reason | Responder terminated or message deleted |
+| `agent.history_updated` | agent_id, entry | New entry appended to agent's conversation history |
+| `agent.compaction_started` | agent_id, token_count | History compaction beginning |
+| `agent.compaction_completed` | agent_id, summary_len | History compaction finished |
+| `workstream.dissolved` | workstream | All agents in workstream idle; workstream cleared |
+| `agent.interrupted` | id | Agent's execution interrupted by priority message |
+| `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
+| `agent.stream_end` | agent_id | LLM streaming finished for this turn |
+
+## Event Details
+
+### agent.spawned
+
+```json
+{
+  "type": "agent_spawned",
+  "id": "uuid",
+  "parent_id": "uuid | null",
+  "title": "Root",
+  "role": "root | null"
+}
+```
+
+### agent.terminated
+
+```json
+{
+  "type": "agent_terminated",
+  "id": "uuid",
+  "reason": "expired | forced"
+}
+```
+
+- `"expired"`: auto-terminated by dispatcher (idle, no inbox, no callback obligations)
+- `"forced"`: terminated via API `POST /agents/{id}/terminate`
+
+### agent.status_changed
+
+```json
+{
+  "type": "agent_status_changed",
+  "id": "uuid",
+  "status": "idle | executing"
+}
+```
+
+Emitted when dispatcher marks agent executing (about to call LLM) or idle (turn complete). Not emitted for termination — use `agent.terminated` for that.
+
+### agent.workstream_entered
+
+```json
+{
+  "type": "agent_workstream_entered",
+  "id": "uuid",
+  "workstream": "workstream-id"
+}
+```
+
+### agent.workstream_exited
+
+```json
+{
+  "type": "agent_workstream_exited",
+  "id": "uuid",
+  "workstream": "workstream-id"
+}
+```
+
+Emitted both when an agent voluntarily exits and when its workstream is auto-dissolved.
+
+### message.sent
+
+```json
+{
+  "type": "message_sent",
+  "id": "uuid",
+  "from": "user | system | uuid",
+  "to": "uuid",
+  "msg_type": "standard | callback_request | callback_response | callback_failed | user_priority | workstream_invite",
+  "payload": "string",
+  "created_at": 1708700000,
+  "workstream": "string | null"
+}
+```
+
+**`from` field semantics:**
+- `"user"`: message from human via API or CLI
+- `"system"`: dispatcher callback ping
+- `"uuid"`: message from another agent
+
+### message.processed
+
+```json
+{
+  "type": "message_processed",
+  "id": "uuid",
+  "agent_id": "uuid"
+}
+```
+
+### callback.created
+
+```json
+{
+  "type": "callback_created",
+  "id": "uuid",
+  "from": "uuid",
+  "to": "uuid"
+}
+```
+
+### callback.fulfilled
+
+```json
+{
+  "type": "callback_fulfilled",
+  "id": "uuid"
+}
+```
+
+### callback.failed
+
+```json
+{
+  "type": "callback_failed",
+  "id": "uuid",
+  "reason": "string"
+}
+```
+
+### agent.history_updated
+
+```json
+{
+  "type": "agent_history_updated",
+  "agent_id": "uuid",
+  "entry": {
+    "role": "user | assistant | tool",
+    "content": "...",
+    "created_at": 1708700000
+  }
+}
+```
+
+The `entry` is a serialized ChatMessage with a `created_at` timestamp added. Content can be a string or an array of structured content parts (text, tool_call, tool_response).
+
+This is the **authoritative** complete message. During streaming turns, `stream_chunk` events provide a real-time preview, but `history_updated` contains the final, complete entry.
+
+### agent.compaction_started
+
+```json
+{
+  "type": "compaction_started",
+  "agent_id": "uuid",
+  "token_count": 185000
+}
+```
+
+### agent.compaction_completed
+
+```json
+{
+  "type": "compaction_completed",
+  "agent_id": "uuid",
+  "summary_len": 2400
+}
+```
+
+If `compaction_started` fires without a corresponding `compaction_completed`, compaction failed (agent continues with full history).
+
+### workstream.dissolved
+
+```json
+{
+  "type": "workstream_dissolved",
+  "workstream": "workstream-id"
+}
+```
+
+Preceded by `agent.workstream_exited` for each agent in the dissolved workstream.
+
+### agent.interrupted
+
+```json
+{
+  "type": "agent_interrupted",
+  "id": "uuid"
+}
+```
+
+The agent's current execution was interrupted by a priority message. The interrupted message is marked as processed (partial work saved to history). The agent will process the priority message next.
+
+### agent.stream_chunk
+
+```json
+{
+  "type": "agent_stream_chunk",
+  "agent_id": "uuid",
+  "content": "Hello, I'll help you"
+}
+```
+
+Batched text from a streaming LLM response. Emitted every 4 chunks or 80 bytes (whichever comes first). Multiple `stream_chunk` events fire per LLM call.
+
+### agent.stream_end
+
+```json
+{
+  "type": "agent_stream_end",
+  "agent_id": "uuid"
+}
+```
+
+Signals the LLM stream has finished. An `agent.history_updated` event with the complete message follows shortly after.
+
+## Event Lifecycles
+
+### Agent lifecycle
+
+```
+agent.spawned
+agent.status_changed {status: "executing"}
+  agent.stream_chunk (repeated)
+  agent.stream_end
+  agent.history_updated (user message)
+  agent.history_updated (assistant response)
+agent.status_changed {status: "idle"}
+message.processed
+  ... (repeat for each message)
+agent.terminated {reason: "expired"}
+```
+
+### Message flow
+
+```
+message.sent {from: "user", msg_type: "standard"}
+agent.status_changed {status: "executing"}
+  agent.stream_chunk (repeated)
+  agent.stream_end
+  agent.history_updated
+agent.status_changed {status: "idle"}
+message.processed
+```
+
+### Streaming with tool calls
+
+```
+agent.status_changed {status: "executing"}
+  -- Round 1: LLM responds with tool calls --
+  agent.stream_chunk (repeated, may contain text before tool calls)
+  agent.stream_end
+  agent.history_updated (assistant message with tool_call parts)
+  agent.history_updated (tool results message)
+  -- Round 2: LLM responds with final text --
+  agent.stream_chunk (repeated)
+  agent.stream_end
+  agent.history_updated (final assistant text)
+agent.status_changed {status: "idle"}
+message.processed
+```
+
+### Priority interrupt
+
+```
+  -- Agent is mid-stream on message A --
+  agent.stream_chunk (partial)
+  agent.stream_end
+  agent.interrupted
+agent.status_changed {status: "idle"}
+message.processed {id: A}
+  -- Agent picks up priority message B --
+agent.status_changed {status: "executing"}
+  agent.stream_chunk (repeated)
+  agent.stream_end
+  agent.history_updated
+agent.status_changed {status: "idle"}
+message.processed {id: B}
+```
+
+### Workstream dissolve
+
+```
+agent.workstream_exited {id: agent1, workstream: ws}
+agent.workstream_exited {id: agent2, workstream: ws}
+workstream.dissolved {workstream: ws}
+```
+
+### Compaction
+
+```
+agent.compaction_started {token_count: 185000}
+agent.compaction_completed {summary_len: 2400}
+agent.history_updated (compacted summary entry)
+```

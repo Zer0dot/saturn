@@ -23,16 +23,28 @@ impl MessageType {
             Self::WorkstreamInvite => "ws_invite",
         }
     }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "standard" => Self::Standard,
+            "callback_request" => Self::CallbackRequest,
+            "callback_response" => Self::CallbackResponse,
+            "callback_failed" => Self::CallbackFailed,
+            "user_priority" => Self::UserPriority,
+            "workstream_invite" => Self::WorkstreamInvite,
+            _ => Self::Standard,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct InboxMessage {
     pub id: String,
-    pub from: Option<String>,
+    pub from_agent: Option<String>,
     pub msg_type: MessageType,
     pub payload: String,
     pub processed: bool,
-    pub timestamp: f64,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

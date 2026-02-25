@@ -12,6 +12,7 @@ const BASE_DELAY_MS: u32 = 1_000;
 const MAX_BACKOFF_MS: u32 = 30_000;
 
 /// Connect to the SSE event stream and dispatch events to state signals.
+#[allow(clippy::too_many_arguments)]
 pub fn connect_sse(
     mut graph: Signal<GraphState>,
     mut sim: Signal<SimState>,
@@ -20,13 +21,14 @@ pub fn connect_sse(
     mut ui: Signal<UiState>,
     mut particles: Signal<ParticleState>,
     mut history_stream: Signal<HistoryStreamState>,
+    mut inbox_stream: Signal<InboxStreamState>,
 ) {
     let url = format!("{BASE_URL}/events");
     let es = match web_sys::EventSource::new(&url) {
         Ok(es) => es,
         Err(_) => {
             conn.write().sse_connected = false;
-            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream);
+            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream);
             return;
         }
     };
@@ -52,7 +54,7 @@ pub fn connect_sse(
         if ready_state == 2 {
             // CLOSED — browser gave up, we need to reconnect manually
             es_for_error.close();
-            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream);
+            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream);
         }
     });
     es_rc.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -174,14 +176,38 @@ pub fn connect_sse(
     });
 
     register_event(&es_rc, "message.sent", move |data: &str| {
-        if let Ok(SseEvent::MessageSent { from, to, msg_type, .. }) =
+        if let Ok(SseEvent::MessageSent { id, from, to, msg_type, payload, created_at, workstream: _ }) =
             serde_json::from_str::<SseEvent>(data)
         {
-            let from_id = from.unwrap_or_else(|| "user".to_string());
+            // Push to inbox buffer for the target agent
+            let inbox_msg = InboxMessage {
+                id: id.clone(),
+                from_agent: if from == "user" { None } else { Some(from.clone()) },
+                msg_type: MessageType::parse(&msg_type),
+                payload,
+                processed: false,
+                created_at,
+            };
+            let mut stream = inbox_stream.write();
+            stream.new_messages.push((to.clone(), inbox_msg));
+            if stream.new_messages.len() > 200 {
+                stream.new_messages.drain(..100);
+            }
+            drop(stream);
+
+            // System pings: count on target but skip edge + particle
+            if from == "system" {
+                if let Some(target) = graph.write().nodes.get_mut(&to) {
+                    target.inbox_count += 1;
+                }
+                update_timestamp(&mut conn);
+                return;
+            }
+
             let color = crate::helpers::color::message_type_color(&msg_type).to_string();
 
             let mut g = graph.write();
-            let edge = g.ensure_edge(from_id.clone(), to.clone());
+            let edge = g.ensure_edge(from.clone(), to.clone());
             edge.message_count += 1;
             edge.last_message_at = Some(js_sys::Date::now() / 1000.0);
             if let Some(target) = g.nodes.get_mut(&to) {
@@ -191,7 +217,7 @@ pub fn connect_sse(
 
             // Spawn particle
             particles.write().particles.push(
-                ActiveParticle::new(from_id, to, color)
+                ActiveParticle::new(from, to, color)
             );
 
             sim.write().running = true;
@@ -200,12 +226,19 @@ pub fn connect_sse(
     });
 
     register_event(&es_rc, "message.processed", move |data: &str| {
-        if let Ok(SseEvent::MessageProcessed { agent_id, .. }) =
+        if let Ok(SseEvent::MessageProcessed { id, agent_id }) =
             serde_json::from_str::<SseEvent>(data)
         {
             let mut g = graph.write();
             if let Some(node) = g.nodes.get_mut(&agent_id) {
                 node.inbox_count = node.inbox_count.saturating_sub(1);
+            }
+            drop(g);
+
+            let mut stream = inbox_stream.write();
+            stream.processed_ids.push((agent_id, id));
+            if stream.processed_ids.len() > 200 {
+                stream.processed_ids.drain(..100);
             }
         }
         update_timestamp(&mut conn);
@@ -273,6 +306,37 @@ pub fn connect_sse(
         }
         update_timestamp(&mut conn);
     });
+
+    register_event(&es_rc, "workstream.dissolved", move |data: &str| {
+        if let Ok(SseEvent::WorkstreamDissolved { workstream }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            workstreams.write().workstreams.remove(&workstream);
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "agent.compaction_started", move |data: &str| {
+        if let Ok(SseEvent::AgentCompactionStarted { agent_id, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            if let Some(node) = graph.write().nodes.get_mut(&agent_id) {
+                node.compacting = true;
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "agent.compaction_completed", move |data: &str| {
+        if let Ok(SseEvent::AgentCompactionCompleted { agent_id, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            if let Some(node) = graph.write().nodes.get_mut(&agent_id) {
+                node.compacting = false;
+            }
+        }
+        update_timestamp(&mut conn);
+    });
 }
 
 fn register_event(
@@ -295,6 +359,7 @@ fn register_event(
     closure.forget();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schedule_reconnect(
     graph: Signal<GraphState>,
     sim: Signal<SimState>,
@@ -303,6 +368,7 @@ fn schedule_reconnect(
     ui: Signal<UiState>,
     particles: Signal<ParticleState>,
     history_stream: Signal<HistoryStreamState>,
+    inbox_stream: Signal<InboxStreamState>,
 ) {
     {
         let mut c = conn.write();
@@ -335,7 +401,7 @@ fn schedule_reconnect(
         }
 
         conn.write().reconnecting = false;
-        connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream);
+        connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream);
     });
 }
 

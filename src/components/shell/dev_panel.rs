@@ -42,7 +42,7 @@ pub fn DevPanel() -> Element {
             ParamSlider { label: "Rest Length", value: params.spring_rest_length, min: 50.0, max: 500.0, field: "spring_rest_length" }
             ParamSlider { label: "Damping", value: params.damping, min: 0.5, max: 1.0, field: "damping" }
             ParamSlider { label: "WS Attraction", value: params.workstream_attraction, min: 0.0, max: 0.1, field: "workstream_attraction" }
-            ParamSlider { label: "Parent Attract", value: params.parent_child_attraction, min: 0.0, max: 0.1, field: "parent_child_attraction" }
+
             ParamSlider { label: "Max Velocity", value: params.max_velocity, min: 1.0, max: 20.0, field: "max_velocity" }
             ParamSlider { label: "Sleep Velocity", value: params.equilibrium_threshold, min: 0.001, max: 1.0, field: "equilibrium_threshold" }
 
@@ -102,7 +102,7 @@ fn ParamSlider(label: String, value: f64, min: f64, max: f64, field: String) -> 
                             "spring_rest_length" => s.params.spring_rest_length = v,
                             "damping" => s.params.damping = v,
                             "workstream_attraction" => s.params.workstream_attraction = v,
-                            "parent_child_attraction" => s.params.parent_child_attraction = v,
+
                             "max_velocity" => s.params.max_velocity = v,
                             "equilibrium_threshold" => s.params.equilibrium_threshold = v,
                             _ => {}
