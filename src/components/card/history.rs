@@ -5,6 +5,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
+use crate::helpers::markdown::render_markdown;
 use crate::models::{HistoryEntry, HistoryStreamState, SimState};
 use crate::net::api;
 
@@ -270,17 +271,27 @@ fn HistoryRow(entry: HistoryEntry, tick: u64) -> Element {
     }
 }
 
+fn should_render_markdown(role: &str) -> bool {
+    matches!(role, "Assistant" | "User")
+}
+
 fn render_content(value: &Value, role: &str) -> Element {
     match value {
-        Value::String(s) => rsx! {
-            p { class: "whitespace-pre-wrap", "{s}" }
-        },
+        Value::String(s) => {
+            if should_render_markdown(role) {
+                render_markdown(s)
+            } else {
+                rsx! { p { class: "whitespace-pre-wrap", "{s}" } }
+            }
+        }
         Value::Object(map) => {
             // Single object — check for known keys
             if let Some(text) = map.get("Text").or(map.get("text")) {
                 let text_str = text.as_str().unwrap_or("");
-                return rsx! {
-                    p { class: "whitespace-pre-wrap", "{text_str}" }
+                return if should_render_markdown(role) {
+                    render_markdown(text_str)
+                } else {
+                    rsx! { p { class: "whitespace-pre-wrap", "{text_str}" } }
                 };
             }
             if let Some(_tc) = map.get("ToolCall").or(map.get("tool_call")) {
@@ -323,8 +334,10 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
                     .or(map.get("text"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                return rsx! {
-                    p { class: "whitespace-pre-wrap mb-1", "{text}" }
+                return if should_render_markdown(role) {
+                    rsx! { div { class: "mb-1", {render_markdown(text)} } }
+                } else {
+                    rsx! { p { class: "whitespace-pre-wrap mb-1", "{text}" } }
                 };
             }
             if map.contains_key("ToolCall") || map.contains_key("tool_call") {
@@ -339,9 +352,13 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
                 pre { class: "text-gray-400 text-xs overflow-x-auto whitespace-pre-wrap mb-1", "{json_str}" }
             }
         }
-        Value::String(s) => rsx! {
-            p { class: "whitespace-pre-wrap mb-1", "{s}" }
-        },
+        Value::String(s) => {
+            if should_render_markdown(role) {
+                rsx! { div { class: "mb-1", {render_markdown(s)} } }
+            } else {
+                rsx! { p { class: "whitespace-pre-wrap mb-1", "{s}" } }
+            }
+        }
         _ => {
             render_content(item, role)
         }

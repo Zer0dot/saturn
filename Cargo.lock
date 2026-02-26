@@ -19,6 +19,7 @@ dependencies = [
  "gloo-net",
  "gloo-timers",
  "js-sys",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -1975,6 +1976,17 @@ checksum = "6f42ea446cab60335f76979ec15e12619a2165b5ae2c12166bef27d283a9fadf"
 dependencies = [
  "idna",
  "psl-types",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83c41efbf8f90ac44de7f3a868f0867851d261b56291732d0cbf7cceaaeb55a6"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]

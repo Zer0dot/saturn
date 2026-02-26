@@ -79,6 +79,12 @@ html, body {
     animation: compaction-ring 1s ease-in-out infinite;
 }
 
+/* Markdown: tighten spacing inside list items and blockquotes */
+li > *:last-child,
+blockquote > *:last-child {
+    margin-bottom: 0;
+}
+
 /* Particle animation */
 @keyframes particle-fade {
     0% { opacity: 1; }

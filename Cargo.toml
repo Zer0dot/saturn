@@ -27,6 +27,7 @@ wasm-bindgen-futures = "0.4"
 gloo-timers = { version = "0.3", features = ["futures"] }
 gloo-net = "0.6"
 js-sys = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [features]
 default = ["web"]
