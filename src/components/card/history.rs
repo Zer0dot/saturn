@@ -4,6 +4,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::format::{relative_time, truncate_text};
+use crate::helpers::hooks::use_tick;
 use crate::models::{HistoryEntry, HistoryStreamState, SimState};
 use crate::net::api;
 
@@ -21,6 +22,8 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut history_stream = use_context::<Signal<HistoryStreamState>>();
     let mut is_at_bottom = use_signal(|| true);
     let mut current_agent = use_signal(String::new);
+
+    let tick = use_tick(10_000);
 
     // Reset state when agent changes (component is reused, not remounted)
     if *current_agent.read() != agent_id {
@@ -172,6 +175,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
 
     let entry_list = entries.read().clone();
+    let t = tick;
 
     rsx! {
         div {
@@ -195,6 +199,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                 HistoryRow {
                     key: "{i}",
                     entry: entry.clone(),
+                    tick: t,
                 }
             }
         }
@@ -211,8 +216,9 @@ fn scroll_to_bottom(id: &str) {
 }
 
 #[component]
-fn HistoryRow(entry: HistoryEntry) -> Element {
+fn HistoryRow(entry: HistoryEntry, tick: u64) -> Element {
     let mut expanded = use_signal(|| false);
+    let _ = tick; // triggers re-render so relative_time recomputes
 
     let (role_color, role_label) = match entry.role.as_str() {
         "System" => ("text-gray-500", "SYS"),

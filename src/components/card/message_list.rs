@@ -2,11 +2,14 @@ use dioxus::prelude::*;
 
 use crate::helpers::color::message_type_color;
 use crate::helpers::format::{relative_time, truncate_text};
+use crate::helpers::hooks::use_tick;
 use crate::models::InboxMessage;
 use crate::net::api;
 
 #[component]
 pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
+    let t = use_tick(10_000);
+
     rsx! {
         div {
             class: "h-full overflow-y-auto p-2",
@@ -18,6 +21,7 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
                     key: "{msg.id}",
                     msg: msg.clone(),
                     agent_id: agent_id.clone(),
+                    tick: t,
                 }
             }
         }
@@ -25,8 +29,9 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
 }
 
 #[component]
-fn MessageRow(msg: InboxMessage, agent_id: String) -> Element {
+fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     let mut expanded = use_signal(|| false);
+    let _ = tick; // triggers re-render so relative_time recomputes
 
     let from_label = msg.from_agent.clone().unwrap_or_else(|| "user".to_string());
     let type_label = msg.msg_type.label();
