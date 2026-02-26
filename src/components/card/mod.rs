@@ -76,7 +76,8 @@ pub fn AgentCard() -> Element {
                 return;
             }
             match api::fetch_inbox(&id).await {
-                Ok(msgs) => {
+                Ok(mut msgs) => {
+                    msgs.reverse(); // newest first
                     inbox_messages.set(msgs);
                     inbox_loaded.set(true);
                 }
