@@ -79,7 +79,8 @@ fn process_file(
         return None;
     }
 
-    if pending_files.read().iter().any(|f| f.name == name) {
+    // Deduplicate by name, but allow clipboard pastes which reuse generic names like "image.png"
+    if pending_files.read().iter().any(|f| f.name == name && f.size_bytes == size) {
         return None;
     }
 
