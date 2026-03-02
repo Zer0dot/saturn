@@ -204,7 +204,8 @@ pub fn connect_sse(
                 return;
             }
 
-            let color = crate::helpers::color::message_type_color(&msg_type).to_string();
+            let parsed_type = crate::models::MessageType::parse(&msg_type);
+            let color = crate::helpers::color::message_type_color(&parsed_type).to_string();
 
             let mut g = graph.write();
             let edge = g.ensure_edge(from.clone(), to.clone());
@@ -345,12 +346,8 @@ fn register_event(
     handler: impl FnMut(&str) + 'static,
 ) {
     let handler = std::cell::RefCell::new(handler);
-    let name = event_name.to_string();
     let closure = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |evt: web_sys::MessageEvent| {
         if let Some(data) = evt.data().as_string() {
-            web_sys::console::log_1(
-                &format!("[SSE] {name}: {data}").into(),
-            );
             handler.borrow_mut()(&data);
         }
     });

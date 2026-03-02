@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::{node_fill, node_stroke, workstream_color};
-use crate::models::{GraphState, UiState};
+use crate::models::{AgentStatus, GraphState, UiState};
 
 pub const NODE_RADIUS: f64 = 20.0;
 
@@ -9,7 +9,7 @@ pub const NODE_RADIUS: f64 = 20.0;
 pub fn NodeCircle(
     id: String,
     title: String,
-    status: String,
+    status: AgentStatus,
     workstream: Option<String>,
     x: f64,
     y: f64,
@@ -28,11 +28,11 @@ pub fn NodeCircle(
     };
 
     let stroke_width = if selected { "3" } else { "2" };
-    let opacity = if status == "terminated" { "0.4" } else { "1.0" };
+    let opacity = if matches!(status, AgentStatus::Terminated) { "0.4" } else { "1.0" };
 
     let is_user = id == "user";
     let display_title = if is_user { "User".to_string() } else { title.clone() };
-    let is_executing = status == "executing";
+    let is_executing = matches!(status, AgentStatus::Executing);
 
     let node_id_click = id.clone();
     let node_id_down = id.clone();
@@ -41,7 +41,7 @@ pub fn NodeCircle(
     let tooltip = if is_user {
         "User (you)".to_string()
     } else {
-        format!("{title} | {status} | inbox: {inbox_count}")
+        format!("{title} | {status:?} | inbox: {inbox_count}")
     };
 
     // Glow ring circumference for executing animation

@@ -7,7 +7,26 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut input_text = use_signal(String::new);
     let mut is_priority = use_signal(|| false);
 
-    let aid_send = agent_id.clone();
+    let mut aid = use_signal(|| agent_id.clone());
+    if *aid.read() != agent_id {
+        aid.set(agent_id.clone());
+    }
+
+    let mut do_send = move || {
+        let text = input_text.read().clone();
+        if !text.trim().is_empty() {
+            let id = aid.read().clone();
+            let priority = is_priority();
+            wasm_bindgen_futures::spawn_local(async move {
+                if priority {
+                    let _ = api::send_priority_message(&id, &text).await;
+                } else {
+                    let _ = api::send_message(&id, &text).await;
+                }
+            });
+            input_text.set(String::new());
+        }
+    };
 
     rsx! {
         div {
@@ -21,19 +40,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 onkeydown: move |evt| {
                     if evt.key() == Key::Enter && !evt.modifiers().shift() {
                         evt.prevent_default();
-                        let text = input_text.read().clone();
-                        if !text.trim().is_empty() {
-                            let id = aid_send.clone();
-                            let priority = is_priority();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                if priority {
-                                    let _ = api::send_priority_message(&id, &text).await;
-                                } else {
-                                    let _ = api::send_message(&id, &text).await;
-                                }
-                            });
-                            input_text.set(String::new());
-                        }
+                        do_send();
                     }
                     // Shift+Enter: browser default inserts newline in textarea
                 },
@@ -51,21 +58,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 }
                 button {
                     class: "text-xs px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded",
-                    onclick: move |_| {
-                        let text = input_text.read().clone();
-                        if !text.trim().is_empty() {
-                            let id = agent_id.clone();
-                            let priority = is_priority();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                if priority {
-                                    let _ = api::send_priority_message(&id, &text).await;
-                                } else {
-                                    let _ = api::send_message(&id, &text).await;
-                                }
-                            });
-                            input_text.set(String::new());
-                        }
-                    },
+                    onclick: move |_| do_send(),
                     "Send"
                 }
             }

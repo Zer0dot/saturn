@@ -1,5 +1,5 @@
 use dioxus::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
@@ -21,17 +21,29 @@ pub fn SimLoop() -> Element {
         sim_state.write().running = true;
     });
 
+    // Alive flag — set to false on unmount so the rAF loop stops scheduling
+    let alive = use_hook(|| Rc::new(Cell::new(true)));
+    let alive_clone = alive.clone();
+
+    use_drop(move || {
+        alive.set(false);
+    });
+
     // Run the rAF loop
     use_effect(move || {
         let cb: RafCallback = Rc::new(RefCell::new(None));
         let cb_clone = cb.clone();
+        let alive_check = alive_clone.clone();
 
         *cb.borrow_mut() = Some(Closure::new(move || {
+            if !alive_check.get() {
+                return;
+            }
+
             // Tick particles regardless of sim running state
             let has_particles = !particles.read().particles.is_empty();
             if has_particles {
                 let mut p = particles.write();
-                // Advance all particles and remove completed ones
                 p.particles.retain_mut(|particle| particle.tick());
             }
 
@@ -46,6 +58,7 @@ pub fn SimLoop() -> Element {
                 let dragging = ui.read().dragging_node.is_some();
 
                 let mut graph_w = graph.write();
+                // mem::take + move-back: avoids borrow conflict between nodes and edges
                 let edges = std::mem::take(&mut graph_w.edges);
                 let max_speed = sim::tick(
                     &mut graph_w.nodes,

@@ -139,7 +139,7 @@ pub fn AgentCard() -> Element {
 
     let messages: Vec<InboxMessage> = inbox_messages.read().clone();
 
-    let status_str = format!("{:?}", node.status).to_lowercase();
+    let status = node.status.clone();
 
     let history_active = active_tab() == "history";
     let inbox_active = active_tab() == "inbox";
@@ -232,7 +232,7 @@ pub fn AgentCard() -> Element {
                 CardHeader {
                     title: node.title.clone(),
                     role: node.role.clone().unwrap_or_default(),
-                    status: status_str,
+                    status: status,
                     workstream: node.workstream.clone(),
                     agent_id: selected_id.clone(),
                     compacting: node.compacting,

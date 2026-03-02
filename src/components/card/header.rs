@@ -8,7 +8,7 @@ use crate::net::api;
 pub fn CardHeader(
     title: String,
     role: String,
-    status: String,
+    status: AgentStatus,
     workstream: Option<String>,
     agent_id: String,
     compacting: bool,
@@ -17,11 +17,12 @@ pub fn CardHeader(
     let mut ui = use_context::<Signal<UiState>>();
 
     let status_col = status_color(&status);
+    let status_label = format!("{:?}", status).to_lowercase();
     let ws_display = workstream.clone().unwrap_or_else(|| "none".to_string());
     let ws_color = workstream.as_ref().map(|ws| workstream_color(ws));
 
     let mut confirming_terminate = use_signal(|| false);
-    let is_terminated = status == "terminated";
+    let is_terminated = matches!(status, AgentStatus::Terminated);
 
     let terminate_id = agent_id.clone();
 
@@ -40,7 +41,7 @@ pub fn CardHeader(
                     span {
                         class: "text-xs px-1.5 py-0.5 rounded",
                         style: "background-color: {status_col}; color: white;",
-                        "{status}"
+                        "{status_label}"
                     }
                     if compacting {
                         span {

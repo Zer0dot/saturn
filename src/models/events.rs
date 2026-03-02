@@ -4,7 +4,6 @@ use super::HistoryEntry;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
-#[allow(dead_code)]
 pub enum SseEvent {
     #[serde(rename = "agent_spawned")]
     AgentSpawned {
@@ -17,6 +16,7 @@ pub enum SseEvent {
     #[serde(rename = "agent_terminated")]
     AgentTerminated {
         id: String,
+        #[allow(dead_code)]
         reason: String,
     },
 
@@ -40,6 +40,7 @@ pub enum SseEvent {
         msg_type: String,
         payload: String,
         created_at: i64,
+        #[allow(dead_code)]
         workstream: Option<String>,
     },
 
@@ -64,6 +65,7 @@ pub enum SseEvent {
     #[serde(rename = "callback_failed")]
     CallbackFailed {
         id: String,
+        #[allow(dead_code)]
         reason: String,
     },
 
@@ -87,12 +89,14 @@ pub enum SseEvent {
     #[serde(rename = "agent_compaction_started")]
     AgentCompactionStarted {
         agent_id: String,
+        #[allow(dead_code)]
         token_count: u64,
     },
 
     #[serde(rename = "agent_compaction_completed")]
     AgentCompactionCompleted {
         agent_id: String,
+        #[allow(dead_code)]
         summary_len: u64,
     },
 }

@@ -35,7 +35,7 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
 
     let from_label = msg.from_agent.clone().unwrap_or_else(|| "user".to_string());
     let type_label = msg.msg_type.label();
-    let type_color = message_type_color(type_label);
+    let type_color = message_type_color(&msg.msg_type);
     let time_str = relative_time(msg.created_at as f64);
 
     let content = if expanded() {

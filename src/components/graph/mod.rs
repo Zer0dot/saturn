@@ -64,7 +64,7 @@ pub fn GraphLayer() -> Element {
                 key: "{node.id}",
                 id: node.id.clone(),
                 title: node.title.clone(),
-                status: format!("{:?}", node.status).to_lowercase(),
+                status: node.status.clone(),
                 workstream: node.workstream.clone(),
                 x: node.x,
                 y: node.y,

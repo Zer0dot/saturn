@@ -114,16 +114,19 @@ pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
     }
 
     let text = resp.text().await.map_err(|e| format!("fetch_inbox read body failed: {e}"))?;
-    web_sys::console::log_1(&format!("[fetch_inbox] {} items in response body ({} bytes)", {
-        serde_json::from_str::<Vec<serde_json::Value>>(&text).map(|v| v.len()).unwrap_or(0)
-    }, text.len()).into());
 
-    serde_json::from_str::<Vec<InboxMessage>>(&text)
+    let msgs = serde_json::from_str::<Vec<InboxMessage>>(&text)
         .map_err(|e| {
             let msg = format!("fetch_inbox parse failed: {e}");
             web_sys::console::warn_1(&msg.clone().into());
             msg
-        })
+        })?;
+
+    web_sys::console::log_1(
+        &format!("[fetch_inbox] {} items ({} bytes)", msgs.len(), text.len()).into(),
+    );
+
+    Ok(msgs)
 }
 
 pub async fn send_message(agent_id: &str, payload: &str) -> Result<(), String> {
