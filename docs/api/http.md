@@ -294,6 +294,35 @@ Content can be a plain string or an array of structured parts (text, tool_call, 
 
 ---
 
+## Files
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /files | Upload a file |
+
+### POST /files
+
+Upload a file via multipart/form-data. Files are stored locally and can be referenced in messages by path.
+
+**Content-Type:** `multipart/form-data`
+
+**Form field:** `file` — the file to upload (max 10MB by default)
+
+**Response (201):**
+```json
+{
+  "path": "data/uploads/550e8400-e29b-41d4-a716-446655440000.png",
+  "size_bytes": 204800,
+  "mime_type": "image/png"
+}
+```
+
+**Status:** 201, 400 (`no_file`, `multipart_error`, `read_error`), 403 (`uploads_disabled`), 413 (`file_too_large`), 500
+
+**Behavior:** Stores the file at `{uploads.dir}/{uuid}.{ext}`, preserving the original file extension. The returned `path` can be included in message payloads — the executor will auto-read referenced upload files and include them in the LLM request (images as binary content, text files as inline text).
+
+---
+
 ## Events
 
 | Method | Path | Description |

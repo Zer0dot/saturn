@@ -184,6 +184,15 @@ pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> 
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UploadFileResponse {
+    pub path: String,
+    #[allow(dead_code)]
+    pub size_bytes: u64,
+    #[allow(dead_code)]
+    pub mime_type: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SystemPromptResponse {
     pub value: Option<String>,
 }
@@ -202,6 +211,32 @@ pub async fn fetch_system_prompt() -> Result<Option<String>, String> {
         .await
         .map_err(|e| format!("fetch_system_prompt parse failed: {e}"))?;
     Ok(data.value)
+}
+
+pub async fn upload_file(file: &web_sys::File) -> Result<UploadFileResponse, String> {
+    let form_data = web_sys::FormData::new()
+        .map_err(|e| format!("FormData::new failed: {e:?}"))?;
+
+    form_data
+        .append_with_blob("file", file)
+        .map_err(|e| format!("FormData append failed: {e:?}"))?;
+
+    let resp = Request::post(&format!("{BASE_URL}/files"))
+        .body(form_data)
+        .map_err(|e| format!("upload_file body failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("upload_file request failed: {e}"))?;
+
+    if !resp.ok() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("upload_file returned status {status}: {text}"));
+    }
+
+    resp.json::<UploadFileResponse>()
+        .await
+        .map_err(|e| format!("upload_file parse failed: {e}"))
 }
 
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {
