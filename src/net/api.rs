@@ -129,8 +129,12 @@ pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
     Ok(msgs)
 }
 
-pub async fn send_message(agent_id: &str, payload: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "payload": payload });
+pub async fn send_message(agent_id: &str, payload: &str, attachments: &[String]) -> Result<(), String> {
+    let body = if attachments.is_empty() {
+        serde_json::json!({ "payload": payload })
+    } else {
+        serde_json::json!({ "payload": payload, "attachments": attachments })
+    };
     let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/inbox"))
         .json(&body)
         .map_err(|e| format!("send_message serialize failed: {e}"))?
@@ -144,8 +148,12 @@ pub async fn send_message(agent_id: &str, payload: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn send_priority_message(agent_id: &str, payload: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "payload": payload });
+pub async fn send_priority_message(agent_id: &str, payload: &str, attachments: &[String]) -> Result<(), String> {
+    let body = if attachments.is_empty() {
+        serde_json::json!({ "payload": payload })
+    } else {
+        serde_json::json!({ "payload": payload, "attachments": attachments })
+    };
     let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/priority"))
         .json(&body)
         .map_err(|e| format!("send_priority serialize failed: {e}"))?

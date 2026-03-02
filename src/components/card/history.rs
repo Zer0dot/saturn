@@ -275,24 +275,84 @@ fn should_render_markdown(role: &str) -> bool {
     matches!(role, "Assistant" | "User")
 }
 
+/// Strip `data/uploads/...` file paths from display text (legacy messages only).
+fn strip_upload_paths(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim().starts_with("data/uploads/"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Render text, replacing `[attachment:N]` markers with inline Binary thumbnails
+/// when corresponding Binary parts exist in the sibling content array.
+fn render_text_with_attachments(
+    text: &str,
+    binaries: &[&serde_json::Map<String, Value>],
+    role: &str,
+) -> Element {
+    if !text.contains("[attachment:") {
+        let cleaned = strip_upload_paths(text);
+        if cleaned.is_empty() {
+            return rsx! {};
+        }
+        return if should_render_markdown(role) {
+            render_markdown(&cleaned)
+        } else {
+            rsx! { p { class: "whitespace-pre-wrap", "{cleaned}" } }
+        };
+    }
+
+    let mut parts: Vec<Element> = Vec::new();
+    let mut remaining = text;
+    while let Some(start) = remaining.find("[attachment:") {
+        let before = &remaining[..start];
+        if !before.is_empty() {
+            let b = before.to_string();
+            parts.push(rsx! { span { class: "whitespace-pre-wrap", "{b}" } });
+        }
+        let after_tag = &remaining[start + 12..]; // skip "[attachment:"
+        if let Some(end) = after_tag.find(']') {
+            let num_str = &after_tag[..end];
+            if let Ok(n) = num_str.parse::<usize>() {
+                // 1-indexed: [attachment:1] → binaries[0]
+                if let Some(map) = binaries.get(n - 1) {
+                    parts.push(render_binary(map));
+                } else {
+                    let marker = format!("[attachment:{n}]");
+                    parts.push(rsx! { span { class: "text-gray-500 italic", "{marker}" } });
+                }
+            }
+            remaining = &after_tag[end + 1..];
+        } else {
+            break;
+        }
+    }
+    if !remaining.is_empty() {
+        let r = remaining.to_string();
+        parts.push(rsx! { span { class: "whitespace-pre-wrap", "{r}" } });
+    }
+
+    rsx! {
+        div { class: "break-words",
+            for part in parts { {part} }
+        }
+    }
+}
+
 fn render_content(value: &Value, role: &str) -> Element {
     match value {
         Value::String(s) => {
-            if should_render_markdown(role) {
-                render_markdown(s)
-            } else {
-                rsx! { p { class: "whitespace-pre-wrap", "{s}" } }
-            }
+            render_text_with_attachments(s, &[], role)
         }
         Value::Object(map) => {
+            if map.contains_key("Binary") || map.contains_key("binary") {
+                return render_binary(map);
+            }
             // Single object — check for known keys
             if let Some(text) = map.get("Text").or(map.get("text")) {
-                let text_str = text.as_str().unwrap_or("");
-                return if should_render_markdown(role) {
-                    render_markdown(text_str)
-                } else {
-                    rsx! { p { class: "whitespace-pre-wrap", "{text_str}" } }
-                };
+                return render_text_with_attachments(text.as_str().unwrap_or(""), &[], role);
             }
             if let Some(_tc) = map.get("ToolCall").or(map.get("tool_call")) {
                 return render_tool_call(value);
@@ -307,9 +367,15 @@ fn render_content(value: &Value, role: &str) -> Element {
             }
         }
         Value::Array(arr) => {
+            let binaries: Vec<&serde_json::Map<String, Value>> = arr
+                .iter()
+                .filter_map(|item| item.as_object())
+                .filter(|map| map.contains_key("Binary") || map.contains_key("binary"))
+                .collect();
+
             rsx! {
                 for (i, item) in arr.iter().enumerate() {
-                    {render_array_item(item, role, i)}
+                    {render_array_item(item, role, i, &binaries)}
                 }
             }
         }
@@ -325,20 +391,24 @@ fn render_content(value: &Value, role: &str) -> Element {
     }
 }
 
-fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
+fn render_array_item(
+    item: &Value,
+    role: &str,
+    _index: usize,
+    binaries: &[&serde_json::Map<String, Value>],
+) -> Element {
     match item {
         Value::Object(map) => {
+            if map.contains_key("Binary") || map.contains_key("binary") {
+                return render_binary(map);
+            }
             if map.contains_key("Text") || map.contains_key("text") {
                 let text = map
                     .get("Text")
                     .or(map.get("text"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                return if should_render_markdown(role) {
-                    rsx! { div { class: "mb-1", {render_markdown(text)} } }
-                } else {
-                    rsx! { p { class: "whitespace-pre-wrap mb-1", "{text}" } }
-                };
+                return rsx! { div { class: "mb-1", {render_text_with_attachments(text, binaries, role)} } };
             }
             if map.contains_key("ToolCall") || map.contains_key("tool_call") {
                 return render_tool_call(item);
@@ -353,14 +423,65 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
             }
         }
         Value::String(s) => {
-            if should_render_markdown(role) {
-                rsx! { div { class: "mb-1", {render_markdown(s)} } }
-            } else {
-                rsx! { p { class: "whitespace-pre-wrap mb-1", "{s}" } }
-            }
+            rsx! { div { class: "mb-1", {render_text_with_attachments(s, binaries, role)} } }
         }
         _ => {
             render_content(item, role)
+        }
+    }
+}
+
+fn render_binary(map: &serde_json::Map<String, Value>) -> Element {
+    let binary = map.get("Binary").or(map.get("binary")).unwrap();
+    let content_type = binary
+        .get("content_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("application/octet-stream");
+    let name = binary
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("file");
+    let is_image = content_type.starts_with("image/");
+
+    // Build image URL from path (preferred) or inline base64 data URI (fallback)
+    let image_url = if is_image {
+        if let Some(path) = binary.get("path").and_then(|v| v.as_str()) {
+            Some(format!("{}/{path}", api::BASE_URL))
+        } else {
+            binary
+                .get("source")
+                .and_then(|s| s.get("Base64").or(s.get("base64")))
+                .and_then(|v| v.as_str())
+                .map(|b64| format!("data:{content_type};base64,{b64}"))
+        }
+    } else {
+        None
+    };
+
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_uppercase())
+        .unwrap_or_default();
+
+    rsx! {
+        div {
+            class: "mb-1 max-w-full",
+            if let Some(ref url) = image_url {
+                img {
+                    src: "{url}",
+                    class: "max-w-full max-h-[200px] rounded object-contain",
+                    alt: "{name}",
+                }
+            } else {
+                div {
+                    class: "inline-flex items-center gap-2 p-2 bg-gray-700 rounded border border-gray-600 max-w-full",
+                    span {
+                        class: "text-xs text-gray-400 font-mono bg-gray-600 px-1.5 py-0.5 rounded flex-shrink-0",
+                        "{ext}"
+                    }
+                    span { class: "text-xs text-gray-300 truncate", "{name}" }
+                }
+            }
         }
     }
 }

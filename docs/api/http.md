@@ -74,15 +74,18 @@ Terminates the agent and fails any pending callback obligations it holds.
 **Request:**
 ```json
 {
-  "payload": "string"
+  "payload": "string",
+  "attachments": ["string"]  // optional, file paths from POST /files
 }
 ```
 
+- `attachments` (optional): ordered array of file paths. All paths must exist and be within the uploads directory. Use `[attachment:N]` markers in `payload` to control where attachments are interleaved with text (1-indexed). If no markers, attachments are appended after text.
+
 **Response:** `Message` (201)
 
-**Status:** 201, 404 (`not_found`), 409 (`agent_terminated`), 500
+**Status:** 201, 400 (`invalid_attachment`), 404 (`not_found`), 409 (`agent_terminated`), 500
 
-**Behavior:** Creates a `standard` type message with `from_agent: null`. Emits `message.sent` with `from: "user"`.
+**Behavior:** Creates a `standard` type message with `from_agent: null`. Emits `message.sent` with `from: "user"`. Attachment paths are validated against the uploads directory and stored with the message. The executor resolves them to binary content at processing time.
 
 ---
 
@@ -103,15 +106,18 @@ Terminates the agent and fails any pending callback obligations it holds.
 **Request:**
 ```json
 {
-  "payload": "string"
+  "payload": "string",
+  "attachments": ["string"]  // optional, file paths from POST /files
 }
 ```
 
+- `attachments` (optional): same semantics as POST inbox (see above).
+
 **Response:** `Message` (201)
 
-**Status:** 201, 404 (`not_found`), 409 (`agent_terminated`), 500
+**Status:** 201, 400 (`invalid_attachment`), 404 (`not_found`), 409 (`agent_terminated`), 500
 
-**Behavior:** Creates a `user_priority` type message. If the agent is currently executing, signals its interrupt channel — the agent will stop its current LLM call/tool loop and process this message next. Emits `message.sent` with `from: "user"`, `msg_type: "user_priority"`.
+**Behavior:** Creates a `user_priority` type message. If the agent is currently executing, signals its interrupt channel — the agent will stop its current LLM call/tool loop and process this message next. Emits `message.sent` with `from: "user"`, `msg_type: "user_priority"`. Attachments are validated and stored the same way as inbox messages.
 
 ---
 
@@ -319,7 +325,7 @@ Upload a file via multipart/form-data. Files are stored locally and can be refer
 
 **Status:** 201, 400 (`no_file`, `multipart_error`, `read_error`), 403 (`uploads_disabled`), 413 (`file_too_large`), 500
 
-**Behavior:** Stores the file at `{uploads.dir}/{uuid}.{ext}`, preserving the original file extension. The returned `path` can be included in message payloads — the executor will auto-read referenced upload files and include them in the LLM request (images as binary content, text files as inline text).
+**Behavior:** Stores the file at `{uploads.dir}/{uuid}.{ext}`, preserving the original file extension. The returned `path` should be passed in the `attachments` array when sending messages via POST inbox or POST priority. The executor resolves attachments to binary content (images) or inline text at processing time. Use `[attachment:N]` markers in the payload to control interleaving.
 
 ---
 

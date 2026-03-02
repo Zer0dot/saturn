@@ -1,10 +1,12 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::format_file_size;
 use crate::net::api;
 
@@ -43,24 +45,42 @@ fn revoke_all_object_urls(files: &[PendingFile]) {
     }
 }
 
+/// Process a list of files, returning the local_ids of files that were accepted.
+fn process_file_list(
+    files: &web_sys::FileList,
+    pending_files: Signal<Vec<PendingFile>>,
+    next_file_id: Signal<usize>,
+) -> Vec<usize> {
+    let mut ids = Vec::new();
+    for i in 0..files.length() {
+        if let Some(file) = files.get(i) {
+            if let Some(id) = process_file(file, pending_files, next_file_id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Process a single file. Returns the local_id if accepted, None if rejected.
 fn process_file(
     file: web_sys::File,
     mut pending_files: Signal<Vec<PendingFile>>,
     mut next_file_id: Signal<usize>,
-) {
+) -> Option<usize> {
     let name = file.name();
     let mime = file.type_();
     let size = file.size() as u64;
 
-    // Client-side size check
     if size > MAX_FILE_SIZE {
-        web_sys::console::warn_1(&format!("File too large: {name} ({size} bytes, max 10MB)").into());
-        return;
+        web_sys::console::warn_1(
+            &format!("File too large: {name} ({size} bytes, max 10MB)").into(),
+        );
+        return None;
     }
 
-    // Skip duplicates
     if pending_files.read().iter().any(|f| f.name == name) {
-        return;
+        return None;
     }
 
     let id = next_file_id();
@@ -83,26 +103,153 @@ fn process_file(
     });
 
     wasm_bindgen_futures::spawn_local(async move {
-        match api::upload_file(&file).await {
-            Ok(resp) => {
-                let mut files = pending_files.write();
-                if let Some(f) = files.iter_mut().find(|f| f.local_id == id) {
-                    f.status = UploadStatus::Done;
-                    f.uploaded_path = Some(resp.path);
-                }
-            }
-            Err(e) => {
-                let mut files = pending_files.write();
-                if let Some(f) = files.iter_mut().find(|f| f.local_id == id) {
-                    f.status = UploadStatus::Error(e);
-                }
-            }
+        let (status, path) = match api::upload_file(&file).await {
+            Ok(resp) => (UploadStatus::Done, Some(resp.path)),
+            Err(e) => (UploadStatus::Error(e), None),
+        };
+        let mut files = pending_files.write();
+        if let Some(f) = files.iter_mut().find(|f| f.local_id == id) {
+            f.status = status;
+            f.uploaded_path = path;
         }
     });
+
+    Some(id)
 }
 
 fn file_extension(name: &str) -> &str {
     name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
+}
+
+fn get_file_input(aid: &str) -> Option<web_sys::HtmlInputElement> {
+    let document = web_sys::window()?.document()?;
+    document
+        .get_element_by_id(&format!("file-picker-{aid}"))
+        .and_then(|el| el.dyn_into().ok())
+}
+
+fn get_textarea(aid: &str) -> Option<web_sys::HtmlTextAreaElement> {
+    let document = web_sys::window()?.document()?;
+    document
+        .get_element_by_id(&format!("textarea-{aid}"))
+        .and_then(|el| el.dyn_into().ok())
+}
+
+/// Build marker text for the given file local_ids, e.g. "[attachment:1] [attachment:2]".
+/// Marker numbers are local_id + 1 (1-indexed).
+fn build_markers_text(ids: &[usize]) -> String {
+    ids.iter()
+        .map(|id| format!("[attachment:{}]", id + 1))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Insert text at the textarea's current cursor position, updating the input_text signal.
+/// Falls back to appending at the end if cursor position is unavailable.
+fn insert_text_at_cursor(mut input_text: Signal<String>, aid: &str, text_to_insert: &str) {
+    let cursor_char_offset = get_textarea(aid)
+        .and_then(|ta| ta.selection_start().ok().flatten())
+        .map(|p| p as usize);
+
+    let current = input_text.read().clone();
+    let original_char_count = current.chars().count();
+
+    let byte_pos = match cursor_char_offset {
+        Some(char_off) => current
+            .char_indices()
+            .nth(char_off)
+            .map(|(i, _)| i)
+            .unwrap_or(current.len()),
+        None => current.len(),
+    };
+
+    let mut new_text = current;
+    new_text.insert_str(byte_pos, text_to_insert);
+
+    let new_cursor_chars = cursor_char_offset.unwrap_or(original_char_count)
+        + text_to_insert.chars().count();
+    input_text.set(new_text);
+
+    // Restore cursor position after Dioxus re-renders the textarea
+    let ta_id = format!("textarea-{aid}");
+    let new_pos = new_cursor_chars as u32;
+    let cb = Closure::once(move || {
+        if let Some(ta) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(&ta_id))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+        {
+            let _ = ta.set_selection_range(new_pos, new_pos);
+            let _ = ta.focus();
+        }
+    });
+    let _ = web_sys::window()
+        .unwrap()
+        .request_animation_frame(cb.as_ref().unchecked_ref());
+    cb.forget();
+}
+
+/// Parse [attachment:N] markers in text (where N = local_id + 1), build an ordered
+/// attachments array, and renumber markers to be contiguous 1-indexed.
+/// Files not referenced by any marker are appended at the end.
+fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec<String>) {
+    let file_paths: HashMap<usize, &str> = files
+        .iter()
+        .filter_map(|f| f.uploaded_path.as_deref().map(|p| (f.local_id, p)))
+        .collect();
+
+    let mut attachments: Vec<String> = Vec::new();
+    let mut id_to_new_idx: HashMap<usize, usize> = HashMap::new();
+    let mut referenced: HashSet<usize> = HashSet::new();
+    let mut result = String::new();
+    let mut remaining = text;
+
+    while let Some(start) = remaining.find("[attachment:") {
+        result.push_str(&remaining[..start]);
+        let after = &remaining[start + 12..]; // skip "[attachment:"
+        if let Some(end) = after.find(']') {
+            if let Ok(n) = after[..end].parse::<usize>() {
+                if n > 0 {
+                    let local_id = n - 1;
+                    if let Some(&path) = file_paths.get(&local_id) {
+                        let new_idx = *id_to_new_idx.entry(local_id).or_insert_with(|| {
+                            attachments.push(path.to_string());
+                            attachments.len()
+                        });
+                        referenced.insert(local_id);
+                        result.push_str(&format!("[attachment:{new_idx}]"));
+                    }
+                    // else: file removed or upload pending — drop the marker
+                }
+            } else {
+                // Not a number — keep text as-is
+                result.push_str(&remaining[start..start + 12 + end + 1]);
+            }
+            remaining = &after[end + 1..];
+        } else {
+            // No closing bracket — keep remainder as-is
+            result.push_str(&remaining[start..]);
+            remaining = "";
+            break;
+        }
+    }
+    result.push_str(remaining);
+
+    // Append markers for files not referenced in the text
+    for file in files {
+        if let Some(ref path) = file.uploaded_path {
+            if !referenced.contains(&file.local_id) {
+                attachments.push(path.clone());
+                let idx = attachments.len();
+                if !result.is_empty() && !result.ends_with('\n') {
+                    result.push('\n');
+                }
+                result.push_str(&format!("[attachment:{idx}]"));
+            }
+        }
+    }
+
+    (result, attachments)
 }
 
 #[component]
@@ -123,165 +270,106 @@ pub fn MessageInput(agent_id: String) -> Element {
         next_file_id.set(0);
     }
 
-    // --- Event listener refs for cleanup ---
-    let paste_fn: Rc<RefCell<Option<js_sys::Function>>> = use_hook(|| Rc::new(RefCell::new(None)));
-    let dragover_fn: Rc<RefCell<Option<js_sys::Function>>> = use_hook(|| Rc::new(RefCell::new(None)));
-    let dragleave_fn: Rc<RefCell<Option<js_sys::Function>>> = use_hook(|| Rc::new(RefCell::new(None)));
-    let drop_fn: Rc<RefCell<Option<js_sys::Function>>> = use_hook(|| Rc::new(RefCell::new(None)));
+    // --- Event listeners (paste + drag-drop) ---
+    let handles: Rc<RefCell<Vec<ListenerHandle>>> =
+        use_hook(|| Rc::new(RefCell::new(Vec::new())));
 
-    // --- Paste event listener ---
     {
-        let paste_fn_ref = paste_fn.clone();
+        let handles = handles.clone();
         use_effect(move || {
-            let window = web_sys::window().unwrap();
-            let document = window.document().unwrap();
+            handles.borrow_mut().clear();
+            let document = web_sys::window().unwrap().document().unwrap();
             let container_id = format!("message-input-{}", aid.read());
 
             if let Some(el) = document.get_element_by_id(&container_id) {
-                let on_paste = Closure::<dyn FnMut(web_sys::Event)>::new(move |evt: web_sys::Event| {
+                let target: &web_sys::EventTarget = el.unchecked_ref();
+                let mut h = handles.borrow_mut();
+
+                h.push(add_listener(target, "paste", move |evt| {
                     if let Some(clip) = evt.dyn_ref::<web_sys::ClipboardEvent>() {
                         if let Some(dt) = clip.clipboard_data() {
                             if let Some(files) = dt.files() {
                                 if files.length() > 0 {
                                     evt.prevent_default();
-                                    for i in 0..files.length() {
-                                        if let Some(file) = files.get(i) {
-                                            process_file(file, pending_files, next_file_id);
-                                        }
+                                    let ids =
+                                        process_file_list(&files, pending_files, next_file_id);
+                                    if !ids.is_empty() {
+                                        let markers = build_markers_text(&ids);
+                                        insert_text_at_cursor(
+                                            input_text,
+                                            &aid.read(),
+                                            &markers,
+                                        );
                                     }
                                 }
                             }
                         }
                     }
-                });
+                }));
 
-                let js_fn: js_sys::Function = on_paste.as_ref().unchecked_ref::<js_sys::Function>().clone();
-                let _ = el.add_event_listener_with_callback("paste", &js_fn);
-                *paste_fn_ref.borrow_mut() = Some(js_fn);
-                on_paste.forget();
-            }
-        });
-    }
-
-    // --- Drag-and-drop event listeners ---
-    {
-        let dragover_ref = dragover_fn.clone();
-        let dragleave_ref = dragleave_fn.clone();
-        let drop_ref = drop_fn.clone();
-        use_effect(move || {
-            let window = web_sys::window().unwrap();
-            let document = window.document().unwrap();
-            let container_id = format!("message-input-{}", aid.read());
-
-            if let Some(el) = document.get_element_by_id(&container_id) {
-                let on_dragover = Closure::<dyn FnMut(web_sys::Event)>::new(move |evt: web_sys::Event| {
+                h.push(add_listener(target, "dragover", move |evt| {
                     evt.prevent_default();
                     is_dragging.set(true);
-                });
+                }));
 
-                let on_dragleave = Closure::<dyn FnMut(web_sys::Event)>::new(move |_evt: web_sys::Event| {
+                h.push(add_listener(target, "dragleave", move |_| {
                     is_dragging.set(false);
-                });
+                }));
 
-                let on_drop = Closure::<dyn FnMut(web_sys::Event)>::new(move |evt: web_sys::Event| {
+                h.push(add_listener(target, "drop", move |evt| {
                     evt.prevent_default();
                     is_dragging.set(false);
                     if let Some(drag) = evt.dyn_ref::<web_sys::DragEvent>() {
                         if let Some(dt) = drag.data_transfer() {
                             if let Some(files) = dt.files() {
-                                for i in 0..files.length() {
-                                    if let Some(file) = files.get(i) {
-                                        process_file(file, pending_files, next_file_id);
-                                    }
+                                let ids =
+                                    process_file_list(&files, pending_files, next_file_id);
+                                if !ids.is_empty() {
+                                    let markers = build_markers_text(&ids);
+                                    insert_text_at_cursor(input_text, &aid.read(), &markers);
                                 }
                             }
                         }
                     }
-                });
-
-                let dov_js: js_sys::Function = on_dragover.as_ref().unchecked_ref::<js_sys::Function>().clone();
-                let dlv_js: js_sys::Function = on_dragleave.as_ref().unchecked_ref::<js_sys::Function>().clone();
-                let drp_js: js_sys::Function = on_drop.as_ref().unchecked_ref::<js_sys::Function>().clone();
-
-                let _ = el.add_event_listener_with_callback("dragover", &dov_js);
-                let _ = el.add_event_listener_with_callback("dragleave", &dlv_js);
-                let _ = el.add_event_listener_with_callback("drop", &drp_js);
-
-                *dragover_ref.borrow_mut() = Some(dov_js);
-                *dragleave_ref.borrow_mut() = Some(dlv_js);
-                *drop_ref.borrow_mut() = Some(drp_js);
-
-                on_dragover.forget();
-                on_dragleave.forget();
-                on_drop.forget();
+                }));
             }
         });
     }
 
-    // --- Cleanup all event listeners on unmount ---
     {
-        let pf = paste_fn.clone();
-        let dov = dragover_fn.clone();
-        let dlv = dragleave_fn.clone();
-        let drp = drop_fn.clone();
+        let handles = handles.clone();
         use_drop(move || {
             revoke_all_object_urls(&pending_files.read());
-            if let Some(window) = web_sys::window() {
-                if let Some(document) = window.document() {
-                    let container_id = format!("message-input-{}", aid.peek());
-                    if let Some(el) = document.get_element_by_id(&container_id) {
-                        if let Some(f) = pf.borrow().as_ref() {
-                            let _ = el.remove_event_listener_with_callback("paste", f);
-                        }
-                        if let Some(f) = dov.borrow().as_ref() {
-                            let _ = el.remove_event_listener_with_callback("dragover", f);
-                        }
-                        if let Some(f) = dlv.borrow().as_ref() {
-                            let _ = el.remove_event_listener_with_callback("dragleave", f);
-                        }
-                        if let Some(f) = drp.borrow().as_ref() {
-                            let _ = el.remove_event_listener_with_callback("drop", f);
-                        }
-                    }
-                }
-            }
+            handles.borrow_mut().clear();
         });
     }
 
-    // --- File picker handler ---
+    // --- File picker ---
     let open_file_picker = move |_| {
-        let window = web_sys::window().unwrap();
-        let document = window.document().unwrap();
-        let input_id = format!("file-picker-{}", aid.read());
-        if let Some(el) = document.get_element_by_id(&input_id) {
-            if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
-                input.click();
-            }
+        if let Some(input) = get_file_input(&aid.read()) {
+            input.click();
         }
     };
 
     let on_file_input_change = move |_evt: Event<FormData>| {
-        let window = web_sys::window().unwrap();
-        let document = window.document().unwrap();
-        let input_id = format!("file-picker-{}", aid.read());
-        if let Some(el) = document.get_element_by_id(&input_id) {
-            if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
-                if let Some(files) = input.files() {
-                    for i in 0..files.length() {
-                        if let Some(file) = files.get(i) {
-                            process_file(file, pending_files, next_file_id);
-                        }
-                    }
+        if let Some(input) = get_file_input(&aid.read()) {
+            if let Some(files) = input.files() {
+                let ids = process_file_list(&files, pending_files, next_file_id);
+                if !ids.is_empty() {
+                    let markers = build_markers_text(&ids);
+                    insert_text_at_cursor(input_text, &aid.read(), &markers);
                 }
-                input.set_value(""); // allow re-selecting same file
             }
+            input.set_value("");
         }
     };
 
     // --- Send logic ---
-    let has_uploading = pending_files.read().iter().any(|f| f.status == UploadStatus::Uploading);
-    let has_errors = pending_files.read().iter().any(|f| matches!(f.status, UploadStatus::Error(_)));
-    let can_send = !has_uploading && !has_errors;
+    let files_ref = pending_files.read();
+    let can_send = !files_ref.iter().any(|f| f.status == UploadStatus::Uploading)
+        && !files_ref.iter().any(|f| matches!(f.status, UploadStatus::Error(_)));
+    let files_snapshot = files_ref.clone();
+    drop(files_ref);
 
     let mut do_send = move || {
         if !can_send {
@@ -290,32 +378,23 @@ pub fn MessageInput(agent_id: String) -> Element {
         let text = input_text.read().clone();
         let files = pending_files.read().clone();
 
-        // Collect uploaded paths
-        let paths: Vec<String> = files
-            .iter()
-            .filter_map(|f| f.uploaded_path.clone())
-            .collect();
-
-        // Build payload: text + file paths
-        let mut payload = text;
-        for path in &paths {
-            if !payload.is_empty() {
-                payload.push('\n');
-            }
-            payload.push_str(path);
-        }
+        let (payload, attachments) = resolve_markers(&text, &files);
 
         if payload.trim().is_empty() {
             return;
         }
 
+        web_sys::console::log_1(
+            &format!("[do_send] payload={payload:?} attachments={attachments:?}").into(),
+        );
+
         let id = aid.read().clone();
         let priority = is_priority();
         wasm_bindgen_futures::spawn_local(async move {
             if priority {
-                let _ = api::send_priority_message(&id, &payload).await;
+                let _ = api::send_priority_message(&id, &payload, &attachments).await;
             } else {
-                let _ = api::send_message(&id, &payload).await;
+                let _ = api::send_message(&id, &payload, &attachments).await;
             }
         });
 
@@ -324,9 +403,9 @@ pub fn MessageInput(agent_id: String) -> Element {
         pending_files.set(Vec::new());
     };
 
-    let files_snapshot = pending_files.read().clone();
     let container_id = format!("message-input-{}", aid.read());
     let file_picker_id = format!("file-picker-{}", aid.read());
+    let textarea_id = format!("textarea-{}", aid.read());
 
     rsx! {
         div {
@@ -334,7 +413,6 @@ pub fn MessageInput(agent_id: String) -> Element {
             class: "p-2 border-t border-gray-700 transition-colors",
             class: if is_dragging() { "bg-blue-900/20 border-blue-500" } else { "" },
 
-            // Attachment preview strip
             if !files_snapshot.is_empty() {
                 div {
                     class: "mb-2 flex flex-wrap gap-1.5",
@@ -350,6 +428,13 @@ pub fn MessageInput(agent_id: String) -> Element {
                                     }
                                     files.remove(idx);
                                 }
+                                drop(files);
+                                // Remove corresponding marker from text
+                                let marker = format!("[attachment:{}]", local_id + 1);
+                                let text = input_text.read().clone();
+                                if text.contains(&marker) {
+                                    input_text.set(text.replace(&marker, ""));
+                                }
                             },
                         }
                     }
@@ -357,6 +442,7 @@ pub fn MessageInput(agent_id: String) -> Element {
             }
 
             textarea {
+                id: "{textarea_id}",
                 class: "w-full bg-gray-800 text-gray-200 text-xs p-2 rounded resize-none border border-gray-600 focus:border-blue-500 focus:outline-none",
                 rows: "2",
                 placeholder: "Send message...",
@@ -408,7 +494,6 @@ pub fn MessageInput(agent_id: String) -> Element {
                 }
             }
 
-            // Hidden file input
             input {
                 r#type: "file",
                 multiple: true,
@@ -435,7 +520,6 @@ fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) -> Element 
     rsx! {
         div {
             class: "flex items-center gap-1.5 px-2 py-1 bg-gray-800 rounded border border-gray-600 max-w-[200px]",
-            // Thumbnail or extension badge
             if let Some(ref url) = file.preview_url {
                 img {
                     src: "{url}",
@@ -447,7 +531,6 @@ fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) -> Element 
                     "{ext}"
                 }
             }
-            // Name + size
             div {
                 class: "min-w-0 flex-1",
                 p {
@@ -460,12 +543,10 @@ fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) -> Element 
                     "{size_str}"
                 }
             }
-            // Status
             span {
                 class: "text-[9px] {status_class}",
                 "{status_icon}"
             }
-            // Remove
             button {
                 class: "text-gray-500 hover:text-red-400 text-xs leading-none",
                 onclick: move |_| on_remove.call(local_id),
