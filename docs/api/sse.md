@@ -26,7 +26,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.status_changed` | id, status | Agent transitions: idle/executing |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
 | `agent.workstream_exited` | id, workstream | Agent leaves workstream (tool or auto-dissolve) |
-| `message.sent` | id, from, to, msg_type, payload, created_at, workstream | Message created (any source) |
+| `message.sent` | id, from, to, msg_type, payload, created_at, workstream, attachments | Message created (any source) |
 | `message.processed` | id, agent_id | Executor finished processing message |
 | `callback.created` | id, from, to | Callback obligation created |
 | `callback.fulfilled` | id | Callback response received |
@@ -111,9 +111,12 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
   "msg_type": "standard | callback_request | callback_response | callback_failed | user_priority | workstream_invite",
   "payload": "string",
   "created_at": 1708700000,
-  "workstream": "string | null"
+  "workstream": "string | null",
+  "attachments": ["string"]
 }
 ```
+
+- `attachments`: file paths attached to this message (empty array if none)
 
 **`from` field semantics:**
 - `"user"`: message from human via API or CLI
@@ -174,7 +177,7 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
 }
 ```
 
-The `entry` is a serialized ChatMessage with a `created_at` timestamp added. Content can be a string or an array of structured content parts (text, tool_call, tool_response).
+The `entry` is a serialized ChatMessage with a `created_at` timestamp added. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
 
 This is the **authoritative** complete message. During streaming turns, `stream_chunk` events provide a real-time preview, but `history_updated` contains the final, complete entry.
 

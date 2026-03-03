@@ -252,7 +252,7 @@ Deletes an unprocessed message from the agent's inbox.
 }
 ```
 
-Content can be a plain string or an array of structured parts (text, tool_call, tool_response). The `created_at` timestamp is added at storage time.
+Content can be a plain string or an array of structured parts (text, tool_call, tool_response). Binary content (images, PDFs) is never stored in history — it is replaced with `[File: filename (mime/type)]` text placeholders at storage time. Use `GET /files/{filename}` to retrieve the actual file. The `created_at` timestamp is added at storage time.
 
 **Status:** 200, 404 (`not_found`), 500
 
@@ -305,6 +305,7 @@ Content can be a plain string or an array of structured parts (text, tool_call, 
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | /files | Upload a file |
+| GET | /files/{filename} | Serve an uploaded file |
 
 ### POST /files
 
@@ -326,6 +327,20 @@ Upload a file via multipart/form-data. Files are stored locally and can be refer
 **Status:** 201, 400 (`no_file`, `multipart_error`, `read_error`), 403 (`uploads_disabled`), 413 (`file_too_large`), 500
 
 **Behavior:** Stores the file at `{uploads.dir}/{uuid}.{ext}`, preserving the original file extension. The returned `path` should be passed in the `attachments` array when sending messages via POST inbox or POST priority. The executor resolves attachments to binary content (images) or inline text at processing time. Use `[attachment:N]` markers in the payload to control interleaving.
+
+---
+
+### GET /files/{filename}
+
+Serve an uploaded file by filename. The filename is the UUID-based name assigned during upload (e.g. `550e8400-e29b-41d4-a716-446655440000.png`).
+
+**Response:** Raw file bytes with appropriate `Content-Type` and `Cache-Control: public, max-age=86400` headers.
+
+**Status:** 200, 403 (`access_denied` — path traversal attempt), 404 (`not_found`), 500
+
+**Behavior:** Resolves the filename within the configured uploads directory. Path traversal attempts (e.g. `../secret.txt`) are rejected. MIME type is detected from the file extension.
+
+**Usage:** History entries and SSE events contain `[File: filename (mime/type)]` placeholders where binary content was stripped. Extract the filename from the placeholder to construct the URL: `GET /api/v1/files/{filename}`.
 
 ---
 
