@@ -6,7 +6,7 @@ use wasm_bindgen::JsCast;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
-use crate::models::{HistoryEntry, HistoryStreamState, SimState};
+use crate::models::{HistoryEntry, HistoryStreamState, SimState, StreamingState};
 use crate::net::api;
 
 #[component]
@@ -23,6 +23,8 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut history_stream = use_context::<Signal<HistoryStreamState>>();
     let mut is_at_bottom = use_signal(|| true);
     let mut current_agent = use_signal(String::new);
+    let streaming = use_context::<Signal<StreamingState>>();
+    let mut last_stream_len = use_signal(|| 0usize);
 
     let tick = use_tick(10_000);
 
@@ -36,6 +38,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         initial_loaded.set(false);
         needs_scroll_bottom.set(false);
         is_at_bottom.set(true);
+        last_stream_len.set(0);
     }
 
     // Initial fetch (re-runs when current_agent changes)
@@ -116,6 +119,25 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     });
 
+    // Auto-scroll when streaming content grows for this agent
+    let aid_stream = agent_id.clone();
+    use_effect(move || {
+        let len = streaming
+            .read()
+            .streams
+            .get(&aid_stream)
+            .map(|s| s.len())
+            .unwrap_or(0);
+
+        let prev = last_stream_len();
+        if len != prev {
+            if len > prev && is_at_bottom() {
+                needs_scroll_bottom.set(true);
+            }
+            last_stream_len.set(len);
+        }
+    });
+
     let aid2 = agent_id.clone();
     let onscroll = move |_evt: Event<ScrollData>| {
         // Check scroll position
@@ -176,6 +198,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
 
     let entry_list = entries.read().clone();
+    let stream_text = streaming.read().streams.get(&agent_id).cloned();
     let t = tick;
 
     rsx! {
@@ -201,6 +224,24 @@ pub fn HistoryView(agent_id: String) -> Element {
                     key: "{i}",
                     entry: entry.clone(),
                     tick: t,
+                }
+            }
+
+            // Streaming preview row
+            if let Some(ref text) = stream_text {
+                if !text.is_empty() {
+                    div {
+                        class: "mb-2 p-2 bg-gray-800 rounded text-xs",
+                        div {
+                            class: "flex items-center gap-2 mb-1",
+                            span { class: "font-bold text-green-400", "AST" }
+                            span { class: "text-green-400 animate-pulse", "●" }
+                        }
+                        div {
+                            class: "text-gray-300 break-words",
+                            {render_text_with_files(text, "Assistant")}
+                        }
+                    }
                 }
             }
         }

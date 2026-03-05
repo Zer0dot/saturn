@@ -13,7 +13,8 @@ use components::shell::{DevPanel, StatusBar, Toolbar};
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, ConnectionState, Edge, EdgeKey, GraphState, HistoryStreamState,
-    InboxStreamState, ParticleState, SimState, UiState, WorkstreamInfo, WorkstreamState,
+    InboxStreamState, ParticleState, SimState, StreamingState, UiState, WorkstreamInfo,
+    WorkstreamState,
 };
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
@@ -34,6 +35,7 @@ fn App() -> Element {
     let particles = use_context_provider(|| Signal::new(ParticleState::default()));
     let history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
     let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
+    let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
 
     let dev_panel_open = ui.read().dev_panel_open;
 
@@ -78,7 +80,7 @@ fn App() -> Element {
                 }
             }
             sim.write().running = true;
-            net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream);
+            net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
         });
     });
 

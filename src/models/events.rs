@@ -99,4 +99,15 @@ pub enum SseEvent {
         #[allow(dead_code)]
         summary_len: u64,
     },
+
+    #[serde(rename = "agent_stream_chunk")]
+    AgentStreamChunk {
+        agent_id: String,
+        content: String,
+    },
+
+    #[serde(rename = "agent_stream_end")]
+    AgentStreamEnd {
+        agent_id: String,
+    },
 }

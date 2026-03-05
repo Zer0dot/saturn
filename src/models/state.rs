@@ -132,6 +132,11 @@ pub struct HistoryStreamState {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct StreamingState {
+    pub streams: HashMap<String, String>, // agent_id → accumulated text
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct InboxStreamState {
     pub new_messages: Vec<(String, InboxMessage)>,
     pub processed_ids: Vec<(String, String)>,

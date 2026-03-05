@@ -22,13 +22,14 @@ pub fn connect_sse(
     mut particles: Signal<ParticleState>,
     mut history_stream: Signal<HistoryStreamState>,
     mut inbox_stream: Signal<InboxStreamState>,
+    mut streaming: Signal<StreamingState>,
 ) {
     let url = format!("{BASE_URL}/events");
     let es = match web_sys::EventSource::new(&url) {
         Ok(es) => es,
         Err(_) => {
             conn.write().sse_connected = false;
-            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream);
+            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
             return;
         }
     };
@@ -54,7 +55,7 @@ pub fn connect_sse(
         if ready_state == 2 {
             // CLOSED — browser gave up, we need to reconnect manually
             es_for_error.close();
-            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream);
+            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
         }
     });
     es_rc.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -338,6 +339,29 @@ pub fn connect_sse(
         }
         update_timestamp(&mut conn);
     });
+
+    register_event(&es_rc, "agent.stream_chunk", move |data: &str| {
+        if let Ok(SseEvent::AgentStreamChunk { agent_id, content }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            streaming
+                .write()
+                .streams
+                .entry(agent_id)
+                .or_default()
+                .push_str(&content);
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "agent.stream_end", move |data: &str| {
+        if let Ok(SseEvent::AgentStreamEnd { agent_id }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            streaming.write().streams.remove(&agent_id);
+        }
+        update_timestamp(&mut conn);
+    });
 }
 
 fn register_event(
@@ -366,6 +390,7 @@ fn schedule_reconnect(
     particles: Signal<ParticleState>,
     history_stream: Signal<HistoryStreamState>,
     inbox_stream: Signal<InboxStreamState>,
+    streaming: Signal<StreamingState>,
 ) {
     {
         let mut c = conn.write();
@@ -398,7 +423,7 @@ fn schedule_reconnect(
         }
 
         conn.write().reconnecting = false;
-        connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream);
+        connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
     });
 }
 
