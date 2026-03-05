@@ -45,7 +45,8 @@ fn revoke_all_object_urls(files: &[PendingFile]) {
     }
 }
 
-/// Process a list of files, returning the local_ids of files that were accepted.
+/// Process a list of files, returning the local_ids of files to insert markers for.
+/// Duplicates return the existing file's local_id (marker inserted, no re-upload).
 fn process_file_list(
     files: &web_sys::FileList,
     pending_files: Signal<Vec<PendingFile>>,
@@ -62,7 +63,9 @@ fn process_file_list(
     ids
 }
 
-/// Process a single file. Returns the local_id if accepted, None if rejected.
+/// Process a single file. Returns the local_id to use for the marker.
+/// If the file is a duplicate of an already-pending file, returns the existing
+/// file's local_id (so a new marker is inserted without re-uploading).
 fn process_file(
     file: web_sys::File,
     mut pending_files: Signal<Vec<PendingFile>>,
@@ -79,9 +82,9 @@ fn process_file(
         return None;
     }
 
-    // Deduplicate by name, but allow clipboard pastes which reuse generic names like "image.png"
-    if pending_files.read().iter().any(|f| f.name == name && f.size_bytes == size) {
-        return None;
+    // Duplicate of already-pending file: return existing id for marker, skip upload
+    if let Some(existing) = pending_files.read().iter().find(|f| f.name == name && f.size_bytes == size) {
+        return Some(existing.local_id);
     }
 
     let id = next_file_id();
