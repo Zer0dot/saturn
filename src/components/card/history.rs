@@ -24,6 +24,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut is_at_bottom = use_signal(|| true);
     let mut current_agent = use_signal(String::new);
     let streaming = use_context::<Signal<StreamingState>>();
+    let mut local_stream_text = use_signal(|| Option::<String>::None);
     let mut last_stream_len = use_signal(|| 0usize);
 
     let tick = use_tick(10_000);
@@ -39,6 +40,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         needs_scroll_bottom.set(false);
         is_at_bottom.set(true);
         last_stream_len.set(0);
+        local_stream_text.set(None);
     }
 
     // Initial fetch (re-runs when current_agent changes)
@@ -113,28 +115,31 @@ pub fn HistoryView(agent_id: String) -> Element {
             let new_count = matching.len() as u32;
             entries.write().extend(matching);
             offset.set(offset() + new_count);
+            // Clear streaming preview — finalized entries replace it in the same render
+            local_stream_text.set(None);
+            last_stream_len.set(0);
             if is_at_bottom() {
                 needs_scroll_bottom.set(true);
             }
         }
     });
 
-    // Auto-scroll when streaming content grows for this agent
+    // Shadow global streaming state into local signal.
+    // Only updates when new content arrives — never clears here.
+    // The drain effect clears it when finalized entries arrive, making the swap atomic.
     let aid_stream = agent_id.clone();
     use_effect(move || {
-        let len = streaming
-            .read()
-            .streams
-            .get(&aid_stream)
-            .map(|s| s.len())
-            .unwrap_or(0);
-
-        let prev = last_stream_len();
-        if len != prev {
-            if len > prev && is_at_bottom() {
-                needs_scroll_bottom.set(true);
+        let text = streaming.read().streams.get(&aid_stream).cloned();
+        if let Some(ref t) = text {
+            let len = t.len();
+            let prev = last_stream_len();
+            if len != prev {
+                local_stream_text.set(text);
+                if len > prev && is_at_bottom() {
+                    needs_scroll_bottom.set(true);
+                }
+                last_stream_len.set(len);
             }
-            last_stream_len.set(len);
         }
     });
 
@@ -198,7 +203,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
 
     let entry_list = entries.read().clone();
-    let stream_text = streaming.read().streams.get(&agent_id).cloned();
+    let stream_text = local_stream_text.read().clone();
     let t = tick;
 
     rsx! {
