@@ -120,13 +120,16 @@ fn App() -> Element {
             Canvas {}
             StatusBar {}
             {
-                let pinned = ui.read().pinned_cards.clone();
-                let selected = ui.read().selected_node.clone();
+                let ui_r = ui.read();
+                let pinned = ui_r.pinned_cards.clone();
+                let selected = ui_r.selected_node.clone();
+                drop(ui_r);
+                let add_selected = selected.as_ref().is_some_and(|id| !pinned.contains(id));
                 let mut visible: Vec<String> = pinned.into_iter().collect();
                 visible.sort();
-                if let Some(ref id) = selected {
-                    if !visible.contains(id) {
-                        visible.push(id.clone());
+                if let Some(id) = selected {
+                    if add_selected {
+                        visible.push(id);
                     }
                 }
                 rsx! {

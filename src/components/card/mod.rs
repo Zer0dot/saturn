@@ -7,9 +7,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use crate::helpers::dom;
+use crate::helpers::dom::ListenerHandle;
 use crate::models::{GraphState, InboxMessage, InboxStreamState, UiState};
 use crate::net::api;
 use header::CardHeader;
@@ -21,6 +22,11 @@ const MIN_WIDTH: f64 = 280.0;
 const MIN_HEIGHT: f64 = 200.0;
 const DEFAULT_WIDTH: f64 = 320.0;
 const DEFAULT_HEIGHT: f64 = 400.0;
+const CARD_OFFSET_X: f64 = 30.0;
+const CARD_OFFSET_Y: f64 = -100.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab { History, Inbox }
 
 /// Agent card overlay, positioned relative to the given agent node.
 #[component]
@@ -46,7 +52,7 @@ pub fn AgentCard(agent_id: String) -> Element {
     let (card_left, card_top) = if let Some(&(px, py)) = ui_r.card_positions.get(&agent_id) {
         (px, py)
     } else {
-        (sx + 30.0, sy - 100.0)
+        (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y)
     };
     drop(ui_r);
 
@@ -60,8 +66,7 @@ pub fn AgentCard(agent_id: String) -> Element {
     // (mouse_start_x, mouse_start_y, card_start_x, card_start_y)
     let mut drag_start = use_signal(|| None::<(f64, f64, f64, f64)>);
 
-    // Tab state: "history" or "inbox"
-    let mut active_tab = use_signal(|| "history");
+    let mut active_tab = use_signal(|| Tab::History);
 
     // Track current agent to detect switches (component is reused, not remounted)
     let mut current_agent = use_signal(String::new);
@@ -71,7 +76,7 @@ pub fn AgentCard(agent_id: String) -> Element {
 
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
-        active_tab.set("history");
+        active_tab.set(Tab::History);
         inbox_messages.set(Vec::new());
         inbox_loaded.set(false);
     }
@@ -149,8 +154,8 @@ pub fn AgentCard(agent_id: String) -> Element {
 
     let status = node.status.clone();
 
-    let history_active = active_tab() == "history";
-    let inbox_active = active_tab() == "inbox";
+    let history_active = active_tab() == Tab::History;
+    let inbox_active = active_tab() == Tab::Inbox;
 
     let history_tab_class = if history_active {
         "flex-1 py-1.5 text-xs font-medium text-center text-white border-b-2 border-blue-500"
@@ -171,33 +176,24 @@ pub fn AgentCard(agent_id: String) -> Element {
     let card_container_id = format!("agent-card-{}", agent_id);
     let card_container_id_resize = card_container_id.clone();
 
-    // Persist Rc refs across renders (use_hook runs once, returns same value each render)
-    let (listener_fns,) = use_hook(|| {
-        let mm: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
-        let mu: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
-        ((mm, mu),)
-    });
-    let (mousemove_fn, mouseup_fn) = listener_fns;
-    let mm_fn = mousemove_fn.clone();
-    let mu_fn = mouseup_fn.clone();
-    let mm_fn_drop = mousemove_fn.clone();
-    let mu_fn_drop = mouseup_fn.clone();
+    // Window-level mousemove/mouseup for resize + card dragging.
+    // ListenerHandle RAII removes listeners on drop.
+    let listener_handles: Rc<RefCell<Vec<ListenerHandle>>> =
+        use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    let handles_effect = listener_handles.clone();
+    let handles_drop = listener_handles.clone();
 
-    // Window-level mousemove/mouseup for resize + card dragging
+    // This effect runs once (no signal reads in body). Closures capture
+    // signal handles which remain valid across renders. Clear + re-add
+    // is defensive in case Dioxus ever re-runs the effect.
     use_effect(move || {
-        let window = web_sys::window().unwrap();
+        handles_effect.borrow_mut().clear();
 
-        // Remove old listeners if effect re-runs (defensive)
-        if let Some(old) = mm_fn.borrow().as_ref() {
-            let _ = window.remove_event_listener_with_callback("mousemove", old);
-        }
-        if let Some(old) = mu_fn.borrow().as_ref() {
-            let _ = window.remove_event_listener_with_callback("mouseup", old);
-        }
-
+        let window: web_sys::EventTarget = web_sys::window().unwrap().into();
         let container_id = card_container_id_resize.clone();
 
-        let on_mousemove = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |evt: web_sys::MouseEvent| {
+        let mm_handle = dom::add_listener(&window, "mousemove", move |evt: web_sys::Event| {
+            let evt: web_sys::MouseEvent = evt.dyn_into().unwrap();
             if resizing() {
                 let window = web_sys::window().unwrap();
                 let document = window.document().unwrap();
@@ -222,7 +218,7 @@ pub fn AgentCard(agent_id: String) -> Element {
 
         let mut resizing_up = resizing;
         let mut dragging_up = dragging_card;
-        let on_mouseup = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |_: web_sys::MouseEvent| {
+        let mu_handle = dom::add_listener(&window, "mouseup", move |_evt: web_sys::Event| {
             if resizing_up() {
                 resizing_up.set(false);
             }
@@ -231,49 +227,31 @@ pub fn AgentCard(agent_id: String) -> Element {
             }
         });
 
-        let mm_js: js_sys::Function = on_mousemove.as_ref().unchecked_ref::<js_sys::Function>().clone();
-        let mu_js: js_sys::Function = on_mouseup.as_ref().unchecked_ref::<js_sys::Function>().clone();
-
-        window
-            .add_event_listener_with_callback("mousemove", &mm_js)
-            .unwrap();
-        window
-            .add_event_listener_with_callback("mouseup", &mu_js)
-            .unwrap();
-
-        *mm_fn.borrow_mut() = Some(mm_js);
-        *mu_fn.borrow_mut() = Some(mu_js);
-
-        on_mousemove.forget();
-        on_mouseup.forget();
+        handles_effect.borrow_mut().extend([mm_handle, mu_handle]);
     });
 
-    // Remove listeners on unmount
     use_drop(move || {
-        if let Some(window) = web_sys::window() {
-            if let Some(f) = mm_fn_drop.borrow().as_ref() {
-                let _ = window.remove_event_listener_with_callback("mousemove", f);
-            }
-            if let Some(f) = mu_fn_drop.borrow().as_ref() {
-                let _ = window.remove_event_listener_with_callback("mouseup", f);
-            }
-        }
+        handles_drop.borrow_mut().clear();
     });
 
     // Pin toggle handler
     let pin_agent_id = agent_id.clone();
     let on_pin_toggle = move |_| {
-        let mut ui_w = ui.write();
-        if ui_w.pinned_cards.contains(&pin_agent_id) {
+        let is_pinned = ui.read().pinned_cards.contains(&pin_agent_id);
+        if is_pinned {
             // Unpin → remove stored position, becomes the active unpinned card
+            let mut ui_w = ui.write();
             ui_w.pinned_cards.remove(&pin_agent_id);
             ui_w.card_positions.remove(&pin_agent_id);
             ui_w.selected_node = Some(pin_agent_id.clone());
         } else {
             // Pin → capture current screen position, detach from node
-            if let Some(node) = graph.read().nodes.get(&pin_agent_id) {
-                let (sx, sy) = ui_w.camera.world_to_screen(node.x, node.y);
-                ui_w.card_positions.insert(pin_agent_id.clone(), (sx + 30.0, sy - 100.0));
+            // Read graph before acquiring ui write guard (different signals, but keeps ordering clean)
+            let node_pos = graph.read().nodes.get(&pin_agent_id).map(|n| (n.x, n.y));
+            let mut ui_w = ui.write();
+            if let Some((nx, ny)) = node_pos {
+                let (sx, sy) = ui_w.camera.world_to_screen(nx, ny);
+                ui_w.card_positions.insert(pin_agent_id.clone(), (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y));
             }
             ui_w.pinned_cards.insert(pin_agent_id.clone());
             if ui_w.selected_node.as_deref() == Some(pin_agent_id.as_str()) {
@@ -325,12 +303,12 @@ pub fn AgentCard(agent_id: String) -> Element {
                     class: "flex border-b border-gray-700 shrink-0",
                     button {
                         class: "{history_tab_class}",
-                        onclick: move |_| active_tab.set("history"),
+                        onclick: move |_| active_tab.set(Tab::History),
                         "History"
                     }
                     button {
                         class: "{inbox_tab_class}",
-                        onclick: move |_| active_tab.set("inbox"),
+                        onclick: move |_| active_tab.set(Tab::Inbox),
                         "Inbox"
                     }
                 }
