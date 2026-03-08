@@ -31,6 +31,10 @@ All error responses use this shape:
 | `forbidden` | Operation not permitted (403) |
 | `wrong_agent` | Resource belongs to a different agent (403) |
 | `already_processed` | Message already processed, cannot modify (409) |
+| `invalid_attachment` | Attachment path invalid or outside uploads directory (400) |
+| `callback_not_found` | Callback ID does not exist (404) |
+| `invalid_callback` | Callback is not user-facing (400) |
+| `callback_already_resolved` | Callback already fulfilled or failed (409) |
 
 ## Agent
 
@@ -63,7 +67,8 @@ All error responses use this shape:
   "payload": "string",
   "callback_id": "string | null",
   "processed": "bool",
-  "created_at": "i64"
+  "created_at": "i64",
+  "attachments": "string[] | null"
 }
 ```
 
@@ -71,6 +76,7 @@ All error responses use this shape:
 - `workstream`: tag for workstream filtering; messages without matching workstream are invisible to agents in a workstream
 - `callback_id`: links callback_response/callback_failed messages back to the original callback_request
 - `processed`: `true` once the executor has finished processing this message
+- `attachments`: optional array of file paths (from uploads). The executor resolves these to binary/text content at processing time. Use `[attachment:N]` markers in `payload` to control interleaving (1-indexed); if absent, all attachments are appended after text
 
 ## Callback
 
@@ -78,15 +84,16 @@ All error responses use this shape:
 {
   "id": "string (UUID)",
   "from_agent": "string",
-  "to_agent": "string",
+  "to_agent": "string | null",
   "status": "CallbackStatus",
   "created_at": "i64"
 }
 ```
 
 - `from_agent`: the agent waiting for a response
-- `to_agent`: the agent that must respond
+- `to_agent`: the agent that must respond; `null` for user-facing callbacks (from `ask_user` tool)
 - Agents with pending obligations (`to_agent`) cannot be auto-terminated
+- Agents with pending `from_agent` callbacks (awaiting responses) cannot be auto-terminated
 
 ## Enums
 

@@ -38,6 +38,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.interrupted` | id | Agent's execution interrupted by priority message |
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
+| `agent.ask_user` | agent_id, agent_title, callback_id, question, options | Agent is asking the user a question |
 
 ## Event Details
 
@@ -248,6 +249,23 @@ Batched text from a streaming LLM response. Emitted every 4 chunks or 80 bytes (
 
 Signals the LLM stream has finished. An `agent.history_updated` event with the complete message follows shortly after.
 
+### agent.ask_user
+
+```json
+{
+  "type": "agent_ask_user",
+  "agent_id": "uuid",
+  "agent_title": "Research Agent",
+  "callback_id": "uuid",
+  "question": "Which database should we use?",
+  "options": ["PostgreSQL", "SQLite", "MongoDB"]
+}
+```
+
+An agent is asking the human user a question via the `ask_user` tool. Each question creates its own callback and emits its own event. The `options` array may be empty for free-form questions.
+
+To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) with `callback_id` set. This fulfills the callback and delivers the answer as a `callback_response` message. The agent continues working while waiting — it is not blocked.
+
 ## Event Lifecycles
 
 ### Agent lifecycle
@@ -318,6 +336,18 @@ message.processed {id: B}
 agent.workstream_exited {id: agent1, workstream: ws}
 agent.workstream_exited {id: agent2, workstream: ws}
 workstream.dissolved {workstream: ws}
+```
+
+### ask_user flow
+
+```
+callback.created {from: agent-uuid, to: "user"}
+agent.ask_user {agent_id, callback_id, question, options}
+  -- Agent continues working on other tasks --
+  -- User responds via POST /agents/{id}/inbox with callback_id --
+callback.fulfilled {id: callback-uuid}
+message.sent {from: "user", msg_type: "callback_response"}
+  -- Agent processes callback_response when next dispatched --
 ```
 
 ### Compaction

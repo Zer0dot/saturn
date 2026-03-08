@@ -19,7 +19,10 @@ pub fn GraphLayer() -> Element {
     let ui = use_context::<Signal<UiState>>();
 
     let graph_read = graph.read();
-    let selected = ui.read().selected_node.clone();
+    let ui_read = ui.read();
+    let selected = ui_read.selected_node.clone();
+    let pinned = ui_read.pinned_cards.clone();
+    drop(ui_read);
 
     let edges: Vec<_> = graph_read.edges.values().cloned().collect();
     let nodes: Vec<_> = graph_read.nodes.values().cloned().collect();
@@ -69,7 +72,7 @@ pub fn GraphLayer() -> Element {
                 x: node.x,
                 y: node.y,
                 inbox_count: node.inbox_count,
-                selected: selected.as_deref() == Some(node.id.as_str()),
+                selected: selected.as_deref() == Some(node.id.as_str()) || pinned.contains(&node.id),
                 compacting: node.compacting,
             }
         }

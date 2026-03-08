@@ -44,7 +44,7 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Status:** 200, 403 (`forbidden` — root agent), 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents.
+**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled.
 
 ---
 
@@ -75,17 +75,19 @@ Terminates the agent and fails any pending callback obligations it holds.
 ```json
 {
   "payload": "string",
-  "attachments": ["string"]  // optional, file paths from POST /files
+  "attachments": ["string"],    // optional, file paths from POST /files
+  "callback_id": "string"       // optional, fulfills an ask_user callback
 }
 ```
 
 - `attachments` (optional): ordered array of file paths. All paths must exist and be within the uploads directory. Use `[attachment:N]` markers in `payload` to control where attachments are interleaved with text (1-indexed). If no markers, attachments are appended after text.
+- `callback_id` (optional): if provided, fulfills the specified `ask_user` callback. The callback must be user-facing (`to_agent: null`), pending, and belong to this agent. The message is created as `callback_response` type instead of `standard`.
 
 **Response:** `Message` (201)
 
-**Status:** 201, 400 (`invalid_attachment`), 404 (`not_found`), 409 (`agent_terminated`), 500
+**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Creates a `standard` type message with `from_agent: null`. Emits `message.sent` with `from: "user"`. Attachment paths are validated against the uploads directory and stored with the message. The executor resolves them to binary content at processing time.
+**Behavior:** Without `callback_id`: creates a `standard` type message with `from_agent: null`. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with `from: "user"`. Attachment paths are validated against the uploads directory.
 
 ---
 
@@ -107,17 +109,19 @@ Terminates the agent and fails any pending callback obligations it holds.
 ```json
 {
   "payload": "string",
-  "attachments": ["string"]  // optional, file paths from POST /files
+  "attachments": ["string"],    // optional, file paths from POST /files
+  "callback_id": "string"       // optional, fulfills an ask_user callback
 }
 ```
 
 - `attachments` (optional): same semantics as POST inbox (see above).
+- `callback_id` (optional): same semantics as POST inbox — fulfills an `ask_user` callback, creating a `callback_response` message instead of `user_priority`.
 
 **Response:** `Message` (201)
 
-**Status:** 201, 400 (`invalid_attachment`), 404 (`not_found`), 409 (`agent_terminated`), 500
+**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Creates a `user_priority` type message. If the agent is currently executing, signals its interrupt channel — the agent will stop its current LLM call/tool loop and process this message next. Emits `message.sent` with `from: "user"`, `msg_type: "user_priority"`. Attachments are validated and stored the same way as inbox messages.
+**Behavior:** Without `callback_id`: creates a `user_priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with `from: "user"`.
 
 ---
 
@@ -318,7 +322,7 @@ Upload a file via multipart/form-data. Files are stored locally and can be refer
 **Response (201):**
 ```json
 {
-  "path": "data/uploads/550e8400-e29b-41d4-a716-446655440000.png",
+  "path": "data/uploads/a1b2c3d4e5f67890.png",
   "size_bytes": 204800,
   "mime_type": "image/png"
 }
@@ -326,7 +330,7 @@ Upload a file via multipart/form-data. Files are stored locally and can be refer
 
 **Status:** 201, 400 (`no_file`, `multipart_error`, `read_error`), 403 (`uploads_disabled`), 413 (`file_too_large`), 500
 
-**Behavior:** Stores the file at `{uploads.dir}/{uuid}.{ext}`, preserving the original file extension. The returned `path` should be passed in the `attachments` array when sending messages via POST inbox or POST priority. The executor resolves attachments to binary content (images) or inline text at processing time. Use `[attachment:N]` markers in the payload to control interleaving.
+**Behavior:** Stores the file at `{uploads.dir}/{sha256_prefix}.{ext}` using a content-addressed filename (first 16 hex chars of SHA-256). Uploading identical content returns the same path without writing a new file. The returned `path` should be passed in the `attachments` array when sending messages. The executor resolves attachments to binary content (images) or inline text at processing time. Use `[attachment:N]` markers in the payload to control interleaving.
 
 ---
 

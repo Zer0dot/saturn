@@ -125,9 +125,11 @@ pub fn connect_sse(
             }
 
             // Close card if this agent's card was open
-            let selected = ui.read().selected_node.clone();
-            if selected.as_deref() == Some(id.as_str()) {
-                ui.write().selected_node = None;
+            let mut ui_w = ui.write();
+            ui_w.pinned_cards.remove(&id);
+            ui_w.card_positions.remove(&id);
+            if ui_w.selected_node.as_deref() == Some(id.as_str()) {
+                ui_w.selected_node = None;
             }
         }
         update_timestamp(&mut conn);

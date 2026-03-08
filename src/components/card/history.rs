@@ -23,6 +23,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut history_stream = use_context::<Signal<HistoryStreamState>>();
     let mut is_at_bottom = use_signal(|| true);
     let mut current_agent = use_signal(String::new);
+    let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut local_stream_text = use_signal(|| Option::<String>::None);
     let mut last_stream_len = use_signal(|| 0usize);
@@ -73,11 +74,13 @@ pub fn HistoryView(agent_id: String) -> Element {
     // Scroll to bottom after browser layout via requestAnimationFrame.
     // use_effect fires after Dioxus's vdom commit but before browser layout,
     // so scrollHeight isn't accurate yet. rAF defers to after layout/paint.
+    let scroll_id_effect = scroll_id.clone();
     use_effect(move || {
         if needs_scroll_bottom() {
             needs_scroll_bottom.set(false);
-            let cb = Closure::once(|| {
-                scroll_to_bottom("history-scroll-container");
+            let sid = scroll_id_effect.clone();
+            let cb = Closure::once(move || {
+                scroll_to_bottom(&sid);
             });
             let window = web_sys::window().unwrap();
             let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
@@ -144,11 +147,12 @@ pub fn HistoryView(agent_id: String) -> Element {
     });
 
     let aid2 = agent_id.clone();
+    let scroll_id_scroll = scroll_id.clone();
     let onscroll = move |_evt: Event<ScrollData>| {
         // Check scroll position
         let window = web_sys::window().unwrap();
         let document = window.document().unwrap();
-        if let Some(el) = document.get_element_by_id("history-scroll-container") {
+        if let Some(el) = document.get_element_by_id(&scroll_id_scroll) {
             let scroll_top = el.scroll_top();
             let client_height = el.client_height();
             let scroll_height = el.scroll_height();
@@ -156,6 +160,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             is_at_bottom.set(at_bottom);
             if scroll_top < 40 && !all_loaded() && !loading() {
                 let id = aid2.clone();
+                let sid = scroll_id_scroll.clone();
                 loading.set(true);
                 wasm_bindgen_futures::spawn_local(async move {
                     let current_offset = offset();
@@ -164,7 +169,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                         let window = web_sys::window().unwrap();
                         let document = window.document().unwrap();
                         document
-                            .get_element_by_id("history-scroll-container")
+                            .get_element_by_id(&sid)
                             .map(|el| el.scroll_height())
                             .unwrap_or(0)
                     };
@@ -185,7 +190,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                             gloo_timers::future::TimeoutFuture::new(30).await;
                             let window = web_sys::window().unwrap();
                             let document = window.document().unwrap();
-                            if let Some(el) = document.get_element_by_id("history-scroll-container") {
+                            if let Some(el) = document.get_element_by_id(&sid) {
                                 let new_height = el.scroll_height();
                                 el.set_scroll_top(new_height - old_height);
                             }
@@ -208,7 +213,7 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     rsx! {
         div {
-            id: "history-scroll-container",
+            id: "{scroll_id}",
             class: "h-full overflow-y-auto p-2",
             onscroll: onscroll,
 

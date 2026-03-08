@@ -22,35 +22,43 @@ const MIN_HEIGHT: f64 = 200.0;
 const DEFAULT_WIDTH: f64 = 320.0;
 const DEFAULT_HEIGHT: f64 = 400.0;
 
-/// Agent card overlay, positioned relative to the selected node.
+/// Agent card overlay, positioned relative to the given agent node.
 #[component]
-pub fn AgentCard() -> Element {
-    let ui = use_context::<Signal<UiState>>();
+pub fn AgentCard(agent_id: String) -> Element {
+    let mut ui = use_context::<Signal<UiState>>();
     let graph = use_context::<Signal<GraphState>>();
 
-    let selected_id = match ui.read().selected_node.clone() {
-        Some(id) => id,
-        None => return rsx! {},
-    };
-
     // Don't show card for user node
-    if selected_id == "user" {
+    if agent_id == "user" {
         return rsx! {};
     }
 
-    let node = match graph.read().nodes.get(&selected_id).cloned() {
+    let node = match graph.read().nodes.get(&agent_id).cloned() {
         Some(n) => n,
         None => return rsx! {},
     };
 
-    // Convert world coords to screen coords for positioning
-    let camera = &ui.read().camera;
-    let (sx, sy) = camera.world_to_screen(node.x, node.y);
+    let ui_r = ui.read();
+    let is_pinned = ui_r.pinned_cards.contains(&agent_id);
+    let z_index = ui_r.card_z_indices.get(&agent_id).copied().unwrap_or(0);
+    let (sx, sy) = ui_r.camera.world_to_screen(node.x, node.y);
+    // Pinned cards use stored screen position; unpinned track their node
+    let (card_left, card_top) = if let Some(&(px, py)) = ui_r.card_positions.get(&agent_id) {
+        (px, py)
+    } else {
+        (sx + 30.0, sy - 100.0)
+    };
+    drop(ui_r);
 
     // Card dimensions
     let mut card_width = use_signal(|| DEFAULT_WIDTH);
     let mut card_height = use_signal(|| DEFAULT_HEIGHT);
     let mut resizing = use_signal(|| false);
+
+    // Card dragging (pinned cards only)
+    let mut dragging_card = use_signal(|| false);
+    // (mouse_start_x, mouse_start_y, card_start_x, card_start_y)
+    let mut drag_start = use_signal(|| None::<(f64, f64, f64, f64)>);
 
     // Tab state: "history" or "inbox"
     let mut active_tab = use_signal(|| "history");
@@ -61,8 +69,8 @@ pub fn AgentCard() -> Element {
     let mut inbox_loaded = use_signal(|| false);
     let mut inbox_stream = use_context::<Signal<InboxStreamState>>();
 
-    if *current_agent.read() != selected_id {
-        current_agent.set(selected_id.clone());
+    if *current_agent.read() != agent_id {
+        current_agent.set(agent_id.clone());
         active_tab.set("history");
         inbox_messages.set(Vec::new());
         inbox_loaded.set(false);
@@ -89,7 +97,7 @@ pub fn AgentCard() -> Element {
     });
 
     // Drain SSE inbox buffer: new messages + processed markers
-    let aid_inbox = selected_id.clone();
+    let aid_inbox = agent_id.clone();
     use_effect(move || {
         let buf_new = inbox_stream.read().new_messages.clone();
         let buf_proc = inbox_stream.read().processed_ids.clone();
@@ -159,35 +167,67 @@ pub fn AgentCard() -> Element {
     let w = card_width();
     let h = card_height();
 
-    // Window-level mousemove/mouseup for resize dragging
-    let mousemove_fn: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
-    let mouseup_fn: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+    // Unique DOM ID for this card's container (needed for resize)
+    let card_container_id = format!("agent-card-{}", agent_id);
+    let card_container_id_resize = card_container_id.clone();
 
+    // Persist Rc refs across renders (use_hook runs once, returns same value each render)
+    let (listener_fns,) = use_hook(|| {
+        let mm: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+        let mu: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+        ((mm, mu),)
+    });
+    let (mousemove_fn, mouseup_fn) = listener_fns;
     let mm_fn = mousemove_fn.clone();
     let mu_fn = mouseup_fn.clone();
+    let mm_fn_drop = mousemove_fn.clone();
+    let mu_fn_drop = mouseup_fn.clone();
 
+    // Window-level mousemove/mouseup for resize + card dragging
     use_effect(move || {
         let window = web_sys::window().unwrap();
 
+        // Remove old listeners if effect re-runs (defensive)
+        if let Some(old) = mm_fn.borrow().as_ref() {
+            let _ = window.remove_event_listener_with_callback("mousemove", old);
+        }
+        if let Some(old) = mu_fn.borrow().as_ref() {
+            let _ = window.remove_event_listener_with_callback("mouseup", old);
+        }
+
+        let container_id = card_container_id_resize.clone();
+
         let on_mousemove = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |evt: web_sys::MouseEvent| {
-            if !resizing() {
-                return;
-            }
-            let window = web_sys::window().unwrap();
-            let document = window.document().unwrap();
-            if let Some(el) = document.get_element_by_id("agent-card-container") {
-                let rect = el.get_bounding_client_rect();
-                let new_w = (evt.client_x() as f64 - rect.left()).max(MIN_WIDTH);
-                let new_h = (evt.client_y() as f64 - rect.top()).max(MIN_HEIGHT);
-                card_width.set(new_w);
-                card_height.set(new_h);
+            if resizing() {
+                let window = web_sys::window().unwrap();
+                let document = window.document().unwrap();
+                if let Some(el) = document.get_element_by_id(&container_id) {
+                    let rect = el.get_bounding_client_rect();
+                    let new_w = (evt.client_x() as f64 - rect.left()).max(MIN_WIDTH);
+                    let new_h = (evt.client_y() as f64 - rect.top()).max(MIN_HEIGHT);
+                    card_width.set(new_w);
+                    card_height.set(new_h);
+                }
+            } else if dragging_card() {
+                if let Some((mx0, my0, cx0, cy0)) = drag_start() {
+                    let dx = evt.client_x() as f64 - mx0;
+                    let dy = evt.client_y() as f64 - my0;
+                    ui.write().card_positions.insert(
+                        current_agent.read().clone(),
+                        (cx0 + dx, cy0 + dy),
+                    );
+                }
             }
         });
 
         let mut resizing_up = resizing;
+        let mut dragging_up = dragging_card;
         let on_mouseup = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |_: web_sys::MouseEvent| {
             if resizing_up() {
                 resizing_up.set(false);
+            }
+            if dragging_up() {
+                dragging_up.set(false);
             }
         });
 
@@ -211,22 +251,62 @@ pub fn AgentCard() -> Element {
     // Remove listeners on unmount
     use_drop(move || {
         if let Some(window) = web_sys::window() {
-            if let Some(f) = mousemove_fn.borrow().as_ref() {
+            if let Some(f) = mm_fn_drop.borrow().as_ref() {
                 let _ = window.remove_event_listener_with_callback("mousemove", f);
             }
-            if let Some(f) = mouseup_fn.borrow().as_ref() {
+            if let Some(f) = mu_fn_drop.borrow().as_ref() {
                 let _ = window.remove_event_listener_with_callback("mouseup", f);
             }
         }
     });
 
+    // Pin toggle handler
+    let pin_agent_id = agent_id.clone();
+    let on_pin_toggle = move |_| {
+        let mut ui_w = ui.write();
+        if ui_w.pinned_cards.contains(&pin_agent_id) {
+            // Unpin → remove stored position, becomes the active unpinned card
+            ui_w.pinned_cards.remove(&pin_agent_id);
+            ui_w.card_positions.remove(&pin_agent_id);
+            ui_w.selected_node = Some(pin_agent_id.clone());
+        } else {
+            // Pin → capture current screen position, detach from node
+            if let Some(node) = graph.read().nodes.get(&pin_agent_id) {
+                let (sx, sy) = ui_w.camera.world_to_screen(node.x, node.y);
+                ui_w.card_positions.insert(pin_agent_id.clone(), (sx + 30.0, sy - 100.0));
+            }
+            ui_w.pinned_cards.insert(pin_agent_id.clone());
+            if ui_w.selected_node.as_deref() == Some(pin_agent_id.as_str()) {
+                ui_w.selected_node = None;
+            }
+        }
+    };
+
+    // Drag start handler — called from header mousedown
+    let drag_agent_id = agent_id.clone();
+    let on_drag_start = move |coords: (f64, f64)| {
+        let ui_r = ui.read();
+        if let Some(&(cx, cy)) = ui_r.card_positions.get(&drag_agent_id) {
+            drop(ui_r);
+            drag_start.set(Some((coords.0, coords.1, cx, cy)));
+            dragging_card.set(true);
+        }
+    };
+
+    let focus_agent_id = agent_id.clone();
     rsx! {
         div {
             class: "agent-card",
-            style: "left: {sx + 30.0}px; top: {sy - 100.0}px;",
-            onmousedown: move |evt| evt.stop_propagation(),
+            style: "left: {card_left}px; top: {card_top}px; z-index: {z_index};",
+            onmousedown: move |evt| {
+                evt.stop_propagation();
+                let mut ui_w = ui.write();
+                let z = ui_w.next_z_index;
+                ui_w.card_z_indices.insert(focus_agent_id.clone(), z);
+                ui_w.next_z_index = z + 1;
+            },
             div {
-                id: "agent-card-container",
+                id: "{card_container_id}",
                 class: "bg-gray-900 border border-gray-700 rounded-lg shadow-2xl overflow-hidden flex flex-col relative",
                 style: "width: {w}px; height: {h}px;",
                 CardHeader {
@@ -234,8 +314,11 @@ pub fn AgentCard() -> Element {
                     role: node.role.clone().unwrap_or_default(),
                     status: status,
                     workstream: node.workstream.clone(),
-                    agent_id: selected_id.clone(),
+                    agent_id: agent_id.clone(),
                     compacting: node.compacting,
+                    pinned: is_pinned,
+                    on_pin_toggle: on_pin_toggle,
+                    on_drag_start: on_drag_start,
                 }
                 // Tab bar
                 div {
@@ -256,18 +339,18 @@ pub fn AgentCard() -> Element {
                     class: "flex-1 overflow-hidden",
                     if history_active {
                         HistoryView {
-                            agent_id: selected_id.clone(),
+                            agent_id: agent_id.clone(),
                         }
                     }
                     if inbox_active {
                         MessageList {
                             messages: messages,
-                            agent_id: selected_id.clone(),
+                            agent_id: agent_id.clone(),
                         }
                     }
                 }
                 MessageInput {
-                    agent_id: selected_id.clone(),
+                    agent_id: agent_id.clone(),
                 }
                 // Resize handle
                 div {

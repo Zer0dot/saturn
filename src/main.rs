@@ -119,7 +119,22 @@ fn App() -> Element {
             Toolbar {}
             Canvas {}
             StatusBar {}
-            AgentCard {}
+            {
+                let pinned = ui.read().pinned_cards.clone();
+                let selected = ui.read().selected_node.clone();
+                let mut visible: Vec<String> = pinned.into_iter().collect();
+                visible.sort();
+                if let Some(ref id) = selected {
+                    if !visible.contains(id) {
+                        visible.push(id.clone());
+                    }
+                }
+                rsx! {
+                    for id in visible {
+                        AgentCard { key: "{id}", agent_id: id }
+                    }
+                }
+            }
             if dev_panel_open {
                 DevPanel {}
             }

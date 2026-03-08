@@ -96,7 +96,9 @@ pub fn NodeCircle(
                     drop(ui_r);
                     if dist < 5.0 {
                         let mut ui_w = ui.write();
-                        if ui_w.selected_node.as_deref() == Some(node_id_click.as_str()) {
+                        if ui_w.pinned_cards.contains(&node_id_click) {
+                            // Already pinned and visible — no-op
+                        } else if ui_w.selected_node.as_deref() == Some(node_id_click.as_str()) {
                             ui_w.selected_node = None;
                         } else {
                             ui_w.selected_node = Some(node_id_click.clone());

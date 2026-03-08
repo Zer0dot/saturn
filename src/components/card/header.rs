@@ -12,6 +12,9 @@ pub fn CardHeader(
     workstream: Option<String>,
     agent_id: String,
     compacting: bool,
+    pinned: bool,
+    on_pin_toggle: EventHandler,
+    on_drag_start: EventHandler<(f64, f64)>,
 ) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
@@ -26,9 +29,17 @@ pub fn CardHeader(
 
     let terminate_id = agent_id.clone();
 
+    let cursor = if pinned { "cursor-move" } else { "" };
+
     rsx! {
         div {
-            class: "p-3 border-b border-gray-700",
+            class: "p-3 border-b border-gray-700 {cursor}",
+            onmousedown: move |evt| {
+                if pinned {
+                    let coords = evt.page_coordinates();
+                    on_drag_start.call((coords.x, coords.y));
+                }
+            },
             div {
                 class: "flex items-center justify-between mb-1",
                 h3 {
@@ -48,6 +59,17 @@ pub fn CardHeader(
                             class: "text-xs px-1.5 py-0.5 rounded bg-amber-600 text-white",
                             "compacting..."
                         }
+                    }
+                    // Pin toggle
+                    button {
+                        class: if pinned {
+                            "text-xs px-1.5 py-0.5 rounded bg-blue-600 text-white"
+                        } else {
+                            "text-xs px-1.5 py-0.5 rounded bg-gray-700 text-gray-400 hover:bg-gray-600 hover:text-white transition-colors"
+                        },
+                        onmousedown: |evt| evt.stop_propagation(),
+                        onclick: move |_| on_pin_toggle.call(()),
+                        if pinned { "Unpin" } else { "Pin" }
                     }
                 }
             }
@@ -74,6 +96,7 @@ pub fn CardHeader(
                             span { class: "text-xs text-red-400", "Terminate?" }
                             button {
                                 class: "text-xs px-1.5 py-0.5 bg-red-600 hover:bg-red-500 text-white rounded",
+                                onmousedown: |evt| evt.stop_propagation(),
                                 onclick: move |_| {
                                     let id = terminate_id.clone();
                                     wasm_bindgen_futures::spawn_local(async move {
@@ -83,7 +106,12 @@ pub fn CardHeader(
                                                 node.status = AgentStatus::Terminated;
                                             }
                                             drop(g);
-                                            ui.write().selected_node = None;
+                                            let mut ui_w = ui.write();
+                                            ui_w.pinned_cards.remove(&id);
+                                            ui_w.card_positions.remove(&id);
+                                            if ui_w.selected_node.as_deref() == Some(id.as_str()) {
+                                                ui_w.selected_node = None;
+                                            }
                                         }
                                     });
                                 },
@@ -91,6 +119,7 @@ pub fn CardHeader(
                             }
                             button {
                                 class: "text-xs px-1.5 py-0.5 bg-gray-600 hover:bg-gray-500 text-white rounded",
+                                onmousedown: |evt| evt.stop_propagation(),
                                 onclick: move |_| confirming_terminate.set(false),
                                 "No"
                             }
@@ -98,6 +127,7 @@ pub fn CardHeader(
                     } else {
                         button {
                             class: "text-xs px-1.5 py-0.5 bg-gray-700 hover:bg-red-700 text-gray-400 hover:text-white rounded transition-colors",
+                            onmousedown: |evt| evt.stop_propagation(),
                             onclick: move |_| confirming_terminate.set(true),
                             "Terminate"
                         }

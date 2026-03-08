@@ -395,6 +395,9 @@
   .animate-pulse {
     animation: var(--animate-pulse);
   }
+  .cursor-move {
+    cursor: move;
+  }
   .cursor-not-allowed {
     cursor: not-allowed;
   }

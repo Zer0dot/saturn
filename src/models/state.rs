@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{AgentNode, Camera, Edge, HistoryEntry, InboxMessage, WorkstreamInfo};
 
@@ -33,6 +33,10 @@ impl GraphState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub selected_node: Option<String>,
+    pub pinned_cards: HashSet<String>,
+    pub card_z_indices: HashMap<String, u32>,
+    pub card_positions: HashMap<String, (f64, f64)>,
+    pub next_z_index: u32,
     pub camera: Camera,
     pub dev_panel_open: bool,
     pub dragging_node: Option<String>,
@@ -48,6 +52,10 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             selected_node: None,
+            pinned_cards: HashSet::new(),
+            card_z_indices: HashMap::new(),
+            card_positions: HashMap::new(),
+            next_z_index: 1,
             // Start with camera centered so (0,0) world is in the middle of a typical viewport
             camera: Camera { x: 500.0, y: 350.0, zoom: 1.0 },
             dev_panel_open: false,
