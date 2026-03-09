@@ -6,6 +6,8 @@ use wasm_bindgen::prelude::*;
 use crate::models::{GraphState, ParticleState, SimState, UiState};
 use crate::sim;
 
+use crate::models::{PARTICLE_FRAME_HIGH, PARTICLE_FRAME_LOW};
+
 type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
 /// Invisible component that drives the force simulation via requestAnimationFrame.
@@ -46,10 +48,24 @@ pub fn SimLoop() -> Element {
             let raf_id_clone = raf_id.clone();
 
             *cb.borrow_mut() = Some(Closure::new(move || {
+                // Belt-and-suspenders for browsers that throttle rAF to ~1fps
+                // instead of fully suppressing it — skip stale work
+                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    if doc.hidden() {
+                        schedule_next_frame(&cb_clone, &raf_id_clone);
+                        return;
+                    }
+                }
+
                 // Tick particles regardless of sim running state
                 let has_particles = !particles.read().particles.is_empty();
                 if has_particles {
                     let mut p = particles.write();
+                    // Cap particles to prevent frame spikes after tab refocus
+                    let len = p.particles.len();
+                    if len > PARTICLE_FRAME_HIGH {
+                        p.particles.drain(..len - PARTICLE_FRAME_LOW);
+                    }
                     p.particles.retain_mut(|particle| particle.tick());
                 }
 

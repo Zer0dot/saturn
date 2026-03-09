@@ -39,8 +39,14 @@ fn App() -> Element {
 
     let dev_panel_open = ui.read().dev_panel_open;
 
-    // Bootstrap: try to fetch from AMS, fall back to mock data
+    // Bootstrap: connect SSE first so no events are lost during initial fetch,
+    // then populate state via REST.
     use_effect(move || {
+        // Subscribe to SSE immediately — handlers that update existing nodes
+        // no-op safely on missing nodes; agent.spawned inserts are idempotent
+        // (REST overwrites); edge/particle creation for absent nodes is harmless.
+        net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
+
         wasm_bindgen_futures::spawn_local(async move {
             match net::api::fetch_graph().await {
                 Ok(resp) => {
@@ -80,7 +86,6 @@ fn App() -> Element {
                 }
             }
             sim.write().running = true;
-            net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
         });
     });
 

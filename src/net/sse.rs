@@ -220,10 +220,14 @@ pub fn connect_sse(
             }
             drop(g);
 
-            // Spawn particle
-            particles.write().particles.push(
-                ActiveParticle::new(from, to, color)
-            );
+            // Spawn particle (cap buffer to prevent unbounded growth when tab is hidden)
+            let mut pw = particles.write();
+            pw.particles.push(ActiveParticle::new(from, to, color));
+            let len = pw.particles.len();
+            if len > crate::models::PARTICLE_CAP_HIGH {
+                pw.particles.drain(..len - crate::models::PARTICLE_CAP_LOW);
+            }
+            drop(pw);
 
             sim.write().running = true;
         }
