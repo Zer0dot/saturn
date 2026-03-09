@@ -11,25 +11,39 @@ use crate::net::api::BASE_URL;
 const BASE_DELAY_MS: u32 = 1_000;
 const MAX_BACKOFF_MS: u32 = 30_000;
 
+/// All context signals needed by SSE event handlers.
+#[derive(Clone, Copy)]
+pub struct SseSignals {
+    pub graph: Signal<GraphState>,
+    pub sim: Signal<SimState>,
+    pub conn: Signal<ConnectionState>,
+    pub workstreams: Signal<WorkstreamState>,
+    pub ui: Signal<UiState>,
+    pub particles: Signal<ParticleState>,
+    pub history_stream: Signal<HistoryStreamState>,
+    pub inbox_stream: Signal<InboxStreamState>,
+    pub streaming: Signal<StreamingState>,
+}
+
 /// Connect to the SSE event stream and dispatch events to state signals.
-#[allow(clippy::too_many_arguments)]
-pub fn connect_sse(
-    mut graph: Signal<GraphState>,
-    mut sim: Signal<SimState>,
-    mut conn: Signal<ConnectionState>,
-    mut workstreams: Signal<WorkstreamState>,
-    mut ui: Signal<UiState>,
-    mut particles: Signal<ParticleState>,
-    mut history_stream: Signal<HistoryStreamState>,
-    mut inbox_stream: Signal<InboxStreamState>,
-    mut streaming: Signal<StreamingState>,
-) {
+pub fn connect_sse(ctx: SseSignals) {
+    let SseSignals {
+        mut graph,
+        mut sim,
+        mut conn,
+        mut workstreams,
+        mut ui,
+        mut particles,
+        mut history_stream,
+        mut inbox_stream,
+        mut streaming,
+    } = ctx;
     let url = format!("{BASE_URL}/events");
     let es = match web_sys::EventSource::new(&url) {
         Ok(es) => es,
         Err(_) => {
             conn.write().sse_connected = false;
-            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
+            schedule_reconnect(ctx);
             return;
         }
     };
@@ -37,9 +51,8 @@ pub fn connect_sse(
     let es_rc = Rc::new(es);
 
     // On open — reset counters
-    let mut conn_open = conn;
     let on_open = Closure::<dyn FnMut()>::new(move || {
-        let mut c = conn_open.write();
+        let mut c = conn.write();
         c.sse_connected = true;
         c.reconnect_attempts = 0;
         c.reconnecting = false;
@@ -55,7 +68,7 @@ pub fn connect_sse(
         if ready_state == 2 {
             // CLOSED — browser gave up, we need to reconnect manually
             es_for_error.close();
-            schedule_reconnect(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
+            schedule_reconnect(ctx);
         }
     });
     es_rc.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -194,8 +207,8 @@ pub fn connect_sse(
             };
             let mut stream = inbox_stream.write();
             stream.new_messages.push((to.clone(), inbox_msg));
-            if stream.new_messages.len() > 200 {
-                stream.new_messages.drain(..100);
+            if stream.new_messages.len() > INBOX_BUFFER_HIGH {
+                stream.new_messages.drain(..INBOX_BUFFER_LOW);
             }
             drop(stream);
 
@@ -246,8 +259,8 @@ pub fn connect_sse(
 
             let mut stream = inbox_stream.write();
             stream.processed_ids.push((agent_id, id));
-            if stream.processed_ids.len() > 200 {
-                stream.processed_ids.drain(..100);
+            if stream.processed_ids.len() > INBOX_BUFFER_HIGH {
+                stream.processed_ids.drain(..INBOX_BUFFER_LOW);
             }
         }
         update_timestamp(&mut conn);
@@ -309,8 +322,8 @@ pub fn connect_sse(
             let mut stream = history_stream.write();
             stream.buffer.push((agent_id, entry));
             // Cap buffer when no card is draining it
-            if stream.buffer.len() > 100 {
-                stream.buffer.drain(..50);
+            if stream.buffer.len() > HISTORY_BUFFER_HIGH {
+                stream.buffer.drain(..HISTORY_BUFFER_LOW);
             }
         }
         update_timestamp(&mut conn);
@@ -387,18 +400,9 @@ fn register_event(
     closure.forget();
 }
 
-#[allow(clippy::too_many_arguments)]
-fn schedule_reconnect(
-    graph: Signal<GraphState>,
-    sim: Signal<SimState>,
-    mut conn: Signal<ConnectionState>,
-    workstreams: Signal<WorkstreamState>,
-    ui: Signal<UiState>,
-    particles: Signal<ParticleState>,
-    history_stream: Signal<HistoryStreamState>,
-    inbox_stream: Signal<InboxStreamState>,
-    streaming: Signal<StreamingState>,
-) {
+fn schedule_reconnect(ctx: SseSignals) {
+    // conn is Copy — same signal as ctx.conn, extracted for local use
+    let mut conn = ctx.conn;
     {
         let mut c = conn.write();
         if c.reconnecting {
@@ -430,7 +434,7 @@ fn schedule_reconnect(
         }
 
         conn.write().reconnecting = false;
-        connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
+        connect_sse(ctx);
     });
 }
 

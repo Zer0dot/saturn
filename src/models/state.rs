@@ -134,6 +134,15 @@ impl WorkstreamState {
     }
 }
 
+/// History buffer high watermark: drain when exceeded.
+pub const HISTORY_BUFFER_HIGH: usize = 100;
+/// History buffer low watermark: drain down to this many.
+pub const HISTORY_BUFFER_LOW: usize = 50;
+/// Inbox buffer high watermark: drain when exceeded.
+pub const INBOX_BUFFER_HIGH: usize = 200;
+/// Inbox buffer low watermark: drain down to this many.
+pub const INBOX_BUFFER_LOW: usize = 100;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryStreamState {
     pub buffer: Vec<(String, HistoryEntry)>,

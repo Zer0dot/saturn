@@ -45,7 +45,10 @@ fn App() -> Element {
         // Subscribe to SSE immediately — handlers that update existing nodes
         // no-op safely on missing nodes; agent.spawned inserts are idempotent
         // (REST overwrites); edge/particle creation for absent nodes is harmless.
-        net::sse::connect_sse(graph, sim, conn, workstreams, ui, particles, history_stream, inbox_stream, streaming);
+        net::sse::connect_sse(net::sse::SseSignals {
+            graph, sim, conn, workstreams, ui, particles,
+            history_stream, inbox_stream, streaming,
+        });
 
         wasm_bindgen_futures::spawn_local(async move {
             match net::api::fetch_graph().await {
@@ -65,6 +68,10 @@ fn App() -> Element {
                         let edge: Edge = e.into();
                         ((edge.from.clone(), edge.to.clone()), edge)
                     }).collect();
+                    // Wholesale replace — any SSE mutations (status, inbox counts) applied
+                    // during the fetch window are transiently lost but refreshed by the
+                    // next SSE event. A merge-based approach would preserve them but adds
+                    // complexity for a ~100-500ms window that self-heals.
                     *graph.write() = GraphState { nodes, edges };
 
                     // Fetch workstreams
