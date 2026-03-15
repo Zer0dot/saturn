@@ -13,12 +13,13 @@ pub fn workstream_color(workstream_id: &str) -> String {
 /// Color for a message type particle/badge.
 pub fn message_type_color(msg_type: &MessageType) -> &'static str {
     match msg_type {
-        MessageType::Standard => "#e2e8f0",
+        MessageType::Standard => "#0d9488",
         MessageType::UserPriority => "#f97316",
         MessageType::CallbackRequest => "#3b82f6",
         MessageType::CallbackResponse => "#22c55e",
         MessageType::CallbackFailed => "#ef4444",
         MessageType::WorkstreamInvite => "#a78bfa",
+        MessageType::System => "#475569",
     }
 }
 

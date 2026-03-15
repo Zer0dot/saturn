@@ -396,7 +396,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         let priority = is_priority();
         wasm_bindgen_futures::spawn_local(async move {
             if priority {
-                let _ = api::send_priority_message(&id, &payload, &attachments).await;
+                let _ = api::send_priority_message(&id, &payload, &attachments, None).await;
             } else {
                 let _ = api::send_message(&id, &payload, &attachments).await;
             }

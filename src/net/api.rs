@@ -49,6 +49,7 @@ impl From<GraphNodeData> for AgentNode {
             pinned: false,
             inbox_count: 0,
             compacting: false,
+            interrupted: false,
         }
     }
 }
@@ -148,12 +149,19 @@ pub async fn send_message(agent_id: &str, payload: &str, attachments: &[String])
     Ok(())
 }
 
-pub async fn send_priority_message(agent_id: &str, payload: &str, attachments: &[String]) -> Result<(), String> {
-    let body = if attachments.is_empty() {
-        serde_json::json!({ "payload": payload })
-    } else {
-        serde_json::json!({ "payload": payload, "attachments": attachments })
-    };
+pub async fn send_priority_message(
+    agent_id: &str,
+    payload: &str,
+    attachments: &[String],
+    callback_id: Option<&str>,
+) -> Result<(), String> {
+    let mut body = serde_json::json!({ "payload": payload });
+    if !attachments.is_empty() {
+        body["attachments"] = serde_json::json!(attachments);
+    }
+    if let Some(cid) = callback_id {
+        body["callback_id"] = serde_json::json!(cid);
+    }
     let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/priority"))
         .json(&body)
         .map_err(|e| format!("send_priority serialize failed: {e}"))?

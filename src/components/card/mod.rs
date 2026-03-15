@@ -294,6 +294,7 @@ pub fn AgentCard(agent_id: String) -> Element {
                     workstream: node.workstream.clone(),
                     agent_id: agent_id.clone(),
                     compacting: node.compacting,
+                    interrupted: node.interrupted,
                     pinned: is_pinned,
                     on_pin_toggle: on_pin_toggle,
                     on_drag_start: on_drag_start,

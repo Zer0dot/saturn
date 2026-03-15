@@ -42,6 +42,8 @@ pub enum SseEvent {
         created_at: i64,
         #[allow(dead_code)]
         workstream: Option<String>,
+        #[serde(default)]
+        attachments: Vec<String>,
     },
 
     #[serde(rename = "message_processed")]
@@ -109,5 +111,10 @@ pub enum SseEvent {
     #[serde(rename = "agent_stream_end")]
     AgentStreamEnd {
         agent_id: String,
+    },
+
+    #[serde(rename = "agent_interrupted")]
+    AgentInterrupted {
+        id: String,
     },
 }

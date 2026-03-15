@@ -16,6 +16,7 @@ pub fn NodeCircle(
     inbox_count: u32,
     selected: bool,
     compacting: bool,
+    interrupted: bool,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
@@ -51,30 +52,30 @@ pub fn NodeCircle(
         g {
             opacity: "{opacity}",
 
-            // Compaction ring (amber pulse, takes priority over executing glow)
-            if compacting {
-                circle {
-                    cx: "{x}",
-                    cy: "{y}",
-                    r: "{NODE_RADIUS + 4.0}",
-                    fill: "none",
-                    stroke: "#f59e0b",
-                    stroke_width: "2",
-                    stroke_dasharray: "{glow_circumference * 0.25},{glow_circumference * 0.75}",
-                    class: "compaction-ring",
-                    opacity: "0.7",
-                }
-            } else if is_executing {
-                circle {
-                    cx: "{x}",
-                    cy: "{y}",
-                    r: "{NODE_RADIUS + 4.0}",
-                    fill: "none",
-                    stroke: "#3b82f6",
-                    stroke_width: "2",
-                    stroke_dasharray: "{glow_circumference * 0.25},{glow_circumference * 0.75}",
-                    class: "glow-ring",
-                    opacity: "0.6",
+            // Status ring — always rendered to avoid Dioxus VDOM diffing
+            // issues with conditional SVG elements. Hidden via opacity when inactive.
+            {
+                let (ring_stroke, ring_opacity, ring_class) = if interrupted {
+                    ("#ef4444", "0.8", "compaction-ring")
+                } else if compacting {
+                    ("#f59e0b", "0.7", "compaction-ring")
+                } else if is_executing {
+                    ("#3b82f6", "0.6", "glow-ring")
+                } else {
+                    ("none", "0", "")
+                };
+                rsx! {
+                    circle {
+                        cx: "{x}",
+                        cy: "{y}",
+                        r: "{NODE_RADIUS + 4.0}",
+                        fill: "none",
+                        stroke: "{ring_stroke}",
+                        stroke_width: "2",
+                        stroke_dasharray: "{glow_circumference * 0.25},{glow_circumference * 0.75}",
+                        class: "{ring_class}",
+                        opacity: "{ring_opacity}",
+                    }
                 }
             }
 

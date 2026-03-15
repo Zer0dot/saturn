@@ -12,6 +12,7 @@ pub fn CardHeader(
     workstream: Option<String>,
     agent_id: String,
     compacting: bool,
+    interrupted: bool,
     pinned: bool,
     on_pin_toggle: EventHandler,
     on_drag_start: EventHandler<(f64, f64)>,
@@ -54,7 +55,12 @@ pub fn CardHeader(
                         style: "background-color: {status_col}; color: white;",
                         "{status_label}"
                     }
-                    if compacting {
+                    if interrupted {
+                        span {
+                            class: "text-xs px-1.5 py-0.5 rounded bg-red-600 text-white",
+                            "interrupted"
+                        }
+                    } else if compacting {
                         span {
                             class: "text-xs px-1.5 py-0.5 rounded bg-amber-600 text-white",
                             "compacting..."

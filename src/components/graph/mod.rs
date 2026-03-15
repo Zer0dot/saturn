@@ -74,6 +74,7 @@ pub fn GraphLayer() -> Element {
                 inbox_count: node.inbox_count,
                 selected: selected.as_deref() == Some(node.id.as_str()) || pinned.contains(&node.id),
                 compacting: node.compacting,
+                interrupted: node.interrupted,
             }
         }
     }

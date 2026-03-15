@@ -109,7 +109,7 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
   "id": "uuid",
   "from": "user | system | uuid",
   "to": "uuid",
-  "msg_type": "standard | callback_request | callback_response | callback_failed | user_priority | workstream_invite",
+  "msg_type": "standard | callback_request | callback_response | callback_failed | user_priority | workstream_invite | system",
   "payload": "string",
   "created_at": 1708700000,
   "workstream": "string | null",

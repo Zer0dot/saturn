@@ -115,6 +115,7 @@ All error responses use this shape:
 | `callback_failed` | System notification: responder terminated without responding |
 | `user_priority` | User message that bypasses workstream filtering and interrupts executing agents |
 | `workstream_invite` | Invitation to join a workstream |
+| `system` | System-generated message (e.g., dispatcher callback ping to remind an agent of pending obligations) |
 
 ### CallbackStatus
 
@@ -131,6 +132,7 @@ Messages are dequeued by the executor in this priority order (highest first):
 1. `user_priority` (bypasses workstream filter)
 2. `callback_response` (bypasses workstream filter)
 3. `callback_failed` (bypasses workstream filter)
-4. All other types matching the agent's current workstream
+4. `system` (bypasses workstream filter)
+5. All other types matching the agent's current workstream
 
 Within each priority level: FIFO by `created_at`.

@@ -1,5 +1,14 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+/// Deserialize a `Vec<T>` that may be `null` or absent in JSON.
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -10,6 +19,7 @@ pub enum MessageType {
     CallbackFailed,
     UserPriority,
     WorkstreamInvite,
+    System,
 }
 
 impl MessageType {
@@ -21,6 +31,7 @@ impl MessageType {
             Self::CallbackFailed => "callback_fail",
             Self::UserPriority => "priority",
             Self::WorkstreamInvite => "ws_invite",
+            Self::System => "system",
         }
     }
 
@@ -32,6 +43,7 @@ impl MessageType {
             "callback_failed" => Self::CallbackFailed,
             "user_priority" => Self::UserPriority,
             "workstream_invite" => Self::WorkstreamInvite,
+            "system" => Self::System,
             _ => Self::Standard,
         }
     }
@@ -45,6 +57,9 @@ pub struct InboxMessage {
     pub payload: String,
     pub processed: bool,
     pub created_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    pub attachments: Vec<String>,
+    pub callback_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -193,7 +193,7 @@ pub fn connect_sse(ctx: SseSignals) {
     });
 
     register_event(&es_rc, "message.sent", move |data: &str| {
-        if let Ok(SseEvent::MessageSent { id, from, to, msg_type, payload, created_at, workstream: _ }) =
+        if let Ok(SseEvent::MessageSent { id, from, to, msg_type, payload, created_at, workstream: _, attachments }) =
             serde_json::from_str::<SseEvent>(data)
         {
             // Push to inbox buffer for the target agent
@@ -204,6 +204,8 @@ pub fn connect_sse(ctx: SseSignals) {
                 payload,
                 processed: false,
                 created_at,
+                attachments,
+                callback_id: None,
             };
             let mut stream = inbox_stream.write();
             stream.new_messages.push((to.clone(), inbox_msg));
@@ -309,6 +311,12 @@ pub fn connect_sse(ctx: SseSignals) {
             };
             let mut g = graph.write();
             if let Some(node) = g.nodes.get_mut(&id) {
+                // Clear interrupted only when agent resumes work — the
+                // idle transition after interruption should keep the indicator
+                // visible until the agent picks up the priority message.
+                if new_status == AgentStatus::Executing {
+                    node.interrupted = false;
+                }
                 node.status = new_status;
             }
         }
@@ -355,6 +363,17 @@ pub fn connect_sse(ctx: SseSignals) {
         {
             if let Some(node) = graph.write().nodes.get_mut(&agent_id) {
                 node.compacting = false;
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "agent.interrupted", move |data: &str| {
+        if let Ok(SseEvent::AgentInterrupted { id }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            if let Some(node) = graph.write().nodes.get_mut(&id) {
+                node.interrupted = true;
             }
         }
         update_timestamp(&mut conn);
