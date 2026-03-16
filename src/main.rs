@@ -10,6 +10,7 @@ mod sim;
 use components::canvas::Canvas;
 use components::card::AgentCard;
 use components::shell::{DevPanel, StatusBar, Toolbar};
+use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, ConnectionState, Edge, EdgeKey, GraphState, HistoryStreamState,
@@ -119,17 +120,30 @@ fn App() -> Element {
                         let current = ui.read().dev_panel_open;
                         ui.write().dev_panel_open = !current;
                     }
+                    Key::Character(ref c) if c == "n" || c == "N" => {
+                        let current = ui.read().sidebar_open;
+                        ui.write().sidebar_open = !current;
+                    }
                     Key::Character(ref c) if c == "f" || c == "F" => {
                         fit_to_viewport(&graph, &mut ui);
                     }
                     Key::Escape => {
-                        ui.write().selected_node = None;
+                        let mut ui_w = ui.write();
+                        if ui_w.creating_node.is_some() {
+                            ui_w.creating_node = None;
+                        } else {
+                            ui_w.selected_node = None;
+                        }
                     }
                     _ => {}
                 }
             },
             Toolbar {}
-            Canvas {}
+            div {
+                class: "flex flex-1 min-h-0",
+                Sidebar {}
+                Canvas {}
+            }
             StatusBar {}
             {
                 let ui_r = ui.read();

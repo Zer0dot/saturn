@@ -46,6 +46,11 @@ pub struct UiState {
     pub last_mouse_y: f64,
     pub mouse_down_x: f64,
     pub mouse_down_y: f64,
+
+    // Sidebar + node creation
+    pub sidebar_open: bool,
+    pub creating_node: Option<&'static str>,
+    pub next_node_number: u32,
 }
 
 impl Default for UiState {
@@ -66,6 +71,9 @@ impl Default for UiState {
             last_mouse_y: 0.0,
             mouse_down_x: 0.0,
             mouse_down_y: 0.0,
+            sidebar_open: true,
+            creating_node: None,
+            next_node_number: 1,
         }
     }
 }

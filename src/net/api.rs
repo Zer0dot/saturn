@@ -255,6 +255,36 @@ pub async fn upload_file(file: &web_sys::File) -> Result<UploadFileResponse, Str
         .map_err(|e| format!("upload_file parse failed: {e}"))
 }
 
+/// Create a node via the nodes API. For agent type, AMS spawns an immortal agent.
+/// Returns the node ID (and agent_id if applicable).
+/// Endpoint doesn't exist yet — fails gracefully.
+pub async fn create_node(title: &str, node_type: &str) -> Result<CreateNodeResponse, String> {
+    let body = serde_json::json!({
+        "type": node_type,
+        "title": title,
+    });
+    let resp = Request::post(&format!("{BASE_URL}/nodes"))
+        .json(&body)
+        .map_err(|e| format!("create_node serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("create_node request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("create_node returned status {}", resp.status()));
+    }
+
+    resp.json::<CreateNodeResponse>()
+        .await
+        .map_err(|e| format!("create_node parse failed: {e}"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateNodeResponse {
+    pub id: String,
+    pub agent_id: Option<String>,
+}
+
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {
     let body = serde_json::json!({ "value": value });
     let resp = Request::put(&format!("{BASE_URL}/settings/system-prompt"))

@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::components::graph::GraphLayer;
-use crate::models::{GraphState, SimState, UiState};
+use crate::models::{AgentNode, GraphState, SimState, UiState};
 
 /// SVG canvas with pan/zoom. Full viewport between toolbar and status bar.
 #[component]
@@ -19,10 +19,10 @@ pub fn Canvas() -> Element {
             class: "flex-1 w-full bg-gray-950",
             style: "min-height: 0; cursor: {cur};",
 
-            // Pan: mousedown on empty space
+            // Pan: mousedown on empty space (skip if dragging node or creating new node)
             onmousedown: move |evt| {
                 let ui_read = ui.read();
-                if ui_read.dragging_node.is_none() {
+                if ui_read.dragging_node.is_none() && ui_read.creating_node.is_none() {
                     drop(ui_read);
                     let coords = evt.page_coordinates();
                     let mut ui_w = ui.write();
@@ -34,7 +34,7 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Mousemove: handle pan or node drag
+            // Mousemove: handle pan, node drag, or creation preview
             onmousemove: move |evt| {
                 let coords = evt.page_coordinates();
                 let mx = coords.x;
@@ -43,21 +43,30 @@ pub fn Canvas() -> Element {
                 let ui_read = ui.read();
                 let panning = ui_read.panning;
                 let dragging = ui_read.dragging_node.clone();
+                let creating = ui_read.creating_node.is_some();
                 let last_x = ui_read.last_mouse_x;
                 let last_y = ui_read.last_mouse_y;
                 let zoom = ui_read.camera.zoom;
                 drop(ui_read);
 
-                let dx = mx - last_x;
-                let dy = my - last_y;
-
-                if panning {
+                if creating {
+                    // Track cursor for ghost preview (element-relative coords
+                    // so screen_to_world works correctly with the camera transform)
+                    let el = evt.element_coordinates();
+                    let mut ui_w = ui.write();
+                    ui_w.last_mouse_x = el.x;
+                    ui_w.last_mouse_y = el.y;
+                } else if panning {
+                    let dx = mx - last_x;
+                    let dy = my - last_y;
                     let mut ui_w = ui.write();
                     ui_w.camera.x += dx;
                     ui_w.camera.y += dy;
                     ui_w.last_mouse_x = mx;
                     ui_w.last_mouse_y = my;
                 } else if let Some(node_id) = dragging {
+                    let dx = mx - last_x;
+                    let dy = my - last_y;
                     let world_dx = dx / zoom;
                     let world_dy = dy / zoom;
                     let mut graph_w = graph.write();
@@ -76,10 +85,47 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Mouseup: stop pan or drag
+            // Mouseup: stop pan, drag, or place new node
             onmouseup: move |evt| {
                 let mut ui_w = ui.write();
-                if ui_w.dragging_node.is_some() {
+
+                // Node creation from sidebar drag
+                if let Some(node_type_id) = ui_w.creating_node.take() {
+                    let el = evt.element_coordinates();
+                    let (wx, wy) = ui_w.camera.screen_to_world(el.x, el.y);
+                    let num = ui_w.next_node_number;
+                    ui_w.next_node_number += 1;
+                    drop(ui_w);
+
+                    let title = match node_type_id {
+                        "agent" => format!("Agent {num}"),
+                        other => format!("{other} {num}"),
+                    };
+                    let local_id = format!("local-{num}");
+
+                    let mut node = AgentNode::new(
+                        local_id.clone(),
+                        title.clone(),
+                        None,
+                        None,
+                    );
+                    node.x = wx;
+                    node.y = wy;
+                    node.pinned = true;
+
+                    graph.write().nodes.insert(local_id, node);
+                    sim.write().running = true;
+
+                    // Fire-and-forget node creation API call
+                    let node_type = node_type_id.to_string();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Err(e) = crate::net::api::create_node(&title, &node_type).await {
+                            web_sys::console::warn_1(
+                                &format!("[create_node] {e}").into(),
+                            );
+                        }
+                    });
+                } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
                     drop(ui_w);
                     let mut graph_w = graph.write();
@@ -106,6 +152,7 @@ pub fn Canvas() -> Element {
             onmouseleave: move |_| {
                 let mut ui_w = ui.write();
                 ui_w.panning = false;
+                ui_w.creating_node = None;
                 let drag_id = ui_w.dragging_node.take();
                 drop(ui_w);
                 if let Some(id) = drag_id {
@@ -152,7 +199,9 @@ pub fn Canvas() -> Element {
 }
 
 fn cursor(ui: &UiState) -> &'static str {
-    if ui.dragging_node.is_some() || ui.panning {
+    if ui.creating_node.is_some() {
+        "crosshair"
+    } else if ui.dragging_node.is_some() || ui.panning {
         "grabbing"
     } else {
         "grab"

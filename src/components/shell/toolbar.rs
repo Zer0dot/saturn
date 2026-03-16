@@ -1,12 +1,13 @@
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, WorkstreamState};
+use crate::models::{GraphState, UiState, WorkstreamState};
 use super::settings_modal::SettingsModal;
 
 #[component]
 pub fn Toolbar() -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let workstreams = use_context::<Signal<WorkstreamState>>();
+    let mut ui = use_context::<Signal<UiState>>();
 
     let mut show_settings = use_signal(|| false);
 
@@ -19,6 +20,23 @@ pub fn Toolbar() -> Element {
             class: "flex items-center justify-between px-4 py-2 bg-gray-900 border-b border-gray-700 text-sm text-gray-300 select-none",
             div {
                 class: "flex items-center gap-6",
+                // Sidebar toggle
+                button {
+                    class: "text-gray-400 hover:text-white p-1 rounded transition-colors",
+                    title: "Toggle nodes panel (N)",
+                    onclick: move |_| {
+                        let current = ui.read().sidebar_open;
+                        ui.write().sidebar_open = !current;
+                    },
+                    svg {
+                        class: "w-4 h-4",
+                        view_box: "0 0 20 20",
+                        fill: "currentColor",
+                        path {
+                            d: "M3 5a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM3 10a1 1 0 011-1h6a1 1 0 110 2H4a1 1 0 01-1-1zM3 15a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1z",
+                        }
+                    }
+                }
                 span {
                     class: "text-white font-bold text-base tracking-wide",
                     "AMS"
@@ -29,6 +47,7 @@ pub fn Toolbar() -> Element {
             }
             div {
                 class: "flex items-center gap-4 text-xs text-gray-500",
+                span { "N: nodes" }
                 span { "D: dev panel" }
                 span { "F: fit view" }
                 span { "Esc: close card" }
