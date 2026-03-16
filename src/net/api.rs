@@ -41,6 +41,7 @@ impl From<GraphNodeData> for AgentNode {
             status,
             workstream: data.workstream,
             parent_id: data.parent_id,
+            prompt_addendum: None,
             x: angle.cos() * radius,
             y: angle.sin() * radius,
             vx: 0.0,

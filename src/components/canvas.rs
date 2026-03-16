@@ -113,8 +113,9 @@ pub fn Canvas() -> Element {
                     node.y = wy;
                     node.pinned = true;
 
-                    graph.write().nodes.insert(local_id, node);
+                    graph.write().nodes.insert(local_id.clone(), node);
                     sim.write().running = true;
+                    ui.write().selected_node = Some(local_id);
 
                     // Fire-and-forget node creation API call
                     let node_type = node_type_id.to_string();

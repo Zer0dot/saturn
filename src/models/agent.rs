@@ -29,6 +29,9 @@ pub struct AgentNode {
     pub mass: f64,
     pub pinned: bool,
 
+    // Config
+    pub prompt_addendum: Option<String>,
+
     // UI
     pub inbox_count: u32,
     pub compacting: bool,
@@ -44,6 +47,7 @@ impl AgentNode {
             status: AgentStatus::default(),
             workstream: None,
             parent_id,
+            prompt_addendum: None,
             x: 0.0,
             y: 0.0,
             vx: 0.0,

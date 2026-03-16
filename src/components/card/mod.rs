@@ -1,3 +1,4 @@
+mod config;
 mod header;
 mod history;
 mod message_input;
@@ -13,6 +14,7 @@ use crate::helpers::dom;
 use crate::helpers::dom::ListenerHandle;
 use crate::models::{GraphState, InboxMessage, InboxStreamState, UiState};
 use crate::net::api;
+use config::ConfigView;
 use header::CardHeader;
 use history::HistoryView;
 use message_input::MessageInput;
@@ -26,7 +28,7 @@ const CARD_OFFSET_X: f64 = 30.0;
 const CARD_OFFSET_Y: f64 = -100.0;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { History, Inbox }
+enum Tab { Config, History, Inbox }
 
 /// Agent card overlay, positioned relative to the given agent node.
 #[component]
@@ -66,7 +68,9 @@ pub fn AgentCard(agent_id: String) -> Element {
     // (mouse_start_x, mouse_start_y, card_start_x, card_start_y)
     let mut drag_start = use_signal(|| None::<(f64, f64, f64, f64)>);
 
-    let mut active_tab = use_signal(|| Tab::History);
+    let is_local = agent_id.starts_with("local-");
+    let default_tab = if is_local { Tab::Config } else { Tab::History };
+    let mut active_tab = use_signal(move || default_tab);
 
     // Track current agent to detect switches (component is reused, not remounted)
     let mut current_agent = use_signal(String::new);
@@ -76,7 +80,7 @@ pub fn AgentCard(agent_id: String) -> Element {
 
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
-        active_tab.set(Tab::History);
+        active_tab.set(default_tab);
         inbox_messages.set(Vec::new());
         inbox_loaded.set(false);
     }
@@ -154,19 +158,17 @@ pub fn AgentCard(agent_id: String) -> Element {
 
     let status = node.status.clone();
 
-    let history_active = active_tab() == Tab::History;
-    let inbox_active = active_tab() == Tab::Inbox;
+    let current_tab = active_tab();
+    let config_active = current_tab == Tab::Config;
+    let history_active = current_tab == Tab::History;
+    let inbox_active = current_tab == Tab::Inbox;
 
-    let history_tab_class = if history_active {
-        "flex-1 py-1.5 text-xs font-medium text-center text-white border-b-2 border-blue-500"
-    } else {
-        "flex-1 py-1.5 text-xs font-medium text-center text-gray-400 hover:text-gray-200 border-b-2 border-transparent cursor-pointer"
-    };
-
-    let inbox_tab_class = if inbox_active {
-        "flex-1 py-1.5 text-xs font-medium text-center text-white border-b-2 border-blue-500"
-    } else {
-        "flex-1 py-1.5 text-xs font-medium text-center text-gray-400 hover:text-gray-200 border-b-2 border-transparent cursor-pointer"
+    let tab_class = |active: bool| -> &'static str {
+        if active {
+            "flex-1 py-1.5 text-xs font-medium text-center text-white border-b-2 border-blue-500"
+        } else {
+            "flex-1 py-1.5 text-xs font-medium text-center text-gray-400 hover:text-gray-200 border-b-2 border-transparent cursor-pointer"
+        }
     };
 
     let w = card_width();
@@ -303,12 +305,17 @@ pub fn AgentCard(agent_id: String) -> Element {
                 div {
                     class: "flex border-b border-gray-700 shrink-0",
                     button {
-                        class: "{history_tab_class}",
+                        class: tab_class(config_active),
+                        onclick: move |_| active_tab.set(Tab::Config),
+                        "Config"
+                    }
+                    button {
+                        class: tab_class(history_active),
                         onclick: move |_| active_tab.set(Tab::History),
                         "History"
                     }
                     button {
-                        class: "{inbox_tab_class}",
+                        class: tab_class(inbox_active),
                         onclick: move |_| active_tab.set(Tab::Inbox),
                         "Inbox"
                     }
@@ -316,6 +323,11 @@ pub fn AgentCard(agent_id: String) -> Element {
                 // Tab content — fills remaining space
                 div {
                     class: "flex-1 overflow-hidden",
+                    if config_active {
+                        ConfigView {
+                            agent_id: agent_id.clone(),
+                        }
+                    }
                     if history_active {
                         HistoryView {
                             agent_id: agent_id.clone(),
@@ -328,8 +340,10 @@ pub fn AgentCard(agent_id: String) -> Element {
                         }
                     }
                 }
-                MessageInput {
-                    agent_id: agent_id.clone(),
+                if !config_active {
+                    MessageInput {
+                        agent_id: agent_id.clone(),
+                    }
                 }
                 // Resize handle
                 div {
