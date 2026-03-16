@@ -8,6 +8,16 @@ pub fn apply_repulsion(nodes: &mut [&mut AgentNode], params: &SimParams) {
         for j in (i + 1)..len {
             let dx = nodes[j].x - nodes[i].x;
             let dy = nodes[j].y - nodes[i].y;
+
+            // Break symmetry for coincident nodes — deterministic nudge from indices
+            let (dx, dy) = if dx.abs() < 0.01 && dy.abs() < 0.01 {
+                let angle = (i.wrapping_mul(7).wrapping_add(j.wrapping_mul(13)) % 360) as f64
+                    * std::f64::consts::PI / 180.0;
+                (angle.cos() * 0.1, angle.sin() * 0.1)
+            } else {
+                (dx, dy)
+            };
+
             let dist_sq = dx * dx + dy * dy;
             let min_dist_sq = 100.0; // prevent division by tiny values
             let dist_sq = dist_sq.max(min_dist_sq);

@@ -200,9 +200,14 @@ fn fit_to_viewport(graph: &Signal<GraphState>, ui: &mut Signal<UiState>) {
     let graph_w = max_x - min_x;
     let graph_h = max_y - min_y;
 
-    // Assume viewport is roughly 1200x700 (will be correct enough for centering)
-    let vw = 1200.0_f64;
-    let vh = 700.0_f64;
+    let (vw, vh) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector("svg").ok().flatten())
+        .map(|el| {
+            let rect = el.get_bounding_client_rect();
+            (rect.width(), rect.height())
+        })
+        .unwrap_or((1200.0, 700.0));
 
     let zoom = (vw / graph_w).min(vh / graph_h).clamp(0.2, 3.0);
     let cx = (min_x + max_x) / 2.0;

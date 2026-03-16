@@ -10,6 +10,16 @@ pub enum AgentStatus {
     Terminated,
 }
 
+impl AgentStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Executing => "executing",
+            Self::Terminated => "terminated",
+        }
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentNode {

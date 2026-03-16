@@ -273,11 +273,18 @@ pub fn AgentCard(agent_id: String) -> Element {
         }
     };
 
+    // Disable pointer events on cards while dragging a node or creating from sidebar,
+    // so the SVG canvas continues receiving mousemove/mouseup uninterrupted.
+    let ui_r = ui.read();
+    let pass_through = ui_r.dragging_node.is_some() || ui_r.creating_node.is_some();
+    drop(ui_r);
+    let card_pointer = if pass_through { "none" } else { "auto" };
+
     let focus_agent_id = agent_id.clone();
     rsx! {
         div {
             class: "agent-card",
-            style: "left: {card_left}px; top: {card_top}px; z-index: {z_index};",
+            style: "left: {card_left}px; top: {card_top}px; z-index: {z_index}; pointer-events: {card_pointer};",
             onmousedown: move |evt| {
                 evt.stop_propagation();
                 let mut ui_w = ui.write();

@@ -42,7 +42,7 @@ pub fn NodeCircle(
     let tooltip = if is_user {
         "User (you)".to_string()
     } else {
-        format!("{title} | {status:?} | inbox: {inbox_count}")
+        format!("{title} | {} | inbox: {inbox_count}", status.label())
     };
 
     // Glow ring circumference for executing animation
