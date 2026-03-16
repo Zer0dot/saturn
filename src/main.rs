@@ -73,7 +73,7 @@ fn App() -> Element {
                     // during the fetch window are transiently lost but refreshed by the
                     // next SSE event. A merge-based approach would preserve them but adds
                     // complexity for a ~100-500ms window that self-heals.
-                    *graph.write() = GraphState { nodes, edges };
+                    *graph.write() = GraphState { nodes, edges, connections: Vec::new() };
 
                     // Fetch workstreams
                     if let Ok(ws_data) = net::api::fetch_workstreams().await {
@@ -129,7 +129,9 @@ fn App() -> Element {
                     }
                     Key::Escape => {
                         let mut ui_w = ui.write();
-                        if ui_w.creating_node.is_some() {
+                        if ui_w.connecting_from.is_some() {
+                            ui_w.connecting_from = None;
+                        } else if ui_w.creating_node.is_some() {
                             ui_w.creating_node = None;
                         } else {
                             ui_w.selected_node = None;
@@ -272,5 +274,5 @@ fn mock_graph() -> GraphState {
         .map(|e| ((e.from.clone(), e.to.clone()), e))
         .collect();
 
-    GraphState { nodes, edges }
+    GraphState { nodes, edges, connections: Vec::new() }
 }

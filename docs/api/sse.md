@@ -39,6 +39,11 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options | Agent is asking the user a question |
+| `effect.created` | id, node_type, title, config | Effect node created |
+| `effect.updated` | id, title?, config? | Effect node config or title changed |
+| `effect.deleted` | id | Effect node removed |
+| `agent.effect_connected` | agent_id, effect_node_id | Agent connected to effect (tool injected) |
+| `agent.effect_disconnected` | agent_id, effect_node_id | Agent disconnected from effect (tool removed) |
 
 ## Event Details
 
@@ -265,6 +270,66 @@ Signals the LLM stream has finished. An `agent.history_updated` event with the c
 An agent is asking the human user a question via the `ask_user` tool. Each question creates its own callback and emits its own event. The `options` array may be empty for free-form questions.
 
 To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) with `callback_id` set. This fulfills the callback and delivers the answer as a `callback_response` message. The agent continues working while waiting — it is not blocked.
+
+### effect.created
+
+```json
+{
+  "type": "effect_node_created",
+  "id": "uuid",
+  "node_type": "http",
+  "title": "Baymax speak",
+  "config": { "tool_name": "speak", "url": "http://localhost:8080/speak", "..." : "..." }
+}
+```
+
+### effect.updated
+
+```json
+{
+  "type": "effect_node_updated",
+  "id": "uuid",
+  "title": "New title",
+  "config": null
+}
+```
+
+Only changed fields are present; unchanged fields are `null`.
+
+### effect.deleted
+
+```json
+{
+  "type": "effect_node_deleted",
+  "id": "uuid"
+}
+```
+
+All agent connections to this effect are also removed.
+
+### agent.effect_connected
+
+```json
+{
+  "type": "agent_effect_connected",
+  "agent_id": "uuid",
+  "effect_node_id": "uuid"
+}
+```
+
+The effect's tool will be available to the agent starting on its next turn.
+
+### agent.effect_disconnected
+
+```json
+{
+  "type": "agent_effect_disconnected",
+  "agent_id": "uuid",
+  "effect_node_id": "uuid"
+}
+```
+
+The effect's tool will be removed from the agent's tool set on the next turn.
 
 ## Event Lifecycles
 

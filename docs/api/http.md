@@ -7,7 +7,9 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /agents | List agents with optional filters |
+| POST | /agents | Create a new agent |
 | GET | /agents/{id} | Get single agent |
+| PUT | /agents/{id} | Update agent fields |
 | POST | /agents/{id}/terminate | Terminate agent |
 
 ### GET /agents
@@ -22,11 +24,55 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 
 ---
 
+### POST /agents
+
+Create a new agent via the API. Agents created this way have no parent and default to immortal (never auto-terminate).
+
+**Request:**
+```json
+{
+  "title": "string",
+  "role": "string",                // optional
+  "idle_timeout_secs": 0,          // optional, default 0 (immortal)
+  "system_prompt": "string"        // optional, per-agent system prompt addendum
+}
+```
+
+**Response:** `Agent` (201)
+
+**Status:** 201, 500
+
+**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). The agent is immediately available for messages and effect connections.
+
+---
+
 ### GET /agents/{id}
 
 **Response:** `Agent`
 
 **Status:** 200, 404 (`not_found`), 500
+
+---
+
+### PUT /agents/{id}
+
+Update an agent's mutable fields. Partial update — only provided fields are changed.
+
+**Request:**
+```json
+{
+  "title": "string",               // optional
+  "role": "string",                // optional
+  "idle_timeout_secs": 0,          // optional
+  "system_prompt": "string"        // optional
+}
+```
+
+**Response:** `Agent`
+
+**Status:** 200, 404 (`not_found`), 409 (`agent_terminated`), 500
+
+**Behavior:** Rejects updates to terminated agents. The `system_prompt` field is appended to the agent's system prompt (after the global addendum) at the start of each turn.
 
 ---
 
@@ -345,6 +391,141 @@ Serve an uploaded file by filename. The filename is the UUID-based name assigned
 **Behavior:** Resolves the filename within the configured uploads directory. Path traversal attempts (e.g. `../secret.txt`) are rejected. MIME type is detected from the file extension.
 
 **Usage:** History entries and SSE events contain `[File: filename (mime/type)]` placeholders where binary content was stripped. Extract the filename from the placeholder to construct the URL: `GET /api/v1/files/{filename}`.
+
+---
+
+## Effects
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /effects | Create effect node |
+| GET | /effects | List all effect nodes |
+| GET | /effects/{id} | Get single effect node |
+| PUT | /effects/{id} | Update effect node |
+| DELETE | /effects/{id} | Delete effect node |
+| GET | /effects/{id}/agents | List agents connected to this effect |
+
+### POST /effects
+
+**Request:**
+```json
+{
+  "node_type": "http",
+  "title": "string",
+  "config": { }
+}
+```
+
+**Response:** `EffectNode` (201)
+
+**Status:** 201, 500
+
+**Behavior:** Creates an effect node with the given config. Emits `effect.created` SSE event. The node is inert until connected to an agent via `POST /agents/{id}/effects`.
+
+---
+
+### GET /effects
+
+**Response:** `EffectNode[]`
+
+**Status:** 200, 500
+
+---
+
+### GET /effects/{id}
+
+**Response:** `EffectNode`
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+### PUT /effects/{id}
+
+**Request:**
+```json
+{
+  "title": "string",    // optional
+  "config": { }          // optional
+}
+```
+
+**Response:** `EffectNode`
+
+**Status:** 200, 404 (`not_found`), 500
+
+**Behavior:** Partial update — only provided fields are changed. Emits `effect.updated` SSE event. Config changes take effect on the next agent turn (tool definitions are resolved at turn start).
+
+---
+
+### DELETE /effects/{id}
+
+**Response:**
+```json
+{
+  "deleted": true
+}
+```
+
+**Status:** 200, 404 (`not_found`), 500
+
+**Behavior:** Deletes the effect node and all agent connections to it. Emits `effect.deleted` SSE event.
+
+---
+
+### GET /effects/{id}/agents
+
+**Response:** `Agent[]` — agents connected to this effect node.
+
+**Status:** 200, 500
+
+---
+
+## Agent Effects (Connections)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /agents/{id}/effects | Connect agent to effect node |
+| GET | /agents/{id}/effects | List agent's connected effect nodes |
+| DELETE | /agents/{id}/effects/{effect_id} | Disconnect agent from effect |
+
+### POST /agents/{id}/effects
+
+**Request:**
+```json
+{
+  "effect_id": "string"
+}
+```
+
+**Response:** `AgentEffect` (201)
+
+**Status:** 201, 404 (`not_found`), 409 (`agent_terminated`), 400 (`tool_name_collision`), 500
+
+**Behavior:** Connects the agent to the effect node. The effect's tool is injected into the agent's tool set on the next turn. Validates that the effect's `tool_name` does not collide with a built-in tool. Emits `agent.effect_connected` SSE event.
+
+---
+
+### GET /agents/{id}/effects
+
+**Response:** `EffectNode[]` — effect nodes connected to this agent.
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+### DELETE /agents/{id}/effects/{effect_id}
+
+**Response:**
+```json
+{
+  "disconnected": true
+}
+```
+
+**Status:** 200, 404 (`not_found`), 500
+
+**Behavior:** Removes the connection. The tool is removed from the agent's tool set on the next turn. Emits `agent.effect_disconnected` SSE event.
 
 ---
 

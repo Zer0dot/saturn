@@ -47,13 +47,17 @@ All error responses use this shape:
   "status": "AgentStatus",
   "last_activity": "i64",
   "parent_id": "string | null",
+  "idle_timeout_secs": "i64 | null",
+  "system_prompt": "string | null",
   "created_at": "i64"
 }
 ```
 
 - `role`: optional tag for discovery via `search_agents` (e.g. `"root"`, `"researcher"`)
 - `workstream`: if set, agent only processes messages tagged with this workstream
-- `parent_id`: UUID of the agent that spawned this one; `null` for the root agent
+- `parent_id`: UUID of the agent that spawned this one; `null` for the root agent or API-created agents
+- `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
+- `system_prompt`: per-agent system prompt addendum appended after the global addendum. `null` = none
 
 ## Message
 
@@ -94,6 +98,46 @@ All error responses use this shape:
 - `to_agent`: the agent that must respond; `null` for user-facing callbacks (from `ask_user` tool)
 - Agents with pending obligations (`to_agent`) cannot be auto-terminated
 - Agents with pending `from_agent` callbacks (awaiting responses) cannot be auto-terminated
+
+## EffectNode
+
+```json
+{
+  "id": "string (UUID)",
+  "node_type": "string",
+  "title": "string",
+  "config": "object",
+  "created_at": "i64",
+  "updated_at": "i64"
+}
+```
+
+- `node_type`: the effect type — `"http"` for Phase 1. Future: `"schedule"`, `"timer"`, `"webhook"`
+- `config`: type-specific JSON configuration. For HTTP effects:
+  ```json
+  {
+    "tool_name": "speak",
+    "tool_description": "Send text to the robot's speech endpoint",
+    "url": "http://localhost:8080/speak",
+    "method": "POST",
+    "headers": { "Content-Type": "application/json" },
+    "payload_template": "{\"text\": \"{{message}}\"}"
+  }
+  ```
+  `tool_name` becomes the LLM-visible tool name when connected to an agent. `{{key}}` placeholders in `payload_template` become tool parameters.
+
+## AgentEffect
+
+```json
+{
+  "id": "string (UUID)",
+  "agent_id": "string",
+  "effect_node_id": "string",
+  "created_at": "i64"
+}
+```
+
+A connection granting an agent access to an effect node's tool. When connected, the effect's tool definition is injected into the agent's tool set at the start of each turn. Disconnecting removes the tool on the next turn.
 
 ## Enums
 

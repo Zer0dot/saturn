@@ -1,3 +1,4 @@
+pub(crate) mod connection;
 mod edge_line;
 mod node;
 mod particle;
@@ -8,9 +9,11 @@ pub use node::NodeCircle;
 pub use particle::ParticleLayer;
 pub use workstream_hull::WorkstreamHulls;
 
+use connection::{bezier_path, port_position, ConnectionLine};
+
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, UiState};
+use crate::models::{GraphState, NodeCategory, UiState};
 use node::NODE_RADIUS;
 
 /// Renders all graph elements: hulls, edges, particles, then nodes.
@@ -24,12 +27,14 @@ pub fn GraphLayer() -> Element {
     let selected = ui_read.selected_node.clone();
     let pinned = ui_read.pinned_cards.clone();
     let creating = ui_read.creating_node.is_some();
+    let connecting = ui_read.connecting_from.clone();
     let ghost_screen_x = ui_read.last_mouse_x;
     let ghost_screen_y = ui_read.last_mouse_y;
     let camera = ui_read.camera.clone();
     drop(ui_read);
 
     let edges: Vec<_> = graph_read.edges.values().cloned().collect();
+    let connections = graph_read.connections.clone();
     let nodes: Vec<_> = graph_read.nodes.values().cloned().collect();
 
     rsx! {
@@ -60,6 +65,70 @@ pub fn GraphLayer() -> Element {
                 to_id: edge.to.clone(),
                 message_count: edge.message_count,
                 pending_callback: edge.has_pending_callback(),
+            }
+        }
+
+        // User-drawn connections (bezier curves)
+        for conn in connections.iter() {
+            ConnectionLine {
+                key: "{conn.id}",
+                from_node: conn.from_node.clone(),
+                from_port: conn.from_port.to_string(),
+                to_node: conn.to_node.clone(),
+                to_port: conn.to_port.to_string(),
+            }
+        }
+
+        // Connection preview bezier (during drag)
+        {
+            let preview_path = connecting.as_ref().and_then(|(from_node_id, from_port_id)| {
+                let sn = graph_read.nodes.get(from_node_id)?;
+                let (px, py) = port_position(sn.x, sn.y, from_port_id);
+                let (cx, cy) = camera.screen_to_world(ghost_screen_x, ghost_screen_y);
+
+                // Snap to nearest valid target port within threshold
+                let snap_radius = 25.0; // world units
+                let from_kind = NodeCategory::Agent.ports().iter()
+                    .find(|p| p.id == *from_port_id)
+                    .map(|p| p.kind);
+                let (tx, ty) = if let Some(fk) = from_kind {
+                    let mut best: Option<(f64, f64, f64)> = None; // (dist, x, y)
+                    for node in graph_read.nodes.values() {
+                        if node.id == *from_node_id || node.is_user_node() {
+                            continue;
+                        }
+                        for port in NodeCategory::Agent.ports() {
+                            if fk.can_connect_either(port.kind) {
+                                let (qx, qy) = port_position(node.x, node.y, port.id);
+                                let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
+                                if dist < snap_radius
+                                    && (best.is_none() || dist < best.unwrap().0)
+                                {
+                                    best = Some((dist, qx, qy));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|(_, bx, by)| (bx, by)).unwrap_or((cx, cy))
+                } else {
+                    (cx, cy)
+                };
+
+                Some(bezier_path(px, py, tx, ty))
+            });
+            match preview_path {
+                Some(ref d) => rsx! {
+                    path {
+                        d: "{d}",
+                        fill: "none",
+                        stroke: "#3b82f6",
+                        stroke_width: "2",
+                        stroke_dasharray: "8,4",
+                        stroke_opacity: "0.5",
+                        pointer_events: "none",
+                    }
+                },
+                None => rsx! {},
             }
         }
 

@@ -5,10 +5,20 @@ use super::{AgentNode, Camera, Edge, HistoryEntry, InboxMessage, WorkstreamInfo}
 pub type EdgeKey = (String, String);
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Connection {
+    pub id: String,
+    pub from_node: String,
+    pub from_port: &'static str,
+    pub to_node: String,
+    pub to_port: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 #[derive(Default)]
 pub struct GraphState {
     pub nodes: HashMap<String, AgentNode>,
     pub edges: HashMap<EdgeKey, Edge>,
+    pub connections: Vec<Connection>,
 }
 
 
@@ -51,6 +61,9 @@ pub struct UiState {
     pub sidebar_open: bool,
     pub creating_node: Option<&'static str>,
     pub next_node_number: u32,
+
+    // Connection drawing
+    pub connecting_from: Option<(String, &'static str)>,
 }
 
 impl Default for UiState {
@@ -74,6 +87,7 @@ impl Default for UiState {
             sidebar_open: true,
             creating_node: None,
             next_node_number: 1,
+            connecting_from: None,
         }
     }
 }

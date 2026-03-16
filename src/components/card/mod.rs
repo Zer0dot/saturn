@@ -276,7 +276,7 @@ pub fn AgentCard(agent_id: String) -> Element {
     // Disable pointer events on cards while dragging a node or creating from sidebar,
     // so the SVG canvas continues receiving mousemove/mouseup uninterrupted.
     let ui_r = ui.read();
-    let pass_through = ui_r.dragging_node.is_some() || ui_r.creating_node.is_some();
+    let pass_through = ui_r.dragging_node.is_some() || ui_r.creating_node.is_some() || ui_r.connecting_from.is_some();
     drop(ui_r);
     let card_pointer = if pass_through { "none" } else { "auto" };
 
