@@ -55,6 +55,22 @@ impl From<GraphNodeData> for AgentNode {
     }
 }
 
+/// Fetch a single agent's full details (includes system_prompt).
+pub async fn fetch_agent(id: &str) -> Result<AgentResponse, String> {
+    let resp = Request::get(&format!("{BASE_URL}/agents/{id}"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_agent request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_agent returned status {}", resp.status()));
+    }
+
+    resp.json::<AgentResponse>()
+        .await
+        .map_err(|e| format!("fetch_agent parse failed: {e}"))
+}
+
 pub async fn fetch_graph() -> Result<GraphResponse, String> {
     let resp = Request::get(&format!("{BASE_URL}/graph"))
         .send()
@@ -256,34 +272,64 @@ pub async fn upload_file(file: &web_sys::File) -> Result<UploadFileResponse, Str
         .map_err(|e| format!("upload_file parse failed: {e}"))
 }
 
-/// Create a node via the nodes API. For agent type, AMS spawns an immortal agent.
-/// Returns the node ID (and agent_id if applicable).
-/// Endpoint doesn't exist yet — fails gracefully.
-pub async fn create_node(title: &str, node_type: &str) -> Result<CreateNodeResponse, String> {
-    let body = serde_json::json!({
-        "type": node_type,
-        "title": title,
-    });
-    let resp = Request::post(&format!("{BASE_URL}/nodes"))
+/// Create a new agent via POST /agents. Returns the server-assigned agent.
+pub async fn create_agent(title: &str, system_prompt: Option<&str>) -> Result<AgentResponse, String> {
+    let mut body = serde_json::json!({ "title": title });
+    if let Some(sp) = system_prompt {
+        body["system_prompt"] = serde_json::json!(sp);
+    }
+    let resp = Request::post(&format!("{BASE_URL}/agents"))
         .json(&body)
-        .map_err(|e| format!("create_node serialize failed: {e}"))?
+        .map_err(|e| format!("create_agent serialize failed: {e}"))?
         .send()
         .await
-        .map_err(|e| format!("create_node request failed: {e}"))?;
+        .map_err(|e| format!("create_agent request failed: {e}"))?;
 
     if !resp.ok() {
-        return Err(format!("create_node returned status {}", resp.status()));
+        return Err(format!("create_agent returned status {}", resp.status()));
     }
 
-    resp.json::<CreateNodeResponse>()
+    resp.json::<AgentResponse>()
         .await
-        .map_err(|e| format!("create_node parse failed: {e}"))
+        .map_err(|e| format!("create_agent parse failed: {e}"))
+}
+
+/// Update an existing agent via PUT /agents/{id}. Partial update.
+pub async fn update_agent(
+    id: &str,
+    title: Option<&str>,
+    system_prompt: Option<&str>,
+) -> Result<AgentResponse, String> {
+    let mut body = serde_json::json!({});
+    if let Some(t) = title {
+        body["title"] = serde_json::json!(t);
+    }
+    if let Some(sp) = system_prompt {
+        body["system_prompt"] = serde_json::json!(sp);
+    }
+    let resp = Request::put(&format!("{BASE_URL}/agents/{id}"))
+        .json(&body)
+        .map_err(|e| format!("update_agent serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("update_agent request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("update_agent returned status {}", resp.status()));
+    }
+
+    resp.json::<AgentResponse>()
+        .await
+        .map_err(|e| format!("update_agent parse failed: {e}"))
 }
 
 #[derive(Debug, Deserialize)]
-pub struct CreateNodeResponse {
+pub struct AgentResponse {
     pub id: String,
-    pub agent_id: Option<String>,
+    pub title: String,
+    #[allow(dead_code)]
+    pub status: String,
+    pub system_prompt: Option<String>,
 }
 
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {

@@ -184,16 +184,6 @@ pub fn Canvas() -> Element {
                     graph.write().nodes.insert(local_id.clone(), node);
                     sim.write().running = true;
                     ui.write().selected_node = Some(local_id);
-
-                    // Fire-and-forget node creation API call
-                    let node_type = node_type_id.to_string();
-                    wasm_bindgen_futures::spawn_local(async move {
-                        if let Err(e) = crate::net::api::create_node(&title, &node_type).await {
-                            web_sys::console::warn_1(
-                                &format!("[create_node] {e}").into(),
-                            );
-                        }
-                    });
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
                     drop(ui_w);

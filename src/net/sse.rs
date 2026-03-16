@@ -107,7 +107,9 @@ pub fn connect_sse(ctx: SseSignals) {
             if let Some(ref pid) = parent_id {
                 g.ensure_edge(pid.clone(), id.clone());
             }
-            g.nodes.insert(id, node);
+            // Skip insert if node already exists (e.g. placed from canvas before
+            // the SSE event arrived). Preserves user's position and state.
+            g.nodes.entry(id).or_insert(node);
             drop(g);
             sim.write().running = true;
         }
