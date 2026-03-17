@@ -20,19 +20,31 @@ pub fn port_position(node_x: f64, node_y: f64, port_id: &str) -> (f64, f64) {
 }
 
 /// Build an SVG cubic bezier path string between two points.
-pub fn bezier_path(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
+/// `out_to_in` indicates the control point direction: true = source pushes right,
+/// target pushes left (standard MessageOut→MessageIn). false = reversed.
+pub fn bezier_path(x1: f64, y1: f64, x2: f64, y2: f64, out_to_in: bool) -> String {
     let dx = (x2 - x1).abs();
     let offset = dx.mul_add(0.4, 0.0).max(50.0);
-    format!("M {x1},{y1} C {},{y1} {},{y2} {x2},{y2}", x1 + offset, x2 - offset)
+    let (c1x, c2x) = if out_to_in {
+        (x1 + offset, x2 - offset)
+    } else {
+        (x1 - offset, x2 + offset)
+    };
+    format!("M {x1},{y1} C {c1x},{y1} {c2x},{y2} {x2},{y2}")
 }
 
-/// Renders a bezier connection between two ports.
+/// Renders a bezier connection between two ports with an invisible hit path
+/// for hover detection and right-click deletion.
 #[component]
 pub fn ConnectionLine(
+    conn_id: String,
     from_node: String,
     from_port: String,
     to_node: String,
     to_port: String,
+    hovered: bool,
+    on_hover: EventHandler<bool>,
+    on_delete: EventHandler<String>,
 ) -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let g = graph.read();
@@ -49,15 +61,35 @@ pub fn ConnectionLine(
         _ => return rsx! {},
     };
 
-    let path = bezier_path(x1, y1, x2, y2);
+    let path = bezier_path(x1, y1, x2, y2, true);
+
+    let (stroke_w, opacity) = if hovered { ("3", "1.0") } else { ("2", "0.7") };
+    let delete_id = conn_id.clone();
 
     rsx! {
+        // Hit path — invisible, wide stroke for hover/click detection
+        path {
+            d: "{path}",
+            fill: "none",
+            stroke: "transparent",
+            stroke_width: "12",
+            pointer_events: "stroke",
+            cursor: "pointer",
+            onmouseenter: move |_| on_hover.call(true),
+            onmouseleave: move |_| on_hover.call(false),
+            oncontextmenu: move |evt| {
+                evt.prevent_default();
+                evt.stop_propagation();
+                on_delete.call(delete_id.clone());
+            },
+        }
+        // Visible path
         path {
             d: "{path}",
             fill: "none",
             stroke: "#3b82f6",
-            stroke_width: "2",
-            stroke_opacity: "0.7",
+            stroke_width: "{stroke_w}",
+            stroke_opacity: "{opacity}",
             pointer_events: "none",
         }
     }

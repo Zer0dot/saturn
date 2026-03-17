@@ -19,8 +19,9 @@ use node::NODE_RADIUS;
 /// Renders all graph elements: hulls, edges, particles, then nodes.
 #[component]
 pub fn GraphLayer() -> Element {
-    let graph = use_context::<Signal<GraphState>>();
+    let mut graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
+    let mut hovered_conn = use_signal(|| None::<String>);
 
     let graph_read = graph.read();
     let ui_read = ui.read();
@@ -70,12 +71,27 @@ pub fn GraphLayer() -> Element {
 
         // User-drawn connections (bezier curves)
         for conn in connections.iter() {
-            ConnectionLine {
-                key: "{conn.id}",
-                from_node: conn.from_node.clone(),
-                from_port: conn.from_port.to_string(),
-                to_node: conn.to_node.clone(),
-                to_port: conn.to_port.to_string(),
+            {
+                let is_hovered = hovered_conn() == Some(conn.id.clone());
+                let hover_id = conn.id.clone();
+                rsx! {
+                    ConnectionLine {
+                        key: "{conn.id}",
+                        conn_id: conn.id.clone(),
+                        from_node: conn.from_node.clone(),
+                        from_port: conn.from_port.to_string(),
+                        to_node: conn.to_node.clone(),
+                        to_port: conn.to_port.to_string(),
+                        hovered: is_hovered,
+                        on_hover: move |hovering: bool| {
+                            hovered_conn.set(if hovering { Some(hover_id.clone()) } else { None });
+                        },
+                        on_delete: move |id: String| {
+                            graph.write().connections.retain(|c| c.id != id);
+                            hovered_conn.set(None);
+                        },
+                    }
+                }
             }
         }
 
@@ -114,7 +130,11 @@ pub fn GraphLayer() -> Element {
                     (cx, cy)
                 };
 
-                Some(bezier_path(px, py, tx, ty))
+                // Control point direction depends on source port kind:
+                // MessageOut → extends right (out_to_in=true)
+                // MessageIn → extends left (out_to_in=false)
+                let out_to_in = from_kind == Some(crate::models::PortKind::MessageOut);
+                Some(bezier_path(px, py, tx, ty, out_to_in))
             });
             match preview_path {
                 Some(ref d) => rsx! {
