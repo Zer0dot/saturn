@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, UiState};
+use crate::models::{AgentStatus, GraphState, UiState};
 use crate::net::api;
 
 #[component]
@@ -13,6 +13,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     let mut error_msg = use_signal(|| None::<String>);
     let mut prompt_loaded = use_signal(|| false);
     let mut current_config_agent = use_signal(String::new);
+    let mut confirming_delete = use_signal(|| false);
 
     // Reset state on agent switch (component reuse)
     if *current_config_agent.read() != agent_id {
@@ -20,6 +21,7 @@ pub fn ConfigView(agent_id: String) -> Element {
         prompt_loaded.set(false);
         saved.set(false);
         error_msg.set(None);
+        confirming_delete.set(false);
     }
 
     // Lazy-fetch system_prompt for server-backed agents
@@ -47,8 +49,12 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (title, addendum) = match node {
-        Some(n) => (n.title.clone(), n.prompt_addendum.clone().unwrap_or_default()),
+    let (title, addendum, is_terminated) = match node {
+        Some(n) => (
+            n.title.clone(),
+            n.prompt_addendum.clone().unwrap_or_default(),
+            matches!(n.status, AgentStatus::Terminated),
+        ),
         None => return rsx! {},
     };
     drop(graph_r);
@@ -65,6 +71,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     let agent_for_title = agent_id.clone();
     let agent_for_addendum = agent_id.clone();
     let agent_for_save = agent_id.clone();
+    let agent_for_delete = agent_id.clone();
 
     rsx! {
         div {
@@ -129,12 +136,62 @@ pub fn ConfigView(agent_id: String) -> Element {
 
             // Actions
             div {
-                class: "flex justify-end pt-2",
+                class: "flex items-center justify-between pt-2",
+                // Delete button with inline confirm
+                if !is_terminated {
+                    if confirming_delete() {
+                        div {
+                            class: "flex items-center gap-1",
+                            span { class: "text-xs text-red-400", "Delete?" }
+                            button {
+                                class: "text-xs px-2 py-1 bg-red-600 hover:bg-red-500 text-white rounded transition-colors",
+                                onclick: move |_| {
+                                    let id = agent_for_delete.clone();
+                                    let is_local = id.starts_with("local-");
+                                    if is_local {
+                                        // Local node — just remove from graph
+                                        remove_node(&mut graph, &mut ui, &id);
+                                    } else {
+                                        // AMS agent — terminate then remove from canvas
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            match api::terminate_agent(&id).await {
+                                                Ok(()) => {
+                                                    remove_node(&mut graph, &mut ui, &id);
+                                                }
+                                                Err(e) => {
+                                                    web_sys::console::warn_1(
+                                                        &format!("[terminate_agent] {e}").into(),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                    confirming_delete.set(false);
+                                },
+                                "Confirm"
+                            }
+                            button {
+                                class: "text-xs px-2 py-1 bg-gray-600 hover:bg-gray-500 text-white rounded transition-colors",
+                                onclick: move |_| confirming_delete.set(false),
+                                "Cancel"
+                            }
+                        }
+                    } else {
+                        button {
+                            class: "text-xs px-2 py-1 bg-gray-700 hover:bg-red-700 text-gray-400 \
+                                    hover:text-white rounded transition-colors",
+                            onclick: move |_| confirming_delete.set(true),
+                            "Delete"
+                        }
+                    }
+                }
+
+                // Save button
                 button {
                     class: "px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-sm \
                             font-medium rounded-md transition-colors disabled:opacity-50 \
                             disabled:cursor-not-allowed",
-                    disabled: saving() || saved(),
+                    disabled: saving() || saved() || is_terminated,
                     onclick: move |_| {
                         let g = graph.read();
                         let (title, addendum) = match g.nodes.get(&agent_for_save) {
@@ -174,6 +231,26 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Remove a node from the graph and clean up all references.
+fn remove_node(
+    graph: &mut Signal<GraphState>,
+    ui: &mut Signal<UiState>,
+    node_id: &str,
+) {
+    let mut g = graph.write();
+    g.nodes.remove(node_id);
+    g.connections.retain(|c| c.from_node != node_id && c.to_node != node_id);
+    drop(g);
+
+    let mut ui_w = ui.write();
+    ui_w.pinned_cards.remove(node_id);
+    ui_w.card_positions.remove(node_id);
+    ui_w.card_z_indices.remove(node_id);
+    if ui_w.selected_node.as_deref() == Some(node_id) {
+        ui_w.selected_node = None;
     }
 }
 

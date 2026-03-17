@@ -500,9 +500,9 @@ Serve an uploaded file by filename. The filename is the UUID-based name assigned
 
 **Response:** `AgentEffect` (201)
 
-**Status:** 201, 404 (`not_found`), 409 (`agent_terminated`), 400 (`tool_name_collision`), 500
+**Status:** 201, 400 (`missing_tool_name`, `tool_name_collision`), 404 (`not_found`), 409 (`agent_terminated`), 500
 
-**Behavior:** Connects the agent to the effect node. The effect's tool is injected into the agent's tool set on the next turn. Validates that the effect's `tool_name` does not collide with a built-in tool. Emits `agent.effect_connected` SSE event.
+**Behavior:** Connects the agent to the effect node. The effect's tool is injected into the agent's tool set on the next turn. Validates that the effect config has a `tool_name` and that it doesn't collide with a built-in tool or an existing effect on the same agent. Emits `agent.effect_connected` SSE event.
 
 ---
 

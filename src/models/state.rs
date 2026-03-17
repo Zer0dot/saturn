@@ -110,7 +110,7 @@ pub struct SimParams {
 impl Default for SimParams {
     fn default() -> Self {
         Self {
-            repulsion_strength: 300.0,
+            repulsion_strength: 15.0,
             spring_stiffness: 0.05,
             spring_rest_length: 200.0,
             damping: 0.9,
