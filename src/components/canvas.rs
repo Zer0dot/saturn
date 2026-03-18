@@ -2,7 +2,8 @@ use dioxus::prelude::*;
 
 use crate::components::graph::GraphLayer;
 use crate::components::graph::connection::port_position;
-use crate::models::{AgentNode, Connection, GraphState, NodeCategory, PortKind, SimState, UiState};
+use crate::components::graph::effect_node::effect_port_position;
+use crate::models::{AgentNode, Connection, EffectNode, GraphState, NodeCategory, PortKind, SimState, UiState};
 
 /// SVG canvas with pan/zoom. Full viewport between toolbar and status bar.
 #[component]
@@ -84,6 +85,9 @@ pub fn Canvas() -> Element {
                         node.vx = 0.0;
                         node.vy = 0.0;
                         node.pinned = true;
+                    } else if let Some(effect) = graph_w.effects.get_mut(&node_id) {
+                        effect.x += world_dx;
+                        effect.y += world_dy;
                     }
                     drop(graph_w);
                     let mut ui_w = ui.write();
@@ -104,25 +108,37 @@ pub fn Canvas() -> Element {
                     drop(ui_w);
 
                     let snap_radius = 25.0;
-                    let from_kind = NodeCategory::Agent.ports().iter()
+                    // Find port kind across all categories
+                    let from_kind = [NodeCategory::Agent, NodeCategory::Effect].iter()
+                        .flat_map(|c| c.ports().iter())
                         .find(|p| p.id == from_port_id)
                         .map(|p| p.kind);
 
                     if let Some(fk) = from_kind {
                         let mut best: Option<(f64, String, &'static str)> = None;
                         let g = graph.read();
+                        // Check agent ports
                         for node in g.nodes.values() {
-                            if node.id == from_node || node.is_user_node() {
-                                continue;
-                            }
+                            if node.id == from_node || node.is_user_node() { continue; }
                             for port in NodeCategory::Agent.ports() {
                                 if fk.can_connect_either(port.kind) {
                                     let (px, py) = port_position(node.x, node.y, port.id);
                                     let dist = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
-                                    if dist < snap_radius
-                                        && (best.is_none() || dist < best.as_ref().unwrap().0)
-                                    {
+                                    if dist < snap_radius && (best.is_none() || dist < best.as_ref().unwrap().0) {
                                         best = Some((dist, node.id.clone(), port.id));
+                                    }
+                                }
+                            }
+                        }
+                        // Check effect ports
+                        for effect in g.effects.values() {
+                            if effect.id == from_node { continue; }
+                            for port in NodeCategory::Effect.ports() {
+                                if fk.can_connect_either(port.kind) {
+                                    let (px, py) = effect_port_position(effect.x, effect.y, port.id);
+                                    let dist = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
+                                    if dist < snap_radius && (best.is_none() || dist < best.as_ref().unwrap().0) {
+                                        best = Some((dist, effect.id.clone(), port.id));
                                     }
                                 }
                             }
@@ -130,9 +146,15 @@ pub fn Canvas() -> Element {
                         drop(g);
 
                         if let Some((_, target_node, target_port)) = best {
-                            // Normalize: MessageOut is always "from"
+                            // Normalize: output port is always "from"
                             let (cn_from_node, cn_from_port, cn_to_node, cn_to_port) =
-                                if fk == PortKind::MessageOut {
+                                if fk.can_connect_to(
+                                    [NodeCategory::Agent, NodeCategory::Effect].iter()
+                                        .flat_map(|c| c.ports().iter())
+                                        .find(|p| p.id == target_port)
+                                        .map(|p| p.kind)
+                                        .unwrap_or(PortKind::MessageIn)
+                                ) {
                                     (from_node, from_port_id, target_node, target_port)
                                 } else {
                                     (target_node, target_port, from_node, from_port_id)
@@ -144,13 +166,29 @@ pub fn Canvas() -> Element {
                             });
                             if !duplicate {
                                 let conn_id = format!("conn-{}", g.connections.len() + 1);
+                                let is_tool_conn = cn_from_port == "tool-out" && cn_to_port == "tool-in";
                                 g.connections.push(Connection {
-                                    id: conn_id,
-                                    from_node: cn_from_node,
+                                    id: conn_id.clone(),
+                                    from_node: cn_from_node.clone(),
                                     from_port: cn_from_port,
-                                    to_node: cn_to_node,
+                                    to_node: cn_to_node.clone(),
                                     to_port: cn_to_port,
                                 });
+                                drop(g);
+
+                                // Fire API call for agent→effect connections
+                                if is_tool_conn {
+                                    let agent_id = cn_from_node;
+                                    let effect_id = cn_to_node;
+                                    let cid = conn_id;
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Err(e) = crate::net::api::connect_effect(&agent_id, &effect_id).await {
+                                            web_sys::console::warn_1(&format!("[connect_effect] {e}").into());
+                                            // Rollback: remove the local connection
+                                            graph.write().connections.retain(|c| c.id != cid);
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -165,24 +203,28 @@ pub fn Canvas() -> Element {
                     ui_w.next_node_number += 1;
                     drop(ui_w);
 
-                    let title = match node_type_id {
-                        "agent" => format!("Agent {num}"),
-                        other => format!("{other} {num}"),
-                    };
                     let local_id = format!("local-{num}");
 
-                    let mut node = AgentNode::new(
-                        local_id.clone(),
-                        title.clone(),
-                        None,
-                        None,
-                    );
-                    node.x = wx;
-                    node.y = wy;
-                    node.pinned = true;
-
-                    graph.write().nodes.insert(local_id.clone(), node);
-                    sim.write().running = true;
+                    match node_type_id {
+                        "agent" => {
+                            let title = format!("Agent {num}");
+                            let mut node = AgentNode::new(
+                                local_id.clone(), title, None, None,
+                            );
+                            node.x = wx;
+                            node.y = wy;
+                            node.pinned = true;
+                            graph.write().nodes.insert(local_id.clone(), node);
+                            sim.write().running = true;
+                        }
+                        _ => {
+                            let title = format!("HTTP {num}");
+                            let mut effect = EffectNode::new(local_id.clone(), title);
+                            effect.x = wx;
+                            effect.y = wy;
+                            graph.write().effects.insert(local_id.clone(), effect);
+                        }
+                    }
                     ui.write().selected_node = Some(local_id);
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();

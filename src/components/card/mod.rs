@@ -1,4 +1,5 @@
 mod config;
+pub mod effect_card;
 mod header;
 mod history;
 mod message_input;

@@ -9,6 +9,7 @@ mod sim;
 
 use components::canvas::Canvas;
 use components::card::AgentCard;
+use components::card::effect_card::EffectCard;
 use components::shell::{DevPanel, StatusBar, Toolbar};
 use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
@@ -73,7 +74,30 @@ fn App() -> Element {
                     // during the fetch window are transiently lost but refreshed by the
                     // next SSE event. A merge-based approach would preserve them but adds
                     // complexity for a ~100-500ms window that self-heals.
-                    *graph.write() = GraphState { nodes, edges, connections: Vec::new() };
+                    // Fetch effects
+                    let mut effects = HashMap::new();
+                    if let Ok(effect_data) = net::api::fetch_effects().await {
+                        for ed in effect_data {
+                            let hash = ed.id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+                            let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
+                            let radius = 100.0 + (hash % 200) as f64;
+                            let mut effect = models::EffectNode::new(ed.id.clone(), ed.title);
+                            effect.node_type = ed.node_type;
+                            effect.config = models::HttpEffectConfig {
+                                tool_name: ed.config.get("tool_name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                                tool_description: ed.config.get("tool_description").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                                url: ed.config.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                                method: ed.config.get("method").and_then(|v| v.as_str()).unwrap_or("POST").to_string(),
+                                headers: ed.config.get("headers").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string()),
+                                payload_template: ed.config.get("payload_template").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                            };
+                            effect.x = angle.cos() * radius;
+                            effect.y = angle.sin() * radius;
+                            effects.insert(ed.id, effect);
+                        }
+                    }
+
+                    *graph.write() = GraphState { nodes, edges, connections: Vec::new(), effects };
 
                     // Fetch workstreams
                     if let Ok(ws_data) = net::api::fetch_workstreams().await {
@@ -160,9 +184,18 @@ fn App() -> Element {
                         visible.push(id);
                     }
                 }
-                rsx! {
-                    for id in visible {
-                        AgentCard { key: "{id}", agent_id: id }
+                {
+                    let g = graph.read();
+                    let effect_ids: std::collections::HashSet<String> = g.effects.keys().cloned().collect();
+                    drop(g);
+                    rsx! {
+                        for id in visible {
+                            if effect_ids.contains(&id) {
+                                EffectCard { key: "{id}", effect_id: id }
+                            } else {
+                                AgentCard { key: "{id}", agent_id: id }
+                            }
+                        }
                     }
                 }
             }
@@ -274,5 +307,5 @@ fn mock_graph() -> GraphState {
         .map(|e| ((e.from.clone(), e.to.clone()), e))
         .collect();
 
-    GraphState { nodes, edges, connections: Vec::new() }
+    GraphState { nodes, edges, connections: Vec::new(), effects: HashMap::new() }
 }

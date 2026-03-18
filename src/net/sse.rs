@@ -403,6 +403,102 @@ pub fn connect_sse(ctx: SseSignals) {
         }
         update_timestamp(&mut conn);
     });
+
+    // --- Effect events ---
+
+    register_event(&es_rc, "effect.created", move |data: &str| {
+        if let Ok(SseEvent::EffectCreated { id, node_type, title, config }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut g = graph.write();
+            g.effects.entry(id.clone()).or_insert_with(|| {
+                let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+                let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
+                let radius = 100.0 + (hash % 200) as f64;
+                let mut effect = EffectNode::new(id, title);
+                effect.node_type = node_type;
+                effect.config = config_from_json(&config);
+                effect.x = angle.cos() * radius;
+                effect.y = angle.sin() * radius;
+                effect
+            });
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "effect.updated", move |data: &str| {
+        if let Ok(SseEvent::EffectUpdated { id, title, config }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            if let Some(effect) = graph.write().effects.get_mut(&id) {
+                if let Some(t) = title {
+                    effect.title = t;
+                }
+                if let Some(c) = config {
+                    effect.config = config_from_json(&c);
+                }
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "effect.deleted", move |data: &str| {
+        if let Ok(SseEvent::EffectDeleted { id }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut g = graph.write();
+            g.effects.remove(&id);
+            g.connections.retain(|c| c.from_node != id && c.to_node != id);
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "agent.effect_connected", move |data: &str| {
+        if let Ok(SseEvent::AgentEffectConnected { agent_id, effect_node_id }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut g = graph.write();
+            let exists = g.connections.iter().any(|c| {
+                c.from_node == agent_id && c.from_port == "tool-out"
+                    && c.to_node == effect_node_id && c.to_port == "tool-in"
+            });
+            if !exists {
+                let conn_id = format!("conn-sse-{}", g.connections.len() + 1);
+                g.connections.push(Connection {
+                    id: conn_id,
+                    from_node: agent_id,
+                    from_port: "tool-out",
+                    to_node: effect_node_id,
+                    to_port: "tool-in",
+                });
+            }
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "agent.effect_disconnected", move |data: &str| {
+        if let Ok(SseEvent::AgentEffectDisconnected { agent_id, effect_node_id }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            graph.write().connections.retain(|c| {
+                !(c.from_node == agent_id && c.to_node == effect_node_id
+                    && c.from_port == "tool-out" && c.to_port == "tool-in")
+            });
+        }
+        update_timestamp(&mut conn);
+    });
+}
+
+/// Parse an effect config JSON value into HttpEffectConfig.
+fn config_from_json(value: &serde_json::Value) -> HttpEffectConfig {
+    HttpEffectConfig {
+        tool_name: value.get("tool_name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        tool_description: value.get("tool_description").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        url: value.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        method: value.get("method").and_then(|v| v.as_str()).unwrap_or("POST").to_string(),
+        headers: value.get("headers").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string()),
+        payload_template: value.get("payload_template").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+    }
 }
 
 fn register_event(

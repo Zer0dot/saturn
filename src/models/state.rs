@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{AgentNode, Camera, Edge, HistoryEntry, InboxMessage, WorkstreamInfo};
+use super::{AgentNode, Camera, Edge, EffectNode, HistoryEntry, InboxMessage, WorkstreamInfo};
 
 pub type EdgeKey = (String, String);
 
@@ -19,6 +19,7 @@ pub struct GraphState {
     pub nodes: HashMap<String, AgentNode>,
     pub edges: HashMap<EdgeKey, Edge>,
     pub connections: Vec<Connection>,
+    pub effects: HashMap<String, EffectNode>,
 }
 
 

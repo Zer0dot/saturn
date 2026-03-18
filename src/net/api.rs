@@ -332,6 +332,133 @@ pub struct AgentResponse {
     pub system_prompt: Option<String>,
 }
 
+/// Create a new effect node via POST /effects.
+/// Fetch all effect nodes.
+pub async fn fetch_effects() -> Result<Vec<EffectData>, String> {
+    let resp = Request::get(&format!("{BASE_URL}/effects"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_effects request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_effects returned status {}", resp.status()));
+    }
+
+    resp.json::<Vec<EffectData>>()
+        .await
+        .map_err(|e| format!("fetch_effects parse failed: {e}"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EffectData {
+    pub id: String,
+    pub title: String,
+    pub node_type: String,
+    pub config: serde_json::Value,
+}
+
+/// Connect an agent to an effect node (injects tool).
+pub async fn connect_effect(agent_id: &str, effect_id: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "effect_id": effect_id });
+    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/effects"))
+        .json(&body)
+        .map_err(|e| format!("connect_effect serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("connect_effect request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("connect_effect returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+/// Disconnect an agent from an effect node (removes tool).
+pub async fn disconnect_effect(agent_id: &str, effect_id: &str) -> Result<(), String> {
+    let resp = Request::delete(&format!("{BASE_URL}/agents/{agent_id}/effects/{effect_id}"))
+        .send()
+        .await
+        .map_err(|e| format!("disconnect_effect request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("disconnect_effect returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+pub async fn create_effect(
+    title: &str,
+    node_type: &str,
+    config: &serde_json::Value,
+) -> Result<EffectResponse, String> {
+    let body = serde_json::json!({
+        "title": title,
+        "node_type": node_type,
+        "config": config,
+    });
+    let resp = Request::post(&format!("{BASE_URL}/effects"))
+        .json(&body)
+        .map_err(|e| format!("create_effect serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("create_effect request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("create_effect returned status {}", resp.status()));
+    }
+
+    resp.json::<EffectResponse>()
+        .await
+        .map_err(|e| format!("create_effect parse failed: {e}"))
+}
+
+/// Update an existing effect node via PUT /effects/{id}.
+pub async fn update_effect(
+    id: &str,
+    title: Option<&str>,
+    config: Option<&serde_json::Value>,
+) -> Result<EffectResponse, String> {
+    let mut body = serde_json::json!({});
+    if let Some(t) = title {
+        body["title"] = serde_json::json!(t);
+    }
+    if let Some(c) = config {
+        body["config"] = c.clone();
+    }
+    let resp = Request::put(&format!("{BASE_URL}/effects/{id}"))
+        .json(&body)
+        .map_err(|e| format!("update_effect serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("update_effect request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("update_effect returned status {}", resp.status()));
+    }
+
+    resp.json::<EffectResponse>()
+        .await
+        .map_err(|e| format!("update_effect parse failed: {e}"))
+}
+
+/// Delete an effect node via DELETE /effects/{id}.
+pub async fn delete_effect(id: &str) -> Result<(), String> {
+    let resp = Request::delete(&format!("{BASE_URL}/effects/{id}"))
+        .send()
+        .await
+        .map_err(|e| format!("delete_effect request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("delete_effect returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EffectResponse {
+    pub id: String,
+}
+
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {
     let body = serde_json::json!({ "value": value });
     let resp = Request::put(&format!("{BASE_URL}/settings/system-prompt"))

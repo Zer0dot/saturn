@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::models::{NodeTypeEntry, UiState};
+use crate::models::{NodeCategory, NodeTypeEntry, UiState};
 
 #[component]
 pub fn SidebarNodeItem(entry: NodeTypeEntry) -> Element {
@@ -15,9 +15,17 @@ pub fn SidebarNodeItem(entry: NodeTypeEntry) -> Element {
                 evt.stop_propagation();
                 ui.write().creating_node = Some(entry.id);
             },
-            // Category-colored circle icon
-            div {
-                class: "w-5 h-5 rounded-full border-2 border-blue-400 bg-blue-400/20 flex-shrink-0",
+            // Category-colored icon
+            {
+                let (border, bg, shape) = match entry.category {
+                    NodeCategory::Agent => ("border-blue-400", "bg-blue-400/20", "rounded-full"),
+                    NodeCategory::Effect => ("border-purple-400", "bg-purple-400/20", "rounded"),
+                };
+                rsx! {
+                    div {
+                        class: "w-5 h-5 border-2 flex-shrink-0 {shape} {border} {bg}",
+                    }
+                }
             }
             div {
                 class: "flex flex-col min-w-0",

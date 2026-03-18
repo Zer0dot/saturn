@@ -1,6 +1,7 @@
 mod agent;
 mod camera;
 mod edge;
+mod effect;
 mod events;
 mod message;
 mod node_type;
@@ -11,6 +12,7 @@ mod workstream;
 pub use agent::*;
 pub use camera::*;
 pub use edge::*;
+pub use effect::*;
 pub use events::*;
 pub use message::*;
 pub use node_type::*;

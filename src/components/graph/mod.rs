@@ -1,5 +1,6 @@
 pub(crate) mod connection;
 mod edge_line;
+pub(crate) mod effect_node;
 mod node;
 mod particle;
 mod workstream_hull;
@@ -10,6 +11,7 @@ pub use particle::ParticleLayer;
 pub use workstream_hull::WorkstreamHulls;
 
 use connection::{bezier_path, port_position, ConnectionLine};
+use effect_node::{effect_port_position, EffectNodeRect};
 
 use dioxus::prelude::*;
 
@@ -27,7 +29,7 @@ pub fn GraphLayer() -> Element {
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
     let pinned = ui_read.pinned_cards.clone();
-    let creating = ui_read.creating_node.is_some();
+    let creating = ui_read.creating_node;
     let connecting = ui_read.connecting_from.clone();
     let ghost_screen_x = ui_read.last_mouse_x;
     let ghost_screen_y = ui_read.last_mouse_y;
@@ -37,6 +39,7 @@ pub fn GraphLayer() -> Element {
     let edges: Vec<_> = graph_read.edges.values().cloned().collect();
     let connections = graph_read.connections.clone();
     let nodes: Vec<_> = graph_read.nodes.values().cloned().collect();
+    let effects: Vec<_> = graph_read.effects.values().cloned().collect();
 
     rsx! {
         // Arrowhead marker definition
@@ -87,8 +90,21 @@ pub fn GraphLayer() -> Element {
                             hovered_conn.set(if hovering { Some(hover_id.clone()) } else { None });
                         },
                         on_delete: move |id: String| {
+                            // Check if this is an agent→effect connection before removing
+                            let tool_conn = graph.read().connections.iter()
+                                .find(|c| c.id == id && c.from_port == "tool-out" && c.to_port == "tool-in")
+                                .map(|c| (c.from_node.clone(), c.to_node.clone()));
+
                             graph.write().connections.retain(|c| c.id != id);
                             hovered_conn.set(None);
+
+                            if let Some((agent_id, effect_id)) = tool_conn {
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    if let Err(e) = crate::net::api::disconnect_effect(&agent_id, &effect_id).await {
+                                        web_sys::console::warn_1(&format!("[disconnect_effect] {e}").into());
+                                    }
+                                });
+                            }
                         },
                     }
                 }
@@ -98,28 +114,51 @@ pub fn GraphLayer() -> Element {
         // Connection preview bezier (during drag)
         {
             let preview_path = connecting.as_ref().and_then(|(from_node_id, from_port_id)| {
-                let sn = graph_read.nodes.get(from_node_id)?;
-                let (px, py) = port_position(sn.x, sn.y, from_port_id);
+                // Find source node position (could be agent or effect)
+                let (src_x, src_y) = graph_read.nodes.get(from_node_id)
+                    .map(|n| (n.x, n.y))
+                    .or_else(|| graph_read.effects.get(from_node_id).map(|e| (e.x, e.y)))?;
+
+                // Source port position depends on node type
+                let is_effect_src = graph_read.effects.contains_key(from_node_id);
+                let (px, py) = if is_effect_src {
+                    effect_port_position(src_x, src_y, from_port_id)
+                } else {
+                    port_position(src_x, src_y, from_port_id)
+                };
                 let (cx, cy) = camera.screen_to_world(ghost_screen_x, ghost_screen_y);
 
-                // Snap to nearest valid target port within threshold
-                let snap_radius = 25.0; // world units
-                let from_kind = NodeCategory::Agent.ports().iter()
+                // Find port kind across all categories
+                let from_kind = [NodeCategory::Agent, NodeCategory::Effect].iter()
+                    .flat_map(|c| c.ports().iter())
                     .find(|p| p.id == *from_port_id)
                     .map(|p| p.kind);
+
+                // Snap to nearest valid target port within threshold
+                let snap_radius = 25.0;
                 let (tx, ty) = if let Some(fk) = from_kind {
-                    let mut best: Option<(f64, f64, f64)> = None; // (dist, x, y)
+                    let mut best: Option<(f64, f64, f64)> = None;
+                    // Check agent nodes
                     for node in graph_read.nodes.values() {
-                        if node.id == *from_node_id || node.is_user_node() {
-                            continue;
-                        }
+                        if node.id == *from_node_id || node.is_user_node() { continue; }
                         for port in NodeCategory::Agent.ports() {
                             if fk.can_connect_either(port.kind) {
                                 let (qx, qy) = port_position(node.x, node.y, port.id);
                                 let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
-                                if dist < snap_radius
-                                    && (best.is_none() || dist < best.unwrap().0)
-                                {
+                                if dist < snap_radius && (best.is_none() || dist < best.unwrap().0) {
+                                    best = Some((dist, qx, qy));
+                                }
+                            }
+                        }
+                    }
+                    // Check effect nodes
+                    for effect in graph_read.effects.values() {
+                        if effect.id == *from_node_id { continue; }
+                        for port in NodeCategory::Effect.ports() {
+                            if fk.can_connect_either(port.kind) {
+                                let (qx, qy) = effect_port_position(effect.x, effect.y, port.id);
+                                let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
+                                if dist < snap_radius && (best.is_none() || dist < best.unwrap().0) {
                                     best = Some((dist, qx, qy));
                                 }
                             }
@@ -130,10 +169,8 @@ pub fn GraphLayer() -> Element {
                     (cx, cy)
                 };
 
-                // Control point direction depends on source port kind:
-                // MessageOut → extends right (out_to_in=true)
-                // MessageIn → extends left (out_to_in=false)
-                let out_to_in = from_kind == Some(crate::models::PortKind::MessageOut);
+                let out_to_in = from_kind == Some(crate::models::PortKind::MessageOut)
+                    || from_kind == Some(crate::models::PortKind::ToolOut);
                 Some(bezier_path(px, py, tx, ty, out_to_in))
             });
             match preview_path {
@@ -172,25 +209,59 @@ pub fn GraphLayer() -> Element {
             }
         }
 
+        // Effect nodes
+        for effect in effects {
+            EffectNodeRect {
+                key: "{effect.id}",
+                id: effect.id.clone(),
+                title: effect.title.clone(),
+                x: effect.x,
+                y: effect.y,
+                selected: selected.as_deref() == Some(effect.id.as_str()) || pinned.contains(&effect.id),
+            }
+        }
+
         // Ghost preview when dragging a new node from sidebar
-        if creating {
+        if let Some(creating_type) = creating {
             {
                 let (gx, gy) = camera.screen_to_world(ghost_screen_x, ghost_screen_y);
+                let is_effect = creating_type != "agent";
+                let (stroke_color, label_offset) = if is_effect {
+                    ("#8b5cf6", effect_node::EFFECT_HEIGHT / 2.0 + 14.0)
+                } else {
+                    ("#3b82f6", NODE_RADIUS + 14.0)
+                };
                 rsx! {
-                    circle {
-                        cx: "{gx}",
-                        cy: "{gy}",
-                        r: "{NODE_RADIUS}",
-                        fill: "#1e293b",
-                        stroke: "#3b82f6",
-                        stroke_width: "2",
-                        stroke_dasharray: "6,3",
-                        opacity: "0.6",
-                        pointer_events: "none",
+                    if is_effect {
+                        rect {
+                            x: "{gx - effect_node::EFFECT_WIDTH / 2.0}",
+                            y: "{gy - effect_node::EFFECT_HEIGHT / 2.0}",
+                            width: "{effect_node::EFFECT_WIDTH}",
+                            height: "{effect_node::EFFECT_HEIGHT}",
+                            rx: "{effect_node::EFFECT_RX}",
+                            fill: "#1a1025",
+                            stroke: "{stroke_color}",
+                            stroke_width: "2",
+                            stroke_dasharray: "6,3",
+                            opacity: "0.6",
+                            pointer_events: "none",
+                        }
+                    } else {
+                        circle {
+                            cx: "{gx}",
+                            cy: "{gy}",
+                            r: "{NODE_RADIUS}",
+                            fill: "#1e293b",
+                            stroke: "{stroke_color}",
+                            stroke_width: "2",
+                            stroke_dasharray: "6,3",
+                            opacity: "0.6",
+                            pointer_events: "none",
+                        }
                     }
                     text {
                         x: "{gx}",
-                        y: "{gy + NODE_RADIUS + 14.0}",
+                        y: "{gy + label_offset}",
                         text_anchor: "middle",
                         fill: "#94a3b8",
                         font_size: "11",

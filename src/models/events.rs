@@ -117,4 +117,36 @@ pub enum SseEvent {
     AgentInterrupted {
         id: String,
     },
+
+    #[serde(rename = "effect_node_created")]
+    EffectCreated {
+        id: String,
+        node_type: String,
+        title: String,
+        config: serde_json::Value,
+    },
+
+    #[serde(rename = "effect_node_updated")]
+    EffectUpdated {
+        id: String,
+        title: Option<String>,
+        config: Option<serde_json::Value>,
+    },
+
+    #[serde(rename = "effect_node_deleted")]
+    EffectDeleted {
+        id: String,
+    },
+
+    #[serde(rename = "agent_effect_connected")]
+    AgentEffectConnected {
+        agent_id: String,
+        effect_node_id: String,
+    },
+
+    #[serde(rename = "agent_effect_disconnected")]
+    AgentEffectDisconnected {
+        agent_id: String,
+        effect_node_id: String,
+    },
 }

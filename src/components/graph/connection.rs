@@ -49,13 +49,26 @@ pub fn ConnectionLine(
     let graph = use_context::<Signal<GraphState>>();
     let g = graph.read();
 
-    let from = g.nodes.get(&from_node);
-    let to = g.nodes.get(&to_node);
+    // Look up node positions from both agents and effects
+    let from_pos = g.nodes.get(&from_node).map(|n| (n.x, n.y))
+        .or_else(|| g.effects.get(&from_node).map(|e| (e.x, e.y)));
+    let to_pos = g.nodes.get(&to_node).map(|n| (n.x, n.y))
+        .or_else(|| g.effects.get(&to_node).map(|e| (e.x, e.y)));
 
-    let (x1, y1, x2, y2) = match (from, to) {
-        (Some(f), Some(t)) => {
-            let (px1, py1) = port_position(f.x, f.y, &from_port);
-            let (px2, py2) = port_position(t.x, t.y, &to_port);
+    let (x1, y1, x2, y2) = match (from_pos, to_pos) {
+        (Some((fx, fy)), Some((tx, ty))) => {
+            let is_from_effect = g.effects.contains_key(&from_node);
+            let is_to_effect = g.effects.contains_key(&to_node);
+            let (px1, py1) = if is_from_effect {
+                super::effect_node::effect_port_position(fx, fy, &from_port)
+            } else {
+                port_position(fx, fy, &from_port)
+            };
+            let (px2, py2) = if is_to_effect {
+                super::effect_node::effect_port_position(tx, ty, &to_port)
+            } else {
+                port_position(tx, ty, &to_port)
+            };
             (px1, py1, px2, py2)
         }
         _ => return rsx! {},

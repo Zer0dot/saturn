@@ -153,9 +153,7 @@ pub fn NodeCircle(
                                         (port_kind.color(), 6.0, 2.0)
                                     } else {
                                         // Check if this is a valid target (either direction)
-                                        let from_kind = NodeCategory::Agent.ports().iter()
-                                            .find(|p| p.id == from_port_id)
-                                            .map(|p| p.kind);
+                                        let from_kind = crate::models::find_port_kind(from_port_id);
                                         let valid_target = from_node != &id
                                             && from_kind.is_some_and(|fk| fk.can_connect_either(port_kind));
                                         if valid_target {
@@ -187,9 +185,7 @@ pub fn NodeCircle(
                                             let mut ui_w = ui.write();
                                             if let Some((drag_node, drag_port_id)) = ui_w.connecting_from.take() {
                                                 // Validate connection (either direction)
-                                                let drag_kind = NodeCategory::Agent.ports().iter()
-                                                    .find(|p| p.id == drag_port_id)
-                                                    .map(|p| p.kind);
+                                                let drag_kind = crate::models::find_port_kind(drag_port_id);
                                                 let valid = drag_node != node_id_port_up
                                                     && drag_kind.is_some_and(|dk| dk.can_connect_either(port_kind));
                                                 if valid {
@@ -208,13 +204,26 @@ pub fn NodeCircle(
                                                     });
                                                     if !duplicate {
                                                         let conn_id = format!("conn-{}", g.connections.len() + 1);
+                                                        let is_tool_conn = from_port == "tool-out" && to_port == "tool-in";
                                                         g.connections.push(Connection {
-                                                            id: conn_id,
-                                                            from_node,
+                                                            id: conn_id.clone(),
+                                                            from_node: from_node.clone(),
                                                             from_port,
-                                                            to_node,
+                                                            to_node: to_node.clone(),
                                                             to_port,
                                                         });
+                                                        drop(g);
+                                                        if is_tool_conn {
+                                                            let a = from_node;
+                                                            let e = to_node;
+                                                            let cid = conn_id;
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                if let Err(err) = crate::net::api::connect_effect(&a, &e).await {
+                                                                    web_sys::console::warn_1(&format!("[connect_effect] {err}").into());
+                                                                    graph.write().connections.retain(|c| c.id != cid);
+                                                                }
+                                                            });
+                                                        }
                                                     }
                                                 }
                                             }
