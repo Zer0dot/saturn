@@ -47,6 +47,7 @@ pub struct UiState {
     pub pinned_cards: HashSet<String>,
     pub card_z_indices: HashMap<String, u32>,
     pub card_positions: HashMap<String, (f64, f64)>,
+    pub card_sizes: HashMap<String, (f64, f64)>,
     pub next_z_index: u32,
     pub camera: Camera,
     pub dev_panel_open: bool,
@@ -74,6 +75,7 @@ impl Default for UiState {
             pinned_cards: HashSet::new(),
             card_z_indices: HashMap::new(),
             card_positions: HashMap::new(),
+            card_sizes: HashMap::new(),
             next_z_index: 1,
             // Start with camera centered so (0,0) world is in the middle of a typical viewport
             camera: Camera { x: 500.0, y: 350.0, zoom: 1.0 },

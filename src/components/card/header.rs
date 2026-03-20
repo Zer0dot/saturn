@@ -91,6 +91,7 @@ pub fn CardHeader(
                                             let mut ui_w = ui.write();
                                             ui_w.pinned_cards.remove(&id);
                                             ui_w.card_positions.remove(&id);
+                                            ui_w.card_sizes.remove(&id);
                                             ui_w.card_z_indices.remove(&id);
                                             if ui_w.selected_node.as_deref() == Some(id.as_str()) {
                                                 ui_w.selected_node = None;

@@ -357,6 +357,22 @@ pub struct EffectData {
     pub config: serde_json::Value,
 }
 
+/// Fetch effect nodes connected to an agent.
+pub async fn fetch_agent_effects(agent_id: &str) -> Result<Vec<EffectData>, String> {
+    let resp = Request::get(&format!("{BASE_URL}/agents/{agent_id}/effects"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_agent_effects request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_agent_effects returned status {}", resp.status()));
+    }
+
+    resp.json::<Vec<EffectData>>()
+        .await
+        .map_err(|e| format!("fetch_agent_effects parse failed: {e}"))
+}
+
 /// Connect an agent to an effect node (injects tool).
 pub async fn connect_effect(agent_id: &str, effect_id: &str) -> Result<(), String> {
     let body = serde_json::json!({ "effect_id": effect_id });

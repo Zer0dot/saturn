@@ -47,9 +47,12 @@ pub fn CardShell(
 
     let card_pointer = if pass_through { "none" } else { "auto" };
 
-    // Shell state
-    let mut card_width = use_signal(move || default_width);
-    let mut card_height = use_signal(move || default_height);
+    // Shell state — read persisted size from UiState, fall back to defaults
+    let (init_w, init_h) = ui.read().card_sizes.get(&card_id)
+        .copied()
+        .unwrap_or((default_width, default_height));
+    let mut card_width = use_signal(move || init_w);
+    let mut card_height = use_signal(move || init_h);
     let mut resizing = use_signal(|| false);
     let mut dragging_card = use_signal(|| false);
     let mut drag_start = use_signal(|| None::<(f64, f64, f64, f64)>);
@@ -84,6 +87,10 @@ pub fn CardShell(
                     let new_h = (evt.client_y() as f64 - rect.top()).max(MIN_HEIGHT);
                     card_width.set(new_w);
                     card_height.set(new_h);
+                    ui.write().card_sizes.insert(
+                        current_card_id.read().clone(),
+                        (new_w, new_h),
+                    );
                 }
             } else if dragging_card() {
                 if let Some((mx0, my0, cx0, cy0)) = drag_start() {

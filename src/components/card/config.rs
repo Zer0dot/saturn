@@ -248,6 +248,7 @@ fn remove_node(
     let mut ui_w = ui.write();
     ui_w.pinned_cards.remove(node_id);
     ui_w.card_positions.remove(node_id);
+    ui_w.card_sizes.remove(node_id);
     ui_w.card_z_indices.remove(node_id);
     if ui_w.selected_node.as_deref() == Some(node_id) {
         ui_w.selected_node = None;
@@ -288,6 +289,9 @@ fn replace_node_id(
     }
     if let Some(pos) = ui_w.card_positions.remove(old_id) {
         ui_w.card_positions.insert(new_id.to_string(), pos);
+    }
+    if let Some(size) = ui_w.card_sizes.remove(old_id) {
+        ui_w.card_sizes.insert(new_id.to_string(), size);
     }
     if let Some(z) = ui_w.card_z_indices.remove(old_id) {
         ui_w.card_z_indices.insert(new_id.to_string(), z);

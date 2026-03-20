@@ -294,6 +294,7 @@ fn remove_effect(graph: &mut Signal<GraphState>, ui: &mut Signal<UiState>, id: &
     let mut ui_w = ui.write();
     ui_w.pinned_cards.remove(id);
     ui_w.card_positions.remove(id);
+    ui_w.card_sizes.remove(id);
     ui_w.card_z_indices.remove(id);
     if ui_w.selected_node.as_deref() == Some(id) {
         ui_w.selected_node = None;
@@ -318,5 +319,6 @@ fn replace_effect_id(graph: &mut Signal<GraphState>, ui: &mut Signal<UiState>, o
     }
     if ui_w.pinned_cards.remove(old_id) { ui_w.pinned_cards.insert(new_id.to_string()); }
     if let Some(pos) = ui_w.card_positions.remove(old_id) { ui_w.card_positions.insert(new_id.to_string(), pos); }
+    if let Some(size) = ui_w.card_sizes.remove(old_id) { ui_w.card_sizes.insert(new_id.to_string(), size); }
     if let Some(z) = ui_w.card_z_indices.remove(old_id) { ui_w.card_z_indices.insert(new_id.to_string(), z); }
 }

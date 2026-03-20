@@ -97,7 +97,26 @@ fn App() -> Element {
                         }
                     }
 
-                    *graph.write() = GraphState { nodes, edges, connections: Vec::new(), effects };
+                    // Fetch existing agent↔effect connections
+                    let mut connections = Vec::new();
+                    for agent_id in nodes.keys() {
+                        if agent_id == "user" { continue; }
+                        if let Ok(agent_effects) = net::api::fetch_agent_effects(agent_id).await {
+                            for ef in agent_effects {
+                                if effects.contains_key(&ef.id) {
+                                    connections.push(models::Connection {
+                                        id: format!("conn-init-{}-{}", agent_id, ef.id),
+                                        from_node: agent_id.clone(),
+                                        from_port: "tool-out",
+                                        to_node: ef.id,
+                                        to_port: "tool-in",
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    *graph.write() = GraphState { nodes, edges, connections, effects };
 
                     // Fetch workstreams
                     if let Ok(ws_data) = net::api::fetch_workstreams().await {
