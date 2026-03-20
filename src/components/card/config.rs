@@ -3,29 +3,33 @@ use dioxus::prelude::*;
 use crate::models::{AgentStatus, GraphState, UiState};
 use crate::net::api;
 
+const DEBOUNCE_MS: u32 = 1000;
+
 #[component]
 pub fn ConfigView(agent_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
 
-    let mut saving = use_signal(|| false);
-    let mut saved = use_signal(|| false);
+    let mut save_version = use_signal(|| 0u32);
+    let mut save_status = use_signal(|| "");
     let mut error_msg = use_signal(|| None::<String>);
     let mut prompt_loaded = use_signal(|| false);
     let mut current_config_agent = use_signal(String::new);
     let mut confirming_delete = use_signal(|| false);
 
+    let is_local = agent_id.starts_with("local-");
+
     // Reset state on agent switch (component reuse)
     if *current_config_agent.read() != agent_id {
         current_config_agent.set(agent_id.clone());
         prompt_loaded.set(false);
-        saved.set(false);
+        save_version.set(if is_local { 1 } else { 0 }); // trigger auto-create for local nodes
+        save_status.set("");
         error_msg.set(None);
         confirming_delete.set(false);
     }
 
     // Lazy-fetch system_prompt for server-backed agents
-    let is_local = agent_id.starts_with("local-");
     let fetch_id = agent_id.clone();
     use_effect(move || {
         if fetch_id.starts_with("local-") || prompt_loaded() {
@@ -47,6 +51,52 @@ pub fn ConfigView(agent_id: String) -> Element {
         });
     });
 
+    // Debounced auto-save
+    use_effect(move || {
+        let version = save_version();
+        if version == 0 {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
+            if save_version() != version {
+                return; // superseded by newer edit
+            }
+
+            let id = current_config_agent.read().clone();
+            let (title, addendum) = {
+                let g = graph.read();
+                match g.nodes.get(&id) {
+                    Some(n) => (n.title.clone(), n.prompt_addendum.clone()),
+                    None => return,
+                }
+            };
+
+            let is_local = id.starts_with("local-");
+            save_status.set("Saving...");
+            error_msg.set(None);
+
+            let result = if is_local {
+                api::create_agent(&title, addendum.as_deref()).await
+            } else {
+                api::update_agent(&id, Some(&title), addendum.as_deref()).await
+            };
+
+            match result {
+                Ok(resp) => {
+                    if is_local {
+                        replace_node_id(&mut graph, &mut ui, &id, &resp.id);
+                    }
+                    save_status.set("Saved");
+                }
+                Err(e) => {
+                    error_msg.set(Some(e));
+                    save_status.set("");
+                }
+            }
+        });
+    });
+
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
     let (title, addendum, is_terminated) = match node {
@@ -58,20 +108,12 @@ pub fn ConfigView(agent_id: String) -> Element {
         None => return rsx! {},
     };
     drop(graph_r);
-    let save_text = if saving() {
-        "Saving..."
-    } else if saved() {
-        "Saved"
-    } else if is_local {
-        "Create Agent"
-    } else {
-        "Save"
-    };
 
     let agent_for_title = agent_id.clone();
     let agent_for_addendum = agent_id.clone();
-    let agent_for_save = agent_id.clone();
     let agent_for_delete = agent_id.clone();
+
+    let status = save_status();
 
     rsx! {
         div {
@@ -94,7 +136,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                         if let Some(node) = graph.write().nodes.get_mut(&agent_for_title) {
                             node.title = evt.value();
                         }
-                        saved.set(false);
+                        save_version += 1;
+                        save_status.set("");
                     },
                 }
             }
@@ -121,7 +164,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                             let val = evt.value();
                             node.prompt_addendum = if val.is_empty() { None } else { Some(val) };
                         }
-                        saved.set(false);
+                        save_version += 1;
+                        save_status.set("");
                     },
                 }
             }
@@ -134,9 +178,10 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
-            // Actions
+            // Actions row
             div {
                 class: "flex items-center justify-between pt-2",
+
                 // Delete button with inline confirm
                 if !is_terminated {
                     if confirming_delete() {
@@ -149,10 +194,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                                     let id = agent_for_delete.clone();
                                     let is_local = id.starts_with("local-");
                                     if is_local {
-                                        // Local node — just remove from graph
                                         remove_node(&mut graph, &mut ui, &id);
                                     } else {
-                                        // AMS agent — terminate then remove from canvas
                                         wasm_bindgen_futures::spawn_local(async move {
                                             match api::terminate_agent(&id).await {
                                                 Ok(()) => {
@@ -186,48 +229,16 @@ pub fn ConfigView(agent_id: String) -> Element {
                     }
                 }
 
-                // Save button
-                button {
-                    class: "px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-sm \
-                            font-medium rounded-md transition-colors disabled:opacity-50 \
-                            disabled:cursor-not-allowed",
-                    disabled: saving() || saved() || is_terminated,
-                    onclick: move |_| {
-                        let g = graph.read();
-                        let (title, addendum) = match g.nodes.get(&agent_for_save) {
-                            Some(n) => (n.title.clone(), n.prompt_addendum.clone()),
-                            None => return,
-                        };
-                        drop(g);
-
-                        let old_id = agent_for_save.clone();
-                        let is_local = old_id.starts_with("local-");
-                        saving.set(true);
-                        error_msg.set(None);
-
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let result = if is_local {
-                                api::create_agent(&title, addendum.as_deref()).await
-                            } else {
-                                api::update_agent(&old_id, Some(&title), addendum.as_deref()).await
-                            };
-
-                            match result {
-                                Ok(resp) => {
-                                    if is_local {
-                                        replace_node_id(&mut graph, &mut ui, &old_id, &resp.id);
-                                    }
-                                    saving.set(false);
-                                    saved.set(true);
-                                }
-                                Err(e) => {
-                                    error_msg.set(Some(e));
-                                    saving.set(false);
-                                }
-                            }
-                        });
-                    },
-                    "{save_text}"
+                // Save status indicator
+                if !status.is_empty() {
+                    span {
+                        class: if status == "Saving..." {
+                            "text-xs text-gray-400"
+                        } else {
+                            "text-xs text-green-400"
+                        },
+                        "{status}"
+                    }
                 }
             }
         }
@@ -262,13 +273,11 @@ fn replace_node_id(
     old_id: &str,
     new_id: &str,
 ) {
-    // GraphState: re-key node
     let mut g = graph.write();
     if let Some(mut node) = g.nodes.remove(old_id) {
         node.id = new_id.to_string();
         g.nodes.insert(new_id.to_string(), node);
     }
-    // GraphState: update connections
     for conn in &mut g.connections {
         if conn.from_node == old_id {
             conn.from_node = new_id.to_string();
@@ -279,7 +288,6 @@ fn replace_node_id(
     }
     drop(g);
 
-    // UiState: update all references
     let mut ui_w = ui.write();
     if ui_w.selected_node.as_deref() == Some(old_id) {
         ui_w.selected_node = Some(new_id.to_string());

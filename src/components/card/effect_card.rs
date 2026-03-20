@@ -14,21 +14,76 @@ pub fn EffectCard(effect_id: String) -> Element {
         None => return rsx! {},
     };
 
-    let mut saving = use_signal(|| false);
-    let mut saved = use_signal(|| false);
+    let is_local = effect_id.starts_with("local-");
+    let mut save_version = use_signal(move || if is_local { 1u32 } else { 0u32 });
+    let mut save_status = use_signal(|| "");
     let mut error_msg = use_signal(|| None::<String>);
     let mut confirming_delete = use_signal(|| false);
+    let mut current_effect_id = use_signal(|| effect_id.clone());
 
-    let is_local = effect_id.starts_with("local-");
-    let save_text = if saving() {
-        "Saving..."
-    } else if saved() {
-        "Saved"
-    } else if is_local {
-        "Create Effect"
-    } else {
-        "Save"
-    };
+    // Reset on effect switch
+    if *current_effect_id.read() != effect_id {
+        current_effect_id.set(effect_id.clone());
+        save_version.set(if is_local { 1 } else { 0 });
+        save_status.set("");
+        error_msg.set(None);
+        confirming_delete.set(false);
+    }
+
+    // Debounced auto-save
+    use_effect(move || {
+        let version = save_version();
+        if version == 0 {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(1000).await;
+            if save_version() != version {
+                return;
+            }
+
+            let id = current_effect_id.read().clone();
+            let effect = {
+                let g = graph.read();
+                match g.effects.get(&id) {
+                    Some(e) => e.clone(),
+                    None => return,
+                }
+            };
+
+            let is_local = id.starts_with("local-");
+            save_status.set("Saving...");
+            error_msg.set(None);
+
+            let config = serde_json::json!({
+                "tool_name": effect.config.tool_name,
+                "tool_description": effect.config.tool_description,
+                "url": effect.config.url,
+                "method": effect.config.method,
+                "headers": serde_json::from_str::<serde_json::Value>(&effect.config.headers).unwrap_or(serde_json::json!({})),
+                "payload_template": effect.config.payload_template,
+            });
+
+            let result = if is_local {
+                api::create_effect(&effect.title, &effect.node_type, &config).await
+            } else {
+                api::update_effect(&id, Some(&effect.title), Some(&config)).await
+            };
+
+            match result {
+                Ok(resp) => {
+                    if is_local {
+                        replace_effect_id(&mut graph, &mut ui, &id, &resp.id);
+                    }
+                    save_status.set("Saved");
+                }
+                Err(e) => {
+                    error_msg.set(Some(e));
+                    save_status.set("");
+                }
+            }
+        });
+    });
 
     let eid_title = effect_id.clone();
     let eid_tool_name = effect_id.clone();
@@ -37,7 +92,6 @@ pub fn EffectCard(effect_id: String) -> Element {
     let eid_method = effect_id.clone();
     let eid_headers = effect_id.clone();
     let eid_payload = effect_id.clone();
-    let eid_save = effect_id.clone();
     let eid_delete = effect_id.clone();
     let headers_placeholder = "{}";
     let payload_placeholder = "Use curly-brace key placeholders for tool parameters";
@@ -50,8 +104,8 @@ pub fn EffectCard(effect_id: String) -> Element {
             card_id: effect_id.clone(),
             node_x: node_x,
             node_y: node_y,
-            default_width: 360.0,
-            default_height: 540.0,
+            default_width: 600.0,
+            default_height: 740.0,
             border_class: "border-purple-700/50".to_string(),
 
             // Header
@@ -84,7 +138,8 @@ pub fn EffectCard(effect_id: String) -> Element {
                         value: "{effect.title}",
                         oninput: move |evt| {
                             if let Some(e) = graph.write().effects.get_mut(&eid_title) { e.title = evt.value(); }
-                            saved.set(false);
+                            save_version += 1;
+                        save_status.set("");
                         },
                     }
                 }
@@ -105,7 +160,8 @@ pub fn EffectCard(effect_id: String) -> Element {
                                 .take(64)
                                 .collect();
                             if let Some(e) = graph.write().effects.get_mut(&eid_tool_name) { e.config.tool_name = sanitized; }
-                            saved.set(false);
+                            save_version += 1;
+                        save_status.set("");
                         },
                     }
                     p { class: "text-xs text-gray-600", "a-z, 0-9, hyphens, underscores only" }
@@ -120,7 +176,8 @@ pub fn EffectCard(effect_id: String) -> Element {
                         value: "{effect.config.tool_description}",
                         oninput: move |evt| {
                             if let Some(e) = graph.write().effects.get_mut(&eid_tool_desc) { e.config.tool_description = evt.value(); }
-                            saved.set(false);
+                            save_version += 1;
+                        save_status.set("");
                         },
                     }
                 }
@@ -134,7 +191,8 @@ pub fn EffectCard(effect_id: String) -> Element {
                         value: "{effect.config.url}",
                         oninput: move |evt| {
                             if let Some(e) = graph.write().effects.get_mut(&eid_url) { e.config.url = evt.value(); }
-                            saved.set(false);
+                            save_version += 1;
+                        save_status.set("");
                         },
                     }
                 }
@@ -147,7 +205,8 @@ pub fn EffectCard(effect_id: String) -> Element {
                         value: "{effect.config.method}",
                         onchange: move |evt| {
                             if let Some(e) = graph.write().effects.get_mut(&eid_method) { e.config.method = evt.value(); }
-                            saved.set(false);
+                            save_version += 1;
+                        save_status.set("");
                         },
                         option { value: "GET", "GET" }
                         option { value: "POST", "POST" }
@@ -166,7 +225,8 @@ pub fn EffectCard(effect_id: String) -> Element {
                         value: "{effect.config.headers}",
                         oninput: move |evt| {
                             if let Some(e) = graph.write().effects.get_mut(&eid_headers) { e.config.headers = evt.value(); }
-                            saved.set(false);
+                            save_version += 1;
+                        save_status.set("");
                         },
                     }
                 }
@@ -180,7 +240,8 @@ pub fn EffectCard(effect_id: String) -> Element {
                         value: "{effect.config.payload_template}",
                         oninput: move |evt| {
                             if let Some(e) = graph.write().effects.get_mut(&eid_payload) { e.config.payload_template = evt.value(); }
-                            saved.set(false);
+                            save_version += 1;
+                        save_status.set("");
                         },
                     }
                 }
@@ -229,55 +290,23 @@ pub fn EffectCard(effect_id: String) -> Element {
                         }
                     }
 
-                    button {
-                        class: "px-4 py-1.5 bg-purple-600 hover:bg-purple-500 text-white text-sm \
-                                font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                        disabled: saving() || saved(),
-                        onclick: move |_| {
-                            let g = graph.read();
-                            let effect = match g.effects.get(&eid_save) {
-                                Some(e) => e.clone(),
-                                None => return,
-                            };
-                            drop(g);
-
-                            let old_id = eid_save.clone();
-                            let is_local = old_id.starts_with("local-");
-                            saving.set(true);
-                            error_msg.set(None);
-
-                            let config = serde_json::json!({
-                                "tool_name": effect.config.tool_name,
-                                "tool_description": effect.config.tool_description,
-                                "url": effect.config.url,
-                                "method": effect.config.method,
-                                "headers": serde_json::from_str::<serde_json::Value>(&effect.config.headers).unwrap_or(serde_json::json!({})),
-                                "payload_template": effect.config.payload_template,
-                            });
-
-                            wasm_bindgen_futures::spawn_local(async move {
-                                let result = if is_local {
-                                    api::create_effect(&effect.title, &effect.node_type, &config).await
-                                } else {
-                                    api::update_effect(&old_id, Some(&effect.title), Some(&config)).await
-                                };
-
-                                match result {
-                                    Ok(resp) => {
-                                        if is_local {
-                                            replace_effect_id(&mut graph, &mut ui, &old_id, &resp.id);
-                                        }
-                                        saving.set(false);
-                                        saved.set(true);
-                                    }
-                                    Err(e) => {
-                                        error_msg.set(Some(e));
-                                        saving.set(false);
-                                    }
+                    // Save status indicator
+                    {
+                        let status = save_status();
+                        if !status.is_empty() {
+                            rsx! {
+                                span {
+                                    class: if status == "Saving..." {
+                                        "text-xs text-gray-400"
+                                    } else {
+                                        "text-xs text-green-400"
+                                    },
+                                    "{status}"
                                 }
-                            });
-                        },
-                        "{save_text}"
+                            }
+                        } else {
+                            rsx! {}
+                        }
                     }
                 }
             }

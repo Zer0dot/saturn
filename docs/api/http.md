@@ -412,15 +412,16 @@ Serve an uploaded file by filename. The filename is the UUID-based name assigned
 {
   "node_type": "http",
   "title": "string",
-  "config": { }
+  "config": { },
+  "discoverable": true             // optional, default true
 }
 ```
 
 **Response:** `EffectNode` (201)
 
-**Status:** 201, 500
+**Status:** 201, 400 (`invalid_tool_name`), 500
 
-**Behavior:** Creates an effect node with the given config. Emits `effect.created` SSE event. The node is inert until connected to an agent via `POST /agents/{id}/effects`.
+**Behavior:** Creates an effect node with the given config. If `discoverable` is `false`, the effect is hidden from the `search_effects` agent tool. Emits `effect.created` SSE event. The node is inert until connected to an agent via `POST /agents/{id}/effects`.
 
 ---
 
@@ -445,14 +446,15 @@ Serve an uploaded file by filename. The filename is the UUID-based name assigned
 **Request:**
 ```json
 {
-  "title": "string",    // optional
-  "config": { }          // optional
+  "title": "string",              // optional
+  "config": { },                   // optional
+  "discoverable": true             // optional
 }
 ```
 
 **Response:** `EffectNode`
 
-**Status:** 200, 404 (`not_found`), 500
+**Status:** 200, 400 (`invalid_tool_name`), 404 (`not_found`), 500
 
 **Behavior:** Partial update — only provided fields are changed. Emits `effect.updated` SSE event. Config changes take effect on the next agent turn (tool definitions are resolved at turn start).
 

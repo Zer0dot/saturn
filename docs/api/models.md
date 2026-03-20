@@ -110,6 +110,7 @@ All error responses use this shape:
   "node_type": "string",
   "title": "string",
   "config": "object",
+  "discoverable": "bool",
   "created_at": "i64",
   "updated_at": "i64"
 }
@@ -127,7 +128,8 @@ All error responses use this shape:
     "payload_template": "{\"text\": \"{{message}}\"}"
   }
   ```
-  `tool_name` becomes the LLM-visible tool name when connected to an agent. `{{key}}` placeholders in `payload_template` become tool parameters.
+  `tool_name` becomes the LLM-visible tool name when connected to an agent. `{{key}}` placeholders in `payload_template` and `url` become tool parameters.
+- `discoverable`: if `true` (default), the effect is visible to the `search_effects` agent tool. Set to `false` to hide from agent discovery while still allowing manual API connections.
 
 ## AgentEffect
 

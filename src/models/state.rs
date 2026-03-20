@@ -116,7 +116,7 @@ impl Default for SimParams {
             repulsion_strength: 15.0,
             spring_stiffness: 0.05,
             spring_rest_length: 200.0,
-            damping: 0.9,
+            damping: 0.5,
             equilibrium_threshold: 0.05,
             workstream_attraction: 0.03,
 
