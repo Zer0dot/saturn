@@ -10,8 +10,8 @@ use crate::models::{GraphState, UiState};
 
 const MIN_WIDTH: f64 = 280.0;
 const MIN_HEIGHT: f64 = 200.0;
-const DEFAULT_WIDTH: f64 = 320.0;
-const DEFAULT_HEIGHT: f64 = 400.0;
+const DEFAULT_WIDTH: f64 = 480.0;
+const DEFAULT_HEIGHT: f64 = 600.0;
 const CARD_OFFSET_X: f64 = 30.0;
 const CARD_OFFSET_Y: f64 = -100.0;
 
@@ -40,7 +40,8 @@ pub fn CardShell(
     } else {
         (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y)
     };
-    let pass_through = ui_r.dragging_node.is_some()
+    let pass_through = ui_r.panning
+        || ui_r.dragging_node.is_some()
         || ui_r.creating_node.is_some()
         || ui_r.connecting_from.is_some();
     drop(ui_r);
@@ -48,7 +49,10 @@ pub fn CardShell(
     let card_pointer = if pass_through { "none" } else { "auto" };
 
     // Shell state — read persisted size from UiState, fall back to defaults
-    let (init_w, init_h) = ui.read().card_sizes.get(&card_id)
+    let (init_w, init_h) = ui
+        .read()
+        .card_sizes
+        .get(&card_id)
         .copied()
         .unwrap_or((default_width, default_height));
     let mut card_width = use_signal(move || init_w);
@@ -87,19 +91,17 @@ pub fn CardShell(
                     let new_h = (evt.client_y() as f64 - rect.top()).max(MIN_HEIGHT);
                     card_width.set(new_w);
                     card_height.set(new_h);
-                    ui.write().card_sizes.insert(
-                        current_card_id.read().clone(),
-                        (new_w, new_h),
-                    );
+                    ui.write()
+                        .card_sizes
+                        .insert(current_card_id.read().clone(), (new_w, new_h));
                 }
             } else if dragging_card() {
                 if let Some((mx0, my0, cx0, cy0)) = drag_start() {
                     let dx = evt.client_x() as f64 - mx0;
                     let dy = evt.client_y() as f64 - my0;
-                    ui.write().card_positions.insert(
-                        current_card_id.read().clone(),
-                        (cx0 + dx, cy0 + dy),
-                    );
+                    ui.write()
+                        .card_positions
+                        .insert(current_card_id.read().clone(), (cx0 + dx, cy0 + dy));
                 }
             }
         });
@@ -134,13 +136,19 @@ pub fn CardShell(
         } else {
             // Find node position from agents or effects
             let g = graph.read();
-            let node_pos = g.nodes.get(&pin_card_id).map(|n| (n.x, n.y))
+            let node_pos = g
+                .nodes
+                .get(&pin_card_id)
+                .map(|n| (n.x, n.y))
                 .or_else(|| g.effects.get(&pin_card_id).map(|e| (e.x, e.y)));
             drop(g);
             let mut ui_w = ui.write();
             if let Some((nx, ny)) = node_pos {
                 let (sx, sy) = ui_w.camera.world_to_screen(nx, ny);
-                ui_w.card_positions.insert(pin_card_id.clone(), (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y));
+                ui_w.card_positions.insert(
+                    pin_card_id.clone(),
+                    (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y),
+                );
             }
             ui_w.pinned_cards.insert(pin_card_id.clone());
             if ui_w.selected_node.as_deref() == Some(pin_card_id.as_str()) {
@@ -186,9 +194,9 @@ pub fn CardShell(
                 class: "bg-gray-900 {border_class} border rounded-lg shadow-2xl overflow-hidden flex flex-col relative",
                 style: "width: {w}px; height: {h}px;",
 
-                // Drag handle (top bar area)
+                // Title bar (drag handle)
                 div {
-                    class: "flex items-center justify-end px-2 py-1 {cursor}",
+                    class: "flex items-center justify-end px-2 py-1 bg-gray-800/50 border-b border-gray-700/50 select-none {cursor}",
                     onmousedown: move |evt| {
                         if is_pinned {
                             evt.stop_propagation();
@@ -196,7 +204,6 @@ pub fn CardShell(
                             on_drag_start((coords.x, coords.y));
                         }
                     },
-                    // Pin button
                     button {
                         class: "{pin_class}",
                         onmousedown: |evt| evt.stop_propagation(),
