@@ -1,0 +1,222 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::helpers::dom;
+use crate::helpers::dom::ListenerHandle;
+use crate::models::{GraphState, UiState};
+
+const MIN_WIDTH: f64 = 280.0;
+const MIN_HEIGHT: f64 = 200.0;
+const DEFAULT_WIDTH: f64 = 320.0;
+const DEFAULT_HEIGHT: f64 = 400.0;
+const CARD_OFFSET_X: f64 = 30.0;
+const CARD_OFFSET_Y: f64 = -100.0;
+
+/// Shared card shell: positioning, z-index, pinning, dragging, resize.
+/// Wraps card-specific content passed as children.
+#[component]
+pub fn CardShell(
+    card_id: String,
+    node_x: f64,
+    node_y: f64,
+    #[props(default = DEFAULT_WIDTH)] default_width: f64,
+    #[props(default = DEFAULT_HEIGHT)] default_height: f64,
+    #[props(default = "border-gray-700".to_string())] border_class: String,
+    children: Element,
+) -> Element {
+    let mut ui = use_context::<Signal<UiState>>();
+    let graph = use_context::<Signal<GraphState>>();
+
+    // Positioning
+    let ui_r = ui.read();
+    let is_pinned = ui_r.pinned_cards.contains(&card_id);
+    let z_index = ui_r.card_z_indices.get(&card_id).copied().unwrap_or(0);
+    let (sx, sy) = ui_r.camera.world_to_screen(node_x, node_y);
+    let (card_left, card_top) = if let Some(&(px, py)) = ui_r.card_positions.get(&card_id) {
+        (px, py)
+    } else {
+        (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y)
+    };
+    let pass_through = ui_r.dragging_node.is_some()
+        || ui_r.creating_node.is_some()
+        || ui_r.connecting_from.is_some();
+    drop(ui_r);
+
+    let card_pointer = if pass_through { "none" } else { "auto" };
+
+    // Shell state
+    let mut card_width = use_signal(move || default_width);
+    let mut card_height = use_signal(move || default_height);
+    let mut resizing = use_signal(|| false);
+    let mut dragging_card = use_signal(|| false);
+    let mut drag_start = use_signal(|| None::<(f64, f64, f64, f64)>);
+
+    let w = card_width();
+    let h = card_height();
+
+    let card_container_id = format!("card-{}", card_id);
+    let card_container_id_resize = card_container_id.clone();
+
+    // Window-level mousemove/mouseup for resize + card dragging
+    let listener_handles: Rc<RefCell<Vec<ListenerHandle>>> =
+        use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    let handles_effect = listener_handles.clone();
+    let handles_drop = listener_handles.clone();
+
+    let current_card_id = use_signal(|| card_id.clone());
+
+    use_effect(move || {
+        handles_effect.borrow_mut().clear();
+        let window: web_sys::EventTarget = web_sys::window().unwrap().into();
+        let container_id = card_container_id_resize.clone();
+
+        let mm_handle = dom::add_listener(&window, "mousemove", move |evt: web_sys::Event| {
+            let evt: web_sys::MouseEvent = evt.dyn_into().unwrap();
+            if resizing() {
+                let window = web_sys::window().unwrap();
+                let document = window.document().unwrap();
+                if let Some(el) = document.get_element_by_id(&container_id) {
+                    let rect = el.get_bounding_client_rect();
+                    let new_w = (evt.client_x() as f64 - rect.left()).max(MIN_WIDTH);
+                    let new_h = (evt.client_y() as f64 - rect.top()).max(MIN_HEIGHT);
+                    card_width.set(new_w);
+                    card_height.set(new_h);
+                }
+            } else if dragging_card() {
+                if let Some((mx0, my0, cx0, cy0)) = drag_start() {
+                    let dx = evt.client_x() as f64 - mx0;
+                    let dy = evt.client_y() as f64 - my0;
+                    ui.write().card_positions.insert(
+                        current_card_id.read().clone(),
+                        (cx0 + dx, cy0 + dy),
+                    );
+                }
+            }
+        });
+
+        let mut resizing_up = resizing;
+        let mut dragging_up = dragging_card;
+        let mu_handle = dom::add_listener(&window, "mouseup", move |_evt: web_sys::Event| {
+            if resizing_up() {
+                resizing_up.set(false);
+            }
+            if dragging_up() {
+                dragging_up.set(false);
+            }
+        });
+
+        handles_effect.borrow_mut().extend([mm_handle, mu_handle]);
+    });
+
+    use_drop(move || {
+        handles_drop.borrow_mut().clear();
+    });
+
+    // Pin toggle
+    let pin_card_id = card_id.clone();
+    let mut on_pin_toggle = move |_: ()| {
+        let currently_pinned = ui.read().pinned_cards.contains(&pin_card_id);
+        if currently_pinned {
+            let mut ui_w = ui.write();
+            ui_w.pinned_cards.remove(&pin_card_id);
+            ui_w.card_positions.remove(&pin_card_id);
+            ui_w.selected_node = Some(pin_card_id.clone());
+        } else {
+            // Find node position from agents or effects
+            let g = graph.read();
+            let node_pos = g.nodes.get(&pin_card_id).map(|n| (n.x, n.y))
+                .or_else(|| g.effects.get(&pin_card_id).map(|e| (e.x, e.y)));
+            drop(g);
+            let mut ui_w = ui.write();
+            if let Some((nx, ny)) = node_pos {
+                let (sx, sy) = ui_w.camera.world_to_screen(nx, ny);
+                ui_w.card_positions.insert(pin_card_id.clone(), (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y));
+            }
+            ui_w.pinned_cards.insert(pin_card_id.clone());
+            if ui_w.selected_node.as_deref() == Some(pin_card_id.as_str()) {
+                ui_w.selected_node = None;
+            }
+        }
+    };
+
+    // Drag start (pinned cards only)
+    let drag_card_id = card_id.clone();
+    let mut on_drag_start = move |coords: (f64, f64)| {
+        let ui_r = ui.read();
+        if let Some(&(cx, cy)) = ui_r.card_positions.get(&drag_card_id) {
+            drop(ui_r);
+            drag_start.set(Some((coords.0, coords.1, cx, cy)));
+            dragging_card.set(true);
+        }
+    };
+
+    let cursor = if is_pinned { "cursor-move" } else { "" };
+    let focus_id = card_id.clone();
+    let pin_label = if is_pinned { "Unpin" } else { "Pin" };
+    let pin_class = if is_pinned {
+        "text-xs px-1.5 py-0.5 rounded bg-blue-600 text-white"
+    } else {
+        "text-xs px-1.5 py-0.5 rounded bg-gray-700 text-gray-400 hover:bg-gray-600 hover:text-white transition-colors"
+    };
+
+    rsx! {
+        div {
+            class: "agent-card",
+            style: "left: {card_left}px; top: {card_top}px; z-index: {z_index}; pointer-events: {card_pointer};",
+            onmousedown: move |evt| {
+                evt.stop_propagation();
+                // Z-index
+                let mut ui_w = ui.write();
+                let z = ui_w.next_z_index;
+                ui_w.card_z_indices.insert(focus_id.clone(), z);
+                ui_w.next_z_index = z + 1;
+            },
+            div {
+                id: "{card_container_id}",
+                class: "bg-gray-900 {border_class} border rounded-lg shadow-2xl overflow-hidden flex flex-col relative",
+                style: "width: {w}px; height: {h}px;",
+
+                // Drag handle (top bar area)
+                div {
+                    class: "flex items-center justify-end px-2 py-1 {cursor}",
+                    onmousedown: move |evt| {
+                        if is_pinned {
+                            evt.stop_propagation();
+                            let coords = evt.page_coordinates();
+                            on_drag_start((coords.x, coords.y));
+                        }
+                    },
+                    // Pin button
+                    button {
+                        class: "{pin_class}",
+                        onmousedown: |evt| evt.stop_propagation(),
+                        onclick: move |_| on_pin_toggle(()),
+                        "{pin_label}"
+                    }
+                }
+
+                // Card-specific content
+                {children}
+
+                // Resize handle
+                div {
+                    class: "absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize",
+                    onmousedown: move |evt| {
+                        evt.stop_propagation();
+                        resizing.set(true);
+                    },
+                    svg {
+                        class: "w-4 h-4 text-gray-500",
+                        view_box: "0 0 16 16",
+                        line { x1: "14", y1: "6", x2: "6", y2: "14", stroke: "currentColor", stroke_width: "1.5" }
+                        line { x1: "14", y1: "10", x2: "10", y2: "14", stroke: "currentColor", stroke_width: "1.5" }
+                        line { x1: "14", y1: "14", x2: "14", y2: "14", stroke: "currentColor", stroke_width: "1.5" }
+                    }
+                }
+            }
+        }
+    }
+}

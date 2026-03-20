@@ -37,6 +37,7 @@ All error responses use this shape:
 | `callback_already_resolved` | Callback already fulfilled or failed (409) |
 | `tool_name_collision` | Effect tool name collides with a built-in tool or an existing effect on the agent (400) |
 | `missing_tool_name` | Effect config missing required `tool_name` field (400) |
+| `invalid_tool_name` | Effect `tool_name` contains invalid characters — must be alphanumeric, underscores, hyphens only, max 64 chars (400) |
 
 ## Agent
 
