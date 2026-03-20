@@ -124,6 +124,8 @@ pub enum SseEvent {
         node_type: String,
         title: String,
         config: serde_json::Value,
+        #[serde(default)]
+        discoverable: bool,
     },
 
     #[serde(rename = "effect_node_updated")]
@@ -131,6 +133,7 @@ pub enum SseEvent {
         id: String,
         title: Option<String>,
         config: Option<serde_json::Value>,
+        discoverable: Option<bool>,
     },
 
     #[serde(rename = "effect_node_deleted")]

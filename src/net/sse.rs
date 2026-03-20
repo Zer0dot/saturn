@@ -407,7 +407,7 @@ pub fn connect_sse(ctx: SseSignals) {
     // --- Effect events ---
 
     register_event(&es_rc, "effect.created", move |data: &str| {
-        if let Ok(SseEvent::EffectCreated { id, node_type, title, config }) =
+        if let Ok(SseEvent::EffectCreated { id, node_type, title, config, discoverable }) =
             serde_json::from_str::<SseEvent>(data)
         {
             let mut g = graph.write();
@@ -418,6 +418,7 @@ pub fn connect_sse(ctx: SseSignals) {
                 let mut effect = EffectNode::new(id, title);
                 effect.node_type = node_type;
                 effect.config = config_from_json(&config);
+                effect.discoverable = discoverable;
                 effect.x = angle.cos() * radius;
                 effect.y = angle.sin() * radius;
                 effect
@@ -427,7 +428,7 @@ pub fn connect_sse(ctx: SseSignals) {
     });
 
     register_event(&es_rc, "effect.updated", move |data: &str| {
-        if let Ok(SseEvent::EffectUpdated { id, title, config }) =
+        if let Ok(SseEvent::EffectUpdated { id, title, config, discoverable }) =
             serde_json::from_str::<SseEvent>(data)
         {
             if let Some(effect) = graph.write().effects.get_mut(&id) {
@@ -436,6 +437,9 @@ pub fn connect_sse(ctx: SseSignals) {
                 }
                 if let Some(c) = config {
                     effect.config = config_from_json(&c);
+                }
+                if let Some(d) = discoverable {
+                    effect.discoverable = d;
                 }
             }
         }

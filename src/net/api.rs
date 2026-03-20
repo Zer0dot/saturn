@@ -355,6 +355,8 @@ pub struct EffectData {
     pub title: String,
     pub node_type: String,
     pub config: serde_json::Value,
+    #[serde(default)]
+    pub discoverable: bool,
 }
 
 /// Fetch effect nodes connected to an agent.
@@ -406,11 +408,13 @@ pub async fn create_effect(
     title: &str,
     node_type: &str,
     config: &serde_json::Value,
+    discoverable: bool,
 ) -> Result<EffectResponse, String> {
     let body = serde_json::json!({
         "title": title,
         "node_type": node_type,
         "config": config,
+        "discoverable": discoverable,
     });
     let resp = Request::post(&format!("{BASE_URL}/effects"))
         .json(&body)
@@ -433,6 +437,7 @@ pub async fn update_effect(
     id: &str,
     title: Option<&str>,
     config: Option<&serde_json::Value>,
+    discoverable: Option<bool>,
 ) -> Result<EffectResponse, String> {
     let mut body = serde_json::json!({});
     if let Some(t) = title {
@@ -440,6 +445,9 @@ pub async fn update_effect(
     }
     if let Some(c) = config {
         body["config"] = c.clone();
+    }
+    if let Some(d) = discoverable {
+        body["discoverable"] = serde_json::json!(d);
     }
     let resp = Request::put(&format!("{BASE_URL}/effects/{id}"))
         .json(&body)

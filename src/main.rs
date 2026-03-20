@@ -91,6 +91,7 @@ fn App() -> Element {
                                 headers: ed.config.get("headers").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string()),
                                 payload_template: ed.config.get("payload_template").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
                             };
+                            effect.discoverable = ed.discoverable;
                             effect.x = angle.cos() * radius;
                             effect.y = angle.sin() * radius;
                             effects.insert(ed.id, effect);

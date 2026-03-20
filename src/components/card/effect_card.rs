@@ -65,9 +65,9 @@ pub fn EffectCard(effect_id: String) -> Element {
             });
 
             let result = if is_local {
-                api::create_effect(&effect.title, &effect.node_type, &config).await
+                api::create_effect(&effect.title, &effect.node_type, &config, effect.discoverable).await
             } else {
-                api::update_effect(&id, Some(&effect.title), Some(&config)).await
+                api::update_effect(&id, Some(&effect.title), Some(&config), Some(effect.discoverable)).await
             };
 
             match result {
@@ -92,6 +92,7 @@ pub fn EffectCard(effect_id: String) -> Element {
     let eid_method = effect_id.clone();
     let eid_headers = effect_id.clone();
     let eid_payload = effect_id.clone();
+    let eid_discoverable = effect_id.clone();
     let eid_delete = effect_id.clone();
     let headers_placeholder = "{}";
     let payload_placeholder = "Use curly-brace key placeholders for tool parameters";
@@ -128,6 +129,36 @@ pub fn EffectCard(effect_id: String) -> Element {
             // Config form
             div {
                 class: "flex-1 overflow-y-auto p-4 flex flex-col gap-3",
+
+                // Discoverable toggle
+                div {
+                    class: "flex items-center justify-between",
+                    div {
+                        label { class: "text-xs font-medium text-gray-400 uppercase tracking-wider", "Discoverable" }
+                        p { class: "text-xs text-gray-600", "Agents can find and connect to this effect" }
+                    }
+                    button {
+                        class: if effect.discoverable {
+                            "w-10 h-5 rounded-full bg-purple-600 relative transition-colors"
+                        } else {
+                            "w-10 h-5 rounded-full bg-gray-600 relative transition-colors"
+                        },
+                        onclick: move |_| {
+                            if let Some(e) = graph.write().effects.get_mut(&eid_discoverable) {
+                                e.discoverable = !e.discoverable;
+                            }
+                            save_version += 1;
+                            save_status.set("");
+                        },
+                        div {
+                            class: if effect.discoverable {
+                                "w-4 h-4 rounded-full bg-white absolute top-0.5 right-0.5 transition-all"
+                            } else {
+                                "w-4 h-4 rounded-full bg-white absolute top-0.5 left-0.5 transition-all"
+                            },
+                        }
+                    }
+                }
 
                 div {
                     class: "flex flex-col gap-1",
