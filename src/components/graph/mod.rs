@@ -111,7 +111,10 @@ pub fn GraphLayer() -> Element {
             }
         }
 
-        // Connection preview bezier (during drag)
+        // Connection preview bezier (during drag).
+        // Always rendered, hidden via opacity — Dioxus 0.7 VDOM diffing crashes
+        // (CharacterData/HierarchyRequestError) when conditional SVG elements are
+        // inserted/removed during rapid re-renders. Remove workaround on Dioxus 0.8+.
         {
             let preview_path = connecting.as_ref().and_then(|(from_node_id, from_port_id)| {
                 // Find source node position (could be agent or effect)
@@ -173,19 +176,20 @@ pub fn GraphLayer() -> Element {
                     || from_kind == Some(crate::models::PortKind::ToolOut);
                 Some(bezier_path(px, py, tx, ty, out_to_in))
             });
-            match preview_path {
-                Some(ref d) => rsx! {
-                    path {
-                        d: "{d}",
-                        fill: "none",
-                        stroke: "#3b82f6",
-                        stroke_width: "2",
-                        stroke_dasharray: "8,4",
-                        stroke_opacity: "0.5",
-                        pointer_events: "none",
-                    }
-                },
-                None => rsx! {},
+            let (preview_d, preview_opacity) = match preview_path {
+                Some(d) => (d, "0.5"),
+                None => (String::new(), "0"),
+            };
+            rsx! {
+                path {
+                    d: "{preview_d}",
+                    fill: "none",
+                    stroke: "#3b82f6",
+                    stroke_width: "2",
+                    stroke_dasharray: "8,4",
+                    stroke_opacity: "{preview_opacity}",
+                    pointer_events: "none",
+                }
             }
         }
 
@@ -221,55 +225,63 @@ pub fn GraphLayer() -> Element {
             }
         }
 
-        // Ghost preview when dragging a new node from sidebar
-        if let Some(creating_type) = creating {
-            {
-                let (gx, gy) = camera.screen_to_world(ghost_screen_x, ghost_screen_y);
-                let is_effect = creating_type != "agent";
-                let (stroke_color, label_offset) = if is_effect {
-                    ("#8b5cf6", effect_node::EFFECT_HEIGHT / 2.0 + 14.0)
-                } else {
-                    ("#3b82f6", NODE_RADIUS + 14.0)
-                };
-                rsx! {
-                    if is_effect {
-                        rect {
-                            x: "{gx - effect_node::EFFECT_WIDTH / 2.0}",
-                            y: "{gy - effect_node::EFFECT_HEIGHT / 2.0}",
-                            width: "{effect_node::EFFECT_WIDTH}",
-                            height: "{effect_node::EFFECT_HEIGHT}",
-                            rx: "{effect_node::EFFECT_RX}",
-                            fill: "#1a1025",
-                            stroke: "{stroke_color}",
-                            stroke_width: "2",
-                            stroke_dasharray: "6,3",
-                            opacity: "0.6",
-                            pointer_events: "none",
-                        }
-                    } else {
-                        circle {
-                            cx: "{gx}",
-                            cy: "{gy}",
-                            r: "{NODE_RADIUS}",
-                            fill: "#1e293b",
-                            stroke: "{stroke_color}",
-                            stroke_width: "2",
-                            stroke_dasharray: "6,3",
-                            opacity: "0.6",
-                            pointer_events: "none",
-                        }
-                    }
-                    text {
-                        x: "{gx}",
-                        y: "{gy + label_offset}",
-                        text_anchor: "middle",
-                        fill: "#94a3b8",
-                        font_size: "11",
-                        opacity: "0.6",
-                        pointer_events: "none",
-                        class: "node-label",
-                        "Drop to place"
-                    }
+        // Ghost preview when dragging a new node from sidebar.
+        // Both rect (effect) and circle (agent) are always rendered, hidden via
+        // opacity — same Dioxus 0.7 VDOM workaround as above.
+        {
+            let (ghost_visible, is_effect) = match creating {
+                Some(t) => (true, t != "agent"),
+                None => (false, false),
+            };
+            let ghost_opacity = if ghost_visible { "0.6" } else { "0" };
+            let (gx, gy) = if ghost_visible {
+                camera.screen_to_world(ghost_screen_x, ghost_screen_y)
+            } else {
+                (0.0, 0.0)
+            };
+            let effect_opacity = if ghost_visible && is_effect { "0.6" } else { "0" };
+            let agent_opacity = if ghost_visible && !is_effect { "0.6" } else { "0" };
+            let label_y = if is_effect {
+                gy + effect_node::EFFECT_HEIGHT / 2.0 + 14.0
+            } else {
+                gy + NODE_RADIUS + 14.0
+            };
+            let stroke_color = if is_effect { "#8b5cf6" } else { "#3b82f6" };
+            rsx! {
+                rect {
+                    x: "{gx - effect_node::EFFECT_WIDTH / 2.0}",
+                    y: "{gy - effect_node::EFFECT_HEIGHT / 2.0}",
+                    width: "{effect_node::EFFECT_WIDTH}",
+                    height: "{effect_node::EFFECT_HEIGHT}",
+                    rx: "{effect_node::EFFECT_RX}",
+                    fill: "#1a1025",
+                    stroke: "{stroke_color}",
+                    stroke_width: "2",
+                    stroke_dasharray: "6,3",
+                    opacity: "{effect_opacity}",
+                    pointer_events: "none",
+                }
+                circle {
+                    cx: "{gx}",
+                    cy: "{gy}",
+                    r: "{NODE_RADIUS}",
+                    fill: "#1e293b",
+                    stroke: "{stroke_color}",
+                    stroke_width: "2",
+                    stroke_dasharray: "6,3",
+                    opacity: "{agent_opacity}",
+                    pointer_events: "none",
+                }
+                text {
+                    x: "{gx}",
+                    y: "{label_y}",
+                    text_anchor: "middle",
+                    fill: "#94a3b8",
+                    font_size: "11",
+                    opacity: "{ghost_opacity}",
+                    pointer_events: "none",
+                    class: "node-label",
+                    "Drop to place"
                 }
             }
         }

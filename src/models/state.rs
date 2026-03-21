@@ -48,6 +48,7 @@ pub struct UiState {
     pub card_z_indices: HashMap<String, u32>,
     pub card_positions: HashMap<String, (f64, f64)>,
     pub card_sizes: HashMap<String, (f64, f64)>,
+    pub card_tabs: HashMap<String, String>,
     pub next_z_index: u32,
     pub camera: Camera,
     pub dev_panel_open: bool,
@@ -91,6 +92,7 @@ impl Default for UiState {
             creating_node: None,
             next_node_number: 1,
             connecting_from: None,
+            card_tabs: HashMap::new(),
         }
     }
 }
@@ -113,7 +115,7 @@ pub struct SimParams {
 impl Default for SimParams {
     fn default() -> Self {
         Self {
-            repulsion_strength: 15.0,
+            repulsion_strength: 500.0,
             spring_stiffness: 0.05,
             spring_rest_length: 200.0,
             damping: 0.5,

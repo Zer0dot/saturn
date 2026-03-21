@@ -8,7 +8,7 @@ mod message_list;
 
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, InboxMessage, InboxStreamState};
+use crate::models::{GraphState, InboxMessage, InboxStreamState, UiState};
 use crate::net::api;
 use card_shell::CardShell;
 use config::ConfigView;
@@ -35,9 +35,23 @@ pub fn AgentCard(agent_id: String) -> Element {
         None => return rsx! {},
     };
 
+    let mut ui = use_context::<Signal<UiState>>();
+
     let is_local = agent_id.starts_with("local-");
-    let default_tab = if is_local { Tab::Config } else { Tab::History };
-    let mut active_tab = use_signal(move || default_tab);
+    let persisted_tab = ui.read().card_tabs.get(&agent_id).cloned();
+    let initial_tab = match persisted_tab.as_deref() {
+        Some("config") => Tab::Config,
+        Some("history") => Tab::History,
+        Some("inbox") => Tab::Inbox,
+        _ => {
+            // Persist the default tab so it survives remount from ID replacement
+            let tab = if is_local { Tab::Config } else { Tab::History };
+            let tab_str = if is_local { "config" } else { "history" };
+            ui.write().card_tabs.insert(agent_id.clone(), tab_str.to_string());
+            tab
+        }
+    };
+    let mut active_tab = use_signal(move || initial_tab);
 
     // Track current agent to detect switches (component is reused, not remounted)
     let mut current_agent = use_signal(String::new);
@@ -47,7 +61,8 @@ pub fn AgentCard(agent_id: String) -> Element {
 
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
-        active_tab.set(default_tab);
+        // Don't reset active_tab — preserves tab across ID replacement
+        // (local-N → UUID) and genuine agent switches
         inbox_messages.set(Vec::new());
         inbox_loaded.set(false);
     }
@@ -153,23 +168,37 @@ pub fn AgentCard(agent_id: String) -> Element {
                 interrupted: node.interrupted,
             }
             // Tab bar
-            div {
+            {
+                let tab_aid_1 = agent_id.clone();
+                let tab_aid_2 = agent_id.clone();
+                let tab_aid_3 = agent_id.clone();
+                rsx! { div {
                 class: "flex border-b border-gray-700 shrink-0",
                 button {
                     class: tab_class(config_active),
-                    onclick: move |_| active_tab.set(Tab::Config),
+                    onclick: move |_| {
+                        active_tab.set(Tab::Config);
+                        ui.write().card_tabs.insert(tab_aid_1.clone(), "config".to_string());
+                    },
                     "Config"
                 }
                 button {
                     class: tab_class(history_active),
-                    onclick: move |_| active_tab.set(Tab::History),
+                    onclick: move |_| {
+                        active_tab.set(Tab::History);
+                        ui.write().card_tabs.insert(tab_aid_2.clone(), "history".to_string());
+                    },
                     "History"
                 }
                 button {
                     class: tab_class(inbox_active),
-                    onclick: move |_| active_tab.set(Tab::Inbox),
+                    onclick: move |_| {
+                        active_tab.set(Tab::Inbox);
+                        ui.write().card_tabs.insert(tab_aid_3.clone(), "inbox".to_string());
+                    },
                     "Inbox"
                 }
+            } }
             }
             // Tab content
             div {

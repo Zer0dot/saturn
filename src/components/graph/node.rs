@@ -52,8 +52,9 @@ pub fn NodeCircle(
         g {
             opacity: "{opacity}",
 
-            // Status ring — always rendered to avoid Dioxus VDOM diffing
-            // issues with conditional SVG elements. Hidden via opacity when inactive.
+            // Status ring — always rendered, hidden via opacity when inactive.
+            // Dioxus 0.7 VDOM workaround: conditional SVG elements crash the
+            // diffing engine during rapid re-renders. Remove on 0.8+.
             {
                 let (ring_stroke, ring_opacity, ring_class) = if interrupted {
                     ("#ef4444", "0.8", "compaction-ring")
@@ -247,23 +248,29 @@ pub fn NodeCircle(
                 "{display_title}"
             }
 
-            // Inbox count badge
-            if inbox_count > 0 {
-                circle {
-                    cx: "{x + NODE_RADIUS * 0.7}",
-                    cy: "{y - NODE_RADIUS * 0.7}",
-                    r: "8",
-                    fill: "#ef4444",
-                }
-                text {
-                    x: "{x + NODE_RADIUS * 0.7}",
-                    y: "{y - NODE_RADIUS * 0.7 + 3.5}",
-                    text_anchor: "middle",
-                    fill: "white",
-                    font_size: "9",
-                    font_weight: "bold",
-                    class: "node-label",
-                    "{inbox_count}"
+            // Inbox count badge — always rendered, hidden via opacity.
+            // Same Dioxus 0.7 VDOM workaround as status ring above.
+            {
+                let badge_opacity = if inbox_count > 0 { "1" } else { "0" };
+                rsx! {
+                    circle {
+                        cx: "{x + NODE_RADIUS * 0.7}",
+                        cy: "{y - NODE_RADIUS * 0.7}",
+                        r: "8",
+                        fill: "#ef4444",
+                        opacity: "{badge_opacity}",
+                    }
+                    text {
+                        x: "{x + NODE_RADIUS * 0.7}",
+                        y: "{y - NODE_RADIUS * 0.7 + 3.5}",
+                        text_anchor: "middle",
+                        fill: "white",
+                        font_size: "9",
+                        font_weight: "bold",
+                        class: "node-label",
+                        opacity: "{badge_opacity}",
+                        "{inbox_count}"
+                    }
                 }
             }
         }

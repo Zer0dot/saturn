@@ -71,6 +71,7 @@ pub fn CardShell(
     let mut card_width = use_signal(move || init_w);
     let mut card_height = use_signal(move || init_h);
     let mut resizing = use_signal(|| false);
+    let mut resize_start = use_signal(|| None::<(f64, f64, f64, f64)>); // (mouse_x, mouse_y, width, height)
     let mut dragging_card = use_signal(|| false);
     let mut drag_start = use_signal(|| None::<(f64, f64, f64, f64)>);
 
@@ -78,7 +79,6 @@ pub fn CardShell(
     let h = card_height();
 
     let card_container_id = format!("card-{}", card_id);
-    let card_container_id_resize = card_container_id.clone();
 
     // Window-level mousemove/mouseup for resize + card dragging
     let listener_handles: Rc<RefCell<Vec<ListenerHandle>>> =
@@ -91,16 +91,11 @@ pub fn CardShell(
     use_effect(move || {
         handles_effect.borrow_mut().clear();
         let window: web_sys::EventTarget = web_sys::window().unwrap().into();
-        let container_id = card_container_id_resize.clone();
 
         let mm_handle = dom::add_listener(&window, "mousemove", move |evt: web_sys::Event| {
             let evt: web_sys::MouseEvent = evt.dyn_into().unwrap();
             if resizing() {
-                let window = web_sys::window().unwrap();
-                let document = window.document().unwrap();
-                if let Some(el) = document.get_element_by_id(&container_id) {
-                    let rect = el.get_bounding_client_rect();
-                    // Unpinned cards are CSS-scaled by zoom — divide screen delta by scale
+                if let Some((mx0, my0, w0, h0)) = resize_start() {
                     let ui_r = ui.read();
                     let scale = if ui_r.pinned_cards.contains(&*current_card_id.read()) {
                         1.0
@@ -108,8 +103,11 @@ pub fn CardShell(
                         ui_r.camera.zoom
                     };
                     drop(ui_r);
-                    let new_w = ((evt.client_x() as f64 - rect.left()) / scale).max(MIN_WIDTH);
-                    let new_h = ((evt.client_y() as f64 - rect.top()) / scale).max(MIN_HEIGHT);
+                    // Mouse delta in screen pixels, divided by scale for CSS units
+                    let dx = (evt.client_x() as f64 - mx0) / scale;
+                    let dy = (evt.client_y() as f64 - my0) / scale;
+                    let new_w = (w0 + dx).max(MIN_WIDTH);
+                    let new_h = (h0 + dy).max(MIN_HEIGHT);
                     card_width.set(new_w);
                     card_height.set(new_h);
                     ui.write()
@@ -129,9 +127,11 @@ pub fn CardShell(
 
         let mut resizing_up = resizing;
         let mut dragging_up = dragging_card;
+        let mut resize_start_up = resize_start;
         let mu_handle = dom::add_listener(&window, "mouseup", move |_evt: web_sys::Event| {
             if resizing_up() {
                 resizing_up.set(false);
+                resize_start_up.set(None);
             }
             if dragging_up() {
                 dragging_up.set(false);
@@ -253,6 +253,8 @@ pub fn CardShell(
                     class: "absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize",
                     onmousedown: move |evt| {
                         evt.stop_propagation();
+                        let coords = evt.page_coordinates();
+                        resize_start.set(Some((coords.x, coords.y, card_width(), card_height())));
                         resizing.set(true);
                     },
                     svg {
