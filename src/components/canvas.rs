@@ -18,6 +18,7 @@ pub fn Canvas() -> Element {
 
     rsx! {
         svg {
+            id: "canvas",
             class: "flex-1 w-full bg-gray-950",
             style: "min-height: 0; cursor: {cur};",
 

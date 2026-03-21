@@ -12,8 +12,9 @@ const MIN_WIDTH: f64 = 280.0;
 const MIN_HEIGHT: f64 = 200.0;
 const DEFAULT_WIDTH: f64 = 480.0;
 const DEFAULT_HEIGHT: f64 = 600.0;
-const CARD_OFFSET_X: f64 = 30.0;
-const CARD_OFFSET_Y: f64 = -100.0;
+// World-unit offset from node center to card top-left (right edge of node + small gap)
+const CARD_OFFSET_WX: f64 = 22.0;
+const CARD_OFFSET_WY: f64 = 0.0;
 
 /// Shared card shell: positioning, z-index, pinning, dragging, resize.
 /// Wraps card-specific content passed as children.
@@ -34,11 +35,23 @@ pub fn CardShell(
     let ui_r = ui.read();
     let is_pinned = ui_r.pinned_cards.contains(&card_id);
     let z_index = ui_r.card_z_indices.get(&card_id).copied().unwrap_or(0);
-    let (sx, sy) = ui_r.camera.world_to_screen(node_x, node_y);
+    let zoom = ui_r.camera.zoom;
+    // SVG element's page offset — needed because world_to_screen returns SVG-local
+    // coordinates, but cards are absolutely positioned in the viewport.
+    let svg_offset = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("canvas"))
+        .map(|el| {
+            let rect = el.get_bounding_client_rect();
+            (rect.left(), rect.top())
+        })
+        .unwrap_or((0.0, 0.0));
+
     let (card_left, card_top) = if let Some(&(px, py)) = ui_r.card_positions.get(&card_id) {
         (px, py)
     } else {
-        (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y)
+        let (sx, sy) = ui_r.camera.world_to_screen(node_x + CARD_OFFSET_WX, node_y + CARD_OFFSET_WY);
+        (sx + svg_offset.0, sy + svg_offset.1)
     };
     let pass_through = ui_r.panning
         || ui_r.dragging_node.is_some()
@@ -87,8 +100,16 @@ pub fn CardShell(
                 let document = window.document().unwrap();
                 if let Some(el) = document.get_element_by_id(&container_id) {
                     let rect = el.get_bounding_client_rect();
-                    let new_w = (evt.client_x() as f64 - rect.left()).max(MIN_WIDTH);
-                    let new_h = (evt.client_y() as f64 - rect.top()).max(MIN_HEIGHT);
+                    // Unpinned cards are CSS-scaled by zoom — divide screen delta by scale
+                    let ui_r = ui.read();
+                    let scale = if ui_r.pinned_cards.contains(&*current_card_id.read()) {
+                        1.0
+                    } else {
+                        ui_r.camera.zoom
+                    };
+                    drop(ui_r);
+                    let new_w = ((evt.client_x() as f64 - rect.left()) / scale).max(MIN_WIDTH);
+                    let new_h = ((evt.client_y() as f64 - rect.top()) / scale).max(MIN_HEIGHT);
                     card_width.set(new_w);
                     card_height.set(new_h);
                     ui.write()
@@ -144,11 +165,19 @@ pub fn CardShell(
             drop(g);
             let mut ui_w = ui.write();
             if let Some((nx, ny)) = node_pos {
-                let (sx, sy) = ui_w.camera.world_to_screen(nx, ny);
-                ui_w.card_positions.insert(
-                    pin_card_id.clone(),
-                    (sx + CARD_OFFSET_X, sy + CARD_OFFSET_Y),
+                let (sx, sy) = ui_w.camera.world_to_screen(
+                    nx + CARD_OFFSET_WX,
+                    ny + CARD_OFFSET_WY,
                 );
+                let svg_off = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id("canvas"))
+                    .map(|el| {
+                        let rect = el.get_bounding_client_rect();
+                        (rect.left(), rect.top())
+                    })
+                    .unwrap_or((0.0, 0.0));
+                ui_w.card_positions.insert(pin_card_id.clone(), (sx + svg_off.0, sy + svg_off.1));
             }
             ui_w.pinned_cards.insert(pin_card_id.clone());
             if ui_w.selected_node.as_deref() == Some(pin_card_id.as_str()) {
@@ -180,7 +209,11 @@ pub fn CardShell(
     rsx! {
         div {
             class: "agent-card",
-            style: "left: {card_left}px; top: {card_top}px; z-index: {z_index}; pointer-events: {card_pointer};",
+            style: if is_pinned {
+                format!("left: {card_left}px; top: {card_top}px; z-index: {z_index}; pointer-events: {card_pointer};")
+            } else {
+                format!("left: {card_left}px; top: {card_top}px; z-index: {z_index}; pointer-events: {card_pointer}; transform: scale({zoom}); transform-origin: top left;")
+            },
             onmousedown: move |evt| {
                 evt.stop_propagation();
                 // Z-index

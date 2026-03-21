@@ -257,7 +257,7 @@ fn fit_to_viewport(graph: &Signal<GraphState>, ui: &mut Signal<UiState>) {
 
     let (vw, vh) = web_sys::window()
         .and_then(|w| w.document())
-        .and_then(|d| d.query_selector("svg").ok().flatten())
+        .and_then(|d| d.get_element_by_id("canvas"))
         .map(|el| {
             let rect = el.get_bounding_client_rect();
             (rect.width(), rect.height())
