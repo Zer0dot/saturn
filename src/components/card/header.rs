@@ -43,16 +43,17 @@ pub fn CardHeader(
                         style: "background-color: {status_col}; color: white;",
                         "{status_label}"
                     }
-                    if interrupted {
-                        span {
-                            class: "text-xs px-1.5 py-0.5 rounded bg-red-600 text-white",
-                            "interrupted"
-                        }
-                    } else if compacting {
-                        span {
-                            class: "text-xs px-1.5 py-0.5 rounded bg-amber-600 text-white",
-                            "compacting..."
-                        }
+                    // Always render both badges, toggle via display — Dioxus 0.7
+                    // VDOM workaround for conditional DOM elements.
+                    span {
+                        class: "text-xs px-1.5 py-0.5 rounded bg-red-600 text-white",
+                        style: if interrupted { "" } else { "display: none;" },
+                        "interrupted"
+                    }
+                    span {
+                        class: "text-xs px-1.5 py-0.5 rounded bg-amber-600 text-white",
+                        style: if compacting && !interrupted { "" } else { "display: none;" },
+                        "compacting..."
                     }
                 }
             }

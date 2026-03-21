@@ -229,19 +229,31 @@ pub fn HistoryView(agent_id: String) -> Element {
                 p { class: "text-xs text-gray-500 text-center py-4", "No history" }
             }
 
+            // Key by timestamp+index for stability — index-only keys cause
+            // VDOM crashes when entries are prepended during rapid SSE updates.
             for (i, entry) in entry_list.iter().enumerate() {
-                HistoryRow {
-                    key: "{i}",
-                    entry: entry.clone(),
-                    tick: t,
+                {
+                    let entry_key = format!("{}-{i}", entry.created_at as i64);
+                    rsx! {
+                        HistoryRow {
+                            key: "{entry_key}",
+                            entry: entry.clone(),
+                            tick: t,
+                        }
+                    }
                 }
             }
 
-            // Streaming preview row
-            if let Some(ref text) = stream_text {
-                if !text.is_empty() {
+            // Streaming preview row — always rendered, hidden via display
+            // to avoid Dioxus 0.7 VDOM crash from conditional DOM insertion.
+            {
+                let stream_visible = stream_text.as_ref().is_some_and(|t| !t.is_empty());
+                let stream_display = if stream_visible { "" } else { "display: none;" };
+                let stream_content = stream_text.as_deref().unwrap_or_default();
+                rsx! {
                     div {
                         class: "mb-2 p-2 bg-gray-800 rounded text-xs",
+                        style: "{stream_display}",
                         div {
                             class: "flex items-center gap-2 mb-1",
                             span { class: "font-bold text-green-400", "AST" }
@@ -249,7 +261,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                         }
                         div {
                             class: "text-gray-300 break-words",
-                            {render_text_with_files(text, "Assistant")}
+                            {render_text_with_files(stream_content, "Assistant")}
                         }
                     }
                 }
