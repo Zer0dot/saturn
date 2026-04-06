@@ -185,3 +185,19 @@ pub struct InboxStreamState {
     pub new_messages: Vec<(String, InboxMessage)>,
     pub processed_ids: Vec<(String, String)>,
 }
+
+/// A pending `ask_user` callback from an agent that needs a user response.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingQuestion {
+    pub agent_id: String,
+    pub agent_title: String,
+    pub callback_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub created_at: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AskUserState {
+    pub pending: Vec<PendingQuestion>,
+}

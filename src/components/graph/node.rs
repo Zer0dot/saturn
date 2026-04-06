@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::{node_fill, node_stroke, workstream_color};
-use crate::models::{AgentStatus, Connection, GraphState, NodeCategory, UiState};
+use crate::models::{AgentStatus, AskUserState, Connection, GraphState, NodeCategory, UiState};
 
 pub const NODE_RADIUS: f64 = 20.0;
 
@@ -20,6 +20,8 @@ pub fn NodeCircle(
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
+    let ask_user = use_context::<Signal<AskUserState>>();
+    let has_pending_question = ask_user.read().pending.iter().any(|q| q.agent_id == id);
 
     let fill = node_fill(&status);
     let stroke = if let Some(ref ws) = workstream {
@@ -55,11 +57,14 @@ pub fn NodeCircle(
             // Status ring — always rendered, hidden via opacity when inactive.
             // Dioxus 0.7 VDOM workaround: conditional SVG elements crash the
             // diffing engine during rapid re-renders. Remove on 0.8+.
+            // Priority: interrupted > compacting > pending_question > executing
             {
                 let (ring_stroke, ring_opacity, ring_class) = if interrupted {
                     ("#ef4444", "0.8", "compaction-ring")
                 } else if compacting {
                     ("#f59e0b", "0.7", "compaction-ring")
+                } else if has_pending_question {
+                    ("#a855f7", "0.8", "glow-ring")
                 } else if is_executing {
                     ("#3b82f6", "0.6", "glow-ring")
                 } else {

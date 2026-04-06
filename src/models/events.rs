@@ -152,4 +152,14 @@ pub enum SseEvent {
         agent_id: String,
         effect_node_id: String,
     },
+
+    #[serde(rename = "agent_ask_user")]
+    AgentAskUser {
+        agent_id: String,
+        agent_title: String,
+        callback_id: String,
+        question: String,
+        #[serde(default)]
+        options: Vec<String>,
+    },
 }

@@ -23,6 +23,7 @@ pub struct SseSignals {
     pub history_stream: Signal<HistoryStreamState>,
     pub inbox_stream: Signal<InboxStreamState>,
     pub streaming: Signal<StreamingState>,
+    pub ask_user: Signal<AskUserState>,
 }
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -37,6 +38,7 @@ pub fn connect_sse(ctx: SseSignals) {
         mut history_stream,
         mut inbox_stream,
         mut streaming,
+        mut ask_user,
     } = ctx;
     let url = format!("{BASE_URL}/events");
     let es = match web_sys::EventSource::new(&url) {
@@ -329,6 +331,9 @@ pub fn connect_sse(ctx: SseSignals) {
             for edge in g.edges.values_mut() {
                 edge.pending_callbacks.remove(&id);
             }
+            drop(g);
+            // Also clear any pending ask_user question with this callback_id
+            ask_user.write().pending.retain(|q| q.callback_id != id);
         }
         update_timestamp(&mut conn);
     });
@@ -339,6 +344,26 @@ pub fn connect_sse(ctx: SseSignals) {
             for edge in g.edges.values_mut() {
                 edge.pending_callbacks.remove(&id);
             }
+            drop(g);
+            ask_user.write().pending.retain(|q| q.callback_id != id);
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "agent.ask_user", move |data: &str| {
+        if let Ok(SseEvent::AgentAskUser { agent_id, agent_title, callback_id, question, options }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let now = js_sys::Date::now() / 1000.0;
+            let q = PendingQuestion {
+                agent_id,
+                agent_title,
+                callback_id,
+                question,
+                options,
+                created_at: now,
+            };
+            ask_user.write().pending.push(q);
         }
         update_timestamp(&mut conn);
     });
