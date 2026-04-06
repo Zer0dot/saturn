@@ -19,17 +19,6 @@ enum MessageKind {
 }
 
 fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
-    web_sys::console::log_1(&format!(
-        "[classify] role={:?} content_type={} content_preview={}",
-        entry.role,
-        match &entry.content {
-            Value::String(_) => "string",
-            Value::Array(_) => "array",
-            Value::Object(_) => "object",
-            _ => "other",
-        },
-        &serde_json::to_string(&entry.content).unwrap_or_default()[..200.min(serde_json::to_string(&entry.content).unwrap_or_default().len())]
-    ).into());
     match entry.role.as_str() {
         "System" => MessageKind::System,
         "Tool" => MessageKind::ToolUse,
