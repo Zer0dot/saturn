@@ -19,8 +19,6 @@ impl NodeCategory {
     pub fn ports(&self) -> &'static [PortDef] {
         match self {
             Self::Agent => &[
-                PortDef { id: "msg-in", kind: PortKind::MessageIn, angle: PI },
-                PortDef { id: "msg-out", kind: PortKind::MessageOut, angle: 0.0 },
                 PortDef { id: "tool-out", kind: PortKind::ToolOut, angle: HALF_PI },
             ],
             Self::Effect => &[
@@ -32,8 +30,6 @@ impl NodeCategory {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PortKind {
-    MessageIn,
-    MessageOut,
     ToolIn,
     ToolOut,
 }
@@ -41,11 +37,7 @@ pub enum PortKind {
 impl PortKind {
     /// Whether a connection from `self` to `target` is valid (directional).
     pub fn can_connect_to(self, target: PortKind) -> bool {
-        matches!(
-            (self, target),
-            (PortKind::MessageOut, PortKind::MessageIn)
-                | (PortKind::ToolOut, PortKind::ToolIn)
-        )
+        matches!((self, target), (PortKind::ToolOut, PortKind::ToolIn))
     }
 
     /// Whether these two ports can form a connection in either direction.
@@ -54,11 +46,7 @@ impl PortKind {
     }
 
     pub fn color(&self) -> &'static str {
-        match self {
-            Self::MessageIn => "#0d9488",
-            Self::MessageOut => "#3b82f6",
-            Self::ToolIn | Self::ToolOut => "#8b5cf6",
-        }
+        "#8b5cf6"
     }
 }
 

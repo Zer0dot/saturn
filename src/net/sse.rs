@@ -78,39 +78,80 @@ pub fn connect_sse(ctx: SseSignals) {
     register_event(&es_rc, "agent.spawned", move |data: &str| {
         if let Ok(SseEvent::AgentSpawned { id, parent_id, title, role }) = serde_json::from_str::<SseEvent>(data) {
             let mut g = graph.write();
-            let mut node = AgentNode::new(id.clone(), title, role, parent_id.clone());
 
-            // Spawn near parent (or centroid if no parent) with a small random offset
-            let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-            let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
-            let offset = 30.0 + (hash % 40) as f64;
+            // Check if this agent was canvas-placed under a local-* ID (race: SSE
+            // arrives before the HTTP response triggers replace_node_id). Match by
+            // title to correlate the local placeholder with the server UUID.
+            let local_match = g.nodes.iter()
+                .find(|(k, n)| k.starts_with("local-") && n.title == title)
+                .map(|(k, _)| k.clone());
 
-            let (base_x, base_y) = if let Some(ref pid) = parent_id {
-                g.nodes.get(pid)
-                    .map(|p| (p.x, p.y))
-                    .unwrap_or((0.0, 0.0))
-            } else {
-                // Use centroid of existing nodes
-                let count = g.nodes.len() as f64;
-                if count > 0.0 {
-                    let cx = g.nodes.values().map(|n| n.x).sum::<f64>() / count;
-                    let cy = g.nodes.values().map(|n| n.y).sum::<f64>() / count;
-                    (cx, cy)
-                } else {
-                    (0.0, 0.0)
+            if let Some(local_id) = local_match {
+                // Swap local-* → UUID in-place, preserving user's drop position
+                if let Some(mut existing) = g.nodes.remove(&local_id) {
+                    existing.id = id.clone();
+                    g.nodes.insert(id.clone(), existing);
                 }
-            };
+                // Update connections referencing the old local ID
+                for conn in &mut g.connections {
+                    if conn.from_node == local_id { conn.from_node = id.clone(); }
+                    if conn.to_node == local_id { conn.to_node = id.clone(); }
+                }
+                drop(g);
+                // Update UI state references
+                let mut ui_w = ui.write();
+                if ui_w.selected_node.as_deref() == Some(&local_id) {
+                    ui_w.selected_node = Some(id.clone());
+                }
+                if ui_w.pinned_cards.remove(&local_id) {
+                    ui_w.pinned_cards.insert(id.clone());
+                }
+                if let Some(pos) = ui_w.card_positions.remove(&local_id) {
+                    ui_w.card_positions.insert(id.clone(), pos);
+                }
+                if let Some(size) = ui_w.card_sizes.remove(&local_id) {
+                    ui_w.card_sizes.insert(id.clone(), size);
+                }
+                if let Some(z) = ui_w.card_z_indices.remove(&local_id) {
+                    ui_w.card_z_indices.insert(id.clone(), z);
+                }
+                if let Some(tab) = ui_w.card_tabs.remove(&local_id) {
+                    ui_w.card_tabs.insert(id.clone(), tab);
+                }
+            } else {
+                let mut node = AgentNode::new(id.clone(), title, role, parent_id.clone());
 
-            node.x = base_x + angle.cos() * offset;
-            node.y = base_y + angle.sin() * offset;
+                // Spawn near parent (or centroid if no parent) with a small random offset
+                let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+                let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
+                let offset = 30.0 + (hash % 40) as f64;
 
-            if let Some(ref pid) = parent_id {
-                g.ensure_edge(pid.clone(), id.clone());
+                let (base_x, base_y) = if let Some(ref pid) = parent_id {
+                    g.nodes.get(pid)
+                        .map(|p| (p.x, p.y))
+                        .unwrap_or((0.0, 0.0))
+                } else {
+                    let count = g.nodes.len() as f64;
+                    if count > 0.0 {
+                        let cx = g.nodes.values().map(|n| n.x).sum::<f64>() / count;
+                        let cy = g.nodes.values().map(|n| n.y).sum::<f64>() / count;
+                        (cx, cy)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+
+                node.x = base_x + angle.cos() * offset;
+                node.y = base_y + angle.sin() * offset;
+
+                if let Some(ref pid) = parent_id {
+                    g.ensure_edge(pid.clone(), id.clone());
+                }
+                // Skip insert if node already exists (e.g. replace_node_id already
+                // ran before SSE arrived). Preserves user's position and state.
+                g.nodes.entry(id).or_insert(node);
+                drop(g);
             }
-            // Skip insert if node already exists (e.g. placed from canvas before
-            // the SSE event arrived). Preserves user's position and state.
-            g.nodes.entry(id).or_insert(node);
-            drop(g);
             sim.write().running = true;
         }
         update_timestamp(&mut conn);

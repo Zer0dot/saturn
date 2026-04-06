@@ -135,7 +135,6 @@ pub fn EffectNodeRect(
                                                 });
                                                 if !duplicate {
                                                     let conn_id = format!("conn-{}", g.connections.len() + 1);
-                                                    let is_tool_conn = from_port == "tool-out" && to_port == "tool-in";
                                                     g.connections.push(Connection {
                                                         id: conn_id.clone(),
                                                         from_node: from_node.clone(),
@@ -144,17 +143,16 @@ pub fn EffectNodeRect(
                                                         to_port,
                                                     });
                                                     drop(g);
-                                                    if is_tool_conn {
-                                                        let a = from_node;
-                                                        let e = to_node;
-                                                        let cid = conn_id;
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            if let Err(err) = crate::net::api::connect_effect(&a, &e).await {
-                                                                web_sys::console::warn_1(&format!("[connect_effect] {err}").into());
-                                                                graph.write().connections.retain(|c| c.id != cid);
-                                                            }
-                                                        });
-                                                    }
+                                                    // All user-drawn connections are tool connections (agent→effect)
+                                                    let a = from_node;
+                                                    let e = to_node;
+                                                    let cid = conn_id;
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        if let Err(err) = crate::net::api::connect_effect(&a, &e).await {
+                                                            web_sys::console::warn_1(&format!("[connect_effect] {err}").into());
+                                                            graph.write().connections.retain(|c| c.id != cid);
+                                                        }
+                                                    });
                                                 }
                                             }
                                         }

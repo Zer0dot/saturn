@@ -21,7 +21,7 @@ pub fn port_position(node_x: f64, node_y: f64, port_id: &str) -> (f64, f64) {
 
 /// Build an SVG cubic bezier path string between two points.
 /// `out_to_in` indicates the control point direction: true = source pushes right,
-/// target pushes left (standard MessageOut→MessageIn). false = reversed.
+/// target pushes left (standard ToolOut→ToolIn). false = reversed.
 pub fn bezier_path(x1: f64, y1: f64, x2: f64, y2: f64, out_to_in: bool) -> String {
     let dx = (x2 - x1).abs();
     let offset = dx.mul_add(0.4, 0.0).max(50.0);

@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use crate::components::graph::GraphLayer;
 use crate::components::graph::connection::port_position;
 use crate::components::graph::effect_node::effect_port_position;
-use crate::models::{AgentNode, Connection, EffectNode, GraphState, NodeCategory, PortKind, SimState, UiState};
+use crate::models::{AgentNode, Connection, EffectNode, GraphState, NodeCategory, SimState, UiState};
 
 /// SVG canvas with pan/zoom. Full viewport between toolbar and status bar.
 #[component]
@@ -147,15 +147,9 @@ pub fn Canvas() -> Element {
                         drop(g);
 
                         if let Some((_, target_node, target_port)) = best {
-                            // Normalize: output port is always "from"
+                            // Normalize: ToolOut is always "from"
                             let (cn_from_node, cn_from_port, cn_to_node, cn_to_port) =
-                                if fk.can_connect_to(
-                                    [NodeCategory::Agent, NodeCategory::Effect].iter()
-                                        .flat_map(|c| c.ports().iter())
-                                        .find(|p| p.id == target_port)
-                                        .map(|p| p.kind)
-                                        .unwrap_or(PortKind::MessageIn)
-                                ) {
+                                if from_port_id == "tool-out" {
                                     (from_node, from_port_id, target_node, target_port)
                                 } else {
                                     (target_node, target_port, from_node, from_port_id)
@@ -167,7 +161,6 @@ pub fn Canvas() -> Element {
                             });
                             if !duplicate {
                                 let conn_id = format!("conn-{}", g.connections.len() + 1);
-                                let is_tool_conn = cn_from_port == "tool-out" && cn_to_port == "tool-in";
                                 g.connections.push(Connection {
                                     id: conn_id.clone(),
                                     from_node: cn_from_node.clone(),
@@ -177,19 +170,17 @@ pub fn Canvas() -> Element {
                                 });
                                 drop(g);
 
-                                // Fire API call for agent→effect connections
-                                if is_tool_conn {
-                                    let agent_id = cn_from_node;
-                                    let effect_id = cn_to_node;
-                                    let cid = conn_id;
-                                    wasm_bindgen_futures::spawn_local(async move {
-                                        if let Err(e) = crate::net::api::connect_effect(&agent_id, &effect_id).await {
-                                            web_sys::console::warn_1(&format!("[connect_effect] {e}").into());
-                                            // Rollback: remove the local connection
-                                            graph.write().connections.retain(|c| c.id != cid);
-                                        }
-                                    });
-                                }
+                                // All user-drawn connections are tool connections (agent→effect)
+                                let agent_id = cn_from_node;
+                                let effect_id = cn_to_node;
+                                let cid = conn_id;
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    if let Err(e) = crate::net::api::connect_effect(&agent_id, &effect_id).await {
+                                        web_sys::console::warn_1(&format!("[connect_effect] {e}").into());
+                                        // Rollback: remove the local connection
+                                        graph.write().connections.retain(|c| c.id != cid);
+                                    }
+                                });
                             }
                         }
                     }

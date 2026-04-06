@@ -90,15 +90,15 @@ pub fn GraphLayer() -> Element {
                             hovered_conn.set(if hovering { Some(hover_id.clone()) } else { None });
                         },
                         on_delete: move |id: String| {
-                            // Check if this is an agent→effect connection before removing
-                            let tool_conn = graph.read().connections.iter()
-                                .find(|c| c.id == id && c.from_port == "tool-out" && c.to_port == "tool-in")
+                            // All user-drawn connections are tool connections (agent→effect)
+                            let conn = graph.read().connections.iter()
+                                .find(|c| c.id == id)
                                 .map(|c| (c.from_node.clone(), c.to_node.clone()));
 
                             graph.write().connections.retain(|c| c.id != id);
                             hovered_conn.set(None);
 
-                            if let Some((agent_id, effect_id)) = tool_conn {
+                            if let Some((agent_id, effect_id)) = conn {
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Err(e) = crate::net::api::disconnect_effect(&agent_id, &effect_id).await {
                                         web_sys::console::warn_1(&format!("[disconnect_effect] {e}").into());
@@ -172,8 +172,7 @@ pub fn GraphLayer() -> Element {
                     (cx, cy)
                 };
 
-                let out_to_in = from_kind == Some(crate::models::PortKind::MessageOut)
-                    || from_kind == Some(crate::models::PortKind::ToolOut);
+                let out_to_in = from_kind == Some(crate::models::PortKind::ToolOut);
                 Some(bezier_path(px, py, tx, ty, out_to_in))
             });
             let (preview_d, preview_opacity) = match preview_path {

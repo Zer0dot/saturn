@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::{node_fill, node_stroke, workstream_color};
-use crate::models::{AgentStatus, Connection, GraphState, NodeCategory, PortKind, UiState};
+use crate::models::{AgentStatus, Connection, GraphState, NodeCategory, UiState};
 
 pub const NODE_RADIUS: f64 = 20.0;
 
@@ -190,9 +190,9 @@ pub fn NodeCircle(
                                                 let valid = drag_node != node_id_port_up
                                                     && drag_kind.is_some_and(|dk| dk.can_connect_either(port_kind));
                                                 if valid {
-                                                    // Normalize: MessageOut is always "from"
+                                                    // Normalize: ToolOut is always "from"
                                                     let (from_node, from_port, to_node, to_port) =
-                                                        if drag_kind == Some(PortKind::MessageOut) {
+                                                        if drag_port_id == "tool-out" {
                                                             (drag_node, drag_port_id, node_id_port_up.clone(), port_id)
                                                         } else {
                                                             (node_id_port_up.clone(), port_id, drag_node, drag_port_id)
@@ -205,7 +205,6 @@ pub fn NodeCircle(
                                                     });
                                                     if !duplicate {
                                                         let conn_id = format!("conn-{}", g.connections.len() + 1);
-                                                        let is_tool_conn = from_port == "tool-out" && to_port == "tool-in";
                                                         g.connections.push(Connection {
                                                             id: conn_id.clone(),
                                                             from_node: from_node.clone(),
@@ -214,17 +213,16 @@ pub fn NodeCircle(
                                                             to_port,
                                                         });
                                                         drop(g);
-                                                        if is_tool_conn {
-                                                            let a = from_node;
-                                                            let e = to_node;
-                                                            let cid = conn_id;
-                                                            wasm_bindgen_futures::spawn_local(async move {
-                                                                if let Err(err) = crate::net::api::connect_effect(&a, &e).await {
-                                                                    web_sys::console::warn_1(&format!("[connect_effect] {err}").into());
-                                                                    graph.write().connections.retain(|c| c.id != cid);
-                                                                }
-                                                            });
-                                                        }
+                                                        // All user-drawn connections are tool connections (agent→effect)
+                                                        let a = from_node;
+                                                        let e = to_node;
+                                                        let cid = conn_id;
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            if let Err(err) = crate::net::api::connect_effect(&a, &e).await {
+                                                                web_sys::console::warn_1(&format!("[connect_effect] {err}").into());
+                                                                graph.write().connections.retain(|c| c.id != cid);
+                                                            }
+                                                        });
                                                     }
                                                 }
                                             }
