@@ -6,12 +6,239 @@ use wasm_bindgen::JsCast;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
-use crate::models::{HistoryEntry, HistoryStreamState, SimState, StreamingState};
+use crate::models::{GraphState, HistoryEntry, HistoryStreamState, SimState, StreamingState};
 use crate::net::api;
+
+/// Classify a history entry into a chat message kind.
+enum MessageKind {
+    User,
+    Assistant,
+    AgentToAgent(String), // agent title or UUID fallback
+    ToolUse,              // tool call (Assistant role) or tool result (Tool role)
+    System,
+}
+
+fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
+    web_sys::console::log_1(&format!(
+        "[classify] role={:?} content_type={} content_preview={}",
+        entry.role,
+        match &entry.content {
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            _ => "other",
+        },
+        &serde_json::to_string(&entry.content).unwrap_or_default()[..200.min(serde_json::to_string(&entry.content).unwrap_or_default().len())]
+    ).into());
+    match entry.role.as_str() {
+        "System" => MessageKind::System,
+        "Tool" => MessageKind::ToolUse,
+        "Assistant" => {
+            if has_tool_calls(&entry.content) {
+                MessageKind::ToolUse
+            } else {
+                MessageKind::Assistant
+            }
+        }
+        "User" => {
+            // Check if this is from another agent (not the human user)
+            if let Some(ref from) = entry.from {
+                if from != "user" && from != "system" && from != "self" {
+                    // Format may be "<agent_id>:<title>" — extract the title
+                    let name = parse_agent_from(from, graph);
+                    return MessageKind::AgentToAgent(name);
+                }
+            }
+            MessageKind::User
+        }
+        _ => MessageKind::User,
+    }
+}
+
+fn has_tool_calls(content: &Value) -> bool {
+    match content {
+        Value::Object(map) => map.contains_key("ToolCall") || map.contains_key("tool_call"),
+        Value::Array(arr) => arr.iter().any(|item| {
+            item.as_object().is_some_and(|m| m.contains_key("ToolCall") || m.contains_key("tool_call"))
+        }),
+        _ => false,
+    }
+}
+
+/// Parse the `from` field which may be `"<agent_id>:<title>"` or just a UUID.
+/// Returns the agent title, falling back to graph lookup or truncated ID.
+fn parse_agent_from(from: &str, graph: &GraphState) -> String {
+    // Format: "<agent_id>:<title>" — extract the title after the colon
+    if let Some((_id, title)) = from.split_once(':') {
+        return title.to_string();
+    }
+    // Fallback: look up UUID in graph nodes
+    graph.nodes.get(from)
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| truncate_text(from, 12).to_string())
+}
+
+/// Strip the AMS envelope header from message content.
+/// Multi-line format: `[timestamp]\nFrom: LABEL (id)\nType: type\n\n<body>`
+/// The agent sees this metadata but the visualizer should display only the body.
+fn strip_envelope(text: &str) -> &str {
+    if !text.starts_with('[') {
+        return text;
+    }
+    // Look for "Type:" line followed by double newline — body starts after
+    if let Some(type_pos) = text.find("Type:") {
+        let after_type = &text[type_pos..];
+        if let Some(body_sep) = after_type.find("\n\n") {
+            let body_start = type_pos + body_sep + 2;
+            if body_start < text.len() {
+                return &text[body_start..];
+            }
+        }
+    }
+    text
+}
+
+/// Extract the tool function name from a tool call or tool response entry's content.
+fn extract_tool_name(content: &Value) -> String {
+    // Try ToolCall first (Assistant role entries)
+    let tc = match content {
+        Value::Object(map) => map.get("ToolCall").or(map.get("tool_call")).cloned(),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object().and_then(|m| m.get("ToolCall").or(m.get("tool_call")).cloned())
+        }),
+        _ => None,
+    };
+    if let Some(ref v) = tc {
+        // Search common field names for the function name
+        let name = v.get("fn_name")
+            .or(v.get("name"))
+            .or(v.get("function"))
+            .or(v.get("function_name"))
+            .or(v.get("tool_name"))
+            .and_then(|n| n.as_str());
+        if let Some(n) = name {
+            return n.to_string();
+        }
+        // Parse from call_id: "tool_name:index" → "tool_name"
+        if let Some(call_id) = v.get("call_id").and_then(|c| c.as_str()) {
+            if let Some((name, _)) = call_id.rsplit_once(':') {
+                return name.to_string();
+            }
+            return call_id.to_string();
+        }
+    }
+    // Try ToolResponse (Tool role entries) — extract name from call_id ("tool_name:index")
+    let tr = match content {
+        Value::Object(map) => map.get("ToolResponse").or(map.get("tool_response")).cloned(),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object().and_then(|m| m.get("ToolResponse").or(m.get("tool_response")).cloned())
+        }),
+        _ => None,
+    };
+    if let Some(ref v) = tr {
+        // Try explicit name fields first
+        let name = v.get("fn_name")
+            .or(v.get("name"))
+            .or(v.get("tool_name"))
+            .and_then(|n| n.as_str());
+        if let Some(n) = name {
+            return n.to_string();
+        }
+        // Parse from call_id: "tool_name:index" → "tool_name"
+        if let Some(call_id) = v.get("call_id").and_then(|c| c.as_str()) {
+            if let Some((name, _)) = call_id.rsplit_once(':') {
+                return name.to_string();
+            }
+            return call_id.to_string();
+        }
+    }
+    "tool".to_string()
+}
+
+/// A display-level item that may merge multiple history entries (e.g. ToolCall + ToolResponse).
+enum DisplayItem {
+    UserMsg(HistoryEntry),
+    AssistantMsg(HistoryEntry),
+    ToolUse {
+        key: String,
+        tool_name: String,
+        call_entry: Option<HistoryEntry>,
+        result_entry: Option<HistoryEntry>,
+    },
+    SystemMsg(HistoryEntry),
+    AgentMsg(HistoryEntry, String), // entry + agent name
+}
+
+impl DisplayItem {
+    fn key(&self) -> String {
+        match self {
+            Self::UserMsg(e) | Self::AssistantMsg(e) | Self::SystemMsg(e) => {
+                format!("{}", e.created_at as i64)
+            }
+            Self::ToolUse { key, .. } => key.clone(),
+            Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
+        }
+    }
+}
+
+/// Pre-process history entries into display items, merging consecutive
+/// ToolCall (Assistant) + ToolResponse (Tool) entries into a single ToolUse item.
+fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<DisplayItem> {
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let entry = &entries[i];
+        let kind = classify_entry(entry, graph);
+        match kind {
+            MessageKind::ToolUse => {
+                let tool_name = extract_tool_name(&entry.content);
+                // Check if this is a call (Assistant) followed by a result (Tool)
+                let is_call = entry.role == "Assistant";
+                if is_call {
+                    // Look ahead for matching ToolResponse
+                    let next = entries.get(i + 1);
+                    let has_result = next.is_some_and(|n| n.role == "Tool");
+                    if has_result {
+                        items.push(DisplayItem::ToolUse {
+                            key: format!("tool-{}", entry.created_at as i64),
+                            tool_name,
+                            call_entry: Some(entry.clone()),
+                            result_entry: Some(entries[i + 1].clone()),
+                        });
+                        i += 2;
+                        continue;
+                    }
+                    // Standalone tool call (no result yet)
+                    items.push(DisplayItem::ToolUse {
+                        key: format!("tool-{}", entry.created_at as i64),
+                        tool_name,
+                        call_entry: Some(entry.clone()),
+                        result_entry: None,
+                    });
+                } else {
+                    // Standalone tool result (orphaned — shouldn't happen often)
+                    items.push(DisplayItem::ToolUse {
+                        key: format!("tool-{}", entry.created_at as i64),
+                        tool_name,
+                        call_entry: None,
+                        result_entry: Some(entry.clone()),
+                    });
+                }
+            }
+            MessageKind::User => items.push(DisplayItem::UserMsg(entry.clone())),
+            MessageKind::Assistant => items.push(DisplayItem::AssistantMsg(entry.clone())),
+            MessageKind::System => items.push(DisplayItem::SystemMsg(entry.clone())),
+            MessageKind::AgentToAgent(name) => items.push(DisplayItem::AgentMsg(entry.clone(), name)),
+        }
+        i += 1;
+    }
+    items
+}
 
 #[component]
 pub fn HistoryView(agent_id: String) -> Element {
     let sim = use_context::<Signal<SimState>>();
+    let graph = use_context::<Signal<GraphState>>();
     let batch_size = sim.read().params.history_batch_size;
 
     let mut entries = use_signal(Vec::<HistoryEntry>::new);
@@ -27,6 +254,8 @@ pub fn HistoryView(agent_id: String) -> Element {
     let streaming = use_context::<Signal<StreamingState>>();
     let mut local_stream_text = use_signal(|| Option::<String>::None);
     let mut last_stream_len = use_signal(|| 0usize);
+    // Track which entries are expanded (tool calls, tool responses, agent messages)
+    let mut expanded_set = use_signal(std::collections::HashSet::<String>::new);
 
     let tick = use_tick(10_000);
 
@@ -42,6 +271,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         is_at_bottom.set(true);
         last_stream_len.set(0);
         local_stream_text.set(None);
+        expanded_set.set(std::collections::HashSet::new());
     }
 
     // Initial fetch (re-runs when current_agent changes)
@@ -209,12 +439,17 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     let entry_list = entries.read().clone();
     let stream_text = local_stream_text.read().clone();
+    let graph_read = graph.read();
     let t = tick;
+    let expanded_snapshot = expanded_set.read().clone();
+
+    // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
+    let display_items = build_display_items(&entry_list, &graph_read);
 
     rsx! {
         div {
             id: "{scroll_id}",
-            class: "h-full overflow-y-auto p-2",
+            class: "h-full overflow-y-auto p-3 flex flex-col gap-1",
             onscroll: onscroll,
 
             if loading() && !initial_loaded() {
@@ -229,22 +464,69 @@ pub fn HistoryView(agent_id: String) -> Element {
                 p { class: "text-xs text-gray-500 text-center py-4", "No history" }
             }
 
-            // Key by timestamp+index for stability — index-only keys cause
-            // VDOM crashes when entries are prepended during rapid SSE updates.
-            for (i, entry) in entry_list.iter().enumerate() {
+            for item in display_items.iter() {
                 {
-                    let entry_key = format!("{}-{i}", entry.created_at as i64);
-                    rsx! {
-                        HistoryRow {
-                            key: "{entry_key}",
-                            entry: entry.clone(),
-                            tick: t,
-                        }
+                    let item_key = item.key();
+                    let is_expanded = expanded_snapshot.contains(&item_key);
+                    let ek_toggle = item_key.clone();
+                    let _ = t; // triggers re-render so relative_time recomputes
+                    match item {
+                        DisplayItem::UserMsg(entry) => rsx! {
+                            ChatBubbleUser {
+                                key: "{item_key}",
+                                entry: entry.clone(),
+                            }
+                        },
+                        DisplayItem::AssistantMsg(entry) => rsx! {
+                            ChatBubbleAssistant {
+                                key: "{item_key}",
+                                entry: entry.clone(),
+                            }
+                        },
+                        DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
+                            ToolUseRow {
+                                key: "{item_key}",
+                                tool_name: tool_name.clone(),
+                                call_content: call_entry.as_ref().map(|e| e.content.clone()),
+                                result_content: result_entry.as_ref().map(|e| e.content.clone()),
+                                expanded: is_expanded,
+                                on_toggle: move |_| {
+                                    let mut set = expanded_set.write();
+                                    if set.contains(&ek_toggle) {
+                                        set.remove(&ek_toggle);
+                                    } else {
+                                        set.insert(ek_toggle.clone());
+                                    }
+                                },
+                            }
+                        },
+                        DisplayItem::SystemMsg(entry) => rsx! {
+                            SystemDivider {
+                                key: "{item_key}",
+                                entry: entry.clone(),
+                            }
+                        },
+                        DisplayItem::AgentMsg(entry, agent_name) => rsx! {
+                            AgentMessageChip {
+                                key: "{item_key}",
+                                entry: entry.clone(),
+                                agent_name: agent_name.clone(),
+                                expanded: is_expanded,
+                                on_toggle: move |_| {
+                                    let mut set = expanded_set.write();
+                                    if set.contains(&ek_toggle) {
+                                        set.remove(&ek_toggle);
+                                    } else {
+                                        set.insert(ek_toggle.clone());
+                                    }
+                                },
+                            }
+                        },
                     }
                 }
             }
 
-            // Streaming preview row — always rendered, hidden via display
+            // Streaming preview — always rendered, hidden via display
             // to avoid Dioxus 0.7 VDOM crash from conditional DOM insertion.
             {
                 let stream_visible = stream_text.as_ref().is_some_and(|t| !t.is_empty());
@@ -252,16 +534,18 @@ pub fn HistoryView(agent_id: String) -> Element {
                 let stream_content = stream_text.as_deref().unwrap_or_default();
                 rsx! {
                     div {
-                        class: "mb-2 p-2 bg-gray-800 rounded text-xs",
+                        class: "flex justify-start",
                         style: "{stream_display}",
                         div {
-                            class: "flex items-center gap-2 mb-1",
-                            span { class: "font-bold text-green-400", "AST" }
-                            span { class: "text-green-400 animate-pulse", "●" }
-                        }
-                        div {
-                            class: "text-gray-300 break-words",
-                            {render_text_with_files(stream_content, "Assistant")}
+                            class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
+                            div {
+                                class: "flex items-center gap-2 mb-1",
+                                span { class: "text-green-400 animate-pulse text-xs", "●" }
+                            }
+                            div {
+                                class: "text-gray-300 break-words",
+                                {render_text_with_files(stream_content, "Assistant")}
+                            }
                         }
                     }
                 }
@@ -279,68 +563,166 @@ fn scroll_to_bottom(id: &str) {
     }
 }
 
+// ── Chat bubble components ──────────────────────────────────────────────
+
 #[component]
-fn HistoryRow(entry: HistoryEntry, tick: u64) -> Element {
-    let mut expanded = use_signal(|| false);
-    let _ = tick; // triggers re-render so relative_time recomputes
-
-    let (role_color, role_label) = match entry.role.as_str() {
-        "System" => ("text-gray-500", "SYS"),
-        "User" => ("text-blue-400", "USR"),
-        "Assistant" => ("text-green-400", "AST"),
-        "Tool" => ("text-amber-400", "TOOL"),
-        _ => ("text-gray-400", &*entry.role),
-    };
-
+fn ChatBubbleUser(entry: HistoryEntry) -> Element {
     let time_str = relative_time(entry.created_at);
-
-    // System and Tool entries are collapsed by default
-    let default_collapsed = matches!(entry.role.as_str(), "System" | "Tool");
-    let is_collapsed = if default_collapsed { !expanded() } else { false };
-
     rsx! {
         div {
-            class: "mb-2 p-2 bg-gray-800 rounded text-xs",
-            // Header
+            class: "flex justify-end",
             div {
-                class: "flex items-center justify-between mb-1",
+                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/40 border border-blue-800/50 text-xs",
                 div {
-                    class: "flex items-center gap-2",
-                    span {
-                        class: "font-bold {role_color}",
-                        "{role_label}"
-                    }
-                    span { class: "text-gray-500", "{time_str}" }
+                    class: "text-gray-200 break-words",
+                    {render_content(&entry.content, "User")}
                 }
-                if default_collapsed {
-                    button {
-                        class: "text-gray-500 hover:text-gray-300 text-xs",
-                        onclick: move |_| {
-                            let current = expanded();
-                            expanded.set(!current);
-                        },
-                        if is_collapsed { "+" } else { "-" }
-                    }
-                }
-            }
-            // Content
-            if !is_collapsed {
                 div {
-                    class: "text-gray-300 break-words",
-                    {render_content(&entry.content, &entry.role)}
+                    class: "text-right mt-1",
+                    span { class: "text-gray-500 text-[10px]", "{time_str}" }
                 }
             }
         }
     }
 }
 
+#[component]
+fn ChatBubbleAssistant(entry: HistoryEntry) -> Element {
+    let time_str = relative_time(entry.created_at);
+    rsx! {
+        div {
+            class: "flex justify-start",
+            div {
+                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
+                div {
+                    class: "text-gray-300 break-words",
+                    {render_content(&entry.content, "Assistant")}
+                }
+                div {
+                    class: "mt-1",
+                    span { class: "text-gray-500 text-[10px]", "{time_str}" }
+                }
+            }
+        }
+    }
+}
+
+/// Unified tool use row: merges a ToolCall + ToolResponse pair into one compact row.
+/// Collapsed: "▶ bash" — Expanded: shows call args and result.
+#[component]
+fn ToolUseRow(
+    tool_name: String,
+    call_content: Option<Value>,
+    result_content: Option<Value>,
+    expanded: bool,
+    on_toggle: EventHandler<()>,
+) -> Element {
+    let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
+    // Extract a short result preview for the collapsed state
+    let result_preview = result_content.as_ref().map(|c| {
+        let raw = extract_tool_result_text(c);
+        truncate_text(&raw, 60).to_string()
+    });
+    rsx! {
+        div {
+            class: "flex justify-start",
+            div {
+                class: "max-w-[90%] px-3 py-1.5 rounded-lg bg-amber-900/10 border border-amber-800/20 text-xs text-amber-300/70 cursor-pointer hover:bg-amber-900/20 transition-colors",
+                onclick: move |_| on_toggle.call(()),
+                div {
+                    class: "flex items-center gap-2",
+                    span { class: "text-amber-400/50", "{arrow}" }
+                    span { class: "font-mono text-amber-300", "{tool_name}" }
+                    if let Some(ref preview) = result_preview {
+                        if !expanded {
+                            span { class: "text-gray-500 truncate", "{preview}" }
+                        }
+                    }
+                }
+                if expanded {
+                    div {
+                        class: "mt-2 border-t border-amber-800/20 pt-2 text-gray-400",
+                        if let Some(ref cc) = call_content {
+                            div {
+                                class: "mb-2",
+                                {render_tool_call_args(cc)}
+                            }
+                        }
+                        if let Some(ref rc) = result_content {
+                            div {
+                                span { class: "text-amber-400/60 font-mono text-[10px]", "result" }
+                                pre {
+                                    class: "mt-1 whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-gray-400",
+                                    {extract_tool_result_text(rc)}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn SystemDivider(entry: HistoryEntry) -> Element {
+    let preview = extract_text_preview(&entry.content, 60);
+    rsx! {
+        div {
+            class: "flex items-center gap-2 py-1",
+            div { class: "flex-1 border-t border-gray-700/50" }
+            span { class: "text-gray-500 text-[10px] whitespace-nowrap", "{preview}" }
+            div { class: "flex-1 border-t border-gray-700/50" }
+        }
+    }
+}
+
+#[component]
+fn AgentMessageChip(
+    entry: HistoryEntry,
+    agent_name: String,
+    expanded: bool,
+    on_toggle: EventHandler<()>,
+) -> Element {
+    let preview = extract_text_preview(&entry.content, 40);
+    let time_str = relative_time(entry.created_at);
+    let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
+    rsx! {
+        div {
+            class: "flex justify-start",
+            div {
+                class: "max-w-[85%] px-3 py-1.5 rounded-lg bg-gray-800/30 border border-gray-600/30 text-xs cursor-pointer hover:bg-gray-800/50 transition-colors",
+                onclick: move |_| on_toggle.call(()),
+                div {
+                    class: "flex items-center gap-2",
+                    span { class: "text-gray-400", "{arrow}" }
+                    span { class: "font-medium text-purple-300", "{agent_name}" }
+                    if !expanded {
+                        span { class: "text-gray-500 truncate", "{preview}" }
+                    }
+                    span { class: "text-gray-600 text-[10px] ml-auto flex-shrink-0", "{time_str}" }
+                }
+                if expanded {
+                    div {
+                        class: "mt-2 text-gray-300 break-words",
+                        {render_content(&entry.content, "User")}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Content rendering helpers (unchanged from before) ───────────────────
+
 fn should_render_markdown(role: &str) -> bool {
-    matches!(role, "Assistant" | "User")
+    matches!(role, "assistant" | "user" | "Assistant" | "User")
 }
 
 /// Render text, replacing `[File: filename (mime/type)]` placeholders with inline
 /// images or file chips. Files are served at `GET /api/v1/files/{filename}`.
 fn render_text_with_files(text: &str, role: &str) -> Element {
+    let text = strip_envelope(text);
     if !text.contains("[File: ") {
         if text.is_empty() {
             return rsx! {};
@@ -431,11 +813,12 @@ fn render_content(value: &Value, role: &str) -> Element {
             if let Some(text) = map.get("Text").or(map.get("text")) {
                 return render_text_with_files(text.as_str().unwrap_or(""), role);
             }
-            if let Some(_tc) = map.get("ToolCall").or(map.get("tool_call")) {
-                return render_tool_call(value);
+            if map.contains_key("ToolCall") || map.contains_key("tool_call") {
+                return render_tool_call_args(value);
             }
-            if let Some(_tr) = map.get("ToolResponse").or(map.get("tool_response")) {
-                return render_tool_response(value);
+            if map.contains_key("ToolResponse") || map.contains_key("tool_response") {
+                let txt = extract_tool_result_text(value);
+                return rsx! { pre { class: "text-gray-400 text-xs whitespace-pre-wrap", "{txt}" } };
             }
             // Fallback: render as JSON
             let json_str = serde_json::to_string_pretty(value).unwrap_or_default();
@@ -474,10 +857,11 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
                 return rsx! { div { class: "mb-1", {render_text_with_files(text, role)} } };
             }
             if map.contains_key("ToolCall") || map.contains_key("tool_call") {
-                return render_tool_call(item);
+                return render_tool_call_args(item);
             }
             if map.contains_key("ToolResponse") || map.contains_key("tool_response") {
-                return render_tool_response(item);
+                let txt = extract_tool_result_text(item);
+                return rsx! { pre { class: "text-gray-400 text-xs whitespace-pre-wrap mb-1", "{txt}" } };
             }
             // Fallback
             let json_str = serde_json::to_string_pretty(item).unwrap_or_default();
@@ -494,73 +878,84 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
     }
 }
 
-fn render_tool_call(value: &Value) -> Element {
-    let tc = value
-        .get("ToolCall")
-        .or(value.get("tool_call"))
-        .cloned()
-        .unwrap_or(Value::Null);
+/// Extract a plain-text preview from content for chips/dividers.
+fn extract_text_preview(content: &Value, max_len: usize) -> String {
+    let raw = match content {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => {
+            if let Some(text) = map.get("Text").or(map.get("text")).and_then(|v| v.as_str()) {
+                text.to_string()
+            } else {
+                return String::new();
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(text) = item.as_object().and_then(|m| {
+                    m.get("Text").or(m.get("text")).and_then(|v| v.as_str())
+                }) {
+                    return truncate_text(text, max_len).to_string();
+                }
+            }
+            return String::new();
+        }
+        _ => return String::new(),
+    };
+    let stripped = strip_envelope(&raw);
+    truncate_text(stripped, max_len).to_string()
+}
 
-    let fn_name = tc
-        .get("fn_name")
-        .or(tc.get("name"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+/// Find the ToolCall object inside content (handles both Object and Array shapes).
+fn find_tool_call(content: &Value) -> Option<Value> {
+    match content {
+        Value::Object(map) => map.get("ToolCall").or(map.get("tool_call")).cloned(),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object().and_then(|m| m.get("ToolCall").or(m.get("tool_call")).cloned())
+        }),
+        _ => None,
+    }
+}
 
-    let args = tc
-        .get("fn_arguments")
+/// Find the ToolResponse object inside content (handles both Object and Array shapes).
+fn find_tool_response(content: &Value) -> Option<Value> {
+    match content {
+        Value::Object(map) => map.get("ToolResponse").or(map.get("tool_response")).cloned(),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object().and_then(|m| m.get("ToolResponse").or(m.get("tool_response")).cloned())
+        }),
+        _ => None,
+    }
+}
+
+/// Render tool call arguments as a compact key/value display.
+fn render_tool_call_args(content: &Value) -> Element {
+    let tc = find_tool_call(content).unwrap_or(Value::Null);
+    let args = tc.get("fn_arguments")
         .or(tc.get("arguments"))
         .cloned()
         .unwrap_or(Value::Null);
-
     let args_str = if args.is_null() {
         String::new()
     } else {
         serde_json::to_string_pretty(&args).unwrap_or_default()
     };
-
-    let display_args = truncate_text(&args_str, 200);
-
+    if args_str.is_empty() {
+        return rsx! {};
+    }
     rsx! {
-        div {
-            class: "mb-1 p-1.5 bg-gray-700 rounded",
-            div {
-                class: "flex items-center gap-1",
-                span { class: "text-amber-300 font-mono font-bold text-xs", "{fn_name}" }
-                span { class: "text-gray-500 text-xs", "()" }
-            }
-            if !args_str.is_empty() {
-                pre {
-                    class: "text-gray-400 text-xs mt-1 overflow-x-auto whitespace-pre-wrap max-h-32 overflow-y-auto",
-                    "{display_args}"
-                }
-            }
+        pre {
+            class: "whitespace-pre-wrap break-words max-h-32 overflow-y-auto text-gray-400 text-[11px]",
+            "{args_str}"
         }
     }
 }
 
-fn render_tool_response(value: &Value) -> Element {
-    let tr = value
-        .get("ToolResponse")
-        .or(value.get("tool_response"))
-        .cloned()
-        .unwrap_or(Value::Null);
-
-    let content = tr
-        .get("content")
+/// Extract the text content of a tool result for display.
+fn extract_tool_result_text(content: &Value) -> String {
+    let tr = find_tool_response(content).unwrap_or(Value::Null);
+    tr.get("content")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    let display = truncate_text(content, 300);
-
-    rsx! {
-        div {
-            class: "mb-1 p-1.5 bg-gray-700/50 rounded",
-            span { class: "text-amber-400 text-xs font-mono", "tool result" }
-            pre {
-                class: "text-gray-400 text-xs mt-1 overflow-x-auto whitespace-pre-wrap max-h-24 overflow-y-auto",
-                "{display}"
-            }
-        }
-    }
+        .unwrap_or("")
+        .to_string()
 }
+

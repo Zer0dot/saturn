@@ -67,4 +67,8 @@ pub struct HistoryEntry {
     pub role: String,
     pub content: Value,
     pub created_at: f64,
+    /// "user", "system", or an agent UUID. Optional for backwards compat with
+    /// older AMS versions that don't send this field.
+    #[serde(default)]
+    pub from: Option<String>,
 }

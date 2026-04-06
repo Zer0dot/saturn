@@ -178,12 +178,13 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
   "entry": {
     "role": "user | assistant | tool",
     "content": "...",
-    "created_at": 1708700000
+    "created_at": 1708700000,
+    "from": "user | system | self | <agent_id>:<title>"
   }
 }
 ```
 
-The `entry` is a serialized ChatMessage with a `created_at` timestamp added. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
+The `entry` is a serialized ChatMessage with `created_at` and `from` fields added. The `from` field identifies the source: `"user"` for human messages, `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
 
 This is the **authoritative** complete message. During streaming turns, `stream_chunk` events provide a real-time preview, but `history_updated` contains the final, complete entry.
 

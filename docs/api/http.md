@@ -34,7 +34,8 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "title": "string",
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
-  "system_prompt": "string"        // optional, per-agent system prompt addendum
+  "system_prompt": "string",       // optional, per-agent system prompt addendum
+  "model": "string"                // optional, raw model string (e.g., "claude-opus-4-6")
 }
 ```
 
@@ -42,7 +43,7 @@ Create a new agent via the API. Agents created this way have no parent and defau
 
 **Status:** 201, 500
 
-**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). The agent is immediately available for messages and effect connections.
+**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If `model` is omitted, the agent uses the default tier model. The agent is immediately available for messages and effect connections.
 
 ---
 
@@ -64,7 +65,8 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "title": "string",               // optional
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional
-  "system_prompt": "string"        // optional
+  "system_prompt": "string",       // optional
+  "model": "string"                // optional, raw model string
 }
 ```
 
@@ -88,7 +90,7 @@ Terminates the agent and fails any pending callback obligations it holds.
 }
 ```
 
-**Status:** 200, 403 (`forbidden` — root agent), 404 (`not_found`), 409 (`already_terminated`), 500
+**Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
 **Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled.
 
@@ -298,11 +300,14 @@ Deletes an unprocessed message from the agent's inbox.
 {
   "role": "system | user | assistant | tool",
   "content": "string | ContentPart[]",
-  "created_at": 0
+  "created_at": 0,
+  "from": "user | system | self | <agent_id>:<title>"
 }
 ```
 
-Content can be a plain string or an array of structured parts (text, tool_call, tool_response). Binary content (images, PDFs) is never stored in history — it is replaced with `[File: filename (mime/type)]` text placeholders at storage time. Use `GET /files/{filename}` to retrieve the actual file. The `created_at` timestamp is added at storage time.
+- `from`: identifies the source — `"user"` for human messages, `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents.
+
+Content can be a plain string or an array of structured parts (text, tool_call, tool_response). Binary content (images, PDFs) is never stored in history — it is replaced with `[File: filename (mime/type)]` text placeholders at storage time. Use `GET /files/{filename}` to retrieve the actual file. The `created_at` and `from` fields are added at storage time.
 
 **Status:** 200, 404 (`not_found`), 500
 

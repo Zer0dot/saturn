@@ -52,11 +52,13 @@ All error responses use this shape:
   "parent_id": "string | null",
   "idle_timeout_secs": "i64 | null",
   "system_prompt": "string | null",
+  "model": "string | null",
   "created_at": "i64"
 }
 ```
 
-- `role`: optional tag for discovery via `search_agents` (e.g. `"root"`, `"researcher"`)
+- `role`: optional tag for discovery via `search_agents` (e.g. `"researcher"`)
+- `model`: per-agent model string. `null` = uses the default tier model from config
 - `workstream`: if set, agent only processes messages tagged with this workstream
 - `parent_id`: UUID of the agent that spawned this one; `null` for the root agent or API-created agents
 - `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
