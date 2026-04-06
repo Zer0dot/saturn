@@ -1,9 +1,20 @@
 use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::models::{AgentStatus, GraphState, UiState};
 use crate::net::api;
 
 const DEBOUNCE_MS: u32 = 1000;
+
+/// Available model presets shown in the config dropdown. Empty string = use AMS
+/// tier default (sent as JSON null). Swap for a `GET /models` fetch when AMS
+/// exposes that endpoint.
+const MODEL_OPTIONS: &[(&str, &str)] = &[
+    ("", "Default (tier)"),
+    ("claude-opus-4-6", "Claude Opus 4.6"),
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+    ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+];
 
 #[component]
 pub fn ConfigView(agent_id: String) -> Element {
@@ -16,6 +27,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     let mut prompt_loaded = use_signal(|| false);
     let mut current_config_agent = use_signal(String::new);
     let mut confirming_delete = use_signal(|| false);
+    let mut focus_requested = use_signal(|| false);
 
     let is_local = agent_id.starts_with("local-");
 
@@ -23,10 +35,13 @@ pub fn ConfigView(agent_id: String) -> Element {
     if *current_config_agent.read() != agent_id {
         current_config_agent.set(agent_id.clone());
         prompt_loaded.set(false);
-        save_version.set(if is_local { 1 } else { 0 }); // trigger auto-create for local nodes
+        save_version.set(0);
         save_status.set("");
         error_msg.set(None);
         confirming_delete.set(false);
+        // Request focus on the name input for freshly-dropped local agents
+        // (they start with an empty title).
+        focus_requested.set(is_local);
     }
 
     // Lazy-fetch system_prompt for server-backed agents
@@ -41,6 +56,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                 Ok(resp) => {
                     if let Some(node) = graph.write().nodes.get_mut(&id) {
                         node.prompt_addendum = resp.system_prompt;
+                        node.model = resp.model;
                     }
                     prompt_loaded.set(true);
                 }
@@ -51,7 +67,32 @@ pub fn ConfigView(agent_id: String) -> Element {
         });
     });
 
-    // Debounced auto-save
+    let mut save_now_counter = use_signal(|| 0u32);
+
+    // Auto-focus the name input when a freshly-dropped local agent is opened.
+    // Uses a rAF to defer until after layout so the element is in the DOM.
+    let focus_id = agent_id.clone();
+    use_effect(move || {
+        if !focus_requested() {
+            return;
+        }
+        focus_requested.set(false);
+        let input_id = format!("config-name-{focus_id}");
+        let cb = wasm_bindgen::closure::Closure::once(move || {
+            let window = web_sys::window().unwrap();
+            let document = window.document().unwrap();
+            if let Some(el) = document.get_element_by_id(&input_id) {
+                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                    let _ = input.focus();
+                }
+            }
+        });
+        let window = web_sys::window().unwrap();
+        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+        cb.forget();
+    });
+
+    // Debounced auto-save (triggered by typing in any field)
     use_effect(move || {
         let version = save_version();
         if version == 0 {
@@ -62,47 +103,28 @@ pub fn ConfigView(agent_id: String) -> Element {
             if save_version() != version {
                 return; // superseded by newer edit
             }
+            perform_save(graph, ui, save_status, error_msg, current_config_agent).await;
+        });
+    });
 
-            let id = current_config_agent.read().clone();
-            let (title, addendum) = {
-                let g = graph.read();
-                match g.nodes.get(&id) {
-                    Some(n) => (n.title.clone(), n.prompt_addendum.clone()),
-                    None => return,
-                }
-            };
-
-            let is_local = id.starts_with("local-");
-            save_status.set("Saving...");
-            error_msg.set(None);
-
-            let result = if is_local {
-                api::create_agent(&title, addendum.as_deref()).await
-            } else {
-                api::update_agent(&id, Some(&title), addendum.as_deref()).await
-            };
-
-            match result {
-                Ok(resp) => {
-                    if is_local {
-                        replace_node_id(&mut graph, &mut ui, &id, &resp.id);
-                    }
-                    save_status.set("Saved");
-                }
-                Err(e) => {
-                    error_msg.set(Some(e));
-                    save_status.set("");
-                }
-            }
+    // Immediate save (triggered by Enter key in the name input)
+    use_effect(move || {
+        let counter = save_now_counter();
+        if counter == 0 {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            perform_save(graph, ui, save_status, error_msg, current_config_agent).await;
         });
     });
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (title, addendum, is_terminated) = match node {
+    let (title, addendum, model, is_terminated) = match node {
         Some(n) => (
             n.title.clone(),
             n.prompt_addendum.clone().unwrap_or_default(),
+            n.model.clone().unwrap_or_default(),
             matches!(n.status, AgentStatus::Terminated),
         ),
         None => return rsx! {},
@@ -111,6 +133,7 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let agent_for_title = agent_id.clone();
     let agent_for_addendum = agent_id.clone();
+    let agent_for_model = agent_id.clone();
     let agent_for_delete = agent_id.clone();
 
     let status = save_status();
@@ -118,6 +141,18 @@ pub fn ConfigView(agent_id: String) -> Element {
     rsx! {
         div {
             class: "h-full overflow-y-auto p-4 flex flex-col gap-4",
+
+            // Warning: editing established agents breaks prompt caching
+            if !is_local {
+                div {
+                    class: "flex gap-2 px-3 py-2 bg-amber-900/20 border border-amber-700/40 rounded-md",
+                    span { class: "text-amber-400 text-xs", "⚠" }
+                    p {
+                        class: "text-xs text-amber-200/80 leading-relaxed",
+                        "Modifying an agent after creation breaks prompt caching and may increase cost depending on context size."
+                    }
+                }
+            }
 
             // Name
             div {
@@ -127,17 +162,25 @@ pub fn ConfigView(agent_id: String) -> Element {
                     "Name"
                 }
                 input {
+                    id: "config-name-{agent_id}",
                     class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
                             text-sm text-gray-200 placeholder-gray-500 \
                             focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
                     r#type: "text",
                     value: "{title}",
+                    placeholder: "Agent name",
                     oninput: move |evt| {
                         if let Some(node) = graph.write().nodes.get_mut(&agent_for_title) {
                             node.title = evt.value();
                         }
                         save_version += 1;
                         save_status.set("");
+                    },
+                    onkeydown: move |evt| {
+                        if evt.key() == Key::Enter {
+                            evt.prevent_default();
+                            save_now_counter += 1;
+                        }
                     },
                 }
             }
@@ -167,6 +210,40 @@ pub fn ConfigView(agent_id: String) -> Element {
                         save_version += 1;
                         save_status.set("");
                     },
+                }
+            }
+
+            // Model selector
+            div {
+                class: "flex flex-col gap-1.5",
+                label {
+                    class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
+                    "Model"
+                }
+                p {
+                    class: "text-xs text-gray-500",
+                    "Override the tier default for this agent"
+                }
+                select {
+                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
+                            text-sm text-gray-200 \
+                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                    value: "{model}",
+                    onchange: move |evt| {
+                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_model) {
+                            let val = evt.value();
+                            node.model = if val.is_empty() { None } else { Some(val) };
+                        }
+                        save_version += 1;
+                        save_status.set("");
+                    },
+                    for (value, label) in MODEL_OPTIONS.iter() {
+                        option {
+                            value: "{value}",
+                            selected: *value == model.as_str(),
+                            "{label}"
+                        }
+                    }
                 }
             }
 
@@ -241,6 +318,56 @@ pub fn ConfigView(agent_id: String) -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Save the current agent config. Creates the agent if it's a local draft,
+/// otherwise updates the server-backed agent. Skips the call entirely when the
+/// title is empty (agents must have a name). Called from both the debounced
+/// auto-save effect and the immediate-save effect (Enter key handler).
+async fn perform_save(
+    mut graph: Signal<GraphState>,
+    mut ui: Signal<UiState>,
+    mut save_status: Signal<&'static str>,
+    mut error_msg: Signal<Option<String>>,
+    current_config_agent: Signal<String>,
+) {
+    let id = current_config_agent.read().clone();
+    let (title, addendum, model) = {
+        let g = graph.read();
+        match g.nodes.get(&id) {
+            Some(n) => (n.title.clone(), n.prompt_addendum.clone(), n.model.clone()),
+            None => return,
+        }
+    };
+
+    // Skip save when the title is empty — AMS requires a name, and for local
+    // drafts this is the "unsaved" state waiting for the user to type.
+    if title.trim().is_empty() {
+        return;
+    }
+
+    let is_local = id.starts_with("local-");
+    save_status.set("Saving...");
+    error_msg.set(None);
+
+    let result = if is_local {
+        api::create_agent(&title, addendum.as_deref(), model.as_deref()).await
+    } else {
+        api::update_agent(&id, Some(&title), addendum.as_deref(), model.as_deref()).await
+    };
+
+    match result {
+        Ok(resp) => {
+            if is_local {
+                replace_node_id(&mut graph, &mut ui, &id, &resp.id);
+            }
+            save_status.set("Saved");
+        }
+        Err(e) => {
+            error_msg.set(Some(e));
+            save_status.set("");
         }
     }
 }

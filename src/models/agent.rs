@@ -41,6 +41,8 @@ pub struct AgentNode {
 
     // Config
     pub prompt_addendum: Option<String>,
+    /// Per-agent model override. `None` = use the default tier model from AMS config.
+    pub model: Option<String>,
 
     // UI
     pub inbox_count: u32,
@@ -58,6 +60,7 @@ impl AgentNode {
             workstream: None,
             parent_id,
             prompt_addendum: None,
+            model: None,
             x: 0.0,
             y: 0.0,
             vx: 0.0,

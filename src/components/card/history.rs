@@ -19,6 +19,12 @@ enum MessageKind {
 }
 
 fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
+    // System-originated messages (rename notices, callback pings, dispatcher
+    // reminders) arrive with role="User" and from="system" — the LLM expects
+    // them in the user role, but we should display them as system messages.
+    if matches!(entry.from.as_deref(), Some("system")) {
+        return MessageKind::System;
+    }
     match entry.role.as_str() {
         "System" => MessageKind::System,
         "Tool" => MessageKind::ToolUse,
@@ -32,7 +38,7 @@ fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
         "User" => {
             // Check if this is from another agent (not the human user)
             if let Some(ref from) = entry.from {
-                if from != "user" && from != "system" && from != "self" {
+                if from != "user" && from != "self" {
                     // Format may be "<agent_id>:<title>" — extract the title
                     let name = parse_agent_from(from, graph);
                     return MessageKind::AgentToAgent(name);
@@ -655,13 +661,21 @@ fn ToolUseRow(
 
 #[component]
 fn SystemDivider(entry: HistoryEntry) -> Element {
-    let preview = extract_text_preview(&entry.content, 60);
+    // Strip the "[SYSTEM NOTICE]" prefix if present — we're already labeling this
+    // as a system message visually, so the inline marker is redundant.
+    let raw = extract_text_preview(&entry.content, 240);
+    let body = raw.trim_start_matches("[SYSTEM NOTICE]").trim().to_string();
     rsx! {
         div {
-            class: "flex items-center gap-2 py-1",
-            div { class: "flex-1 border-t border-gray-700/50" }
-            span { class: "text-gray-500 text-[10px] whitespace-nowrap", "{preview}" }
-            div { class: "flex-1 border-t border-gray-700/50" }
+            class: "flex justify-center my-1",
+            div {
+                class: "px-3 py-1.5 rounded-full bg-gray-800/40 border border-gray-700/40 max-w-[90%]",
+                div {
+                    class: "flex items-center gap-2",
+                    span { class: "text-gray-500 text-[10px] uppercase tracking-wider", "system" }
+                    span { class: "text-gray-400 text-[11px] break-words", "{body}" }
+                }
+            }
         }
     }
 }

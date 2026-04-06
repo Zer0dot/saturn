@@ -42,6 +42,7 @@ impl From<GraphNodeData> for AgentNode {
             workstream: data.workstream,
             parent_id: data.parent_id,
             prompt_addendum: None,
+            model: None,
             x: angle.cos() * radius,
             y: angle.sin() * radius,
             vx: 0.0,
@@ -273,10 +274,18 @@ pub async fn upload_file(file: &web_sys::File) -> Result<UploadFileResponse, Str
 }
 
 /// Create a new agent via POST /agents. Returns the server-assigned agent.
-pub async fn create_agent(title: &str, system_prompt: Option<&str>) -> Result<AgentResponse, String> {
+/// `model`: `None` → omit from body (AMS applies default tier); `Some(s)` → send as model override.
+pub async fn create_agent(
+    title: &str,
+    system_prompt: Option<&str>,
+    model: Option<&str>,
+) -> Result<AgentResponse, String> {
     let mut body = serde_json::json!({ "title": title });
     if let Some(sp) = system_prompt {
         body["system_prompt"] = serde_json::json!(sp);
+    }
+    if let Some(m) = model {
+        body["model"] = serde_json::json!(m);
     }
     let resp = Request::post(&format!("{BASE_URL}/agents"))
         .json(&body)
@@ -295,10 +304,13 @@ pub async fn create_agent(title: &str, system_prompt: Option<&str>) -> Result<Ag
 }
 
 /// Update an existing agent via PUT /agents/{id}. Partial update.
+/// `model` is always sent: `Some(s)` → set to `s`; `None` → explicit JSON `null` (revert to tier default).
+/// This matches the config panel semantics where the dropdown always carries an explicit state.
 pub async fn update_agent(
     id: &str,
     title: Option<&str>,
     system_prompt: Option<&str>,
+    model: Option<&str>,
 ) -> Result<AgentResponse, String> {
     let mut body = serde_json::json!({});
     if let Some(t) = title {
@@ -307,6 +319,8 @@ pub async fn update_agent(
     if let Some(sp) = system_prompt {
         body["system_prompt"] = serde_json::json!(sp);
     }
+    // Always include model — `None` serializes to JSON null (AMS: use default tier).
+    body["model"] = serde_json::json!(model);
     let resp = Request::put(&format!("{BASE_URL}/agents/{id}"))
         .json(&body)
         .map_err(|e| format!("update_agent serialize failed: {e}"))?
@@ -330,6 +344,8 @@ pub struct AgentResponse {
     #[allow(dead_code)]
     pub status: String,
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Create a new effect node via POST /effects.

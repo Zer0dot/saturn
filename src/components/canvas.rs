@@ -199,9 +199,11 @@ pub fn Canvas() -> Element {
 
                     match node_type_id {
                         "agent" => {
-                            let title = format!("Agent {num}");
+                            // Empty title — user types a name and commits with
+                            // Enter (or the debounced save fires). Agent is not
+                            // created in AMS until the user commits a name.
                             let mut node = AgentNode::new(
-                                local_id.clone(), title, None, None,
+                                local_id.clone(), String::new(), None, None,
                             );
                             node.x = wx;
                             node.y = wy;
