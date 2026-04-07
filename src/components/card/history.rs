@@ -470,12 +470,14 @@ pub fn HistoryView(agent_id: String) -> Element {
                             ChatBubbleUser {
                                 key: "{item_key}",
                                 entry: entry.clone(),
+                                tick: t,
                             }
                         },
                         DisplayItem::AssistantMsg(entry) => rsx! {
                             ChatBubbleAssistant {
                                 key: "{item_key}",
                                 entry: entry.clone(),
+                                tick: t,
                             }
                         },
                         DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
@@ -507,6 +509,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                                 entry: entry.clone(),
                                 agent_name: agent_name.clone(),
                                 expanded: is_expanded,
+                                tick: t,
                                 on_toggle: move |_| {
                                     let mut set = expanded_set.write();
                                     if set.contains(&ek_toggle) {
@@ -561,7 +564,8 @@ fn scroll_to_bottom(id: &str) {
 // ── Chat bubble components ──────────────────────────────────────────────
 
 #[component]
-fn ChatBubbleUser(entry: HistoryEntry) -> Element {
+fn ChatBubbleUser(entry: HistoryEntry, tick: u64) -> Element {
+    let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
     rsx! {
         div {
@@ -582,7 +586,8 @@ fn ChatBubbleUser(entry: HistoryEntry) -> Element {
 }
 
 #[component]
-fn ChatBubbleAssistant(entry: HistoryEntry) -> Element {
+fn ChatBubbleAssistant(entry: HistoryEntry, tick: u64) -> Element {
+    let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
     rsx! {
         div {
@@ -685,8 +690,10 @@ fn AgentMessageChip(
     entry: HistoryEntry,
     agent_name: String,
     expanded: bool,
+    tick: u64,
     on_toggle: EventHandler<()>,
 ) -> Element {
+    let _ = tick; // prop change forces re-render so relative_time recomputes
     let preview = extract_text_preview(&entry.content, 40);
     let time_str = relative_time(entry.created_at);
     let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
