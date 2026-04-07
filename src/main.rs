@@ -7,15 +7,17 @@ mod models;
 mod net;
 mod sim;
 
+
 use components::ask_user_toast::AskUserToast;
 use components::canvas::Canvas;
 use components::card::AgentCard;
 use components::card::effect_card::EffectCard;
+use components::files_panel::FilesPanel;
 use components::shell::{DevPanel, StatusBar, Toolbar};
 use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
-    AgentNode, AgentStatus, AskUserState, ConnectionState, Edge, EdgeKey, GraphState,
+    AgentNode, AgentStatus, AskUserState, ConnectionState, Edge, EdgeKey, FilesState, GraphState,
     HistoryStreamState, InboxStreamState, ParticleState, SimState, StreamingState, UiState,
     WorkstreamInfo, WorkstreamState,
 };
@@ -40,6 +42,7 @@ fn App() -> Element {
     let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
     let ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
+    let files = use_context_provider(|| Signal::new(FilesState::default()));
 
     let dev_panel_open = ui.read().dev_panel_open;
 
@@ -51,7 +54,7 @@ fn App() -> Element {
         // (REST overwrites); edge/particle creation for absent nodes is harmless.
         net::sse::connect_sse(net::sse::SseSignals {
             graph, sim, conn, workstreams, ui, particles,
-            history_stream, inbox_stream, streaming, ask_user,
+            history_stream, inbox_stream, streaming, ask_user, files,
         });
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -241,6 +244,7 @@ fn App() -> Element {
                 DevPanel {}
             }
             AskUserToast {}
+            FilesPanel {}
             SimLoop {}
         }
     }

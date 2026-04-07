@@ -3,10 +3,13 @@ use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use crate::helpers::files::parse_file_refs;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
-use crate::models::{GraphState, HistoryEntry, HistoryStreamState, SimState, StreamingState};
+use crate::models::{
+    FilesState, GraphState, HistoryEntry, HistoryStreamState, SimState, StreamingState, UiState,
+};
 use crate::net::api;
 
 /// Classify a history entry into a chat message kind.
@@ -174,6 +177,22 @@ impl DisplayItem {
             Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
         }
     }
+
+    /// Stable integer timestamp used for the DOM `id` on entry wrappers.
+    /// Scroll-to-entry looks this up via `getElementById`.
+    fn timestamp_id(&self) -> i64 {
+        match self {
+            Self::UserMsg(e) | Self::AssistantMsg(e) | Self::SystemMsg(e) => e.created_at as i64,
+            Self::ToolUse { call_entry, result_entry, .. } => {
+                call_entry
+                    .as_ref()
+                    .or(result_entry.as_ref())
+                    .map(|e| e.created_at as i64)
+                    .unwrap_or(0)
+            }
+            Self::AgentMsg(e, _) => e.created_at as i64,
+        }
+    }
 }
 
 /// Pre-process history entries into display items, merging consecutive
@@ -234,6 +253,8 @@ fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<Disp
 pub fn HistoryView(agent_id: String) -> Element {
     let sim = use_context::<Signal<SimState>>();
     let graph = use_context::<Signal<GraphState>>();
+    let mut files_state = use_context::<Signal<FilesState>>();
+    let mut ui = use_context::<Signal<UiState>>();
     let batch_size = sim.read().params.history_batch_size;
 
     let mut entries = use_signal(Vec::<HistoryEntry>::new);
@@ -282,6 +303,17 @@ pub fn HistoryView(agent_id: String) -> Element {
                     if (batch.len() as u32) < batch_size {
                         all_loaded.set(true);
                     }
+                    // Scan fetched entries for file markers and populate the
+                    // global FilesState. The SSE path handles live entries;
+                    // this covers pre-session history when the card is opened.
+                    {
+                        let mut fs = files_state.write();
+                        for entry in &batch {
+                            for fr in parse_file_refs(entry, &id) {
+                                fs.insert_unique(fr);
+                            }
+                        }
+                    }
                     let len = batch.len() as u32;
                     entries.set(batch);
                     offset.set(len);
@@ -311,6 +343,46 @@ pub fn HistoryView(agent_id: String) -> Element {
             let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
             cb.forget();
         }
+    });
+
+    // Watch for a scroll-to-entry request from the Files panel (or elsewhere).
+    // When `ui.scroll_target` matches this agent AND the entry is in the currently
+    // loaded batch, scroll the entry into view via its DOM id. The entry rendering
+    // below tags each wrapper with `history-entry-{ts}`.
+    let aid_scroll_target = agent_id.clone();
+    use_effect(move || {
+        let target = ui.read().scroll_target.clone();
+        let Some((tgt_agent, tgt_ts)) = target else { return };
+        if tgt_agent != aid_scroll_target || !initial_loaded() {
+            return;
+        }
+        let tgt_ts_i64 = tgt_ts as i64;
+        let has = entries.read().iter().any(|e| (e.created_at as i64) == tgt_ts_i64);
+        if !has {
+            // Not in the loaded batch — clear the target and give up for now
+            // (deferred: fetch-backward loop until found).
+            ui.write().scroll_target = None;
+            return;
+        }
+        let element_id = format!("history-entry-{tgt_ts_i64}");
+        let cb = Closure::once(move || {
+            if let Some(win) = web_sys::window() {
+                if let Some(doc) = win.document() {
+                    if let Some(el) = doc.get_element_by_id(&element_id) {
+                        // Best-effort smooth scroll via scrollIntoView. We use
+                        // scroll_into_view_with_bool(true) which aligns to top;
+                        // browser will clamp if already visible.
+                        el.scroll_into_view_with_bool(true);
+                    }
+                }
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+        }
+        cb.forget();
+        // Clear the target so we don't re-scroll on every re-render
+        ui.write().scroll_target = None;
     });
 
     // Drain SSE buffer for matching entries
@@ -404,6 +476,15 @@ pub fn HistoryView(agent_id: String) -> Element {
                             if (batch.len() as u32) < bs {
                                 all_loaded.set(true);
                             }
+                            // Scan the older batch for file markers too
+                            {
+                                let mut fs = files_state.write();
+                                for entry in &batch {
+                                    for fr in parse_file_refs(entry, &id) {
+                                        fs.insert_unique(fr);
+                                    }
+                                }
+                            }
                             let new_count = batch.len() as u32;
                             // Prepend older entries
                             let mut combined = batch;
@@ -465,61 +546,67 @@ pub fn HistoryView(agent_id: String) -> Element {
                     let is_expanded = expanded_snapshot.contains(&item_key);
                     let ek_toggle = item_key.clone();
                     let _ = t; // triggers re-render so relative_time recomputes
-                    match item {
-                        DisplayItem::UserMsg(entry) => rsx! {
-                            ChatBubbleUser {
-                                key: "{item_key}",
-                                entry: entry.clone(),
-                                tick: t,
-                            }
-                        },
-                        DisplayItem::AssistantMsg(entry) => rsx! {
-                            ChatBubbleAssistant {
-                                key: "{item_key}",
-                                entry: entry.clone(),
-                                tick: t,
-                            }
-                        },
-                        DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
-                            ToolUseRow {
-                                key: "{item_key}",
-                                tool_name: tool_name.clone(),
-                                call_content: call_entry.as_ref().map(|e| e.content.clone()),
-                                result_content: result_entry.as_ref().map(|e| e.content.clone()),
-                                expanded: is_expanded,
-                                on_toggle: move |_| {
-                                    let mut set = expanded_set.write();
-                                    if set.contains(&ek_toggle) {
-                                        set.remove(&ek_toggle);
-                                    } else {
-                                        set.insert(ek_toggle.clone());
+                    // Tag each entry with an id so the scroll-to-entry effect
+                    // can find it via getElementById. The timestamp is the
+                    // stable identifier across renders.
+                    let ts_id = item.timestamp_id();
+                    let entry_dom_id = format!("history-entry-{ts_id}");
+                    rsx! {
+                        div {
+                            key: "{item_key}",
+                            id: "{entry_dom_id}",
+                            match item {
+                                DisplayItem::UserMsg(entry) => rsx! {
+                                    ChatBubbleUser {
+                                        entry: entry.clone(),
+                                        tick: t,
+                                    }
+                                },
+                                DisplayItem::AssistantMsg(entry) => rsx! {
+                                    ChatBubbleAssistant {
+                                        entry: entry.clone(),
+                                        tick: t,
+                                    }
+                                },
+                                DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
+                                    ToolUseRow {
+                                        tool_name: tool_name.clone(),
+                                        call_content: call_entry.as_ref().map(|e| e.content.clone()),
+                                        result_content: result_entry.as_ref().map(|e| e.content.clone()),
+                                        expanded: is_expanded,
+                                        on_toggle: move |_| {
+                                            let mut set = expanded_set.write();
+                                            if set.contains(&ek_toggle) {
+                                                set.remove(&ek_toggle);
+                                            } else {
+                                                set.insert(ek_toggle.clone());
+                                            }
+                                        },
+                                    }
+                                },
+                                DisplayItem::SystemMsg(entry) => rsx! {
+                                    SystemDivider {
+                                        entry: entry.clone(),
+                                    }
+                                },
+                                DisplayItem::AgentMsg(entry, agent_name) => rsx! {
+                                    AgentMessageChip {
+                                        entry: entry.clone(),
+                                        agent_name: agent_name.clone(),
+                                        expanded: is_expanded,
+                                        tick: t,
+                                        on_toggle: move |_| {
+                                            let mut set = expanded_set.write();
+                                            if set.contains(&ek_toggle) {
+                                                set.remove(&ek_toggle);
+                                            } else {
+                                                set.insert(ek_toggle.clone());
+                                            }
+                                        },
                                     }
                                 },
                             }
-                        },
-                        DisplayItem::SystemMsg(entry) => rsx! {
-                            SystemDivider {
-                                key: "{item_key}",
-                                entry: entry.clone(),
-                            }
-                        },
-                        DisplayItem::AgentMsg(entry, agent_name) => rsx! {
-                            AgentMessageChip {
-                                key: "{item_key}",
-                                entry: entry.clone(),
-                                agent_name: agent_name.clone(),
-                                expanded: is_expanded,
-                                tick: t,
-                                on_toggle: move |_| {
-                                    let mut set = expanded_set.write();
-                                    if set.contains(&ek_toggle) {
-                                        set.remove(&ek_toggle);
-                                    } else {
-                                        set.insert(ek_toggle.clone());
-                                    }
-                                },
-                            }
-                        },
+                        }
                     }
                 }
             }
@@ -781,6 +868,8 @@ fn render_text_with_files(text: &str, role: &str) -> Element {
 }
 
 /// Render a `[File: filename (mime/type)]` placeholder as an inline image or file chip.
+/// Non-image chips are wrapped in an `<a download>` for click-to-download.
+/// Images render inline; right-click → "Save image as" for download.
 fn render_file_placeholder(filename: &str, mime_type: &str) -> Element {
     let url = format!("{}/files/{filename}", api::BASE_URL);
     let is_image = mime_type.starts_with("image/");
@@ -801,8 +890,11 @@ fn render_file_placeholder(filename: &str, mime_type: &str) -> Element {
                     alt: "{display_name}",
                 }
             } else {
-                div {
-                    class: "inline-flex items-center gap-2 p-2 bg-gray-700 rounded border border-gray-600 max-w-full",
+                a {
+                    href: "{url}",
+                    download: "{display_name}",
+                    target: "_blank",
+                    class: "inline-flex items-center gap-2 p-2 bg-gray-700 rounded border border-gray-600 max-w-full hover:bg-gray-600 transition-colors no-underline",
                     span {
                         class: "text-xs text-gray-400 font-mono bg-gray-600 px-1.5 py-0.5 rounded flex-shrink-0",
                         "{ext}"

@@ -67,6 +67,13 @@ pub struct UiState {
 
     // Connection drawing
     pub connecting_from: Option<(String, &'static str)>,
+
+    // Files panel
+    pub files_panel_open: bool,
+    /// Set by the Files panel (or other sources) to request a scroll-to-entry in
+    /// the specified agent's history view. (agent_id, created_at).
+    /// Cleared by HistoryView after it scrolls.
+    pub scroll_target: Option<(String, f64)>,
 }
 
 impl Default for UiState {
@@ -93,6 +100,8 @@ impl Default for UiState {
             next_node_number: 1,
             connecting_from: None,
             card_tabs: HashMap::new(),
+            files_panel_open: false,
+            scroll_target: None,
         }
     }
 }
@@ -200,4 +209,37 @@ pub struct PendingQuestion {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskUserState {
     pub pending: Vec<PendingQuestion>,
+}
+
+/// A file reference observed in some agent's history. Used by the global
+/// Files panel to aggregate attachments across agents without re-scanning
+/// history every render.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileRef {
+    pub filename: String,
+    pub mime_type: String,
+    pub agent_id: String,
+    /// History entry timestamp (seconds since epoch, matches `HistoryEntry.created_at`).
+    pub created_at: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FilesState {
+    pub files: Vec<FileRef>,
+}
+
+impl FilesState {
+    /// Insert a file reference if it's not already present. Dedup key is
+    /// (filename, agent_id, created_at rounded to nearest second).
+    pub fn insert_unique(&mut self, file: FileRef) {
+        let ts_key = file.created_at as i64;
+        let exists = self.files.iter().any(|f| {
+            f.filename == file.filename
+                && f.agent_id == file.agent_id
+                && (f.created_at as i64) == ts_key
+        });
+        if !exists {
+            self.files.push(file);
+        }
+    }
 }

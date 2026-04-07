@@ -24,6 +24,7 @@ pub struct SseSignals {
     pub inbox_stream: Signal<InboxStreamState>,
     pub streaming: Signal<StreamingState>,
     pub ask_user: Signal<AskUserState>,
+    pub files: Signal<FilesState>,
 }
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -39,6 +40,7 @@ pub fn connect_sse(ctx: SseSignals) {
         mut inbox_stream,
         mut streaming,
         mut ask_user,
+        mut files,
     } = ctx;
     let url = format!("{BASE_URL}/events");
     let es = match web_sys::EventSource::new(&url) {
@@ -405,6 +407,15 @@ pub fn connect_sse(ctx: SseSignals) {
         if let Ok(SseEvent::AgentHistoryUpdated { agent_id, entry }) =
             serde_json::from_str::<SseEvent>(data)
         {
+            // Aggregate any file markers into the global FilesState before
+            // the entry is drained into the (possibly unmounted) card.
+            let file_refs = crate::helpers::files::parse_file_refs(&entry, &agent_id);
+            if !file_refs.is_empty() {
+                let mut fs = files.write();
+                for fr in file_refs {
+                    fs.insert_unique(fr);
+                }
+            }
             let mut stream = history_stream.write();
             stream.buffer.push((agent_id, entry));
             // Cap buffer when no card is draining it
