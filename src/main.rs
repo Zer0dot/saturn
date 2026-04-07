@@ -119,6 +119,22 @@ fn App() -> Element {
                         }
                     }
 
+                    // Overlay stored positions from localStorage (survive refresh).
+                    let stored = helpers::storage::load_layout();
+                    for (id, node) in nodes.iter_mut() {
+                        if let Some(&(sx, sy)) = stored.nodes.get(id) {
+                            node.x = sx;
+                            node.y = sy;
+                            node.pinned = true;
+                        }
+                    }
+                    for (id, effect) in effects.iter_mut() {
+                        if let Some(&(sx, sy)) = stored.effects.get(id) {
+                            effect.x = sx;
+                            effect.y = sy;
+                        }
+                    }
+
                     *graph.write() = GraphState { nodes, edges, connections, effects };
 
                     // Fetch workstreams

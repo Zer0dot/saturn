@@ -30,6 +30,7 @@ web-sys = { version = "0.3", features = [
     "ClipboardEvent",
     "DragEvent",
     "Url",
+    "Storage",
 ] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

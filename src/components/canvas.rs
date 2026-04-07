@@ -228,6 +228,8 @@ pub fn Canvas() -> Element {
                         node.vx = 0.0;
                         node.vy = 0.0;
                     }
+                    // Persist updated layout after drag ends
+                    crate::helpers::storage::save_layout(&graph_w);
                 } else {
                     let down_x = ui_w.mouse_down_x;
                     let down_y = ui_w.mouse_down_y;
