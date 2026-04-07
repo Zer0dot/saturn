@@ -441,23 +441,23 @@ pub fn HistoryView(agent_id: String) -> Element {
     // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
     let display_items = build_display_items(&entry_list, &graph_read);
 
+    // Dioxus 0.7 VDOM workaround: always-render these status banners with
+    // display:none toggle. Conditional `if` blocks that insert/remove elements
+    // during the data-arrival render cascade trigger HierarchyRequestError
+    // crashes. Remove on Dioxus 0.8+.
+    let initial_loading_display = if loading() && !initial_loaded() { "" } else { "display: none;" };
+    let more_loading_display = if loading() && initial_loaded() { "" } else { "display: none;" };
+    let empty_display = if entry_list.is_empty() && !loading() { "" } else { "display: none;" };
+
     rsx! {
         div {
             id: "{scroll_id}",
             class: "h-full overflow-y-auto p-3 flex flex-col gap-1",
             onscroll: onscroll,
 
-            if loading() && !initial_loaded() {
-                p { class: "text-xs text-gray-500 text-center py-4", "Loading history..." }
-            }
-
-            if loading() && initial_loaded() {
-                p { class: "text-xs text-gray-500 text-center py-1", "Loading older messages..." }
-            }
-
-            if entry_list.is_empty() && !loading() {
-                p { class: "text-xs text-gray-500 text-center py-4", "No history" }
-            }
+            p { class: "text-xs text-gray-500 text-center py-4", style: "{initial_loading_display}", "Loading history..." }
+            p { class: "text-xs text-gray-500 text-center py-1", style: "{more_loading_display}", "Loading older messages..." }
+            p { class: "text-xs text-gray-500 text-center py-4", style: "{empty_display}", "No history" }
 
             for item in display_items.iter() {
                 {
