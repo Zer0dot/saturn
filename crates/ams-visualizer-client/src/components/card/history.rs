@@ -63,6 +63,37 @@ fn has_tool_calls(content: &Value) -> bool {
     }
 }
 
+/// For an Assistant entry whose content is a mixed array of text parts and
+/// tool_call parts, return an Array value containing only the non-empty text
+/// parts. Returns None if there's no text content worth rendering.
+///
+/// This is used to split mixed Assistant+ToolCall entries into two display
+/// items: the text portion becomes a chat bubble, then the tool call follows
+/// as a ToolUseRow. Without this, the "thinking out loud" text that agents
+/// emit before calling a tool would be silently dropped.
+fn extract_text_parts(content: &Value) -> Option<Value> {
+    let arr = content.as_array()?;
+    let text_parts: Vec<Value> = arr
+        .iter()
+        .filter(|item| {
+            item.as_object()
+                .is_some_and(|m| m.contains_key("Text") || m.contains_key("text"))
+        })
+        .cloned()
+        .collect();
+    let has_content = text_parts.iter().any(|item| {
+        item.as_object()
+            .and_then(|m| m.get("Text").or(m.get("text")))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if has_content {
+        Some(Value::Array(text_parts))
+    } else {
+        None
+    }
+}
+
 /// Parse the `from` field which may be `"<agent_id>:<title>"` or just a UUID.
 /// Returns the agent title, falling back to graph lookup or truncated ID.
 fn parse_agent_from(from: &str, graph: &GraphState) -> String {
@@ -154,6 +185,7 @@ fn extract_tool_name(content: &Value) -> String {
 }
 
 /// A display-level item that may merge multiple history entries (e.g. ToolCall + ToolResponse).
+#[derive(Clone, PartialEq)]
 enum DisplayItem {
     UserMsg(HistoryEntry),
     AssistantMsg(HistoryEntry),
@@ -209,6 +241,15 @@ fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<Disp
                 // Check if this is a call (Assistant) followed by a result (Tool)
                 let is_call = entry.role == "Assistant";
                 if is_call {
+                    // Mixed-content check: if the Assistant entry also contains
+                    // leading text parts (the "thinking out loud" that LLMs emit
+                    // before calling a tool), emit those first as a chat bubble.
+                    // Without this, that text is silently dropped.
+                    if let Some(text_content) = extract_text_parts(&entry.content) {
+                        let mut text_entry = entry.clone();
+                        text_entry.content = text_content;
+                        items.push(DisplayItem::AssistantMsg(text_entry));
+                    }
                     // Look ahead for matching ToolResponse
                     let next = entries.get(i + 1);
                     let has_result = next.is_some_and(|n| n.role == "Tool");
@@ -541,73 +582,23 @@ pub fn HistoryView(agent_id: String) -> Element {
             p { class: "text-xs text-gray-500 text-center py-4", style: "{empty_display}", "No history" }
 
             for item in display_items.iter() {
-                {
-                    let item_key = item.key();
-                    let is_expanded = expanded_snapshot.contains(&item_key);
-                    let ek_toggle = item_key.clone();
-                    let _ = t; // triggers re-render so relative_time recomputes
-                    // Tag each entry with an id so the scroll-to-entry effect
-                    // can find it via getElementById. The timestamp is the
-                    // stable identifier across renders.
-                    let ts_id = item.timestamp_id();
-                    let entry_dom_id = format!("history-entry-{ts_id}");
-                    rsx! {
-                        div {
-                            key: "{item_key}",
-                            id: "{entry_dom_id}",
-                            match item {
-                                DisplayItem::UserMsg(entry) => rsx! {
-                                    ChatBubbleUser {
-                                        entry: entry.clone(),
-                                        tick: t,
-                                    }
-                                },
-                                DisplayItem::AssistantMsg(entry) => rsx! {
-                                    ChatBubbleAssistant {
-                                        entry: entry.clone(),
-                                        tick: t,
-                                    }
-                                },
-                                DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
-                                    ToolUseRow {
-                                        tool_name: tool_name.clone(),
-                                        call_content: call_entry.as_ref().map(|e| e.content.clone()),
-                                        result_content: result_entry.as_ref().map(|e| e.content.clone()),
-                                        expanded: is_expanded,
-                                        on_toggle: move |_| {
-                                            let mut set = expanded_set.write();
-                                            if set.contains(&ek_toggle) {
-                                                set.remove(&ek_toggle);
-                                            } else {
-                                                set.insert(ek_toggle.clone());
-                                            }
-                                        },
-                                    }
-                                },
-                                DisplayItem::SystemMsg(entry) => rsx! {
-                                    SystemDivider {
-                                        entry: entry.clone(),
-                                    }
-                                },
-                                DisplayItem::AgentMsg(entry, agent_name) => rsx! {
-                                    AgentMessageChip {
-                                        entry: entry.clone(),
-                                        agent_name: agent_name.clone(),
-                                        expanded: is_expanded,
-                                        tick: t,
-                                        on_toggle: move |_| {
-                                            let mut set = expanded_set.write();
-                                            if set.contains(&ek_toggle) {
-                                                set.remove(&ek_toggle);
-                                            } else {
-                                                set.insert(ek_toggle.clone());
-                                            }
-                                        },
-                                    }
-                                },
+                HistoryItemRow {
+                    key: "{item.key()}",
+                    item: item.clone(),
+                    is_expanded: expanded_snapshot.contains(&item.key()),
+                    tick: t,
+                    on_toggle: {
+                        let key = item.key();
+                        let mut set = expanded_set;
+                        move |_| {
+                            let mut s = set.write();
+                            if s.contains(&key) {
+                                s.remove(&key);
+                            } else {
+                                s.insert(key.clone());
                             }
                         }
-                    }
+                    },
                 }
             }
 
@@ -649,6 +640,56 @@ fn scroll_to_bottom(id: &str) {
 }
 
 // ── Chat bubble components ──────────────────────────────────────────────
+
+/// Per-item row component for the history for-loop. Exists so the `for` loop
+/// in `HistoryView` can use the canonical direct-child pattern (without a
+/// wrapping block around `rsx!`), which is required for Dioxus 0.7 to extract
+/// the per-iteration `key` correctly. Block-wrapped for-loop bodies silently
+/// fall back to position-based diffing, which combined with conditional DOM
+/// insertion triggers `HierarchyRequestError` crashes.
+#[component]
+fn HistoryItemRow(
+    item: DisplayItem,
+    is_expanded: bool,
+    tick: u64,
+    on_toggle: EventHandler<()>,
+) -> Element {
+    let entry_dom_id = format!("history-entry-{}", item.timestamp_id());
+    rsx! {
+        div {
+            id: "{entry_dom_id}",
+            match &item {
+                DisplayItem::UserMsg(entry) => rsx! {
+                    ChatBubbleUser { entry: entry.clone(), tick }
+                },
+                DisplayItem::AssistantMsg(entry) => rsx! {
+                    ChatBubbleAssistant { entry: entry.clone(), tick }
+                },
+                DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
+                    ToolUseRow {
+                        tool_name: tool_name.clone(),
+                        call_content: call_entry.as_ref().map(|e| e.content.clone()),
+                        result_content: result_entry.as_ref().map(|e| e.content.clone()),
+                        expanded: is_expanded,
+                        on_toggle: move |_| on_toggle.call(()),
+                    }
+                },
+                DisplayItem::SystemMsg(entry) => rsx! {
+                    SystemDivider { entry: entry.clone() }
+                },
+                DisplayItem::AgentMsg(entry, agent_name) => rsx! {
+                    AgentMessageChip {
+                        entry: entry.clone(),
+                        agent_name: agent_name.clone(),
+                        expanded: is_expanded,
+                        tick,
+                        on_toggle: move |_| on_toggle.call(()),
+                    }
+                },
+            }
+        }
+    }
+}
 
 #[component]
 fn ChatBubbleUser(entry: HistoryEntry, tick: u64) -> Element {
@@ -696,6 +737,12 @@ fn ChatBubbleAssistant(entry: HistoryEntry, tick: u64) -> Element {
 
 /// Unified tool use row: merges a ToolCall + ToolResponse pair into one compact row.
 /// Collapsed: "▶ bash" — Expanded: shows call args and result.
+///
+/// All conditional branches are always-rendered with `display: none` toggles
+/// instead of `if` / `if let` blocks. Conditional DOM insertion during the
+/// rapid render cascade from stream_chunk + history_updated events triggers
+/// Dioxus 0.7 `HierarchyRequestError: The new child element contains the
+/// parent`. See CLAUDE.md → Patterns & Pitfalls. Remove on Dioxus 0.8+.
 #[component]
 fn ToolUseRow(
     tool_name: String,
@@ -705,11 +752,30 @@ fn ToolUseRow(
     on_toggle: EventHandler<()>,
 ) -> Element {
     let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
-    // Extract a short result preview for the collapsed state
-    let result_preview = result_content.as_ref().map(|c| {
-        let raw = extract_tool_result_text(c);
-        truncate_text(&raw, 60).to_string()
-    });
+
+    // Preview text for the collapsed state. Always compute a value; hide the
+    // span when there's nothing to show or when the row is expanded.
+    let preview_text = result_content
+        .as_ref()
+        .map(|c| truncate_text(&extract_tool_result_text(c), 60).to_string())
+        .unwrap_or_default();
+    let preview_visible = !expanded && !preview_text.is_empty();
+    let preview_display = if preview_visible { "" } else { "display: none;" };
+
+    // Expanded body: always rendered; hide with display:none when collapsed.
+    let expanded_display = if expanded { "" } else { "display: none;" };
+
+    // Call-args block: always rendered; hide when there's no call_content.
+    let call_args_display = if call_content.is_some() { "" } else { "display: none;" };
+    let call_args = call_content.as_ref().map(render_tool_call_args);
+
+    // Result block: always rendered; hide when there's no result yet.
+    let result_display = if result_content.is_some() { "" } else { "display: none;" };
+    let result_text = result_content
+        .as_ref()
+        .map(extract_tool_result_text)
+        .unwrap_or_default();
+
     rsx! {
         div {
             class: "flex justify-start",
@@ -720,29 +786,26 @@ fn ToolUseRow(
                     class: "flex items-center gap-2",
                     span { class: "text-amber-400/50", "{arrow}" }
                     span { class: "font-mono text-amber-300", "{tool_name}" }
-                    if let Some(ref preview) = result_preview {
-                        if !expanded {
-                            span { class: "text-gray-500 truncate", "{preview}" }
-                        }
+                    span {
+                        class: "text-gray-500 truncate",
+                        style: "{preview_display}",
+                        "{preview_text}"
                     }
                 }
-                if expanded {
+                div {
+                    class: "mt-2 border-t border-amber-800/20 pt-2 text-gray-400",
+                    style: "{expanded_display}",
                     div {
-                        class: "mt-2 border-t border-amber-800/20 pt-2 text-gray-400",
-                        if let Some(ref cc) = call_content {
-                            div {
-                                class: "mb-2",
-                                {render_tool_call_args(cc)}
-                            }
-                        }
-                        if let Some(ref rc) = result_content {
-                            div {
-                                span { class: "text-amber-400/60 font-mono text-[10px]", "result" }
-                                pre {
-                                    class: "mt-1 whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-gray-400",
-                                    {extract_tool_result_text(rc)}
-                                }
-                            }
+                        class: "mb-2",
+                        style: "{call_args_display}",
+                        {call_args}
+                    }
+                    div {
+                        style: "{result_display}",
+                        span { class: "text-amber-400/60 font-mono text-[10px]", "result" }
+                        pre {
+                            class: "mt-1 whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-gray-400",
+                            "{result_text}"
                         }
                     }
                 }
@@ -772,6 +835,10 @@ fn SystemDivider(entry: HistoryEntry) -> Element {
     }
 }
 
+/// Collapsed agent-to-agent message chip. Conditional branches (preview
+/// span, expanded body) are always-rendered with `display: none` toggles to
+/// avoid Dioxus 0.7 VDOM HierarchyRequestError on rapid re-renders — same
+/// pattern as ToolUseRow. Remove on Dioxus 0.8+.
 #[component]
 fn AgentMessageChip(
     entry: HistoryEntry,
@@ -784,6 +851,8 @@ fn AgentMessageChip(
     let preview = extract_text_preview(&entry.content, 40);
     let time_str = relative_time(entry.created_at);
     let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
+    let preview_display = if expanded { "display: none;" } else { "" };
+    let body_display = if expanded { "" } else { "display: none;" };
     rsx! {
         div {
             class: "flex justify-start",
@@ -794,16 +863,17 @@ fn AgentMessageChip(
                     class: "flex items-center gap-2",
                     span { class: "text-gray-400", "{arrow}" }
                     span { class: "font-medium text-purple-300", "{agent_name}" }
-                    if !expanded {
-                        span { class: "text-gray-500 truncate", "{preview}" }
+                    span {
+                        class: "text-gray-500 truncate",
+                        style: "{preview_display}",
+                        "{preview}"
                     }
                     span { class: "text-gray-600 text-[10px] ml-auto flex-shrink-0", "{time_str}" }
                 }
-                if expanded {
-                    div {
-                        class: "mt-2 text-gray-300 break-words",
-                        {render_content(&entry.content, "User")}
-                    }
+                div {
+                    class: "mt-2 text-gray-300 break-words",
+                    style: "{body_display}",
+                    {render_content(&entry.content, "User")}
                 }
             }
         }

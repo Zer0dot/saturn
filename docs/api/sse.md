@@ -7,6 +7,14 @@
 **Buffer:** 4096 events. Subscribers that fall behind are dropped.
 **Keepalive:** periodic `:keepalive` comments.
 
+**Authentication:** Requires a valid session cookie. Browsers must construct `EventSource` with `withCredentials: true`, otherwise the cookie is not sent and the request is rejected with `401 Unauthorized`.
+
+```ts
+const events = new EventSource('/api/v1/events', { withCredentials: true });
+```
+
+The visualizer must be served from `http://localhost` or `http://127.0.0.1` (any port) for CORS to allow credentialed requests.
+
 ## Event Format
 
 ```

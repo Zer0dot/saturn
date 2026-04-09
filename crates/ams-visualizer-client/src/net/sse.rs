@@ -43,7 +43,9 @@ pub fn connect_sse(ctx: SseSignals) {
         mut files,
     } = ctx;
     let url = format!("{BASE_URL}/events");
-    let es = match web_sys::EventSource::new(&url) {
+    let init = web_sys::EventSourceInit::new();
+    init.set_with_credentials(true);
+    let es = match web_sys::EventSource::new_with_event_source_init_dict(&url, &init) {
         Ok(es) => es,
         Err(_) => {
             conn.write().sse_connected = false;

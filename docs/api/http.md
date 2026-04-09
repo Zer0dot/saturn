@@ -2,6 +2,66 @@
 
 All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schemas, enums, and error format.
 
+**All endpoints except `POST /login` require a valid session cookie (`ams_session`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
+
+## Auth
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /login | Create or look up a user by display name and start a session |
+| POST | /logout | End the current session |
+| GET | /me | Return the currently logged-in user |
+| GET | /users | List all users that have ever logged in |
+
+### POST /login
+
+**Public** (no session required). Creates the user if no user with that display name exists, otherwise returns the existing one. Always sets the session cookie on success.
+
+**Request:**
+```json
+{ "display_name": "alice" }
+```
+
+- `display_name` is trimmed before validation
+- Must be non-empty after trim and ≤ 64 characters
+- Display names are unique per AMS instance — repeated logins with the same name return the same `User`
+
+**Response:** `User` (200), with `Set-Cookie: ams_session=...; HttpOnly; SameSite=Lax; Path=/`
+
+**Status:** 200, 400 (`invalid_display_name`), 500
+
+---
+
+### POST /logout
+
+Clears the session cookie. Requires a valid session.
+
+**Response:** `{ "ok": true }` (200), with a removal `Set-Cookie` header
+
+**Status:** 200, 401 (`unauthorized`)
+
+---
+
+### GET /me
+
+Returns the currently authenticated user.
+
+**Response:** `User` (200)
+
+**Status:** 200, 401 (`unauthorized`)
+
+---
+
+### GET /users
+
+Returns all users that have ever logged in to this AMS instance, ordered by `created_at` ascending. Used by the visualizer to resolve sender display names in message history.
+
+**Response:** `User[]` (200)
+
+**Status:** 200, 401 (`unauthorized`), 500
+
+---
+
 ## Agents
 
 | Method | Path | Description |

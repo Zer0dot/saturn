@@ -13,14 +13,16 @@ use components::canvas::Canvas;
 use components::card::AgentCard;
 use components::card::effect_card::EffectCard;
 use components::files_panel::FilesPanel;
+use components::login_screen::LoginScreen;
 use components::shell::{DevPanel, StatusBar, Toolbar};
 use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
-    AgentNode, AgentStatus, AskUserState, ConnectionState, Edge, EdgeKey, FilesState, GraphState,
-    HistoryStreamState, InboxStreamState, ParticleState, SimState, StreamingState, UiState,
-    WorkstreamInfo, WorkstreamState,
+    AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
+    FilesState, GraphState, HistoryStreamState, InboxStreamState, ParticleState, SimState,
+    StreamingState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
+use net::api::AuthError;
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
 const MAIN_CSS: Asset = asset!("/assets/main.css");
@@ -43,12 +45,43 @@ fn App() -> Element {
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
     let ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
     let files = use_context_provider(|| Signal::new(FilesState::default()));
+    let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
+    let _users = use_context_provider(|| Signal::new(UsersState::default()));
 
     let dev_panel_open = ui.read().dev_panel_open;
+    // `bootstrapped` ensures the main bootstrap (SSE + REST hydration) only
+    // runs once per session, even if the user logs out and back in.
+    let mut bootstrapped = use_signal(|| false);
 
-    // Bootstrap: connect SSE first so no events are lost during initial fetch,
-    // then populate state via REST.
+    // Effect A: probe `/me` once on mount. If the cookie is valid, populate
+    // CurrentUserState and the gated bootstrap effect (Effect B) fires.
+    // If 401, stay on the LoginScreen. Other errors are surfaced via the
+    // `error` field on CurrentUserState.
     use_effect(move || {
+        current_user.write().loading = true;
+        wasm_bindgen_futures::spawn_local(async move {
+            match net::api::fetch_me().await {
+                Ok(user) => {
+                    let mut cu = current_user.write();
+                    cu.user = Some(user);
+                    cu.error = None;
+                }
+                Err(AuthError::Unauthorized) => {} // expected on first visit
+                Err(e) => current_user.write().error = Some(format!("{e}")),
+            }
+            current_user.write().loading = false;
+        });
+    });
+
+    // Effect B: main bootstrap. Subscribes to current_user (read at the top)
+    // so it re-fires when the user transitions from None → Some after login.
+    // Guarded by `bootstrapped` so it doesn't run more than once per session.
+    use_effect(move || {
+        if current_user.read().user.is_none() || bootstrapped() {
+            return;
+        }
+        bootstrapped.set(true);
+
         // Subscribe to SSE immediately — handlers that update existing nodes
         // no-op safely on missing nodes; agent.spawned inserts are idempotent
         // (REST overwrites); edge/particle creation for absent nodes is harmless.
@@ -153,21 +186,37 @@ fn App() -> Element {
                         *workstreams.write() = ws;
                     }
                 }
-                Err(_) => {
-                    // No AMS server — use mock data
-                    *graph.write() = mock_graph();
+                Err(e) => {
+                    // Detect cookie expiry / auth loss between /me and bootstrap.
+                    // Crude string match — see plan §7. The error format from
+                    // net::api fetch helpers is "...returned status 401".
+                    if e.contains("status 401") {
+                        let mut cu = current_user.write();
+                        cu.user = None;
+                        cu.error = Some("session expired, please log in again".into());
+                        bootstrapped.set(false);
+                    } else {
+                        // No AMS server — use mock data so the canvas isn't empty.
+                        *graph.write() = mock_graph();
+                    }
                 }
             }
             sim.write().running = true;
         });
     });
 
+    let logged_in = current_user.read().user.is_some();
+
     rsx! {
         document::Link { rel: "icon", href: FAVICON }
         document::Stylesheet { href: MAIN_CSS }
         document::Stylesheet { href: TAILWIND_CSS }
+        // LoginScreen is always rendered (per CLAUDE.md "always-render + display
+        // toggle" pattern to avoid Dioxus 0.7 VDOM HierarchyRequestError on
+        // conditional component insert/remove). It hides itself when logged in.
+        LoginScreen { visible: !logged_in }
         div {
-            class: "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white",
+            class: if logged_in { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
             tabindex: "0",
             onkeydown: move |evt| {
                 // Ignore shortcuts when typing in an input or textarea

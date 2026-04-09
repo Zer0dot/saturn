@@ -1,12 +1,19 @@
 use dioxus::prelude::*;
 
-use crate::models::SimState;
+use crate::models::{CurrentUserState, SimState};
+use crate::net::api;
 
 #[component]
 pub fn DevPanel() -> Element {
     let mut sim = use_context::<Signal<SimState>>();
+    let mut current_user = use_context::<Signal<CurrentUserState>>();
     let params = sim.read().params.clone();
     let is_running = sim.read().running;
+    let logged_in_as = current_user
+        .read()
+        .user
+        .as_ref()
+        .map(|u| u.display_name.clone());
 
     let status_text = if is_running { "running" } else { "sleeping" };
     let status_class = if is_running { "text-green-400" } else { "text-yellow-400" };
@@ -66,6 +73,32 @@ pub fn DevPanel() -> Element {
                             sim.write().params.history_batch_size = v;
                         }
                     },
+                }
+            }
+
+            // Auth section
+            div {
+                class: "mt-4 pt-3 border-t border-gray-700 flex items-center justify-between",
+                div {
+                    class: "text-gray-400",
+                    if let Some(name) = logged_in_as {
+                        "Logged in as @{name}"
+                    } else {
+                        "Not logged in"
+                    }
+                }
+                button {
+                    class: "px-2 py-0.5 bg-red-700 hover:bg-red-600 rounded text-white text-xs",
+                    onclick: move |_| {
+                        wasm_bindgen_futures::spawn_local(async move {
+                            // Best-effort: clear local state regardless of network outcome.
+                            let _ = api::logout().await;
+                            let mut cu = current_user.write();
+                            cu.user = None;
+                            cu.error = None;
+                        });
+                    },
+                    "Logout"
                 }
             }
         }

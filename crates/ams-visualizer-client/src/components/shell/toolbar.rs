@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, UiState, WorkstreamState};
+use crate::models::{CurrentUserState, GraphState, UiState, WorkstreamState};
 use super::settings_modal::SettingsModal;
 
 #[component]
@@ -8,12 +8,18 @@ pub fn Toolbar() -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let workstreams = use_context::<Signal<WorkstreamState>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let current_user = use_context::<Signal<CurrentUserState>>();
 
     let mut show_settings = use_signal(|| false);
 
     let agent_count = graph.read().agent_count();
     let message_count = graph.read().message_count();
     let ws_count = workstreams.read().count();
+    let display_name = current_user
+        .read()
+        .user
+        .as_ref()
+        .map(|u| u.display_name.clone());
 
     rsx! {
         div {
@@ -44,6 +50,12 @@ pub fn Toolbar() -> Element {
                 span { "agents: {agent_count}" }
                 span { "messages: {message_count}" }
                 span { "workstreams: {ws_count}" }
+                if let Some(name) = display_name {
+                    span {
+                        class: "text-blue-300",
+                        "@{name}"
+                    }
+                }
             }
             div {
                 class: "flex items-center gap-4 text-xs text-gray-500",

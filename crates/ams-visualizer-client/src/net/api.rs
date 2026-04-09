@@ -1,9 +1,57 @@
-use gloo_net::http::Request;
+use gloo_net::http::RequestBuilder;
 use serde::Deserialize;
+use web_sys::RequestCredentials;
 
-use crate::models::{AgentNode, AgentStatus, GraphEdgeData, HistoryEntry, InboxMessage, WorkstreamData};
+use crate::models::{AgentNode, AgentStatus, GraphEdgeData, HistoryEntry, InboxMessage, User, WorkstreamData};
 
 pub const BASE_URL: &str = "http://localhost:3000/api/v1";
+
+// Credential-aware request constructors. Every API call must go through these
+// so the AMS session cookie is sent with every request — AMS gates all
+// non-/login endpoints behind cookie auth and CORS is configured with
+// allow_credentials: true. Never call `gloo_net::http::Request::*` directly.
+//
+// The bodies below use the fully-qualified path to avoid name collision with
+// these wrappers themselves (and to immunize them from a future blanket
+// search-and-replace pass).
+
+fn get(url: &str) -> RequestBuilder {
+    gloo_net::http::Request::get(url).credentials(RequestCredentials::Include)
+}
+
+fn post(url: &str) -> RequestBuilder {
+    gloo_net::http::Request::post(url).credentials(RequestCredentials::Include)
+}
+
+fn put(url: &str) -> RequestBuilder {
+    gloo_net::http::Request::put(url).credentials(RequestCredentials::Include)
+}
+
+fn delete(url: &str) -> RequestBuilder {
+    gloo_net::http::Request::delete(url).credentials(RequestCredentials::Include)
+}
+
+/// Errors specific to auth-flow endpoints (`/login`, `/logout`, `/me`, `/users`).
+/// Other API functions still return `Result<T, String>` for now.
+#[derive(Debug, Clone)]
+pub enum AuthError {
+    /// 401 — no valid session cookie. The visualizer should bounce to login.
+    Unauthorized,
+    /// 400 from `/login` with code `invalid_display_name`.
+    InvalidDisplayName(String),
+    /// Network failure, JSON parse error, or unexpected status.
+    Network(String),
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthError::Unauthorized => write!(f, "not logged in"),
+            AuthError::InvalidDisplayName(msg) => write!(f, "{msg}"),
+            AuthError::Network(msg) => write!(f, "{msg}"),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct GraphResponse {
@@ -58,7 +106,7 @@ impl From<GraphNodeData> for AgentNode {
 
 /// Fetch a single agent's full details (includes system_prompt).
 pub async fn fetch_agent(id: &str) -> Result<AgentResponse, String> {
-    let resp = Request::get(&format!("{BASE_URL}/agents/{id}"))
+    let resp = get(&format!("{BASE_URL}/agents/{id}"))
         .send()
         .await
         .map_err(|e| format!("fetch_agent request failed: {e}"))?;
@@ -73,7 +121,7 @@ pub async fn fetch_agent(id: &str) -> Result<AgentResponse, String> {
 }
 
 pub async fn fetch_graph() -> Result<GraphResponse, String> {
-    let resp = Request::get(&format!("{BASE_URL}/graph"))
+    let resp = get(&format!("{BASE_URL}/graph"))
         .send()
         .await
         .map_err(|e| format!("fetch_graph request failed: {e}"))?;
@@ -88,7 +136,7 @@ pub async fn fetch_graph() -> Result<GraphResponse, String> {
 }
 
 pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
-    let resp = Request::get(&format!("{BASE_URL}/workstreams"))
+    let resp = get(&format!("{BASE_URL}/workstreams"))
         .send()
         .await
         .map_err(|e| format!("fetch_workstreams request failed: {e}"))?;
@@ -103,7 +151,7 @@ pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
 }
 
 pub async fn fetch_history(agent_id: &str, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, String> {
-    let resp = Request::get(&format!("{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}"))
+    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}"))
         .send()
         .await
         .map_err(|e| format!("fetch_history request failed: {e}"))?;
@@ -121,7 +169,7 @@ pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
     let url = format!("{BASE_URL}/agents/{agent_id}/inbox?include_processed=true");
     web_sys::console::log_1(&format!("[fetch_inbox] GET {url}").into());
 
-    let resp = Request::get(&url)
+    let resp = get(&url)
         .send()
         .await
         .map_err(|e| format!("fetch_inbox request failed: {e}"))?;
@@ -154,7 +202,7 @@ pub async fn send_message(agent_id: &str, payload: &str, attachments: &[String])
     } else {
         serde_json::json!({ "payload": payload, "attachments": attachments })
     };
-    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/inbox"))
+    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/inbox"))
         .json(&body)
         .map_err(|e| format!("send_message serialize failed: {e}"))?
         .send()
@@ -180,7 +228,7 @@ pub async fn send_priority_message(
     if let Some(cid) = callback_id {
         body["callback_id"] = serde_json::json!(cid);
     }
-    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/priority"))
+    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/priority"))
         .json(&body)
         .map_err(|e| format!("send_priority serialize failed: {e}"))?
         .send()
@@ -194,7 +242,7 @@ pub async fn send_priority_message(
 }
 
 pub async fn terminate_agent(agent_id: &str) -> Result<(), String> {
-    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/terminate"))
+    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/terminate"))
         .send()
         .await
         .map_err(|e| format!("terminate_agent request failed: {e}"))?;
@@ -206,7 +254,7 @@ pub async fn terminate_agent(agent_id: &str) -> Result<(), String> {
 }
 
 pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> {
-    let resp = Request::delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}"))
+    let resp = delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}"))
         .send()
         .await
         .map_err(|e| format!("delete_message request failed: {e}"))?;
@@ -232,7 +280,7 @@ pub struct SystemPromptResponse {
 }
 
 pub async fn fetch_system_prompt() -> Result<Option<String>, String> {
-    let resp = Request::get(&format!("{BASE_URL}/settings/system-prompt"))
+    let resp = get(&format!("{BASE_URL}/settings/system-prompt"))
         .send()
         .await
         .map_err(|e| format!("fetch_system_prompt request failed: {e}"))?;
@@ -255,7 +303,7 @@ pub async fn upload_file(file: &web_sys::File) -> Result<UploadFileResponse, Str
         .append_with_blob("file", file)
         .map_err(|e| format!("FormData append failed: {e:?}"))?;
 
-    let resp = Request::post(&format!("{BASE_URL}/files"))
+    let resp = post(&format!("{BASE_URL}/files"))
         .body(form_data)
         .map_err(|e| format!("upload_file body failed: {e}"))?
         .send()
@@ -287,7 +335,7 @@ pub async fn create_agent(
     if let Some(m) = model {
         body["model"] = serde_json::json!(m);
     }
-    let resp = Request::post(&format!("{BASE_URL}/agents"))
+    let resp = post(&format!("{BASE_URL}/agents"))
         .json(&body)
         .map_err(|e| format!("create_agent serialize failed: {e}"))?
         .send()
@@ -321,7 +369,7 @@ pub async fn update_agent(
     }
     // Always include model — `None` serializes to JSON null (AMS: use default tier).
     body["model"] = serde_json::json!(model);
-    let resp = Request::put(&format!("{BASE_URL}/agents/{id}"))
+    let resp = put(&format!("{BASE_URL}/agents/{id}"))
         .json(&body)
         .map_err(|e| format!("update_agent serialize failed: {e}"))?
         .send()
@@ -351,7 +399,7 @@ pub struct AgentResponse {
 /// Create a new effect node via POST /effects.
 /// Fetch all effect nodes.
 pub async fn fetch_effects() -> Result<Vec<EffectData>, String> {
-    let resp = Request::get(&format!("{BASE_URL}/effects"))
+    let resp = get(&format!("{BASE_URL}/effects"))
         .send()
         .await
         .map_err(|e| format!("fetch_effects request failed: {e}"))?;
@@ -377,7 +425,7 @@ pub struct EffectData {
 
 /// Fetch effect nodes connected to an agent.
 pub async fn fetch_agent_effects(agent_id: &str) -> Result<Vec<EffectData>, String> {
-    let resp = Request::get(&format!("{BASE_URL}/agents/{agent_id}/effects"))
+    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/effects"))
         .send()
         .await
         .map_err(|e| format!("fetch_agent_effects request failed: {e}"))?;
@@ -394,7 +442,7 @@ pub async fn fetch_agent_effects(agent_id: &str) -> Result<Vec<EffectData>, Stri
 /// Connect an agent to an effect node (injects tool).
 pub async fn connect_effect(agent_id: &str, effect_id: &str) -> Result<(), String> {
     let body = serde_json::json!({ "effect_id": effect_id });
-    let resp = Request::post(&format!("{BASE_URL}/agents/{agent_id}/effects"))
+    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/effects"))
         .json(&body)
         .map_err(|e| format!("connect_effect serialize failed: {e}"))?
         .send()
@@ -409,7 +457,7 @@ pub async fn connect_effect(agent_id: &str, effect_id: &str) -> Result<(), Strin
 
 /// Disconnect an agent from an effect node (removes tool).
 pub async fn disconnect_effect(agent_id: &str, effect_id: &str) -> Result<(), String> {
-    let resp = Request::delete(&format!("{BASE_URL}/agents/{agent_id}/effects/{effect_id}"))
+    let resp = delete(&format!("{BASE_URL}/agents/{agent_id}/effects/{effect_id}"))
         .send()
         .await
         .map_err(|e| format!("disconnect_effect request failed: {e}"))?;
@@ -432,7 +480,7 @@ pub async fn create_effect(
         "config": config,
         "discoverable": discoverable,
     });
-    let resp = Request::post(&format!("{BASE_URL}/effects"))
+    let resp = post(&format!("{BASE_URL}/effects"))
         .json(&body)
         .map_err(|e| format!("create_effect serialize failed: {e}"))?
         .send()
@@ -465,7 +513,7 @@ pub async fn update_effect(
     if let Some(d) = discoverable {
         body["discoverable"] = serde_json::json!(d);
     }
-    let resp = Request::put(&format!("{BASE_URL}/effects/{id}"))
+    let resp = put(&format!("{BASE_URL}/effects/{id}"))
         .json(&body)
         .map_err(|e| format!("update_effect serialize failed: {e}"))?
         .send()
@@ -483,7 +531,7 @@ pub async fn update_effect(
 
 /// Delete an effect node via DELETE /effects/{id}.
 pub async fn delete_effect(id: &str) -> Result<(), String> {
-    let resp = Request::delete(&format!("{BASE_URL}/effects/{id}"))
+    let resp = delete(&format!("{BASE_URL}/effects/{id}"))
         .send()
         .await
         .map_err(|e| format!("delete_effect request failed: {e}"))?;
@@ -501,7 +549,7 @@ pub struct EffectResponse {
 
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {
     let body = serde_json::json!({ "value": value });
-    let resp = Request::put(&format!("{BASE_URL}/settings/system-prompt"))
+    let resp = put(&format!("{BASE_URL}/settings/system-prompt"))
         .json(&body)
         .map_err(|e| format!("set_system_prompt serialize failed: {e}"))?
         .send()
@@ -512,4 +560,108 @@ pub async fn set_system_prompt(value: &str) -> Result<(), String> {
         return Err(format!("set_system_prompt returned status {}", resp.status()));
     }
     Ok(())
+}
+
+// ============================================================================
+// Auth endpoints — see docs/api/http.md → Auth, docs/api/models.md → User
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct ApiErrorBody {
+    #[serde(default)]
+    error: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    code: String,
+}
+
+/// `POST /login {display_name}` — creates or fetches the user, sets the
+/// `ams_session` cookie. The browser handles cookie storage automatically.
+pub async fn login(display_name: &str) -> Result<User, AuthError> {
+    let body = serde_json::json!({ "display_name": display_name });
+    let resp = post(&format!("{BASE_URL}/login"))
+        .json(&body)
+        .map_err(|e| AuthError::Network(format!("login serialize failed: {e}")))?
+        .send()
+        .await
+        .map_err(|e| AuthError::Network(format!("login request failed: {e}")))?;
+
+    let status = resp.status();
+    if status == 200 {
+        return resp
+            .json::<User>()
+            .await
+            .map_err(|e| AuthError::Network(format!("login parse failed: {e}")));
+    }
+    if status == 400 {
+        // Try to parse the structured error body for the user-facing message.
+        let msg = resp
+            .json::<ApiErrorBody>()
+            .await
+            .map(|b| b.error)
+            .unwrap_or_else(|_| "invalid display name".to_string());
+        return Err(AuthError::InvalidDisplayName(msg));
+    }
+    Err(AuthError::Network(format!("login returned status {status}")))
+}
+
+/// `POST /logout` — clears the session cookie. Best-effort: callers usually
+/// ignore the result and clear local state regardless.
+pub async fn logout() -> Result<(), AuthError> {
+    let resp = post(&format!("{BASE_URL}/logout"))
+        .send()
+        .await
+        .map_err(|e| AuthError::Network(format!("logout request failed: {e}")))?;
+    if resp.ok() {
+        Ok(())
+    } else if resp.status() == 401 {
+        Err(AuthError::Unauthorized)
+    } else {
+        Err(AuthError::Network(format!(
+            "logout returned status {}",
+            resp.status()
+        )))
+    }
+}
+
+/// `GET /me` — returns the current user, or `Unauthorized` if there's no
+/// valid session cookie. Used for the initial bootstrap probe.
+pub async fn fetch_me() -> Result<User, AuthError> {
+    let resp = get(&format!("{BASE_URL}/me"))
+        .send()
+        .await
+        .map_err(|e| AuthError::Network(format!("fetch_me request failed: {e}")))?;
+    let status = resp.status();
+    if status == 200 {
+        return resp
+            .json::<User>()
+            .await
+            .map_err(|e| AuthError::Network(format!("fetch_me parse failed: {e}")));
+    }
+    if status == 401 {
+        return Err(AuthError::Unauthorized);
+    }
+    Err(AuthError::Network(format!("fetch_me returned status {status}")))
+}
+
+/// `GET /users` — full list of users who've ever logged in. Used to resolve
+/// sender display names for multi-user message attribution. Not called in the
+/// auth-integration phase; here for the next phase.
+#[allow(dead_code)]
+pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
+    let resp = get(&format!("{BASE_URL}/users"))
+        .send()
+        .await
+        .map_err(|e| AuthError::Network(format!("fetch_users request failed: {e}")))?;
+    let status = resp.status();
+    if status == 200 {
+        return resp
+            .json::<Vec<User>>()
+            .await
+            .map_err(|e| AuthError::Network(format!("fetch_users parse failed: {e}")));
+    }
+    if status == 401 {
+        return Err(AuthError::Unauthorized);
+    }
+    Err(AuthError::Network(format!("fetch_users returned status {status}")))
 }

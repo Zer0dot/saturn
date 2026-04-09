@@ -7,6 +7,7 @@ mod message;
 mod node_type;
 mod particle;
 mod state;
+mod user;
 mod workstream;
 
 pub use agent::*;
@@ -18,4 +19,5 @@ pub use message::*;
 pub use node_type::*;
 pub use particle::*;
 pub use state::*;
+pub use user::*;
 pub use workstream::*;

@@ -8,7 +8,36 @@
 - **Timestamps**: Unix epoch seconds (`i64`)
 - **Optional fields**: `null` in JSON when absent
 - **Enums**: serialized as snake_case strings
-- **CORS**: allowed from `http://localhost` and `http://127.0.0.1` (any port)
+- **CORS**: allowed from `http://localhost` and `http://127.0.0.1` (any port). **Credentials are required** — clients must send the session cookie. CORS is configured with `allow_credentials: true`, so the browser will only honor cookies if the client requests with credentials enabled (`fetch(..., { credentials: 'include' })` and `new EventSource(url, { withCredentials: true })`).
+
+## Authentication
+
+**All endpoints except `POST /login` require a valid session cookie.** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`.
+
+The session cookie is `ams_session`, HTTP-only, signed with HMAC-SHA256 (key derived from `AMS_SESSION__SECRET` on the server). It carries the authenticated `user_id`. Clients never construct or read this cookie directly — the browser handles it automatically once `POST /login` returns.
+
+**Visualizer / browser client requirements:**
+- All `fetch` calls to AMS must use `credentials: 'include'`
+- All `EventSource` connections must use `withCredentials: true`
+- The visualizer must serve from `http://localhost` or `http://127.0.0.1` for CORS to allow the request (any port is fine)
+- The cookie is `SameSite=Lax`, `Path=/`, no `Secure` flag (so it works on plain HTTP localhost; this changes for production HTTPS deployments)
+
+**Example (TypeScript):**
+```ts
+// login
+await fetch('/api/v1/login', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  credentials: 'include',
+  body: JSON.stringify({ display_name: 'alice' }),
+});
+
+// any subsequent request
+await fetch('/api/v1/agents', { credentials: 'include' });
+
+// SSE
+const events = new EventSource('/api/v1/events', { withCredentials: true });
+```
 
 ## Error Response
 
@@ -23,6 +52,8 @@ All error responses use this shape:
 
 | Code | Meaning |
 |------|---------|
+| `unauthorized` | Missing or invalid session cookie (401) |
+| `invalid_display_name` | Login `display_name` is empty after trim or > 64 chars (400) |
 | `db_error` | Internal database error (500) |
 | `not_found` | Resource does not exist (404) |
 | `invalid_status` | Invalid query parameter value (400) |
@@ -38,6 +69,21 @@ All error responses use this shape:
 | `tool_name_collision` | Effect tool name collides with a built-in tool or an existing effect on the agent (400) |
 | `missing_tool_name` | Effect config missing required `tool_name` field (400) |
 | `invalid_tool_name` | Effect `tool_name` contains invalid characters — must be alphanumeric, underscores, hyphens only, max 64 chars (400) |
+
+## User
+
+```json
+{
+  "id": "string (UUID)",
+  "display_name": "string",
+  "created_at": "i64"
+}
+```
+
+A human participant on the canvas. Identity is persistent across AMS restarts and agent-visible (used as message senders, `ask_user` targets, etc.).
+
+- `display_name`: unique within the AMS instance, ≤ 64 characters
+- **No color field.** Colors are visualizer-side state; the visualizer hashes `id` (or `display_name`) deterministically to assign one.
 
 ## Agent
 
