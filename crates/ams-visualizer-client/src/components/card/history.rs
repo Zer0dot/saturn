@@ -127,6 +127,42 @@ fn strip_envelope(text: &str) -> &str {
     text
 }
 
+/// Extract the AMS-assigned `call_id` (e.g. `"bash:0"`) from a tool call or
+/// tool response entry's content. Used as the stable unique key for merged
+/// ToolUse display items — necessary because timestamp-only keys collide
+/// whenever an agent calls multiple tools in the same second.
+fn extract_call_id(content: &Value) -> Option<String> {
+    // ToolCall path (Assistant role)
+    let tc = match content {
+        Value::Object(map) => map.get("ToolCall").or(map.get("tool_call")).cloned(),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object()
+                .and_then(|m| m.get("ToolCall").or(m.get("tool_call")).cloned())
+        }),
+        _ => None,
+    };
+    if let Some(v) = tc.as_ref() {
+        if let Some(id) = v.get("call_id").and_then(|c| c.as_str()) {
+            return Some(id.to_string());
+        }
+    }
+    // ToolResponse path (Tool role)
+    let tr = match content {
+        Value::Object(map) => map.get("ToolResponse").or(map.get("tool_response")).cloned(),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object()
+                .and_then(|m| m.get("ToolResponse").or(m.get("tool_response")).cloned())
+        }),
+        _ => None,
+    };
+    if let Some(v) = tr.as_ref() {
+        if let Some(id) = v.get("call_id").and_then(|c| c.as_str()) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
 /// Extract the tool function name from a tool call or tool response entry's content.
 fn extract_tool_name(content: &Value) -> String {
     // Try ToolCall first (Assistant role entries)
@@ -238,6 +274,15 @@ fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<Disp
         match kind {
             MessageKind::ToolUse => {
                 let tool_name = extract_tool_name(&entry.content);
+                // Build a unique key. Timestamp-only keys collide when an agent
+                // calls multiple tools in the same second (very common — agents
+                // chain tools rapidly). The call_id (e.g. "bash:0") is globally
+                // unique within an agent's history. Fall back to timestamp +
+                // index if call_id is missing for any reason.
+                let call_id = extract_call_id(&entry.content)
+                    .unwrap_or_else(|| format!("ts{}-{}", entry.created_at as i64, i));
+                let ts_i64 = entry.created_at as i64;
+                let unique_key = format!("tool-{call_id}-{ts_i64}");
                 // Check if this is a call (Assistant) followed by a result (Tool)
                 let is_call = entry.role == "Assistant";
                 if is_call {
@@ -255,7 +300,7 @@ fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<Disp
                     let has_result = next.is_some_and(|n| n.role == "Tool");
                     if has_result {
                         items.push(DisplayItem::ToolUse {
-                            key: format!("tool-{}", entry.created_at as i64),
+                            key: unique_key,
                             tool_name,
                             call_entry: Some(entry.clone()),
                             result_entry: Some(entries[i + 1].clone()),
@@ -265,7 +310,7 @@ fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<Disp
                     }
                     // Standalone tool call (no result yet)
                     items.push(DisplayItem::ToolUse {
-                        key: format!("tool-{}", entry.created_at as i64),
+                        key: unique_key,
                         tool_name,
                         call_entry: Some(entry.clone()),
                         result_entry: None,
@@ -273,7 +318,7 @@ fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<Disp
                 } else {
                     // Standalone tool result (orphaned — shouldn't happen often)
                     items.push(DisplayItem::ToolUse {
-                        key: format!("tool-{}", entry.created_at as i64),
+                        key: unique_key,
                         tool_name,
                         call_entry: None,
                         result_entry: Some(entry.clone()),
@@ -602,28 +647,45 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Streaming preview — always rendered, hidden via display
-            // to avoid Dioxus 0.7 VDOM crash from conditional DOM insertion.
-            {
-                let stream_visible = stream_text.as_ref().is_some_and(|t| !t.is_empty());
-                let stream_display = if stream_visible { "" } else { "display: none;" };
-                let stream_content = stream_text.as_deref().unwrap_or_default();
-                rsx! {
-                    div {
-                        class: "flex justify-start",
-                        style: "{stream_display}",
-                        div {
-                            class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
-                            div {
-                                class: "flex items-center gap-2 mb-1",
-                                span { class: "text-green-400 animate-pulse text-xs", "●" }
-                            }
-                            div {
-                                class: "text-gray-300 break-words",
-                                {render_text_with_files(stream_content, "Assistant")}
-                            }
-                        }
-                    }
+            // Streaming preview — conditional render, NOT always-render.
+            //
+            // History note: commit e1f55a1 wrapped this block in `{ let ...;
+            // rsx! { ... } }` prophylactically to work around a wasm-bindgen
+            // VDOM crash elsewhere. That pattern silently breaks Dioxus 0.7
+            // reactivity — the block is treated as a static slot and never
+            // re-evaluates when the captured `stream_text` changes. The
+            // result was that SSE stream_chunks were flowing correctly all
+            // the way into `local_stream_text`, but the DOM never updated.
+            //
+            // The streaming preview is safe as a conditional because the
+            // drain effect clears `local_stream_text` atomically when the
+            // finalized history entry arrives, so there's no rapid
+            // None↔Some flipping that would trigger the crash the original
+            // commit was trying to prevent.
+            if let Some(ref text) = stream_text {
+                if !text.is_empty() {
+                    StreamingPreview { text: text.clone() }
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated component for the live LLM streaming preview bubble.
+#[component]
+fn StreamingPreview(text: String) -> Element {
+    rsx! {
+        div {
+            class: "flex justify-start",
+            div {
+                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
+                div {
+                    class: "flex items-center gap-2 mb-1",
+                    span { class: "text-green-400 animate-pulse text-xs", "●" }
+                }
+                div {
+                    class: "text-gray-300 break-words",
+                    {render_text_with_files(&text, "Assistant")}
                 }
             }
         }
@@ -736,13 +798,18 @@ fn ChatBubbleAssistant(entry: HistoryEntry, tick: u64) -> Element {
 }
 
 /// Unified tool use row: merges a ToolCall + ToolResponse pair into one compact row.
-/// Collapsed: "▶ bash" — Expanded: shows call args and result.
+/// Collapsed: "▶ bash [preview]" — Expanded: shows call args and result.
 ///
-/// All conditional branches are always-rendered with `display: none` toggles
-/// instead of `if` / `if let` blocks. Conditional DOM insertion during the
-/// rapid render cascade from stream_chunk + history_updated events triggers
-/// Dioxus 0.7 `HierarchyRequestError: The new child element contains the
-/// parent`. See CLAUDE.md → Patterns & Pitfalls. Remove on Dioxus 0.8+.
+/// This uses **conditional rendering** (`if expanded { ... }`), not
+/// always-render with display:none. The always-render pattern is needed only
+/// in specific cases where conditional DOM insertion happens during a rapid
+/// re-render cascade (e.g. HistoryView's loading/empty banners flipping
+/// during stream_chunk bursts). Tool row expansion is a discrete user click,
+/// not a rapid cascade — applying always-render here prophylactically broke
+/// rendering (data vanished on expand) because the previous variant stashed
+/// Element variables and toggled nested display:none in ways Dioxus 0.7's
+/// diffing couldn't handle. This is the original working form from commit
+/// 7519c87.
 #[component]
 fn ToolUseRow(
     tool_name: String,
@@ -752,30 +819,11 @@ fn ToolUseRow(
     on_toggle: EventHandler<()>,
 ) -> Element {
     let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
-
-    // Preview text for the collapsed state. Always compute a value; hide the
-    // span when there's nothing to show or when the row is expanded.
-    let preview_text = result_content
-        .as_ref()
-        .map(|c| truncate_text(&extract_tool_result_text(c), 60).to_string())
-        .unwrap_or_default();
-    let preview_visible = !expanded && !preview_text.is_empty();
-    let preview_display = if preview_visible { "" } else { "display: none;" };
-
-    // Expanded body: always rendered; hide with display:none when collapsed.
-    let expanded_display = if expanded { "" } else { "display: none;" };
-
-    // Call-args block: always rendered; hide when there's no call_content.
-    let call_args_display = if call_content.is_some() { "" } else { "display: none;" };
-    let call_args = call_content.as_ref().map(render_tool_call_args);
-
-    // Result block: always rendered; hide when there's no result yet.
-    let result_display = if result_content.is_some() { "" } else { "display: none;" };
-    let result_text = result_content
-        .as_ref()
-        .map(extract_tool_result_text)
-        .unwrap_or_default();
-
+    // Extract a short result preview for the collapsed state
+    let result_preview = result_content.as_ref().map(|c| {
+        let raw = extract_tool_result_text(c);
+        truncate_text(&raw, 60).to_string()
+    });
     rsx! {
         div {
             class: "flex justify-start",
@@ -786,26 +834,29 @@ fn ToolUseRow(
                     class: "flex items-center gap-2",
                     span { class: "text-amber-400/50", "{arrow}" }
                     span { class: "font-mono text-amber-300", "{tool_name}" }
-                    span {
-                        class: "text-gray-500 truncate",
-                        style: "{preview_display}",
-                        "{preview_text}"
+                    if let Some(ref preview) = result_preview {
+                        if !expanded {
+                            span { class: "text-gray-500 truncate", "{preview}" }
+                        }
                     }
                 }
-                div {
-                    class: "mt-2 border-t border-amber-800/20 pt-2 text-gray-400",
-                    style: "{expanded_display}",
+                if expanded {
                     div {
-                        class: "mb-2",
-                        style: "{call_args_display}",
-                        {call_args}
-                    }
-                    div {
-                        style: "{result_display}",
-                        span { class: "text-amber-400/60 font-mono text-[10px]", "result" }
-                        pre {
-                            class: "mt-1 whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-gray-400",
-                            "{result_text}"
+                        class: "mt-2 border-t border-amber-800/20 pt-2 text-gray-400",
+                        if let Some(ref cc) = call_content {
+                            div {
+                                class: "mb-2",
+                                {render_tool_call_args(cc)}
+                            }
+                        }
+                        if let Some(ref rc) = result_content {
+                            div {
+                                span { class: "text-amber-400/60 font-mono text-[10px]", "result" }
+                                pre {
+                                    class: "mt-1 whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-gray-400",
+                                    {extract_tool_result_text(rc)}
+                                }
+                            }
                         }
                     }
                 }
@@ -835,10 +886,10 @@ fn SystemDivider(entry: HistoryEntry) -> Element {
     }
 }
 
-/// Collapsed agent-to-agent message chip. Conditional branches (preview
-/// span, expanded body) are always-rendered with `display: none` toggles to
-/// avoid Dioxus 0.7 VDOM HierarchyRequestError on rapid re-renders — same
-/// pattern as ToolUseRow. Remove on Dioxus 0.8+.
+/// Collapsed agent-to-agent message chip. Uses conditional rendering (same
+/// as ToolUseRow) — expand/collapse is a discrete user click, not a rapid
+/// re-render cascade, so the always-render pattern is not needed here and
+/// applying it prophylactically broke rendering.
 #[component]
 fn AgentMessageChip(
     entry: HistoryEntry,
@@ -851,8 +902,6 @@ fn AgentMessageChip(
     let preview = extract_text_preview(&entry.content, 40);
     let time_str = relative_time(entry.created_at);
     let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
-    let preview_display = if expanded { "display: none;" } else { "" };
-    let body_display = if expanded { "" } else { "display: none;" };
     rsx! {
         div {
             class: "flex justify-start",
@@ -863,17 +912,16 @@ fn AgentMessageChip(
                     class: "flex items-center gap-2",
                     span { class: "text-gray-400", "{arrow}" }
                     span { class: "font-medium text-purple-300", "{agent_name}" }
-                    span {
-                        class: "text-gray-500 truncate",
-                        style: "{preview_display}",
-                        "{preview}"
+                    if !expanded {
+                        span { class: "text-gray-500 truncate", "{preview}" }
                     }
                     span { class: "text-gray-600 text-[10px] ml-auto flex-shrink-0", "{time_str}" }
                 }
-                div {
-                    class: "mt-2 text-gray-300 break-words",
-                    style: "{body_display}",
-                    {render_content(&entry.content, "User")}
+                if expanded {
+                    div {
+                        class: "mt-2 text-gray-300 break-words",
+                        {render_content(&entry.content, "User")}
+                    }
                 }
             }
         }
