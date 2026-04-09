@@ -25,11 +25,6 @@ enum Tab { Config, History, Inbox }
 pub fn AgentCard(agent_id: String) -> Element {
     let graph = use_context::<Signal<GraphState>>();
 
-    // Don't show card for user node
-    if agent_id == "user" {
-        return rsx! {};
-    }
-
     let node = match graph.read().nodes.get(&agent_id).cloned() {
         Some(n) => n,
         None => return rsx! {},

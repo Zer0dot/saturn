@@ -25,7 +25,7 @@ pub struct GraphState {
 
 impl GraphState {
     pub fn agent_count(&self) -> usize {
-        self.nodes.values().filter(|n| !n.is_user_node()).count()
+        self.nodes.len()
     }
 
     pub fn message_count(&self) -> u32 {

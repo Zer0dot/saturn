@@ -120,7 +120,7 @@ pub fn Canvas() -> Element {
                         let g = graph.read();
                         // Check agent ports
                         for node in g.nodes.values() {
-                            if node.id == from_node || node.is_user_node() { continue; }
+                            if node.id == from_node { continue; }
                             for port in NodeCategory::Agent.ports() {
                                 if fk.can_connect_either(port.kind) {
                                     let (px, py) = port_position(node.x, node.y, port.id);

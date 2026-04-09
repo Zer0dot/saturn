@@ -94,20 +94,19 @@ fn App() -> Element {
             match net::api::fetch_graph().await {
                 Ok(resp) => {
                     let mut nodes = HashMap::new();
-                    // Always include user node
-                    let mut user_node = AgentNode::new("user".into(), "User".into(), None, None);
-                    user_node.x = -200.0;
-                    user_node.y = 0.0;
-                    nodes.insert("user".into(), user_node);
-
                     for node_data in resp.nodes {
                         let node: AgentNode = node_data.into();
                         nodes.insert(node.id.clone(), node);
                     }
-                    let edges: HashMap<EdgeKey, Edge> = resp.edges.into_iter().map(|e| {
-                        let edge: Edge = e.into();
-                        ((edge.from.clone(), edge.to.clone()), edge)
-                    }).collect();
+                    // Filter out edges whose endpoints don't exist as nodes.
+                    // AMS may still include edges sourced at the legacy "user"
+                    // sentinel; since we no longer render a user node, those
+                    // would orphan-render as phantom lines.
+                    let edges: HashMap<EdgeKey, Edge> = resp.edges.into_iter()
+                        .map(|e| -> Edge { e.into() })
+                        .filter(|edge| nodes.contains_key(&edge.from) && nodes.contains_key(&edge.to))
+                        .map(|edge| ((edge.from.clone(), edge.to.clone()), edge))
+                        .collect();
                     // Wholesale replace — any SSE mutations (status, inbox counts) applied
                     // during the fetch window are transiently lost but refreshed by the
                     // next SSE event. A merge-based approach would preserve them but adds
@@ -139,7 +138,6 @@ fn App() -> Element {
                     // Fetch existing agent↔effect connections
                     let mut connections = Vec::new();
                     for agent_id in nodes.keys() {
-                        if agent_id == "user" { continue; }
                         if let Ok(agent_effects) = net::api::fetch_agent_effects(agent_id).await {
                             for ef in agent_effects {
                                 if effects.contains_key(&ef.id) {
@@ -349,11 +347,6 @@ fn fit_to_viewport(graph: &Signal<GraphState>, ui: &mut Signal<UiState>) {
 fn mock_graph() -> GraphState {
     let mut nodes = HashMap::new();
 
-    let mut user = AgentNode::new("user".into(), "User".into(), None, None);
-    user.x = -200.0;
-    user.y = 0.0;
-    nodes.insert("user".into(), user);
-
     let mut orch = AgentNode::new("a1".into(), "orchestrator".into(), Some("coordinator".into()), None);
     orch.x = 0.0;
     orch.y = 0.0;
@@ -388,7 +381,6 @@ fn mock_graph() -> GraphState {
     nodes.insert("a5".into(), deployer);
 
     let edge_list = vec![
-        Edge { from: "user".into(), to: "a1".into(), message_count: 5, last_message_at: None, pending_callbacks: HashSet::new() },
         Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callbacks: HashSet::new() },
         Edge { from: "a1".into(), to: "a3".into(), message_count: 8, last_message_at: None, pending_callbacks: HashSet::new() },
         Edge { from: "a2".into(), to: "a4".into(), message_count: 3, last_message_at: None, pending_callbacks: HashSet::from(["mock-cb-1".into()]) },

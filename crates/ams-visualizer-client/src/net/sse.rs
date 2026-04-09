@@ -273,8 +273,11 @@ pub fn connect_sse(ctx: SseSignals) {
             }
             drop(stream);
 
-            // System pings: count on target but skip edge + particle
-            if from == "system" {
+            // System pings and human-user messages: count on target but skip
+            // edge + particle. The "user" sentinel has no graph node (dropped
+            // with the multiplayer pivot — humans are cursors/bubbles, not
+            // nodes), so drawing an edge from it would orphan-render.
+            if from == "system" || from == "user" {
                 if let Some(target) = graph.write().nodes.get_mut(&to) {
                     target.inbox_count += 1;
                 }

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dioxus::prelude::*;
@@ -86,13 +86,33 @@ pub fn CardShell(
     let handles_effect = listener_handles.clone();
     let handles_drop = listener_handles.clone();
 
+    // Mounted guard — window listeners capture `resizing` / `dragging_card` /
+    // etc. by Copy. When the card's outer `key="{id}"` flips on a local→UUID
+    // swap (see `replace_node_id` in config.rs and the SSE spawn handler),
+    // this ConfigView/CardShell pair unmounts and its signals are dropped.
+    // `use_drop` clears the RAII listener handles, but a mouse event already
+    // queued on the JS task loop can still invoke the closure before the
+    // handle drop propagates. Reading a dropped signal there panics.
+    let mounted_shell: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(true)));
+    {
+        let m = mounted_shell.clone();
+        use_drop(move || m.set(false));
+    }
+
     let current_card_id = use_signal(|| card_id.clone());
 
+    let mounted_for_effect = mounted_shell.clone();
     use_effect(move || {
         handles_effect.borrow_mut().clear();
         let window: web_sys::EventTarget = web_sys::window().unwrap().into();
 
+        let mounted_mm = mounted_for_effect.clone();
+        let mounted_mu = mounted_for_effect.clone();
+
         let mm_handle = dom::add_listener(&window, "mousemove", move |evt: web_sys::Event| {
+            if !mounted_mm.get() {
+                return;
+            }
             let evt: web_sys::MouseEvent = evt.dyn_into().unwrap();
             if resizing() {
                 if let Some((mx0, my0, w0, h0)) = resize_start() {
@@ -129,6 +149,9 @@ pub fn CardShell(
         let mut dragging_up = dragging_card;
         let mut resize_start_up = resize_start;
         let mu_handle = dom::add_listener(&window, "mouseup", move |_evt: web_sys::Event| {
+            if !mounted_mu.get() {
+                return;
+            }
             if resizing_up() {
                 resizing_up.set(false);
                 resize_start_up.set(None);
@@ -199,6 +222,8 @@ pub fn CardShell(
 
     let cursor = if is_pinned { "cursor-move" } else { "" };
     let focus_id = card_id.clone();
+    let focus_id_pin = card_id.clone();
+    let focus_id_resize = card_id.clone();
     let pin_label = if is_pinned { "Unpin" } else { "Pin" };
     let pin_class = if is_pinned {
         "text-xs px-1.5 py-0.5 rounded bg-blue-600 text-white"
@@ -227,19 +252,36 @@ pub fn CardShell(
                 class: "bg-gray-900 {border_class} border rounded-lg shadow-2xl overflow-hidden flex flex-col relative",
                 style: "width: {w}px; height: {h}px;",
 
-                // Title bar (drag handle)
+                // Title bar (drag handle).
+                // NOTE: this handler intentionally does NOT call
+                // `stop_propagation`. We want the mousedown to continue
+                // bubbling to the outer `.agent-card` div so its handler
+                // bumps the card's z-index (bring-to-front on click). The
+                // outer handler is responsible for stopping propagation at
+                // the card boundary.
                 div {
                     class: "flex items-center justify-end px-2 py-1 bg-gray-800/50 border-b border-gray-700/50 select-none {cursor}",
                     onmousedown: move |evt| {
                         if is_pinned {
-                            evt.stop_propagation();
                             let coords = evt.page_coordinates();
                             on_drag_start((coords.x, coords.y));
                         }
                     },
                     button {
                         class: "{pin_class}",
-                        onmousedown: |evt| evt.stop_propagation(),
+                        // Stop propagation so clicking Pin doesn't start a
+                        // drag on the title bar, but still bump z-index so
+                        // the clicked card comes to the front.
+                        onmousedown: {
+                            let fid = focus_id_pin.clone();
+                            move |evt: Event<MouseData>| {
+                                evt.stop_propagation();
+                                let mut ui_w = ui.write();
+                                let z = ui_w.next_z_index;
+                                ui_w.card_z_indices.insert(fid.clone(), z);
+                                ui_w.next_z_index = z + 1;
+                            }
+                        },
                         onclick: move |_| on_pin_toggle(()),
                         "{pin_label}"
                     }
@@ -253,6 +295,14 @@ pub fn CardShell(
                     class: "absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize",
                     onmousedown: move |evt| {
                         evt.stop_propagation();
+                        // Bring to front on resize-start (outer handler is
+                        // blocked by our stop_propagation above).
+                        {
+                            let mut ui_w = ui.write();
+                            let z = ui_w.next_z_index;
+                            ui_w.card_z_indices.insert(focus_id_resize.clone(), z);
+                            ui_w.next_z_index = z + 1;
+                        }
                         let coords = evt.page_coordinates();
                         resize_start.set(Some((coords.x, coords.y, card_width(), card_height())));
                         resizing.set(true);

@@ -33,19 +33,14 @@ pub fn NodeCircle(
     let stroke_width = if selected { "3" } else { "2" };
     let opacity = if matches!(status, AgentStatus::Terminated) { "0.4" } else { "1.0" };
 
-    let is_user = id == "user";
-    let display_title = if is_user { "User".to_string() } else { title.clone() };
+    let display_title = title.clone();
     let is_executing = matches!(status, AgentStatus::Executing);
 
     let node_id_click = id.clone();
     let node_id_down = id.clone();
 
     // Tooltip text
-    let tooltip = if is_user {
-        "User (you)".to_string()
-    } else {
-        format!("{title} | {} | inbox: {inbox_count}", status.label())
-    };
+    let tooltip = format!("{title} | {} | inbox: {inbox_count}", status.label());
 
     // Glow ring circumference for executing animation
     let glow_circumference = 2.0 * std::f64::consts::PI * (NODE_RADIUS + 4.0);
@@ -136,10 +131,9 @@ pub fn NodeCircle(
                 title { "{tooltip}" }
             }
 
-            // Port circles (skip for user node)
-            if !is_user {
-                {
-                    let ports = NodeCategory::Agent.ports();
+            // Port circles
+            {
+                let ports = NodeCategory::Agent.ports();
                     let connecting = ui.read().connecting_from.clone();
                     rsx! {
                         for port in ports.iter() {
@@ -238,7 +232,6 @@ pub fn NodeCircle(
                         }
                     }
                 }
-            }
 
             // Title label below node
             text {

@@ -87,12 +87,10 @@ pub fn SimLoop() -> Element {
 
                     if max_speed < params.equilibrium_threshold && !dragging {
                         // Persist the settled layout so refresh restores it.
-                        // Skip when the graph has no non-user nodes — this
-                        // prevents the initial mount-time settle (empty graph,
-                        // pre-REST-fetch) from clobbering stored state.
-                        let has_real_nodes = graph_w.nodes.iter()
-                            .any(|(id, _)| id != "user");
-                        if has_real_nodes {
+                        // Skip when the graph is empty — prevents the initial
+                        // mount-time settle (pre-REST-fetch) from clobbering
+                        // stored state.
+                        if !graph_w.nodes.is_empty() {
                             crate::helpers::storage::save_layout(&graph_w);
                         }
                         drop(graph_w);

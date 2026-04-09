@@ -73,7 +73,4 @@ impl AgentNode {
         }
     }
 
-    pub fn is_user_node(&self) -> bool {
-        self.id == "user"
-    }
 }

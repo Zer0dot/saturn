@@ -264,8 +264,37 @@ impl DisplayItem {
 }
 
 /// Pre-process history entries into display items, merging consecutive
-/// ToolCall (Assistant) + ToolResponse (Tool) entries into a single ToolUse item.
-fn build_display_items(entries: &[HistoryEntry], graph: &GraphState) -> Vec<DisplayItem> {
+/// ToolCall (Assistant) + ToolResponse (Tool) entries into a single ToolUse
+/// item. Returns each item paired with a unique key suitable for Dioxus's
+/// keyed-diff (two items at the same second-precision timestamp would
+/// otherwise collide and trip the `keyed siblings must each have a unique
+/// key` assertion).
+fn build_display_items(
+    entries: &[HistoryEntry],
+    graph: &GraphState,
+) -> Vec<(String, DisplayItem)> {
+    let raw = build_display_items_raw(entries, graph);
+    // Dedupe keys by suffixing collisions with an incrementing counter. We
+    // intentionally keep the first occurrence un-suffixed so that the common
+    // case (no collision) produces the same key as before, preserving any
+    // expand/collapse state the user had toggled.
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    raw.into_iter()
+        .map(|item| {
+            let base = item.key();
+            let count = seen.entry(base.clone()).or_insert(0);
+            let key = if *count == 0 {
+                base
+            } else {
+                format!("{base}#{count}")
+            };
+            *count += 1;
+            (key, item)
+        })
+        .collect()
+}
+
+fn build_display_items_raw(entries: &[HistoryEntry], graph: &GraphState) -> Vec<DisplayItem> {
     let mut items = Vec::new();
     let mut i = 0;
     while i < entries.len() {
@@ -626,14 +655,14 @@ pub fn HistoryView(agent_id: String) -> Element {
             p { class: "text-xs text-gray-500 text-center py-1", style: "{more_loading_display}", "Loading older messages..." }
             p { class: "text-xs text-gray-500 text-center py-4", style: "{empty_display}", "No history" }
 
-            for item in display_items.iter() {
+            for (item_key, item) in display_items.iter() {
                 HistoryItemRow {
-                    key: "{item.key()}",
+                    key: "{item_key}",
                     item: item.clone(),
-                    is_expanded: expanded_snapshot.contains(&item.key()),
+                    is_expanded: expanded_snapshot.contains(item_key),
                     tick: t,
                     on_toggle: {
-                        let key = item.key();
+                        let key = item_key.clone();
                         let mut set = expanded_set;
                         move |_| {
                             let mut s = set.write();

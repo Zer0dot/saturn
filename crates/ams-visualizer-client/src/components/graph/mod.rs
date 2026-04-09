@@ -143,7 +143,7 @@ pub fn GraphLayer() -> Element {
                     let mut best: Option<(f64, f64, f64)> = None;
                     // Check agent nodes
                     for node in graph_read.nodes.values() {
-                        if node.id == *from_node_id || node.is_user_node() { continue; }
+                        if node.id == *from_node_id { continue; }
                         for port in NodeCategory::Agent.ports() {
                             if fk.can_connect_either(port.kind) {
                                 let (qx, qy) = port_position(node.x, node.y, port.id);

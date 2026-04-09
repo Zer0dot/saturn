@@ -3,7 +3,7 @@ use dioxus::prelude::*;
 use crate::helpers::color::message_type_color;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
-use crate::models::InboxMessage;
+use crate::models::{CurrentUserState, InboxMessage};
 use crate::net::api;
 
 #[component]
@@ -33,7 +33,18 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     let mut expanded = use_signal(|| false);
     let _ = tick; // triggers re-render so relative_time recomputes
 
-    let from_label = msg.from_agent.clone().unwrap_or_else(|| "user".to_string());
+    // `from_agent: None` means the AMS `from == "user"` sentinel — which in
+    // single-player mode is always the logged-in user. Label with their
+    // display_name. Multi-user attribution will come from a real sender id.
+    let current_user = use_context::<Signal<CurrentUserState>>();
+    let from_label = msg.from_agent.clone().unwrap_or_else(|| {
+        current_user
+            .read()
+            .user
+            .as_ref()
+            .map(|u| u.display_name.clone())
+            .unwrap_or_else(|| "user".to_string())
+    });
     let type_label = msg.msg_type.label();
     let type_color = message_type_color(&msg.msg_type);
     let time_str = relative_time(msg.created_at as f64);

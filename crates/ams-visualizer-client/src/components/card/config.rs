@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -28,6 +31,18 @@ pub fn ConfigView(agent_id: String) -> Element {
     let mut current_config_agent = use_signal(String::new);
     let mut confirming_delete = use_signal(|| false);
     let mut focus_requested = use_signal(|| false);
+
+    // Mounted flag: checked after every `.await` before touching any
+    // component-local signal. `perform_save` calls `replace_node_id` for
+    // freshly-saved local drafts, which swaps the card's key (local-N → UUID)
+    // and unmounts this ConfigView. Without this guard, any in-flight
+    // debounce timer that wakes after the remount panics with a
+    // `ValueDroppedError` on the next `save_version.read()`.
+    let mounted: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(true)));
+    {
+        let mounted = mounted.clone();
+        use_drop(move || mounted.set(false));
+    }
 
     let is_local = agent_id.starts_with("local-");
 
@@ -93,30 +108,47 @@ pub fn ConfigView(agent_id: String) -> Element {
     });
 
     // Debounced auto-save (triggered by typing in any field)
-    use_effect(move || {
-        let version = save_version();
-        if version == 0 {
-            return;
-        }
-        wasm_bindgen_futures::spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
-            if save_version() != version {
-                return; // superseded by newer edit
+    {
+        let mounted = mounted.clone();
+        use_effect(move || {
+            let version = save_version();
+            if version == 0 {
+                return;
             }
-            perform_save(graph, ui, save_status, error_msg, current_config_agent).await;
+            let mounted = mounted.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
+                if !mounted.get() {
+                    return; // component unmounted while debounce was pending
+                }
+                if save_version() != version {
+                    return; // superseded by newer edit
+                }
+                perform_save(
+                    graph, ui, save_status, error_msg, current_config_agent, mounted,
+                )
+                .await;
+            });
         });
-    });
+    }
 
     // Immediate save (triggered by Enter key in the name input)
-    use_effect(move || {
-        let counter = save_now_counter();
-        if counter == 0 {
-            return;
-        }
-        wasm_bindgen_futures::spawn_local(async move {
-            perform_save(graph, ui, save_status, error_msg, current_config_agent).await;
+    {
+        let mounted = mounted.clone();
+        use_effect(move || {
+            let counter = save_now_counter();
+            if counter == 0 {
+                return;
+            }
+            let mounted = mounted.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                perform_save(
+                    graph, ui, save_status, error_msg, current_config_agent, mounted,
+                )
+                .await;
+            });
         });
-    });
+    }
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
@@ -332,6 +364,7 @@ async fn perform_save(
     mut save_status: Signal<&'static str>,
     mut error_msg: Signal<Option<String>>,
     current_config_agent: Signal<String>,
+    mounted: Rc<Cell<bool>>,
 ) {
     let id = current_config_agent.read().clone();
     let (title, addendum, model) = {
@@ -358,12 +391,23 @@ async fn perform_save(
         api::update_agent(&id, Some(&title), addendum.as_deref(), model.as_deref()).await
     };
 
+    // Every branch below touches component-local signals (save_status,
+    // error_msg). If the ConfigView unmounted while the request was in
+    // flight — which happens routinely when a local draft is saved and the
+    // parent card is re-keyed from local-N to the server UUID — those
+    // signals are dropped and any read/write panics.
+    if !mounted.get() {
+        return;
+    }
+
     match result {
         Ok(resp) => {
+            // Write status BEFORE replace_node_id, since the replace unmounts
+            // this ConfigView and drops `save_status`.
+            save_status.set("Saved");
             if is_local {
                 replace_node_id(&mut graph, &mut ui, &id, &resp.id);
             }
-            save_status.set("Saved");
         }
         Err(e) => {
             error_msg.set(Some(e));
