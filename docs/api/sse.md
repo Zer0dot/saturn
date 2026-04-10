@@ -34,7 +34,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.status_changed` | id, status | Agent transitions: idle/executing |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
 | `agent.workstream_exited` | id, workstream | Agent leaves workstream (tool or auto-dissolve) |
-| `message.sent` | id, from, to, msg_type, payload, created_at, workstream, attachments | Message created (any source) |
+| `message.sent` | id, sender, to, msg_type, payload, created_at, workstream, attachments | Message created (any source) |
 | `message.processed` | id, agent_id | Executor finished processing message |
 | `callback.created` | id, from, to | Callback obligation created |
 | `callback.fulfilled` | id | Callback response received |
@@ -120,7 +120,7 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
 {
   "type": "message_sent",
   "id": "uuid",
-  "from": "user | system | uuid",
+  "sender": { "kind": "user", "id": "user-uuid" },
   "to": "uuid",
   "msg_type": "standard | callback_request | callback_response | callback_failed | user_priority | workstream_invite | system",
   "payload": "string",
@@ -130,12 +130,11 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
 }
 ```
 
+- `sender`: typed sender identity — see [models.md → MessageSender](models.md#messagesender)
+  - `{"kind": "user", "id": "uuid"}`: message from a logged-in human user
+  - `{"kind": "agent", "id": "uuid"}`: message from another agent
+  - `{"kind": "system"}`: dispatcher callback ping or system-generated message
 - `attachments`: file paths attached to this message (empty array if none)
-
-**`from` field semantics:**
-- `"user"`: message from human via API or CLI
-- `"system"`: dispatcher callback ping
-- `"uuid"`: message from another agent
 
 ### message.processed
 
@@ -187,12 +186,12 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
     "role": "user | assistant | tool",
     "content": "...",
     "created_at": 1708700000,
-    "from": "user | system | self | <agent_id>:<title>"
+    "from": "system | self | user:<user_id>:<display_name> | <agent_id>:<title>"
   }
 }
 ```
 
-The `entry` is a serialized ChatMessage with `created_at` and `from` fields added. The `from` field identifies the source: `"user"` for human messages, `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
+The `entry` is a serialized ChatMessage with `created_at` and `from` fields added. The `from` field identifies the source: `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
 
 This is the **authoritative** complete message. During streaming turns, `stream_chunk` events provide a real-time preview, but `history_updated` contains the final, complete entry.
 
@@ -360,7 +359,7 @@ agent.terminated {reason: "expired"}
 ### Message flow
 
 ```
-message.sent {from: "user", msg_type: "standard"}
+message.sent {sender: {kind: "user", id: "..."}, msg_type: "standard"}
 agent.status_changed {status: "executing"}
   agent.stream_chunk (repeated)
   agent.stream_end
@@ -420,7 +419,7 @@ agent.ask_user {agent_id, callback_id, question, options}
   -- Agent continues working on other tasks --
   -- User responds via POST /agents/{id}/inbox with callback_id --
 callback.fulfilled {id: callback-uuid}
-message.sent {from: "user", msg_type: "callback_response"}
+message.sent {sender: {kind: "user", id: "..."}, msg_type: "callback_response"}
   -- Agent processes callback_response when next dispatched --
 ```
 

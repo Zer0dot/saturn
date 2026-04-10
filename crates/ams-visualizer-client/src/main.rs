@@ -46,7 +46,7 @@ fn App() -> Element {
     let ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
     let files = use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
-    let _users = use_context_provider(|| Signal::new(UsersState::default()));
+    let mut users = use_context_provider(|| Signal::new(UsersState::default()));
 
     let dev_panel_open = ui.read().dev_panel_open;
     // `bootstrapped` ensures the main bootstrap (SSE + REST hydration) only
@@ -170,6 +170,14 @@ fn App() -> Element {
                     }
 
                     *graph.write() = GraphState { nodes, edges, connections, effects };
+
+                    // Fetch user registry (for multi-user sender attribution)
+                    if let Ok(user_list) = net::api::fetch_users().await {
+                        let mut us = users.write();
+                        for u in user_list {
+                            us.users.insert(u.id.clone(), u);
+                        }
+                    }
 
                     // Fetch workstreams
                     if let Ok(ws_data) = net::api::fetch_workstreams().await {

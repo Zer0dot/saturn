@@ -41,13 +41,18 @@ fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
             }
         }
         "User" => {
-            // Check if this is from another agent (not the human user)
             if let Some(ref from) = entry.from {
-                if from != "user" && from != "self" {
-                    // Format may be "<agent_id>:<title>" — extract the title
-                    let name = parse_agent_from(from, graph);
-                    return MessageKind::AgentToAgent(name);
+                // "user:<id>:<name>" → human sender (current or other user)
+                if from.starts_with("user:") || from == "user" {
+                    return MessageKind::User;
                 }
+                // "self" → agent's own entry folded into user role (not displayed as user bubble)
+                if from == "self" {
+                    return MessageKind::User;
+                }
+                // Otherwise "<agent_id>:<title>" — agent-to-agent message
+                let name = parse_agent_from(from, graph);
+                return MessageKind::AgentToAgent(name);
             }
             MessageKind::User
         }
@@ -229,6 +234,23 @@ struct SenderInfo {
     default_color: String,
 }
 
+/// Resolve the display name and accent color for a human-sent history entry.
+/// Parses the `"user:<uuid>:<display_name>"` format from AMS Phase 0.3+.
+/// Falls back to `sender_info` defaults for the legacy `"user"` sentinel or
+/// missing `from`.
+fn resolve_user_sender(from: &Option<String>, sender_info: &SenderInfo) -> (String, String) {
+    if let Some(ref f) = from {
+        // "user:<uuid>:<display_name>" — multi-user format
+        if let Some(rest) = f.strip_prefix("user:") {
+            if let Some((id, name)) = rest.split_once(':') {
+                return (name.to_string(), user_color(id).to_string());
+            }
+        }
+    }
+    // Legacy "user" sentinel or missing from → current user defaults
+    (sender_info.default_name.clone(), sender_info.default_color.clone())
+}
+
 /// A display-level item that may merge multiple history entries (e.g. ToolCall + ToolResponse).
 #[derive(Clone, PartialEq)]
 enum DisplayItem {
@@ -374,11 +396,14 @@ fn build_display_items_raw(
                     });
                 }
             }
-            MessageKind::User => items.push(DisplayItem::UserMsg {
-                entry: entry.clone(),
-                sender_name: sender_info.default_name.clone(),
-                sender_color: sender_info.default_color.clone(),
-            }),
+            MessageKind::User => {
+                let (name, color) = resolve_user_sender(&entry.from, sender_info);
+                items.push(DisplayItem::UserMsg {
+                    entry: entry.clone(),
+                    sender_name: name,
+                    sender_color: color,
+                });
+            }
             MessageKind::Assistant => items.push(DisplayItem::AssistantMsg(entry.clone())),
             MessageKind::System => items.push(DisplayItem::SystemMsg(entry.clone())),
             MessageKind::AgentToAgent(name) => items.push(DisplayItem::AgentMsg(entry.clone(), name)),

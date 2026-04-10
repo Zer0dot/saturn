@@ -195,7 +195,7 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Without `callback_id`: creates a `standard` type message with `from_agent: null`. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with `from: "user"`. Attachment paths are validated against the uploads directory.
+**Behavior:** Without `callback_id`: creates a `standard` type message with `sender: {kind: "user", id: "<current_user_id>"}`. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with the authenticated user's `MessageSender`. Attachment paths are validated against the uploads directory.
 
 ---
 
@@ -229,7 +229,7 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Without `callback_id`: creates a `user_priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with `from: "user"`.
+**Behavior:** Without `callback_id`: creates a `user_priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
 
 ---
 
@@ -337,7 +337,10 @@ Deletes an unprocessed message from the agent's inbox.
 ```
 
 - `nodes`: all non-terminated agents
-- `edges`: message flow between agents (aggregated count + last activity)
+- `edges`: message flow aggregated by sender and recipient. The `from` field is:
+  - An agent UUID for agent senders
+  - `"user:<user_id>"` for user senders
+  - `"system"` for system-generated messages
 
 **Status:** 200, 500
 
@@ -361,11 +364,11 @@ Deletes an unprocessed message from the agent's inbox.
   "role": "system | user | assistant | tool",
   "content": "string | ContentPart[]",
   "created_at": 0,
-  "from": "user | system | self | <agent_id>:<title>"
+  "from": "system | self | user:<user_id>:<display_name> | <agent_id>:<title>"
 }
 ```
 
-- `from`: identifies the source — `"user"` for human messages, `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents.
+- `from`: identifies the source — `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents.
 
 Content can be a plain string or an array of structured parts (text, tool_call, tool_response). Binary content (images, PDFs) is never stored in history — it is replaced with `[File: filename (mime/type)]` text placeholders at storage time. Use `GET /files/{filename}` to retrieve the actual file. The `created_at` and `from` fields are added at storage time.
 

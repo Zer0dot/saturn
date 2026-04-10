@@ -110,12 +110,28 @@ A human participant on the canvas. Identity is persistent across AMS restarts an
 - `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
 - `system_prompt`: per-agent system prompt addendum appended after the global addendum. `null` = none
 
+## MessageSender
+
+```json
+{"kind": "agent", "id": "uuid"}
+{"kind": "user", "id": "uuid"}
+{"kind": "system"}
+```
+
+A tagged enum identifying who sent a message. Used in both the `Message` model and `message.sent` SSE events.
+
+| Kind | `id` | Description |
+|------|------|-------------|
+| `agent` | agent UUID | Message from another agent |
+| `user` | user UUID | Message from a logged-in human user |
+| `system` | *(absent)* | System-generated message (e.g. dispatcher callback ping) |
+
 ## Message
 
 ```json
 {
   "id": "string (UUID)",
-  "from_agent": "string | null",
+  "sender": "MessageSender",
   "to_agent": "string",
   "msg_type": "MessageType",
   "workstream": "string | null",
@@ -127,7 +143,7 @@ A human participant on the canvas. Identity is persistent across AMS restarts an
 }
 ```
 
-- `from_agent`: `null` = from user, `"system"` = dispatcher ping, UUID = from another agent
+- `sender`: typed sender identity — see `MessageSender` above
 - `workstream`: tag for workstream filtering; messages without matching workstream are invisible to agents in a workstream
 - `callback_id`: links callback_response/callback_failed messages back to the original callback_request
 - `processed`: `true` once the executor has finished processing this message

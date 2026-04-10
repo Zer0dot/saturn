@@ -2,6 +2,15 @@ use serde::Deserialize;
 
 use super::HistoryEntry;
 
+/// Typed sender identity from AMS `message.sent` SSE events.
+/// See `docs/api/models.md` → MessageSender.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageSender {
+    pub kind: String,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum SseEvent {
@@ -35,7 +44,7 @@ pub enum SseEvent {
     #[serde(rename = "message_sent")]
     MessageSent {
         id: String,
-        from: String,
+        sender: MessageSender,
         to: String,
         msg_type: String,
         payload: String,

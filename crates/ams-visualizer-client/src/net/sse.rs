@@ -252,13 +252,13 @@ pub fn connect_sse(ctx: SseSignals) {
     });
 
     register_event(&es_rc, "message.sent", move |data: &str| {
-        if let Ok(SseEvent::MessageSent { id, from, to, msg_type, payload, created_at, workstream: _, attachments }) =
+        if let Ok(SseEvent::MessageSent { id, sender, to, msg_type, payload, created_at, workstream: _, attachments }) =
             serde_json::from_str::<SseEvent>(data)
         {
             // Push to inbox buffer for the target agent
             let inbox_msg = InboxMessage {
                 id: id.clone(),
-                from_agent: if from == "user" { None } else { Some(from.clone()) },
+                from_agent: sender.id.clone(),
                 msg_type: MessageType::parse(&msg_type),
                 payload,
                 processed: false,
@@ -273,11 +273,10 @@ pub fn connect_sse(ctx: SseSignals) {
             }
             drop(stream);
 
-            // System pings and human-user messages: count on target but skip
-            // edge + particle. The "user" sentinel has no graph node (dropped
-            // with the multiplayer pivot — humans are cursors/bubbles, not
-            // nodes), so drawing an edge from it would orphan-render.
-            if from == "system" || from == "user" {
+            // System and human-user messages: count on target but skip
+            // edge + particle. Human users have no graph node — they
+            // appear as cursors/bubbles, not nodes.
+            if sender.kind == "system" || sender.kind == "user" {
                 if let Some(target) = graph.write().nodes.get_mut(&to) {
                     target.inbox_count += 1;
                 }
@@ -285,11 +284,14 @@ pub fn connect_sse(ctx: SseSignals) {
                 return;
             }
 
+            // Agent-to-agent: create edge + particle
+            let from_id = sender.id.unwrap_or_default();
+
             let parsed_type = crate::models::MessageType::parse(&msg_type);
             let color = crate::helpers::color::message_type_color(&parsed_type).to_string();
 
             let mut g = graph.write();
-            let edge = g.ensure_edge(from.clone(), to.clone());
+            let edge = g.ensure_edge(from_id.clone(), to.clone());
             edge.message_count += 1;
             edge.last_message_at = Some(js_sys::Date::now() / 1000.0);
             if let Some(target) = g.nodes.get_mut(&to) {
@@ -299,7 +301,7 @@ pub fn connect_sse(ctx: SseSignals) {
 
             // Spawn particle (cap buffer to prevent unbounded growth when tab is hidden)
             let mut pw = particles.write();
-            pw.particles.push(ActiveParticle::new(from, to, color));
+            pw.particles.push(ActiveParticle::new(from_id, to, color));
             let len = pw.particles.len();
             if len > crate::models::PARTICLE_CAP_HIGH {
                 pw.particles.drain(..len - crate::models::PARTICLE_CAP_LOW);

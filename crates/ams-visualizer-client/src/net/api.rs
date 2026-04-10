@@ -646,8 +646,6 @@ pub async fn fetch_me() -> Result<User, AuthError> {
 
 /// `GET /users` — full list of users who've ever logged in. Used to resolve
 /// sender display names for multi-user message attribution. Not called in the
-/// auth-integration phase; here for the next phase.
-#[allow(dead_code)]
 pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
     let resp = get(&format!("{BASE_URL}/users"))
         .send()
