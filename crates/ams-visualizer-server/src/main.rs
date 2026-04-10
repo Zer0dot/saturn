@@ -2,19 +2,25 @@
 //!
 //! Axum binary that owns the multiplayer collaboration layer for the AMS Visualizer.
 //!
-//! Responsibilities (current and planned):
-//! - Serve static WASM assets for the Dioxus client (production).
+//! Responsibilities:
 //! - WebSocket presence channel (cursors, focus, typing indicators).
 //! - Persistent canvas layout state (node positions) in its own SQLite DB.
-//! - Shared HMAC session cookie with AMS for auth.
-//!
-//! Current scope: skeleton only. `/health` route and bind config.
-//! See `(private notes)` → Multiplayer MVP for the full roadmap.
+//! - Shared HMAC session cookie with AMS for auth on WS upgrade.
+//! - Serve static WASM assets for the Dioxus client (production, deferred).
+
+mod auth;
+mod db;
+mod protocol;
+mod ws;
+
+use std::sync::Arc;
 
 use axum::{routing::get, Router};
 use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
+
+use ws::AppState;
 
 #[tokio::main]
 async fn main() {
@@ -25,6 +31,22 @@ async fn main() {
         )
         .init();
 
+    // Derive signing key from shared secret (panics if missing)
+    let secret = auth::SessionSecret::from_env();
+
+    // Initialize SQLite database
+    let database = db::init_db();
+
+    // Broadcast channel for WebSocket fan-out
+    let (tx, _) = tokio::sync::broadcast::channel(256);
+
+    let state = Arc::new(AppState {
+        db: database,
+        secret,
+        sessions: Default::default(),
+        tx,
+    });
+
     let addr: SocketAddr = std::env::var("VIZ_SERVER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:3100".to_string())
         .parse()
@@ -32,7 +54,9 @@ async fn main() {
 
     let app = Router::new()
         .route("/health", get(health))
-        .layer(TraceLayer::new_for_http());
+        .route("/ws", get(ws::ws_handler))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
 
     tracing::info!("ams-visualizer-server listening on http://{addr}");
 
