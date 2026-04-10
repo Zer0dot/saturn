@@ -7,8 +7,10 @@ use crate::helpers::files::parse_file_refs;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
+use crate::helpers::color::user_color;
 use crate::models::{
-    FilesState, GraphState, HistoryEntry, HistoryStreamState, SimState, StreamingState, UiState,
+    CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, SimState,
+    StreamingState, UiState,
 };
 use crate::net::api;
 
@@ -220,10 +222,21 @@ fn extract_tool_name(content: &Value) -> String {
     "tool".to_string()
 }
 
+/// Pre-resolved info about the current human sender(s). Built once per render
+/// from `CurrentUserState` context and threaded into `build_display_items`.
+struct SenderInfo {
+    default_name: String,
+    default_color: String,
+}
+
 /// A display-level item that may merge multiple history entries (e.g. ToolCall + ToolResponse).
 #[derive(Clone, PartialEq)]
 enum DisplayItem {
-    UserMsg(HistoryEntry),
+    UserMsg {
+        entry: HistoryEntry,
+        sender_name: String,
+        sender_color: String,
+    },
     AssistantMsg(HistoryEntry),
     ToolUse {
         key: String,
@@ -238,9 +251,9 @@ enum DisplayItem {
 impl DisplayItem {
     fn key(&self) -> String {
         match self {
-            Self::UserMsg(e) | Self::AssistantMsg(e) | Self::SystemMsg(e) => {
-                format!("{}", e.created_at as i64)
-            }
+            Self::UserMsg { entry: e, .. }
+            | Self::AssistantMsg(e)
+            | Self::SystemMsg(e) => format!("{}", e.created_at as i64),
             Self::ToolUse { key, .. } => key.clone(),
             Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
         }
@@ -250,7 +263,9 @@ impl DisplayItem {
     /// Scroll-to-entry looks this up via `getElementById`.
     fn timestamp_id(&self) -> i64 {
         match self {
-            Self::UserMsg(e) | Self::AssistantMsg(e) | Self::SystemMsg(e) => e.created_at as i64,
+            Self::UserMsg { entry: e, .. }
+            | Self::AssistantMsg(e)
+            | Self::SystemMsg(e) => e.created_at as i64,
             Self::ToolUse { call_entry, result_entry, .. } => {
                 call_entry
                     .as_ref()
@@ -272,8 +287,9 @@ impl DisplayItem {
 fn build_display_items(
     entries: &[HistoryEntry],
     graph: &GraphState,
+    sender_info: &SenderInfo,
 ) -> Vec<(String, DisplayItem)> {
-    let raw = build_display_items_raw(entries, graph);
+    let raw = build_display_items_raw(entries, graph, sender_info);
     // Dedupe keys by suffixing collisions with an incrementing counter. We
     // intentionally keep the first occurrence un-suffixed so that the common
     // case (no collision) produces the same key as before, preserving any
@@ -294,7 +310,11 @@ fn build_display_items(
         .collect()
 }
 
-fn build_display_items_raw(entries: &[HistoryEntry], graph: &GraphState) -> Vec<DisplayItem> {
+fn build_display_items_raw(
+    entries: &[HistoryEntry],
+    graph: &GraphState,
+    sender_info: &SenderInfo,
+) -> Vec<DisplayItem> {
     let mut items = Vec::new();
     let mut i = 0;
     while i < entries.len() {
@@ -354,7 +374,11 @@ fn build_display_items_raw(entries: &[HistoryEntry], graph: &GraphState) -> Vec<
                     });
                 }
             }
-            MessageKind::User => items.push(DisplayItem::UserMsg(entry.clone())),
+            MessageKind::User => items.push(DisplayItem::UserMsg {
+                entry: entry.clone(),
+                sender_name: sender_info.default_name.clone(),
+                sender_color: sender_info.default_color.clone(),
+            }),
             MessageKind::Assistant => items.push(DisplayItem::AssistantMsg(entry.clone())),
             MessageKind::System => items.push(DisplayItem::SystemMsg(entry.clone())),
             MessageKind::AgentToAgent(name) => items.push(DisplayItem::AgentMsg(entry.clone(), name)),
@@ -634,8 +658,31 @@ pub fn HistoryView(agent_id: String) -> Element {
     let t = tick;
     let expanded_snapshot = expanded_set.read().clone();
 
+    // Resolve current user info for sender attribution on human-sent messages.
+    let current_user = use_context::<Signal<CurrentUserState>>();
+    let sender_info = {
+        let cu = current_user.read();
+        match cu.user.as_ref() {
+            Some(u) => SenderInfo {
+                default_name: u.display_name.clone(),
+                default_color: user_color(&u.id).to_string(),
+            },
+            None => SenderInfo {
+                default_name: "User".to_string(),
+                default_color: "#3b82f6".to_string(),
+            },
+        }
+    };
+
+    // Agent title for labeling assistant response bubbles.
+    let agent_title = graph_read
+        .nodes
+        .get(&agent_id)
+        .map(|n| n.title.clone())
+        .unwrap_or_default();
+
     // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
-    let display_items = build_display_items(&entry_list, &graph_read);
+    let display_items = build_display_items(&entry_list, &graph_read, &sender_info);
 
     // Dioxus 0.7 VDOM workaround: always-render these status banners with
     // display:none toggle. Conditional `if` blocks that insert/remove elements
@@ -659,6 +706,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                 HistoryItemRow {
                     key: "{item_key}",
                     item: item.clone(),
+                    agent_title: agent_title.clone(),
                     is_expanded: expanded_snapshot.contains(item_key),
                     tick: t,
                     on_toggle: {
@@ -741,6 +789,7 @@ fn scroll_to_bottom(id: &str) {
 #[component]
 fn HistoryItemRow(
     item: DisplayItem,
+    agent_title: String,
     is_expanded: bool,
     tick: u64,
     on_toggle: EventHandler<()>,
@@ -750,11 +799,20 @@ fn HistoryItemRow(
         div {
             id: "{entry_dom_id}",
             match &item {
-                DisplayItem::UserMsg(entry) => rsx! {
-                    ChatBubbleUser { entry: entry.clone(), tick }
+                DisplayItem::UserMsg { entry, sender_name, sender_color } => rsx! {
+                    ChatBubbleHuman {
+                        entry: entry.clone(),
+                        sender_name: sender_name.clone(),
+                        sender_color: sender_color.clone(),
+                        tick,
+                    }
                 },
                 DisplayItem::AssistantMsg(entry) => rsx! {
-                    ChatBubbleAssistant { entry: entry.clone(), tick }
+                    ChatBubbleAssistant {
+                        entry: entry.clone(),
+                        agent_title: agent_title.clone(),
+                        tick,
+                    }
                 },
                 DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
                     ToolUseRow {
@@ -783,7 +841,12 @@ fn HistoryItemRow(
 }
 
 #[component]
-fn ChatBubbleUser(entry: HistoryEntry, tick: u64) -> Element {
+fn ChatBubbleHuman(
+    entry: HistoryEntry,
+    sender_name: String,
+    sender_color: String,
+    tick: u64,
+) -> Element {
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
     rsx! {
@@ -791,6 +854,12 @@ fn ChatBubbleUser(entry: HistoryEntry, tick: u64) -> Element {
             class: "flex justify-end",
             div {
                 class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/40 border border-blue-800/50 text-xs",
+                style: "border-right: 3px solid {sender_color};",
+                div {
+                    class: "text-[10px] font-medium mb-0.5",
+                    style: "color: {sender_color};",
+                    "{sender_name}"
+                }
                 div {
                     class: "text-gray-200 break-words",
                     {render_content(&entry.content, "User")}
@@ -805,7 +874,7 @@ fn ChatBubbleUser(entry: HistoryEntry, tick: u64) -> Element {
 }
 
 #[component]
-fn ChatBubbleAssistant(entry: HistoryEntry, tick: u64) -> Element {
+fn ChatBubbleAssistant(entry: HistoryEntry, agent_title: String, tick: u64) -> Element {
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
     rsx! {
@@ -813,6 +882,12 @@ fn ChatBubbleAssistant(entry: HistoryEntry, tick: u64) -> Element {
             class: "flex justify-start",
             div {
                 class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
+                if !agent_title.is_empty() {
+                    div {
+                        class: "text-[10px] font-medium text-gray-400 mb-0.5",
+                        "{agent_title}"
+                    }
+                }
                 div {
                     class: "text-gray-300 break-words",
                     {render_content(&entry.content, "Assistant")}

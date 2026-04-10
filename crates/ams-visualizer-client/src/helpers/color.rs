@@ -49,3 +49,25 @@ pub fn node_stroke(status: &AgentStatus) -> &'static str {
         AgentStatus::Terminated => "#374151",
     }
 }
+
+/// 10 dark-theme-friendly accent colors for human sender identification.
+const USER_PALETTE: [&str; 10] = [
+    "#3b82f6", // blue
+    "#22c55e", // green
+    "#f97316", // orange
+    "#a78bfa", // violet
+    "#ec4899", // pink
+    "#14b8a6", // teal
+    "#eab308", // yellow
+    "#ef4444", // red
+    "#6366f1", // indigo
+    "#06b6d4", // cyan
+];
+
+/// Deterministic accent color for a human user, derived from their id hash.
+pub fn user_color(user_id: &str) -> &'static str {
+    let hash = user_id
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    USER_PALETTE[(hash as usize) % USER_PALETTE.len()]
+}
