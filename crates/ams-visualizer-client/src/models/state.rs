@@ -256,9 +256,19 @@ pub struct RemoteCursor {
     pub last_update: f64,
 }
 
+/// Info about a remote user currently typing in an agent's chatbox.
+#[derive(Debug, Clone)]
+pub struct TypingInfo {
+    pub display_name: String,
+    pub color: String,
+    pub expires_at: f64,
+}
+
 /// Multiplayer presence state from the viz-server WebSocket.
 #[derive(Debug, Clone, Default)]
 pub struct PresenceState {
     pub cursors: HashMap<String, RemoteCursor>,
     pub connected: bool,
+    /// agent_id → user_id → typing info (with expiry timestamp).
+    pub typing: HashMap<String, HashMap<String, TypingInfo>>,
 }

@@ -10,7 +10,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::color::user_color;
-use crate::models::{PresenceState, RemoteCursor, UsersState};
+use crate::models::{PresenceState, RemoteCursor, TypingInfo, UsersState};
 
 const VIZ_WS_URL: &str = "ws://localhost:3100/ws";
 
@@ -24,6 +24,7 @@ const MAX_BACKOFF_MS: u32 = 30_000;
 pub enum ClientMessage {
     Cursor { x: f64, y: f64 },
     Focus { agent_id: Option<String> },
+    Typing { agent_id: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +51,10 @@ enum ServerMessage {
     Focus {
         user_id: String,
         agent_id: Option<String>,
+    },
+    Typing {
+        user_id: String,
+        agent_id: String,
     },
     #[serde(other)]
     Unknown,
@@ -175,6 +180,9 @@ fn handle_message(
         ServerMessage::Welcome {
             users: connected, ..
         } => {
+            let has_unknown = connected
+                .iter()
+                .any(|cu| !users.peek().users.contains_key(&cu.user_id));
             let mut p = presence.write();
             p.cursors.clear();
             for cu in connected {
@@ -191,6 +199,27 @@ fn handle_message(
                         last_update: js_sys::Date::now(),
                     },
                 );
+            }
+            drop(p);
+            // If any connected users weren't in our registry, refresh and patch.
+            if has_unknown {
+                let mut users = users;
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(user_list) = crate::net::api::fetch_users().await {
+                        let mut us = users.write();
+                        for u in &user_list {
+                            us.users.insert(u.id.clone(), u.clone());
+                        }
+                        drop(us);
+                        // Patch cursor display names
+                        let mut p = presence.write();
+                        for u in &user_list {
+                            if let Some(cursor) = p.cursors.get_mut(&u.id) {
+                                cursor.display_name = u.display_name.clone();
+                            }
+                        }
+                    }
+                });
             }
         }
         ServerMessage::UserJoined { user_id } => {
@@ -247,6 +276,41 @@ fn handle_message(
                 cursor.focused_agent = agent_id;
                 cursor.last_update = js_sys::Date::now();
             }
+        }
+        ServerMessage::Typing { user_id, agent_id } => {
+            let (name, color) = resolve_user(&user_id, &users);
+            let expires_at = js_sys::Date::now() + 3000.0;
+            presence
+                .write()
+                .typing
+                .entry(agent_id.clone())
+                .or_default()
+                .insert(
+                    user_id,
+                    TypingInfo {
+                        display_name: name,
+                        color,
+                        expires_at,
+                    },
+                );
+            // Schedule cleanup after expiry to trigger re-render
+            let cb = Closure::once(move || {
+                let now = js_sys::Date::now();
+                let mut p = presence.write();
+                if let Some(users_map) = p.typing.get_mut(&agent_id) {
+                    users_map.retain(|_, info| info.expires_at > now);
+                    if users_map.is_empty() {
+                        p.typing.remove(&agent_id);
+                    }
+                }
+            });
+            let _ = web_sys::window()
+                .unwrap()
+                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    3100,
+                );
+            cb.forget();
         }
         ServerMessage::Unknown => {}
     }

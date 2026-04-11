@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::format_file_size;
-use crate::net::api;
+use crate::net::{api, ws};
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
 
@@ -263,6 +263,8 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut pending_files: Signal<Vec<PendingFile>> = use_signal(Vec::new);
     let mut next_file_id = use_signal(|| 0usize);
     let mut is_dragging = use_signal(|| false);
+    let mut last_typing_sent = use_signal(|| 0.0_f64);
+    let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
 
     let mut aid = use_signal(|| agent_id.clone());
     if *aid.read() != agent_id {
@@ -451,7 +453,17 @@ pub fn MessageInput(agent_id: String) -> Element {
                 rows: "2",
                 placeholder: "Send message...",
                 value: "{input_text}",
-                oninput: move |evt| input_text.set(evt.value()),
+                oninput: move |evt| {
+                    input_text.set(evt.value());
+                    let now = js_sys::Date::now();
+                    if now - last_typing_sent() >= 1000.0 {
+                        last_typing_sent.set(now);
+                        ws::send_message(
+                            &ws_socket,
+                            &ws::ClientMessage::Typing { agent_id: aid.read().clone() },
+                        );
+                    }
+                },
                 onkeydown: move |evt| {
                     if evt.key() == Key::Enter && !evt.modifiers().shift() {
                         evt.prevent_default();

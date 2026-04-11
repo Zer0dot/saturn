@@ -93,12 +93,6 @@ fn App() -> Element {
             history_stream, inbox_stream, streaming, ask_user, files,
         });
 
-        // Connect to viz-server WebSocket for multiplayer presence
-        net::ws::connect_ws(
-            net::ws::WsSignals { presence, users },
-            ws_socket,
-        );
-
         wasm_bindgen_futures::spawn_local(async move {
             match net::api::fetch_graph().await {
                 Ok(resp) => {
@@ -187,6 +181,14 @@ fn App() -> Element {
                             us.users.insert(u.id.clone(), u);
                         }
                     }
+
+                    // Connect to viz-server WebSocket for multiplayer presence.
+                    // Must run after fetch_users() so the Welcome handler can
+                    // resolve display names from the populated UsersState.
+                    net::ws::connect_ws(
+                        net::ws::WsSignals { presence, users },
+                        ws_socket,
+                    );
 
                     // Fetch workstreams
                     if let Ok(ws_data) = net::api::fetch_workstreams().await {

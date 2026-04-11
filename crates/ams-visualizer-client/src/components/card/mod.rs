@@ -8,7 +8,7 @@ mod message_list;
 
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, InboxMessage, InboxStreamState, UiState};
+use crate::models::{GraphState, InboxMessage, InboxStreamState, PresenceState, UiState};
 use crate::net::api;
 use card_shell::CardShell;
 use config::ConfigView;
@@ -209,8 +209,51 @@ pub fn AgentCard(agent_id: String) -> Element {
                 }
             }
             if !config_active {
+                TypingIndicator { agent_id: agent_id.clone() }
                 MessageInput { agent_id: agent_id.clone() }
             }
+        }
+    }
+}
+
+/// Shows "Alice is typing…" when remote users are typing in this agent's chatbox.
+#[component]
+fn TypingIndicator(agent_id: String) -> Element {
+    let presence = use_context::<Signal<PresenceState>>();
+    let now = js_sys::Date::now();
+
+    let p = presence.read();
+    let typers: Vec<_> = p
+        .typing
+        .get(&agent_id)
+        .map(|users| {
+            users
+                .values()
+                .filter(|info| info.expires_at > now)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    drop(p);
+
+    if typers.is_empty() {
+        return rsx! {};
+    }
+
+    let label = if typers.len() == 1 {
+        format!("{} is typing", typers[0].display_name)
+    } else {
+        let names: Vec<_> = typers.iter().map(|t| t.display_name.as_str()).collect();
+        format!("{} are typing", names.join(", "))
+    };
+
+    let color = typers[0].color.clone();
+
+    rsx! {
+        div {
+            class: "px-3 py-1 text-[10px] italic",
+            style: "color: {color};",
+            "{label}…"
         }
     }
 }
