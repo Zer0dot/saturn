@@ -271,11 +271,14 @@ Signals the LLM stream has finished. An `agent.history_updated` event with the c
   "agent_title": "Research Agent",
   "callback_id": "uuid",
   "question": "Which database should we use?",
-  "options": ["PostgreSQL", "SQLite", "MongoDB"]
+  "options": ["PostgreSQL", "SQLite", "MongoDB"],
+  "target_user": "user-uuid | null"
 }
 ```
 
 An agent is asking the human user a question via the `ask_user` tool. Each question creates its own callback and emits its own event. The `options` array may be empty for free-form questions.
+
+- `target_user`: if set, only this user can answer (the visualizer should render the question as "being asked" for other users and show the input only to the target). If `null`, any user can answer.
 
 To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) with `callback_id` set. This fulfills the callback and delivers the answer as a `callback_response` message. The agent continues working while waiting — it is not blocked.
 

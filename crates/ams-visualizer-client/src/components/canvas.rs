@@ -4,6 +4,7 @@ use crate::components::graph::GraphLayer;
 use crate::components::graph::connection::port_position;
 use crate::components::graph::effect_node::effect_port_position;
 use crate::models::{AgentNode, Connection, EffectNode, GraphState, NodeCategory, SimState, UiState};
+use crate::net::ws;
 
 /// SVG canvas with pan/zoom. Full viewport between toolbar and status bar.
 #[component]
@@ -11,6 +12,8 @@ pub fn Canvas() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
     let mut sim = use_context::<Signal<SimState>>();
+    let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
+    let mut last_cursor_send = use_signal(|| 0.0f64);
 
     let camera = ui.read().camera.clone();
     let transform = format!("translate({},{}) scale({})", camera.x, camera.y, camera.zoom);
@@ -95,6 +98,24 @@ pub fn Canvas() -> Element {
                     ui_w.last_mouse_x = mx;
                     ui_w.last_mouse_y = my;
                     sim.write().running = true;
+                }
+
+                // Broadcast cursor position to other users via viz-server WS.
+                // Throttled to ~30Hz. Uses element coords → world space so
+                // all users see the cursor at the same graph-relative position.
+                // Note: `dragging` was moved above, so re-read from ui.
+                if !panning && !connecting && !creating && ui.read().dragging_node.is_none() {
+                    let now = js_sys::Date::now();
+                    if now - last_cursor_send() >= 33.0 {
+                        let el = evt.element_coordinates();
+                        let cam = ui.read().camera.clone();
+                        let (wx, wy) = cam.screen_to_world(el.x, el.y);
+                        ws::send_message(
+                            &ws_socket,
+                            &ws::ClientMessage::Cursor { x: wx, y: wy },
+                        );
+                        last_cursor_send.set(now);
+                    }
                 }
             },
 

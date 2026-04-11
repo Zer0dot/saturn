@@ -193,9 +193,9 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Response:** `Message` (201)
 
-**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
+**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Without `callback_id`: creates a `standard` type message with `sender: {kind: "user", id: "<current_user_id>"}`. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with the authenticated user's `MessageSender`. Attachment paths are validated against the uploads directory.
+**Behavior:** Without `callback_id`: creates a `standard` type message with `sender: {kind: "user", id: "<current_user_id>"}`. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`. Attachment paths are validated against the uploads directory.
 
 ---
 
@@ -227,9 +227,9 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Response:** `Message` (201)
 
-**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
+**Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Without `callback_id`: creates a `user_priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
+**Behavior:** Without `callback_id`: creates a `user_priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
 
 ---
 

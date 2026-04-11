@@ -19,8 +19,8 @@ use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
-    FilesState, GraphState, HistoryStreamState, InboxStreamState, ParticleState, SimState,
-    StreamingState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    FilesState, GraphState, HistoryStreamState, InboxStreamState, ParticleState, PresenceState,
+    SimState, StreamingState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -47,6 +47,9 @@ fn App() -> Element {
     let files = use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
+    let presence = use_context_provider(|| Signal::new(PresenceState::default()));
+    let ws_socket: Signal<Option<web_sys::WebSocket>> =
+        use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
 
     let dev_panel_open = ui.read().dev_panel_open;
     // `bootstrapped` ensures the main bootstrap (SSE + REST hydration) only
@@ -89,6 +92,12 @@ fn App() -> Element {
             graph, sim, conn, workstreams, ui, particles,
             history_stream, inbox_stream, streaming, ask_user, files,
         });
+
+        // Connect to viz-server WebSocket for multiplayer presence
+        net::ws::connect_ws(
+            net::ws::WsSignals { presence, users },
+            ws_socket,
+        );
 
         wasm_bindgen_futures::spawn_local(async move {
             match net::api::fetch_graph().await {
@@ -209,6 +218,15 @@ fn App() -> Element {
             }
             sim.write().running = true;
         });
+    });
+
+    // Broadcast focus (selected agent) changes to viz-server WS.
+    use_effect(move || {
+        let agent_id = ui.read().selected_node.clone();
+        net::ws::send_message(
+            &ws_socket,
+            &net::ws::ClientMessage::Focus { agent_id },
+        );
     });
 
     let logged_in = current_user.read().user.is_some();

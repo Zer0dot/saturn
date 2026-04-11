@@ -1,4 +1,5 @@
 pub(crate) mod connection;
+mod cursors;
 mod edge_line;
 pub(crate) mod effect_node;
 mod node;
@@ -194,6 +195,9 @@ pub fn GraphLayer() -> Element {
 
         // Particles (animated messages)
         ParticleLayer {}
+
+        // Remote user cursors (behind nodes, in front of particles)
+        cursors::RemoteCursors {}
 
         // Nodes on top
         for node in nodes {

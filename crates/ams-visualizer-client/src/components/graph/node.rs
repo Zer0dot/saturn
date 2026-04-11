@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::{node_fill, node_stroke, workstream_color};
-use crate::models::{AgentStatus, AskUserState, Connection, GraphState, NodeCategory, UiState};
+use crate::models::{AgentStatus, AskUserState, Connection, GraphState, NodeCategory, PresenceState, UiState};
 
 pub const NODE_RADIUS: f64 = 20.0;
 
@@ -21,7 +21,16 @@ pub fn NodeCircle(
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
     let ask_user = use_context::<Signal<AskUserState>>();
+    let presence = use_context::<Signal<PresenceState>>();
     let has_pending_question = ask_user.read().pending.iter().any(|q| q.agent_id == id);
+
+    // Check if any remote user has this agent focused
+    let remote_focus = presence
+        .read()
+        .cursors
+        .values()
+        .find(|c| c.focused_agent.as_deref() == Some(id.as_str()))
+        .map(|c| c.color.clone());
 
     let fill = node_fill(&status);
     let stroke = if let Some(ref ws) = workstream {
@@ -76,6 +85,26 @@ pub fn NodeCircle(
                         stroke_dasharray: "{glow_circumference * 0.25},{glow_circumference * 0.75}",
                         class: "{ring_class}",
                         opacity: "{ring_opacity}",
+                    }
+                }
+            }
+
+            // Remote user focus ring — shows when another user has this agent selected.
+            // Slightly larger than the status ring so both can coexist visually.
+            {
+                let (focus_stroke, focus_opacity) = match &remote_focus {
+                    Some(color) => (color.as_str(), "0.4"),
+                    None => ("none", "0"),
+                };
+                rsx! {
+                    circle {
+                        cx: "{x}",
+                        cy: "{y}",
+                        r: "{NODE_RADIUS + 7.0}",
+                        fill: "none",
+                        stroke: "{focus_stroke}",
+                        stroke_width: "2",
+                        opacity: "{focus_opacity}",
                     }
                 }
             }

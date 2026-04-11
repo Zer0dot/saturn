@@ -1,0 +1,282 @@
+//! WebSocket client for viz-server multiplayer presence.
+//!
+//! Connects to `ws://<host>:3100/ws`, sends cursor/focus updates, receives
+//! remote users' presence data. The browser sends the `ams_session` cookie
+//! automatically (same-origin).
+
+use dioxus::prelude::*;
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::helpers::color::user_color;
+use crate::models::{PresenceState, RemoteCursor, UsersState};
+
+const VIZ_WS_URL: &str = "ws://localhost:3100/ws";
+
+const BASE_DELAY_MS: u32 = 1_000;
+const MAX_BACKOFF_MS: u32 = 30_000;
+
+// ── Protocol types (must match viz-server's protocol.rs) ─────────────
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    Cursor { x: f64, y: f64 },
+    Focus { agent_id: Option<String> },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServerMessage {
+    Welcome {
+        #[allow(dead_code)]
+        user_id: String,
+        #[allow(dead_code)]
+        positions: Vec<Position>,
+        users: Vec<ConnectedUser>,
+    },
+    UserJoined {
+        user_id: String,
+    },
+    UserLeft {
+        user_id: String,
+    },
+    Cursor {
+        user_id: String,
+        x: f64,
+        y: f64,
+    },
+    Focus {
+        user_id: String,
+        agent_id: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+struct Position {
+    node_id: String,
+    x: f64,
+    y: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ConnectedUser {
+    user_id: String,
+}
+
+// ── Public API ───────────────────────────────────────────────────────
+
+/// All context signals needed by WebSocket handlers.
+#[derive(Clone, Copy)]
+pub struct WsSignals {
+    pub presence: Signal<PresenceState>,
+    pub users: Signal<UsersState>,
+}
+
+/// Open a WebSocket connection to viz-server. Handles reconnection with
+/// exponential backoff. Writes the live socket into `ws_signal` so other
+/// components can send messages.
+pub fn connect_ws(ctx: WsSignals, ws_signal: Signal<Option<web_sys::WebSocket>>) {
+    do_connect(ctx, ws_signal, 0);
+}
+
+/// Send a `ClientMessage` over the WebSocket. No-op if not connected.
+pub fn send_message(ws: &Signal<Option<web_sys::WebSocket>>, msg: &ClientMessage) {
+    if let Some(ref socket) = *ws.peek() {
+        if socket.ready_state() == web_sys::WebSocket::OPEN {
+            if let Ok(json) = serde_json::to_string(msg) {
+                let _ = socket.send_with_str(&json);
+            }
+        }
+    }
+}
+
+// ── Internal ─────────────────────────────────────────────────────────
+
+fn do_connect(
+    ctx: WsSignals,
+    mut ws_signal: Signal<Option<web_sys::WebSocket>>,
+    retry_count: u32,
+) {
+    let WsSignals {
+        mut presence,
+        users,
+    } = ctx;
+
+    let ws = match web_sys::WebSocket::new(VIZ_WS_URL) {
+        Ok(ws) => ws,
+        Err(_) => {
+            web_sys::console::warn_1(&"[ws] failed to create WebSocket".into());
+            schedule_reconnect(ctx, ws_signal, retry_count);
+            return;
+        }
+    };
+
+    // onopen
+    {
+        let onopen = Closure::<dyn FnMut()>::new(move || {
+            web_sys::console::log_1(&"[ws] connected".into());
+            presence.write().connected = true;
+        });
+        ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+        onopen.forget();
+    }
+
+    // onmessage
+    {
+        let onmessage =
+            Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |evt: web_sys::MessageEvent| {
+                let Some(text) = evt.data().as_string() else {
+                    return;
+                };
+                let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else {
+                    return;
+                };
+                handle_message(msg, presence, users);
+            });
+        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+        onmessage.forget();
+    }
+
+    // onclose
+    {
+        let onclose = Closure::<dyn FnMut()>::new(move || {
+            web_sys::console::log_1(&"[ws] disconnected".into());
+            presence.write().connected = false;
+            ws_signal.set(None);
+            schedule_reconnect(ctx, ws_signal, 0);
+        });
+        ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+        onclose.forget();
+    }
+
+    // onerror
+    {
+        let onerror = Closure::<dyn FnMut()>::new(move || {
+            // onclose fires after onerror, so reconnect happens there
+        });
+        ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+        onerror.forget();
+    }
+
+    ws_signal.set(Some(ws));
+}
+
+fn handle_message(
+    msg: ServerMessage,
+    mut presence: Signal<PresenceState>,
+    users: Signal<UsersState>,
+) {
+    match msg {
+        ServerMessage::Welcome {
+            users: connected, ..
+        } => {
+            let mut p = presence.write();
+            p.cursors.clear();
+            for cu in connected {
+                let (name, color) = resolve_user(&cu.user_id, &users);
+                p.cursors.insert(
+                    cu.user_id.clone(),
+                    RemoteCursor {
+                        user_id: cu.user_id,
+                        display_name: name,
+                        color,
+                        world_x: 0.0,
+                        world_y: 0.0,
+                        focused_agent: None,
+                        last_update: js_sys::Date::now(),
+                    },
+                );
+            }
+        }
+        ServerMessage::UserJoined { user_id } => {
+            let unknown = !users.peek().users.contains_key(&user_id);
+            let (name, color) = resolve_user(&user_id, &users);
+            presence.write().cursors.insert(
+                user_id.clone(),
+                RemoteCursor {
+                    user_id: user_id.clone(),
+                    display_name: name,
+                    color,
+                    world_x: 0.0,
+                    world_y: 0.0,
+                    focused_agent: None,
+                    last_update: js_sys::Date::now(),
+                },
+            );
+            // User wasn't in our registry (logged in after our bootstrap).
+            // Re-fetch the user list and patch the cursor's display_name.
+            if unknown {
+                let uid = user_id;
+                let mut users = users;
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(user_list) = crate::net::api::fetch_users().await {
+                        let mut us = users.write();
+                        for u in &user_list {
+                            us.users.insert(u.id.clone(), u.clone());
+                        }
+                        // Patch the cursor now that we have the name
+                        if let Some(u) = user_list.iter().find(|u| u.id == uid) {
+                            let mut p = presence.write();
+                            if let Some(cursor) = p.cursors.get_mut(&uid) {
+                                cursor.display_name = u.display_name.clone();
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        ServerMessage::UserLeft { user_id } => {
+            presence.write().cursors.remove(&user_id);
+        }
+        ServerMessage::Cursor { user_id, x, y } => {
+            let mut p = presence.write();
+            if let Some(cursor) = p.cursors.get_mut(&user_id) {
+                cursor.world_x = x;
+                cursor.world_y = y;
+                cursor.last_update = js_sys::Date::now();
+            }
+        }
+        ServerMessage::Focus { user_id, agent_id } => {
+            let mut p = presence.write();
+            if let Some(cursor) = p.cursors.get_mut(&user_id) {
+                cursor.focused_agent = agent_id;
+                cursor.last_update = js_sys::Date::now();
+            }
+        }
+        ServerMessage::Unknown => {}
+    }
+}
+
+fn resolve_user(user_id: &str, users: &Signal<UsersState>) -> (String, String) {
+    let name = users
+        .peek()
+        .users
+        .get(user_id)
+        .map(|u| u.display_name.clone())
+        .unwrap_or_else(|| user_id[..8.min(user_id.len())].to_string());
+    let color = user_color(user_id).to_string();
+    (name, color)
+}
+
+fn schedule_reconnect(
+    ctx: WsSignals,
+    ws_signal: Signal<Option<web_sys::WebSocket>>,
+    retry_count: u32,
+) {
+    let delay = (BASE_DELAY_MS * 2u32.saturating_pow(retry_count)).min(MAX_BACKOFF_MS);
+    let cb = Closure::once(move || {
+        do_connect(ctx, ws_signal, retry_count + 1);
+    });
+    let _ = web_sys::window()
+        .unwrap()
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            delay as i32,
+        );
+    cb.forget();
+}
