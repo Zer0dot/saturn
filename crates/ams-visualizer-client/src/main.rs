@@ -8,7 +8,6 @@ mod net;
 mod sim;
 
 
-use components::ask_user_toast::AskUserToast;
 use components::canvas::Canvas;
 use components::card::AgentCard;
 use components::card::effect_card::EffectCard;
@@ -43,7 +42,7 @@ fn App() -> Element {
     let history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
     let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
-    let ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
+    let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
     let files = use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
@@ -186,6 +185,30 @@ fn App() -> Element {
                         }
                         *workstreams.write() = ws;
                     }
+
+                    // Fetch pending ask_user callbacks so questions survive refresh.
+                    if let Ok(callbacks) = net::api::fetch_pending_callbacks().await {
+                        let g = graph.read();
+                        let mut questions = Vec::new();
+                        for cb in callbacks {
+                            let agent_title = g.nodes.get(&cb.from_agent)
+                                .map(|n| n.title.clone())
+                                .unwrap_or_else(|| cb.from_agent[..8.min(cb.from_agent.len())].to_string());
+                            questions.push(models::PendingQuestion {
+                                agent_id: cb.from_agent,
+                                agent_title,
+                                callback_id: cb.id,
+                                question: cb.question.unwrap_or_default(),
+                                options: cb.options.unwrap_or_default(),
+                                target_user: cb.target_user_id,
+                                created_at: js_sys::Date::now() / 1000.0,
+                            });
+                        }
+                        drop(g);
+                        if !questions.is_empty() {
+                            ask_user.write().pending = questions;
+                        }
+                    }
                 }
                 Err(e) => {
                     // Detect cookie expiry / auth loss between /me and bootstrap.
@@ -302,7 +325,7 @@ fn App() -> Element {
             if dev_panel_open {
                 DevPanel {}
             }
-            AskUserToast {}
+            components::shell::questions_panel::QuestionsPanel {}
             FilesPanel {}
             SimLoop {}
         }

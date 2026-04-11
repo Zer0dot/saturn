@@ -70,6 +70,9 @@ pub struct UiState {
 
     // Files panel
     pub files_panel_open: bool,
+
+    // Questions inbox panel
+    pub questions_panel_open: bool,
     /// Set by the Files panel (or other sources) to request a scroll-to-entry in
     /// the specified agent's history view. (agent_id, created_at).
     /// Cleared by HistoryView after it scrolls.
@@ -101,6 +104,7 @@ impl Default for UiState {
             connecting_from: None,
             card_tabs: HashMap::new(),
             files_panel_open: false,
+            questions_panel_open: false,
             scroll_target: None,
         }
     }

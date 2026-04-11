@@ -1,4 +1,5 @@
 mod dev_panel;
+pub mod questions_panel;
 mod settings_modal;
 mod status_bar;
 mod toolbar;

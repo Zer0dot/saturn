@@ -255,6 +255,7 @@ Deletes an unprocessed message from the agent's inbox.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /agents/{id}/callbacks | Get agent's callback state |
+| GET | /callbacks/pending | Get pending user-facing callbacks for the current user |
 
 ### GET /agents/{id}/callbacks
 
@@ -270,6 +271,20 @@ Deletes an unprocessed message from the agent's inbox.
 - `awaiting`: callbacks this agent is waiting for (it is the `from_agent`)
 
 **Status:** 200, 404 (`not_found`), 500
+
+---
+
+### GET /callbacks/pending
+
+Returns all pending user-facing callbacks (`to_agent` is null) that the current user can answer: untargeted callbacks (any user) plus callbacks specifically targeted at this user. Excludes callbacks targeted at other users.
+
+Used by the visualizer to prepopulate `ask_user` questions on login (since SSE events are ephemeral and missed if the user wasn't connected).
+
+**Response:** `Callback[]`
+
+Each callback includes `question` (the question text) and `options` (array of choices, or `null` for free-form). The `from_agent` field is the agent that asked the question.
+
+**Status:** 200, 401 (`unauthorized`), 500
 
 ---
 

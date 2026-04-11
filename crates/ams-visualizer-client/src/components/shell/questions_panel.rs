@@ -3,30 +3,55 @@ use dioxus::prelude::*;
 use crate::helpers::markdown::render_markdown;
 use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
 
-/// Global toast overlay for pending `ask_user` questions from agents.
-/// Renders a stacked column of question cards in the top-right of the viewport.
+/// Dropdown panel anchored below the toolbar badge. Lists all pending
+/// `ask_user` questions with reply UI (or read-only for targeted questions).
 #[component]
-pub fn AskUserToast() -> Element {
+pub fn QuestionsPanel() -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
-    let pending = ask_user.read().pending.clone();
+    let ui = use_context::<Signal<UiState>>();
 
-    if pending.is_empty() {
+    if !ui.read().questions_panel_open {
         return rsx! {};
     }
 
+    let pending = ask_user.read().pending.clone();
+
     rsx! {
         div {
-            class: "fixed top-16 right-4 flex flex-col gap-3 z-50",
-            style: "width: 380px; max-width: calc(100vw - 2rem);",
-            for question in pending.iter() {
-                QuestionCard {
-                    key: "{question.callback_id}",
-                    agent_id: question.agent_id.clone(),
-                    agent_title: question.agent_title.clone(),
-                    callback_id: question.callback_id.clone(),
-                    question: question.question.clone(),
-                    options: question.options.clone(),
-                    target_user: question.target_user.clone(),
+            class: "fixed top-12 right-4 z-50 bg-gray-900/95 border border-purple-600/40 rounded-lg shadow-2xl backdrop-blur-sm",
+            style: "width: 380px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 5rem);",
+
+            // Header
+            div {
+                class: "flex items-center justify-between px-3 py-2 border-b border-gray-700/50",
+                span {
+                    class: "text-purple-300 text-xs font-medium",
+                    "Pending Questions ({pending.len()})"
+                }
+            }
+
+            // Scrollable body
+            div {
+                class: "overflow-y-auto p-2 flex flex-col gap-2",
+                style: "max-height: calc(100vh - 8rem);",
+
+                if pending.is_empty() {
+                    div {
+                        class: "text-gray-500 text-xs text-center py-6",
+                        "No pending questions"
+                    }
+                }
+
+                for question in pending.iter() {
+                    QuestionCard {
+                        key: "{question.callback_id}",
+                        agent_id: question.agent_id.clone(),
+                        agent_title: question.agent_title.clone(),
+                        callback_id: question.callback_id.clone(),
+                        question: question.question.clone(),
+                        options: question.options.clone(),
+                        target_user: question.target_user.clone(),
+                    }
                 }
             }
         }
@@ -49,20 +74,17 @@ fn QuestionCard(
     let mut reply_text = use_signal(String::new);
     let mut sending = use_signal(|| false);
 
-    // Determine if the current user can answer this question.
     let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     let can_answer = match &target_user {
-        None => true,                                    // any user can answer
-        Some(tid) => my_id.as_deref() == Some(tid.as_str()), // only target user
+        None => true,
+        Some(tid) => my_id.as_deref() == Some(tid.as_str()),
     };
 
-    // Focus the agent on the canvas when the header is clicked
     let aid_focus = agent_id.clone();
     let on_focus = move |_| {
         ui.write().selected_node = Some(aid_focus.clone());
     };
 
-    // Send helper — moves answer text, spawns the API call, clears pending on success
     let send_answer = {
         let agent_id = agent_id.clone();
         let callback_id = callback_id.clone();
@@ -76,8 +98,6 @@ fn QuestionCard(
             wasm_bindgen_futures::spawn_local(async move {
                 match crate::net::api::send_priority_message(&a_id, &answer, &[], Some(&cb_id)).await {
                     Ok(()) => {
-                        // Optimistically remove this pending question.
-                        // SSE callback.fulfilled would also remove it, idempotent.
                         ask_user.write().pending.retain(|q| q.callback_id != cb_id);
                     }
                     Err(e) => {
@@ -97,16 +117,15 @@ fn QuestionCard(
         }
     };
 
-    // Resolve target user's display name for the "X is being asked" label.
     let target_name = target_user.as_ref().and_then(|tid| {
         users.read().users.get(tid).map(|u| u.display_name.clone())
     });
 
     rsx! {
         div {
-            class: "bg-gray-900/95 border border-purple-600/60 rounded-lg shadow-2xl backdrop-blur-sm p-3",
+            class: "bg-gray-800/80 border border-gray-700/50 rounded-lg p-3",
 
-            // Header: agent title (clickable) + "asks" label
+            // Header
             div {
                 class: "flex items-center gap-2 mb-2 pb-2 border-b border-gray-700/50",
                 span { class: "text-purple-400 text-xs", "?" }
@@ -118,14 +137,13 @@ fn QuestionCard(
                 span { class: "text-gray-500 text-[10px]", "asks" }
             }
 
-            // Question body (markdown-rendered)
+            // Question body
             div {
                 class: "text-gray-200 text-xs mb-3 break-words",
                 {render_markdown(&question)}
             }
 
             if can_answer {
-                // Option buttons (if any)
                 if !options.is_empty() {
                     div {
                         class: "flex flex-col gap-1.5 mb-3",
@@ -146,7 +164,6 @@ fn QuestionCard(
                     }
                 }
 
-                // Free-text reply
                 div {
                     class: "flex flex-col gap-1.5",
                     textarea {
@@ -165,7 +182,6 @@ fn QuestionCard(
                     }
                 }
             } else {
-                // Read-only: targeted to another user
                 div {
                     class: "text-purple-400/70 text-[10px] italic",
                     if let Some(ref name) = target_name {

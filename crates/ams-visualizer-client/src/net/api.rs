@@ -663,3 +663,31 @@ pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
     }
     Err(AuthError::Network(format!("fetch_users returned status {status}")))
 }
+
+/// Pending user-facing callbacks from `GET /callbacks/pending`.
+#[derive(Debug, Deserialize)]
+pub struct PendingCallback {
+    pub id: String,
+    pub from_agent: String,
+    #[serde(default)]
+    pub target_user_id: Option<String>,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub options: Option<Vec<String>>,
+}
+
+pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
+    let resp = get(&format!("{BASE_URL}/callbacks/pending"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_pending_callbacks request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_pending_callbacks returned status {}", resp.status()));
+    }
+
+    resp.json::<Vec<PendingCallback>>()
+        .await
+        .map_err(|e| format!("fetch_pending_callbacks parse failed: {e}"))
+}
