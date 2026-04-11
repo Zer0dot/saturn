@@ -5,4 +5,3 @@ pub mod format;
 pub mod geometry;
 pub mod hooks;
 pub mod markdown;
-pub mod storage;

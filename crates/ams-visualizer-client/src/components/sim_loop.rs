@@ -86,13 +86,6 @@ pub fn SimLoop() -> Element {
                     graph_w.edges = edges;
 
                     if max_speed < params.equilibrium_threshold && !dragging {
-                        // Persist the settled layout so refresh restores it.
-                        // Skip when the graph is empty — prevents the initial
-                        // mount-time settle (pre-REST-fetch) from clobbering
-                        // stored state.
-                        if !graph_w.nodes.is_empty() {
-                            crate::helpers::storage::save_layout(&graph_w);
-                        }
                         drop(graph_w);
                         sim_state.write().running = false;
                     }

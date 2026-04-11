@@ -14,6 +14,7 @@ pub fn Canvas() -> Element {
     let mut sim = use_context::<Signal<SimState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
     let mut last_cursor_send = use_signal(|| 0.0f64);
+    let mut last_position_send = use_signal(|| 0.0f64);
 
     let camera = ui.read().camera.clone();
     let transform = format!("translate({},{}) scale({})", camera.x, camera.y, camera.zoom);
@@ -93,7 +94,25 @@ pub fn Canvas() -> Element {
                         effect.x += world_dx;
                         effect.y += world_dy;
                     }
+                    // Broadcast live drag position to other users (~10Hz)
+                    let pos = graph_w.nodes.get(&node_id)
+                        .map(|n| (n.x, n.y))
+                        .or_else(|| graph_w.effects.get(&node_id).map(|e| (e.x, e.y)));
                     drop(graph_w);
+                    if let Some((nx, ny)) = pos {
+                        let now = js_sys::Date::now();
+                        if now - last_position_send() >= 33.0 {
+                            last_position_send.set(now);
+                            ws::send_message(
+                                &ws_socket,
+                                &ws::ClientMessage::PositionUpdate {
+                                    node_id,
+                                    x: nx,
+                                    y: ny,
+                                },
+                            );
+                        }
+                    }
                     let mut ui_w = ui.write();
                     ui_w.last_mouse_x = mx;
                     ui_w.last_mouse_y = my;
@@ -104,7 +123,7 @@ pub fn Canvas() -> Element {
                 // Throttled to ~30Hz. Uses element coords → world space so
                 // all users see the cursor at the same graph-relative position.
                 // Note: `dragging` was moved above, so re-read from ui.
-                if !panning && !connecting && !creating && ui.read().dragging_node.is_none() {
+                if !panning && !connecting && !creating {
                     let now = js_sys::Date::now();
                     if now - last_cursor_send() >= 33.0 {
                         let el = evt.element_coordinates();
@@ -248,9 +267,22 @@ pub fn Canvas() -> Element {
                     if let Some(node) = graph_w.nodes.get_mut(&node_id) {
                         node.vx = 0.0;
                         node.vy = 0.0;
+                        node.pinned = true;
                     }
-                    // Persist updated layout after drag ends
-                    crate::helpers::storage::save_layout(&graph_w);
+                    // Send position to viz-server for persistence + broadcast
+                    let (x, y) = graph_w.nodes.get(&node_id)
+                        .map(|n| (n.x, n.y))
+                        .or_else(|| graph_w.effects.get(&node_id).map(|e| (e.x, e.y)))
+                        .unwrap_or((0.0, 0.0));
+                    drop(graph_w);
+                    ws::send_message(
+                        &ws_socket,
+                        &ws::ClientMessage::PositionUpdate {
+                            node_id,
+                            x,
+                            y,
+                        },
+                    );
                 } else {
                     let down_x = ui_w.mouse_down_x;
                     let down_y = ui_w.mouse_down_y;

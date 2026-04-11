@@ -196,10 +196,7 @@ pub fn GraphLayer() -> Element {
         // Particles (animated messages)
         ParticleLayer {}
 
-        // Remote user cursors (behind nodes, in front of particles)
-        cursors::RemoteCursors {}
-
-        // Nodes on top
+        // Nodes
         for node in nodes {
             NodeCircle {
                 key: "{node.id}",
@@ -227,6 +224,9 @@ pub fn GraphLayer() -> Element {
                 selected: selected.as_deref() == Some(effect.id.as_str()) || pinned.contains(&effect.id),
             }
         }
+
+        // Remote user cursors (above nodes, below DOM card overlays)
+        cursors::RemoteCursors {}
 
         // Ghost preview when dragging a new node from sidebar.
         // Both rect (effect) and circle (agent) are always rendered, hidden via

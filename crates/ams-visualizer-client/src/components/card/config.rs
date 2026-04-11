@@ -445,9 +445,6 @@ fn replace_node_id(
     old_id: &str,
     new_id: &str,
 ) {
-    // Migrate any stored layout entry to the new UUID
-    crate::helpers::storage::migrate_node_id(old_id, new_id);
-
     let mut g = graph.write();
     if let Some(mut node) = g.nodes.remove(old_id) {
         node.id = new_id.to_string();

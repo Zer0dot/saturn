@@ -26,12 +26,18 @@ pub fn EffectNodeRect(
 
     let tooltip = format!("{title} | http effect");
 
+    let is_dragging = ui.read().dragging_node.as_deref() == Some(id.as_str());
+    let transition = if is_dragging { "transition: none;" } else { "transition: transform 50ms linear;" };
+
     rsx! {
         g {
+            style: "{transition}",
+            transform: "translate({x}, {y})",
+
             // Rounded rect body
             rect {
-                x: "{x - half_w}",
-                y: "{y - half_h}",
+                x: "{-half_w}",
+                y: "{-half_h}",
                 width: "{EFFECT_WIDTH}",
                 height: "{EFFECT_HEIGHT}",
                 rx: "{EFFECT_RX}",
@@ -77,7 +83,7 @@ pub fn EffectNodeRect(
                 rsx! {
                     for port in ports.iter() {
                         {
-                            let (px, py) = effect_port_position(x, y, port.id);
+                            let (px, py) = effect_port_position_local(port.id);
                             let port_id = port.id;
                             let port_kind = port.kind;
                             let node_id_port_down = id.clone();
@@ -166,8 +172,8 @@ pub fn EffectNodeRect(
 
             // Title label below
             text {
-                x: "{x}",
-                y: "{y + half_h + 14.0}",
+                x: "0",
+                y: "{half_h + 14.0}",
                 text_anchor: "middle",
                 fill: "#94a3b8",
                 font_size: "11",
@@ -178,11 +184,16 @@ pub fn EffectNodeRect(
     }
 }
 
-/// Port position for effect nodes (square geometry).
-pub fn effect_port_position(node_x: f64, node_y: f64, port_id: &str) -> (f64, f64) {
+/// Port position for effect nodes in local coordinates (origin at node center).
+fn effect_port_position_local(port_id: &str) -> (f64, f64) {
     match port_id {
-        "tool-in" => (node_x, node_y - EFFECT_HEIGHT / 2.0),
-        _ => (node_x, node_y),
+        "tool-in" => (0.0, -EFFECT_HEIGHT / 2.0),
+        _ => (0.0, 0.0),
     }
 }
 
+/// Port position for effect nodes in world coordinates (used by connection lines).
+pub fn effect_port_position(node_x: f64, node_y: f64, port_id: &str) -> (f64, f64) {
+    let (lx, ly) = effect_port_position_local(port_id);
+    (node_x + lx, node_y + ly)
+}

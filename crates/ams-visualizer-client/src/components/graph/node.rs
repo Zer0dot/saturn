@@ -54,8 +54,19 @@ pub fn NodeCircle(
     // Glow ring circumference for executing animation
     let glow_circumference = 2.0 * std::f64::consts::PI * (NODE_RADIUS + 4.0);
 
+    // Badge offset values (precomputed for readability)
+    let badge_x = NODE_RADIUS * 0.7;
+    let badge_y = -(NODE_RADIUS * 0.7);
+
+    // Disable CSS transition while this node is being dragged locally —
+    // otherwise the 100ms transition makes the node lag behind the cursor.
+    let is_dragging = ui.read().dragging_node.as_deref() == Some(id.as_str());
+    let transition = if is_dragging { "transition: none;" } else { "transition: transform 50ms linear;" };
+
     rsx! {
         g {
+            style: "{transition}",
+            transform: "translate({x}, {y})",
             opacity: "{opacity}",
 
             // Status ring — always rendered, hidden via opacity when inactive.
@@ -76,8 +87,8 @@ pub fn NodeCircle(
                 };
                 rsx! {
                     circle {
-                        cx: "{x}",
-                        cy: "{y}",
+                        cx: "0",
+                        cy: "0",
                         r: "{NODE_RADIUS + 4.0}",
                         fill: "none",
                         stroke: "{ring_stroke}",
@@ -98,8 +109,8 @@ pub fn NodeCircle(
                 };
                 rsx! {
                     circle {
-                        cx: "{x}",
-                        cy: "{y}",
+                        cx: "0",
+                        cy: "0",
                         r: "{NODE_RADIUS + 7.0}",
                         fill: "none",
                         stroke: "{focus_stroke}",
@@ -111,8 +122,8 @@ pub fn NodeCircle(
 
             // Node circle
             circle {
-                cx: "{x}",
-                cy: "{y}",
+                cx: "0",
+                cy: "0",
                 r: "{NODE_RADIUS}",
                 fill: "{fill}",
                 stroke: "{stroke}",
@@ -167,8 +178,8 @@ pub fn NodeCircle(
                     rsx! {
                         for port in ports.iter() {
                             {
-                                let px = x + NODE_RADIUS * port.angle.cos();
-                                let py = y + NODE_RADIUS * port.angle.sin();
+                                let px = NODE_RADIUS * port.angle.cos();
+                                let py = NODE_RADIUS * port.angle.sin();
                                 let port_id = port.id;
                                 let port_kind = port.kind;
                                 let node_id_port_down = id.clone();
@@ -264,8 +275,8 @@ pub fn NodeCircle(
 
             // Title label below node
             text {
-                x: "{x}",
-                y: "{y + NODE_RADIUS + 14.0}",
+                x: "0",
+                y: "{NODE_RADIUS + 14.0}",
                 text_anchor: "middle",
                 fill: "#94a3b8",
                 font_size: "11",
@@ -279,15 +290,15 @@ pub fn NodeCircle(
                 let badge_opacity = if inbox_count > 0 { "1" } else { "0" };
                 rsx! {
                     circle {
-                        cx: "{x + NODE_RADIUS * 0.7}",
-                        cy: "{y - NODE_RADIUS * 0.7}",
+                        cx: "{badge_x}",
+                        cy: "{badge_y}",
                         r: "8",
                         fill: "#ef4444",
                         opacity: "{badge_opacity}",
                     }
                     text {
-                        x: "{x + NODE_RADIUS * 0.7}",
-                        y: "{y - NODE_RADIUS * 0.7 + 3.5}",
+                        x: "{badge_x}",
+                        y: "{badge_y + 3.5}",
                         text_anchor: "middle",
                         fill: "white",
                         font_size: "9",

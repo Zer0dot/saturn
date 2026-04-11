@@ -93,8 +93,6 @@ pub fn connect_sse(ctx: SseSignals) {
                 .map(|(k, _)| k.clone());
 
             if let Some(local_id) = local_match {
-                // Migrate any stored layout entry to the new UUID
-                crate::helpers::storage::migrate_node_id(&local_id, &id);
                 // Swap local-* → UUID in-place, preserving user's drop position
                 if let Some(mut existing) = g.nodes.remove(&local_id) {
                     existing.id = id.clone();
@@ -151,14 +149,6 @@ pub fn connect_sse(ctx: SseSignals) {
 
                 node.x = base_x + angle.cos() * offset;
                 node.y = base_y + angle.sin() * offset;
-
-                // Overlay stored position from localStorage if available
-                let stored = crate::helpers::storage::load_layout();
-                if let Some(&(sx, sy)) = stored.nodes.get(&id) {
-                    node.x = sx;
-                    node.y = sy;
-                    node.pinned = true;
-                }
 
                 if let Some(ref pid) = parent_id {
                     g.ensure_edge(pid.clone(), id.clone());
@@ -505,7 +495,6 @@ pub fn connect_sse(ctx: SseSignals) {
             serde_json::from_str::<SseEvent>(data)
         {
             let mut g = graph.write();
-            let id_for_lookup = id.clone();
             g.effects.entry(id.clone()).or_insert_with(|| {
                 let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
                 let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
@@ -516,12 +505,6 @@ pub fn connect_sse(ctx: SseSignals) {
                 effect.discoverable = discoverable;
                 effect.x = angle.cos() * radius;
                 effect.y = angle.sin() * radius;
-                // Overlay stored position from localStorage if available
-                let stored = crate::helpers::storage::load_layout();
-                if let Some(&(sx, sy)) = stored.effects.get(&id_for_lookup) {
-                    effect.x = sx;
-                    effect.y = sy;
-                }
                 effect
             });
         }

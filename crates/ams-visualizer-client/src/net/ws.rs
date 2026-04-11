@@ -10,7 +10,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::color::user_color;
-use crate::models::{PresenceState, RemoteCursor, TypingInfo, UsersState};
+use crate::models::{GraphState, PresenceState, RemoteCursor, TypingInfo, UiState, UsersState};
 
 const VIZ_WS_URL: &str = "ws://localhost:3100/ws";
 
@@ -25,6 +25,7 @@ pub enum ClientMessage {
     Cursor { x: f64, y: f64 },
     Focus { agent_id: Option<String> },
     Typing { agent_id: String },
+    PositionUpdate { node_id: String, x: f64, y: f64 },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,6 +57,13 @@ enum ServerMessage {
         user_id: String,
         agent_id: String,
     },
+    PositionUpdate {
+        #[allow(dead_code)]
+        user_id: String,
+        node_id: String,
+        x: f64,
+        y: f64,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -80,6 +88,8 @@ struct ConnectedUser {
 pub struct WsSignals {
     pub presence: Signal<PresenceState>,
     pub users: Signal<UsersState>,
+    pub graph: Signal<GraphState>,
+    pub ui: Signal<UiState>,
 }
 
 /// Open a WebSocket connection to viz-server. Handles reconnection with
@@ -110,6 +120,8 @@ fn do_connect(
     let WsSignals {
         mut presence,
         users,
+        graph,
+        ui,
     } = ctx;
 
     let ws = match web_sys::WebSocket::new(VIZ_WS_URL) {
@@ -141,7 +153,7 @@ fn do_connect(
                 let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else {
                     return;
                 };
-                handle_message(msg, presence, users);
+                handle_message(msg, presence, users, graph, ui);
             });
         ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
         onmessage.forget();
@@ -175,11 +187,29 @@ fn handle_message(
     msg: ServerMessage,
     mut presence: Signal<PresenceState>,
     users: Signal<UsersState>,
+    mut graph: Signal<GraphState>,
+    ui: Signal<UiState>,
 ) {
     match msg {
         ServerMessage::Welcome {
-            users: connected, ..
+            users: connected,
+            positions,
+            ..
         } => {
+            // Apply server-persisted positions to nodes and effects.
+            {
+                let mut g = graph.write();
+                for pos in positions {
+                    if let Some(node) = g.nodes.get_mut(&pos.node_id) {
+                        node.x = pos.x;
+                        node.y = pos.y;
+                        node.pinned = true;
+                    } else if let Some(effect) = g.effects.get_mut(&pos.node_id) {
+                        effect.x = pos.x;
+                        effect.y = pos.y;
+                    }
+                }
+            }
             let has_unknown = connected
                 .iter()
                 .any(|cu| !users.peek().users.contains_key(&cu.user_id));
@@ -311,6 +341,22 @@ fn handle_message(
                     3100,
                 );
             cb.forget();
+        }
+        ServerMessage::PositionUpdate { node_id, x, y, .. } => {
+            // Skip if we're currently dragging this node — our own echoed
+            // updates from the server are stale and would fight the live drag.
+            if ui.peek().dragging_node.as_deref() == Some(node_id.as_str()) {
+                return;
+            }
+            let mut g = graph.write();
+            if let Some(node) = g.nodes.get_mut(&node_id) {
+                node.x = x;
+                node.y = y;
+                node.pinned = true;
+            } else if let Some(effect) = g.effects.get_mut(&node_id) {
+                effect.x = x;
+                effect.y = y;
+            }
         }
         ServerMessage::Unknown => {}
     }
