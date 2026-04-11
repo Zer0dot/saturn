@@ -159,12 +159,16 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
   "to_agent": "string | null",
   "status": "CallbackStatus",
   "created_at": "i64",
+  "expected_wait_secs": "i64",
+  "last_pinged_at": "i64 | null",
   "target_user_id": "string | null"
 }
 ```
 
 - `from_agent`: the agent waiting for a response
 - `to_agent`: the agent that must respond; `null` for user-facing callbacks (from `ask_user` tool)
+- `expected_wait_secs`: expected response timeout in seconds; used by the dispatcher to delay the first callback ping
+- `last_pinged_at`: timestamp of the last dispatcher callback ping; `null` if never pinged
 - `target_user_id`: if set, only this user can fulfill the callback (strict targeting); `null` means any user can answer
 - Agents with pending obligations (`to_agent`) cannot be auto-terminated
 - Agents with pending `from_agent` callbacks (awaiting responses) cannot be auto-terminated

@@ -360,7 +360,7 @@ pub fn connect_sse(ctx: SseSignals) {
     });
 
     register_event(&es_rc, "agent.ask_user", move |data: &str| {
-        if let Ok(SseEvent::AgentAskUser { agent_id, agent_title, callback_id, question, options }) =
+        if let Ok(SseEvent::AgentAskUser { agent_id, agent_title, callback_id, question, options, target_user }) =
             serde_json::from_str::<SseEvent>(data)
         {
             let now = js_sys::Date::now() / 1000.0;
@@ -370,6 +370,7 @@ pub fn connect_sse(ctx: SseSignals) {
                 callback_id,
                 question,
                 options,
+                target_user,
                 created_at: now,
             };
             ask_user.write().pending.push(q);

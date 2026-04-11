@@ -46,7 +46,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.interrupted` | id | Agent's execution interrupted by priority message |
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
-| `agent.ask_user` | agent_id, agent_title, callback_id, question, options | Agent is asking the user a question |
+| `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user | Agent is asking the user a question |
 | `effect.created` | id, node_type, title, config | Effect node created |
 | `effect.updated` | id, title?, config? | Effect node config or title changed |
 | `effect.deleted` | id | Effect node removed |
@@ -278,7 +278,7 @@ Signals the LLM stream has finished. An `agent.history_updated` event with the c
 
 An agent is asking the human user a question via the `ask_user` tool. Each question creates its own callback and emits its own event. The `options` array may be empty for free-form questions.
 
-- `target_user`: if set, only this user can answer (the visualizer should render the question as "being asked" for other users and show the input only to the target). If `null`, any user can answer.
+- `target_user`: if set, only this user (by ID) can answer (the visualizer should render the question as "being asked" for other users and show the input only to the target). If `null`, any user can answer. Note: agents pass a display name to the `ask_user` tool's `target_user` param; the server resolves it to a user ID before storing and emitting.
 
 To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) with `callback_id` set. This fulfills the callback and delivers the answer as a `callback_response` message. The agent continues working while waiting — it is not blocked.
 

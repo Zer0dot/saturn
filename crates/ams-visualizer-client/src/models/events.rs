@@ -170,5 +170,7 @@ pub enum SseEvent {
         question: String,
         #[serde(default)]
         options: Vec<String>,
+        #[serde(default)]
+        target_user: Option<String>,
     },
 }

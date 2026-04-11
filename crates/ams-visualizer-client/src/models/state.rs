@@ -203,6 +203,7 @@ pub struct PendingQuestion {
     pub callback_id: String,
     pub question: String,
     pub options: Vec<String>,
+    pub target_user: Option<String>,
     pub created_at: f64,
 }
 

@@ -450,7 +450,7 @@ Upload a file via multipart/form-data. Files are stored locally and can be refer
 
 ### GET /files/{filename}
 
-Serve an uploaded file by filename. The filename is the UUID-based name assigned during upload (e.g. `550e8400-e29b-41d4-a716-446655440000.png`).
+Serve an uploaded file by filename. The filename is the content-addressed SHA-256 hash prefix assigned during upload (e.g. `a1b2c3d4e5f67890.png`).
 
 **Response:** Raw file bytes with appropriate `Content-Type` and `Cache-Control: public, max-age=86400` headers.
 

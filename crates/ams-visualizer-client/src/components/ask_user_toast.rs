@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::helpers::markdown::render_markdown;
-use crate::models::{AskUserState, UiState};
+use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
 
 /// Global toast overlay for pending `ask_user` questions from agents.
 /// Renders a stacked column of question cards in the top-right of the viewport.
@@ -26,6 +26,7 @@ pub fn AskUserToast() -> Element {
                     callback_id: question.callback_id.clone(),
                     question: question.question.clone(),
                     options: question.options.clone(),
+                    target_user: question.target_user.clone(),
                 }
             }
         }
@@ -39,11 +40,21 @@ fn QuestionCard(
     callback_id: String,
     question: String,
     options: Vec<String>,
+    target_user: Option<String>,
 ) -> Element {
     let mut ask_user = use_context::<Signal<AskUserState>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let current_user = use_context::<Signal<CurrentUserState>>();
+    let users = use_context::<Signal<UsersState>>();
     let mut reply_text = use_signal(String::new);
     let mut sending = use_signal(|| false);
+
+    // Determine if the current user can answer this question.
+    let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let can_answer = match &target_user {
+        None => true,                                    // any user can answer
+        Some(tid) => my_id.as_deref() == Some(tid.as_str()), // only target user
+    };
 
     // Focus the agent on the canvas when the header is clicked
     let aid_focus = agent_id.clone();
@@ -86,6 +97,11 @@ fn QuestionCard(
         }
     };
 
+    // Resolve target user's display name for the "X is being asked" label.
+    let target_name = target_user.as_ref().and_then(|tid| {
+        users.read().users.get(tid).map(|u| u.display_name.clone())
+    });
+
     rsx! {
         div {
             class: "bg-gray-900/95 border border-purple-600/60 rounded-lg shadow-2xl backdrop-blur-sm p-3",
@@ -108,43 +124,55 @@ fn QuestionCard(
                 {render_markdown(&question)}
             }
 
-            // Option buttons (if any)
-            if !options.is_empty() {
-                div {
-                    class: "flex flex-col gap-1.5 mb-3",
-                    for option in options.iter() {
-                        {
-                            let opt_text = option.clone();
-                            let mut send = send_answer.clone();
-                            rsx! {
-                                button {
-                                    class: "text-left px-3 py-1.5 rounded bg-purple-900/30 hover:bg-purple-900/50 border border-purple-700/40 text-xs text-gray-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                                    disabled: sending(),
-                                    onclick: move |_| send(opt_text.clone()),
-                                    "{option}"
+            if can_answer {
+                // Option buttons (if any)
+                if !options.is_empty() {
+                    div {
+                        class: "flex flex-col gap-1.5 mb-3",
+                        for option in options.iter() {
+                            {
+                                let opt_text = option.clone();
+                                let mut send = send_answer.clone();
+                                rsx! {
+                                    button {
+                                        class: "text-left px-3 py-1.5 rounded bg-purple-900/30 hover:bg-purple-900/50 border border-purple-700/40 text-xs text-gray-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                                        disabled: sending(),
+                                        onclick: move |_| send(opt_text.clone()),
+                                        "{option}"
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // Free-text reply
-            div {
-                class: "flex flex-col gap-1.5",
-                textarea {
-                    class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-purple-500",
-                    rows: "2",
-                    placeholder: "Type a reply…",
-                    value: "{reply_text}",
-                    disabled: sending(),
-                    oninput: move |evt| reply_text.set(evt.value()),
+                // Free-text reply
+                div {
+                    class: "flex flex-col gap-1.5",
+                    textarea {
+                        class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-purple-500",
+                        rows: "2",
+                        placeholder: "Type a reply…",
+                        value: "{reply_text}",
+                        disabled: sending(),
+                        oninput: move |evt| reply_text.set(evt.value()),
+                    }
+                    button {
+                        class: "self-end px-3 py-1 rounded bg-purple-600 hover:bg-purple-500 text-xs text-white font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                        disabled: sending() || reply_text.read().trim().is_empty(),
+                        onclick: send_free_text,
+                        if sending() { "Sending…" } else { "Send" }
+                    }
                 }
-                button {
-                    class: "self-end px-3 py-1 rounded bg-purple-600 hover:bg-purple-500 text-xs text-white font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                    disabled: sending() || reply_text.read().trim().is_empty(),
-                    onclick: send_free_text,
-                    if sending() { "Sending…" } else { "Send" }
+            } else {
+                // Read-only: targeted to another user
+                div {
+                    class: "text-purple-400/70 text-[10px] italic",
+                    if let Some(ref name) = target_name {
+                        "{name} is being asked"
+                    } else {
+                        "Another user is being asked"
+                    }
                 }
             }
         }
