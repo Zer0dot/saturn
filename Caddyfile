@@ -1,0 +1,19 @@
+:9000 {
+	handle /api/* {
+		reverse_proxy localhost:3000 {
+			# SSE streams need flush to avoid buffering events
+			flush_interval -1
+		}
+	}
+	handle /ws {
+		reverse_proxy localhost:3100
+	}
+	handle {
+		reverse_proxy localhost:8080 {
+			# Dev WASM binaries are large — give dx serve time to compile and send
+			transport http {
+				response_header_timeout 120s
+			}
+		}
+	}
+}

@@ -9,3 +9,9 @@ members = [
 version = "0.1.0"
 authors = ["zer0dot <zer0dot.dev@gmail.com>"]
 edition = "2021"
+
+[profile.release]
+opt-level = "z"       # Optimize for binary size
+lto = true            # Link-time optimization
+strip = "debuginfo"   # Strip DWARF — fixes wasm-opt SIGABRT on large binaries
+codegen-units = 1     # Better optimization at the cost of compile time

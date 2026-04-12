@@ -4,7 +4,7 @@ use web_sys::RequestCredentials;
 
 use crate::models::{AgentNode, AgentStatus, GraphEdgeData, HistoryEntry, InboxMessage, User, WorkstreamData};
 
-pub const BASE_URL: &str = "http://localhost:3000/api/v1";
+pub const BASE_URL: &str = "/api/v1";
 
 // Credential-aware request constructors. Every API call must go through these
 // so the AMS session cookie is sent with every request — AMS gates all

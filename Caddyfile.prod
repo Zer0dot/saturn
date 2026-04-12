@@ -1,0 +1,19 @@
+:9000 {
+	handle /api/* {
+		reverse_proxy localhost:3000 {
+			flush_interval -1
+		}
+	}
+	handle /ws {
+		reverse_proxy localhost:3100
+	}
+	handle {
+		root * target/dx/ams-visualizer-client/release/web/public
+		try_files {path} /index.html
+		file_server {
+			precompressed gzip br
+		}
+		@wasm path *.wasm
+		header @wasm Content-Type application/wasm
+	}
+}

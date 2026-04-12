@@ -12,7 +12,17 @@ use wasm_bindgen::JsCast;
 use crate::helpers::color::user_color;
 use crate::models::{GraphState, PresenceState, RemoteCursor, TypingInfo, UiState, UsersState};
 
-const VIZ_WS_URL: &str = "ws://localhost:3100/ws";
+/// Derive the viz-server WebSocket URL from the current page location.
+/// In dev (localhost:8080 via dx serve), falls back to ws://localhost:3100/ws.
+/// Behind a reverse proxy (Caddy/ngrok), uses the proxy's host with /ws path.
+fn viz_ws_url() -> String {
+    let window = web_sys::window().unwrap();
+    let location = window.location();
+    let host = location.host().unwrap_or_default();
+    let protocol = location.protocol().unwrap_or_default();
+    let ws_scheme = if protocol == "https:" { "wss:" } else { "ws:" };
+    format!("{ws_scheme}//{host}/ws")
+}
 
 const BASE_DELAY_MS: u32 = 1_000;
 const MAX_BACKOFF_MS: u32 = 30_000;
@@ -124,7 +134,8 @@ fn do_connect(
         ui,
     } = ctx;
 
-    let ws = match web_sys::WebSocket::new(VIZ_WS_URL) {
+    let url = viz_ws_url();
+    let ws = match web_sys::WebSocket::new(&url) {
         Ok(ws) => ws,
         Err(_) => {
             web_sys::console::warn_1(&"[ws] failed to create WebSocket".into());

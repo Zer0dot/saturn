@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Start the Dioxus client dev server and viz-server side by side.
+# Start the Dioxus client dev server, viz-server, and Caddy reverse proxy.
 # AMS must already be running at localhost:3000 with the same AMS_SESSION__SECRET.
 #
 # Usage:
 #   export AMS_SESSION__SECRET="your-secret-here"   # must match AMS
 #   ./dev.sh
+#
+# For remote access (e.g. sharing a demo), run ngrok in a separate terminal:
+#   ngrok http 9000
 
 set -euo pipefail
 
@@ -17,8 +20,8 @@ fi
 cleanup() {
   echo ""
   echo "Shutting down..."
-  kill $VIZ_PID $DX_PID 2>/dev/null || true
-  wait $VIZ_PID $DX_PID 2>/dev/null || true
+  kill $VIZ_PID $DX_PID $CADDY_PID 2>/dev/null || true
+  wait $VIZ_PID $DX_PID $CADDY_PID 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -30,11 +33,18 @@ echo "Starting dx serve on :8080..."
 (cd crates/ams-visualizer-client && dx serve --platform web) &
 DX_PID=$!
 
+echo "Starting Caddy reverse proxy on :9000..."
+caddy run --config Caddyfile --adapter caddyfile 2>&1 | sed 's/^/[caddy] /' &
+CADDY_PID=$!
+
 echo ""
 echo "  AMS:        http://localhost:3000  (must be running separately)"
-echo "  Visualizer: http://localhost:8080"
+echo "  Visualizer: http://localhost:9000  (via Caddy proxy)"
+echo "  Direct:     http://localhost:8080  (dx serve, no proxy)"
 echo "  viz-server: http://localhost:3100"
 echo ""
-echo "Press Ctrl+C to stop both."
+echo "  For remote access:  ngrok http 9000"
+echo ""
+echo "Press Ctrl+C to stop all."
 
 wait
