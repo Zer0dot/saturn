@@ -50,8 +50,20 @@ impl MessageType {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct InboxMessageSender {
+    pub kind: String,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct InboxMessage {
     pub id: String,
+    /// REST API returns `sender: { kind, id }`. SSE path sets `from_agent` directly.
+    #[serde(default)]
+    pub sender: Option<InboxMessageSender>,
+    /// Set by SSE handler; None for REST-fetched messages (use `sender` instead).
+    #[serde(default)]
     pub from_agent: Option<String>,
     pub msg_type: MessageType,
     pub payload: String,
@@ -60,6 +72,14 @@ pub struct InboxMessage {
     #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub attachments: Vec<String>,
     pub callback_id: Option<String>,
+}
+
+impl InboxMessage {
+    /// Resolve the sender ID from either `sender.id` (REST) or `from_agent` (SSE).
+    pub fn sender_id(&self) -> Option<&str> {
+        self.from_agent.as_deref()
+            .or_else(|| self.sender.as_ref().and_then(|s| s.id.as_deref()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

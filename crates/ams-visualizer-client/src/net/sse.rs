@@ -248,6 +248,7 @@ pub fn connect_sse(ctx: SseSignals) {
             // Push to inbox buffer for the target agent
             let inbox_msg = InboxMessage {
                 id: id.clone(),
+                sender: None,
                 from_agent: sender.id.clone(),
                 msg_type: MessageType::parse(&msg_type),
                 payload,

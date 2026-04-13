@@ -38,15 +38,19 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     // to the current user's name as a last resort.
     let current_user = use_context::<Signal<CurrentUserState>>();
     let users_state = use_context::<Signal<UsersState>>();
-    let from_label = match &msg.from_agent {
+    let graph = use_context::<Signal<crate::models::GraphState>>();
+    let from_label = match msg.sender_id() {
         Some(id) => {
-            // Check if this is a known user
+            // Check users first (human senders), then agents (graph nodes)
             users_state
                 .read()
                 .users
                 .get(id)
                 .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| id.clone())
+                .or_else(|| {
+                    graph.read().nodes.get(id).map(|n| n.title.clone())
+                })
+                .unwrap_or_else(|| id[..8.min(id.len())].to_string())
         }
         None => current_user
             .read()
