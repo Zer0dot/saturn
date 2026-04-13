@@ -18,8 +18,8 @@ use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
-    FilesState, GraphState, HistoryStreamState, InboxStreamState, ParticleState, PresenceState,
-    SimState, StreamingState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    FilesState, GraphState, HistoryStreamState, InboxStreamState, ParticleState, PendingSendsState,
+    PresenceState, SimState, StreamingState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -43,6 +43,7 @@ fn App() -> Element {
     let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
     let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
+    let _pending_sends = use_context_provider(|| Signal::new(PendingSendsState::default()));
     let files = use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));

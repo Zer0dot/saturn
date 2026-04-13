@@ -216,6 +216,15 @@ pub struct AskUserState {
     pub pending: Vec<PendingQuestion>,
 }
 
+/// Optimistic send feedback — messages the user has sent but SSE hasn't echoed yet.
+/// Rendered as "Sending..." bubbles at the bottom of chat. Cleared when the
+/// matching SSE `message.sent` entry arrives in the drain effect.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PendingSendsState {
+    /// (agent_id, payload_text)
+    pub messages: Vec<(String, String)>,
+}
+
 /// A file reference observed in some agent's history. Used by the global
 /// Files panel to aggregate attachments across agents without re-scanning
 /// history every render.

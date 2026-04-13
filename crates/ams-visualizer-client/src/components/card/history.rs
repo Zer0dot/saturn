@@ -9,8 +9,8 @@ use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
 use crate::helpers::color::user_color;
 use crate::models::{
-    CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, SimState,
-    StreamingState, UiState,
+    CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, PendingSendsState,
+    SimState, StreamingState, UiState,
 };
 use crate::net::api;
 
@@ -232,6 +232,7 @@ fn extract_tool_name(content: &Value) -> String {
 struct SenderInfo {
     default_name: String,
     default_color: String,
+    current_user_id: Option<String>,
 }
 
 /// Resolve the display name and accent color for a human-sent history entry.
@@ -258,6 +259,7 @@ enum DisplayItem {
         entry: HistoryEntry,
         sender_name: String,
         sender_color: String,
+        is_me: bool,
     },
     AssistantMsg(HistoryEntry),
     ToolUse {
@@ -398,10 +400,21 @@ fn build_display_items_raw(
             }
             MessageKind::User => {
                 let (name, color) = resolve_user_sender(&entry.from, sender_info);
+                let is_me = match (&sender_info.current_user_id, &entry.from) {
+                    (Some(my_id), Some(from)) => {
+                        // "user:<uuid>:<name>" → extract uuid and compare
+                        from.strip_prefix("user:")
+                            .and_then(|rest| rest.split_once(':'))
+                            .map(|(id, _)| id == my_id)
+                            .unwrap_or(true) // legacy "user" sentinel = current user
+                    }
+                    _ => true, // no current user or no from → assume self
+                };
                 items.push(DisplayItem::UserMsg {
                     entry: entry.clone(),
                     sender_name: name,
                     sender_color: color,
+                    is_me,
                 });
             }
             MessageKind::Assistant => items.push(DisplayItem::AssistantMsg(entry.clone())),
@@ -419,6 +432,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let mut files_state = use_context::<Signal<FilesState>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let batch_size = sim.read().params.history_batch_size;
 
     let mut entries = use_signal(Vec::<HistoryEntry>::new);
@@ -569,14 +583,38 @@ pub fn HistoryView(agent_id: String) -> Element {
             .map(|(_, entry)| entry.clone())
             .collect();
 
-        // Only write (and trigger re-run) if this agent actually has buffered entries;
-        // writing when nothing changes would loop forever on other agents' entries.
-        if buf.iter().any(|(id, _)| id == &aid_drain) {
-            history_stream.write().buffer.retain(|(id, _)| id != &aid_drain);
+        // Remove only the entries we snapshot-cloned above, not entries that
+        // arrived between the read() and this write(). Entries arrive in order,
+        // so removing the first N for this agent is safe.
+        let drain_count = buf.iter().filter(|(id, _)| id == &aid_drain).count();
+        if drain_count > 0 {
+            let mut removed = 0;
+            history_stream.write().buffer.retain(|(id, _)| {
+                if id == &aid_drain && removed < drain_count {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
 
         if !matching.is_empty() {
             let new_count = matching.len() as u32;
+            // Clear any pending sends that match arriving user messages
+            // Clear pending "Sending..." bubbles for arriving user messages.
+            // Match by `from` field (starts with "user") since `role` varies.
+            let user_msg_count = matching.iter()
+                .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
+                .count();
+            if user_msg_count > 0 {
+                let mut ps = pending_sends.write();
+                for _ in 0..user_msg_count {
+                    if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &aid_drain) {
+                        ps.messages.remove(idx);
+                    }
+                }
+            }
             entries.write().extend(matching);
             offset.set(offset() + new_count);
             // Clear streaming preview — finalized entries replace it in the same render
@@ -604,6 +642,17 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
                 last_stream_len.set(len);
             }
+        }
+    });
+
+    // Scroll to bottom when a pending send is added for this agent
+    let aid_pending = agent_id.clone();
+    use_effect(move || {
+        let count = pending_sends.read().messages.iter()
+            .filter(|(id, _)| id == &aid_pending)
+            .count();
+        if count > 0 && is_at_bottom() {
+            needs_scroll_bottom.set(true);
         }
     });
 
@@ -691,20 +740,21 @@ pub fn HistoryView(agent_id: String) -> Element {
             Some(u) => SenderInfo {
                 default_name: u.display_name.clone(),
                 default_color: user_color(&u.id).to_string(),
+                current_user_id: Some(u.id.clone()),
             },
             None => SenderInfo {
                 default_name: "User".to_string(),
                 default_color: "#3b82f6".to_string(),
+                current_user_id: None,
             },
         }
     };
 
-    // Agent title for labeling assistant response bubbles.
-    let agent_title = graph_read
-        .nodes
-        .get(&agent_id)
-        .map(|n| n.title.clone())
-        .unwrap_or_default();
+    // Agent title and status for labeling + executing indicator.
+    let agent_node = graph_read.nodes.get(&agent_id);
+    let agent_title = agent_node.map(|n| n.title.clone()).unwrap_or_default();
+    let agent_executing = agent_node
+        .is_some_and(|n| matches!(n.status, crate::models::AgentStatus::Executing));
 
     // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
     let display_items = build_display_items(&entry_list, &graph_read, &sender_info);
@@ -749,21 +799,49 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Streaming preview — conditional render, NOT always-render.
-            //
-            // History note: commit e1f55a1 wrapped this block in `{ let ...;
-            // rsx! { ... } }` prophylactically to work around a wasm-bindgen
-            // VDOM crash elsewhere. That pattern silently breaks Dioxus 0.7
-            // reactivity — the block is treated as a static slot and never
-            // re-evaluates when the captured `stream_text` changes. The
-            // result was that SSE stream_chunks were flowing correctly all
-            // the way into `local_stream_text`, but the DOM never updated.
-            //
-            // The streaming preview is safe as a conditional because the
-            // drain effect clears `local_stream_text` atomically when the
-            // finalized history entry arrives, so there's no rapid
-            // None↔Some flipping that would trigger the crash the original
-            // commit was trying to prevent.
+            // Pending sends — optimistic "Sending..." bubbles for messages
+            // the user has sent but SSE hasn't echoed yet.
+            {
+                let ps = pending_sends.read();
+                let pending: Vec<_> = ps.messages.iter()
+                    .filter(|(id, _)| id == &agent_id)
+                    .map(|(_, text)| text.clone())
+                    .collect();
+                drop(ps);
+                rsx! {
+                    for (idx, text) in pending.iter().enumerate() {
+                        div {
+                            key: "pending-{idx}",
+                            class: "flex justify-end",
+                            div {
+                                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/20 border border-blue-800/30 text-xs opacity-60",
+                                div {
+                                    class: "text-gray-300 break-words",
+                                    "{text}"
+                                }
+                                div {
+                                    class: "text-right mt-1",
+                                    span { class: "text-gray-500 text-[10px] italic", "Sending..." }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Executing indicator — shown when agent is processing but hasn't
+            // started streaming yet. Vanishes once StreamingPreview takes over.
+            if agent_executing && stream_text.is_none() {
+                div {
+                    class: "flex justify-start",
+                    div {
+                        class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
+                        span { class: "text-blue-400 animate-pulse", "●" }
+                        "Processing…"
+                    }
+                }
+            }
+
             if let Some(ref text) = stream_text {
                 if !text.is_empty() {
                     StreamingPreview { text: text.clone() }
@@ -824,11 +902,12 @@ fn HistoryItemRow(
         div {
             id: "{entry_dom_id}",
             match &item {
-                DisplayItem::UserMsg { entry, sender_name, sender_color } => rsx! {
+                DisplayItem::UserMsg { entry, sender_name, sender_color, is_me } => rsx! {
                     ChatBubbleHuman {
                         entry: entry.clone(),
                         sender_name: sender_name.clone(),
                         sender_color: sender_color.clone(),
+                        is_me: *is_me,
                         tick,
                     }
                 },
@@ -870,16 +949,25 @@ fn ChatBubbleHuman(
     entry: HistoryEntry,
     sender_name: String,
     sender_color: String,
+    is_me: bool,
     tick: u64,
 ) -> Element {
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
+
+    // Current user → right-aligned blue bubble; other users → left-aligned gray bubble
+    let (justify, bg, border_side, rounded, time_align) = if is_me {
+        ("flex justify-end", "bg-blue-900/40 border border-blue-800/50", "border-right", "rounded-tr-sm", "text-right")
+    } else {
+        ("flex justify-start", "bg-gray-800/50 border border-gray-700/50", "border-left", "rounded-tl-sm", "text-left")
+    };
+
     rsx! {
         div {
-            class: "flex justify-end",
+            class: "{justify}",
             div {
-                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/40 border border-blue-800/50 text-xs",
-                style: "border-right: 3px solid {sender_color};",
+                class: "max-w-[85%] px-3 py-2 rounded-2xl {rounded} {bg} text-xs",
+                style: "{border_side}: 3px solid {sender_color};",
                 div {
                     class: "text-[10px] font-medium mb-0.5",
                     style: "color: {sender_color};",
@@ -890,7 +978,7 @@ fn ChatBubbleHuman(
                     {render_content(&entry.content, "User")}
                 }
                 div {
-                    class: "text-right mt-1",
+                    class: "{time_align} mt-1",
                     span { class: "text-gray-500 text-[10px]", "{time_str}" }
                 }
             }

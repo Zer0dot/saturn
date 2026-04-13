@@ -22,7 +22,7 @@ pub fn StatusBar() -> Element {
 
     rsx! {
         div {
-            class: "flex items-center justify-between px-4 py-1.5 bg-gray-900 border-t border-gray-700 text-xs text-gray-400 select-none",
+            class: "flex items-center justify-between px-4 py-1.5 bg-gray-900 border-t border-gray-700 text-xs text-gray-400 select-none relative z-[9999]",
             div {
                 class: "flex items-center gap-2",
                 span { "SSE: {status_text}" }

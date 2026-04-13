@@ -25,7 +25,7 @@ pub fn Toolbar() -> Element {
 
     rsx! {
         div {
-            class: "flex items-center justify-between px-4 py-2 bg-gray-900 border-b border-gray-700 text-sm text-gray-300 select-none",
+            class: "flex items-center justify-between px-4 py-2 bg-gray-900 border-b border-gray-700 text-sm text-gray-300 select-none relative z-[9999]",
             div {
                 class: "flex items-center gap-6",
                 // Sidebar toggle

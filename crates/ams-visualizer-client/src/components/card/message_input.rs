@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::format_file_size;
+use crate::models::PendingSendsState;
 use crate::net::{api, ws};
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
@@ -377,6 +378,8 @@ pub fn MessageInput(agent_id: String) -> Element {
     let files_snapshot = files_ref.clone();
     drop(files_ref);
 
+    let mut pending_sends = use_context::<Signal<PendingSendsState>>();
+
     let mut do_send = move || {
         if !can_send {
             return;
@@ -395,6 +398,10 @@ pub fn MessageInput(agent_id: String) -> Element {
         );
 
         let id = aid.read().clone();
+
+        // Show "Sending..." bubble immediately in chat
+        pending_sends.write().messages.push((id.clone(), payload.clone()));
+
         let priority = is_priority();
         wasm_bindgen_futures::spawn_local(async move {
             if priority {

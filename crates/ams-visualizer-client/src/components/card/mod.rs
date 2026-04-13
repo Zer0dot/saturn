@@ -36,12 +36,12 @@ pub fn AgentCard(agent_id: String) -> Element {
     let persisted_tab = ui.read().card_tabs.get(&agent_id).cloned();
     let initial_tab = match persisted_tab.as_deref() {
         Some("config") => Tab::Config,
-        Some("history") => Tab::History,
+        Some("chat") => Tab::History,
         Some("inbox") => Tab::Inbox,
         _ => {
             // Persist the default tab so it survives remount from ID replacement
             let tab = if is_local { Tab::Config } else { Tab::History };
-            let tab_str = if is_local { "config" } else { "history" };
+            let tab_str = if is_local { "config" } else { "chat" };
             ui.write().card_tabs.insert(agent_id.clone(), tab_str.to_string());
             tab
         }
@@ -137,8 +137,10 @@ pub fn AgentCard(agent_id: String) -> Element {
     let history_active = current_tab == Tab::History;
     let inbox_active = current_tab == Tab::Inbox;
 
-    let tab_class = |active: bool| -> &'static str {
-        if active {
+    let tab_class = |active: bool, disabled: bool| -> &'static str {
+        if disabled {
+            "flex-1 py-1.5 text-xs font-medium text-center text-gray-600 border-b-2 border-transparent cursor-not-allowed"
+        } else if active {
             "flex-1 py-1.5 text-xs font-medium text-center text-white border-b-2 border-blue-500"
         } else {
             "flex-1 py-1.5 text-xs font-medium text-center text-gray-400 hover:text-gray-200 border-b-2 border-transparent cursor-pointer"
@@ -170,7 +172,7 @@ pub fn AgentCard(agent_id: String) -> Element {
                 rsx! { div {
                 class: "flex border-b border-gray-700 shrink-0",
                 button {
-                    class: tab_class(config_active),
+                    class: tab_class(config_active, false),
                     onclick: move |_| {
                         active_tab.set(Tab::Config);
                         ui.write().card_tabs.insert(tab_aid_1.clone(), "config".to_string());
@@ -178,18 +180,24 @@ pub fn AgentCard(agent_id: String) -> Element {
                     "Config"
                 }
                 button {
-                    class: tab_class(history_active),
+                    class: tab_class(history_active, is_local),
+                    disabled: is_local,
                     onclick: move |_| {
-                        active_tab.set(Tab::History);
-                        ui.write().card_tabs.insert(tab_aid_2.clone(), "history".to_string());
+                        if !is_local {
+                            active_tab.set(Tab::History);
+                            ui.write().card_tabs.insert(tab_aid_2.clone(), "chat".to_string());
+                        }
                     },
-                    "History"
+                    "Chat"
                 }
                 button {
-                    class: tab_class(inbox_active),
+                    class: tab_class(inbox_active, is_local),
+                    disabled: is_local,
                     onclick: move |_| {
-                        active_tab.set(Tab::Inbox);
-                        ui.write().card_tabs.insert(tab_aid_3.clone(), "inbox".to_string());
+                        if !is_local {
+                            active_tab.set(Tab::Inbox);
+                            ui.write().card_tabs.insert(tab_aid_3.clone(), "inbox".to_string());
+                        }
                     },
                     "Inbox"
                 }

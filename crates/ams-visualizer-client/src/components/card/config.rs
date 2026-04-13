@@ -4,7 +4,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::models::{AgentStatus, GraphState, UiState};
+use crate::models::{GraphState, UiState};
 use crate::net::api;
 
 const DEBOUNCE_MS: u32 = 1000;
@@ -22,7 +22,7 @@ const MODEL_OPTIONS: &[(&str, &str)] = &[
 #[component]
 pub fn ConfigView(agent_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
-    let mut ui = use_context::<Signal<UiState>>();
+    let ui = use_context::<Signal<UiState>>();
 
     let mut save_version = use_signal(|| 0u32);
     let mut save_status = use_signal(|| "");
@@ -107,12 +107,14 @@ pub fn ConfigView(agent_id: String) -> Element {
         cb.forget();
     });
 
-    // Debounced auto-save (triggered by typing in any field)
+    // Debounced auto-save (triggered by typing in any field).
+    // Disabled for local-* agents — they save explicitly via Enter or Create button.
     {
         let mounted = mounted.clone();
+        let aid_debounce = agent_id.clone();
         use_effect(move || {
             let version = save_version();
-            if version == 0 {
+            if version == 0 || aid_debounce.starts_with("local-") {
                 return;
             }
             let mounted = mounted.clone();
@@ -152,12 +154,11 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (title, addendum, model, is_terminated) = match node {
+    let (title, addendum, model) = match node {
         Some(n) => (
             n.title.clone(),
             n.prompt_addendum.clone().unwrap_or_default(),
             n.model.clone().unwrap_or_default(),
-            matches!(n.status, AgentStatus::Terminated),
         ),
         None => return rsx! {},
     };
@@ -166,7 +167,6 @@ pub fn ConfigView(agent_id: String) -> Element {
     let agent_for_title = agent_id.clone();
     let agent_for_addendum = agent_id.clone();
     let agent_for_model = agent_id.clone();
-    let agent_for_delete = agent_id.clone();
 
     let status = save_status();
 
@@ -289,64 +289,28 @@ pub fn ConfigView(agent_id: String) -> Element {
 
             // Actions row
             div {
-                class: "flex items-center justify-between pt-2",
+                class: "flex items-center justify-end pt-2",
 
-                // Delete button with inline confirm
-                if !is_terminated {
-                    if confirming_delete() {
-                        div {
-                            class: "flex items-center gap-1",
-                            span { class: "text-xs text-red-400", "Delete?" }
-                            button {
-                                class: "text-xs px-2 py-1 bg-red-600 hover:bg-red-500 text-white rounded transition-colors",
-                                onclick: move |_| {
-                                    let id = agent_for_delete.clone();
-                                    let is_local = id.starts_with("local-");
-                                    if is_local {
-                                        remove_node(&mut graph, &mut ui, &id);
-                                    } else {
-                                        wasm_bindgen_futures::spawn_local(async move {
-                                            match api::terminate_agent(&id).await {
-                                                Ok(()) => {
-                                                    remove_node(&mut graph, &mut ui, &id);
-                                                }
-                                                Err(e) => {
-                                                    web_sys::console::warn_1(
-                                                        &format!("[terminate_agent] {e}").into(),
-                                                    );
-                                                }
-                                            }
-                                        });
-                                    }
-                                    confirming_delete.set(false);
-                                },
-                                "Confirm"
-                            }
-                            button {
-                                class: "text-xs px-2 py-1 bg-gray-600 hover:bg-gray-500 text-white rounded transition-colors",
-                                onclick: move |_| confirming_delete.set(false),
-                                "Cancel"
-                            }
-                        }
+                {
+                    let (label, btn_class) = if status == "Saving..." {
+                        ("Saving...", "text-xs px-3 py-1 bg-gray-600 text-gray-300 rounded cursor-wait")
+                    } else if status == "Saved" {
+                        ("Saved!", "text-xs px-3 py-1 bg-green-700 text-white rounded")
                     } else {
+                        ("Save", "text-xs px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded transition-colors cursor-pointer")
+                    };
+                    let is_saving = status == "Saving...";
+                    rsx! {
                         button {
-                            class: "text-xs px-2 py-1 bg-gray-700 hover:bg-red-700 text-gray-400 \
-                                    hover:text-white rounded transition-colors",
-                            onclick: move |_| confirming_delete.set(true),
-                            "Delete"
+                            class: "{btn_class}",
+                            disabled: is_saving,
+                            onclick: move |_| {
+                                if !is_saving {
+                                    save_now_counter.set(save_now_counter() + 1);
+                                }
+                            },
+                            "{label}"
                         }
-                    }
-                }
-
-                // Save status indicator
-                if !status.is_empty() {
-                    span {
-                        class: if status == "Saving..." {
-                            "text-xs text-gray-400"
-                        } else {
-                            "text-xs text-green-400"
-                        },
-                        "{status}"
                     }
                 }
             }
@@ -413,28 +377,6 @@ async fn perform_save(
             error_msg.set(Some(e));
             save_status.set("");
         }
-    }
-}
-
-/// Remove a node from the graph and clean up all references.
-fn remove_node(
-    graph: &mut Signal<GraphState>,
-    ui: &mut Signal<UiState>,
-    node_id: &str,
-) {
-    let mut g = graph.write();
-    g.nodes.remove(node_id);
-    g.connections.retain(|c| c.from_node != node_id && c.to_node != node_id);
-    drop(g);
-
-    let mut ui_w = ui.write();
-    ui_w.pinned_cards.remove(node_id);
-    ui_w.card_positions.remove(node_id);
-    ui_w.card_sizes.remove(node_id);
-    ui_w.card_tabs.remove(node_id);
-    ui_w.card_z_indices.remove(node_id);
-    if ui_w.selected_node.as_deref() == Some(node_id) {
-        ui_w.selected_node = None;
     }
 }
 
