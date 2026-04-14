@@ -214,7 +214,9 @@ fn handle_message(
                     if let Some(node) = g.nodes.get_mut(&pos.node_id) {
                         node.x = pos.x;
                         node.y = pos.y;
-                        node.pinned = true;
+                        // Don't pin — saved positions are already at equilibrium.
+                        // Pinning here makes the graph unresponsive to physics on
+                        // refresh. Only active drags (local or remote) should pin.
                     } else if let Some(effect) = g.effects.get_mut(&pos.node_id) {
                         effect.x = pos.x;
                         effect.y = pos.y;

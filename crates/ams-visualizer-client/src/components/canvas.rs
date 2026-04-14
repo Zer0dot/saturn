@@ -267,7 +267,9 @@ pub fn Canvas() -> Element {
                     if let Some(node) = graph_w.nodes.get_mut(&node_id) {
                         node.vx = 0.0;
                         node.vy = 0.0;
-                        node.pinned = true;
+                        // Unpin so the node participates in physics after release.
+                        // Position is persisted to viz-server regardless.
+                        node.pinned = false;
                     }
                     // Send position to viz-server for persistence + broadcast
                     let (x, y) = graph_w.nodes.get(&node_id)
@@ -283,6 +285,8 @@ pub fn Canvas() -> Element {
                             y,
                         },
                     );
+                    // Wake the sim so link/repulsion forces settle after the drag
+                    sim.write().running = true;
                 } else {
                     let down_x = ui_w.mouse_down_x;
                     let down_y = ui_w.mouse_down_y;
