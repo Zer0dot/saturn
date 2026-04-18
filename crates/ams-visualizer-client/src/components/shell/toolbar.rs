@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
-use crate::models::{AskUserState, CurrentUserState, GraphState, UiState, WorkstreamState};
-use super::settings_modal::SettingsModal;
+use crate::models::{AskUserState, CurrentUserState, GithubAuthState, GraphState, UiState, WorkstreamState};
+use super::settings_modal::{GithubLogo, SettingsModal};
 
 #[component]
 pub fn Toolbar() -> Element {
@@ -11,6 +11,7 @@ pub fn Toolbar() -> Element {
     let current_user = use_context::<Signal<CurrentUserState>>();
 
     let ask_user = use_context::<Signal<AskUserState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
 
     let mut show_settings = use_signal(|| false);
 
@@ -62,9 +63,10 @@ pub fn Toolbar() -> Element {
             div {
                 class: "flex items-center gap-4 text-xs text-gray-500",
                 span { "N: nodes" }
+                span { "M: chat" }
                 span { "D: dev panel" }
                 span { "F: fit view" }
-                span { "Esc: close card" }
+                span { "Ctrl+E: search" }
                 // Files panel toggle
                 button {
                     class: "text-gray-400 hover:text-white p-1 rounded transition-colors",
@@ -113,6 +115,39 @@ pub fn Toolbar() -> Element {
                                     class: "absolute -top-1 -right-1 bg-purple-600 text-white text-[9px] font-bold rounded-full w-4 h-4 flex items-center justify-center",
                                     "{q_count}"
                                 }
+                            }
+                        }
+                    }
+                }
+                // GitHub connection indicator — visible when server is
+                // configured; filled when connected, outlined when not. Click
+                // opens settings modal where the user can connect/disconnect.
+                {
+                    let gh = github_auth.read().clone();
+                    let (visible, connected, tooltip) = match gh {
+                        GithubAuthState::Connected { ref login, .. } => {
+                            (true, true, format!("GitHub: @{login}"))
+                        }
+                        GithubAuthState::Disconnected => (
+                            true,
+                            false,
+                            "GitHub not connected — click to connect".to_string(),
+                        ),
+                        GithubAuthState::NotConfigured | GithubAuthState::Unknown => {
+                            (false, false, String::new())
+                        }
+                    };
+                    rsx! {
+                        if visible {
+                            button {
+                                class: if connected {
+                                    "text-white hover:text-gray-200 p-1 rounded transition-colors"
+                                } else {
+                                    "text-gray-500 hover:text-gray-300 p-1 rounded transition-colors"
+                                },
+                                title: "{tooltip}",
+                                onclick: move |_| show_settings.set(true),
+                                GithubLogo { size: 16 }
                             }
                         }
                     }

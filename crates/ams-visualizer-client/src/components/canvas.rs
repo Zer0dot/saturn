@@ -288,17 +288,8 @@ pub fn Canvas() -> Element {
                     // Wake the sim so link/repulsion forces settle after the drag
                     sim.write().running = true;
                 } else {
-                    let down_x = ui_w.mouse_down_x;
-                    let down_y = ui_w.mouse_down_y;
                     ui_w.panning = false;
                     drop(ui_w);
-                    // Close card if this was a clean click on empty space (not a pan)
-                    let coords = evt.page_coordinates();
-                    let dx = coords.x - down_x;
-                    let dy = coords.y - down_y;
-                    if (dx * dx + dy * dy).sqrt() < 5.0 {
-                        ui.write().selected_node = None;
-                    }
                 }
             },
 

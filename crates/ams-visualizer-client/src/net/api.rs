@@ -2,7 +2,10 @@ use gloo_net::http::RequestBuilder;
 use serde::Deserialize;
 use web_sys::RequestCredentials;
 
-use crate::models::{AgentNode, AgentStatus, GraphEdgeData, HistoryEntry, InboxMessage, User, WorkstreamData};
+use crate::models::{
+    AgentNode, AgentStatus, GithubAuthState, GithubConnectedBy, GraphEdgeData, HistoryEntry,
+    InboxMessage, User, WorkstreamData,
+};
 
 pub const BASE_URL: &str = "/api/v1";
 
@@ -690,4 +693,78 @@ pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
     resp.json::<Vec<PendingCallback>>()
         .await
         .map_err(|e| format!("fetch_pending_callbacks parse failed: {e}"))
+}
+
+// ============================================================================
+// GitHub OAuth endpoints — see docs/api/http.md → GitHub Auth
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct GithubStatusResponse {
+    configured: bool,
+    connected: bool,
+    github_login: Option<String>,
+    github_name: Option<String>,
+    scopes: Option<String>,
+    connected_by: Option<GithubConnectedByResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubConnectedByResponse {
+    id: String,
+    display_name: String,
+}
+
+/// `GET /auth/github/status` — current GitHub connection state. Never returns
+/// the access token. Translates HTTP 503 (`github_not_configured`) into
+/// `GithubAuthState::NotConfigured`.
+pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
+    let resp = get(&format!("{BASE_URL}/auth/github/status"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_github_status request failed: {e}"))?;
+
+    if resp.status() == 503 {
+        return Ok(GithubAuthState::NotConfigured);
+    }
+    if !resp.ok() {
+        return Err(format!("fetch_github_status returned status {}", resp.status()));
+    }
+
+    let body: GithubStatusResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("fetch_github_status parse failed: {e}"))?;
+
+    if !body.configured {
+        return Ok(GithubAuthState::NotConfigured);
+    }
+    if !body.connected {
+        return Ok(GithubAuthState::Disconnected);
+    }
+    Ok(GithubAuthState::Connected {
+        login: body.github_login.unwrap_or_default(),
+        name: body.github_name,
+        scopes: body.scopes.unwrap_or_default(),
+        connected_by: body.connected_by.map(|cb| GithubConnectedBy {
+            id: cb.id,
+            display_name: cb.display_name,
+        }),
+    })
+}
+
+/// `POST /auth/github/disconnect` — clears the GitHub connection. Idempotent.
+pub async fn post_github_disconnect() -> Result<(), String> {
+    let resp = post(&format!("{BASE_URL}/auth/github/disconnect"))
+        .send()
+        .await
+        .map_err(|e| format!("post_github_disconnect request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!(
+            "post_github_disconnect returned status {}",
+            resp.status()
+        ));
+    }
+    Ok(())
 }

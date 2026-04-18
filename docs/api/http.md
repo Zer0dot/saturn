@@ -62,6 +62,160 @@ Returns all users that have ever logged in to this AMS instance, ordered by `cre
 
 ---
 
+## GitHub OAuth
+
+Connects a single GitHub account to this AMS canvas. All agents share the connection — their `gh` CLI calls and `git push`/`git clone` operations authenticate as the connected account.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /auth/github/start | Initiate OAuth redirect to GitHub |
+| GET | /auth/github/callback | OAuth callback (handled by AMS; do not call from client code) |
+| GET | /auth/github/status | Current connection state (never returns the token) |
+| POST | /auth/github/disconnect | Clear the connection |
+
+### Client flow
+
+```
+┌─────────────┐      1. window.location = '/api/v1/auth/github/start'
+│ Visualizer  │ ─────────────────────────────────────────────────────▶ AMS
+└─────────────┘
+                                                        2. Set state cookie
+                                                        3. 303 → github.com/login/oauth/authorize?...
+
+┌────────────┐      4. User authorizes
+│ github.com │
+└────────────┘      5. 302 → {callback_url}?code=&state=
+
+                    6. AMS verifies state, exchanges code, fetches /user, saves connection
+                    7. 303 → {post_auth_redirect}?github_auth=success
+                       (on failure: ?github_auth=error&code=<code>)
+
+┌─────────────┐     8. Visualizer reads query params, shows toast, reloads state
+│ Visualizer  │ ◀──────────────────────────────────────────────────── AMS
+│             │     9. GET /auth/github/status → { connected: true, ... }
+└─────────────┘     10. SSE: github.connected event fires for all canvas subscribers
+```
+
+The **callback** endpoint is invoked only by GitHub's redirect. The visualizer must never call it directly.
+
+### GET /auth/github/start
+
+**This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's authorize page can redirect back to the callback on AMS's origin with cookies intact.
+
+**In the visualizer:**
+```ts
+// Correct
+<a href="/api/v1/auth/github/start">Connect GitHub</a>
+// or
+window.location.href = '/api/v1/auth/github/start';
+
+// Incorrect — the redirect chain breaks cookie delivery
+fetch('/api/v1/auth/github/start', { credentials: 'include' });
+```
+
+**Behavior:**
+1. Sets a signed HTTP-only `ams_github_oauth_state` cookie (short-lived, session-scoped) containing a random CSRF state value.
+2. Returns a 303 redirect to `https://github.com/login/oauth/authorize` with `client_id`, `redirect_uri` (the configured `callback_url`), `scope`, and `state` query params.
+
+**Response:** `303 See Other` with `Location: https://github.com/login/oauth/authorize?...` and `Set-Cookie: ams_github_oauth_state=...`
+
+**Status:** 303, 401 (`unauthorized`), 503 (`github_not_configured` — server has no GitHub OAuth credentials), 500
+
+---
+
+### GET /auth/github/callback
+
+**Handled by AMS; do not call from client code.** GitHub redirects the user here after authorization.
+
+Query params: `code` + `state` on success, or `error` + `error_description` on denial.
+
+**Behavior on success:**
+1. Verifies the `state` query param matches the signed cookie value (CSRF protection).
+2. POSTs `code` + `client_secret` to GitHub's token endpoint.
+3. GETs `/user` on GitHub's API with the returned token.
+4. Upserts the singleton `github_connection` row (overwrites any previous connection).
+5. Emits `github.connected` SSE event to all canvas subscribers.
+6. Clears the state cookie (single-use).
+7. Returns a 303 redirect to `{post_auth_redirect}?github_auth=success`.
+
+**Behavior on failure:** always a 303 redirect to `{post_auth_redirect}?github_auth=error&code=<error_code>` (so the user lands on the visualizer and the UI can show a toast — never on a raw JSON error page). The state cookie is cleared. Possible `code` values:
+
+| `code` | Meaning |
+|---|---|
+| `oauth_denied` | User clicked "Cancel" on GitHub's consent screen |
+| `missing_code` | GitHub didn't include `code` in the redirect (malformed request) |
+| `missing_state` | GitHub didn't include `state` (malformed request) |
+| `invalid_state` | State cookie missing/expired, OR state cookie doesn't match query param (CSRF signal) |
+| `oauth_exchange_failed` | GitHub's token endpoint returned non-2xx or malformed JSON |
+| `github_user_fetch_failed` | `GET /user` on GitHub returned non-2xx or malformed JSON |
+| `db_error` | Failed to save the connection row |
+
+The only case that returns JSON (not a redirect) is `github_not_configured` — when the server has no OAuth credentials, there is no `post_auth_redirect` URL to redirect to. Properly-configured deployments will never hit that.
+
+**Status:** 303 (success OR error — check query params on the `post_auth_redirect` URL), 401 (`unauthorized` — no session cookie), 503 (`github_not_configured`)
+
+---
+
+### GET /auth/github/status
+
+Returns the current connection state. Safe to poll on bootstrap; the response never carries the access token.
+
+**Response when not connected (200):**
+```json
+{ "configured": true, "connected": false }
+```
+
+**Response when the server has no OAuth credentials (200):**
+```json
+{ "configured": false, "connected": false }
+```
+
+**Response when connected (200):**
+```json
+{
+  "configured": true,
+  "connected": true,
+  "github_login": "octocat",
+  "github_name": "Mona Lisa Octocat",
+  "scopes": "repo,read:user,user:email,workflow",
+  "connected_by": {
+    "id": "user-uuid",
+    "display_name": "alice"
+  }
+}
+```
+
+- `configured`: `true` when the server has `client_id` + `client_secret` + `callback_url` + `post_auth_redirect` all set. When `false`, the Connect/Disconnect actions will not work; the UI should hide them.
+- `github_login`: the GitHub account's login handle (`@octocat`)
+- `github_name`: the GitHub profile's display name. May be absent if the user hasn't set one on GitHub (omitted from the JSON, not `null`).
+- `scopes`: space- or comma-separated scope string as GitHub returned it
+- `connected_by`: the AMS user who performed the OAuth flow. May be absent if the referenced user was deleted.
+- **Never contains** `access_token` or any credential material
+
+**Live updates:** the visualizer should also subscribe to `github.connected` and `github.disconnected` SSE events — another user on the same canvas can change the connection state at any time, and the UI needs to reflect that without a refresh.
+
+**Status:** 200, 401 (`unauthorized`), 500
+
+---
+
+### POST /auth/github/disconnect
+
+Clears the current GitHub connection. Idempotent — succeeds even if no connection exists.
+
+**Effect:**
+- Deletes the `github_connection` row.
+- Emits `github.disconnected` SSE event to all canvas subscribers.
+- Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured the token will complete with it — AMS does not interrupt running commands.
+
+**Response (200):**
+```json
+{ "ok": true }
+```
+
+**Status:** 200, 401 (`unauthorized`), 500
+
+---
+
 ## Agents
 
 | Method | Path | Description |

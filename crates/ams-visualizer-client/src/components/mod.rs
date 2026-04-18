@@ -1,3 +1,5 @@
+pub mod agent_launcher;
+pub mod agent_panel;
 pub mod canvas;
 pub mod card;
 pub mod files_panel;

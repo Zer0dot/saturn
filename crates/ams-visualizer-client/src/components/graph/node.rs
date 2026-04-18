@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
-use crate::helpers::color::{node_fill, node_stroke, workstream_color};
-use crate::models::{AgentStatus, AskUserState, Connection, GraphState, NodeCategory, PresenceState, UiState};
+use crate::helpers::color::{node_fill, node_stroke, user_color, workstream_color};
+use crate::models::{AgentStatus, AskUserState, Connection, CurrentUserState, GraphState, NodeCategory, PresenceState, UiState};
 
 pub const NODE_RADIUS: f64 = 20.0;
 
@@ -22,6 +22,7 @@ pub fn NodeCircle(
     let mut graph = use_context::<Signal<GraphState>>();
     let ask_user = use_context::<Signal<AskUserState>>();
     let presence = use_context::<Signal<PresenceState>>();
+    let current_user = use_context::<Signal<CurrentUserState>>();
     let has_pending_question = ask_user.read().pending.iter().any(|q| q.agent_id == id);
 
     // Check if any remote user has this agent focused
@@ -31,6 +32,17 @@ pub fn NodeCircle(
         .values()
         .find(|c| c.focused_agent.as_deref() == Some(id.as_str()))
         .map(|c| c.color.clone());
+
+    // Local selection ring — current user's own selection, in their color
+    let local_selection_color = if selected {
+        current_user
+            .read()
+            .user
+            .as_ref()
+            .map(|u| user_color(&u.id).to_string())
+    } else {
+        None
+    };
 
     let fill = node_fill(&status);
     let stroke = if let Some(ref ws) = workstream {
@@ -100,8 +112,29 @@ pub fn NodeCircle(
                 }
             }
 
+            // Local selection ring — shows in current user's color when they
+            // have this agent selected. Higher opacity than remote focus so
+            // the user's own selection feels prominent.
+            {
+                let (sel_stroke, sel_opacity) = match &local_selection_color {
+                    Some(color) => (color.as_str(), "0.9"),
+                    None => ("none", "0"),
+                };
+                rsx! {
+                    circle {
+                        cx: "0",
+                        cy: "0",
+                        r: "{NODE_RADIUS + 7.0}",
+                        fill: "none",
+                        stroke: "{sel_stroke}",
+                        stroke_width: "2.5",
+                        opacity: "{sel_opacity}",
+                    }
+                }
+            }
+
             // Remote user focus ring — shows when another user has this agent selected.
-            // Slightly larger than the status ring so both can coexist visually.
+            // Slightly larger than the local selection ring so both can coexist.
             {
                 let (focus_stroke, focus_opacity) = match &remote_focus {
                     Some(color) => (color.as_str(), "0.4"),
@@ -111,7 +144,7 @@ pub fn NodeCircle(
                     circle {
                         cx: "0",
                         cy: "0",
-                        r: "{NODE_RADIUS + 7.0}",
+                        r: "{NODE_RADIUS + 10.0}",
                         fill: "none",
                         stroke: "{focus_stroke}",
                         stroke_width: "2",
@@ -138,13 +171,8 @@ pub fn NodeCircle(
                     drop(ui_r);
                     if dist < 5.0 {
                         let mut ui_w = ui.write();
-                        if ui_w.pinned_cards.contains(&node_id_click) {
-                            // Already pinned and visible — no-op
-                        } else if ui_w.selected_node.as_deref() == Some(node_id_click.as_str()) {
-                            ui_w.selected_node = None;
-                        } else {
-                            ui_w.selected_node = Some(node_id_click.clone());
-                        }
+                        ui_w.selected_node = Some(node_id_click.clone());
+                        ui_w.agent_panel_open = true;
                     }
                 },
                 onmousedown: move |evt| {

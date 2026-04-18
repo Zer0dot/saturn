@@ -70,6 +70,9 @@ All error responses use this shape:
 | `tool_name_collision` | Effect tool name collides with a built-in tool or an existing effect on the agent (400) |
 | `missing_tool_name` | Effect config missing required `tool_name` field (400) |
 | `invalid_tool_name` | Effect `tool_name` contains invalid characters — must be alphanumeric, underscores, hyphens only, max 64 chars (400) |
+| `github_not_configured` | Server has no GitHub OAuth credentials (missing `client_id`/`client_secret`/`callback_url`/`post_auth_redirect`) (503) |
+
+**GitHub OAuth callback failures** (`invalid_state`, `missing_code`, `missing_state`, `oauth_denied`, `oauth_exchange_failed`, `github_user_fetch_failed`, `db_error`) are **not** returned as HTTP error responses. They arrive as `?github_auth=error&code=<code>` query parameters on the redirect back to `post_auth_redirect`. See [http.md → GET /auth/github/callback](http.md#get-authgithubcallback) for the full code list.
 
 ## User
 
@@ -218,6 +221,34 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 ```
 
 A connection granting an agent access to an effect node's tool. When connected, the effect's tool definition is injected into the agent's tool set at the start of each turn. Disconnecting removes the tool on the next turn.
+
+## GithubConnectionStatus
+
+The response shape of `GET /auth/github/status`.
+
+```json
+{
+  "configured": "bool",
+  "connected": "bool",
+  "github_login": "string | absent",
+  "github_name": "string | absent",
+  "scopes": "string | absent",
+  "connected_by": {
+    "id": "string (UUID)",
+    "display_name": "string"
+  }
+}
+```
+
+- `configured`: `true` when the server has full GitHub OAuth credentials (`client_id`, `client_secret`, `callback_url`, `post_auth_redirect` all set). When `false`, Connect / Disconnect won't work — the UI should hide them. Clients can rely on a single `/status` call to decide what to render.
+- `connected`: `true` when a GitHub account is currently linked.
+- `github_login`: the GitHub account's login handle (e.g. `"octocat"`). Never prefixed with `@`. Present iff `connected: true`.
+- `github_name`: GitHub profile display name. **Omitted (not `null`)** when the connected account has not set a name. Clients should use `github_login` as the fallback display.
+- `scopes`: the scope string GitHub returned after authorization (space- or comma-separated, per GitHub's own formatting). Present iff `connected: true`.
+- `connected_by`: the AMS user who performed the OAuth flow. **Omitted** if that user no longer exists (was deleted) — this can happen on long-lived canvases.
+- **Never contains** `access_token` or any credential material. The token is exposed to agents only via the bash tool's environment (`GH_TOKEN`).
+
+Agents receive live GitHub identity via their system prompt — the visualizer does not need to forward status to the AMS runtime. For real-time UI updates, subscribe to `github.connected` / `github.disconnected` SSE events (see [sse.md](sse.md)).
 
 ## Enums
 

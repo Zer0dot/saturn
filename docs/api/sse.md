@@ -52,6 +52,8 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `effect.deleted` | id | Effect node removed |
 | `agent.effect_connected` | agent_id, effect_node_id | Agent connected to effect (tool injected) |
 | `agent.effect_disconnected` | agent_id, effect_node_id | Agent disconnected from effect (tool removed) |
+| `github.connected` | github_login, by_user_id | A user completed GitHub OAuth; token now available to agents |
+| `github.disconnected` | by_user_id | A user cleared the GitHub connection |
 
 ## Event Details
 
@@ -342,6 +344,35 @@ The effect's tool will be available to the agent starting on its next turn.
 
 The effect's tool will be removed from the agent's tool set on the next turn.
 
+### github.connected
+
+```json
+{
+  "type": "github_connected",
+  "github_login": "octocat",
+  "by_user_id": "user-uuid"
+}
+```
+
+Emitted after a successful `GET /auth/github/callback`. Fires once, for all canvas subscribers — any logged-in user watching the SSE stream sees it. The visualizer should:
+
+1. Refresh GitHub status (`GET /auth/github/status`) to get the full profile info (name, scopes, connected_by)
+2. Show a toast to the connecting user ("GitHub connected as @octocat") and a subtler one to others ("Alice connected GitHub as @octocat")
+3. Flip any "Connect GitHub" buttons to "Disconnect" / show the connected account
+
+Agents pick up the new token on their next bash-tool invocation — this event is purely for UI purposes on the visualizer side.
+
+### github.disconnected
+
+```json
+{
+  "type": "github_disconnected",
+  "by_user_id": "user-uuid"
+}
+```
+
+Emitted after a successful `POST /auth/github/disconnect`. Visualizer should flip UI back to disconnected state. Already-running bash commands that captured `GH_TOKEN` complete normally — AMS does not interrupt them.
+
 ## Event Lifecycles
 
 ### Agent lifecycle
@@ -432,4 +463,15 @@ message.sent {sender: {kind: "user", id: "..."}, msg_type: "callback_response"}
 agent.compaction_started {token_count: 185000}
 agent.compaction_completed {summary_len: 2400}
 agent.history_updated (compacted summary entry)
+```
+
+### GitHub OAuth
+
+```
+  -- User clicks "Connect GitHub" → full-page navigation to /auth/github/start
+  -- GitHub redirects back to /auth/github/callback, AMS finishes the flow
+github.connected {github_login: "octocat", by_user_id: "alice-uuid"}
+  -- All subscribers refresh status + update UI --
+  -- Later, someone clicks Disconnect
+github.disconnected {by_user_id: "alice-uuid"}
 ```

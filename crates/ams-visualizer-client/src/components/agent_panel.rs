@@ -1,0 +1,331 @@
+//! Right sidebar panel for the selected agent's chat, config, and inbox.
+//! Replaces floating AgentCard overlays with a fixed sidebar.
+
+use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::models::{GraphState, InboxMessage, InboxStreamState, PresenceState, UiState};
+use crate::net::api;
+use crate::components::card::header::CardHeader;
+use crate::components::card::config::ConfigView;
+use crate::components::card::history::HistoryView;
+use crate::components::card::message_input::MessageInput;
+use crate::components::card::message_list::MessageList;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab { Config, History, Inbox }
+
+#[component]
+pub fn AgentPanel(agent_id: String) -> Element {
+    let graph = use_context::<Signal<GraphState>>();
+
+    let node = match graph.read().nodes.get(&agent_id).cloned() {
+        Some(n) => n,
+        None => return rsx! {},
+    };
+
+    let mut ui = use_context::<Signal<UiState>>();
+
+    let is_local = agent_id.starts_with("local-");
+    let persisted_tab = ui.read().card_tabs.get(&agent_id).cloned();
+    let initial_tab = match persisted_tab.as_deref() {
+        Some("config") => Tab::Config,
+        Some("chat") => Tab::History,
+        Some("inbox") => Tab::Inbox,
+        _ => {
+            let tab = if is_local { Tab::Config } else { Tab::History };
+            let tab_str = if is_local { "config" } else { "chat" };
+            ui.write().card_tabs.insert(agent_id.clone(), tab_str.to_string());
+            tab
+        }
+    };
+    let mut active_tab = use_signal(move || initial_tab);
+
+    let mut current_agent = use_signal(String::new);
+    let mut inbox_messages = use_signal(Vec::<InboxMessage>::new);
+    let mut inbox_loaded = use_signal(|| false);
+    let mut inbox_stream = use_context::<Signal<InboxStreamState>>();
+
+    if *current_agent.read() != agent_id {
+        current_agent.set(agent_id.clone());
+        inbox_messages.set(Vec::new());
+        inbox_loaded.set(false);
+    }
+
+    // Initial inbox fetch
+    let _inbox_fetch = use_resource(move || {
+        let id = current_agent.read().clone();
+        async move {
+            if id.is_empty() || inbox_loaded() {
+                return;
+            }
+            match api::fetch_inbox(&id).await {
+                Ok(mut msgs) => {
+                    msgs.reverse();
+                    inbox_messages.set(msgs);
+                    inbox_loaded.set(true);
+                }
+                Err(e) => {
+                    web_sys::console::warn_1(&format!("fetch_inbox failed: {e}").into());
+                }
+            }
+        }
+    });
+
+    // Drain SSE inbox buffer
+    let aid_inbox = agent_id.clone();
+    use_effect(move || {
+        let buf_new = inbox_stream.read().new_messages.clone();
+        let buf_proc = inbox_stream.read().processed_ids.clone();
+        if (buf_new.is_empty() && buf_proc.is_empty()) || !inbox_loaded() {
+            return;
+        }
+
+        let current = inbox_messages.read().clone();
+        let new_msgs: Vec<InboxMessage> = buf_new
+            .iter()
+            .filter(|(to, msg)| to == &aid_inbox && !current.iter().any(|m| m.id == msg.id))
+            .map(|(_, msg)| msg.clone())
+            .collect();
+
+        if buf_new.iter().any(|(to, _)| to == &aid_inbox) {
+            inbox_stream.write().new_messages.retain(|(to, _)| to != &aid_inbox);
+        }
+
+        if !new_msgs.is_empty() {
+            let mut msgs = inbox_messages.write();
+            for msg in new_msgs {
+                msgs.insert(0, msg);
+            }
+        }
+
+        let proc_ids: Vec<String> = buf_proc
+            .iter()
+            .filter(|(agent, _)| agent == &aid_inbox)
+            .map(|(_, id)| id.clone())
+            .collect();
+
+        if buf_proc.iter().any(|(agent, _)| agent == &aid_inbox) {
+            inbox_stream.write().processed_ids.retain(|(agent, _)| agent != &aid_inbox);
+        }
+
+        if !proc_ids.is_empty() {
+            let mut msgs = inbox_messages.write();
+            for msg in msgs.iter_mut() {
+                if proc_ids.contains(&msg.id) {
+                    msg.processed = true;
+                }
+            }
+        }
+    });
+
+    let messages: Vec<InboxMessage> = inbox_messages.read().clone();
+    let status = node.status.clone();
+
+    let current_tab = active_tab();
+    let config_active = current_tab == Tab::Config;
+    let history_active = current_tab == Tab::History;
+    let inbox_active = current_tab == Tab::Inbox;
+
+    let tab_class = |active: bool, disabled: bool| -> &'static str {
+        if disabled {
+            "flex-1 py-1.5 text-xs font-medium text-center text-gray-600 border-b-2 border-transparent cursor-not-allowed"
+        } else if active {
+            "flex-1 py-1.5 text-xs font-medium text-center text-white border-b-2 border-blue-500"
+        } else {
+            "flex-1 py-1.5 text-xs font-medium text-center text-gray-400 hover:text-gray-200 border-b-2 border-transparent cursor-pointer"
+        }
+    };
+
+    // Panel width — default to 1/3 of viewport, persisted across agent switches
+    let default_w = web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1200.0)
+        / 3.0;
+    let mut panel_width = use_signal(move || {
+        ui.read().agent_panel_width.unwrap_or(default_w)
+    });
+    let mut resizing = use_signal(|| false);
+    let mut resize_start_x = use_signal(|| 0.0f64);
+    let mut resize_start_w = use_signal(|| 0.0f64);
+
+    // Window-level mousemove/mouseup for resize drag
+    let handles: std::rc::Rc<std::cell::RefCell<Vec<crate::helpers::dom::ListenerHandle>>> =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+    {
+        let handles = handles.clone();
+        use_effect(move || {
+            handles.borrow_mut().clear();
+            let window = web_sys::window().unwrap();
+            let target: &web_sys::EventTarget = window.unchecked_ref();
+            let mut h = handles.borrow_mut();
+
+            h.push(crate::helpers::dom::add_listener(target, "mousemove", move |evt| {
+                if !resizing() { return; }
+                let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
+                let dx = resize_start_x() - mouse_evt.client_x() as f64;
+                let max_w = web_sys::window()
+                    .and_then(|w| w.inner_width().ok())
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1600.0) * 0.8;
+                let new_w = (resize_start_w() + dx).clamp(300.0, max_w);
+                panel_width.set(new_w);
+            }));
+
+            h.push(crate::helpers::dom::add_listener(target, "mouseup", move |_| {
+                if resizing() {
+                    resizing.set(false);
+                    // Persist width
+                    ui.write().agent_panel_width = Some(panel_width());
+                }
+            }));
+        });
+    }
+    {
+        let handles = handles.clone();
+        use_drop(move || { handles.borrow_mut().clear(); });
+    }
+
+    let w = panel_width();
+    let resize_class = if resizing() { "select-none" } else { "" };
+
+    rsx! {
+        div {
+            class: "flex-shrink-0 bg-gray-900 border-l border-gray-700 flex flex-row h-full {resize_class}",
+            style: "width: {w}px;",
+
+            // Resize handle (left edge of panel)
+            div {
+                class: "w-1 cursor-col-resize hover:bg-blue-500/30 active:bg-blue-500/50 flex-shrink-0",
+                onmousedown: move |evt| {
+                    evt.stop_propagation();
+                    resizing.set(true);
+                    resize_start_x.set(evt.page_coordinates().x);
+                    resize_start_w.set(panel_width());
+                },
+            }
+
+            // Panel content
+            div {
+                class: "flex-1 flex flex-col min-w-0",
+
+            // Header
+            CardHeader {
+                title: node.title.clone(),
+                role: node.role.clone().unwrap_or_default(),
+                status: status,
+                workstream: node.workstream.clone(),
+                agent_id: agent_id.clone(),
+                compacting: node.compacting,
+                interrupted: node.interrupted,
+            }
+
+            // Tab bar
+            {
+                let tab_aid_1 = agent_id.clone();
+                let tab_aid_2 = agent_id.clone();
+                let tab_aid_3 = agent_id.clone();
+                rsx! { div {
+                    class: "flex border-b border-gray-700 shrink-0",
+                    button {
+                        class: tab_class(config_active, false),
+                        onclick: move |_| {
+                            active_tab.set(Tab::Config);
+                            ui.write().card_tabs.insert(tab_aid_1.clone(), "config".to_string());
+                        },
+                        "Config"
+                    }
+                    button {
+                        class: tab_class(history_active, is_local),
+                        disabled: is_local,
+                        onclick: move |_| {
+                            if !is_local {
+                                active_tab.set(Tab::History);
+                                ui.write().card_tabs.insert(tab_aid_2.clone(), "chat".to_string());
+                            }
+                        },
+                        "Chat"
+                    }
+                    button {
+                        class: tab_class(inbox_active, is_local),
+                        disabled: is_local,
+                        onclick: move |_| {
+                            if !is_local {
+                                active_tab.set(Tab::Inbox);
+                                ui.write().card_tabs.insert(tab_aid_3.clone(), "inbox".to_string());
+                            }
+                        },
+                        "Inbox"
+                    }
+                } }
+            }
+
+            // Tab content
+            div {
+                class: "flex-1 overflow-hidden",
+                if config_active {
+                    ConfigView { agent_id: agent_id.clone() }
+                }
+                if history_active {
+                    HistoryView { agent_id: agent_id.clone() }
+                }
+                if inbox_active {
+                    MessageList { messages: messages, agent_id: agent_id.clone() }
+                }
+            }
+
+            // Typing indicator + message input — kept mounted across tab
+            // switches so drafts survive. `contents` makes this wrapper
+            // layout-transparent.
+            div {
+                class: if config_active { "hidden" } else { "contents" },
+                TypingIndicator { agent_id: agent_id.clone() }
+                MessageInput { agent_id: agent_id.clone() }
+            }
+            } // close panel content div
+        }
+    }
+}
+
+/// Shows "Alice is typing…" when remote users are typing in this agent's chatbox.
+#[component]
+fn TypingIndicator(agent_id: String) -> Element {
+    let presence = use_context::<Signal<PresenceState>>();
+    let now = js_sys::Date::now();
+
+    let p = presence.read();
+    let typers: Vec<_> = p
+        .typing
+        .get(&agent_id)
+        .map(|users| {
+            users
+                .values()
+                .filter(|info| info.expires_at > now)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    drop(p);
+
+    if typers.is_empty() {
+        return rsx! {};
+    }
+
+    let label = if typers.len() == 1 {
+        format!("{} is typing", typers[0].display_name)
+    } else {
+        let names: Vec<_> = typers.iter().map(|t| t.display_name.as_str()).collect();
+        format!("{} are typing", names.join(", "))
+    };
+
+    let color = typers[0].color.clone();
+
+    rsx! {
+        div {
+            class: "px-3 py-1 text-[10px] italic",
+            style: "color: {color};",
+            "{label}…"
+        }
+    }
+}

@@ -25,6 +25,10 @@ pub struct SseSignals {
     pub streaming: Signal<StreamingState>,
     pub ask_user: Signal<AskUserState>,
     pub files: Signal<FilesState>,
+    pub github_auth: Signal<GithubAuthState>,
+    pub toasts: Signal<ToastState>,
+    pub users: Signal<UsersState>,
+    pub current_user: Signal<CurrentUserState>,
 }
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -41,6 +45,10 @@ pub fn connect_sse(ctx: SseSignals) {
         mut streaming,
         mut ask_user,
         mut files,
+        mut github_auth,
+        mut toasts,
+        users,
+        current_user,
     } = ctx;
     let url = format!("{BASE_URL}/events");
     let init = web_sys::EventSourceInit::new();
@@ -577,6 +585,60 @@ pub fn connect_sse(ctx: SseSignals) {
         }
         update_timestamp(&mut conn);
     });
+
+    register_event(&es_rc, "github.connected", move |data: &str| {
+        if let Ok(SseEvent::GithubConnected { github_login, by_user_id }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            // Show toast immediately with whatever we can resolve
+            let who = resolve_actor(&by_user_id, &current_user, &users);
+            toasts.write().push(
+                ToastKind::Success,
+                format!("{who} connected GitHub as @{github_login}"),
+            );
+            // Refetch status to pick up full profile (name, scopes, connected_by)
+            let mut ga = github_auth;
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(state) = crate::net::api::fetch_github_status().await {
+                    ga.set(state);
+                }
+            });
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "github.disconnected", move |data: &str| {
+        if let Ok(SseEvent::GithubDisconnected { by_user_id }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            github_auth.set(GithubAuthState::Disconnected);
+            let who = resolve_actor(&by_user_id, &current_user, &users);
+            toasts.write().push(
+                ToastKind::Info,
+                format!("{who} disconnected GitHub"),
+            );
+        }
+        update_timestamp(&mut conn);
+    });
+}
+
+/// Resolve a user_id into a toast-friendly actor string: "You" when it matches
+/// the current user, `@<display_name>` when known, otherwise a truncated id.
+fn resolve_actor(
+    user_id: &str,
+    current_user: &Signal<CurrentUserState>,
+    users: &Signal<UsersState>,
+) -> String {
+    if let Some(u) = current_user.read().user.as_ref() {
+        if u.id == user_id {
+            return "You".to_string();
+        }
+    }
+    if let Some(user) = users.read().users.get(user_id) {
+        return format!("@{}", user.display_name);
+    }
+    let short: String = user_id.chars().take(8).collect();
+    format!("user {short}")
 }
 
 /// Parse an effect config JSON value into HttpEffectConfig.

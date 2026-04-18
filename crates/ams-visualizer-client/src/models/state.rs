@@ -73,6 +73,13 @@ pub struct UiState {
 
     // Questions inbox panel
     pub questions_panel_open: bool,
+
+    // Ctrl+E agent launcher
+    pub agent_launcher_open: bool,
+
+    // Right sidebar panel
+    pub agent_panel_open: bool,
+    pub agent_panel_width: Option<f64>,
     /// Set by the Files panel (or other sources) to request a scroll-to-entry in
     /// the specified agent's history view. (agent_id, created_at).
     /// Cleared by HistoryView after it scrolls.
@@ -105,6 +112,9 @@ impl Default for UiState {
             card_tabs: HashMap::new(),
             files_panel_open: false,
             questions_panel_open: false,
+            agent_launcher_open: false,
+            agent_panel_open: true,
+            agent_panel_width: None,
             scroll_target: None,
         }
     }
@@ -285,4 +295,66 @@ pub struct PresenceState {
     pub connected: bool,
     /// agent_id → user_id → typing info (with expiry timestamp).
     pub typing: HashMap<String, HashMap<String, TypingInfo>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub message: String,
+    pub created_at: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToastState {
+    pub toasts: Vec<Toast>,
+    next_id: u64,
+}
+
+impl ToastState {
+    pub fn push(&mut self, kind: ToastKind, message: impl Into<String>) {
+        self.next_id += 1;
+        self.toasts.push(Toast {
+            id: self.next_id,
+            kind,
+            message: message.into(),
+            created_at: js_sys::Date::now(),
+        });
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        self.toasts.retain(|t| t.id != id);
+    }
+}
+
+/// GitHub OAuth connection state. Sourced from AMS via `GET /auth/github/status`
+/// and updated live through `github.connected` / `github.disconnected` SSE events.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum GithubAuthState {
+    /// Before bootstrap fetch has resolved.
+    #[default]
+    Unknown,
+    /// Server has no OAuth credentials — Connect/Disconnect won't work.
+    NotConfigured,
+    /// Server is configured but no account is currently linked.
+    Disconnected,
+    Connected {
+        login: String,
+        name: Option<String>,
+        scopes: String,
+        connected_by: Option<GithubConnectedBy>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GithubConnectedBy {
+    pub id: String,
+    pub display_name: String,
 }

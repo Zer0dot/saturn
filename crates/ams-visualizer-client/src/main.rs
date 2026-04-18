@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
+use wasm_bindgen::{JsCast, JsValue};
 
 mod components;
 mod helpers;
@@ -8,18 +9,20 @@ mod net;
 mod sim;
 
 
+use components::agent_launcher::AgentLauncher;
+use components::agent_panel::AgentPanel;
 use components::canvas::Canvas;
-use components::card::AgentCard;
 use components::card::effect_card::EffectCard;
 use components::files_panel::FilesPanel;
 use components::login_screen::LoginScreen;
-use components::shell::{DevPanel, StatusBar, Toolbar};
+use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
 use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
-    FilesState, GraphState, HistoryStreamState, InboxStreamState, ParticleState, PendingSendsState,
-    PresenceState, SimState, StreamingState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, ParticleState,
+    PendingSendsState, PresenceState, SimState, StreamingState, ToastKind, ToastState, UiState,
+    UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -47,6 +50,8 @@ fn App() -> Element {
     let files = use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
+    let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
+    let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
@@ -55,6 +60,107 @@ fn App() -> Element {
     // `bootstrapped` ensures the main bootstrap (SSE + REST hydration) only
     // runs once per session, even if the user logs out and back in.
     let mut bootstrapped = use_signal(|| false);
+
+    // Window-level keyboard shortcuts. Using `window` instead of the app div's
+    // onkeydown so shortcuts fire regardless of focus — closing a modal moves
+    // focus to document.body, which isn't a descendant of the app div, so
+    // div-level handlers would miss events there. The browser's Ctrl+E etc.
+    // would take over without this.
+    use_hook(|| {
+        let window = web_sys::window().unwrap();
+        let target: &web_sys::EventTarget = window.unchecked_ref();
+        let handle = helpers::dom::add_listener(target, "keydown", move |evt| {
+            // Ignore when typing in an input or textarea
+            if let Some(active) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.active_element())
+            {
+                let tag = active.tag_name().to_ascii_lowercase();
+                if tag == "input" || tag == "textarea" {
+                    return;
+                }
+            }
+            let kb: web_sys::KeyboardEvent = match evt.dyn_into() {
+                Ok(k) => k,
+                Err(_) => return,
+            };
+            let key = kb.key();
+            let ctrl = kb.ctrl_key() || kb.meta_key();
+            match key.as_str() {
+                "d" | "D" if !ctrl => {
+                    let current = ui.read().dev_panel_open;
+                    ui.write().dev_panel_open = !current;
+                }
+                "n" | "N" if !ctrl => {
+                    let current = ui.read().sidebar_open;
+                    ui.write().sidebar_open = !current;
+                }
+                "m" | "M" if !ctrl => {
+                    let current = ui.read().agent_panel_open;
+                    ui.write().agent_panel_open = !current;
+                }
+                "f" | "F" if !ctrl => {
+                    fit_to_viewport(&graph, &mut ui);
+                }
+                "e" | "E" if ctrl => {
+                    kb.prevent_default();
+                    let current = ui.read().agent_launcher_open;
+                    ui.write().agent_launcher_open = !current;
+                }
+                "Escape" => {
+                    let mut ui_w = ui.write();
+                    if ui_w.agent_launcher_open {
+                        ui_w.agent_launcher_open = false;
+                    } else if ui_w.connecting_from.is_some() {
+                        ui_w.connecting_from = None;
+                    } else if ui_w.creating_node.is_some() {
+                        ui_w.creating_node = None;
+                    }
+                }
+                _ => {}
+            }
+        });
+        // Leak the handle — listener lives for app lifetime
+        std::mem::forget(handle);
+    });
+
+    // Check URL for ?github_auth=success|error&code=<code> set by AMS's
+    // OAuth callback redirect. Show a toast, then strip the params so
+    // refreshing doesn't re-trigger it.
+    use_hook(move || {
+        let Some(window) = web_sys::window() else { return };
+        let Ok(search) = window.location().search() else { return };
+        let params = web_sys::UrlSearchParams::new_with_str(&search)
+            .ok()
+            .and_then(|p| p.get("github_auth").map(|v| (p, v)));
+        let Some((p, status)) = params else { return };
+
+        match status.as_str() {
+            "success" => toasts.write().push(ToastKind::Success, "GitHub connected"),
+            "error" => {
+                let code = p.get("code").unwrap_or_default();
+                let (kind, msg) = github_error_toast(&code);
+                toasts.write().push(kind, msg);
+            }
+            _ => return,
+        }
+
+        // Strip query params so refresh doesn't re-toast
+        p.delete("github_auth");
+        p.delete("code");
+        let remaining = p.to_string().as_string().unwrap_or_default();
+        let new_search = if remaining.is_empty() {
+            String::new()
+        } else {
+            format!("?{remaining}")
+        };
+        if let Ok(hist) = window.history() {
+            let path = window.location().pathname().unwrap_or_else(|_| "/".into());
+            let hash = window.location().hash().unwrap_or_default();
+            let new_url = format!("{path}{new_search}{hash}");
+            let _ = hist.replace_state_with_url(&JsValue::NULL, "", Some(&new_url));
+        }
+    });
 
     // Effect A: probe `/me` once on mount. If the cookie is valid, populate
     // CurrentUserState and the gated bootstrap effect (Effect B) fires.
@@ -91,6 +197,7 @@ fn App() -> Element {
         net::sse::connect_sse(net::sse::SseSignals {
             graph, sim, conn, workstreams, ui, particles,
             history_stream, inbox_stream, streaming, ask_user, files,
+            github_auth, toasts, users, current_user,
         });
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -164,6 +271,14 @@ fn App() -> Element {
                         for u in user_list {
                             us.users.insert(u.id.clone(), u);
                         }
+                    }
+
+                    // Fetch GitHub OAuth connection status
+                    match net::api::fetch_github_status().await {
+                        Ok(state) => github_auth.set(state),
+                        Err(e) => web_sys::console::warn_1(
+                            &format!("[bootstrap] fetch_github_status failed: {e}").into(),
+                        ),
                     }
 
                     // Connect to viz-server WebSocket for multiplayer presence.
@@ -251,85 +366,89 @@ fn App() -> Element {
         LoginScreen { visible: !logged_in }
         div {
             class: if logged_in { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
-            tabindex: "0",
-            onkeydown: move |evt| {
-                // Ignore shortcuts when typing in an input or textarea
-                if let Some(active) = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.active_element())
-                {
-                    let tag = active.tag_name().to_ascii_lowercase();
-                    if tag == "input" || tag == "textarea" {
-                        return;
-                    }
-                }
-                match evt.key() {
-                    Key::Character(ref c) if c == "d" || c == "D" => {
-                        let current = ui.read().dev_panel_open;
-                        ui.write().dev_panel_open = !current;
-                    }
-                    Key::Character(ref c) if c == "n" || c == "N" => {
-                        let current = ui.read().sidebar_open;
-                        ui.write().sidebar_open = !current;
-                    }
-                    Key::Character(ref c) if c == "f" || c == "F" => {
-                        fit_to_viewport(&graph, &mut ui);
-                    }
-                    Key::Escape => {
-                        let mut ui_w = ui.write();
-                        if ui_w.connecting_from.is_some() {
-                            ui_w.connecting_from = None;
-                        } else if ui_w.creating_node.is_some() {
-                            ui_w.creating_node = None;
-                        } else {
-                            ui_w.selected_node = None;
-                        }
-                    }
-                    _ => {}
-                }
-            },
             Toolbar {}
             div {
                 class: "flex flex-1 min-h-0",
                 Sidebar {}
                 Canvas {}
+                // Right sidebar: agent chat panel (toggle with M key)
+                {
+                    let ui_r = ui.read();
+                    let panel_open = ui_r.agent_panel_open;
+                    let selected = ui_r.selected_node.clone();
+                    drop(ui_r);
+                    let is_agent = selected.as_ref().is_some_and(|id| {
+                        graph.read().nodes.contains_key(id)
+                    });
+                    rsx! {
+                        if panel_open {
+                            if let Some(id) = selected {
+                                if is_agent {
+                                    AgentPanel { key: "{id}", agent_id: id }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             StatusBar {}
+            // Floating effect cards (agent cards replaced by sidebar)
             {
                 let ui_r = ui.read();
                 let pinned = ui_r.pinned_cards.clone();
                 let selected = ui_r.selected_node.clone();
                 drop(ui_r);
-                let add_selected = selected.as_ref().is_some_and(|id| !pinned.contains(id));
-                let mut visible: Vec<String> = pinned.into_iter().collect();
+                let g = graph.read();
+                let effect_ids: std::collections::HashSet<String> = g.effects.keys().cloned().collect();
+                drop(g);
+                let mut visible: Vec<String> = pinned.into_iter()
+                    .filter(|id| effect_ids.contains(id))
+                    .collect();
                 visible.sort();
                 if let Some(id) = selected {
-                    if add_selected {
+                    if effect_ids.contains(&id) && !visible.contains(&id) {
                         visible.push(id);
                     }
                 }
-                {
-                    let g = graph.read();
-                    let effect_ids: std::collections::HashSet<String> = g.effects.keys().cloned().collect();
-                    drop(g);
-                    rsx! {
-                        for id in visible {
-                            if effect_ids.contains(&id) {
-                                EffectCard { key: "{id}", effect_id: id }
-                            } else {
-                                AgentCard { key: "{id}", agent_id: id }
-                            }
-                        }
+                rsx! {
+                    for id in visible {
+                        EffectCard { key: "{id}", effect_id: id }
                     }
                 }
             }
             if dev_panel_open {
                 DevPanel {}
             }
+            AgentLauncher {}
             components::shell::questions_panel::QuestionsPanel {}
             FilesPanel {}
             SimLoop {}
         }
+        Toasts {}
+    }
+}
+
+/// Map an AMS GitHub OAuth error code (arriving via `?github_auth=error&code=...`)
+/// to a user-facing toast message. Falls back to showing the raw code.
+fn github_error_toast(code: &str) -> (ToastKind, String) {
+    match code {
+        "oauth_denied" => (ToastKind::Info, "GitHub connection cancelled".into()),
+        "invalid_state" | "missing_code" | "missing_state" => (
+            ToastKind::Error,
+            "GitHub authentication failed — please try again".into(),
+        ),
+        "oauth_exchange_failed" | "github_user_fetch_failed" => (
+            ToastKind::Error,
+            "GitHub API unreachable — try again later".into(),
+        ),
+        "db_error" => (
+            ToastKind::Error,
+            "Could not save GitHub connection — try again".into(),
+        ),
+        other => (
+            ToastKind::Error,
+            format!("GitHub connection failed: {other}"),
+        ),
     }
 }
 

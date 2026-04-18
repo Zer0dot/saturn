@@ -173,4 +173,15 @@ pub enum SseEvent {
         #[serde(default)]
         target_user: Option<String>,
     },
+
+    #[serde(rename = "github_connected")]
+    GithubConnected {
+        github_login: String,
+        by_user_id: String,
+    },
+
+    #[serde(rename = "github_disconnected")]
+    GithubDisconnected {
+        by_user_id: String,
+    },
 }
