@@ -21,6 +21,12 @@ enum MessageKind {
     AgentToAgent(String), // agent title or UUID fallback
     ToolUse,              // tool call (Assistant role) or tool result (Tool role)
     System,
+    /// Synthetic entries AMS injects for LLM-context plumbing (notably
+    /// `role=User + from=self` messages carrying binary tool results so the
+    /// multimodal LLM can see them). They are not real conversation — the
+    /// originating tool call already appears in history, and rendering these
+    /// as user bubbles misattributes agent-read images to the current user.
+    SelfInternal,
 }
 
 fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
@@ -46,9 +52,13 @@ fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
                 if from.starts_with("user:") || from == "user" {
                     return MessageKind::User;
                 }
-                // "self" → agent's own entry folded into user role (not displayed as user bubble)
+                // "self" → synthetic entry AMS injected for LLM-context plumbing.
+                // For role=User these are binary-content re-injections (images
+                // returned by tools like read_file). Skip — the tool call row
+                // already shows the file, rendering as a user bubble misattributes
+                // it to the human.
                 if from == "self" {
-                    return MessageKind::User;
+                    return MessageKind::SelfInternal;
                 }
                 // Otherwise "<agent_id>:<title>" — agent-to-agent message
                 let name = parse_agent_from(from, graph);
@@ -420,6 +430,7 @@ fn build_display_items_raw(
             MessageKind::Assistant => items.push(DisplayItem::AssistantMsg(entry.clone())),
             MessageKind::System => items.push(DisplayItem::SystemMsg(entry.clone())),
             MessageKind::AgentToAgent(name) => items.push(DisplayItem::AgentMsg(entry.clone(), name)),
+            MessageKind::SelfInternal => {} // dropped — see MessageKind::SelfInternal docs
         }
         i += 1;
     }
