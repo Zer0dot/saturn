@@ -536,11 +536,11 @@ fn mock_graph() -> GraphState {
     nodes.insert("a5".into(), deployer);
 
     let edge_list = vec![
-        Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callbacks: HashSet::new() },
-        Edge { from: "a1".into(), to: "a3".into(), message_count: 8, last_message_at: None, pending_callbacks: HashSet::new() },
-        Edge { from: "a2".into(), to: "a4".into(), message_count: 3, last_message_at: None, pending_callbacks: HashSet::from(["mock-cb-1".into()]) },
-        Edge { from: "a1".into(), to: "a5".into(), message_count: 2, last_message_at: None, pending_callbacks: HashSet::new() },
-        Edge { from: "a2".into(), to: "a3".into(), message_count: 1, last_message_at: None, pending_callbacks: HashSet::new() },
+        Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: true },
+        Edge { from: "a1".into(), to: "a3".into(), message_count: 8, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: true },
+        Edge { from: "a2".into(), to: "a4".into(), message_count: 3, last_message_at: None, pending_callbacks: HashSet::from(["mock-cb-1".into()]), is_spawn: false },
+        Edge { from: "a1".into(), to: "a5".into(), message_count: 2, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: true },
+        Edge { from: "a2".into(), to: "a3".into(), message_count: 1, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: false },
     ];
     let edges: HashMap<EdgeKey, Edge> = edge_list.into_iter()
         .map(|e| ((e.from.clone(), e.to.clone()), e))

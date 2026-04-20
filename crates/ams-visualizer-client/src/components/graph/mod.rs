@@ -16,7 +16,7 @@ use effect_node::{effect_port_position, EffectNodeRect};
 
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, NodeCategory, UiState};
+use crate::models::{GraphState, NodeCategory, UiState, MESSAGE_EDGE_TTL_SECS};
 use node::NODE_RADIUS;
 
 /// Renders all graph elements: hulls, edges, particles, then nodes.
@@ -37,7 +37,13 @@ pub fn GraphLayer() -> Element {
     let camera = ui_read.camera.clone();
     drop(ui_read);
 
-    let edges: Vec<_> = graph_read.edges.values().cloned().collect();
+    let now = js_sys::Date::now() / 1000.0;
+    let edges: Vec<_> = graph_read
+        .edges
+        .values()
+        .filter(|e| e.should_render(now, MESSAGE_EDGE_TTL_SECS))
+        .cloned()
+        .collect();
     let connections = graph_read.connections.clone();
     let nodes: Vec<_> = graph_read.nodes.values().cloned().collect();
     let effects: Vec<_> = graph_read.effects.values().cloned().collect();
