@@ -19,6 +19,16 @@ pub struct Edge {
     /// `node.parent_id`. Spawn edges persist regardless of message recency
     /// so hierarchical topology stays visible after reloads and idle periods.
     pub is_spawn: bool,
+    /// Messages on this edge still in the recipient's inbox (processed=0).
+    /// Sourced from `/graph` on bootstrap. Keeps the edge rendered past TTL
+    /// when there's queued work so "there are inbox messages" and "there's a
+    /// visible connection" never disagree.
+    pub unprocessed_count: u32,
+    /// Agent-to-agent callbacks from `from` → `to` with status `pending`.
+    /// Sourced from `/graph` on bootstrap. Bypasses TTL like `unprocessed_count`.
+    /// User-facing callbacks (`ask_user`) are tracked separately in AskUserState
+    /// and not counted here.
+    pub pending_callback_count: u32,
 }
 
 impl Edge {
@@ -30,6 +40,8 @@ impl Edge {
             last_message_at: None,
             pending_callbacks: HashSet::new(),
             is_spawn: false,
+            unprocessed_count: 0,
+            pending_callback_count: 0,
         }
     }
 
@@ -43,11 +55,16 @@ impl Edge {
     }
 
     /// Whether this edge should render at `now` (seconds since epoch). Spawn
-    /// edges always render. Message edges render only within `ttl_secs` of
-    /// their last message. Edges with no messages and no spawn flag don't
-    /// render at all (shouldn't exist in practice).
+    /// edges always render. Edges with live work (unprocessed inbox messages
+    /// or pending callback obligations) also bypass the TTL so the graph
+    /// doesn't show agents as disconnected while the inbox panel still lists
+    /// queued messages. Otherwise, render only within `ttl_secs` of the last
+    /// message.
     pub fn should_render(&self, now: f64, ttl_secs: f64) -> bool {
         if self.is_spawn {
+            return true;
+        }
+        if self.unprocessed_count > 0 || self.pending_callback_count > 0 {
             return true;
         }
         match self.last_message_at {
@@ -64,6 +81,10 @@ pub struct GraphEdgeData {
     pub to: String,
     pub message_count: u32,
     pub last_message_at: Option<f64>,
+    #[serde(default)]
+    pub unprocessed_count: u32,
+    #[serde(default)]
+    pub pending_callback_count: u32,
 }
 
 impl From<GraphEdgeData> for Edge {
@@ -75,6 +96,8 @@ impl From<GraphEdgeData> for Edge {
             last_message_at: data.last_message_at,
             pending_callbacks: HashSet::new(),
             is_spawn: false,
+            unprocessed_count: data.unprocessed_count,
+            pending_callback_count: data.pending_callback_count,
         }
     }
 }

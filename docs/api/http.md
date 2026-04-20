@@ -146,13 +146,16 @@ Query params: `code` + `state` on success, or `error` + `error_description` on d
 | `missing_code` | GitHub didn't include `code` in the redirect (malformed request) |
 | `missing_state` | GitHub didn't include `state` (malformed request) |
 | `invalid_state` | State cookie missing/expired, OR state cookie doesn't match query param (CSRF signal) |
+| `session_lost` | No session cookie, or the cookie points to a user row that no longer exists (most commonly: AMS restarted with a wiped DB while the browser kept its old cookie). The fix is to log out and back in. |
 | `oauth_exchange_failed` | GitHub's token endpoint returned non-2xx or malformed JSON |
 | `github_user_fetch_failed` | `GET /user` on GitHub returned non-2xx or malformed JSON |
 | `db_error` | Failed to save the connection row |
 
 The only case that returns JSON (not a redirect) is `github_not_configured` — when the server has no OAuth credentials, there is no `post_auth_redirect` URL to redirect to. Properly-configured deployments will never hit that.
 
-**Status:** 303 (success OR error — check query params on the `post_auth_redirect` URL), 401 (`unauthorized` — no session cookie), 503 (`github_not_configured`)
+**Auth note:** `/auth/github/callback` is a **public route** (not gated by the session middleware). It reads the session cookie itself and falls back to the `session_lost` redirect on any session problem, so browsers never see raw 401 JSON on the callback hop — even after a DB reset. The companion endpoints (`/start`, `/status`, `/disconnect`) still require a valid session.
+
+**Status:** 303 (success OR error — check query params on the `post_auth_redirect` URL), 503 (`github_not_configured`)
 
 ---
 
@@ -499,7 +502,9 @@ Each callback includes `question` (the question text) and `options` (array of ch
       "from": "string",
       "to": "string",
       "message_count": 0,
-      "last_message_at": 0
+      "last_message_at": 0,
+      "unprocessed_count": 0,
+      "pending_callback_count": 0
     }
   ]
 }
@@ -510,6 +515,8 @@ Each callback includes `question` (the question text) and `options` (array of ch
   - An agent UUID for agent senders
   - `"user:<user_id>"` for user senders
   - `"system"` for system-generated messages
+- `unprocessed_count`: messages on this edge still in the recipient's inbox (`processed = 0`). Lets the visualizer keep an edge rendered past its fade TTL when there's queued work on it.
+- `pending_callback_count`: agent-to-agent callbacks from `from` → `to` with `status = 'pending'`. Always `0` for user / system edges (users don't owe callbacks to agents). User-facing callbacks (`ask_user`, `to_agent IS NULL`) are excluded — the visualizer tracks those separately as questions, not graph edges.
 
 **Status:** 200, 500
 

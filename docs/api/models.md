@@ -63,6 +63,7 @@ All error responses use this shape:
 | `wrong_agent` | Resource belongs to a different agent (403) |
 | `already_processed` | Message already processed, cannot modify (409) |
 | `invalid_attachment` | Attachment path invalid or outside uploads directory (400) |
+| `invalid_query_param` | Query parameter failed validation (e.g. negative `offset`, zero/oversized `limit`) (400) |
 | `callback_not_found` | Callback ID does not exist (404) |
 | `invalid_callback` | Callback is not user-facing (400) |
 | `callback_already_resolved` | Callback already fulfilled or failed (409) |
@@ -72,7 +73,7 @@ All error responses use this shape:
 | `invalid_tool_name` | Effect `tool_name` contains invalid characters — must be alphanumeric, underscores, hyphens only, max 64 chars (400) |
 | `github_not_configured` | Server has no GitHub OAuth credentials (missing `client_id`/`client_secret`/`callback_url`/`post_auth_redirect`) (503) |
 
-**GitHub OAuth callback failures** (`invalid_state`, `missing_code`, `missing_state`, `oauth_denied`, `oauth_exchange_failed`, `github_user_fetch_failed`, `db_error`) are **not** returned as HTTP error responses. They arrive as `?github_auth=error&code=<code>` query parameters on the redirect back to `post_auth_redirect`. See [http.md → GET /auth/github/callback](http.md#get-authgithubcallback) for the full code list.
+**GitHub OAuth callback failures** (`invalid_state`, `missing_code`, `missing_state`, `oauth_denied`, `session_lost`, `oauth_exchange_failed`, `github_user_fetch_failed`, `db_error`) are **not** returned as HTTP error responses. They arrive as `?github_auth=error&code=<code>` query parameters on the redirect back to `post_auth_redirect`. See [http.md → GET /auth/github/callback](http.md#get-authgithubcallback) for the full code list.
 
 ## User
 

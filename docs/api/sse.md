@@ -178,6 +178,14 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
 }
 ```
 
+Emitted when a pending callback transitions to `failed`. Known `reason` values:
+
+- `"responder_terminated"` — the agent that owed a response was terminated (via `POST /agents/{id}/terminate` or auto-termination). The asking agent is also sent a `callback_failed` message so its next turn sees the failure inline.
+- `"asker_terminated"` — the agent holding an `ask_user` question was terminated before a human answered. The question disappears from `GET /callbacks/pending`.
+- `"message_deleted"` — a user deleted a pending `callback_request` message from the inbox before it was processed.
+
+Clients should treat `reason` as a hint for UI copy, not a closed set; future reasons may be added.
+
 ### agent.history_updated
 
 ```json
