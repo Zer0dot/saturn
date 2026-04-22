@@ -133,6 +133,15 @@ pub struct SimParams {
     pub node_mass: f64,
     pub pinned_mass: f64,
     pub history_batch_size: u32,
+
+    /// Seconds over which a message edge linearly fades from full opacity
+    /// down to `edge_min_opacity`. Live edges (spawn, unprocessed inbox,
+    /// pending callbacks) ignore this and stay fully opaque.
+    pub edge_fade_duration_secs: f64,
+    /// Floor opacity for fully-faded historical edges. At 0.0, old edges
+    /// disappear entirely (legacy TTL behavior). At > 0.0, the topology is
+    /// always discoverable even for long-idle connections.
+    pub edge_min_opacity: f64,
 }
 
 impl Default for SimParams {
@@ -149,6 +158,9 @@ impl Default for SimParams {
             node_mass: 1.0,
             pinned_mass: 50.0,
             history_batch_size: 200,
+
+            edge_fade_duration_secs: 15.0 * 60.0,
+            edge_min_opacity: 0.2,
         }
     }
 }

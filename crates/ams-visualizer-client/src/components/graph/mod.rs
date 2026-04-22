@@ -16,7 +16,7 @@ use effect_node::{effect_port_position, EffectNodeRect};
 
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, NodeCategory, UiState, MESSAGE_EDGE_TTL_SECS};
+use crate::models::{GraphState, NodeCategory, SimState, UiState};
 use node::NODE_RADIUS;
 
 /// Renders all graph elements: hulls, edges, particles, then nodes.
@@ -24,6 +24,7 @@ use node::NODE_RADIUS;
 pub fn GraphLayer() -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
+    let sim = use_context::<Signal<SimState>>();
     let mut hovered_conn = use_signal(|| None::<String>);
 
     let graph_read = graph.read();
@@ -37,12 +38,16 @@ pub fn GraphLayer() -> Element {
     let camera = ui_read.camera.clone();
     drop(ui_read);
 
+    let (fade_duration, min_opacity) = {
+        let p = &sim.read().params;
+        (p.edge_fade_duration_secs, p.edge_min_opacity)
+    };
     let now = js_sys::Date::now() / 1000.0;
     let edges: Vec<_> = graph_read
         .edges
         .values()
-        .filter(|e| e.should_render(now, MESSAGE_EDGE_TTL_SECS))
-        .cloned()
+        .filter(|e| e.should_render())
+        .map(|e| (e.clone(), e.opacity(now, fade_duration, min_opacity)))
         .collect();
     let connections = graph_read.connections.clone();
     let nodes: Vec<_> = graph_read.nodes.values().cloned().collect();
@@ -69,13 +74,14 @@ pub fn GraphLayer() -> Element {
         WorkstreamHulls {}
 
         // Edges
-        for edge in edges {
+        for (edge, edge_opacity) in edges {
             EdgeLine {
                 key: "{edge.from}-{edge.to}",
                 from_id: edge.from.clone(),
                 to_id: edge.to.clone(),
                 message_count: edge.message_count,
                 pending_callback: edge.has_pending_callback(),
+                edge_opacity,
             }
         }
 

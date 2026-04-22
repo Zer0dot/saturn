@@ -8,6 +8,7 @@ pub fn EdgeLine(
     to_id: String,
     message_count: u32,
     pending_callback: bool,
+    edge_opacity: f64,
 ) -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let graph_read = graph.read();
@@ -38,6 +39,7 @@ pub fn EdgeLine(
             stroke: "{stroke}",
             stroke_width: "{thickness}",
             stroke_dasharray: "{dash}",
+            opacity: "{edge_opacity}",
             marker_end: "url(#arrowhead)",
         }
     }

@@ -76,6 +76,64 @@ pub fn DevPanel() -> Element {
                 }
             }
 
+            // Edge fade duration (minutes, stored as seconds)
+            {
+                let fade_mins = params.edge_fade_duration_secs / 60.0;
+                let mut sim_inner = sim;
+                rsx! {
+                    div {
+                        class: "mb-2",
+                        div {
+                            class: "flex justify-between mb-0.5",
+                            span { "Edge Fade" }
+                            span { class: "text-gray-500", "{fade_mins:.0} min" }
+                        }
+                        input {
+                            r#type: "range",
+                            class: "w-full h-1 accent-blue-500",
+                            min: "1",
+                            max: "120",
+                            step: "1",
+                            value: "{fade_mins:.0}",
+                            oninput: move |evt| {
+                                if let Ok(v) = evt.value().parse::<f64>() {
+                                    sim_inner.write().params.edge_fade_duration_secs = v * 60.0;
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+
+            // Edge min opacity (displayed as percent)
+            {
+                let min_pct = (params.edge_min_opacity * 100.0).round() as i32;
+                let mut sim_inner = sim;
+                rsx! {
+                    div {
+                        class: "mb-2",
+                        div {
+                            class: "flex justify-between mb-0.5",
+                            span { "Edge Min Opacity" }
+                            span { class: "text-gray-500", "{min_pct}%" }
+                        }
+                        input {
+                            r#type: "range",
+                            class: "w-full h-1 accent-blue-500",
+                            min: "0",
+                            max: "100",
+                            step: "1",
+                            value: "{min_pct}",
+                            oninput: move |evt| {
+                                if let Ok(v) = evt.value().parse::<f64>() {
+                                    sim_inner.write().params.edge_min_opacity = (v / 100.0).clamp(0.0, 1.0);
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+
             // Auth section
             div {
                 class: "mt-4 pt-3 border-t border-gray-700 flex items-center justify-between",

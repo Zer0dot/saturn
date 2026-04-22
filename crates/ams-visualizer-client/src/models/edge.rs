@@ -2,11 +2,6 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 
-/// Message edges fade out after this many seconds since the last message.
-/// Spawn edges (`is_spawn = true`) ignore this and persist indefinitely.
-/// See `Edge::should_render`.
-pub const MESSAGE_EDGE_TTL_SECS: f64 = 15.0 * 60.0;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edge {
     pub from: String,
@@ -54,23 +49,38 @@ impl Edge {
         1.0 + (1.0 + self.message_count as f64).ln()
     }
 
-    /// Whether this edge should render at `now` (seconds since epoch). Spawn
-    /// edges always render. Edges with live work (unprocessed inbox messages
-    /// or pending callback obligations) also bypass the TTL so the graph
-    /// doesn't show agents as disconnected while the inbox panel still lists
-    /// queued messages. Otherwise, render only within `ttl_secs` of the last
-    /// message.
-    pub fn should_render(&self, now: f64, ttl_secs: f64) -> bool {
-        if self.is_spawn {
-            return true;
+    /// Whether this edge has anything worth rendering at all. Returns false
+    /// only for empty / never-used edges (no spawn flag, no messages, no
+    /// queued work). Visual fade is handled separately via `opacity()` — this
+    /// check is purely "does the edge represent a real relationship."
+    pub fn should_render(&self) -> bool {
+        self.is_spawn
+            || self.message_count > 0
+            || self.unprocessed_count > 0
+            || self.pending_callback_count > 0
+            || self.last_message_at.is_some()
+    }
+
+    /// Render opacity at `now` (seconds since epoch). Spawn edges and live
+    /// edges (unprocessed / pending callback) stay at 1.0. Historical edges
+    /// fade linearly from 1.0 at their last message down to `min_opacity`
+    /// over `fade_duration_secs`, then stay at the floor indefinitely.
+    pub fn opacity(&self, now: f64, fade_duration_secs: f64, min_opacity: f64) -> f64 {
+        if self.is_spawn
+            || self.unprocessed_count > 0
+            || self.pending_callback_count > 0
+        {
+            return 1.0;
         }
-        if self.unprocessed_count > 0 || self.pending_callback_count > 0 {
-            return true;
+        let Some(ts) = self.last_message_at else {
+            return min_opacity;
+        };
+        if fade_duration_secs <= 0.0 {
+            return min_opacity;
         }
-        match self.last_message_at {
-            Some(ts) => now - ts < ttl_secs,
-            None => false,
-        }
+        let age = (now - ts).max(0.0);
+        let t = (age / fade_duration_secs).clamp(0.0, 1.0);
+        1.0 - t * (1.0 - min_opacity)
     }
 }
 
