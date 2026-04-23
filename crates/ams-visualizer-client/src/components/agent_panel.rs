@@ -189,6 +189,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
 
     let w = panel_width();
     let resize_class = if resizing() { "select-none" } else { "" };
+    let font_scale = ui.read().agent_panel_font_scale;
 
     rsx! {
         div {
@@ -209,6 +210,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
             // Panel content
             div {
                 class: "flex-1 flex flex-col min-w-0",
+                style: "zoom: {font_scale};",
 
             // Header
             CardHeader {

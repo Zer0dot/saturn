@@ -2,7 +2,7 @@
 //! Parses markdown into an intermediate tree, then renders as native RSX elements.
 
 use dioxus::prelude::*;
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 // ── Intermediate tree types ────────────────────────────────────────
 
@@ -13,6 +13,14 @@ pub enum MdNode {
     BlockQuote(Vec<MdNode>),
     List(bool, Vec<Vec<MdNode>>),
     ThematicBreak,
+    /// GFM table. `alignments[i]` is the alignment for column `i`. `header`
+    /// is one row of cells; each cell is a vector of inlines. `rows` is the
+    /// body — rows × cells × inlines.
+    Table {
+        alignments: Vec<Alignment>,
+        header: Vec<Vec<MdInline>>,
+        rows: Vec<Vec<Vec<MdInline>>>,
+    },
 }
 
 pub enum MdInline {
@@ -28,7 +36,7 @@ pub enum MdInline {
 // ── Parser: pulldown-cmark events → tree ───────────────────────────
 
 pub fn parse_markdown(input: &str) -> Vec<MdNode> {
-    let parser = Parser::new(input);
+    let parser = Parser::new_ext(input, Options::ENABLE_TABLES);
     let mut builder = TreeBuilder::new();
     for event in parser {
         builder.process(event);
@@ -50,6 +58,19 @@ enum Frame {
     Emphasis(Vec<MdInline>),
     Strong(Vec<MdInline>),
     Link(String, Vec<MdInline>),
+    Table {
+        alignments: Vec<Alignment>,
+        header: Vec<Vec<MdInline>>,
+        rows: Vec<Vec<Vec<MdInline>>>,
+    },
+    /// One header row. Holds cells while they accumulate; on close, moves
+    /// them into the parent `Frame::Table.header`.
+    TableHead(Vec<Vec<MdInline>>),
+    /// One body row.
+    TableRow(Vec<Vec<MdInline>>),
+    /// One cell. Cell contents are inline-only — pulldown-cmark never emits
+    /// nested blocks inside a cell.
+    TableCell(Vec<MdInline>),
 }
 
 struct TreeBuilder {
@@ -101,7 +122,15 @@ impl TreeBuilder {
             Tag::Emphasis => Frame::Emphasis(Vec::new()),
             Tag::Strong => Frame::Strong(Vec::new()),
             Tag::Link { dest_url, .. } => Frame::Link(dest_url.to_string(), Vec::new()),
-            // Unhandled tags (table, image, etc.) — push a generic block container
+            Tag::Table(alignments) => Frame::Table {
+                alignments,
+                header: Vec::new(),
+                rows: Vec::new(),
+            },
+            Tag::TableHead => Frame::TableHead(Vec::new()),
+            Tag::TableRow => Frame::TableRow(Vec::new()),
+            Tag::TableCell => Frame::TableCell(Vec::new()),
+            // Unhandled tags (image, etc.) — push a generic block container
             _ => Frame::Blocks(Vec::new()),
         };
         self.stack.push(frame);
@@ -166,6 +195,35 @@ impl TreeBuilder {
                     self.push_inline(MdInline::Link(url, inlines));
                 }
             }
+            TagEnd::Table => {
+                if let Frame::Table { alignments, header, rows } = frame {
+                    self.push_block(MdNode::Table { alignments, header, rows });
+                }
+            }
+            TagEnd::TableHead => {
+                if let Frame::TableHead(cells) = frame {
+                    if let Some(Frame::Table { header, .. }) = self.stack.last_mut() {
+                        *header = cells;
+                    }
+                }
+            }
+            TagEnd::TableRow => {
+                if let Frame::TableRow(cells) = frame {
+                    if let Some(Frame::Table { rows, .. }) = self.stack.last_mut() {
+                        rows.push(cells);
+                    }
+                }
+            }
+            TagEnd::TableCell => {
+                if let Frame::TableCell(inlines) = frame {
+                    match self.stack.last_mut() {
+                        Some(Frame::TableHead(cells)) | Some(Frame::TableRow(cells)) => {
+                            cells.push(inlines);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // Discard unhandled closing tags
             _ => {
                 if let Frame::Blocks(nodes) = frame {
@@ -183,7 +241,8 @@ impl TreeBuilder {
             | Some(Frame::Heading(_, ref mut v))
             | Some(Frame::Emphasis(ref mut v))
             | Some(Frame::Strong(ref mut v))
-            | Some(Frame::Link(_, ref mut v)) => v.push(inline),
+            | Some(Frame::Link(_, ref mut v))
+            | Some(Frame::TableCell(ref mut v)) => v.push(inline),
             Some(Frame::Item(_, ref mut inlines)) => inlines.push(inline),
             // Inline outside a paragraph (shouldn't happen often) — ignore
             _ => {}
@@ -315,6 +374,62 @@ fn render_block(node: &MdNode, key: usize) -> Element {
         MdNode::ThematicBreak => rsx! {
             hr { key: "{key}", class: "my-3 border-gray-700" }
         },
+        MdNode::Table { alignments, header, rows } => {
+            let header_cells: Vec<(usize, &'static str, &Vec<MdInline>)> = header
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| (i, alignment_class(alignments.get(i).copied()), cell))
+                .collect();
+            let body_rows: Vec<Vec<(usize, &'static str, &Vec<MdInline>)>> = rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(i, cell)| {
+                            (i, alignment_class(alignments.get(i).copied()), cell)
+                        })
+                        .collect()
+                })
+                .collect();
+            rsx! {
+                div { key: "{key}", class: "mb-2 overflow-x-auto",
+                    table { class: "min-w-full text-xs border border-gray-700 border-collapse",
+                        thead { class: "bg-gray-800",
+                            tr {
+                                for (j, align_class, cell) in header_cells {
+                                    th {
+                                        key: "{j}",
+                                        class: "px-2 py-1 border border-gray-700 font-semibold text-gray-200 {align_class}",
+                                        {render_inlines(cell)}
+                                    }
+                                }
+                            }
+                        }
+                        tbody {
+                            for (ri, row) in body_rows.into_iter().enumerate() {
+                                tr { key: "{ri}",
+                                    for (ci, align_class, cell) in row {
+                                        td {
+                                            key: "{ci}",
+                                            class: "px-2 py-1 border border-gray-700 text-gray-300 {align_class}",
+                                            {render_inlines(cell)}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn alignment_class(alignment: Option<Alignment>) -> &'static str {
+    match alignment.unwrap_or(Alignment::None) {
+        Alignment::Left | Alignment::None => "text-left",
+        Alignment::Center => "text-center",
+        Alignment::Right => "text-right",
     }
 }
 

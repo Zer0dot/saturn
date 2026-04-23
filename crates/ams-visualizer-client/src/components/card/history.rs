@@ -1162,6 +1162,20 @@ fn should_render_markdown(role: &str) -> bool {
     matches!(role, "assistant" | "user" | "Assistant" | "User")
 }
 
+/// Render a text segment (between `[File:]` markers) as markdown when the
+/// role supports it, otherwise as plain pre-wrapped text. Each segment is
+/// treated as its own block — attachment markers in the middle of a
+/// paragraph will split it visually, which is fine since AMS virtually
+/// always emits markers on their own line.
+fn render_segment(text: &str, role: &str) -> Element {
+    if should_render_markdown(role) {
+        render_markdown(text)
+    } else {
+        let owned = text.to_string();
+        rsx! { span { class: "whitespace-pre-wrap", "{owned}" } }
+    }
+}
+
 /// Render text, replacing `[File: filename (mime/type)]` placeholders with inline
 /// images or file chips. Files are served at `GET /api/v1/files/{filename}`.
 fn render_text_with_files(text: &str, role: &str) -> Element {
@@ -1182,8 +1196,7 @@ fn render_text_with_files(text: &str, role: &str) -> Element {
     while let Some(start) = remaining.find("[File: ") {
         let before = &remaining[..start];
         if !before.is_empty() {
-            let b = before.to_string();
-            parts.push(rsx! { span { class: "whitespace-pre-wrap", "{b}" } });
+            parts.push(render_segment(before, role));
         }
         let after_tag = &remaining[start + 7..]; // skip "[File: "
         if let Some(end) = after_tag.find(']') {
@@ -1202,8 +1215,7 @@ fn render_text_with_files(text: &str, role: &str) -> Element {
         }
     }
     if !remaining.is_empty() {
-        let r = remaining.to_string();
-        parts.push(rsx! { span { class: "whitespace-pre-wrap", "{r}" } });
+        parts.push(render_segment(remaining, role));
     }
 
     rsx! {

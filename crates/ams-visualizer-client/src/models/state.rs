@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::{AgentNode, Camera, Edge, EffectNode, HistoryEntry, InboxMessage, WorkstreamInfo};
 
 pub type EdgeKey = (String, String);
@@ -80,6 +82,9 @@ pub struct UiState {
     // Right sidebar panel
     pub agent_panel_open: bool,
     pub agent_panel_width: Option<f64>,
+    /// Zoom factor applied to the right agent panel (chat/config/inbox).
+    /// 1.0 = default, 0.7..=1.6 is the dev-panel slider range.
+    pub agent_panel_font_scale: f64,
     /// Set by the Files panel (or other sources) to request a scroll-to-entry in
     /// the specified agent's history view. (agent_id, created_at).
     /// Cleared by HistoryView after it scrolls.
@@ -115,12 +120,14 @@ impl Default for UiState {
             agent_launcher_open: false,
             agent_panel_open: true,
             agent_panel_width: None,
+            agent_panel_font_scale: 1.0,
             scroll_target: None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SimParams {
     pub repulsion_strength: f64,
     pub spring_stiffness: f64,

@@ -298,14 +298,24 @@ pub fn connect_sse(ctx: SseSignals) {
             }
             drop(g);
 
-            // Spawn particle (cap buffer to prevent unbounded growth when tab is hidden)
-            let mut pw = particles.write();
-            pw.particles.push(ActiveParticle::new(from_id, to, color));
-            let len = pw.particles.len();
-            if len > crate::models::PARTICLE_CAP_HIGH {
-                pw.particles.drain(..len - crate::models::PARTICLE_CAP_LOW);
+            // Spawn particle — but skip when the tab is hidden. Events queue
+            // up on the SSE side and all fire through when the tab refocuses;
+            // without this skip, the user sees a flurry of particles all at
+            // once. State is already updated above; only the decorative
+            // animation is suppressed. Cap the buffer either way.
+            let tab_hidden = web_sys::window()
+                .and_then(|w| w.document())
+                .map(|d| d.hidden())
+                .unwrap_or(false);
+            if !tab_hidden {
+                let mut pw = particles.write();
+                pw.particles.push(ActiveParticle::new(from_id, to, color));
+                let len = pw.particles.len();
+                if len > crate::models::PARTICLE_CAP_HIGH {
+                    pw.particles.drain(..len - crate::models::PARTICLE_CAP_LOW);
+                }
+                drop(pw);
             }
-            drop(pw);
 
             sim.write().running = true;
         }

@@ -21,10 +21,20 @@ use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
     FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, ParticleState,
-    PendingSendsState, PresenceState, SimState, StreamingState, ToastKind, ToastState, UiState,
-    UsersState, WorkstreamInfo, WorkstreamState,
+    PendingSendsState, PresenceState, SimParams, SimState, StreamingState, ToastKind, ToastState,
+    UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
+
+const DEV_SETTINGS_KEY: &str = "ams_viz_dev_settings";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct DevSettings {
+    #[serde(default)]
+    sim_params: Option<SimParams>,
+    #[serde(default)]
+    font_scale: Option<f64>,
+}
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
 const MAIN_CSS: Asset = asset!("/assets/main.css");
@@ -60,6 +70,35 @@ fn App() -> Element {
     // `bootstrapped` ensures the main bootstrap (SSE + REST hydration) only
     // runs once per session, even if the user logs out and back in.
     let mut bootstrapped = use_signal(|| false);
+
+    // Load persisted dev-panel settings (force sim params + panel font scale)
+    // from localStorage. Runs once before the save effect below so the defaults
+    // don't overwrite stored values. `settings_loaded` gates the save effect.
+    let mut settings_loaded = use_signal(|| false);
+    use_hook(|| {
+        if let Some(stored) = helpers::storage::get_json::<DevSettings>(DEV_SETTINGS_KEY) {
+            if let Some(params) = stored.sim_params {
+                sim.write().params = params;
+            }
+            if let Some(scale) = stored.font_scale {
+                ui.write().agent_panel_font_scale = scale.clamp(0.5, 2.0);
+            }
+        }
+        settings_loaded.set(true);
+    });
+
+    // Persist dev-panel settings on change. Skip the initial render before
+    // `settings_loaded` flips, so defaults don't clobber a stored config.
+    use_effect(move || {
+        if !settings_loaded() {
+            return;
+        }
+        let settings = DevSettings {
+            sim_params: Some(sim.read().params.clone()),
+            font_scale: Some(ui.read().agent_panel_font_scale),
+        };
+        helpers::storage::set_json(DEV_SETTINGS_KEY, &settings);
+    });
 
     // Window-level keyboard shortcuts. Using `window` instead of the app div's
     // onkeydown so shortcuts fire regardless of focus — closing a modal moves

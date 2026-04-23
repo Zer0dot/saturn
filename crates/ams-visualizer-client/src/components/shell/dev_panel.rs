@@ -1,14 +1,16 @@
 use dioxus::prelude::*;
 
-use crate::models::{CurrentUserState, SimState};
+use crate::models::{CurrentUserState, SimState, UiState};
 use crate::net::api;
 
 #[component]
 pub fn DevPanel() -> Element {
     let mut sim = use_context::<Signal<SimState>>();
     let mut current_user = use_context::<Signal<CurrentUserState>>();
+    let mut ui = use_context::<Signal<UiState>>();
     let params = sim.read().params.clone();
     let is_running = sim.read().running;
+    let font_scale = ui.read().agent_panel_font_scale;
     let logged_in_as = current_user
         .read()
         .user
@@ -127,6 +129,34 @@ pub fn DevPanel() -> Element {
                             oninput: move |evt| {
                                 if let Ok(v) = evt.value().parse::<f64>() {
                                     sim_inner.write().params.edge_min_opacity = (v / 100.0).clamp(0.0, 1.0);
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+
+            // Panel font scale
+            {
+                let pct = (font_scale * 100.0).round() as i32;
+                rsx! {
+                    div {
+                        class: "mb-2",
+                        div {
+                            class: "flex justify-between mb-0.5",
+                            span { "Panel Font" }
+                            span { class: "text-gray-500", "{pct}%" }
+                        }
+                        input {
+                            r#type: "range",
+                            class: "w-full h-1 accent-blue-500",
+                            min: "50",
+                            max: "200",
+                            step: "5",
+                            value: "{pct}",
+                            oninput: move |evt| {
+                                if let Ok(v) = evt.value().parse::<f64>() {
+                                    ui.write().agent_panel_font_scale = (v / 100.0).clamp(0.5, 2.0);
                                 }
                             },
                         }

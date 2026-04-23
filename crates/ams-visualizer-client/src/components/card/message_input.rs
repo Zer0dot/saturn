@@ -12,6 +12,8 @@ use crate::models::PendingSendsState;
 use crate::net::{api, ws};
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+const TEXTAREA_MIN_HEIGHT: f64 = 48.0;
+const TEXTAREA_MAX_HEIGHT: f64 = 360.0;
 
 #[derive(Clone, PartialEq)]
 struct PendingFile {
@@ -268,6 +270,11 @@ pub fn MessageInput(agent_id: String) -> Element {
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
 
     let mut aid = use_signal(|| agent_id.clone());
+    // Manual override height (set when user drags the resize grip).
+    // None = auto-grow based on content. Cleared when the input is sent.
+    let mut manual_height = use_signal(|| None::<f64>);
+    let mut resizing = use_signal(|| false);
+    let mut resize_start = use_signal(|| (0.0_f64, 0.0_f64)); // (mouse_y, height)
     if *aid.read() != agent_id {
         aid.set(agent_id.clone());
         input_text.set(String::new());
@@ -275,6 +282,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         revoke_all_object_urls(&pending_files.read());
         pending_files.set(Vec::new());
         next_file_id.set(0);
+        manual_height.set(None);
     }
 
     // --- Event listeners (paste + drag-drop) ---
@@ -351,6 +359,74 @@ pub fn MessageInput(agent_id: String) -> Element {
         });
     }
 
+    // --- Window listeners for manual resize drag ---
+    let resize_handles: Rc<RefCell<Vec<ListenerHandle>>> =
+        use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    {
+        let resize_handles = resize_handles.clone();
+        use_effect(move || {
+            resize_handles.borrow_mut().clear();
+            let window = web_sys::window().unwrap();
+            let target: &web_sys::EventTarget = window.unchecked_ref();
+            let mut h = resize_handles.borrow_mut();
+
+            h.push(add_listener(target, "mousemove", move |evt| {
+                if !resizing() { return; }
+                let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
+                let (start_y, start_h) = resize_start();
+                // Top-right handle: dragging up (current_y < start_y) grows the
+                // textarea. delta_y is positive when the mouse moves up.
+                let delta_y = start_y - mouse_evt.client_y() as f64;
+                let new_h = (start_h + delta_y).clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
+                manual_height.set(Some(new_h));
+            }));
+
+            h.push(add_listener(target, "mouseup", move |_| {
+                if resizing() {
+                    resizing.set(false);
+                }
+            }));
+        });
+    }
+    {
+        let resize_handles = resize_handles.clone();
+        use_drop(move || { resize_handles.borrow_mut().clear(); });
+    }
+
+    // --- Auto-grow textarea based on content ---
+    // Runs whenever input_text changes OR the agent switches. When a manual
+    // override is set, skip — the user's drag is authoritative until send.
+    let textarea_id_for_effect = format!("textarea-{}", aid.read());
+    use_effect(move || {
+        // Subscribe to input_text + aid so this reruns on edits / agent switch.
+        let _ = input_text.read();
+        let _ = aid.read();
+        if manual_height.read().is_some() {
+            return;
+        }
+        let id = textarea_id_for_effect.clone();
+        // Defer to after Dioxus commits the new value into the DOM.
+        let cb = Closure::once(move || {
+            if let Some(ta) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(&id))
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let style = ta.style();
+                // Reset to auto first so scrollHeight reflects the content
+                // height, not the previous (larger) height.
+                let _ = style.set_property("height", "auto");
+                let scroll_h = ta.scroll_height() as f64;
+                let clamped = scroll_h.clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
+                let _ = style.set_property("height", &format!("{clamped}px"));
+            }
+        });
+        if let Some(win) = web_sys::window() {
+            let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+        }
+        cb.forget();
+    });
+
     // --- File picker ---
     let open_file_picker = move |_| {
         if let Some(input) = get_file_input(&aid.read()) {
@@ -414,6 +490,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         input_text.set(String::new());
         revoke_all_object_urls(&pending_files.read());
         pending_files.set(Vec::new());
+        manual_height.set(None);
     };
 
     let container_id = format!("message-input-{}", aid.read());
@@ -454,29 +531,58 @@ pub fn MessageInput(agent_id: String) -> Element {
                 }
             }
 
-            textarea {
-                id: "{textarea_id}",
-                class: "w-full bg-gray-800 text-gray-200 text-xs p-2 rounded resize-none border border-gray-600 focus:border-blue-500 focus:outline-none",
-                rows: "2",
-                placeholder: "Send message...",
-                value: "{input_text}",
-                oninput: move |evt| {
-                    input_text.set(evt.value());
-                    let now = js_sys::Date::now();
-                    if now - last_typing_sent() >= 1000.0 {
-                        last_typing_sent.set(now);
-                        ws::send_message(
-                            &ws_socket,
-                            &ws::ClientMessage::Typing { agent_id: aid.read().clone() },
-                        );
-                    }
-                },
-                onkeydown: move |evt| {
-                    if evt.key() == Key::Enter && !evt.modifiers().shift() {
+            div {
+                class: "relative",
+                textarea {
+                    id: "{textarea_id}",
+                    class: "w-full bg-gray-800 text-gray-200 text-xs p-2 rounded resize-none border border-gray-600 focus:border-blue-500 focus:outline-none overflow-y-auto",
+                    style: match manual_height() {
+                        Some(h) => format!("min-height: {TEXTAREA_MIN_HEIGHT}px; max-height: {TEXTAREA_MAX_HEIGHT}px; height: {h}px;"),
+                        None => format!("min-height: {TEXTAREA_MIN_HEIGHT}px; max-height: {TEXTAREA_MAX_HEIGHT}px;"),
+                    },
+                    placeholder: "Send message...",
+                    value: "{input_text}",
+                    oninput: move |evt| {
+                        input_text.set(evt.value());
+                        let now = js_sys::Date::now();
+                        if now - last_typing_sent() >= 1000.0 {
+                            last_typing_sent.set(now);
+                            ws::send_message(
+                                &ws_socket,
+                                &ws::ClientMessage::Typing { agent_id: aid.read().clone() },
+                            );
+                        }
+                    },
+                    onkeydown: move |evt| {
+                        if evt.key() == Key::Enter && !evt.modifiers().shift() {
+                            evt.prevent_default();
+                            do_send();
+                        }
+                    },
+                }
+                // Manual resize grip — top-right corner. Drag up to grow.
+                div {
+                    class: "absolute top-0 right-0 w-3 h-3 cursor-ns-resize opacity-40 hover:opacity-80",
+                    title: "Drag to resize",
+                    onmousedown: move |evt| {
+                        evt.stop_propagation();
                         evt.prevent_default();
-                        do_send();
+                        let current_h = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.get_element_by_id(&format!("textarea-{}", aid.read())))
+                            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+                            .map(|el| el.offset_height() as f64)
+                            .unwrap_or(TEXTAREA_MIN_HEIGHT);
+                        resize_start.set((evt.page_coordinates().y, current_h));
+                        resizing.set(true);
+                    },
+                    svg {
+                        view_box: "0 0 12 12",
+                        class: "w-3 h-3 text-gray-400",
+                        line { x1: "2", y1: "4", x2: "10", y2: "4", stroke: "currentColor", stroke_width: "1.5" }
+                        line { x1: "2", y1: "7", x2: "10", y2: "7", stroke: "currentColor", stroke_width: "1.5" }
                     }
-                },
+                }
             }
 
             div {
