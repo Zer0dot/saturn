@@ -18,6 +18,7 @@ pub fn SimLoop() -> Element {
     let mut sim_state = use_context::<Signal<SimState>>();
     let ui = use_context::<Signal<UiState>>();
     let mut particles = use_context::<Signal<ParticleState>>();
+    let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
 
     // Start sim on mount
     use_effect(move || {
@@ -93,6 +94,13 @@ pub fn SimLoop() -> Element {
 
                     if max_speed < params.equilibrium_threshold && !dragging {
                         sim_state.write().running = false;
+                        // Broadcast PositionUpdate for every node that moved
+                        // past SETTLE_EPSILON during the drag → settle window.
+                        // No-op outside of a drag (guarded by the
+                        // `pending_settle_broadcast` flag).
+                        crate::helpers::drag_settle::broadcast_settle_diff(
+                            ui, positions, ws_socket,
+                        );
                     }
                 }
 

@@ -98,6 +98,15 @@ pub struct UiState {
     /// the specified agent's history view. (agent_id, created_at).
     /// Cleared by HistoryView after it scrolls.
     pub scroll_target: Option<(String, f64)>,
+
+    /// Position snapshot captured at the start of a local drag. Used after
+    /// drag-end to diff every node's current position against this snapshot
+    /// and broadcast `PositionUpdate` for tethered neighbors the force sim
+    /// pushed while the user was dragging. `None` outside of an active drag.
+    pub drag_snapshot: Option<HashMap<String, (f64, f64)>>,
+    /// True between drag-end and the first sim-settle (or the 3s safety
+    /// timeout) — whichever fires first runs the diff-and-broadcast.
+    pub pending_settle_broadcast: bool,
 }
 
 impl Default for UiState {
@@ -129,6 +138,8 @@ impl Default for UiState {
             agent_panel_width: None,
             agent_panel_font_scale: 1.0,
             scroll_target: None,
+            drag_snapshot: None,
+            pending_settle_broadcast: false,
         }
     }
 }

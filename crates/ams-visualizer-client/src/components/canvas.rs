@@ -90,6 +90,19 @@ pub fn Canvas() -> Element {
                     p.last_mouse_x = mx;
                     p.last_mouse_y = my;
                 } else if let Some(node_id) = dragging {
+                    // Capture a position snapshot on the first frame of this
+                    // drag so `broadcast_settle_diff` can later send updates
+                    // for tethered neighbors the sim pushes while we drag.
+                    if ui.peek().drag_snapshot.is_none() {
+                        let snap: std::collections::HashMap<String, (f64, f64)> = positions
+                            .read()
+                            .positions
+                            .iter()
+                            .map(|(id, p)| (id.clone(), (p.x, p.y)))
+                            .collect();
+                        ui.write().drag_snapshot = Some(snap);
+                    }
+
                     let dx = mx - last_x;
                     let dy = my - last_y;
                     let world_dx = dx / zoom;
@@ -278,6 +291,10 @@ pub fn Canvas() -> Element {
                     ui.write().selected_node = Some(local_id);
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
+                    // Mark for settle-diff. SimLoop runs the broadcast on the
+                    // next equilibrium; the 3s timeout below is a safety net
+                    // in case the sim never settles (user keeps poking).
+                    ui_w.pending_settle_broadcast = ui_w.drag_snapshot.is_some();
                     drop(ui_w);
                     // Unpin agent so physics resumes after release. Effects
                     // don't participate in sim so pinned state is irrelevant
@@ -300,6 +317,17 @@ pub fn Canvas() -> Element {
                     );
                     // Wake the sim so link/repulsion forces settle after the drag
                     sim.write().running = true;
+
+                    // Safety timeout: if the sim never drops below equilibrium
+                    // (e.g. user is still poking sliders), force the settle
+                    // broadcast after 3s. If SimLoop already ran it,
+                    // `pending_settle_broadcast` is false and this no-ops.
+                    wasm_bindgen_futures::spawn_local(async move {
+                        gloo_timers::future::TimeoutFuture::new(3000).await;
+                        crate::helpers::drag_settle::broadcast_settle_diff(
+                            ui, positions, ws_socket,
+                        );
+                    });
                 } else {
                     ui_w.panning = false;
                     drop(ui_w);
