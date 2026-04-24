@@ -43,6 +43,17 @@ impl GraphState {
     }
 }
 
+/// Pointer tracking split out from `UiState` so that 60Hz mousemove writes
+/// during drag/pan don't invalidate subscribers of the larger UI signal
+/// (AgentPanel, HistoryView, etc.). Read by canvas (delta math) and graph
+/// layer (ghost-preview + connection-drag position). Writes happen in the
+/// Canvas mouse handlers.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PointerState {
+    pub last_mouse_x: f64,
+    pub last_mouse_y: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub selected_node: Option<String>,
@@ -57,8 +68,6 @@ pub struct UiState {
     pub dragging_node: Option<String>,
     pub pinned_node: Option<String>,
     pub panning: bool,
-    pub last_mouse_x: f64,
-    pub last_mouse_y: f64,
     pub mouse_down_x: f64,
     pub mouse_down_y: f64,
 
@@ -106,8 +115,6 @@ impl Default for UiState {
             dragging_node: None,
             pinned_node: None,
             panning: false,
-            last_mouse_x: 0.0,
-            last_mouse_y: 0.0,
             mouse_down_x: 0.0,
             mouse_down_y: 0.0,
             sidebar_open: true,
@@ -203,18 +210,65 @@ impl WorkstreamState {
     }
 }
 
-/// History buffer high watermark: drain when exceeded.
-pub const HISTORY_BUFFER_HIGH: usize = 100;
-/// History buffer low watermark: drain down to this many.
-pub const HISTORY_BUFFER_LOW: usize = 50;
+/// Per-agent history buffer high watermark: drain when exceeded.
+pub const HISTORY_BUFFER_HIGH: usize = 200;
+/// Per-agent history buffer low watermark: drain down to this many.
+pub const HISTORY_BUFFER_LOW: usize = 100;
 /// Inbox buffer high watermark: drain when exceeded.
 pub const INBOX_BUFFER_HIGH: usize = 200;
 /// Inbox buffer low watermark: drain down to this many.
 pub const INBOX_BUFFER_LOW: usize = 100;
 
+/// Per-agent SSE history buffer. Partitioned so a chatty agent can't evict
+/// entries belonging to an agent whose chat panel is currently closed — on
+/// re-open, the `HistoryView` drains its own bucket alongside the REST refetch
+/// (see the backfill pass in `card/history.rs`).
+///
+/// `invalidations` is a monotonic counter per agent bumped whenever AMS
+/// structurally rewrites that agent's history (compaction today; generalizes
+/// to any future "history_replaced" event). `HistoryView` watches its own
+/// agent's counter and triggers a fresh REST refetch when it advances.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryStreamState {
-    pub buffer: Vec<(String, HistoryEntry)>,
+    pub buffers: HashMap<String, Vec<HistoryEntry>>,
+    pub invalidations: HashMap<String, u64>,
+}
+
+impl HistoryStreamState {
+    /// Push an entry into the target agent's bucket, applying the per-agent cap.
+    pub fn push(&mut self, agent_id: String, entry: HistoryEntry) {
+        let bucket = self.buffers.entry(agent_id).or_default();
+        bucket.push(entry);
+        if bucket.len() > HISTORY_BUFFER_HIGH {
+            let excess = bucket.len() - HISTORY_BUFFER_LOW;
+            bucket.drain(..excess);
+        }
+    }
+
+    /// Remove and return all queued entries for an agent. Returns an empty Vec
+    /// when the bucket is missing or empty.
+    pub fn take(&mut self, agent_id: &str) -> Vec<HistoryEntry> {
+        self.buffers
+            .get_mut(agent_id)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Non-destructive peek — used to check whether a drain is worth scheduling.
+    pub fn has_pending(&self, agent_id: &str) -> bool {
+        self.buffers
+            .get(agent_id)
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    /// Mark an agent's cached history as stale. Clears any queued SSE entries
+    /// (they'd be pre-rewrite and pollute the fresh REST view) and bumps the
+    /// invalidation counter so any mounted `HistoryView` re-fetches.
+    pub fn invalidate(&mut self, agent_id: &str) {
+        self.buffers.remove(agent_id);
+        let counter = self.invalidations.entry(agent_id.to_string()).or_insert(0);
+        *counter += 1;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

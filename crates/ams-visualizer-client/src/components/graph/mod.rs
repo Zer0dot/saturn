@@ -16,27 +16,32 @@ use effect_node::{effect_port_position, EffectNodeRect};
 
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, NodeCategory, SimState, UiState};
+use crate::models::{GraphState, NodeCategory, NodePositions, PointerState, SimState, UiState};
 use node::NODE_RADIUS;
 
 /// Renders all graph elements: hulls, edges, particles, then nodes.
 #[component]
 pub fn GraphLayer() -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
+    let pointer = use_context::<Signal<PointerState>>();
     let ui = use_context::<Signal<UiState>>();
     let sim = use_context::<Signal<SimState>>();
     let mut hovered_conn = use_signal(|| None::<String>);
 
     let graph_read = graph.read();
+    let positions_read = positions.read();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
     let pinned = ui_read.pinned_cards.clone();
     let creating = ui_read.creating_node;
     let connecting = ui_read.connecting_from.clone();
-    let ghost_screen_x = ui_read.last_mouse_x;
-    let ghost_screen_y = ui_read.last_mouse_y;
     let camera = ui_read.camera.clone();
     drop(ui_read);
+    let (ghost_screen_x, ghost_screen_y) = {
+        let p = pointer.read();
+        (p.last_mouse_x, p.last_mouse_y)
+    };
 
     let (fade_duration, min_opacity) = {
         let p = &sim.read().params;
@@ -130,10 +135,7 @@ pub fn GraphLayer() -> Element {
         // inserted/removed during rapid re-renders. Remove workaround on Dioxus 0.8+.
         {
             let preview_path = connecting.as_ref().and_then(|(from_node_id, from_port_id)| {
-                // Find source node position (could be agent or effect)
-                let (src_x, src_y) = graph_read.nodes.get(from_node_id)
-                    .map(|n| (n.x, n.y))
-                    .or_else(|| graph_read.effects.get(from_node_id).map(|e| (e.x, e.y)))?;
+                let (src_x, src_y) = positions_read.xy(from_node_id)?;
 
                 // Source port position depends on node type
                 let is_effect_src = graph_read.effects.contains_key(from_node_id);
@@ -157,9 +159,10 @@ pub fn GraphLayer() -> Element {
                     // Check agent nodes
                     for node in graph_read.nodes.values() {
                         if node.id == *from_node_id { continue; }
+                        let Some((nx, ny)) = positions_read.xy(&node.id) else { continue };
                         for port in NodeCategory::Agent.ports() {
                             if fk.can_connect_either(port.kind) {
-                                let (qx, qy) = port_position(node.x, node.y, port.id);
+                                let (qx, qy) = port_position(nx, ny, port.id);
                                 let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
                                 if dist < snap_radius && (best.is_none() || dist < best.unwrap().0) {
                                     best = Some((dist, qx, qy));
@@ -170,9 +173,10 @@ pub fn GraphLayer() -> Element {
                     // Check effect nodes
                     for effect in graph_read.effects.values() {
                         if effect.id == *from_node_id { continue; }
+                        let Some((ex, ey)) = positions_read.xy(&effect.id) else { continue };
                         for port in NodeCategory::Effect.ports() {
                             if fk.can_connect_either(port.kind) {
-                                let (qx, qy) = effect_port_position(effect.x, effect.y, port.id);
+                                let (qx, qy) = effect_port_position(ex, ey, port.id);
                                 let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
                                 if dist < snap_radius && (best.is_none() || dist < best.unwrap().0) {
                                     best = Some((dist, qx, qy));
@@ -216,8 +220,6 @@ pub fn GraphLayer() -> Element {
                 title: node.title.clone(),
                 status: node.status.clone(),
                 workstream: node.workstream.clone(),
-                x: node.x,
-                y: node.y,
                 inbox_count: node.inbox_count,
                 selected: selected.as_deref() == Some(node.id.as_str()) || pinned.contains(&node.id),
                 compacting: node.compacting,
@@ -231,8 +233,6 @@ pub fn GraphLayer() -> Element {
                 key: "{effect.id}",
                 id: effect.id.clone(),
                 title: effect.title.clone(),
-                x: effect.x,
-                y: effect.y,
                 selected: selected.as_deref() == Some(effect.id.as_str()) || pinned.contains(&effect.id),
             }
         }

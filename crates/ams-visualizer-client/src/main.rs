@@ -20,9 +20,9 @@ use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
-    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, ParticleState,
-    PendingSendsState, PresenceState, SimParams, SimState, StreamingState, ToastKind, ToastState,
-    UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, NodePositions,
+    ParticleState, PendingSendsState, PointerState, Position, PresenceState, SimParams, SimState,
+    StreamingState, ToastKind, ToastState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -34,6 +34,10 @@ struct DevSettings {
     sim_params: Option<SimParams>,
     #[serde(default)]
     font_scale: Option<f64>,
+    #[serde(default)]
+    sidebar_open: Option<bool>,
+    #[serde(default)]
+    agent_panel_open: Option<bool>,
 }
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
@@ -47,6 +51,8 @@ fn main() {
 #[component]
 fn App() -> Element {
     let mut graph = use_context_provider(|| Signal::new(GraphState::default()));
+    let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
+    let _pointer = use_context_provider(|| Signal::new(PointerState::default()));
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
     let mut sim = use_context_provider(|| Signal::new(SimState::default()));
     let conn = use_context_provider(|| Signal::new(ConnectionState::default()));
@@ -71,9 +77,10 @@ fn App() -> Element {
     // runs once per session, even if the user logs out and back in.
     let mut bootstrapped = use_signal(|| false);
 
-    // Load persisted dev-panel settings (force sim params + panel font scale)
-    // from localStorage. Runs once before the save effect below so the defaults
-    // don't overwrite stored values. `settings_loaded` gates the save effect.
+    // Load persisted UI/dev settings (sim params, font scale, sidebar
+    // open-state) from localStorage. Runs once before the save effect below
+    // so defaults don't overwrite stored values. `settings_loaded` gates the
+    // save effect.
     let mut settings_loaded = use_signal(|| false);
     use_hook(|| {
         if let Some(stored) = helpers::storage::get_json::<DevSettings>(DEV_SETTINGS_KEY) {
@@ -83,20 +90,30 @@ fn App() -> Element {
             if let Some(scale) = stored.font_scale {
                 ui.write().agent_panel_font_scale = scale.clamp(0.5, 2.0);
             }
+            if let Some(open) = stored.sidebar_open {
+                ui.write().sidebar_open = open;
+            }
+            if let Some(open) = stored.agent_panel_open {
+                ui.write().agent_panel_open = open;
+            }
         }
         settings_loaded.set(true);
     });
 
-    // Persist dev-panel settings on change. Skip the initial render before
+    // Persist settings on change. Skip the initial render before
     // `settings_loaded` flips, so defaults don't clobber a stored config.
     use_effect(move || {
         if !settings_loaded() {
             return;
         }
+        let ui_r = ui.read();
         let settings = DevSettings {
             sim_params: Some(sim.read().params.clone()),
-            font_scale: Some(ui.read().agent_panel_font_scale),
+            font_scale: Some(ui_r.agent_panel_font_scale),
+            sidebar_open: Some(ui_r.sidebar_open),
+            agent_panel_open: Some(ui_r.agent_panel_open),
         };
+        drop(ui_r);
         helpers::storage::set_json(DEV_SETTINGS_KEY, &settings);
     });
 
@@ -139,7 +156,7 @@ fn App() -> Element {
                     ui.write().agent_panel_open = !current;
                 }
                 "f" | "F" if !ctrl => {
-                    fit_to_viewport(&graph, &mut ui);
+                    fit_to_viewport(&positions, &mut ui);
                 }
                 "e" | "E" if ctrl => {
                     kb.prevent_default();
@@ -234,7 +251,7 @@ fn App() -> Element {
         // no-op safely on missing nodes; agent.spawned inserts are idempotent
         // (REST overwrites); edge/particle creation for absent nodes is harmless.
         net::sse::connect_sse(net::sse::SseSignals {
-            graph, sim, conn, workstreams, ui, particles,
+            graph, positions, sim, conn, workstreams, ui, particles,
             history_stream, inbox_stream, streaming, ask_user, files,
             github_auth, toasts, users, current_user,
         });
@@ -260,13 +277,15 @@ fn App() -> Element {
                     // during the fetch window are transiently lost but refreshed by the
                     // next SSE event. A merge-based approach would preserve them but adds
                     // complexity for a ~100-500ms window that self-heals.
-                    // Fetch effects
+                    // Fetch effects. Initial positions (deterministic by id
+                    // hash) are written to the positions signal; Welcome
+                    // overrides with server-persisted positions when the WS
+                    // connects.
                     let mut effects = HashMap::new();
+                    let mut effect_positions: Vec<(String, f64, f64)> = Vec::new();
                     if let Ok(effect_data) = net::api::fetch_effects().await {
                         for ed in effect_data {
-                            let hash = ed.id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-                            let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
-                            let radius = 100.0 + (hash % 200) as f64;
+                            let (x, y) = net::api::initial_position_for(&ed.id);
                             let mut effect = models::EffectNode::new(ed.id.clone(), ed.title);
                             effect.node_type = ed.node_type;
                             effect.config = models::HttpEffectConfig {
@@ -278,8 +297,7 @@ fn App() -> Element {
                                 payload_template: ed.config.get("payload_template").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
                             };
                             effect.discoverable = ed.discoverable;
-                            effect.x = angle.cos() * radius;
-                            effect.y = angle.sin() * radius;
+                            effect_positions.push((ed.id.clone(), x, y));
                             effects.insert(ed.id, effect);
                         }
                     }
@@ -299,6 +317,23 @@ fn App() -> Element {
                                     });
                                 }
                             }
+                        }
+                    }
+
+                    // Seed positions for every agent + effect before flipping
+                    // the graph. Welcome (WS) will overlay server-persisted
+                    // positions once the socket connects.
+                    {
+                        let mut pos_w = positions.write();
+                        for id in nodes.keys() {
+                            let (x, y) = net::api::initial_position_for(id);
+                            pos_w
+                                .positions
+                                .entry(id.clone())
+                                .or_insert_with(|| Position::at(x, y));
+                        }
+                        for (id, x, y) in effect_positions {
+                            pos_w.positions.entry(id).or_insert_with(|| Position::at(x, y));
                         }
                     }
 
@@ -324,7 +359,7 @@ fn App() -> Element {
                     // Must run after fetch_users() so the Welcome handler can
                     // resolve display names from the populated UsersState.
                     net::ws::connect_ws(
-                        net::ws::WsSignals { presence, users, graph, ui },
+                        net::ws::WsSignals { presence, users, graph, positions, ui },
                         ws_socket,
                     );
 
@@ -376,7 +411,9 @@ fn App() -> Element {
                         bootstrapped.set(false);
                     } else {
                         // No AMS server — use mock data so the canvas isn't empty.
-                        *graph.write() = mock_graph();
+                        let (mock_g, mock_pos) = mock_graph();
+                        *graph.write() = mock_g;
+                        *positions.write() = mock_pos;
                     }
                 }
             }
@@ -491,9 +528,9 @@ fn github_error_toast(code: &str) -> (ToastKind, String) {
     }
 }
 
-fn fit_to_viewport(graph: &Signal<GraphState>, ui: &mut Signal<UiState>) {
-    let g = graph.read();
-    if g.nodes.is_empty() {
+fn fit_to_viewport(positions: &Signal<NodePositions>, ui: &mut Signal<UiState>) {
+    let p = positions.read();
+    if p.positions.is_empty() {
         return;
     }
 
@@ -502,13 +539,13 @@ fn fit_to_viewport(graph: &Signal<GraphState>, ui: &mut Signal<UiState>) {
     let mut max_x = f64::MIN;
     let mut max_y = f64::MIN;
 
-    for node in g.nodes.values() {
-        min_x = min_x.min(node.x);
-        min_y = min_y.min(node.y);
-        max_x = max_x.max(node.x);
-        max_y = max_y.max(node.y);
+    for pos in p.positions.values() {
+        min_x = min_x.min(pos.x);
+        min_y = min_y.min(pos.y);
+        max_x = max_x.max(pos.x);
+        max_y = max_y.max(pos.y);
     }
-    drop(g);
+    drop(p);
 
     let padding = 80.0;
     min_x -= padding;
@@ -538,41 +575,36 @@ fn fit_to_viewport(graph: &Signal<GraphState>, ui: &mut Signal<UiState>) {
     ui_w.camera.y = vh / 2.0 - cy * zoom;
 }
 
-fn mock_graph() -> GraphState {
+fn mock_graph() -> (GraphState, NodePositions) {
     let mut nodes = HashMap::new();
+    let mut pos_map: HashMap<String, Position> = HashMap::new();
 
     let mut orch = AgentNode::new("a1".into(), "orchestrator".into(), Some("coordinator".into()), None);
-    orch.x = 0.0;
-    orch.y = 0.0;
     orch.status = AgentStatus::Executing;
     orch.inbox_count = 3;
     nodes.insert("a1".into(), orch);
+    pos_map.insert("a1".into(), Position::at(0.0, 0.0));
 
-    let mut researcher = AgentNode::new("a2".into(), "researcher".into(), Some("code_review".into()), Some("a1".into()));
-    researcher.x = 150.0;
-    researcher.y = -120.0;
-    researcher.workstream = Some("ws-auth".into());
-    nodes.insert("a2".into(), researcher);
+    let researcher = AgentNode::new("a2".into(), "researcher".into(), Some("code_review".into()), Some("a1".into()));
+    nodes.insert("a2".into(), AgentNode { workstream: Some("ws-auth".into()), ..researcher });
+    pos_map.insert("a2".into(), Position::at(150.0, -120.0));
 
     let mut writer = AgentNode::new("a3".into(), "writer".into(), Some("documentation".into()), Some("a1".into()));
-    writer.x = 150.0;
-    writer.y = 120.0;
     writer.workstream = Some("ws-auth".into());
     writer.inbox_count = 1;
     nodes.insert("a3".into(), writer);
+    pos_map.insert("a3".into(), Position::at(150.0, 120.0));
 
     let mut reviewer = AgentNode::new("a4".into(), "reviewer".into(), Some("qa".into()), Some("a2".into()));
-    reviewer.x = 300.0;
-    reviewer.y = -60.0;
     reviewer.status = AgentStatus::Terminated;
     nodes.insert("a4".into(), reviewer);
+    pos_map.insert("a4".into(), Position::at(300.0, -60.0));
 
     let mut deployer = AgentNode::new("a5".into(), "deployer".into(), Some("ops".into()), Some("a1".into()));
-    deployer.x = 300.0;
-    deployer.y = 60.0;
     deployer.status = AgentStatus::Executing;
     deployer.workstream = Some("ws-deploy".into());
     nodes.insert("a5".into(), deployer);
+    pos_map.insert("a5".into(), Position::at(300.0, 60.0));
 
     let edge_list = vec![
         Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: true, unprocessed_count: 0, pending_callback_count: 0 },
@@ -585,5 +617,8 @@ fn mock_graph() -> GraphState {
         .map(|e| ((e.from.clone(), e.to.clone()), e))
         .collect();
 
-    GraphState { nodes, edges, connections: Vec::new(), effects: HashMap::new() }
+    (
+        GraphState { nodes, edges, connections: Vec::new(), effects: HashMap::new() },
+        NodePositions { positions: pos_map },
+    )
 }

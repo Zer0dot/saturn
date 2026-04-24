@@ -1,7 +1,10 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::{node_fill, node_stroke, user_color, workstream_color};
-use crate::models::{AgentStatus, AskUserState, Connection, CurrentUserState, GraphState, NodeCategory, PresenceState, UiState};
+use crate::models::{
+    AgentStatus, AskUserState, Connection, CurrentUserState, GraphState, NodeCategory,
+    NodePositions, PointerState, PresenceState, UiState,
+};
 
 pub const NODE_RADIUS: f64 = 20.0;
 
@@ -11,8 +14,6 @@ pub fn NodeCircle(
     title: String,
     status: AgentStatus,
     workstream: Option<String>,
-    x: f64,
-    y: f64,
     inbox_count: u32,
     selected: bool,
     compacting: bool,
@@ -20,10 +21,17 @@ pub fn NodeCircle(
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
+    let mut positions = use_context::<Signal<NodePositions>>();
+    let mut pointer = use_context::<Signal<PointerState>>();
     let ask_user = use_context::<Signal<AskUserState>>();
     let presence = use_context::<Signal<PresenceState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let has_pending_question = ask_user.read().pending.iter().any(|q| q.agent_id == id);
+
+    // Read this node's current position. Position lives in its own signal so
+    // that AgentPanel/HistoryView (which subscribe to `graph` only) aren't
+    // re-rendered when positions change at 60Hz during drag or sim tick.
+    let (x, y) = positions.read().xy(&id).unwrap_or((0.0, 0.0));
 
     // Check if any remote user has this agent focused
     let remote_focus = presence
@@ -181,8 +189,8 @@ pub fn NodeCircle(
                     let prev_pinned = ui.read().pinned_node.clone();
                     if let Some(ref prev_id) = prev_pinned {
                         if prev_id != &node_id_down {
-                            if let Some(prev_node) = graph.write().nodes.get_mut(prev_id) {
-                                prev_node.pinned = false;
+                            if let Some(pos) = positions.write().positions.get_mut(prev_id) {
+                                pos.pinned = false;
                             }
                         }
                     }
@@ -190,10 +198,12 @@ pub fn NodeCircle(
                     let mut ui_w = ui.write();
                     ui_w.dragging_node = Some(node_id_down.clone());
                     ui_w.pinned_node = Some(node_id_down.clone());
-                    ui_w.last_mouse_x = coords.x;
-                    ui_w.last_mouse_y = coords.y;
                     ui_w.mouse_down_x = coords.x;
                     ui_w.mouse_down_y = coords.y;
+                    drop(ui_w);
+                    let mut p = pointer.write();
+                    p.last_mouse_x = coords.x;
+                    p.last_mouse_y = coords.y;
                 },
                 // SVG title element for native tooltip
                 title { "{tooltip}" }

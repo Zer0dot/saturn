@@ -1,3 +1,4 @@
+/// Effect topology. Position lives in `NodePositions`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectNode {
     pub id: String,
@@ -5,8 +6,6 @@ pub struct EffectNode {
     pub node_type: String,
     pub config: HttpEffectConfig,
     pub discoverable: bool,
-    pub x: f64,
-    pub y: f64,
 }
 
 impl EffectNode {
@@ -17,8 +16,6 @@ impl EffectNode {
             node_type: "http".to_string(),
             config: HttpEffectConfig::default(),
             discoverable: false,
-            x: 0.0,
-            y: 0.0,
         }
     }
 }

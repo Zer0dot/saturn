@@ -15,6 +15,7 @@ const MAX_BACKOFF_MS: u32 = 30_000;
 #[derive(Clone, Copy)]
 pub struct SseSignals {
     pub graph: Signal<GraphState>,
+    pub positions: Signal<NodePositions>,
     pub sim: Signal<SimState>,
     pub conn: Signal<ConnectionState>,
     pub workstreams: Signal<WorkstreamState>,
@@ -35,6 +36,7 @@ pub struct SseSignals {
 pub fn connect_sse(ctx: SseSignals) {
     let SseSignals {
         mut graph,
+        mut positions,
         mut sim,
         mut conn,
         mut workstreams,
@@ -112,6 +114,13 @@ pub fn connect_sse(ctx: SseSignals) {
                     if conn.to_node == local_id { conn.to_node = id.clone(); }
                 }
                 drop(g);
+                // Move the position under the new id
+                {
+                    let mut pos_w = positions.write();
+                    if let Some(pos) = pos_w.positions.remove(&local_id) {
+                        pos_w.positions.insert(id.clone(), pos);
+                    }
+                }
                 // Update UI state references
                 let mut ui_w = ui.write();
                 if ui_w.selected_node.as_deref() == Some(&local_id) {
@@ -133,38 +142,45 @@ pub fn connect_sse(ctx: SseSignals) {
                     ui_w.card_tabs.insert(id.clone(), tab);
                 }
             } else {
-                let mut node = AgentNode::new(id.clone(), title, role, parent_id.clone());
+                let node = AgentNode::new(id.clone(), title, role, parent_id.clone());
 
                 // Spawn near parent (or centroid if no parent) with a small random offset
                 let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
                 let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
                 let offset = 30.0 + (hash % 40) as f64;
 
+                let pos_r = positions.read();
                 let (base_x, base_y) = if let Some(ref pid) = parent_id {
-                    g.nodes.get(pid)
-                        .map(|p| (p.x, p.y))
-                        .unwrap_or((0.0, 0.0))
+                    pos_r.xy(pid).unwrap_or((0.0, 0.0))
                 } else {
-                    let count = g.nodes.len() as f64;
-                    if count > 0.0 {
-                        let cx = g.nodes.values().map(|n| n.x).sum::<f64>() / count;
-                        let cy = g.nodes.values().map(|n| n.y).sum::<f64>() / count;
+                    let pos_count = pos_r.positions.len() as f64;
+                    if pos_count > 0.0 {
+                        let cx = pos_r.positions.values().map(|p| p.x).sum::<f64>() / pos_count;
+                        let cy = pos_r.positions.values().map(|p| p.y).sum::<f64>() / pos_count;
                         (cx, cy)
                     } else {
                         (0.0, 0.0)
                     }
                 };
+                drop(pos_r);
 
-                node.x = base_x + angle.cos() * offset;
-                node.y = base_y + angle.sin() * offset;
+                let spawn_x = base_x + angle.cos() * offset;
+                let spawn_y = base_y + angle.sin() * offset;
 
                 if let Some(ref pid) = parent_id {
                     g.ensure_edge(pid.clone(), id.clone());
                 }
                 // Skip insert if node already exists (e.g. replace_node_id already
                 // ran before SSE arrived). Preserves user's position and state.
-                g.nodes.entry(id).or_insert(node);
+                let inserted = !g.nodes.contains_key(&id);
+                g.nodes.entry(id.clone()).or_insert(node);
                 drop(g);
+                if inserted {
+                    positions.write().insert(
+                        id,
+                        crate::models::Position::at(spawn_x, spawn_y),
+                    );
+                }
             }
             sim.write().running = true;
         }
@@ -433,12 +449,7 @@ pub fn connect_sse(ctx: SseSignals) {
                     fs.insert_unique(fr);
                 }
             }
-            let mut stream = history_stream.write();
-            stream.buffer.push((agent_id, entry));
-            // Cap buffer when no card is draining it
-            if stream.buffer.len() > HISTORY_BUFFER_HIGH {
-                stream.buffer.drain(..HISTORY_BUFFER_LOW);
-            }
+            history_stream.write().push(agent_id, entry);
         }
         update_timestamp(&mut conn);
     });
@@ -470,6 +481,11 @@ pub fn connect_sse(ctx: SseSignals) {
             if let Some(node) = graph.write().nodes.get_mut(&agent_id) {
                 node.compacting = false;
             }
+            // AMS has rewritten this agent's history (N entries → 1 summary row).
+            // Invalidate our cached view so the active `HistoryView` re-fetches
+            // and the stale pre-compaction entries don't merge back via the
+            // SSE buffer.
+            history_stream.write().invalidate(&agent_id);
         }
         update_timestamp(&mut conn);
     });
@@ -515,18 +531,19 @@ pub fn connect_sse(ctx: SseSignals) {
             serde_json::from_str::<SseEvent>(data)
         {
             let mut g = graph.write();
+            let inserted = !g.effects.contains_key(&id);
             g.effects.entry(id.clone()).or_insert_with(|| {
-                let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-                let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
-                let radius = 100.0 + (hash % 200) as f64;
-                let mut effect = EffectNode::new(id, title);
+                let mut effect = EffectNode::new(id.clone(), title);
                 effect.node_type = node_type;
                 effect.config = config_from_json(&config);
                 effect.discoverable = discoverable;
-                effect.x = angle.cos() * radius;
-                effect.y = angle.sin() * radius;
                 effect
             });
+            drop(g);
+            if inserted {
+                let (x, y) = crate::net::api::initial_position_for(&id);
+                positions.write().insert(id, crate::models::Position::at(x, y));
+            }
         }
         update_timestamp(&mut conn);
     });

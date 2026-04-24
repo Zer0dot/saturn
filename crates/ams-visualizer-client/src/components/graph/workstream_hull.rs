@@ -2,13 +2,15 @@ use dioxus::prelude::*;
 
 use crate::helpers::color::workstream_color;
 use crate::helpers::geometry::convex_hull;
-use crate::models::GraphState;
+use crate::models::{GraphState, NodePositions};
 
 /// Render convex hull backgrounds for workstream clusters.
 #[component]
 pub fn WorkstreamHulls() -> Element {
     let graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
     let graph_read = graph.read();
+    let positions_read = positions.read();
 
     // Group nodes by workstream
     let mut ws_groups: std::collections::HashMap<String, Vec<(f64, f64)>> =
@@ -16,10 +18,9 @@ pub fn WorkstreamHulls() -> Element {
 
     for node in graph_read.nodes.values() {
         if let Some(ref ws) = node.workstream {
-            ws_groups
-                .entry(ws.clone())
-                .or_default()
-                .push((node.x, node.y));
+            if let Some((x, y)) = positions_read.xy(&node.id) {
+                ws_groups.entry(ws.clone()).or_default().push((x, y));
+            }
         }
     }
 

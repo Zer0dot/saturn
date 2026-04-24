@@ -20,7 +20,8 @@ impl AgentStatus {
     }
 }
 
-
+/// Agent topology. Physical state (x, y, vx, vy, pinned, mass) lives in
+/// `NodePositions` under its own signal — see `models/position.rs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentNode {
     // Data from API
@@ -30,14 +31,6 @@ pub struct AgentNode {
     pub status: AgentStatus,
     pub workstream: Option<String>,
     pub parent_id: Option<String>,
-
-    // Layout (force sim)
-    pub x: f64,
-    pub y: f64,
-    pub vx: f64,
-    pub vy: f64,
-    pub mass: f64,
-    pub pinned: bool,
 
     // Config
     pub prompt_addendum: Option<String>,
@@ -61,16 +54,9 @@ impl AgentNode {
             parent_id,
             prompt_addendum: None,
             model: None,
-            x: 0.0,
-            y: 0.0,
-            vx: 0.0,
-            vy: 0.0,
-            mass: 1.0,
-            pinned: false,
             inbox_count: 0,
             compacting: false,
             interrupted: false,
         }
     }
-
 }

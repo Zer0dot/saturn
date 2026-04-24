@@ -3,7 +3,10 @@ use dioxus::prelude::*;
 use crate::components::graph::GraphLayer;
 use crate::components::graph::connection::port_position;
 use crate::components::graph::effect_node::effect_port_position;
-use crate::models::{AgentNode, Connection, EffectNode, GraphState, NodeCategory, SimState, UiState};
+use crate::models::{
+    AgentNode, Connection, EffectNode, GraphState, NodeCategory, NodePositions, PointerState,
+    Position, SimState, UiState,
+};
 use crate::net::ws;
 
 /// SVG canvas with pan/zoom. Full viewport between toolbar and status bar.
@@ -11,6 +14,8 @@ use crate::net::ws;
 pub fn Canvas() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
+    let mut positions = use_context::<Signal<NodePositions>>();
+    let mut pointer = use_context::<Signal<PointerState>>();
     let mut sim = use_context::<Signal<SimState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
     let mut last_cursor_send = use_signal(|| 0.0f64);
@@ -34,10 +39,12 @@ pub fn Canvas() -> Element {
                     let coords = evt.page_coordinates();
                     let mut ui_w = ui.write();
                     ui_w.panning = true;
-                    ui_w.last_mouse_x = coords.x;
-                    ui_w.last_mouse_y = coords.y;
                     ui_w.mouse_down_x = coords.x;
                     ui_w.mouse_down_y = coords.y;
+                    drop(ui_w);
+                    let mut p = pointer.write();
+                    p.last_mouse_x = coords.x;
+                    p.last_mouse_y = coords.y;
                 }
             },
 
@@ -52,71 +59,76 @@ pub fn Canvas() -> Element {
                 let dragging = ui_read.dragging_node.clone();
                 let creating = ui_read.creating_node.is_some();
                 let connecting = ui_read.connecting_from.is_some();
-                let last_x = ui_read.last_mouse_x;
-                let last_y = ui_read.last_mouse_y;
                 let zoom = ui_read.camera.zoom;
                 drop(ui_read);
+                let (last_x, last_y) = {
+                    let p = pointer.peek();
+                    (p.last_mouse_x, p.last_mouse_y)
+                };
 
                 if connecting {
                     // Track cursor for connection preview (element-relative coords)
                     let el = evt.element_coordinates();
-                    let mut ui_w = ui.write();
-                    ui_w.last_mouse_x = el.x;
-                    ui_w.last_mouse_y = el.y;
+                    let mut p = pointer.write();
+                    p.last_mouse_x = el.x;
+                    p.last_mouse_y = el.y;
                 } else if creating {
                     // Track cursor for ghost preview (element-relative coords
                     // so screen_to_world works correctly with the camera transform)
                     let el = evt.element_coordinates();
-                    let mut ui_w = ui.write();
-                    ui_w.last_mouse_x = el.x;
-                    ui_w.last_mouse_y = el.y;
+                    let mut p = pointer.write();
+                    p.last_mouse_x = el.x;
+                    p.last_mouse_y = el.y;
                 } else if panning {
                     let dx = mx - last_x;
                     let dy = my - last_y;
                     let mut ui_w = ui.write();
                     ui_w.camera.x += dx;
                     ui_w.camera.y += dy;
-                    ui_w.last_mouse_x = mx;
-                    ui_w.last_mouse_y = my;
+                    drop(ui_w);
+                    let mut p = pointer.write();
+                    p.last_mouse_x = mx;
+                    p.last_mouse_y = my;
                 } else if let Some(node_id) = dragging {
                     let dx = mx - last_x;
                     let dy = my - last_y;
                     let world_dx = dx / zoom;
                     let world_dy = dy / zoom;
-                    let mut graph_w = graph.write();
-                    if let Some(node) = graph_w.nodes.get_mut(&node_id) {
-                        node.x += world_dx;
-                        node.y += world_dy;
-                        node.vx = 0.0;
-                        node.vy = 0.0;
-                        node.pinned = true;
-                    } else if let Some(effect) = graph_w.effects.get_mut(&node_id) {
-                        effect.x += world_dx;
-                        effect.y += world_dy;
+                    let is_agent = graph.read().nodes.contains_key(&node_id);
+                    let mut pos_w = positions.write();
+                    let pos = pos_w.positions.entry(node_id.clone()).or_default();
+                    pos.x += world_dx;
+                    pos.y += world_dy;
+                    pos.vx = 0.0;
+                    pos.vy = 0.0;
+                    if is_agent {
+                        pos.pinned = true;
                     }
-                    // Broadcast live drag position to other users (~10Hz)
-                    let pos = graph_w.nodes.get(&node_id)
-                        .map(|n| (n.x, n.y))
-                        .or_else(|| graph_w.effects.get(&node_id).map(|e| (e.x, e.y)));
-                    drop(graph_w);
-                    if let Some((nx, ny)) = pos {
-                        let now = js_sys::Date::now();
-                        if now - last_position_send() >= 33.0 {
-                            last_position_send.set(now);
-                            ws::send_message(
-                                &ws_socket,
-                                &ws::ClientMessage::PositionUpdate {
-                                    node_id,
-                                    x: nx,
-                                    y: ny,
-                                },
-                            );
-                        }
+                    let (nx, ny) = (pos.x, pos.y);
+                    drop(pos_w);
+
+                    let now = js_sys::Date::now();
+                    if now - last_position_send() >= 33.0 {
+                        last_position_send.set(now);
+                        ws::send_message(
+                            &ws_socket,
+                            &ws::ClientMessage::PositionUpdate {
+                                node_id,
+                                x: nx,
+                                y: ny,
+                            },
+                        );
                     }
-                    let mut ui_w = ui.write();
-                    ui_w.last_mouse_x = mx;
-                    ui_w.last_mouse_y = my;
-                    sim.write().running = true;
+                    let mut p = pointer.write();
+                    p.last_mouse_x = mx;
+                    p.last_mouse_y = my;
+                    drop(p);
+                    // Only flip the sim on once per drag — writing every frame
+                    // would re-render every `sim.read()` subscriber (HistoryView
+                    // reads `sim.params.history_batch_size`) at 60Hz.
+                    if !sim.peek().running {
+                        sim.write().running = true;
+                    }
                 }
 
                 // Broadcast cursor position to other users via viz-server WS.
@@ -158,12 +170,14 @@ pub fn Canvas() -> Element {
                     if let Some(fk) = from_kind {
                         let mut best: Option<(f64, String, &'static str)> = None;
                         let g = graph.read();
+                        let pos_r = positions.read();
                         // Check agent ports
                         for node in g.nodes.values() {
                             if node.id == from_node { continue; }
+                            let Some((nx, ny)) = pos_r.xy(&node.id) else { continue };
                             for port in NodeCategory::Agent.ports() {
                                 if fk.can_connect_either(port.kind) {
-                                    let (px, py) = port_position(node.x, node.y, port.id);
+                                    let (px, py) = port_position(nx, ny, port.id);
                                     let dist = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
                                     if dist < snap_radius && (best.is_none() || dist < best.as_ref().unwrap().0) {
                                         best = Some((dist, node.id.clone(), port.id));
@@ -174,9 +188,10 @@ pub fn Canvas() -> Element {
                         // Check effect ports
                         for effect in g.effects.values() {
                             if effect.id == from_node { continue; }
+                            let Some((ex, ey)) = pos_r.xy(&effect.id) else { continue };
                             for port in NodeCategory::Effect.ports() {
                                 if fk.can_connect_either(port.kind) {
-                                    let (px, py) = effect_port_position(effect.x, effect.y, port.id);
+                                    let (px, py) = effect_port_position(ex, ey, port.id);
                                     let dist = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
                                     if dist < snap_radius && (best.is_none() || dist < best.as_ref().unwrap().0) {
                                         best = Some((dist, effect.id.clone(), port.id));
@@ -184,6 +199,7 @@ pub fn Canvas() -> Element {
                                 }
                             }
                         }
+                        drop(pos_r);
                         drop(g);
 
                         if let Some((_, target_node, target_port)) = best {
@@ -242,41 +258,38 @@ pub fn Canvas() -> Element {
                             // Empty title — user types a name and commits with
                             // Enter (or the debounced save fires). Agent is not
                             // created in AMS until the user commits a name.
-                            let mut node = AgentNode::new(
+                            let node = AgentNode::new(
                                 local_id.clone(), String::new(), None, None,
                             );
-                            node.x = wx;
-                            node.y = wy;
-                            node.pinned = true;
                             graph.write().nodes.insert(local_id.clone(), node);
+                            positions.write().insert(
+                                local_id.clone(),
+                                Position { x: wx, y: wy, pinned: true, ..Default::default() },
+                            );
                             sim.write().running = true;
                         }
                         _ => {
                             let title = format!("HTTP {num}");
-                            let mut effect = EffectNode::new(local_id.clone(), title);
-                            effect.x = wx;
-                            effect.y = wy;
+                            let effect = EffectNode::new(local_id.clone(), title);
                             graph.write().effects.insert(local_id.clone(), effect);
+                            positions.write().insert(local_id.clone(), Position::at(wx, wy));
                         }
                     }
                     ui.write().selected_node = Some(local_id);
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
                     drop(ui_w);
-                    let mut graph_w = graph.write();
-                    if let Some(node) = graph_w.nodes.get_mut(&node_id) {
-                        node.vx = 0.0;
-                        node.vy = 0.0;
-                        // Unpin so the node participates in physics after release.
-                        // Position is persisted to viz-server regardless.
-                        node.pinned = false;
-                    }
-                    // Send position to viz-server for persistence + broadcast
-                    let (x, y) = graph_w.nodes.get(&node_id)
-                        .map(|n| (n.x, n.y))
-                        .or_else(|| graph_w.effects.get(&node_id).map(|e| (e.x, e.y)))
-                        .unwrap_or((0.0, 0.0));
-                    drop(graph_w);
+                    // Unpin agent so physics resumes after release. Effects
+                    // don't participate in sim so pinned state is irrelevant
+                    // for them.
+                    let (x, y) = {
+                        let mut pos_w = positions.write();
+                        let pos = pos_w.positions.entry(node_id.clone()).or_default();
+                        pos.vx = 0.0;
+                        pos.vy = 0.0;
+                        pos.pinned = false;
+                        (pos.x, pos.y)
+                    };
                     ws::send_message(
                         &ws_socket,
                         &ws::ClientMessage::PositionUpdate {
@@ -302,10 +315,9 @@ pub fn Canvas() -> Element {
                 let drag_id = ui_w.dragging_node.take();
                 drop(ui_w);
                 if let Some(id) = drag_id {
-                    let mut graph_w = graph.write();
-                    if let Some(node) = graph_w.nodes.get_mut(&id) {
-                        node.vx = 0.0;
-                        node.vy = 0.0;
+                    if let Some(pos) = positions.write().positions.get_mut(&id) {
+                        pos.vx = 0.0;
+                        pos.vy = 0.0;
                     }
                 }
             },

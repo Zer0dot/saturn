@@ -80,11 +80,6 @@ impl From<GraphNodeData> for AgentNode {
             "terminated" => AgentStatus::Terminated,
             _ => AgentStatus::Idle,
         };
-        // Random-ish initial positions based on ID hash
-        let hash = data.id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-        let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
-        let radius = 100.0 + (hash % 200) as f64;
-
         AgentNode {
             id: data.id,
             title: data.title,
@@ -94,17 +89,22 @@ impl From<GraphNodeData> for AgentNode {
             parent_id: data.parent_id,
             prompt_addendum: None,
             model: None,
-            x: angle.cos() * radius,
-            y: angle.sin() * radius,
-            vx: 0.0,
-            vy: 0.0,
-            mass: 1.0,
-            pinned: false,
             inbox_count: 0,
             compacting: false,
             interrupted: false,
         }
     }
+}
+
+/// Deterministic fallback position for a node id. Used when bootstrap or a
+/// spawn event doesn't have a better position (no localStorage, no viz-server
+/// seed). Produces a ring around the origin scaled by the id hash so nodes
+/// don't all stack at (0, 0).
+pub fn initial_position_for(id: &str) -> (f64, f64) {
+    let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
+    let radius = 100.0 + (hash % 200) as f64;
+    (angle.cos() * radius, angle.sin() * radius)
 }
 
 /// Fetch a single agent's full details (includes system_prompt).

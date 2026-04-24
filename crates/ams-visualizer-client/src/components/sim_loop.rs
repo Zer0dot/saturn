@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
-use crate::models::{GraphState, ParticleState, SimState, UiState};
+use crate::models::{GraphState, NodePositions, ParticleState, SimState, UiState};
 use crate::sim;
 
 use crate::models::{PARTICLE_FRAME_HIGH, PARTICLE_FRAME_LOW};
@@ -13,7 +13,8 @@ type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 /// Invisible component that drives the force simulation via requestAnimationFrame.
 #[component]
 pub fn SimLoop() -> Element {
-    let mut graph = use_context::<Signal<GraphState>>();
+    let graph = use_context::<Signal<GraphState>>();
+    let mut positions = use_context::<Signal<NodePositions>>();
     let mut sim_state = use_context::<Signal<SimState>>();
     let ui = use_context::<Signal<UiState>>();
     let mut particles = use_context::<Signal<ParticleState>>();
@@ -79,14 +80,18 @@ pub fn SimLoop() -> Element {
                     let params = sim_state.read().params.clone();
                     let dragging = ui.read().dragging_node.is_some();
 
-                    let mut graph_w = graph.write();
-                    // mem::take + move-back: avoids borrow conflict between nodes and edges
-                    let edges = std::mem::take(&mut graph_w.edges);
-                    let max_speed = sim::tick(&mut graph_w.nodes, &edges, &params);
-                    graph_w.edges = edges;
+                    // Positions live in their own signal so drag + sim writes
+                    // at 60Hz don't invalidate subscribers of the topology-only
+                    // `GraphState`. Read graph immutably for nodes + edges,
+                    // mutate positions only.
+                    let graph_r = graph.read();
+                    let mut pos_w = positions.write();
+                    let max_speed =
+                        sim::tick(&graph_r.nodes, &graph_r.edges, &mut pos_w.positions, &params);
+                    drop(pos_w);
+                    drop(graph_r);
 
                     if max_speed < params.equilibrium_threshold && !dragging {
-                        drop(graph_w);
                         sim_state.write().running = false;
                     }
                 }

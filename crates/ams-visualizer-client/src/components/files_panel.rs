@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::helpers::format::{relative_time, truncate_text};
-use crate::models::{FileRef, FilesState, GraphState, UiState};
+use crate::models::{FileRef, FilesState, GraphState, NodePositions, UiState};
 use crate::net::api::BASE_URL;
 
 /// Global Files panel. Aggregates all `[File: ...]` markers observed in agent
@@ -56,6 +56,7 @@ pub fn FilesPanel() -> Element {
 fn FileRow(file: FileRef) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
 
     let url = format!("{}/files/{}", BASE_URL, file.filename);
     let is_image = file.mime_type.starts_with("image/");
@@ -75,9 +76,7 @@ fn FileRow(file: FileRef) -> Element {
     let jump_created_at = file.created_at;
     let on_jump = move |_| {
         // Focus camera on the agent node (centered at current zoom)
-        let g = graph.read();
-        let node_pos = g.nodes.get(&jump_agent_id).map(|n| (n.x, n.y));
-        drop(g);
+        let node_pos = positions.read().xy(&jump_agent_id);
         if let Some((nx, ny)) = node_pos {
             // Read viewport size from the #canvas element (same as fit_to_viewport)
             let (vw, vh) = web_sys::window()

@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::models::GraphState;
+use crate::models::NodePositions;
 
 #[component]
 pub fn EdgeLine(
@@ -10,15 +10,16 @@ pub fn EdgeLine(
     pending_callback: bool,
     edge_opacity: f64,
 ) -> Element {
-    let graph = use_context::<Signal<GraphState>>();
-    let graph_read = graph.read();
+    let positions = use_context::<Signal<NodePositions>>();
+    let p = positions.read();
 
-    let from_node = graph_read.nodes.get(&from_id);
-    let to_node = graph_read.nodes.get(&to_id);
-
-    let (x1, y1, x2, y2) = match (from_node, to_node) {
-        (Some(f), Some(t)) => (f.x, f.y, t.x, t.y),
-        _ => return rsx! {},
+    let (x1, y1) = match p.xy(&from_id) {
+        Some(pos) => pos,
+        None => return rsx! {},
+    };
+    let (x2, y2) = match p.xy(&to_id) {
+        Some(pos) => pos,
+        None => return rsx! {},
     };
 
     // Log-scale thickness: 1 + ln(1 + count)

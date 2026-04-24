@@ -1,13 +1,28 @@
-use crate::models::{AgentNode, Edge, EdgeKey, SimParams};
+use crate::models::{AgentNode, Edge, EdgeKey, Position, SimParams};
 use std::collections::HashMap;
 
-/// Node-node repulsion (inverse-square falloff).
-pub fn apply_repulsion(nodes: &mut [&mut AgentNode], params: &SimParams) {
-    let len = nodes.len();
+/// Node-node repulsion (inverse-square falloff). Operates over agent ids —
+/// effects live in the positions map too but are not simulated (sim iterates
+/// agents from the graph topology, not all positions).
+pub fn apply_repulsion(
+    agent_ids: &[String],
+    positions: &mut HashMap<String, Position>,
+    params: &SimParams,
+) {
+    let len = agent_ids.len();
     for i in 0..len {
         for j in (i + 1)..len {
-            let dx = nodes[j].x - nodes[i].x;
-            let dy = nodes[j].y - nodes[i].y;
+            let (p1_x, p1_y, p1_pinned, p1_mass) = match positions.get(&agent_ids[i]) {
+                Some(p) => (p.x, p.y, p.pinned, p.mass),
+                None => continue,
+            };
+            let (p2_x, p2_y, p2_pinned, p2_mass) = match positions.get(&agent_ids[j]) {
+                Some(p) => (p.x, p.y, p.pinned, p.mass),
+                None => continue,
+            };
+
+            let dx = p2_x - p1_x;
+            let dy = p2_y - p1_y;
 
             // Break symmetry for coincident nodes — deterministic nudge from indices
             let (dx, dy) = if dx.abs() < 0.01 && dy.abs() < 0.01 {
@@ -19,20 +34,24 @@ pub fn apply_repulsion(nodes: &mut [&mut AgentNode], params: &SimParams) {
             };
 
             let dist_sq = dx * dx + dy * dy;
-            let min_dist_sq = 100.0; // prevent division by tiny values
+            let min_dist_sq = 100.0;
             let dist_sq = dist_sq.max(min_dist_sq);
             let force = params.repulsion_strength / dist_sq;
             let dist = dist_sq.sqrt();
             let fx = force * dx / dist;
             let fy = force * dy / dist;
 
-            if !nodes[i].pinned {
-                nodes[i].vx -= fx / nodes[i].mass;
-                nodes[i].vy -= fy / nodes[i].mass;
+            if !p1_pinned {
+                if let Some(p) = positions.get_mut(&agent_ids[i]) {
+                    p.vx -= fx / p1_mass;
+                    p.vy -= fy / p1_mass;
+                }
             }
-            if !nodes[j].pinned {
-                nodes[j].vx += fx / nodes[j].mass;
-                nodes[j].vy += fy / nodes[j].mass;
+            if !p2_pinned {
+                if let Some(p) = positions.get_mut(&agent_ids[j]) {
+                    p.vx += fx / p2_mass;
+                    p.vy += fy / p2_mass;
+                }
             }
         }
     }
@@ -40,21 +59,18 @@ pub fn apply_repulsion(nodes: &mut [&mut AgentNode], params: &SimParams) {
 
 /// Link spring force — connected nodes attract toward rest distance.
 pub fn apply_springs(
-    nodes_map: &mut HashMap<String, AgentNode>,
     edges: &HashMap<EdgeKey, Edge>,
+    positions: &mut HashMap<String, Position>,
     params: &SimParams,
 ) {
     for edge in edges.values() {
-        let (x1, y1, m1, p1, x2, y2, m2, p2) = {
-            let from = match nodes_map.get(&edge.from) {
-                Some(n) => n,
-                None => continue,
-            };
-            let to = match nodes_map.get(&edge.to) {
-                Some(n) => n,
-                None => continue,
-            };
-            (from.x, from.y, from.mass, from.pinned, to.x, to.y, to.mass, to.pinned)
+        let (x1, y1, m1, p1) = match positions.get(&edge.from) {
+            Some(p) => (p.x, p.y, p.mass, p.pinned),
+            None => continue,
+        };
+        let (x2, y2, m2, p2) = match positions.get(&edge.to) {
+            Some(p) => (p.x, p.y, p.mass, p.pinned),
+            None => continue,
         };
 
         let dx = x2 - x1;
@@ -66,46 +82,66 @@ pub fn apply_springs(
         let fy = force * dy / dist;
 
         if !p1 {
-            if let Some(from) = nodes_map.get_mut(&edge.from) {
-                from.vx += fx / m1;
-                from.vy += fy / m1;
+            if let Some(p) = positions.get_mut(&edge.from) {
+                p.vx += fx / m1;
+                p.vy += fy / m1;
             }
         }
         if !p2 {
-            if let Some(to) = nodes_map.get_mut(&edge.to) {
-                to.vx -= fx / m2;
-                to.vy -= fy / m2;
+            if let Some(p) = positions.get_mut(&edge.to) {
+                p.vx -= fx / m2;
+                p.vy -= fy / m2;
             }
         }
     }
 }
 
 /// Workstream clustering — same-workstream agents attract each other.
-pub fn apply_workstream_clustering(nodes: &mut [&mut AgentNode], params: &SimParams) {
-    let len = nodes.len();
+pub fn apply_workstream_clustering(
+    nodes: &HashMap<String, AgentNode>,
+    positions: &mut HashMap<String, Position>,
+    params: &SimParams,
+) {
+    let keys: Vec<String> = nodes.keys().cloned().collect();
+    let len = keys.len();
     for i in 0..len {
         for j in (i + 1)..len {
-            let same_ws = matches!((&nodes[i].workstream, &nodes[j].workstream), (Some(a), Some(b)) if a == b);
+            let n_i = match nodes.get(&keys[i]) { Some(n) => n, None => continue };
+            let n_j = match nodes.get(&keys[j]) { Some(n) => n, None => continue };
+            let same_ws = matches!(
+                (&n_i.workstream, &n_j.workstream),
+                (Some(a), Some(b)) if a == b
+            );
             if !same_ws {
                 continue;
             }
 
-            let dx = nodes[j].x - nodes[i].x;
-            let dy = nodes[j].y - nodes[i].y;
+            let (x1, y1, p1) = match positions.get(&keys[i]) {
+                Some(p) => (p.x, p.y, p.pinned),
+                None => continue,
+            };
+            let (x2, y2, p2) = match positions.get(&keys[j]) {
+                Some(p) => (p.x, p.y, p.pinned),
+                None => continue,
+            };
+            let dx = x2 - x1;
+            let dy = y2 - y1;
             let dist = (dx * dx + dy * dy).sqrt().max(1.0);
             let fx = params.workstream_attraction * dx / dist;
             let fy = params.workstream_attraction * dy / dist;
 
-            if !nodes[i].pinned {
-                nodes[i].vx += fx;
-                nodes[i].vy += fy;
+            if !p1 {
+                if let Some(p) = positions.get_mut(&keys[i]) {
+                    p.vx += fx;
+                    p.vy += fy;
+                }
             }
-            if !nodes[j].pinned {
-                nodes[j].vx -= fx;
-                nodes[j].vy -= fy;
+            if !p2 {
+                if let Some(p) = positions.get_mut(&keys[j]) {
+                    p.vx -= fx;
+                    p.vy -= fy;
+                }
             }
         }
     }
 }
-
-

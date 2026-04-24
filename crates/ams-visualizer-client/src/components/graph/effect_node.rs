@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::models::{Connection, GraphState, NodeCategory, UiState};
+use crate::models::{Connection, GraphState, NodeCategory, NodePositions, PointerState, UiState};
 
 pub const EFFECT_WIDTH: f64 = 44.0;
 pub const EFFECT_HEIGHT: f64 = 32.0;
@@ -10,12 +10,14 @@ pub const EFFECT_RX: f64 = 6.0;
 pub fn EffectNodeRect(
     id: String,
     title: String,
-    x: f64,
-    y: f64,
     selected: bool,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
+    let mut pointer = use_context::<Signal<PointerState>>();
+
+    let (x, y) = positions.read().xy(&id).unwrap_or((0.0, 0.0));
 
     let half_w = EFFECT_WIDTH / 2.0;
     let half_h = EFFECT_HEIGHT / 2.0;
@@ -68,10 +70,12 @@ pub fn EffectNodeRect(
                     let coords = evt.page_coordinates();
                     let mut ui_w = ui.write();
                     ui_w.dragging_node = Some(node_id_down.clone());
-                    ui_w.last_mouse_x = coords.x;
-                    ui_w.last_mouse_y = coords.y;
                     ui_w.mouse_down_x = coords.x;
                     ui_w.mouse_down_y = coords.y;
+                    drop(ui_w);
+                    let mut p = pointer.write();
+                    p.last_mouse_x = coords.x;
+                    p.last_mouse_y = coords.y;
                 },
                 title { "{tooltip}" }
             }

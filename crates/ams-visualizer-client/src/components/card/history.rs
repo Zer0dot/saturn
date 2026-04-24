@@ -455,6 +455,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut history_stream = use_context::<Signal<HistoryStreamState>>();
     let mut is_at_bottom = use_signal(|| true);
     let mut current_agent = use_signal(String::new);
+    let mut last_invalidation = use_signal(|| 0u64);
     let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut local_stream_text = use_signal(|| Option::<String>::None);
@@ -477,7 +478,42 @@ pub fn HistoryView(agent_id: String) -> Element {
         last_stream_len.set(0);
         local_stream_text.set(None);
         expanded_set.set(std::collections::HashSet::new());
+        // Baseline the invalidation counter so we don't refetch-loop on a
+        // pre-existing bump that belongs to the old agent.
+        last_invalidation.set(
+            history_stream
+                .read()
+                .invalidations
+                .get(&agent_id)
+                .copied()
+                .unwrap_or(0),
+        );
     }
+
+    // Watch for structural history rewrites (compaction today). On bump,
+    // reset and let `use_resource` below re-fetch fresh history from REST.
+    let aid_invalidation = agent_id.clone();
+    use_effect(move || {
+        let current = history_stream
+            .read()
+            .invalidations
+            .get(&aid_invalidation)
+            .copied()
+            .unwrap_or(0);
+        if current > last_invalidation() {
+            last_invalidation.set(current);
+            entries.set(Vec::new());
+            offset.set(0);
+            all_loaded.set(false);
+            loading.set(false);
+            initial_loaded.set(false);
+            needs_scroll_bottom.set(false);
+            is_at_bottom.set(true);
+            last_stream_len.set(0);
+            local_stream_text.set(None);
+            expanded_set.set(std::collections::HashSet::new());
+        }
+    });
 
     // Initial fetch (re-runs when current_agent changes)
     let _initial = use_resource(move || {
@@ -488,9 +524,20 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
             loading.set(true);
             match api::fetch_history(&id, batch_size, 0).await {
-                Ok(batch) => {
+                Ok(mut batch) => {
                     if (batch.len() as u32) < batch_size {
                         all_loaded.set(true);
+                    }
+                    // Backfill pass: atomically drain any SSE entries that
+                    // arrived for this agent while REST was in flight. Drop
+                    // duplicates that REST already returned. This closes the
+                    // race where tab-switch + return would lose entries whose
+                    // SSE event outran their REST persistence.
+                    let pending = history_stream.write().take(&id);
+                    for entry in pending {
+                        if !batch.contains(&entry) {
+                            batch.push(entry);
+                        }
                     }
                     // Scan fetched entries for file markers and populate the
                     // global FilesState. The SSE path handles live entries;
@@ -574,66 +621,51 @@ pub fn HistoryView(agent_id: String) -> Element {
         ui.write().scroll_target = None;
     });
 
-    // Drain SSE buffer for matching entries
+    // Drain this agent's SSE buffer. Now that the buffer is partitioned per
+    // agent, we take the whole bucket atomically and dedup against `entries`.
+    // Entries that were already in `entries` (REST refetch overlap) are
+    // skipped; everything else is appended.
     let aid_drain = agent_id.clone();
     use_effect(move || {
-        let buf = history_stream.read().buffer.clone();
-        if buf.is_empty() || !initial_loaded() {
+        if !initial_loaded() || !history_stream.read().has_pending(&aid_drain) {
+            return;
+        }
+        let pending = history_stream.write().take(&aid_drain);
+        if pending.is_empty() {
+            return;
+        }
+        let current = entries.read().clone();
+        let fresh: Vec<HistoryEntry> = pending
+            .into_iter()
+            .filter(|entry| !current.contains(entry))
+            .collect();
+        if fresh.is_empty() {
             return;
         }
 
-        let current = entries.read().clone();
-        let last_ts = current.last().map(|e| e.created_at).unwrap_or(0.0);
-        let matching: Vec<HistoryEntry> = buf
+        // Clear pending "Sending..." bubbles for arriving user messages.
+        // Match by `from` field (starts with "user") since `role` varies.
+        let user_msg_count = fresh
             .iter()
-            .filter(|(id, entry)| {
-                id == &aid_drain
-                    && entry.created_at >= last_ts
-                    && !current.contains(entry)
-            })
-            .map(|(_, entry)| entry.clone())
-            .collect();
-
-        // Remove only the entries we snapshot-cloned above, not entries that
-        // arrived between the read() and this write(). Entries arrive in order,
-        // so removing the first N for this agent is safe.
-        let drain_count = buf.iter().filter(|(id, _)| id == &aid_drain).count();
-        if drain_count > 0 {
-            let mut removed = 0;
-            history_stream.write().buffer.retain(|(id, _)| {
-                if id == &aid_drain && removed < drain_count {
-                    removed += 1;
-                    false
-                } else {
-                    true
+            .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
+            .count();
+        if user_msg_count > 0 {
+            let mut ps = pending_sends.write();
+            for _ in 0..user_msg_count {
+                if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &aid_drain) {
+                    ps.messages.remove(idx);
                 }
-            });
+            }
         }
 
-        if !matching.is_empty() {
-            let new_count = matching.len() as u32;
-            // Clear any pending sends that match arriving user messages
-            // Clear pending "Sending..." bubbles for arriving user messages.
-            // Match by `from` field (starts with "user") since `role` varies.
-            let user_msg_count = matching.iter()
-                .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
-                .count();
-            if user_msg_count > 0 {
-                let mut ps = pending_sends.write();
-                for _ in 0..user_msg_count {
-                    if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &aid_drain) {
-                        ps.messages.remove(idx);
-                    }
-                }
-            }
-            entries.write().extend(matching);
-            offset.set(offset() + new_count);
-            // Clear streaming preview — finalized entries replace it in the same render
-            local_stream_text.set(None);
-            last_stream_len.set(0);
-            if is_at_bottom() {
-                needs_scroll_bottom.set(true);
-            }
+        let new_count = fresh.len() as u32;
+        entries.write().extend(fresh);
+        offset.set(offset() + new_count);
+        // Clear streaming preview — finalized entries replace it in the same render
+        local_stream_text.set(None);
+        last_stream_len.set(0);
+        if is_at_bottom() {
+            needs_scroll_bottom.set(true);
         }
     });
 

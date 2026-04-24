@@ -10,7 +10,9 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::color::user_color;
-use crate::models::{GraphState, PresenceState, RemoteCursor, TypingInfo, UiState, UsersState};
+use crate::models::{
+    GraphState, NodePositions, PresenceState, RemoteCursor, TypingInfo, UiState, UsersState,
+};
 
 /// Derive the viz-server WebSocket URL from the current page location.
 /// In dev (localhost:8080 via dx serve), falls back to ws://localhost:3100/ws.
@@ -99,6 +101,7 @@ pub struct WsSignals {
     pub presence: Signal<PresenceState>,
     pub users: Signal<UsersState>,
     pub graph: Signal<GraphState>,
+    pub positions: Signal<NodePositions>,
     pub ui: Signal<UiState>,
 }
 
@@ -131,6 +134,7 @@ fn do_connect(
         mut presence,
         users,
         graph,
+        positions,
         ui,
     } = ctx;
 
@@ -164,7 +168,7 @@ fn do_connect(
                 let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else {
                     return;
                 };
-                handle_message(msg, presence, users, graph, ui);
+                handle_message(msg, presence, users, graph, positions, ui);
             });
         ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
         onmessage.forget();
@@ -198,28 +202,26 @@ fn handle_message(
     msg: ServerMessage,
     mut presence: Signal<PresenceState>,
     users: Signal<UsersState>,
-    mut graph: Signal<GraphState>,
+    graph: Signal<GraphState>,
+    mut positions: Signal<NodePositions>,
     ui: Signal<UiState>,
 ) {
     match msg {
         ServerMessage::Welcome {
             users: connected,
-            positions,
+            positions: server_positions,
             ..
         } => {
-            // Apply server-persisted positions to nodes and effects.
+            // Apply server-persisted positions. Only write entries whose node
+            // exists in the graph (skip stale positions for since-deleted nodes).
             {
-                let mut g = graph.write();
-                for pos in positions {
-                    if let Some(node) = g.nodes.get_mut(&pos.node_id) {
-                        node.x = pos.x;
-                        node.y = pos.y;
-                        // Don't pin — saved positions are already at equilibrium.
-                        // Pinning here makes the graph unresponsive to physics on
-                        // refresh. Only active drags (local or remote) should pin.
-                    } else if let Some(effect) = g.effects.get_mut(&pos.node_id) {
-                        effect.x = pos.x;
-                        effect.y = pos.y;
+                let g = graph.read();
+                let mut pos_w = positions.write();
+                for pos in server_positions {
+                    let exists = g.nodes.contains_key(&pos.node_id)
+                        || g.effects.contains_key(&pos.node_id);
+                    if exists {
+                        pos_w.upsert_xy(pos.node_id, pos.x, pos.y);
                     }
                 }
             }
@@ -361,14 +363,23 @@ fn handle_message(
             if ui.peek().dragging_node.as_deref() == Some(node_id.as_str()) {
                 return;
             }
-            let mut g = graph.write();
-            if let Some(node) = g.nodes.get_mut(&node_id) {
-                node.x = x;
-                node.y = y;
-                node.pinned = true;
-            } else if let Some(effect) = g.effects.get_mut(&node_id) {
-                effect.x = x;
-                effect.y = y;
+            let g = graph.read();
+            let is_agent = g.nodes.contains_key(&node_id);
+            let is_effect = g.effects.contains_key(&node_id);
+            drop(g);
+            if !is_agent && !is_effect {
+                return;
+            }
+            let mut pos_w = positions.write();
+            let entry = pos_w.positions.entry(node_id).or_default();
+            entry.x = x;
+            entry.y = y;
+            // Remote user is actively dragging; pin so our sim doesn't fight them.
+            // Agents unpin on drag-end via their own PositionUpdate with the
+            // final resting position. Effects aren't simulated so pinning
+            // doesn't matter for them.
+            if is_agent {
+                entry.pinned = true;
             }
         }
         ServerMessage::Unknown => {}

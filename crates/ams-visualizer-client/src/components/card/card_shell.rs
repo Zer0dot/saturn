@@ -6,7 +6,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom;
 use crate::helpers::dom::ListenerHandle;
-use crate::models::{GraphState, UiState};
+use crate::models::{NodePositions, UiState};
 
 const MIN_WIDTH: f64 = 280.0;
 const MIN_HEIGHT: f64 = 200.0;
@@ -29,7 +29,7 @@ pub fn CardShell(
     children: Element,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
-    let graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
 
     // Positioning
     let ui_r = ui.read();
@@ -178,14 +178,7 @@ pub fn CardShell(
             ui_w.card_positions.remove(&pin_card_id);
             ui_w.selected_node = Some(pin_card_id.clone());
         } else {
-            // Find node position from agents or effects
-            let g = graph.read();
-            let node_pos = g
-                .nodes
-                .get(&pin_card_id)
-                .map(|n| (n.x, n.y))
-                .or_else(|| g.effects.get(&pin_card_id).map(|e| (e.x, e.y)));
-            drop(g);
+            let node_pos = positions.read().xy(&pin_card_id);
             let mut ui_w = ui.write();
             if let Some((nx, ny)) = node_pos {
                 let (sx, sy) = ui_w.camera.world_to_screen(

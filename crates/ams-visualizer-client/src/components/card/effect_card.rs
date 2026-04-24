@@ -1,12 +1,13 @@
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, UiState};
+use crate::models::{GraphState, NodePositions, UiState};
 use crate::net::api;
 use super::card_shell::CardShell;
 
 #[component]
 pub fn EffectCard(effect_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
     let mut ui = use_context::<Signal<UiState>>();
 
     let effect = match graph.read().effects.get(&effect_id).cloned() {
@@ -97,8 +98,7 @@ pub fn EffectCard(effect_id: String) -> Element {
     let headers_placeholder = "{}";
     let payload_placeholder = "Use curly-brace key placeholders for tool parameters";
 
-    let node_x = effect.x;
-    let node_y = effect.y;
+    let (node_x, node_y) = positions.read().xy(&effect_id).unwrap_or((0.0, 0.0));
 
     rsx! {
         CardShell {

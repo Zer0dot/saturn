@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, NodeCategory};
+use crate::models::{GraphState, NodeCategory, NodePositions};
 
 use super::node::NODE_RADIUS;
 
@@ -47,13 +47,12 @@ pub fn ConnectionLine(
     on_delete: EventHandler<String>,
 ) -> Element {
     let graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
     let g = graph.read();
+    let p = positions.read();
 
-    // Look up node positions from both agents and effects
-    let from_pos = g.nodes.get(&from_node).map(|n| (n.x, n.y))
-        .or_else(|| g.effects.get(&from_node).map(|e| (e.x, e.y)));
-    let to_pos = g.nodes.get(&to_node).map(|n| (n.x, n.y))
-        .or_else(|| g.effects.get(&to_node).map(|e| (e.x, e.y)));
+    let from_pos = p.xy(&from_node);
+    let to_pos = p.xy(&to_node);
 
     let (x1, y1, x2, y2) = match (from_pos, to_pos) {
         (Some((fx, fy)), Some((tx, ty))) => {

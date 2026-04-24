@@ -4,7 +4,7 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::models::{GraphState, UiState};
+use crate::models::{GraphState, NodePositions, UiState};
 
 const LAUNCHER_INPUT_ID: &str = "agent-launcher-input";
 
@@ -28,6 +28,7 @@ pub fn AgentLauncher() -> Element {
 fn LauncherInner() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
 
     let mut query = use_signal(String::new);
     let mut selected_idx = use_signal(|| 0usize);
@@ -71,9 +72,9 @@ fn LauncherInner() -> Element {
 
     let mut select_agent = move |id: String| {
         let g = graph.read();
-        if let Some(node) = g.nodes.get(&id) {
-            let (nx, ny) = (node.x, node.y);
+        if g.nodes.contains_key(&id) {
             drop(g);
+            let (nx, ny) = positions.read().xy(&id).unwrap_or((0.0, 0.0));
             let (canvas_w, canvas_h) = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.get_element_by_id("canvas"))
