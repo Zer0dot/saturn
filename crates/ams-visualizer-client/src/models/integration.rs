@@ -1,0 +1,163 @@
+//! Integration types — the post-pivot replacement for the canvas effect-node
+//! data model. Mirrors the AMS Claude's locked contract per
+//! `(private notes)`, with all three
+//! pushbacks applied:
+//!
+//! 1. `HttpIntegrationConfig` has no `credential_handling` field — HTTP
+//!    integrations are always AMS-substituted (the secret never enters the
+//!    agent's bash). Bash-env credentials (e.g. `gh`/`git`) are a separate
+//!    concept and would get their own variant if they ever land.
+//! 2. MCP config field is `server_target`, not `server_url` — stdio MCP
+//!    servers carry a command path, not a URL.
+//! 3. `McpStatus` includes `Connecting` so child-process MCP server spawns
+//!    don't flicker the UI between connected/disconnected.
+//!
+//! Phase 1 stub data lives in `net/api::fetch_integrations`. Phase 3 swaps
+//! the stub for real REST + SSE.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Subset of `User` for attribution display. Mirrors `GithubConnectedBy`
+/// (`models/state.rs`) — id + display_name only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRef {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationKind {
+    Http,
+    Mcp,
+    Schedule,
+    Webhook,
+}
+
+/// Promotion lifecycle. Per the AMS reply: `PendingReview` integrations stay
+/// callable by their creator. The visualizer renders a badge but does NOT
+/// grey out the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationScope {
+    SelfOnly,
+    Shared,
+    PendingReview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpAuthKind {
+    None,
+    Bearer,
+    ApiKey,
+    Basic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialStatus {
+    Set,
+    Missing,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerKind {
+    Stdio,
+    Http,
+    Sse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpStatus {
+    Connecting,
+    Connected,
+    Disconnected,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HttpIntegrationConfig {
+    pub url: String,
+    pub method: String,
+    pub headers: HashMap<String, String>,
+    pub body_schema: serde_json::Value,
+    pub auth_kind: HttpAuthKind,
+    pub credential_status: CredentialStatus,
+    pub tool_name: String,
+    pub tool_description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpIntegrationConfig {
+    pub server_target: String,
+    pub server_kind: McpServerKind,
+    pub available_tools: Vec<String>,
+    pub status: McpStatus,
+    pub credential_status: CredentialStatus,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleConfig {
+    pub cron: String,
+    pub message: String,
+    pub next_fire_at: Option<i64>,
+    pub last_fire_at: Option<i64>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    pub context_prefix: Option<String>,
+    pub url: String,
+    pub shared_secret_set: bool,
+    pub last_received_at: Option<i64>,
+}
+
+/// Internally-tagged enum: wire format flattens the kind discriminator
+/// alongside the variant's struct fields. With `#[serde(flatten)]` on
+/// `Integration.config`, the JSON becomes `{ id, name, ..., kind: "http",
+/// url: ..., method: ... }` — natural for AMS to emit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IntegrationConfig {
+    Http(HttpIntegrationConfig),
+    Mcp(McpIntegrationConfig),
+    Schedule(ScheduleConfig),
+    Webhook(WebhookConfig),
+}
+
+impl IntegrationConfig {
+    pub fn kind(&self) -> IntegrationKind {
+        match self {
+            IntegrationConfig::Http(_) => IntegrationKind::Http,
+            IntegrationConfig::Mcp(_) => IntegrationKind::Mcp,
+            IntegrationConfig::Schedule(_) => IntegrationKind::Schedule,
+            IntegrationConfig::Webhook(_) => IntegrationKind::Webhook,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Integration {
+    pub id: String,
+    pub agent_id: String,
+    pub name: String,
+    pub scope: IntegrationScope,
+    pub created_by: Option<UserRef>,
+    pub created_by_agent: Option<String>,
+    pub created_at: i64,
+    #[serde(flatten)]
+    pub config: IntegrationConfig,
+}
+
+impl Integration {
+    pub fn kind(&self) -> IntegrationKind {
+        self.config.kind()
+    }
+}

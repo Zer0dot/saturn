@@ -531,8 +531,9 @@ Each callback includes `question` (the question text) and `options` (array of ch
 ### GET /agents/{id}/history
 
 **Query params:**
-- `limit` (optional, i64, default `200`)
+- `limit` (optional, i64, default `200`, max `500`)
 - `offset` (optional, i64, default `0`)
+- `order` (optional, `"asc"` | `"desc"`, default `"asc"`) — sort by `created_at`. Use `"desc"` to fetch the most-recent N entries (chat-style pagination); `offset` then walks backward into older entries. Default preserves chronological order for existing callers. Invalid values return `400` with the axum default Query rejection body, not the usual `{error, code}` JSON shape.
 
 **Response:** Array of ChatMessage JSON objects stored in the agent's history. Each entry has:
 ```json

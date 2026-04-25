@@ -9,11 +9,12 @@ use crate::net::api;
 use crate::components::card::header::CardHeader;
 use crate::components::card::config::ConfigView;
 use crate::components::card::history::HistoryView;
+use crate::components::card::integrations::IntegrationsView;
 use crate::components::card::message_input::MessageInput;
 use crate::components::card::message_list::MessageList;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { Config, History, Inbox }
+enum Tab { Config, History, Inbox, Integrations }
 
 #[component]
 pub fn AgentPanel(agent_id: String) -> Element {
@@ -32,6 +33,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
         Some("config") => Tab::Config,
         Some("chat") => Tab::History,
         Some("inbox") => Tab::Inbox,
+        Some("integrations") => Tab::Integrations,
         _ => {
             let tab = if is_local { Tab::Config } else { Tab::History };
             let tab_str = if is_local { "config" } else { "chat" };
@@ -126,6 +128,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let config_active = current_tab == Tab::Config;
     let history_active = current_tab == Tab::History;
     let inbox_active = current_tab == Tab::Inbox;
+    let integrations_active = current_tab == Tab::Integrations;
 
     let tab_class = |active: bool, disabled: bool| -> &'static str {
         if disabled {
@@ -228,6 +231,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 let tab_aid_1 = agent_id.clone();
                 let tab_aid_2 = agent_id.clone();
                 let tab_aid_3 = agent_id.clone();
+                let tab_aid_4 = agent_id.clone();
                 rsx! { div {
                     class: "flex border-b border-gray-700 shrink-0",
                     button {
@@ -260,6 +264,17 @@ pub fn AgentPanel(agent_id: String) -> Element {
                         },
                         "Inbox"
                     }
+                    button {
+                        class: tab_class(integrations_active, is_local),
+                        disabled: is_local,
+                        onclick: move |_| {
+                            if !is_local {
+                                active_tab.set(Tab::Integrations);
+                                ui.write().card_tabs.insert(tab_aid_4.clone(), "integrations".to_string());
+                            }
+                        },
+                        "Integrations"
+                    }
                 } }
             }
 
@@ -274,6 +289,9 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 }
                 if inbox_active {
                     MessageList { messages: messages, agent_id: agent_id.clone() }
+                }
+                if integrations_active {
+                    IntegrationsView { agent_id: agent_id.clone() }
                 }
             }
 

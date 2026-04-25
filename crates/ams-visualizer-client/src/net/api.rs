@@ -3,9 +3,12 @@ use serde::Deserialize;
 use web_sys::RequestCredentials;
 
 use crate::models::{
-    AgentNode, AgentStatus, GithubAuthState, GithubConnectedBy, GraphEdgeData, HistoryEntry,
-    InboxMessage, User, WorkstreamData,
+    AgentNode, AgentStatus, CredentialStatus, GithubAuthState, GithubConnectedBy, GraphEdgeData,
+    HistoryEntry, HttpAuthKind, HttpIntegrationConfig, InboxMessage, Integration,
+    IntegrationConfig, IntegrationScope, McpIntegrationConfig, McpServerKind, McpStatus,
+    ScheduleConfig, User, UserRef, WebhookConfig, WorkstreamData,
 };
+use std::collections::HashMap;
 
 pub const BASE_URL: &str = "/api/v1";
 
@@ -154,18 +157,183 @@ pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
 }
 
 pub async fn fetch_history(agent_id: &str, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, String> {
-    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_history request failed: {e}"))?;
+    // Always request DESC so `offset` paginates older→older from the most recent entry.
+    // Reverse client-side so callers still see ASC (oldest-first) — preserves the
+    // chat-rendering contract while fixing the >200-entry truncation bug.
+    let resp = get(&format!(
+        "{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}&order=desc"
+    ))
+    .send()
+    .await
+    .map_err(|e| format!("fetch_history request failed: {e}"))?;
 
     if !resp.ok() {
         return Err(format!("fetch_history returned status {}", resp.status()));
     }
 
-    resp.json::<Vec<HistoryEntry>>()
+    let mut entries = resp
+        .json::<Vec<HistoryEntry>>()
         .await
-        .map_err(|e| format!("fetch_history parse failed: {e}"))
+        .map_err(|e| format!("fetch_history parse failed: {e}"))?;
+    entries.reverse();
+    Ok(entries)
+}
+
+/// PHASE 1 STUB — replace with real `GET /agents/{agent_id}/integrations` in
+/// Phase 3 once AMS streams 1–3 land. Signature matches the eventual real one,
+/// so the swap is mechanical.
+///
+/// Returns a hardcoded mix that exercises every rendering path: HTTP
+/// user-created with missing creds, HTTP agent-created with set creds, MCP
+/// connecting + error states, schedule with future fire-time, webhook with
+/// past-receipt, and a `PendingReview` HTTP entry to validate that the badge
+/// renders without greying out the row (per AMS reply's scope clarification).
+pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<Integration>, String> {
+    let aid = agent_id.to_string();
+    let now = (js_sys::Date::now() / 1000.0) as i64;
+    Ok(vec![
+        // HTTP user-created, credential missing.
+        Integration {
+            id: "stub-http-user".to_string(),
+            agent_id: aid.clone(),
+            name: "slack_post".to_string(),
+            scope: IntegrationScope::SelfOnly,
+            created_by: Some(UserRef {
+                id: "stub-user-alice".to_string(),
+                display_name: "alice".to_string(),
+            }),
+            created_by_agent: None,
+            created_at: now - 86_400 * 3,
+            config: IntegrationConfig::Http(HttpIntegrationConfig {
+                url: "https://hooks.slack.com/services/{{channel}}".to_string(),
+                method: "POST".to_string(),
+                headers: HashMap::new(),
+                body_schema: serde_json::json!({ "text": "string" }),
+                auth_kind: HttpAuthKind::Bearer,
+                credential_status: CredentialStatus::Missing,
+                tool_name: "slack_post".to_string(),
+                tool_description: "Post a message to a Slack channel".to_string(),
+            }),
+        },
+        // HTTP agent-created, credential set. Provenance resolves to "by this agent".
+        Integration {
+            id: "stub-http-agent".to_string(),
+            agent_id: aid.clone(),
+            name: "weather_lookup".to_string(),
+            scope: IntegrationScope::SelfOnly,
+            created_by: None,
+            created_by_agent: Some(aid.clone()),
+            created_at: now - 3600 * 6,
+            config: IntegrationConfig::Http(HttpIntegrationConfig {
+                url: "https://api.weather.example.com/{{lat}},{{lon}}".to_string(),
+                method: "GET".to_string(),
+                headers: HashMap::new(),
+                body_schema: serde_json::json!({}),
+                auth_kind: HttpAuthKind::ApiKey,
+                credential_status: CredentialStatus::Set,
+                tool_name: "weather_lookup".to_string(),
+                tool_description: "Look up current weather for a coordinate".to_string(),
+            }),
+        },
+        // HTTP under review. Creator keeps tool access; row is NOT greyed.
+        Integration {
+            id: "stub-http-pending".to_string(),
+            agent_id: aid.clone(),
+            name: "internal_kb_search".to_string(),
+            scope: IntegrationScope::PendingReview,
+            created_by: None,
+            created_by_agent: Some(aid.clone()),
+            created_at: now - 1800,
+            config: IntegrationConfig::Http(HttpIntegrationConfig {
+                url: "https://kb.internal/search".to_string(),
+                method: "POST".to_string(),
+                headers: HashMap::new(),
+                body_schema: serde_json::json!({ "q": "string" }),
+                auth_kind: HttpAuthKind::Bearer,
+                credential_status: CredentialStatus::Set,
+                tool_name: "kb_search".to_string(),
+                tool_description: "Search the internal knowledge base".to_string(),
+            }),
+        },
+        // MCP connecting — child-process spawn in flight.
+        Integration {
+            id: "stub-mcp-connecting".to_string(),
+            agent_id: aid.clone(),
+            name: "linear".to_string(),
+            scope: IntegrationScope::SelfOnly,
+            created_by: Some(UserRef {
+                id: "stub-user-alice".to_string(),
+                display_name: "alice".to_string(),
+            }),
+            created_by_agent: None,
+            created_at: now - 300,
+            config: IntegrationConfig::Mcp(McpIntegrationConfig {
+                server_target: "linear-mcp-server".to_string(),
+                server_kind: McpServerKind::Stdio,
+                available_tools: Vec::new(),
+                status: McpStatus::Connecting,
+                credential_status: CredentialStatus::Set,
+                last_error: None,
+            }),
+        },
+        // MCP error — failed to spawn.
+        Integration {
+            id: "stub-mcp-error".to_string(),
+            agent_id: aid.clone(),
+            name: "slack-mcp".to_string(),
+            scope: IntegrationScope::SelfOnly,
+            created_by: Some(UserRef {
+                id: "stub-user-alice".to_string(),
+                display_name: "alice".to_string(),
+            }),
+            created_by_agent: None,
+            created_at: now - 86_400,
+            config: IntegrationConfig::Mcp(McpIntegrationConfig {
+                server_target: "slack-mcp-server".to_string(),
+                server_kind: McpServerKind::Stdio,
+                available_tools: Vec::new(),
+                status: McpStatus::Error,
+                credential_status: CredentialStatus::Set,
+                last_error: Some("Failed to spawn slack-mcp-server: ENOENT".to_string()),
+            }),
+        },
+        // Schedule firing 4h from now.
+        Integration {
+            id: "stub-schedule".to_string(),
+            agent_id: aid.clone(),
+            name: "morning_greeting".to_string(),
+            scope: IntegrationScope::SelfOnly,
+            created_by: None,
+            created_by_agent: Some(aid.clone()),
+            created_at: now - 86_400 * 2,
+            config: IntegrationConfig::Schedule(ScheduleConfig {
+                cron: "0 8 * * *".to_string(),
+                message: "Get NYC weather and greet the user via baymax_speak.".to_string(),
+                next_fire_at: Some(now + 3600 * 4 + 720),
+                last_fire_at: Some(now - 3600 * 20),
+                enabled: true,
+            }),
+        },
+        // Webhook last received 2 days ago.
+        Integration {
+            id: "stub-webhook".to_string(),
+            agent_id: aid.clone(),
+            name: "baymax_reply".to_string(),
+            scope: IntegrationScope::SelfOnly,
+            created_by: Some(UserRef {
+                id: "stub-user-alice".to_string(),
+                display_name: "alice".to_string(),
+            }),
+            created_by_agent: None,
+            created_at: now - 86_400 * 7,
+            config: IntegrationConfig::Webhook(WebhookConfig {
+                context_prefix: Some("User said: ".to_string()),
+                url: "/webhooks/abc123".to_string(),
+                shared_secret_set: true,
+                last_received_at: Some(now - 86_400 * 2),
+            }),
+        },
+    ])
 }
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
