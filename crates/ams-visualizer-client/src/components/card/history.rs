@@ -1235,7 +1235,12 @@ fn render_text_with_files(text: &str, role: &str) -> Element {
             let inner = &after_tag[..end]; // "filename (mime/type)"
             if let Some((filename, mime_rest)) = inner.rsplit_once(" (") {
                 let mime_type = mime_rest.trim_end_matches(')');
-                parts.push(render_file_placeholder(filename, mime_type));
+                parts.push(rsx! {
+                    FilePlaceholder {
+                        filename: filename.to_string(),
+                        mime_type: mime_type.to_string(),
+                    }
+                });
             } else {
                 // Malformed placeholder — render as-is
                 let raw = format!("[File: {inner}]");
@@ -1257,10 +1262,14 @@ fn render_text_with_files(text: &str, role: &str) -> Element {
     }
 }
 
-/// Render a `[File: filename (mime/type)]` placeholder as an inline image or file chip.
-/// Non-image chips are wrapped in an `<a download>` for click-to-download.
-/// Images render inline; right-click → "Save image as" for download.
-fn render_file_placeholder(filename: &str, mime_type: &str) -> Element {
+/// Render a `[File: filename (mime/type)]` placeholder as an inline image or
+/// file chip. Non-image chips are an `<a download>` for click-to-download.
+/// Images open a full-screen lightbox on click; the wrapping `<a href>`
+/// preserves middle-click / Cmd-click "open in new tab" and right-click
+/// "Save image as".
+#[component]
+fn FilePlaceholder(filename: String, mime_type: String) -> Element {
+    let mut lightbox = use_context::<Signal<crate::models::LightboxState>>();
     let url = format!("{}/files/{filename}", api::BASE_URL);
     let is_image = mime_type.starts_with("image/");
 
@@ -1268,28 +1277,42 @@ fn render_file_placeholder(filename: &str, mime_type: &str) -> Element {
         .rsplit_once('.')
         .map(|(_, e)| e.to_uppercase())
         .unwrap_or_default();
-    let display_name = filename.to_string();
 
+    let url_for_click = url.clone();
     rsx! {
         div {
             class: "mb-1 max-w-full",
             if is_image {
-                img {
-                    src: "{url}",
-                    class: "max-w-full max-h-[200px] rounded object-contain",
-                    alt: "{display_name}",
+                a {
+                    href: "{url}",
+                    class: "inline-block max-w-full",
+                    onclick: move |evt| {
+                        // Plain left-click → lightbox. Middle-click and modified
+                        // clicks fall through to the browser, opening the image
+                        // in a new tab via the href. Right-click is unaffected.
+                        let m = evt.modifiers();
+                        if !m.ctrl() && !m.meta() && !m.shift() && !m.alt() {
+                            evt.prevent_default();
+                            lightbox.write().url = Some(url_for_click.clone());
+                        }
+                    },
+                    img {
+                        src: "{url}",
+                        class: "max-w-full max-h-[200px] rounded object-contain cursor-zoom-in",
+                        alt: "{filename}",
+                    }
                 }
             } else {
                 a {
                     href: "{url}",
-                    download: "{display_name}",
+                    download: "{filename}",
                     target: "_blank",
                     class: "inline-flex items-center gap-2 p-2 bg-gray-700 rounded border border-gray-600 max-w-full hover:bg-gray-600 transition-colors no-underline",
                     span {
                         class: "text-xs text-gray-400 font-mono bg-gray-600 px-1.5 py-0.5 rounded flex-shrink-0",
                         "{ext}"
                     }
-                    span { class: "text-xs text-gray-300 truncate", "{display_name}" }
+                    span { class: "text-xs text-gray-300 truncate", "{filename}" }
                 }
             }
         }

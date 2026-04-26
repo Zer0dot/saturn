@@ -418,6 +418,14 @@ impl ToastState {
     }
 }
 
+/// Full-screen image viewer state. `Some(url)` shows the lightbox; `None` hides
+/// it. Triggered by clicking a chat-bubble image; cleared by backdrop click or
+/// Esc.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LightboxState {
+    pub url: Option<String>,
+}
+
 /// GitHub OAuth connection state. Sourced from AMS via `GET /auth/github/status`
 /// and updated live through `github.connected` / `github.disconnected` SSE events.
 #[derive(Debug, Clone, PartialEq, Default)]

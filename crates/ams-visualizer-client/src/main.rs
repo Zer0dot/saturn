@@ -14,15 +14,17 @@ use components::agent_panel::AgentPanel;
 use components::canvas::Canvas;
 use components::card::effect_card::EffectCard;
 use components::files_panel::FilesPanel;
+use components::lightbox::Lightbox;
 use components::login_screen::LoginScreen;
 use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
 use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
-    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, NodePositions,
-    ParticleState, PendingSendsState, PointerState, Position, PresenceState, SimParams, SimState,
-    StreamingState, ToastKind, ToastState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, LightboxState,
+    NodePositions, ParticleState, PendingSendsState, PointerState, Position, PresenceState,
+    SimParams, SimState, StreamingState, ToastKind, ToastState, UiState, UsersState,
+    WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -68,6 +70,7 @@ fn App() -> Element {
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
     let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
+    let _lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
@@ -501,6 +504,7 @@ fn App() -> Element {
             SimLoop {}
         }
         Toasts {}
+        Lightbox {}
     }
 }
 
