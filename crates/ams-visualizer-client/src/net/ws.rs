@@ -218,9 +218,7 @@ fn handle_message(
                 let g = graph.read();
                 let mut pos_w = positions.write();
                 for pos in server_positions {
-                    let exists = g.nodes.contains_key(&pos.node_id)
-                        || g.effects.contains_key(&pos.node_id);
-                    if exists {
+                    if g.nodes.contains_key(&pos.node_id) {
                         pos_w.upsert_xy(pos.node_id, pos.x, pos.y);
                     }
                 }
@@ -365,9 +363,8 @@ fn handle_message(
             }
             let g = graph.read();
             let is_agent = g.nodes.contains_key(&node_id);
-            let is_effect = g.effects.contains_key(&node_id);
             drop(g);
-            if !is_agent && !is_effect {
+            if !is_agent {
                 return;
             }
             let mut pos_w = positions.write();
@@ -375,12 +372,9 @@ fn handle_message(
             entry.x = x;
             entry.y = y;
             // Remote user is actively dragging; pin so our sim doesn't fight them.
-            // Agents unpin on drag-end via their own PositionUpdate with the
-            // final resting position. Effects aren't simulated so pinning
-            // doesn't matter for them.
-            if is_agent {
-                entry.pinned = true;
-            }
+            // The dragger unpins on drag-end via a PositionUpdate carrying the
+            // final resting position.
+            entry.pinned = true;
         }
         ServerMessage::Unknown => {}
     }

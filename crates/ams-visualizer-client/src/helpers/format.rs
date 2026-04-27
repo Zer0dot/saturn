@@ -14,25 +14,6 @@ pub fn relative_time(timestamp: f64) -> String {
     }
 }
 
-/// Format a future timestamp as a countdown ("in 3m", "in 4h", "in 2d").
-/// Negative diffs (timestamp already passed) clamp to "now".
-pub fn relative_future(timestamp: f64) -> String {
-    let now = js_sys::Date::now() / 1000.0;
-    let diff = timestamp - now;
-    if diff <= 0.0 {
-        return "now".to_string();
-    }
-    if diff < 60.0 {
-        format!("in {}s", diff as u64)
-    } else if diff < 3600.0 {
-        format!("in {}m", (diff / 60.0) as u64)
-    } else if diff < 86400.0 {
-        format!("in {}h", (diff / 3600.0) as u64)
-    } else {
-        format!("in {}d", (diff / 86400.0) as u64)
-    }
-}
-
 /// Format a byte count as a human-readable size string.
 pub fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {

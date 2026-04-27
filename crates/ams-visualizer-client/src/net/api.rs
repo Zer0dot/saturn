@@ -3,10 +3,8 @@ use serde::Deserialize;
 use web_sys::RequestCredentials;
 
 use crate::models::{
-    AgentNode, AgentStatus, CredentialStatus, GithubAuthState, GithubConnectedBy, GraphEdgeData,
-    HistoryEntry, HttpAuthKind, HttpIntegrationConfig, InboxMessage, Integration,
-    IntegrationConfig, IntegrationScope, McpIntegrationConfig, McpServerKind, McpStatus,
-    ScheduleConfig, User, UserRef, WebhookConfig, WorkstreamData,
+    AgentNode, AgentStatus, GithubAuthState, GithubConnectedBy, GraphEdgeData, HistoryEntry,
+    HttpAuthKind, InboxMessage, Integration, IntegrationSummary, User, WorkstreamData,
 };
 use std::collections::HashMap;
 
@@ -179,161 +177,195 @@ pub async fn fetch_history(agent_id: &str, limit: u32, offset: u32) -> Result<Ve
     Ok(entries)
 }
 
-/// PHASE 1 STUB — replace with real `GET /agents/{agent_id}/integrations` in
-/// Phase 3 once AMS streams 1–3 land. Signature matches the eventual real one,
-/// so the swap is mechanical.
-///
-/// Returns a hardcoded mix that exercises every rendering path: HTTP
-/// user-created with missing creds, HTTP agent-created with set creds, MCP
-/// connecting + error states, schedule with future fire-time, webhook with
-/// past-receipt, and a `PendingReview` HTTP entry to validate that the badge
-/// renders without greying out the row (per AMS reply's scope clarification).
-pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<Integration>, String> {
-    let aid = agent_id.to_string();
-    let now = (js_sys::Date::now() / 1000.0) as i64;
-    Ok(vec![
-        // HTTP user-created, credential missing.
-        Integration {
-            id: "stub-http-user".to_string(),
-            agent_id: aid.clone(),
-            name: "slack_post".to_string(),
-            scope: IntegrationScope::SelfOnly,
-            created_by: Some(UserRef {
-                id: "stub-user-alice".to_string(),
-                display_name: "alice".to_string(),
-            }),
-            created_by_agent: None,
-            created_at: now - 86_400 * 3,
-            config: IntegrationConfig::Http(HttpIntegrationConfig {
-                url: "https://hooks.slack.com/services/{{channel}}".to_string(),
-                method: "POST".to_string(),
-                headers: HashMap::new(),
-                body_schema: serde_json::json!({ "text": "string" }),
-                auth_kind: HttpAuthKind::Bearer,
-                credential_status: CredentialStatus::Missing,
-                tool_name: "slack_post".to_string(),
-                tool_description: "Post a message to a Slack channel".to_string(),
-            }),
-        },
-        // HTTP agent-created, credential set. Provenance resolves to "by this agent".
-        Integration {
-            id: "stub-http-agent".to_string(),
-            agent_id: aid.clone(),
-            name: "weather_lookup".to_string(),
-            scope: IntegrationScope::SelfOnly,
-            created_by: None,
-            created_by_agent: Some(aid.clone()),
-            created_at: now - 3600 * 6,
-            config: IntegrationConfig::Http(HttpIntegrationConfig {
-                url: "https://api.weather.example.com/{{lat}},{{lon}}".to_string(),
-                method: "GET".to_string(),
-                headers: HashMap::new(),
-                body_schema: serde_json::json!({}),
-                auth_kind: HttpAuthKind::ApiKey,
-                credential_status: CredentialStatus::Set,
-                tool_name: "weather_lookup".to_string(),
-                tool_description: "Look up current weather for a coordinate".to_string(),
-            }),
-        },
-        // HTTP under review. Creator keeps tool access; row is NOT greyed.
-        Integration {
-            id: "stub-http-pending".to_string(),
-            agent_id: aid.clone(),
-            name: "internal_kb_search".to_string(),
-            scope: IntegrationScope::PendingReview,
-            created_by: None,
-            created_by_agent: Some(aid.clone()),
-            created_at: now - 1800,
-            config: IntegrationConfig::Http(HttpIntegrationConfig {
-                url: "https://kb.internal/search".to_string(),
-                method: "POST".to_string(),
-                headers: HashMap::new(),
-                body_schema: serde_json::json!({ "q": "string" }),
-                auth_kind: HttpAuthKind::Bearer,
-                credential_status: CredentialStatus::Set,
-                tool_name: "kb_search".to_string(),
-                tool_description: "Search the internal knowledge base".to_string(),
-            }),
-        },
-        // MCP connecting — child-process spawn in flight.
-        Integration {
-            id: "stub-mcp-connecting".to_string(),
-            agent_id: aid.clone(),
-            name: "linear".to_string(),
-            scope: IntegrationScope::SelfOnly,
-            created_by: Some(UserRef {
-                id: "stub-user-alice".to_string(),
-                display_name: "alice".to_string(),
-            }),
-            created_by_agent: None,
-            created_at: now - 300,
-            config: IntegrationConfig::Mcp(McpIntegrationConfig {
-                server_target: "linear-mcp-server".to_string(),
-                server_kind: McpServerKind::Stdio,
-                available_tools: Vec::new(),
-                status: McpStatus::Connecting,
-                credential_status: CredentialStatus::Set,
-                last_error: None,
-            }),
-        },
-        // MCP error — failed to spawn.
-        Integration {
-            id: "stub-mcp-error".to_string(),
-            agent_id: aid.clone(),
-            name: "slack-mcp".to_string(),
-            scope: IntegrationScope::SelfOnly,
-            created_by: Some(UserRef {
-                id: "stub-user-alice".to_string(),
-                display_name: "alice".to_string(),
-            }),
-            created_by_agent: None,
-            created_at: now - 86_400,
-            config: IntegrationConfig::Mcp(McpIntegrationConfig {
-                server_target: "slack-mcp-server".to_string(),
-                server_kind: McpServerKind::Stdio,
-                available_tools: Vec::new(),
-                status: McpStatus::Error,
-                credential_status: CredentialStatus::Set,
-                last_error: Some("Failed to spawn slack-mcp-server: ENOENT".to_string()),
-            }),
-        },
-        // Schedule firing 4h from now.
-        Integration {
-            id: "stub-schedule".to_string(),
-            agent_id: aid.clone(),
-            name: "morning_greeting".to_string(),
-            scope: IntegrationScope::SelfOnly,
-            created_by: None,
-            created_by_agent: Some(aid.clone()),
-            created_at: now - 86_400 * 2,
-            config: IntegrationConfig::Schedule(ScheduleConfig {
-                cron: "0 8 * * *".to_string(),
-                message: "Get NYC weather and greet the user via baymax_speak.".to_string(),
-                next_fire_at: Some(now + 3600 * 4 + 720),
-                last_fire_at: Some(now - 3600 * 20),
-                enabled: true,
-            }),
-        },
-        // Webhook last received 2 days ago.
-        Integration {
-            id: "stub-webhook".to_string(),
-            agent_id: aid.clone(),
-            name: "baymax_reply".to_string(),
-            scope: IntegrationScope::SelfOnly,
-            created_by: Some(UserRef {
-                id: "stub-user-alice".to_string(),
-                display_name: "alice".to_string(),
-            }),
-            created_by_agent: None,
-            created_at: now - 86_400 * 7,
-            config: IntegrationConfig::Webhook(WebhookConfig {
-                context_prefix: Some("User said: ".to_string()),
-                url: "/webhooks/abc123".to_string(),
-                shared_secret_set: true,
-                last_received_at: Some(now - 86_400 * 2),
-            }),
-        },
-    ])
+/// `GET /agents/{id}/integrations` — list summaries connected to this agent.
+pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary>, String> {
+    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/integrations"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_integrations request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("fetch_integrations returned status {}", resp.status()));
+    }
+
+    resp.json::<Vec<IntegrationSummary>>()
+        .await
+        .map_err(|e| format!("fetch_integrations parse failed: {e}"))
+}
+
+/// `GET /agents/{id}/integrations/{int_id}` — full integration detail with
+/// the kind-specific `config` block. Used to populate the Edit modal.
+pub async fn fetch_integration_detail(
+    agent_id: &str,
+    int_id: &str,
+) -> Result<Integration, String> {
+    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}"))
+        .send()
+        .await
+        .map_err(|e| format!("fetch_integration_detail request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!(
+            "fetch_integration_detail returned status {}",
+            resp.status()
+        ));
+    }
+
+    resp.json::<Integration>()
+        .await
+        .map_err(|e| format!("fetch_integration_detail parse failed: {e}"))
+}
+
+/// `POST /agents/{id}/integrations` — create an HTTP integration. AMS only
+/// accepts `kind=http` in Stream 3 (MCP/Schedule/Webhook return 501).
+/// `credential_token` is sent only on create; AMS persists the credential
+/// (Stream 1 primitive) and returns `credential_status: "set" | "missing"`.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_http_integration(
+    agent_id: &str,
+    name: &str,
+    url: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+    body_schema: &serde_json::Value,
+    auth_kind: HttpAuthKind,
+    credential_token: Option<&str>,
+    tool_name: &str,
+    tool_description: &str,
+) -> Result<Integration, String> {
+    let auth_str = match auth_kind {
+        HttpAuthKind::None => "none",
+        HttpAuthKind::Bearer => "bearer",
+        HttpAuthKind::ApiKey => "api_key",
+        HttpAuthKind::Basic => "basic",
+    };
+    let mut body = serde_json::json!({
+        "kind": "http",
+        "name": name,
+        "url": url,
+        "method": method,
+        "headers": headers,
+        "body_schema": body_schema,
+        "auth_kind": auth_str,
+        "tool_name": tool_name,
+        "tool_description": tool_description,
+    });
+    if let Some(tok) = credential_token {
+        if !tok.is_empty() {
+            body["credential_token"] = serde_json::json!(tok);
+        }
+    }
+
+    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/integrations"))
+        .json(&body)
+        .map_err(|e| format!("create_http_integration serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("create_http_integration request failed: {e}"))?;
+
+    if !resp.ok() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("create_http_integration returned {status}: {text}"));
+    }
+
+    resp.json::<Integration>()
+        .await
+        .map_err(|e| format!("create_http_integration parse failed: {e}"))
+}
+
+/// `PUT /agents/{id}/integrations/{int_id}` — partial update. Body shape:
+/// `{ name?, config_patch? }`. Kind cannot change; credential cannot be set
+/// here (no AMS endpoint until Stream 4a's agent flow). `config_patch` is
+/// recursively merged into the existing config.
+pub async fn update_integration(
+    agent_id: &str,
+    int_id: &str,
+    name: Option<&str>,
+    config_patch: Option<&serde_json::Value>,
+) -> Result<Integration, String> {
+    let mut body = serde_json::json!({});
+    if let Some(n) = name {
+        body["name"] = serde_json::json!(n);
+    }
+    if let Some(patch) = config_patch {
+        body["config_patch"] = patch.clone();
+    }
+
+    let resp = put(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}"))
+        .json(&body)
+        .map_err(|e| format!("update_integration serialize failed: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("update_integration request failed: {e}"))?;
+
+    if !resp.ok() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("update_integration returned {status}: {text}"));
+    }
+
+    resp.json::<Integration>()
+        .await
+        .map_err(|e| format!("update_integration parse failed: {e}"))
+}
+
+/// `DELETE /agents/{id}/integrations/{int_id}` — works for all kinds.
+pub async fn delete_integration(agent_id: &str, int_id: &str) -> Result<(), String> {
+    let resp = delete(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}"))
+        .send()
+        .await
+        .map_err(|e| format!("delete_integration request failed: {e}"))?;
+
+    if !resp.ok() {
+        return Err(format!("delete_integration returned status {}", resp.status()));
+    }
+    Ok(())
+}
+
+/// HTTP `/test` response. `ok` is `true` iff AMS got a 2xx/3xx back.
+#[derive(Debug, Deserialize)]
+pub struct IntegrationTestResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub body_preview: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `POST /agents/{id}/integrations/{int_id}/test` — HTTP integrations only.
+/// Optional payload is sent as the request body for non-GET methods. AMS
+/// emits `integration.test_failed` on non-2xx/3xx; we still return Ok with
+/// `ok=false` so the form can flash a status pill inline.
+pub async fn test_http_integration(
+    agent_id: &str,
+    int_id: &str,
+    payload: Option<&serde_json::Value>,
+) -> Result<IntegrationTestResponse, String> {
+    let body = match payload {
+        Some(p) => serde_json::json!({ "payload": p }),
+        None => serde_json::json!({}),
+    };
+    let resp = post(&format!(
+        "{BASE_URL}/agents/{agent_id}/integrations/{int_id}/test"
+    ))
+    .json(&body)
+    .map_err(|e| format!("test_http_integration serialize failed: {e}"))?
+    .send()
+    .await
+    .map_err(|e| format!("test_http_integration request failed: {e}"))?;
+
+    if !resp.ok() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("test_http_integration returned {status}: {text}"));
+    }
+
+    resp.json::<IntegrationTestResponse>()
+        .await
+        .map_err(|e| format!("test_http_integration parse failed: {e}"))
 }
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
@@ -565,157 +597,6 @@ pub struct AgentResponse {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-}
-
-/// Create a new effect node via POST /effects.
-/// Fetch all effect nodes.
-pub async fn fetch_effects() -> Result<Vec<EffectData>, String> {
-    let resp = get(&format!("{BASE_URL}/effects"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_effects request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_effects returned status {}", resp.status()));
-    }
-
-    resp.json::<Vec<EffectData>>()
-        .await
-        .map_err(|e| format!("fetch_effects parse failed: {e}"))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct EffectData {
-    pub id: String,
-    pub title: String,
-    pub node_type: String,
-    pub config: serde_json::Value,
-    #[serde(default)]
-    pub discoverable: bool,
-}
-
-/// Fetch effect nodes connected to an agent.
-pub async fn fetch_agent_effects(agent_id: &str) -> Result<Vec<EffectData>, String> {
-    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/effects"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_agent_effects request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_agent_effects returned status {}", resp.status()));
-    }
-
-    resp.json::<Vec<EffectData>>()
-        .await
-        .map_err(|e| format!("fetch_agent_effects parse failed: {e}"))
-}
-
-/// Connect an agent to an effect node (injects tool).
-pub async fn connect_effect(agent_id: &str, effect_id: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "effect_id": effect_id });
-    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/effects"))
-        .json(&body)
-        .map_err(|e| format!("connect_effect serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("connect_effect request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("connect_effect returned status {}", resp.status()));
-    }
-    Ok(())
-}
-
-/// Disconnect an agent from an effect node (removes tool).
-pub async fn disconnect_effect(agent_id: &str, effect_id: &str) -> Result<(), String> {
-    let resp = delete(&format!("{BASE_URL}/agents/{agent_id}/effects/{effect_id}"))
-        .send()
-        .await
-        .map_err(|e| format!("disconnect_effect request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("disconnect_effect returned status {}", resp.status()));
-    }
-    Ok(())
-}
-
-pub async fn create_effect(
-    title: &str,
-    node_type: &str,
-    config: &serde_json::Value,
-    discoverable: bool,
-) -> Result<EffectResponse, String> {
-    let body = serde_json::json!({
-        "title": title,
-        "node_type": node_type,
-        "config": config,
-        "discoverable": discoverable,
-    });
-    let resp = post(&format!("{BASE_URL}/effects"))
-        .json(&body)
-        .map_err(|e| format!("create_effect serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("create_effect request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("create_effect returned status {}", resp.status()));
-    }
-
-    resp.json::<EffectResponse>()
-        .await
-        .map_err(|e| format!("create_effect parse failed: {e}"))
-}
-
-/// Update an existing effect node via PUT /effects/{id}.
-pub async fn update_effect(
-    id: &str,
-    title: Option<&str>,
-    config: Option<&serde_json::Value>,
-    discoverable: Option<bool>,
-) -> Result<EffectResponse, String> {
-    let mut body = serde_json::json!({});
-    if let Some(t) = title {
-        body["title"] = serde_json::json!(t);
-    }
-    if let Some(c) = config {
-        body["config"] = c.clone();
-    }
-    if let Some(d) = discoverable {
-        body["discoverable"] = serde_json::json!(d);
-    }
-    let resp = put(&format!("{BASE_URL}/effects/{id}"))
-        .json(&body)
-        .map_err(|e| format!("update_effect serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("update_effect request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("update_effect returned status {}", resp.status()));
-    }
-
-    resp.json::<EffectResponse>()
-        .await
-        .map_err(|e| format!("update_effect parse failed: {e}"))
-}
-
-/// Delete an effect node via DELETE /effects/{id}.
-pub async fn delete_effect(id: &str) -> Result<(), String> {
-    let resp = delete(&format!("{BASE_URL}/effects/{id}"))
-        .send()
-        .await
-        .map_err(|e| format!("delete_effect request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("delete_effect returned status {}", resp.status()));
-    }
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-pub struct EffectResponse {
-    pub id: String,
 }
 
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {

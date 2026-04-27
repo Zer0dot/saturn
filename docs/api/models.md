@@ -223,6 +223,89 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 
 A connection granting an agent access to an effect node's tool. When connected, the effect's tool definition is injected into the agent's tool set at the start of each turn. Disconnecting removes the tool on the next turn.
 
+## Integration (Stream 3)
+
+The successor to `EffectNode`. Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Four kinds, discriminated by the `kind` field on the envelope and on the nested `config`.
+
+```json
+{
+  "id": "string (UUID)",
+  "agent_id": "string",
+  "kind": "http",
+  "name": "string",
+  "scope": "self_only",
+  "created_by": { "id": "user-id", "display_name": "Alice" },
+  "created_by_agent": null,
+  "created_at": 1714000000,
+  "config": { "kind": "http", "url": "...", "method": "POST", "...": "..." }
+}
+```
+
+- `kind`: `"http" | "mcp" | "schedule" | "webhook"`. Only `http` is creatable in Stream 3; the others return `501 kind_not_yet_implemented` from POST. Their *shapes* are defined here so the visualizer's types lock in.
+- `scope`: `"self_only" | "shared" | "pending_review"`. Default on create is `self_only`. Promotion to `shared` is gated on the reviewer flow (Stream 6).
+- `created_by` and `created_by_agent` are mutually exclusive — exactly one populated. User-created → `created_by`; agent-created via tool → `created_by_agent`.
+
+### `HttpIntegrationConfig`
+
+```json
+{
+  "kind": "http",
+  "url": "string (templated, may contain {{placeholders}})",
+  "method": "GET | POST | PUT | PATCH | DELETE",
+  "headers": { "key": "value" },
+  "body_schema": "JSON schema describing the request body",
+  "auth_kind": "none | bearer | api_key | basic",
+  "credential_status": "set | missing | n_a",
+  "tool_name": "string (agent-callable tool name)",
+  "tool_description": "string"
+}
+```
+
+Note: no `credential_handling` field — HTTP integrations are always AMS-substituted (the secret never enters the agent's bash). If/when bash-env credentials become a real kind, they get a separate variant.
+
+### `McpIntegrationConfig`
+
+```json
+{
+  "kind": "mcp",
+  "server_target": "string (stdio command path | http URL | sse URL)",
+  "server_kind": "stdio | http | sse",
+  "available_tools": ["tool1", "tool2"],
+  "status": "connecting | connected | disconnected | error",
+  "credential_status": "set | missing | n_a",
+  "last_error": "string | null"
+}
+```
+
+`status: "connecting"` is the in-flight handshake state — without it, child-process MCP servers flicker disconnected→connected on bootstrap.
+
+### `ScheduleConfig`
+
+```json
+{
+  "kind": "schedule",
+  "cron": "0 8 * * *",
+  "message": "string sent to agent on fire",
+  "next_fire_at": 1714000000,
+  "last_fire_at": null,
+  "enabled": true
+}
+```
+
+### `WebhookConfig`
+
+```json
+{
+  "kind": "webhook",
+  "context_prefix": "User said:",
+  "url": "https://ams.example.com/webhooks/abc123",
+  "shared_secret_set": true,
+  "last_received_at": 1714000000
+}
+```
+
+The shared-secret value is never returned over the wire; only `shared_secret_set: bool`.
+
 ## GithubConnectionStatus
 
 The response shape of `GET /auth/github/status`.

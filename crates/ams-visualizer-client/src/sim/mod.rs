@@ -6,9 +6,6 @@ use std::collections::HashMap;
 
 /// Run one tick of the force simulation.
 /// Returns max node speed (used to decide when to sleep).
-///
-/// Operates only on agents (ids from `nodes`). Effect positions stay static —
-/// they're written by user drag + Welcome, not by sim.
 pub fn tick(
     nodes: &HashMap<String, AgentNode>,
     edges: &HashMap<EdgeKey, Edge>,

@@ -55,8 +55,7 @@ pub fn CardShell(
     };
     let pass_through = ui_r.panning
         || ui_r.dragging_node.is_some()
-        || ui_r.creating_node.is_some()
-        || ui_r.connecting_from.is_some();
+        || ui_r.creating_node.is_some();
     drop(ui_r);
 
     let card_pointer = if pass_through { "none" } else { "auto" };

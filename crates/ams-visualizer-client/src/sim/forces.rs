@@ -1,9 +1,7 @@
 use crate::models::{AgentNode, Edge, EdgeKey, Position, SimParams};
 use std::collections::HashMap;
 
-/// Node-node repulsion (inverse-square falloff). Operates over agent ids —
-/// effects live in the positions map too but are not simulated (sim iterates
-/// agents from the graph topology, not all positions).
+/// Node-node repulsion (inverse-square falloff). Operates over agent ids only.
 pub fn apply_repulsion(
     agent_ids: &[String],
     positions: &mut HashMap<String, Position>,

@@ -4,6 +4,7 @@ pub mod canvas;
 pub mod card;
 pub mod files_panel;
 pub mod graph;
+pub mod integrations;
 pub mod lightbox;
 pub mod login_screen;
 pub mod shell;

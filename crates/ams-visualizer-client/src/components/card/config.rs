@@ -392,14 +392,6 @@ fn replace_node_id(
         node.id = new_id.to_string();
         g.nodes.insert(new_id.to_string(), node);
     }
-    for conn in &mut g.connections {
-        if conn.from_node == old_id {
-            conn.from_node = new_id.to_string();
-        }
-        if conn.to_node == old_id {
-            conn.to_node = new_id.to_string();
-        }
-    }
     drop(g);
 
     let mut ui_w = ui.write();

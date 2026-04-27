@@ -30,6 +30,7 @@ pub struct SseSignals {
     pub toasts: Signal<ToastState>,
     pub users: Signal<UsersState>,
     pub current_user: Signal<CurrentUserState>,
+    pub integrations: Signal<IntegrationsState>,
 }
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -51,6 +52,7 @@ pub fn connect_sse(ctx: SseSignals) {
         mut toasts,
         users,
         current_user,
+        mut integrations,
     } = ctx;
     let url = format!("{BASE_URL}/events");
     let init = web_sys::EventSourceInit::new();
@@ -107,11 +109,6 @@ pub fn connect_sse(ctx: SseSignals) {
                 if let Some(mut existing) = g.nodes.remove(&local_id) {
                     existing.id = id.clone();
                     g.nodes.insert(id.clone(), existing);
-                }
-                // Update connections referencing the old local ID
-                for conn in &mut g.connections {
-                    if conn.from_node == local_id { conn.from_node = id.clone(); }
-                    if conn.to_node == local_id { conn.to_node = id.clone(); }
                 }
                 drop(g);
                 // Move the position under the new id
@@ -526,93 +523,6 @@ pub fn connect_sse(ctx: SseSignals) {
 
     // --- Effect events ---
 
-    register_event(&es_rc, "effect.created", move |data: &str| {
-        if let Ok(SseEvent::EffectCreated { id, node_type, title, config, discoverable }) =
-            serde_json::from_str::<SseEvent>(data)
-        {
-            let mut g = graph.write();
-            let inserted = !g.effects.contains_key(&id);
-            g.effects.entry(id.clone()).or_insert_with(|| {
-                let mut effect = EffectNode::new(id.clone(), title);
-                effect.node_type = node_type;
-                effect.config = config_from_json(&config);
-                effect.discoverable = discoverable;
-                effect
-            });
-            drop(g);
-            if inserted {
-                let (x, y) = crate::net::api::initial_position_for(&id);
-                positions.write().insert(id, crate::models::Position::at(x, y));
-            }
-        }
-        update_timestamp(&mut conn);
-    });
-
-    register_event(&es_rc, "effect.updated", move |data: &str| {
-        if let Ok(SseEvent::EffectUpdated { id, title, config, discoverable }) =
-            serde_json::from_str::<SseEvent>(data)
-        {
-            if let Some(effect) = graph.write().effects.get_mut(&id) {
-                if let Some(t) = title {
-                    effect.title = t;
-                }
-                if let Some(c) = config {
-                    effect.config = config_from_json(&c);
-                }
-                if let Some(d) = discoverable {
-                    effect.discoverable = d;
-                }
-            }
-        }
-        update_timestamp(&mut conn);
-    });
-
-    register_event(&es_rc, "effect.deleted", move |data: &str| {
-        if let Ok(SseEvent::EffectDeleted { id }) =
-            serde_json::from_str::<SseEvent>(data)
-        {
-            let mut g = graph.write();
-            g.effects.remove(&id);
-            g.connections.retain(|c| c.from_node != id && c.to_node != id);
-        }
-        update_timestamp(&mut conn);
-    });
-
-    register_event(&es_rc, "agent.effect_connected", move |data: &str| {
-        if let Ok(SseEvent::AgentEffectConnected { agent_id, effect_node_id }) =
-            serde_json::from_str::<SseEvent>(data)
-        {
-            let mut g = graph.write();
-            let exists = g.connections.iter().any(|c| {
-                c.from_node == agent_id && c.from_port == "tool-out"
-                    && c.to_node == effect_node_id && c.to_port == "tool-in"
-            });
-            if !exists {
-                let conn_id = format!("conn-sse-{}", g.connections.len() + 1);
-                g.connections.push(Connection {
-                    id: conn_id,
-                    from_node: agent_id,
-                    from_port: "tool-out",
-                    to_node: effect_node_id,
-                    to_port: "tool-in",
-                });
-            }
-        }
-        update_timestamp(&mut conn);
-    });
-
-    register_event(&es_rc, "agent.effect_disconnected", move |data: &str| {
-        if let Ok(SseEvent::AgentEffectDisconnected { agent_id, effect_node_id }) =
-            serde_json::from_str::<SseEvent>(data)
-        {
-            graph.write().connections.retain(|c| {
-                !(c.from_node == agent_id && c.to_node == effect_node_id
-                    && c.from_port == "tool-out" && c.to_port == "tool-in")
-            });
-        }
-        update_timestamp(&mut conn);
-    });
-
     register_event(&es_rc, "github.connected", move |data: &str| {
         if let Ok(SseEvent::GithubConnected { github_login, by_user_id }) =
             serde_json::from_str::<SseEvent>(data)
@@ -647,6 +557,52 @@ pub fn connect_sse(ctx: SseSignals) {
         }
         update_timestamp(&mut conn);
     });
+
+    // Integration lifecycle. AMS emits sparse payloads — the visualizer
+    // bumps a per-agent invalidation counter so `IntegrationsView` re-fetches
+    // the summary list. Detail caches are invalidated for the affected id on
+    // update/delete; create has no cached detail yet.
+    register_event(&es_rc, "integration.created", move |data: &str| {
+        if let Ok(SseEvent::IntegrationCreated { agent_id, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            integrations.write().invalidate_agent(&agent_id);
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "integration.updated", move |data: &str| {
+        if let Ok(SseEvent::IntegrationUpdated { id, agent_id, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            // Drop stale detail; refetch on next Edit-modal open.
+            integrations.write().details.remove(&id);
+            integrations.write().invalidate_agent(&agent_id);
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "integration.deleted", move |data: &str| {
+        if let Ok(SseEvent::IntegrationDeleted { id, agent_id, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            let mut s = integrations.write();
+            s.forget(&id);
+            s.invalidate_agent(&agent_id);
+        }
+        update_timestamp(&mut conn);
+    });
+
+    register_event(&es_rc, "integration.test_failed", move |data: &str| {
+        if let Ok(SseEvent::IntegrationTestFailed { reason, .. }) =
+            serde_json::from_str::<SseEvent>(data)
+        {
+            toasts
+                .write()
+                .push(ToastKind::Error, format!("Integration test failed: {reason}"));
+        }
+        update_timestamp(&mut conn);
+    });
 }
 
 /// Resolve a user_id into a toast-friendly actor string: "You" when it matches
@@ -666,18 +622,6 @@ fn resolve_actor(
     }
     let short: String = user_id.chars().take(8).collect();
     format!("user {short}")
-}
-
-/// Parse an effect config JSON value into HttpEffectConfig.
-fn config_from_json(value: &serde_json::Value) -> HttpEffectConfig {
-    HttpEffectConfig {
-        tool_name: value.get("tool_name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        tool_description: value.get("tool_description").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        url: value.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        method: value.get("method").and_then(|v| v.as_str()).unwrap_or("POST").to_string(),
-        headers: value.get("headers").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string()),
-        payload_template: value.get("payload_template").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-    }
 }
 
 fn register_event(

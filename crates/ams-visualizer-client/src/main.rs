@@ -12,7 +12,6 @@ mod sim;
 use components::agent_launcher::AgentLauncher;
 use components::agent_panel::AgentPanel;
 use components::canvas::Canvas;
-use components::card::effect_card::EffectCard;
 use components::files_panel::FilesPanel;
 use components::lightbox::Lightbox;
 use components::login_screen::LoginScreen;
@@ -21,10 +20,10 @@ use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
-    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, LightboxState,
-    NodePositions, ParticleState, PendingSendsState, PointerState, Position, PresenceState,
-    SimParams, SimState, StreamingState, ToastKind, ToastState, UiState, UsersState,
-    WorkstreamInfo, WorkstreamState,
+    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState,
+    IntegrationsState, LightboxState, NodePositions, ParticleState, PendingSendsState,
+    PointerState, Position, PresenceState, SimParams, SimState, StreamingState, ToastKind,
+    ToastState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -71,6 +70,7 @@ fn App() -> Element {
     let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     let _lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
+    let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
@@ -170,8 +170,6 @@ fn App() -> Element {
                     let mut ui_w = ui.write();
                     if ui_w.agent_launcher_open {
                         ui_w.agent_launcher_open = false;
-                    } else if ui_w.connecting_from.is_some() {
-                        ui_w.connecting_from = None;
                     } else if ui_w.creating_node.is_some() {
                         ui_w.creating_node = None;
                     }
@@ -256,7 +254,7 @@ fn App() -> Element {
         net::sse::connect_sse(net::sse::SseSignals {
             graph, positions, sim, conn, workstreams, ui, particles,
             history_stream, inbox_stream, streaming, ask_user, files,
-            github_auth, toasts, users, current_user,
+            github_auth, toasts, users, current_user, integrations,
         });
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -280,52 +278,10 @@ fn App() -> Element {
                     // during the fetch window are transiently lost but refreshed by the
                     // next SSE event. A merge-based approach would preserve them but adds
                     // complexity for a ~100-500ms window that self-heals.
-                    // Fetch effects. Initial positions (deterministic by id
-                    // hash) are written to the positions signal; Welcome
-                    // overrides with server-persisted positions when the WS
-                    // connects.
-                    let mut effects = HashMap::new();
-                    let mut effect_positions: Vec<(String, f64, f64)> = Vec::new();
-                    if let Ok(effect_data) = net::api::fetch_effects().await {
-                        for ed in effect_data {
-                            let (x, y) = net::api::initial_position_for(&ed.id);
-                            let mut effect = models::EffectNode::new(ed.id.clone(), ed.title);
-                            effect.node_type = ed.node_type;
-                            effect.config = models::HttpEffectConfig {
-                                tool_name: ed.config.get("tool_name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                                tool_description: ed.config.get("tool_description").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                                url: ed.config.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                                method: ed.config.get("method").and_then(|v| v.as_str()).unwrap_or("POST").to_string(),
-                                headers: ed.config.get("headers").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string()),
-                                payload_template: ed.config.get("payload_template").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                            };
-                            effect.discoverable = ed.discoverable;
-                            effect_positions.push((ed.id.clone(), x, y));
-                            effects.insert(ed.id, effect);
-                        }
-                    }
 
-                    // Fetch existing agent↔effect connections
-                    let mut connections = Vec::new();
-                    for agent_id in nodes.keys() {
-                        if let Ok(agent_effects) = net::api::fetch_agent_effects(agent_id).await {
-                            for ef in agent_effects {
-                                if effects.contains_key(&ef.id) {
-                                    connections.push(models::Connection {
-                                        id: format!("conn-init-{}-{}", agent_id, ef.id),
-                                        from_node: agent_id.clone(),
-                                        from_port: "tool-out",
-                                        to_node: ef.id,
-                                        to_port: "tool-in",
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    // Seed positions for every agent + effect before flipping
-                    // the graph. Welcome (WS) will overlay server-persisted
-                    // positions once the socket connects.
+                    // Seed positions for every agent before flipping the graph.
+                    // Welcome (WS) will overlay server-persisted positions once
+                    // the socket connects.
                     {
                         let mut pos_w = positions.write();
                         for id in nodes.keys() {
@@ -335,12 +291,9 @@ fn App() -> Element {
                                 .entry(id.clone())
                                 .or_insert_with(|| Position::at(x, y));
                         }
-                        for (id, x, y) in effect_positions {
-                            pos_w.positions.entry(id).or_insert_with(|| Position::at(x, y));
-                        }
                     }
 
-                    *graph.write() = GraphState { nodes, edges, connections, effects };
+                    *graph.write() = GraphState { nodes, edges };
 
                     // Fetch user registry (for multi-user sender attribution)
                     if let Ok(user_list) = net::api::fetch_users().await {
@@ -471,30 +424,6 @@ fn App() -> Element {
                 }
             }
             StatusBar {}
-            // Floating effect cards (agent cards replaced by sidebar)
-            {
-                let ui_r = ui.read();
-                let pinned = ui_r.pinned_cards.clone();
-                let selected = ui_r.selected_node.clone();
-                drop(ui_r);
-                let g = graph.read();
-                let effect_ids: std::collections::HashSet<String> = g.effects.keys().cloned().collect();
-                drop(g);
-                let mut visible: Vec<String> = pinned.into_iter()
-                    .filter(|id| effect_ids.contains(id))
-                    .collect();
-                visible.sort();
-                if let Some(id) = selected {
-                    if effect_ids.contains(&id) && !visible.contains(&id) {
-                        visible.push(id);
-                    }
-                }
-                rsx! {
-                    for id in visible {
-                        EffectCard { key: "{id}", effect_id: id }
-                    }
-                }
-            }
             if dev_panel_open {
                 DevPanel {}
             }
@@ -622,7 +551,7 @@ fn mock_graph() -> (GraphState, NodePositions) {
         .collect();
 
     (
-        GraphState { nodes, edges, connections: Vec::new(), effects: HashMap::new() },
+        GraphState { nodes, edges },
         NodePositions { positions: pos_map },
     )
 }

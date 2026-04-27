@@ -39,10 +39,7 @@ impl Position {
     }
 }
 
-/// Positions for every node on the canvas (agents *and* effects). Keyed by
-/// node id. Effects are inserted with default physics fields — they have a
-/// position but don't participate in the force sim (sim iterates only over
-/// agent ids from `GraphState.nodes`).
+/// Positions for every agent node on the canvas, keyed by agent id.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NodePositions {
     pub positions: HashMap<String, Position>,

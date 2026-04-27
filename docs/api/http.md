@@ -533,7 +533,12 @@ Each callback includes `question` (the question text) and `options` (array of ch
 **Query params:**
 - `limit` (optional, i64, default `200`, max `500`)
 - `offset` (optional, i64, default `0`)
-- `order` (optional, `"asc"` | `"desc"`, default `"asc"`) — sort by `created_at`. Use `"desc"` to fetch the most-recent N entries (chat-style pagination); `offset` then walks backward into older entries. Default preserves chronological order for existing callers. Invalid values return `400` with the axum default Query rejection body, not the usual `{error, code}` JSON shape.
+- `order` (optional, `"asc"` | `"desc"`, default `"asc"`) — sort by `created_at`. Use `"desc"` to fetch the most-recent N entries (chat-style pagination); `offset` then walks backward into older entries. Default preserves chronological order for existing callers.
+
+**Errors:**
+- `404 not_found` (JSON `{error, code}`) — agent ID does not exist.
+- `400 invalid_query_param` (JSON `{error, code}`) — `limit` or `offset` fails the standard pagination bounds (`offset >= 0`, `0 < limit <= 500`).
+- `400` with **plain-text** body — `order` is not exactly `asc` or `desc` (case-sensitive). Body is axum's default Query rejection format, not the usual JSON `{error, code}`. Clients parsing the error body should branch on `Content-Type` or fall back to status code only.
 
 **Response:** Array of ChatMessage JSON objects stored in the agent's history. Each entry has:
 ```json
@@ -773,6 +778,102 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 **Status:** 200, 404 (`not_found`), 500
 
 **Behavior:** Removes the connection. The tool is removed from the agent's tool set on the next turn. Emits `agent.effect_disconnected` SSE event.
+
+---
+
+## Integrations (Stream 3)
+
+The `/agents/{id}/integrations` family is the post-rename, kind-discriminated successor to `/effects`. Tracks four kinds: `http` (live), `mcp` / `schedule` / `webhook` (shapes defined; runtimes ship in Streams 4b/4c/5).
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /agents/{id}/integrations | List integrations (summary form) connected to this agent |
+| GET | /agents/{id}/integrations/{int_id} | Get full integration detail |
+| POST | /agents/{id}/integrations | Create an integration (kind-discriminated body) |
+| PUT | /agents/{id}/integrations/{int_id} | Partial update (`name`, `config_patch`) |
+| DELETE | /agents/{id}/integrations/{int_id} | Delete |
+| POST | /agents/{id}/integrations/{int_id}/test | Run the HTTP integration once and return result. HTTP-only. |
+
+### Envelope shape (full detail)
+
+```json
+{
+  "id": "uuid",
+  "agent_id": "uuid",
+  "kind": "http",
+  "name": "post_thing",
+  "scope": "self_only",
+  "created_by": { "id": "user-id", "display_name": "Alice" },
+  "created_by_agent": null,
+  "created_at": 1714000000,
+  "config": { "kind": "http", "url": "...", "method": "POST", ... }
+}
+```
+
+`created_by` and `created_by_agent` are mutually exclusive — exactly one is non-null. Mirrors `MessageSender` polymorphism on the DB side (`created_by_kind` + `created_by_id`).
+
+### Summary shape (list endpoint)
+
+Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missing"` / `"n_a"` for HTTP).
+
+### POST `/agents/{id}/integrations`
+
+**Request body — HTTP variant:**
+```json
+{
+  "kind": "http",
+  "name": "post_thing",
+  "url": "https://example.com/api",
+  "method": "POST",
+  "headers": { "X-Custom": "v" },
+  "body_schema": { "type": "object" },
+  "auth_kind": "bearer",
+  "credential_token": "tok-...",
+  "tool_name": "post_thing",
+  "tool_description": "..."
+}
+```
+
+`auth_kind` ∈ `none | bearer | api_key | basic`. OAuth deliberately excluded — see `/auth/github/*` for the OAuth template.
+
+**Response:** 201 with the envelope, plus a top-level `credential_status: "set" | "missing" | "n_a"`. When `auth_kind != "none"` and no `credential_token` is supplied, the integration is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance.
+
+**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; handler returns `501 kind_not_yet_implemented` for now.
+
+**Status:** 201, 400 (validation), 401, 404 (agent not found), 501 (kind not yet implemented), 500.
+
+### PUT `/agents/{id}/integrations/{int_id}`
+
+**Request body:**
+```json
+{
+  "name": "renamed",          // optional
+  "config_patch": { "url": "https://new.example.com" }   // optional, deep-merged into existing config
+}
+```
+
+`config_patch` is a recursive merge: object keys are merged; arrays and scalars replace wholesale. Kind cannot change. Emits `integration.updated` with `fields_changed: ["name"]`/`["config"]`.
+
+**Status:** 200, 400, 401, 404, 500.
+
+### POST `/agents/{id}/integrations/{int_id}/test`
+
+HTTP integrations only. Runs the configured HTTP request once (no template substitution beyond what the caller supplies) and returns:
+
+```json
+{
+  "ok": true,
+  "status": 200,
+  "body_preview": "first 512 bytes of response body…",
+  "error": null
+}
+```
+
+`ok` is `true` for 2xx/3xx. On failure (4xx/5xx or transport error) emits `integration.test_failed`.
+
+**Request body (optional):** `{ "payload": <json> }` — sent as the request body for non-GET methods.
+
+**Status:** 200 (response indicates `ok` true/false), 400 (`unsupported_kind` for non-HTTP), 401, 404, 500.
 
 ---
 

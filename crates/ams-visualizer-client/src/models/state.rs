@@ -2,26 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{AgentNode, Camera, Edge, EffectNode, HistoryEntry, InboxMessage, WorkstreamInfo};
+use super::{AgentNode, Camera, Edge, HistoryEntry, InboxMessage, WorkstreamInfo};
 
 pub type EdgeKey = (String, String);
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Connection {
-    pub id: String,
-    pub from_node: String,
-    pub from_port: &'static str,
-    pub to_node: String,
-    pub to_port: &'static str,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 #[derive(Default)]
 pub struct GraphState {
     pub nodes: HashMap<String, AgentNode>,
     pub edges: HashMap<EdgeKey, Edge>,
-    pub connections: Vec<Connection>,
-    pub effects: HashMap<String, EffectNode>,
 }
 
 
@@ -76,9 +65,6 @@ pub struct UiState {
     pub creating_node: Option<&'static str>,
     pub next_node_number: u32,
 
-    // Connection drawing
-    pub connecting_from: Option<(String, &'static str)>,
-
     // Files panel
     pub files_panel_open: bool,
 
@@ -129,7 +115,6 @@ impl Default for UiState {
             sidebar_open: true,
             creating_node: None,
             next_node_number: 1,
-            connecting_from: None,
             card_tabs: HashMap::new(),
             files_panel_open: false,
             questions_panel_open: false,
@@ -415,6 +400,41 @@ impl ToastState {
 
     pub fn remove(&mut self, id: u64) {
         self.toasts.retain(|t| t.id != id);
+    }
+}
+
+/// Per-agent cache of integration summaries plus a detail cache populated
+/// lazily when the user opens an Edit modal. SSE-driven invalidation works
+/// like `HistoryStreamState.invalidations`: bumping a counter triggers a
+/// refetch in the consuming component.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IntegrationsState {
+    pub summaries: HashMap<String, Vec<super::IntegrationSummary>>,
+    pub details: HashMap<String, super::Integration>,
+    /// Bumped on `integration.created/.updated/.deleted` events for the agent.
+    /// IntegrationsView watches this and re-fetches the summary list.
+    pub invalidations: HashMap<String, u64>,
+}
+
+impl IntegrationsState {
+    pub fn invalidate_agent(&mut self, agent_id: &str) {
+        let n = self.invalidations.entry(agent_id.to_string()).or_insert(0);
+        *n += 1;
+    }
+
+    pub fn put_summaries(&mut self, agent_id: String, list: Vec<super::IntegrationSummary>) {
+        self.summaries.insert(agent_id, list);
+    }
+
+    pub fn put_detail(&mut self, integration: super::Integration) {
+        self.details.insert(integration.id.clone(), integration);
+    }
+
+    pub fn forget(&mut self, int_id: &str) {
+        self.details.remove(int_id);
+        for list in self.summaries.values_mut() {
+            list.retain(|s| s.id != int_id);
+        }
     }
 }
 

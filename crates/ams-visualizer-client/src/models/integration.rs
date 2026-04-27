@@ -60,6 +60,9 @@ pub enum HttpAuthKind {
 pub enum CredentialStatus {
     Set,
     Missing,
+    /// Renamed to match AMS wire format (`"n_a"`). Default `snake_case`
+    /// would produce `"not_applicable"` and silently fail to deserialize.
+    #[serde(rename = "n_a")]
     NotApplicable,
 }
 
@@ -119,10 +122,8 @@ pub struct WebhookConfig {
     pub last_received_at: Option<i64>,
 }
 
-/// Internally-tagged enum: wire format flattens the kind discriminator
-/// alongside the variant's struct fields. With `#[serde(flatten)]` on
-/// `Integration.config`, the JSON becomes `{ id, name, ..., kind: "http",
-/// url: ..., method: ... }` — natural for AMS to emit.
+/// Wire format: AMS sends a nested `config` object that *also* tags `kind`.
+/// We keep the same `tag = "kind"` discriminator on this enum.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IntegrationConfig {
@@ -143,21 +144,35 @@ impl IntegrationConfig {
     }
 }
 
+/// Full integration detail. Returned by `GET /agents/{id}/integrations/{int_id}`.
+/// AMS wire format has a top-level `kind` discriminator AND a nested `config`
+/// object that also tags `kind` — they always agree, but both are present.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Integration {
     pub id: String,
     pub agent_id: String,
+    pub kind: IntegrationKind,
     pub name: String,
     pub scope: IntegrationScope,
     pub created_by: Option<UserRef>,
     pub created_by_agent: Option<String>,
     pub created_at: i64,
-    #[serde(flatten)]
     pub config: IntegrationConfig,
 }
 
-impl Integration {
-    pub fn kind(&self) -> IntegrationKind {
-        self.config.kind()
-    }
+/// Summary form returned by the list endpoint (`GET /agents/{id}/integrations`).
+/// No `config` — instead a flat `status: String` whose meaning depends on
+/// `kind`: HTTP → credential_status (`"set"`/`"missing"`/`"n_a"`), MCP →
+/// connection status, schedule/webhook → kind-specific summary string.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationSummary {
+    pub id: String,
+    pub agent_id: String,
+    pub kind: IntegrationKind,
+    pub name: String,
+    pub scope: IntegrationScope,
+    pub created_by: Option<UserRef>,
+    pub created_by_agent: Option<String>,
+    pub created_at: i64,
+    pub status: String,
 }

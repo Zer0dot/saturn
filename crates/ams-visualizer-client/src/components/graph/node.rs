@@ -2,8 +2,8 @@ use dioxus::prelude::*;
 
 use crate::helpers::color::{node_fill, node_stroke, user_color, workstream_color};
 use crate::models::{
-    AgentStatus, AskUserState, Connection, CurrentUserState, GraphState, NodeCategory,
-    NodePositions, PointerState, PresenceState, UiState,
+    AgentStatus, AskUserState, CurrentUserState, NodePositions, PointerState, PresenceState,
+    UiState,
 };
 
 pub const NODE_RADIUS: f64 = 20.0;
@@ -20,7 +20,6 @@ pub fn NodeCircle(
     interrupted: bool,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
-    let mut graph = use_context::<Signal<GraphState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
     let ask_user = use_context::<Signal<AskUserState>>();
@@ -208,108 +207,6 @@ pub fn NodeCircle(
                 // SVG title element for native tooltip
                 title { "{tooltip}" }
             }
-
-            // Port circles
-            {
-                let ports = NodeCategory::Agent.ports();
-                    let connecting = ui.read().connecting_from.clone();
-                    rsx! {
-                        for port in ports.iter() {
-                            {
-                                let px = NODE_RADIUS * port.angle.cos();
-                                let py = NODE_RADIUS * port.angle.sin();
-                                let port_id = port.id;
-                                let port_kind = port.kind;
-                                let node_id_port_down = id.clone();
-                                let node_id_port_up = id.clone();
-
-                                // Determine port visual state
-                                let (port_fill, port_r, port_stroke_w) = if let Some((ref from_node, from_port_id)) = connecting {
-                                    // Connection drag is active
-                                    if from_node == &id && from_port_id == port_id {
-                                        // Source port — highlighted
-                                        (port_kind.color(), 6.0, 2.0)
-                                    } else {
-                                        // Check if this is a valid target (either direction)
-                                        let from_kind = crate::models::find_port_kind(from_port_id);
-                                        let valid_target = from_node != &id
-                                            && from_kind.is_some_and(|fk| fk.can_connect_either(port_kind));
-                                        if valid_target {
-                                            (port_kind.color(), 6.0, 2.0) // Valid target — highlighted
-                                        } else {
-                                            ("#1e293b", 4.0, 1.0) // Invalid — dimmed
-                                        }
-                                    }
-                                } else {
-                                    // No connection drag — normal appearance
-                                    ("#1e293b", 4.0, 1.5)
-                                };
-
-                                rsx! {
-                                    circle {
-                                        cx: "{px}",
-                                        cy: "{py}",
-                                        r: "{port_r}",
-                                        fill: "{port_fill}",
-                                        stroke: port_kind.color(),
-                                        stroke_width: "{port_stroke_w}",
-                                        cursor: "crosshair",
-                                        onmousedown: move |evt| {
-                                            evt.stop_propagation();
-                                            ui.write().connecting_from = Some((node_id_port_down.clone(), port_id));
-                                        },
-                                        onmouseup: move |evt| {
-                                            evt.stop_propagation();
-                                            let mut ui_w = ui.write();
-                                            if let Some((drag_node, drag_port_id)) = ui_w.connecting_from.take() {
-                                                // Validate connection (either direction)
-                                                let drag_kind = crate::models::find_port_kind(drag_port_id);
-                                                let valid = drag_node != node_id_port_up
-                                                    && drag_kind.is_some_and(|dk| dk.can_connect_either(port_kind));
-                                                if valid {
-                                                    // Normalize: ToolOut is always "from"
-                                                    let (from_node, from_port, to_node, to_port) =
-                                                        if drag_port_id == "tool-out" {
-                                                            (drag_node, drag_port_id, node_id_port_up.clone(), port_id)
-                                                        } else {
-                                                            (node_id_port_up.clone(), port_id, drag_node, drag_port_id)
-                                                        };
-                                                    drop(ui_w);
-                                                    let mut g = graph.write();
-                                                    let duplicate = g.connections.iter().any(|c| {
-                                                        c.from_node == from_node && c.from_port == from_port
-                                                            && c.to_node == to_node && c.to_port == to_port
-                                                    });
-                                                    if !duplicate {
-                                                        let conn_id = format!("conn-{}", g.connections.len() + 1);
-                                                        g.connections.push(Connection {
-                                                            id: conn_id.clone(),
-                                                            from_node: from_node.clone(),
-                                                            from_port,
-                                                            to_node: to_node.clone(),
-                                                            to_port,
-                                                        });
-                                                        drop(g);
-                                                        // All user-drawn connections are tool connections (agent→effect)
-                                                        let a = from_node;
-                                                        let e = to_node;
-                                                        let cid = conn_id;
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            if let Err(err) = crate::net::api::connect_effect(&a, &e).await {
-                                                                web_sys::console::warn_1(&format!("[connect_effect] {err}").into());
-                                                                graph.write().connections.retain(|c| c.id != cid);
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
 
             // Title label below node
             text {

@@ -127,41 +127,6 @@ pub enum SseEvent {
         id: String,
     },
 
-    #[serde(rename = "effect_node_created")]
-    EffectCreated {
-        id: String,
-        node_type: String,
-        title: String,
-        config: serde_json::Value,
-        #[serde(default)]
-        discoverable: bool,
-    },
-
-    #[serde(rename = "effect_node_updated")]
-    EffectUpdated {
-        id: String,
-        title: Option<String>,
-        config: Option<serde_json::Value>,
-        discoverable: Option<bool>,
-    },
-
-    #[serde(rename = "effect_node_deleted")]
-    EffectDeleted {
-        id: String,
-    },
-
-    #[serde(rename = "agent_effect_connected")]
-    AgentEffectConnected {
-        agent_id: String,
-        effect_node_id: String,
-    },
-
-    #[serde(rename = "agent_effect_disconnected")]
-    AgentEffectDisconnected {
-        agent_id: String,
-        effect_node_id: String,
-    },
-
     #[serde(rename = "agent_ask_user")]
     AgentAskUser {
         agent_id: String,
@@ -183,5 +148,40 @@ pub enum SseEvent {
     #[serde(rename = "github_disconnected")]
     GithubDisconnected {
         by_user_id: String,
+    },
+
+    #[serde(rename = "integration_created")]
+    IntegrationCreated {
+        id: String,
+        agent_id: String,
+        kind: String,
+        #[serde(default)]
+        by_user_id: Option<String>,
+        #[serde(default)]
+        by_agent_id: Option<String>,
+    },
+
+    #[serde(rename = "integration_updated")]
+    IntegrationUpdated {
+        id: String,
+        agent_id: String,
+        kind: String,
+        #[serde(default)]
+        fields_changed: Vec<String>,
+    },
+
+    #[serde(rename = "integration_deleted")]
+    IntegrationDeleted {
+        id: String,
+        agent_id: String,
+        kind: String,
+    },
+
+    #[serde(rename = "integration_test_failed")]
+    IntegrationTestFailed {
+        id: String,
+        agent_id: String,
+        kind: String,
+        reason: String,
     },
 }
