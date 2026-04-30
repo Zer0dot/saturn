@@ -9,6 +9,12 @@ use crate::net::api;
 
 const DEBOUNCE_MS: u32 = 1000;
 
+#[derive(Clone, Copy, PartialEq)]
+enum SaveMode {
+    Debounced,
+    Immediate,
+}
+
 /// Available model presets shown in the config dropdown. Empty string = use AMS
 /// tier default (sent as JSON null). Swap for a `GET /models` fetch when AMS
 /// exposes that endpoint.
@@ -24,7 +30,11 @@ pub fn ConfigView(agent_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
 
-    let mut save_version = use_signal(|| 0u32);
+    // Monotonic ticket bumped on every keystroke (Debounced) and every Enter /
+    // Save click (Immediate). The single save effect reads `(mode, ticket)`,
+    // sleeps in Debounced mode, then re-checks the ticket to see if a newer
+    // edit superseded it.
+    let mut save_request = use_signal(|| (SaveMode::Debounced, 0u32));
     let mut save_status = use_signal(|| "");
     let mut error_msg = use_signal(|| None::<String>);
     let mut prompt_loaded = use_signal(|| false);
@@ -37,7 +47,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     // freshly-saved local drafts, which swaps the card's key (local-N → UUID)
     // and unmounts this ConfigView. Without this guard, any in-flight
     // debounce timer that wakes after the remount panics with a
-    // `ValueDroppedError` on the next `save_version.read()`.
+    // `ValueDroppedError` on the next signal read.
     let mounted: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(true)));
     {
         let mounted = mounted.clone();
@@ -50,7 +60,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     if *current_config_agent.read() != agent_id {
         current_config_agent.set(agent_id.clone());
         prompt_loaded.set(false);
-        save_version.set(0);
+        save_request.set((SaveMode::Debounced, 0));
         save_status.set("");
         error_msg.set(None);
         confirming_delete.set(false);
@@ -82,8 +92,6 @@ pub fn ConfigView(agent_id: String) -> Element {
         });
     });
 
-    let mut save_now_counter = use_signal(|| 0u32);
-
     // Auto-focus the name input when a freshly-dropped local agent is opened.
     // Uses a rAF to defer until after layout so the element is in the DOM.
     let focus_id = agent_id.clone();
@@ -107,43 +115,32 @@ pub fn ConfigView(agent_id: String) -> Element {
         cb.forget();
     });
 
-    // Debounced auto-save (triggered by typing in any field).
-    // Disabled for local-* agents — they save explicitly via Enter or Create button.
+    // Unified save effect. Debounced waits DEBOUNCE_MS then checks for
+    // supersession (newer ticket). Immediate skips the wait. Local-* agents
+    // skip Debounced (they save only on Enter / Create click) but honour
+    // Immediate so the create-button still works.
     {
         let mounted = mounted.clone();
-        let aid_debounce = agent_id.clone();
+        let aid = agent_id.clone();
         use_effect(move || {
-            let version = save_version();
-            if version == 0 || aid_debounce.starts_with("local-") {
+            let (mode, ticket) = save_request();
+            if ticket == 0 {
+                return;
+            }
+            if mode == SaveMode::Debounced && aid.starts_with("local-") {
                 return;
             }
             let mounted = mounted.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
-                if !mounted.get() {
-                    return; // component unmounted while debounce was pending
+                if mode == SaveMode::Debounced {
+                    gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
+                    if !mounted.get() {
+                        return;
+                    }
+                    if save_request().1 != ticket {
+                        return;
+                    }
                 }
-                if save_version() != version {
-                    return; // superseded by newer edit
-                }
-                perform_save(
-                    graph, ui, save_status, error_msg, current_config_agent, mounted,
-                )
-                .await;
-            });
-        });
-    }
-
-    // Immediate save (triggered by Enter key in the name input)
-    {
-        let mounted = mounted.clone();
-        use_effect(move || {
-            let counter = save_now_counter();
-            if counter == 0 {
-                return;
-            }
-            let mounted = mounted.clone();
-            wasm_bindgen_futures::spawn_local(async move {
                 perform_save(
                     graph, ui, save_status, error_msg, current_config_agent, mounted,
                 )
@@ -205,13 +202,15 @@ pub fn ConfigView(agent_id: String) -> Element {
                         if let Some(node) = graph.write().nodes.get_mut(&agent_for_title) {
                             node.title = evt.value();
                         }
-                        save_version += 1;
+                        let next = save_request().1 + 1;
+                        save_request.set((SaveMode::Debounced, next));
                         save_status.set("");
                     },
                     onkeydown: move |evt| {
                         if evt.key() == Key::Enter {
                             evt.prevent_default();
-                            save_now_counter += 1;
+                            let next = save_request().1 + 1;
+                            save_request.set((SaveMode::Immediate, next));
                         }
                     },
                 }
@@ -239,7 +238,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                             let val = evt.value();
                             node.prompt_addendum = if val.is_empty() { None } else { Some(val) };
                         }
-                        save_version += 1;
+                        let next = save_request().1 + 1;
+                        save_request.set((SaveMode::Debounced, next));
                         save_status.set("");
                     },
                 }
@@ -266,7 +266,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                             let val = evt.value();
                             node.model = if val.is_empty() { None } else { Some(val) };
                         }
-                        save_version += 1;
+                        let next = save_request().1 + 1;
+                        save_request.set((SaveMode::Debounced, next));
                         save_status.set("");
                     },
                     for (value, label) in MODEL_OPTIONS.iter() {
@@ -306,7 +307,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                             disabled: is_saving,
                             onclick: move |_| {
                                 if !is_saving {
-                                    save_now_counter.set(save_now_counter() + 1);
+                                    let next = save_request().1 + 1;
+                                    save_request.set((SaveMode::Immediate, next));
                                 }
                             },
                             "{label}"
@@ -398,19 +400,7 @@ fn replace_node_id(
     if ui_w.selected_node.as_deref() == Some(old_id) {
         ui_w.selected_node = Some(new_id.to_string());
     }
-    if ui_w.pinned_cards.remove(old_id) {
-        ui_w.pinned_cards.insert(new_id.to_string());
-    }
-    if let Some(pos) = ui_w.card_positions.remove(old_id) {
-        ui_w.card_positions.insert(new_id.to_string(), pos);
-    }
-    if let Some(size) = ui_w.card_sizes.remove(old_id) {
-        ui_w.card_sizes.insert(new_id.to_string(), size);
-    }
-    if let Some(z) = ui_w.card_z_indices.remove(old_id) {
-        ui_w.card_z_indices.insert(new_id.to_string(), z);
-    }
-    if let Some(tab) = ui_w.card_tabs.remove(old_id) {
-        ui_w.card_tabs.insert(new_id.to_string(), tab);
+    if let Some(card) = ui_w.cards.remove(old_id) {
+        ui_w.cards.insert(new_id.to_string(), card);
     }
 }

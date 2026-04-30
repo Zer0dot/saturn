@@ -25,8 +25,6 @@ pub enum SseEvent {
     #[serde(rename = "agent_terminated")]
     AgentTerminated {
         id: String,
-        #[allow(dead_code)]
-        reason: String,
     },
 
     #[serde(rename = "agent_workstream_entered")]
@@ -76,8 +74,6 @@ pub enum SseEvent {
     #[serde(rename = "callback_failed")]
     CallbackFailed {
         id: String,
-        #[allow(dead_code)]
-        reason: String,
     },
 
     #[serde(rename = "agent_history_updated")]
@@ -100,15 +96,11 @@ pub enum SseEvent {
     #[serde(rename = "agent_compaction_started")]
     AgentCompactionStarted {
         agent_id: String,
-        #[allow(dead_code)]
-        token_count: u64,
     },
 
     #[serde(rename = "agent_compaction_completed")]
     AgentCompactionCompleted {
         agent_id: String,
-        #[allow(dead_code)]
-        summary_len: u64,
     },
 
     #[serde(rename = "agent_stream_chunk")]
@@ -152,36 +144,23 @@ pub enum SseEvent {
 
     #[serde(rename = "integration_created")]
     IntegrationCreated {
-        id: String,
         agent_id: String,
-        kind: String,
-        #[serde(default)]
-        by_user_id: Option<String>,
-        #[serde(default)]
-        by_agent_id: Option<String>,
     },
 
     #[serde(rename = "integration_updated")]
     IntegrationUpdated {
         id: String,
         agent_id: String,
-        kind: String,
-        #[serde(default)]
-        fields_changed: Vec<String>,
     },
 
     #[serde(rename = "integration_deleted")]
     IntegrationDeleted {
         id: String,
         agent_id: String,
-        kind: String,
     },
 
     #[serde(rename = "integration_test_failed")]
     IntegrationTestFailed {
-        id: String,
-        agent_id: String,
-        kind: String,
         reason: String,
     },
 }

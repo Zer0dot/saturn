@@ -1,20 +1,17 @@
 use dioxus::prelude::*;
 
+use crate::components::shell::{LabeledTextarea, ModalBackdrop};
 use crate::models::{CurrentUserState, GithubAuthState, ToastKind, ToastState};
 use crate::net::api;
 
 #[component]
 pub fn SettingsModal(on_close: EventHandler) -> Element {
     rsx! {
-        // Backdrop
-        div {
-            class: "fixed inset-0 bg-black/50 z-40 flex items-center justify-center",
-            onclick: move |_| on_close.call(()),
-            // Modal
+        ModalBackdrop {
+            on_close: move |_| on_close.call(()),
+            backdrop_class: "fixed inset-0 bg-black/50 z-40 flex items-center justify-center".to_string(),
             div {
                 class: "bg-gray-900 border border-gray-700 rounded-lg shadow-2xl w-[440px] max-h-[85vh] flex flex-col",
-                onclick: move |evt| evt.stop_propagation(),
-                // Header
                 div {
                     class: "flex items-center justify-between p-4 border-b border-gray-700",
                     h3 {
@@ -27,7 +24,6 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                         "\u{00d7}"
                     }
                 }
-                // Scrollable body
                 div {
                     class: "flex-1 overflow-y-auto",
                     SystemPromptSection { on_close }
@@ -90,11 +86,12 @@ fn SystemPromptSection(on_close: EventHandler) -> Element {
                 class: "text-xs text-gray-500",
                 "Text appended to every agent's system prompt. Read fresh each turn."
             }
-            textarea {
-                class: "w-full h-32 bg-gray-800 border border-gray-600 rounded p-2 text-sm text-gray-200 resize-none focus:outline-none focus:border-blue-500",
-                placeholder: "Enter system prompt addendum...",
-                value: "{prompt_text}",
-                oninput: move |evt| prompt_text.set(evt.value()),
+            LabeledTextarea {
+                label: "".to_string(),
+                placeholder: "Enter system prompt addendum...".to_string(),
+                value: prompt_text.read().clone(),
+                rows: 6u32,
+                on_input: move |v| prompt_text.set(v),
             }
             if let Some(ref err) = *error_msg.read() {
                 p {
@@ -183,7 +180,7 @@ fn GithubConnectedView(
     login: String,
     name: Option<String>,
     scopes: String,
-    connected_by: Option<crate::models::GithubConnectedBy>,
+    connected_by: Option<crate::models::UserRef>,
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut github_auth = use_context::<Signal<GithubAuthState>>();

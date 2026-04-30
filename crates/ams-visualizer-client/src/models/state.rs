@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,14 +43,19 @@ pub struct PointerState {
     pub last_mouse_y: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CardState {
+    pub pinned: bool,
+    pub z_index: u32,
+    pub position: Option<(f64, f64)>,
+    pub size: Option<(f64, f64)>,
+    pub tab: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub selected_node: Option<String>,
-    pub pinned_cards: HashSet<String>,
-    pub card_z_indices: HashMap<String, u32>,
-    pub card_positions: HashMap<String, (f64, f64)>,
-    pub card_sizes: HashMap<String, (f64, f64)>,
-    pub card_tabs: HashMap<String, String>,
+    pub cards: HashMap<String, CardState>,
     pub next_z_index: u32,
     pub camera: Camera,
     pub dev_panel_open: bool,
@@ -99,10 +104,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             selected_node: None,
-            pinned_cards: HashSet::new(),
-            card_z_indices: HashMap::new(),
-            card_positions: HashMap::new(),
-            card_sizes: HashMap::new(),
+            cards: HashMap::new(),
             next_z_index: 1,
             // Start with camera centered so (0,0) world is in the middle of a typical viewport
             camera: Camera { x: 500.0, y: 350.0, zoom: 1.0 },
@@ -115,7 +117,6 @@ impl Default for UiState {
             sidebar_open: true,
             creating_node: None,
             next_node_number: 1,
-            card_tabs: HashMap::new(),
             files_panel_open: false,
             questions_panel_open: false,
             agent_launcher_open: false,
@@ -126,6 +127,41 @@ impl Default for UiState {
             drag_snapshot: None,
             pending_settle_broadcast: false,
         }
+    }
+}
+
+impl UiState {
+    #[allow(dead_code)]
+    pub fn card(&self, id: &str) -> Option<&CardState> {
+        self.cards.get(id)
+    }
+
+    pub fn card_mut(&mut self, id: &str) -> &mut CardState {
+        self.cards.entry(id.to_string()).or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn pinned(&self, id: &str) -> bool {
+        self.cards.get(id).is_some_and(|c| c.pinned)
+    }
+
+    #[allow(dead_code)]
+    pub fn z_index(&self, id: &str) -> u32 {
+        self.cards.get(id).map(|c| c.z_index).unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn card_position(&self, id: &str) -> Option<(f64, f64)> {
+        self.cards.get(id).and_then(|c| c.position)
+    }
+
+    #[allow(dead_code)]
+    pub fn card_size(&self, id: &str) -> Option<(f64, f64)> {
+        self.cards.get(id).and_then(|c| c.size)
+    }
+
+    pub fn card_tab(&self, id: &str) -> Option<String> {
+        self.cards.get(id).and_then(|c| c.tab.clone())
     }
 }
 
@@ -272,10 +308,54 @@ pub struct StreamingState {
     pub streams: HashMap<String, String>, // agent_id → accumulated text
 }
 
+/// Per-agent SSE inbox buffer. Mirrors `HistoryStreamState`: per-agent
+/// partitioning isolates chatty agents from quiet ones, and an
+/// `invalidations` counter lets `AgentPanel` subscribe only to its own
+/// agent's bumps instead of the global buffer.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InboxStreamState {
-    pub new_messages: Vec<(String, InboxMessage)>,
-    pub processed_ids: Vec<(String, String)>,
+    pub new_messages: HashMap<String, Vec<InboxMessage>>,
+    pub processed_ids: HashMap<String, Vec<String>>,
+    pub invalidations: HashMap<String, u64>,
+}
+
+impl InboxStreamState {
+    pub fn push_new(&mut self, agent_id: String, msg: InboxMessage) {
+        let bucket = self.new_messages.entry(agent_id).or_default();
+        bucket.push(msg);
+        if bucket.len() > INBOX_BUFFER_HIGH {
+            let excess = bucket.len() - INBOX_BUFFER_LOW;
+            bucket.drain(..excess);
+        }
+    }
+
+    pub fn push_processed(&mut self, agent_id: String, id: String) {
+        let bucket = self.processed_ids.entry(agent_id).or_default();
+        bucket.push(id);
+        if bucket.len() > INBOX_BUFFER_HIGH {
+            let excess = bucket.len() - INBOX_BUFFER_LOW;
+            bucket.drain(..excess);
+        }
+    }
+
+    pub fn take_new(&mut self, agent_id: &str) -> Vec<InboxMessage> {
+        self.new_messages
+            .get_mut(agent_id)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn take_processed(&mut self, agent_id: &str) -> Vec<String> {
+        self.processed_ids
+            .get_mut(agent_id)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn invalidate_agent(&mut self, agent_id: &str) {
+        let n = self.invalidations.entry(agent_id.to_string()).or_insert(0);
+        *n += 1;
+    }
 }
 
 /// A pending `ask_user` callback from an agent that needs a user response.
@@ -461,12 +541,6 @@ pub enum GithubAuthState {
         login: String,
         name: Option<String>,
         scopes: String,
-        connected_by: Option<GithubConnectedBy>,
+        connected_by: Option<super::UserRef>,
     },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct GithubConnectedBy {
-    pub id: String,
-    pub display_name: String,
 }

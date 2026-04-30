@@ -1,7 +1,13 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::protocol::Position;
 
+// rusqlite's `Connection` is `Send` but not `Sync`, so we still need a Mutex
+// to share it across tasks. We use `parking_lot::Mutex` instead of `std::sync::Mutex`
+// to avoid lock-poisoning panics — a panic while holding the DB lock should not
+// take down every subsequent position upsert.
 pub type Db = Arc<Mutex<rusqlite::Connection>>;
 
 const DB_PATH: &str = "viz-server.db";
@@ -29,7 +35,7 @@ pub fn init_db() -> Db {
 
 /// Fetch all positions for a canvas.
 pub fn get_positions(db: &Db, canvas_id: &str) -> Vec<Position> {
-    let conn = db.lock().expect("db lock poisoned");
+    let conn = db.lock();
     let mut stmt = conn
         .prepare("SELECT node_id, x, y FROM positions WHERE canvas_id = ?1")
         .expect("failed to prepare get_positions");
@@ -47,7 +53,7 @@ pub fn get_positions(db: &Db, canvas_id: &str) -> Vec<Position> {
 
 /// Insert or update a node's position.
 pub fn set_position(db: &Db, canvas_id: &str, node_id: &str, x: f64, y: f64) {
-    let conn = db.lock().expect("db lock poisoned");
+    let conn = db.lock();
     conn.execute(
         "INSERT INTO positions (canvas_id, node_id, x, y, updated_at)
          VALUES (?1, ?2, ?3, ?4, datetime('now'))

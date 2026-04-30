@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
+use crate::components::shell::{LabeledInput, LabeledTextarea, ModalBackdrop};
 use crate::models::{
     HttpAuthKind, HttpIntegrationConfig, Integration, IntegrationConfig, IntegrationsState,
     ToastKind, ToastState,
@@ -177,12 +178,11 @@ pub fn HttpFormModal(
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-[10001] flex items-center justify-center",
-            onclick: move |_| on_close.call(()),
+        ModalBackdrop {
+            on_close: move |_| on_close.call(()),
+            backdrop_class: "fixed inset-0 bg-black/50 z-[10001] flex items-center justify-center".to_string(),
             div {
                 class: "bg-gray-900 border border-gray-700 rounded-lg shadow-2xl w-[520px] max-h-[88vh] flex flex-col",
-                onclick: move |evt| evt.stop_propagation(),
 
                 // Header
                 div {
@@ -301,17 +301,12 @@ pub fn HttpFormModal(
                         }
                     }
 
-                    div {
-                        label {
-                            class: "block text-[10px] uppercase tracking-wide text-gray-400 mb-1",
-                            "Tool description"
-                        }
-                        textarea {
-                            class: "w-full h-16 bg-gray-800 border border-gray-700 rounded p-2 text-xs text-gray-200 resize-none focus:outline-none focus:border-blue-500",
-                            placeholder: "Description shown to the agent in its tool list",
-                            value: "{tool_description}",
-                            oninput: move |evt| tool_description.set(evt.value()),
-                        }
+                    LabeledTextarea {
+                        label: "Tool description".to_string(),
+                        placeholder: "Description shown to the agent in its tool list".to_string(),
+                        value: tool_description.read().clone(),
+                        rows: 3u32,
+                        on_input: move |v| tool_description.set(v),
                     }
 
                     if let Some(err) = form_err.read().as_ref() {
@@ -337,30 +332,6 @@ pub fn HttpFormModal(
                         if saving() { "Saving…" } else if is_edit { "Save" } else { "Create" }
                     }
                 }
-            }
-        }
-    }
-}
-
-#[component]
-fn LabeledInput(
-    label: String,
-    placeholder: String,
-    value: String,
-    on_input: EventHandler<String>,
-) -> Element {
-    rsx! {
-        div {
-            label {
-                class: "block text-[10px] uppercase tracking-wide text-gray-400 mb-1",
-                "{label}"
-            }
-            input {
-                r#type: "text",
-                class: "w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500",
-                placeholder: "{placeholder}",
-                value: "{value}",
-                oninput: move |evt| on_input.call(evt.value()),
             }
         }
     }

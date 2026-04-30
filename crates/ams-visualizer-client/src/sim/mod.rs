@@ -15,7 +15,7 @@ pub fn tick(
     let agent_ids: Vec<String> = nodes.keys().cloned().collect();
 
     apply_repulsion(&agent_ids, positions, params);
-    apply_workstream_clustering(nodes, positions, params);
+    apply_workstream_clustering(&agent_ids, nodes, positions, params);
     apply_springs(edges, positions, params);
 
     // Integrate velocities + apply damping (agents only)

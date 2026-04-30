@@ -94,7 +94,7 @@ fn FileRow(file: FileRef) -> Element {
             ui_w.camera.y = vh / 2.0 - ny * zoom;
             // Open the agent's card on the History tab
             ui_w.selected_node = Some(jump_agent_id.clone());
-            ui_w.card_tabs.insert(jump_agent_id.clone(), "history".to_string());
+            ui_w.card_mut(&jump_agent_id).tab = Some("history".to_string());
             // Request scroll to this specific entry
             ui_w.scroll_target = Some((jump_agent_id.clone(), jump_created_at));
             // Close the panel so the user sees the chat

@@ -18,8 +18,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Subset of `User` for attribution display. Mirrors `GithubConnectedBy`
-/// (`models/state.rs`) — id + display_name only.
+/// Subset of `User` for attribution display — id + display_name only.
+/// Used by integrations and GitHub connection status alike.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRef {
     pub id: String,
@@ -131,17 +131,6 @@ pub enum IntegrationConfig {
     Mcp(McpIntegrationConfig),
     Schedule(ScheduleConfig),
     Webhook(WebhookConfig),
-}
-
-impl IntegrationConfig {
-    pub fn kind(&self) -> IntegrationKind {
-        match self {
-            IntegrationConfig::Http(_) => IntegrationKind::Http,
-            IntegrationConfig::Mcp(_) => IntegrationKind::Mcp,
-            IntegrationConfig::Schedule(_) => IntegrationKind::Schedule,
-            IntegrationConfig::Webhook(_) => IntegrationKind::Webhook,
-        }
-    }
 }
 
 /// Full integration detail. Returned by `GET /agents/{id}/integrations/{int_id}`.

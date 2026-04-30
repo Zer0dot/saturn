@@ -96,16 +96,16 @@ pub fn apply_springs(
 
 /// Workstream clustering — same-workstream agents attract each other.
 pub fn apply_workstream_clustering(
+    agent_ids: &[String],
     nodes: &HashMap<String, AgentNode>,
     positions: &mut HashMap<String, Position>,
     params: &SimParams,
 ) {
-    let keys: Vec<String> = nodes.keys().cloned().collect();
-    let len = keys.len();
+    let len = agent_ids.len();
     for i in 0..len {
         for j in (i + 1)..len {
-            let n_i = match nodes.get(&keys[i]) { Some(n) => n, None => continue };
-            let n_j = match nodes.get(&keys[j]) { Some(n) => n, None => continue };
+            let n_i = match nodes.get(&agent_ids[i]) { Some(n) => n, None => continue };
+            let n_j = match nodes.get(&agent_ids[j]) { Some(n) => n, None => continue };
             let same_ws = matches!(
                 (&n_i.workstream, &n_j.workstream),
                 (Some(a), Some(b)) if a == b
@@ -114,11 +114,11 @@ pub fn apply_workstream_clustering(
                 continue;
             }
 
-            let (x1, y1, p1) = match positions.get(&keys[i]) {
+            let (x1, y1, p1) = match positions.get(&agent_ids[i]) {
                 Some(p) => (p.x, p.y, p.pinned),
                 None => continue,
             };
-            let (x2, y2, p2) = match positions.get(&keys[j]) {
+            let (x2, y2, p2) = match positions.get(&agent_ids[j]) {
                 Some(p) => (p.x, p.y, p.pinned),
                 None => continue,
             };
@@ -129,13 +129,13 @@ pub fn apply_workstream_clustering(
             let fy = params.workstream_attraction * dy / dist;
 
             if !p1 {
-                if let Some(p) = positions.get_mut(&keys[i]) {
+                if let Some(p) = positions.get_mut(&agent_ids[i]) {
                     p.vx += fx;
                     p.vy += fy;
                 }
             }
             if !p2 {
-                if let Some(p) = positions.get_mut(&keys[j]) {
+                if let Some(p) = positions.get_mut(&agent_ids[j]) {
                     p.vx -= fx;
                     p.vy -= fy;
                 }

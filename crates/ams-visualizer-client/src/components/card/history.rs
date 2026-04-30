@@ -3,7 +3,7 @@ use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use crate::helpers::files::parse_file_refs;
+use crate::helpers::files::{parse_file_markers, parse_file_refs, FileMarkerToken};
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
@@ -71,13 +71,7 @@ fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
 }
 
 fn has_tool_calls(content: &Value) -> bool {
-    match content {
-        Value::Object(map) => map.contains_key("ToolCall") || map.contains_key("tool_call"),
-        Value::Array(arr) => arr.iter().any(|item| {
-            item.as_object().is_some_and(|m| m.contains_key("ToolCall") || m.contains_key("tool_call"))
-        }),
-        _ => false,
-    }
+    get_tool_call(content).is_some()
 }
 
 /// For an Assistant entry whose content is a mixed array of text parts and
@@ -92,18 +86,12 @@ fn extract_text_parts(content: &Value) -> Option<Value> {
     let arr = content.as_array()?;
     let text_parts: Vec<Value> = arr
         .iter()
-        .filter(|item| {
-            item.as_object()
-                .is_some_and(|m| m.contains_key("Text") || m.contains_key("text"))
-        })
+        .filter(|item| get_text(item).is_some())
         .cloned()
         .collect();
-    let has_content = text_parts.iter().any(|item| {
-        item.as_object()
-            .and_then(|m| m.get("Text").or(m.get("text")))
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-    });
+    let has_content = text_parts
+        .iter()
+        .any(|item| get_text(item).is_some_and(|s| !s.trim().is_empty()));
     if has_content {
         Some(Value::Array(text_parts))
     } else {
@@ -149,49 +137,21 @@ fn strip_envelope(text: &str) -> &str {
 /// ToolUse display items — necessary because timestamp-only keys collide
 /// whenever an agent calls multiple tools in the same second.
 fn extract_call_id(content: &Value) -> Option<String> {
-    // ToolCall path (Assistant role)
-    let tc = match content {
-        Value::Object(map) => map.get("ToolCall").or(map.get("tool_call")).cloned(),
-        Value::Array(arr) => arr.iter().find_map(|item| {
-            item.as_object()
-                .and_then(|m| m.get("ToolCall").or(m.get("tool_call")).cloned())
-        }),
-        _ => None,
-    };
-    if let Some(v) = tc.as_ref() {
-        if let Some(id) = v.get("call_id").and_then(|c| c.as_str()) {
-            return Some(id.to_string());
-        }
+    if let Some(id) = get_tool_call(content)
+        .and_then(|v| v.get("call_id"))
+        .and_then(|c| c.as_str())
+    {
+        return Some(id.to_string());
     }
-    // ToolResponse path (Tool role)
-    let tr = match content {
-        Value::Object(map) => map.get("ToolResponse").or(map.get("tool_response")).cloned(),
-        Value::Array(arr) => arr.iter().find_map(|item| {
-            item.as_object()
-                .and_then(|m| m.get("ToolResponse").or(m.get("tool_response")).cloned())
-        }),
-        _ => None,
-    };
-    if let Some(v) = tr.as_ref() {
-        if let Some(id) = v.get("call_id").and_then(|c| c.as_str()) {
-            return Some(id.to_string());
-        }
-    }
-    None
+    get_tool_response(content)
+        .and_then(|v| v.get("call_id"))
+        .and_then(|c| c.as_str())
+        .map(|s| s.to_string())
 }
 
 /// Extract the tool function name from a tool call or tool response entry's content.
 fn extract_tool_name(content: &Value) -> String {
-    // Try ToolCall first (Assistant role entries)
-    let tc = match content {
-        Value::Object(map) => map.get("ToolCall").or(map.get("tool_call")).cloned(),
-        Value::Array(arr) => arr.iter().find_map(|item| {
-            item.as_object().and_then(|m| m.get("ToolCall").or(m.get("tool_call")).cloned())
-        }),
-        _ => None,
-    };
-    if let Some(ref v) = tc {
-        // Search common field names for the function name
+    if let Some(v) = get_tool_call(content) {
         let name = v.get("fn_name")
             .or(v.get("name"))
             .or(v.get("function"))
@@ -201,7 +161,6 @@ fn extract_tool_name(content: &Value) -> String {
         if let Some(n) = name {
             return n.to_string();
         }
-        // Parse from call_id: "tool_name:index" → "tool_name"
         if let Some(call_id) = v.get("call_id").and_then(|c| c.as_str()) {
             if let Some((name, _)) = call_id.rsplit_once(':') {
                 return name.to_string();
@@ -209,16 +168,7 @@ fn extract_tool_name(content: &Value) -> String {
             return call_id.to_string();
         }
     }
-    // Try ToolResponse (Tool role entries) — extract name from call_id ("tool_name:index")
-    let tr = match content {
-        Value::Object(map) => map.get("ToolResponse").or(map.get("tool_response")).cloned(),
-        Value::Array(arr) => arr.iter().find_map(|item| {
-            item.as_object().and_then(|m| m.get("ToolResponse").or(m.get("tool_response")).cloned())
-        }),
-        _ => None,
-    };
-    if let Some(ref v) = tr {
-        // Try explicit name fields first
+    if let Some(v) = get_tool_response(content) {
         let name = v.get("fn_name")
             .or(v.get("name"))
             .or(v.get("tool_name"))
@@ -226,7 +176,6 @@ fn extract_tool_name(content: &Value) -> String {
         if let Some(n) = name {
             return n.to_string();
         }
-        // Parse from call_id: "tool_name:index" → "tool_name"
         if let Some(call_id) = v.get("call_id").and_then(|c| c.as_str()) {
             if let Some((name, _)) = call_id.rsplit_once(':') {
                 return name.to_string();
@@ -460,6 +409,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let streaming = use_context::<Signal<StreamingState>>();
     let mut local_stream_text = use_signal(|| Option::<String>::None);
     let mut last_stream_len = use_signal(|| 0usize);
+    let mut last_pending_count = use_signal(|| 0usize);
     // Track which entries are expanded (tool calls, tool responses, agent messages)
     let mut expanded_set = use_signal(std::collections::HashSet::<String>::new);
 
@@ -476,6 +426,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         needs_scroll_bottom.set(false);
         is_at_bottom.set(true);
         last_stream_len.set(0);
+        last_pending_count.set(0);
         local_stream_text.set(None);
         expanded_set.set(std::collections::HashSet::new());
         // Baseline the invalidation counter so we don't refetch-loop on a
@@ -510,6 +461,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             needs_scroll_bottom.set(false);
             is_at_bottom.set(true);
             last_stream_len.set(0);
+            last_pending_count.set(0);
             local_stream_text.set(None);
             expanded_set.set(std::collections::HashSet::new());
         }
@@ -621,60 +573,55 @@ pub fn HistoryView(agent_id: String) -> Element {
         ui.write().scroll_target = None;
     });
 
-    // Drain this agent's SSE buffer. Now that the buffer is partitioned per
-    // agent, we take the whole bucket atomically and dedup against `entries`.
-    // Entries that were already in `entries` (REST refetch overlap) are
-    // skipped; everything else is appended.
-    let aid_drain = agent_id.clone();
+    // Consolidated stream/drain/scroll effect. Three operations share this
+    // effect because all three converge on the same outputs (entries +
+    // local_stream_text + needs_scroll_bottom). Each branch is a no-op when
+    // its own input hasn't changed, so re-firing on any subscribed signal is
+    // harmless. The drain branch's clears of local_stream_text/last_stream_len
+    // happen *before* the stream-shadow branch reads `streaming.streams` so a
+    // stream_end + history_appended pair swaps atomically without a flash.
+    let aid_effect = agent_id.clone();
     use_effect(move || {
-        if !initial_loaded() || !history_stream.read().has_pending(&aid_drain) {
-            return;
-        }
-        let pending = history_stream.write().take(&aid_drain);
-        if pending.is_empty() {
-            return;
-        }
-        let current = entries.read().clone();
-        let fresh: Vec<HistoryEntry> = pending
-            .into_iter()
-            .filter(|entry| !current.contains(entry))
-            .collect();
-        if fresh.is_empty() {
-            return;
-        }
+        // Drain branch: SSE buffer → entries.
+        if initial_loaded() && history_stream.read().has_pending(&aid_effect) {
+            let pending = history_stream.write().take(&aid_effect);
+            if !pending.is_empty() {
+                let current = entries.read().clone();
+                let fresh: Vec<HistoryEntry> = pending
+                    .into_iter()
+                    .filter(|entry| !current.contains(entry))
+                    .collect();
+                if !fresh.is_empty() {
+                    let user_msg_count = fresh
+                        .iter()
+                        .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
+                        .count();
+                    if user_msg_count > 0 {
+                        let mut ps = pending_sends.write();
+                        for _ in 0..user_msg_count {
+                            if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &aid_effect) {
+                                ps.messages.remove(idx);
+                            }
+                        }
+                    }
 
-        // Clear pending "Sending..." bubbles for arriving user messages.
-        // Match by `from` field (starts with "user") since `role` varies.
-        let user_msg_count = fresh
-            .iter()
-            .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
-            .count();
-        if user_msg_count > 0 {
-            let mut ps = pending_sends.write();
-            for _ in 0..user_msg_count {
-                if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &aid_drain) {
-                    ps.messages.remove(idx);
+                    let new_count = fresh.len() as u32;
+                    entries.write().extend(fresh);
+                    offset.set(offset() + new_count);
+                    local_stream_text.set(None);
+                    last_stream_len.set(0);
+                    if is_at_bottom() {
+                        needs_scroll_bottom.set(true);
+                    }
                 }
             }
         }
 
-        let new_count = fresh.len() as u32;
-        entries.write().extend(fresh);
-        offset.set(offset() + new_count);
-        // Clear streaming preview — finalized entries replace it in the same render
-        local_stream_text.set(None);
-        last_stream_len.set(0);
-        if is_at_bottom() {
-            needs_scroll_bottom.set(true);
-        }
-    });
-
-    // Shadow global streaming state into local signal.
-    // Only updates when new content arrives — never clears here.
-    // The drain effect clears it when finalized entries arrive, making the swap atomic.
-    let aid_stream = agent_id.clone();
-    use_effect(move || {
-        let text = streaming.read().streams.get(&aid_stream).cloned();
+        // Stream-shadow branch: global streaming text → local signal. Only
+        // writes on length change so this is a no-op when streaming text
+        // hasn't grown, and doesn't clear (the drain branch above clears
+        // atomically when the finalized entry arrives).
+        let text = streaming.read().streams.get(&aid_effect).cloned();
         if let Some(ref t) = text {
             let len = t.len();
             let prev = last_stream_len();
@@ -686,16 +633,20 @@ pub fn HistoryView(agent_id: String) -> Element {
                 last_stream_len.set(len);
             }
         }
-    });
 
-    // Scroll to bottom when a pending send is added for this agent
-    let aid_pending = agent_id.clone();
-    use_effect(move || {
-        let count = pending_sends.read().messages.iter()
-            .filter(|(id, _)| id == &aid_pending)
+        // Pending-sends branch: scroll only on a *change* in pending count
+        // for this agent. Without the tracker, every consolidated re-fire
+        // (e.g. each streaming chunk) would re-write `needs_scroll_bottom`,
+        // self-triggering against the scroll effect.
+        let pending_count = pending_sends.read().messages.iter()
+            .filter(|(id, _)| id == &aid_effect)
             .count();
-        if count > 0 && is_at_bottom() {
-            needs_scroll_bottom.set(true);
+        let prev_pending = last_pending_count();
+        if pending_count != prev_pending {
+            last_pending_count.set(pending_count);
+            if pending_count > prev_pending && is_at_bottom() {
+                needs_scroll_bottom.set(true);
+            }
         }
     });
 
@@ -1190,6 +1141,39 @@ fn AgentMessageChip(
 
 // ── Content rendering helpers (unchanged from before) ───────────────────
 
+fn get_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(map) => map
+            .get("Text")
+            .or(map.get("text"))
+            .and_then(|v| v.as_str()),
+        _ => None,
+    }
+}
+
+fn get_tool_call(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Object(map) => map.get("ToolCall").or(map.get("tool_call")),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object()
+                .and_then(|m| m.get("ToolCall").or(m.get("tool_call")))
+        }),
+        _ => None,
+    }
+}
+
+fn get_tool_response(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Object(map) => map.get("ToolResponse").or(map.get("tool_response")),
+        Value::Array(arr) => arr.iter().find_map(|item| {
+            item.as_object()
+                .and_then(|m| m.get("ToolResponse").or(m.get("tool_response")))
+        }),
+        _ => None,
+    }
+}
+
 fn should_render_markdown(role: &str) -> bool {
     matches!(role, "assistant" | "user" | "Assistant" | "User")
 }
@@ -1224,35 +1208,22 @@ fn render_text_with_files(text: &str, role: &str) -> Element {
     }
 
     let mut parts: Vec<Element> = Vec::new();
-    let mut remaining = text;
-    while let Some(start) = remaining.find("[File: ") {
-        let before = &remaining[..start];
-        if !before.is_empty() {
-            parts.push(render_segment(before, role));
-        }
-        let after_tag = &remaining[start + 7..]; // skip "[File: "
-        if let Some(end) = after_tag.find(']') {
-            let inner = &after_tag[..end]; // "filename (mime/type)"
-            if let Some((filename, mime_rest)) = inner.rsplit_once(" (") {
-                let mime_type = mime_rest.trim_end_matches(')');
+    for token in parse_file_markers(text) {
+        match token {
+            FileMarkerToken::Text(seg) => {
+                if !seg.is_empty() {
+                    parts.push(render_segment(seg, role));
+                }
+            }
+            FileMarkerToken::File { filename, mime } => {
                 parts.push(rsx! {
                     FilePlaceholder {
-                        filename: filename.to_string(),
-                        mime_type: mime_type.to_string(),
+                        filename,
+                        mime_type: mime,
                     }
                 });
-            } else {
-                // Malformed placeholder — render as-is
-                let raw = format!("[File: {inner}]");
-                parts.push(rsx! { span { class: "text-gray-500 italic", "{raw}" } });
             }
-            remaining = &after_tag[end + 1..];
-        } else {
-            break;
         }
-    }
-    if !remaining.is_empty() {
-        parts.push(render_segment(remaining, role));
     }
 
     rsx! {
@@ -1324,14 +1295,14 @@ fn render_content(value: &Value, role: &str) -> Element {
         Value::String(s) => {
             render_text_with_files(s, role)
         }
-        Value::Object(map) => {
-            if let Some(text) = map.get("Text").or(map.get("text")) {
-                return render_text_with_files(text.as_str().unwrap_or(""), role);
+        Value::Object(_) => {
+            if let Some(text) = get_text(value) {
+                return render_text_with_files(text, role);
             }
-            if map.contains_key("ToolCall") || map.contains_key("tool_call") {
+            if get_tool_call(value).is_some() {
                 return render_tool_call_args(value);
             }
-            if map.contains_key("ToolResponse") || map.contains_key("tool_response") {
+            if get_tool_response(value).is_some() {
                 let txt = extract_tool_result_text(value);
                 return rsx! { pre { class: "text-gray-400 text-xs whitespace-pre-wrap", "{txt}" } };
             }
@@ -1362,23 +1333,17 @@ fn render_content(value: &Value, role: &str) -> Element {
 
 fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
     match item {
-        Value::Object(map) => {
-            if map.contains_key("Text") || map.contains_key("text") {
-                let text = map
-                    .get("Text")
-                    .or(map.get("text"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+        Value::Object(_) => {
+            if let Some(text) = get_text(item) {
                 return rsx! { div { class: "mb-1", {render_text_with_files(text, role)} } };
             }
-            if map.contains_key("ToolCall") || map.contains_key("tool_call") {
+            if get_tool_call(item).is_some() {
                 return render_tool_call_args(item);
             }
-            if map.contains_key("ToolResponse") || map.contains_key("tool_response") {
+            if get_tool_response(item).is_some() {
                 let txt = extract_tool_result_text(item);
                 return rsx! { pre { class: "text-gray-400 text-xs whitespace-pre-wrap mb-1", "{txt}" } };
             }
-            // Fallback
             let json_str = serde_json::to_string_pretty(item).unwrap_or_default();
             rsx! {
                 pre { class: "text-gray-400 text-xs overflow-x-auto whitespace-pre-wrap mb-1", "{json_str}" }
@@ -1396,64 +1361,30 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
 /// Extract a plain-text preview from content for chips/dividers.
 fn extract_text_preview(content: &Value, max_len: usize) -> String {
     let raw = match content {
-        Value::String(s) => s.clone(),
-        Value::Object(map) => {
-            if let Some(text) = map.get("Text").or(map.get("text")).and_then(|v| v.as_str()) {
-                text.to_string()
-            } else {
-                return String::new();
-            }
-        }
         Value::Array(arr) => {
             for item in arr {
-                if let Some(text) = item.as_object().and_then(|m| {
-                    m.get("Text").or(m.get("text")).and_then(|v| v.as_str())
-                }) {
+                if let Some(text) = get_text(item) {
                     return truncate_text(text, max_len).to_string();
                 }
             }
             return String::new();
         }
-        _ => return String::new(),
+        _ => match get_text(content) {
+            Some(s) => s.to_string(),
+            None => return String::new(),
+        },
     };
     let stripped = strip_envelope(&raw);
     truncate_text(stripped, max_len).to_string()
 }
 
-/// Find the ToolCall object inside content (handles both Object and Array shapes).
-fn find_tool_call(content: &Value) -> Option<Value> {
-    match content {
-        Value::Object(map) => map.get("ToolCall").or(map.get("tool_call")).cloned(),
-        Value::Array(arr) => arr.iter().find_map(|item| {
-            item.as_object().and_then(|m| m.get("ToolCall").or(m.get("tool_call")).cloned())
-        }),
-        _ => None,
-    }
-}
-
-/// Find the ToolResponse object inside content (handles both Object and Array shapes).
-fn find_tool_response(content: &Value) -> Option<Value> {
-    match content {
-        Value::Object(map) => map.get("ToolResponse").or(map.get("tool_response")).cloned(),
-        Value::Array(arr) => arr.iter().find_map(|item| {
-            item.as_object().and_then(|m| m.get("ToolResponse").or(m.get("tool_response")).cloned())
-        }),
-        _ => None,
-    }
-}
-
 /// Render tool call arguments as a compact key/value display.
 fn render_tool_call_args(content: &Value) -> Element {
-    let tc = find_tool_call(content).unwrap_or(Value::Null);
-    let args = tc.get("fn_arguments")
-        .or(tc.get("arguments"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let args_str = if args.is_null() {
-        String::new()
-    } else {
-        serde_json::to_string_pretty(&args).unwrap_or_default()
-    };
+    let args_str = get_tool_call(content)
+        .and_then(|tc| tc.get("fn_arguments").or(tc.get("arguments")))
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+        .unwrap_or_default();
     if args_str.is_empty() {
         return rsx! {};
     }
@@ -1467,8 +1398,8 @@ fn render_tool_call_args(content: &Value) -> Element {
 
 /// Extract the text content of a tool result for display.
 fn extract_tool_result_text(content: &Value) -> String {
-    let tr = find_tool_response(content).unwrap_or(Value::Null);
-    tr.get("content")
+    get_tool_response(content)
+        .and_then(|tr| tr.get("content"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string()

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::{extract::ws, extract::WebSocketUpgrade};
 use futures::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -24,7 +25,7 @@ pub struct AppState {
 }
 
 pub struct Session {
-    pub user_id: String,
+    pub user_id: Arc<str>,
 }
 
 /// Axum handler for `GET /ws`. Verifies the session cookie then upgrades.
@@ -50,16 +51,20 @@ pub async fn ws_handler(
     };
 
     tracing::info!(user_id = %user_id, "WS upgrade accepted");
+    // Wrap in Arc<str> once: every subsequent broadcast attachment becomes a
+    // cheap pointer clone instead of a fresh String allocation. With cursor
+    // updates at ~30Hz × N users, this matters.
+    let user_id: Arc<str> = Arc::from(user_id);
     ws.on_upgrade(move |socket| handle_socket(socket, user_id, state))
         .into_response()
 }
 
-async fn handle_socket(socket: ws::WebSocket, user_id: String, state: Arc<AppState>) {
+async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppState>) {
     let conn_id = Uuid::new_v4();
 
     // Register session
     {
-        let mut sessions = state.sessions.lock().expect("sessions lock poisoned");
+        let mut sessions = state.sessions.lock();
         sessions.insert(
             conn_id,
             Session {
@@ -76,7 +81,7 @@ async fn handle_socket(socket: ws::WebSocket, user_id: String, state: Arc<AppSta
             .unwrap_or_default()
     };
     let users: Vec<ConnectedUser> = {
-        let sessions = state.sessions.lock().expect("sessions lock poisoned");
+        let sessions = state.sessions.lock();
         sessions
             .values()
             .map(|s| ConnectedUser {
@@ -185,7 +190,7 @@ async fn handle_socket(socket: ws::WebSocket, user_id: String, state: Arc<AppSta
     // Cleanup
     outbound.abort();
     {
-        let mut sessions = state.sessions.lock().expect("sessions lock poisoned");
+        let mut sessions = state.sessions.lock();
         sessions.remove(&conn_id);
     }
     let _ = state.tx.send(ServerMessage::UserLeft {

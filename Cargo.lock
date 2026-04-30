@@ -35,6 +35,7 @@ dependencies = [
  "base64",
  "futures",
  "hmac",
+ "parking_lot",
  "rusqlite",
  "serde",
  "serde_json",

@@ -4,6 +4,7 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::components::shell::ModalBackdrop;
 use crate::models::{GraphState, NodePositions, UiState};
 
 const LAUNCHER_INPUT_ID: &str = "agent-launcher-input";
@@ -100,13 +101,11 @@ fn LauncherInner() -> Element {
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-[10000] flex items-start justify-center pt-[20vh]",
-            onclick: move |_| close(),
-
+        ModalBackdrop {
+            on_close: move |_| close(),
+            backdrop_class: "fixed inset-0 bg-black/50 z-[10000] flex items-start justify-center pt-[20vh]".to_string(),
             div {
                 class: "bg-gray-900 border border-gray-700 rounded-lg shadow-2xl w-[400px] max-h-[60vh] flex flex-col overflow-hidden",
-                onclick: move |evt| evt.stop_propagation(),
 
                 input {
                     id: LAUNCHER_INPUT_ID,

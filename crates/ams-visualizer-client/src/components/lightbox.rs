@@ -4,6 +4,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::components::shell::ModalBackdrop;
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::models::LightboxState;
 
@@ -45,15 +46,14 @@ pub fn Lightbox() -> Element {
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/80 z-[9999] flex items-center justify-center cursor-zoom-out",
-            onclick: move |_| {
+        ModalBackdrop {
+            on_close: move |_| {
                 lightbox.write().url = None;
             },
+            backdrop_class: "fixed inset-0 bg-black/80 z-[9999] flex items-center justify-center cursor-zoom-out".to_string(),
             img {
                 src: "{url}",
                 class: "max-w-[95vw] max-h-[95vh] object-contain rounded shadow-2xl",
-                onclick: move |evt| evt.stop_propagation(),
             }
         }
     }

@@ -3,7 +3,7 @@ use serde::Deserialize;
 use web_sys::RequestCredentials;
 
 use crate::models::{
-    AgentNode, AgentStatus, GithubAuthState, GithubConnectedBy, GraphEdgeData, HistoryEntry,
+    AgentNode, AgentStatus, GithubAuthState, GraphEdgeData, HistoryEntry, UserRef,
     HttpAuthKind, InboxMessage, Integration, IntegrationSummary, User, WorkstreamData,
 };
 use std::collections::HashMap;
@@ -329,6 +329,11 @@ pub struct IntegrationTestResponse {
     pub ok: bool,
     #[serde(default)]
     pub status: Option<u16>,
+    // Wire contract with AMS (`integrations-contract/claude-AMS reply.md`):
+    // AMS returns a body preview on /test responses. Currently unused — the
+    // test pill only flashes pass/fail/status — but the field stays so we
+    // can surface it in the form once the integrations UI grows a details view.
+    #[allow(dead_code)]
     #[serde(default)]
     pub body_preview: Option<String>,
     #[serde(default)]
@@ -591,7 +596,6 @@ pub async fn update_agent(
 #[derive(Debug, Deserialize)]
 pub struct AgentResponse {
     pub id: String,
-    pub title: String,
     #[allow(dead_code)]
     pub status: String,
     pub system_prompt: Option<String>,
@@ -755,13 +759,7 @@ struct GithubStatusResponse {
     github_login: Option<String>,
     github_name: Option<String>,
     scopes: Option<String>,
-    connected_by: Option<GithubConnectedByResponse>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GithubConnectedByResponse {
-    id: String,
-    display_name: String,
+    connected_by: Option<UserRef>,
 }
 
 /// `GET /auth/github/status` — current GitHub connection state. Never returns
@@ -795,10 +793,7 @@ pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
         login: body.github_login.unwrap_or_default(),
         name: body.github_name,
         scopes: body.scopes.unwrap_or_default(),
-        connected_by: body.connected_by.map(|cb| GithubConnectedBy {
-            id: cb.id,
-            display_name: cb.display_name,
-        }),
+        connected_by: body.connected_by,
     })
 }
 

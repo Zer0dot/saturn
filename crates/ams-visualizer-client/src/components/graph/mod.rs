@@ -27,7 +27,12 @@ pub fn GraphLayer() -> Element {
     let _positions_read = positions.read();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
-    let pinned = ui_read.pinned_cards.clone();
+    let pinned: std::collections::HashSet<String> = ui_read
+        .cards
+        .iter()
+        .filter(|(_, c)| c.pinned)
+        .map(|(id, _)| id.clone())
+        .collect();
     let creating = ui_read.creating_node;
     let camera = ui_read.camera.clone();
     drop(ui_read);
@@ -41,13 +46,6 @@ pub fn GraphLayer() -> Element {
         (p.edge_fade_duration_secs, p.edge_min_opacity)
     };
     let now = js_sys::Date::now() / 1000.0;
-    let edges: Vec<_> = graph_read
-        .edges
-        .values()
-        .filter(|e| e.should_render())
-        .map(|e| (e.clone(), e.opacity(now, fade_duration, min_opacity)))
-        .collect();
-    let nodes: Vec<_> = graph_read.nodes.values().cloned().collect();
 
     rsx! {
         // Arrowhead marker definition
@@ -70,14 +68,14 @@ pub fn GraphLayer() -> Element {
         WorkstreamHulls {}
 
         // Edges
-        for (edge, edge_opacity) in edges {
+        for edge in graph_read.edges.values().filter(|e| e.should_render()) {
             EdgeLine {
                 key: "{edge.from}-{edge.to}",
                 from_id: edge.from.clone(),
                 to_id: edge.to.clone(),
                 message_count: edge.message_count,
                 pending_callback: edge.has_pending_callback(),
-                edge_opacity,
+                edge_opacity: edge.opacity(now, fade_duration, min_opacity),
             }
         }
 
@@ -85,7 +83,7 @@ pub fn GraphLayer() -> Element {
         ParticleLayer {}
 
         // Nodes
-        for node in nodes {
+        for node in graph_read.nodes.values() {
             NodeCircle {
                 key: "{node.id}",
                 id: node.id.clone(),

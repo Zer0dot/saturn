@@ -85,6 +85,14 @@ pub fn extract_session_cookie(headers: &axum::http::HeaderMap) -> Option<String>
 }
 
 /// Minimal percent-decoding for cookie values (e.g. `%3D` → `=`).
+///
+/// Hand-rolled rather than pulling in the `percent_encoding` crate — it's
+/// ~25 lines for the only place we need it, and the dep tree is already large.
+///
+/// Malformed `%HH` sequences pass through unchanged (the literal `%` plus
+/// whatever followed it). This is intentional: the decoded value is fed
+/// straight into HMAC verification, which will reject any garbled cookie.
+/// A silent fallback here is safe — auth fails closed downstream.
 fn percent_decode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars();

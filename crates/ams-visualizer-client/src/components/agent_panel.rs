@@ -28,7 +28,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
 
     let is_local = agent_id.starts_with("local-");
-    let persisted_tab = ui.read().card_tabs.get(&agent_id).cloned();
+    let persisted_tab = ui.read().card_tab(&agent_id);
     let initial_tab = match persisted_tab.as_deref() {
         Some("config") => Tab::Config,
         Some("chat") => Tab::History,
@@ -37,7 +37,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
         _ => {
             let tab = if is_local { Tab::Config } else { Tab::History };
             let tab_str = if is_local { "config" } else { "chat" };
-            ui.write().card_tabs.insert(agent_id.clone(), tab_str.to_string());
+            ui.write().card_mut(&agent_id).tab = Some(tab_str.to_string());
             tab
         }
     };
@@ -46,12 +46,21 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let mut current_agent = use_signal(String::new);
     let mut inbox_messages = use_signal(Vec::<InboxMessage>::new);
     let mut inbox_loaded = use_signal(|| false);
+    let mut last_inbox_invalidation = use_signal(|| 0u64);
     let mut inbox_stream = use_context::<Signal<InboxStreamState>>();
 
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
         inbox_messages.set(Vec::new());
         inbox_loaded.set(false);
+        last_inbox_invalidation.set(
+            inbox_stream
+                .read()
+                .invalidations
+                .get(&agent_id)
+                .copied()
+                .unwrap_or(0),
+        );
     }
 
     // Initial inbox fetch
@@ -74,41 +83,33 @@ pub fn AgentPanel(agent_id: String) -> Element {
         }
     });
 
-    // Drain SSE inbox buffer
+    // Drain SSE inbox buffer — subscribe only to this agent's invalidation
+    // counter, not the global buffer.
     let aid_inbox = agent_id.clone();
     use_effect(move || {
-        let buf_new = inbox_stream.read().new_messages.clone();
-        let buf_proc = inbox_stream.read().processed_ids.clone();
-        if (buf_new.is_empty() && buf_proc.is_empty()) || !inbox_loaded() {
+        let current = inbox_stream
+            .read()
+            .invalidations
+            .get(&aid_inbox)
+            .copied()
+            .unwrap_or(0);
+        if current == last_inbox_invalidation() || !inbox_loaded() {
             return;
         }
+        last_inbox_invalidation.set(current);
 
-        let current = inbox_messages.read().clone();
-        let new_msgs: Vec<InboxMessage> = buf_new
-            .iter()
-            .filter(|(to, msg)| to == &aid_inbox && !current.iter().any(|m| m.id == msg.id))
-            .map(|(_, msg)| msg.clone())
-            .collect();
-
-        if buf_new.iter().any(|(to, _)| to == &aid_inbox) {
-            inbox_stream.write().new_messages.retain(|(to, _)| to != &aid_inbox);
-        }
+        let (new_msgs, proc_ids) = {
+            let mut stream = inbox_stream.write();
+            (stream.take_new(&aid_inbox), stream.take_processed(&aid_inbox))
+        };
 
         if !new_msgs.is_empty() {
             let mut msgs = inbox_messages.write();
             for msg in new_msgs {
-                msgs.insert(0, msg);
+                if !msgs.iter().any(|m| m.id == msg.id) {
+                    msgs.insert(0, msg);
+                }
             }
-        }
-
-        let proc_ids: Vec<String> = buf_proc
-            .iter()
-            .filter(|(agent, _)| agent == &aid_inbox)
-            .map(|(_, id)| id.clone())
-            .collect();
-
-        if buf_proc.iter().any(|(agent, _)| agent == &aid_inbox) {
-            inbox_stream.write().processed_ids.retain(|(agent, _)| agent != &aid_inbox);
         }
 
         if !proc_ids.is_empty() {
@@ -226,56 +227,31 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 interrupted: node.interrupted,
             }
 
-            // Tab bar
-            {
-                let tab_aid_1 = agent_id.clone();
-                let tab_aid_2 = agent_id.clone();
-                let tab_aid_3 = agent_id.clone();
-                let tab_aid_4 = agent_id.clone();
-                rsx! { div {
-                    class: "flex border-b border-gray-700 shrink-0",
+            // Tab bar. `disabled` is set per-tab — Config is always enabled,
+            // the rest are gated on `is_local` (local drafts only have config).
+            div {
+                class: "flex border-b border-gray-700 shrink-0",
+                for (tab, slug, label, disabled) in [
+                    (Tab::Config, "config", "Config", false),
+                    (Tab::History, "chat", "Chat", is_local),
+                    (Tab::Inbox, "inbox", "Inbox", is_local),
+                    (Tab::Integrations, "integrations", "Integrations", is_local),
+                ] {
                     button {
-                        class: tab_class(config_active, false),
-                        onclick: move |_| {
-                            active_tab.set(Tab::Config);
-                            ui.write().card_tabs.insert(tab_aid_1.clone(), "config".to_string());
-                        },
-                        "Config"
-                    }
-                    button {
-                        class: tab_class(history_active, is_local),
-                        disabled: is_local,
-                        onclick: move |_| {
-                            if !is_local {
-                                active_tab.set(Tab::History);
-                                ui.write().card_tabs.insert(tab_aid_2.clone(), "chat".to_string());
+                        key: "{slug}",
+                        class: tab_class(current_tab == tab, disabled),
+                        disabled,
+                        onclick: {
+                            let aid = agent_id.clone();
+                            move |_| {
+                                if disabled { return; }
+                                active_tab.set(tab);
+                                ui.write().card_mut(&aid).tab = Some(slug.to_string());
                             }
                         },
-                        "Chat"
+                        "{label}"
                     }
-                    button {
-                        class: tab_class(inbox_active, is_local),
-                        disabled: is_local,
-                        onclick: move |_| {
-                            if !is_local {
-                                active_tab.set(Tab::Inbox);
-                                ui.write().card_tabs.insert(tab_aid_3.clone(), "inbox".to_string());
-                            }
-                        },
-                        "Inbox"
-                    }
-                    button {
-                        class: tab_class(integrations_active, is_local),
-                        disabled: is_local,
-                        onclick: move |_| {
-                            if !is_local {
-                                active_tab.set(Tab::Integrations);
-                                ui.write().card_tabs.insert(tab_aid_4.clone(), "integrations".to_string());
-                            }
-                        },
-                        "Integrations"
-                    }
-                } }
+                }
             }
 
             // Tab content

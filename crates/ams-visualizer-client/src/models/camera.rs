@@ -16,16 +16,9 @@ impl Default for Camera {
 }
 
 impl Camera {
-    #[allow(dead_code)]
     pub fn screen_to_world(&self, sx: f64, sy: f64) -> (f64, f64) {
         let wx = (sx - self.x) / self.zoom;
         let wy = (sy - self.y) / self.zoom;
         (wx, wy)
-    }
-
-    pub fn world_to_screen(&self, wx: f64, wy: f64) -> (f64, f64) {
-        let sx = wx * self.zoom + self.x;
-        let sy = wy * self.zoom + self.y;
-        (sx, sy)
     }
 }
