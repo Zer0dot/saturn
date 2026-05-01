@@ -119,6 +119,7 @@ pub fn Canvas() -> Element {
                                 node_id,
                                 x: nx,
                                 y: ny,
+                                pinned: true,
                             },
                         );
                     }
@@ -204,6 +205,7 @@ pub fn Canvas() -> Element {
                             node_id,
                             x,
                             y,
+                            pinned: false,
                         },
                     );
                     // Wake the sim so link/repulsion forces settle after the drag

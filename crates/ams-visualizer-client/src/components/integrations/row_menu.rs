@@ -48,6 +48,7 @@ pub fn RowKebabMenu(
         div {
             class: "relative",
             onmousedown: move |evt| evt.stop_propagation(),
+            onclick: move |evt| evt.stop_propagation(),
             button {
                 class: "px-1.5 py-0.5 text-gray-500 hover:text-gray-200 hover:bg-gray-800 rounded text-sm leading-none",
                 onclick: move |_| {

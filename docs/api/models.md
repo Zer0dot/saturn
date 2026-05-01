@@ -241,7 +241,7 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
 }
 ```
 
-- `kind`: `"http" | "mcp" | "schedule" | "webhook"`. Only `http` is creatable in Stream 3; the others return `501 kind_not_yet_implemented` from POST. Their *shapes* are defined here so the visualizer's types lock in.
+- `kind`: `"http" | "mcp" | "schedule" | "webhook"`. **Creatable via REST `POST /agents/{id}/integrations`:** `http` only. **Creatable via agent tools:** `http` (via `create_http_integration`, Stream 4a) and `schedule` (via `create_schedule`, Stream 4b). `mcp` and `webhook` ship in Streams 4c/4d/5; for now they return `422 kind_not_yet_implemented` on REST POST. Shapes for all four are defined here so the visualizer's types lock in.
 - `scope`: `"self_only" | "shared" | "pending_review"`. Default on create is `self_only`. Promotion to `shared` is gated on the reviewer flow (Stream 6).
 - `created_by` and `created_by_agent` are mutually exclusive — exactly one populated. User-created → `created_by`; agent-created via tool → `created_by_agent`.
 
@@ -281,16 +281,36 @@ Note: no `credential_handling` field — HTTP integrations are always AMS-substi
 
 ### `ScheduleConfig`
 
+Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and one-shot (`oneshot: true`, with `fire_at`). Exactly one of `cron` / `fire_at` is present per row.
+
+**Recurring** (most common):
+
 ```json
 {
   "kind": "schedule",
-  "cron": "0 8 * * *",
+  "oneshot": false,
+  "cron": "0 0 8 * * *",
   "message": "string sent to agent on fire",
-  "next_fire_at": 1714000000,
-  "last_fire_at": null,
   "enabled": true
 }
 ```
+
+`cron` uses the 6-field `cron` crate format: `sec min hour day-of-month month day-of-week`, evaluated in UTC. **Standard 5-field POSIX cron is NOT accepted.**
+
+**One-shot:**
+
+```json
+{
+  "kind": "schedule",
+  "oneshot": true,
+  "fire_at": 1714000000,
+  "message": "string sent to agent on fire"
+}
+```
+
+`fire_at` is the epoch second (UTC) at which the schedule fires once and then deletes itself (and its `agent_integrations` rows). One-shots have no `enabled` toggle — to cancel, call `delete_schedule`.
+
+**Both flavors** also expose `next_fire_at` and `last_fire_at` columns in the `Integration` envelope's surrounding fields (not in `config`). For one-shots, `next_fire_at == fire_at` until the row is deleted.
 
 ### `WebhookConfig`
 

@@ -9,7 +9,17 @@ pub enum ClientMessage {
     Cursor { x: f64, y: f64 },
     Focus { agent_id: Option<String> },
     Typing { agent_id: String },
-    PositionUpdate { node_id: String, x: f64, y: f64 },
+    PositionUpdate {
+        node_id: String,
+        x: f64,
+        y: f64,
+        // Sender's local pinned state. Receivers mirror it so the dragger's
+        // sim doesn't fight live-drag, and so post-release frames unpin
+        // viewers' copies. Default: legacy clients without the field don't
+        // pin (matches the post-fix safe default).
+        #[serde(default)]
+        pinned: bool,
+    },
 }
 
 /// Messages sent by the server over WebSocket.
@@ -50,6 +60,8 @@ pub enum ServerMessage {
         node_id: String,
         x: f64,
         y: f64,
+        #[serde(default)]
+        pinned: bool,
     },
 }
 

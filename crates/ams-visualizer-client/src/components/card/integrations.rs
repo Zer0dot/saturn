@@ -13,12 +13,14 @@ use dioxus::prelude::*;
 
 use crate::components::integrations::http_form::HttpFormModal;
 use crate::components::integrations::row_menu::RowKebabMenu;
+use crate::components::integrations::schedule_form::ScheduleDetailModal;
 use crate::helpers::color::user_color;
-use crate::helpers::format::relative_time;
+use crate::helpers::cron::human_readable_cron;
+use crate::helpers::format::{relative_future, relative_time};
 use crate::helpers::hooks::use_tick;
 use crate::models::{
-    GraphState, IntegrationKind, IntegrationScope, IntegrationSummary, IntegrationsState,
-    ToastKind, ToastState, UsersState,
+    GraphState, Integration, IntegrationConfig, IntegrationKind, IntegrationScope,
+    IntegrationSummary, IntegrationsState, ToastKind, ToastState, UsersState,
 };
 use crate::net::api;
 
@@ -32,8 +34,11 @@ pub fn IntegrationsView(agent_id: String) -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut last_invalidation = use_signal(|| 0u64);
 
-    // Modal state — `Some(None)` for Add (HTTP), `Some(Some(detail))` for Edit.
-    let mut http_modal = use_signal(|| Option::<Option<crate::models::Integration>>::None);
+    // Modal state — kind-routed.
+    // `http_modal`: `Some(None)` for Add, `Some(Some(detail))` for Edit.
+    // `schedule_modal`: `Some(detail)` for the read-only details modal.
+    let mut http_modal = use_signal(|| Option::<Option<Integration>>::None);
+    let mut schedule_modal = use_signal(|| Option::<Integration>::None);
 
     // Reset on agent change.
     if *current_agent.read() != agent_id {
@@ -41,6 +46,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         loaded.set(false);
         error.set(None);
         http_modal.set(None);
+        schedule_modal.set(None);
         last_invalidation.set(
             integrations
                 .read()
@@ -66,7 +72,10 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         }
     });
 
-    // Fetch (re-runs whenever loaded() flips back to false).
+    // Fetch (re-runs whenever loaded() flips back to false). Schedule
+    // rows render config-side fields (cron, message, fire times) that the
+    // list endpoint omits, so kick off detail fetches in parallel after
+    // the list lands.
     let _fetch = use_resource(move || {
         let id = current_agent.read().clone();
         async move {
@@ -75,9 +84,23 @@ pub fn IntegrationsView(agent_id: String) -> Element {
             }
             match api::fetch_integrations(&id).await {
                 Ok(list) => {
-                    integrations.write().put_summaries(id, list);
+                    let schedule_ids: Vec<String> = list
+                        .iter()
+                        .filter(|s| s.kind == IntegrationKind::Schedule)
+                        .map(|s| s.id.clone())
+                        .collect();
+                    integrations.write().put_summaries(id.clone(), list);
                     loaded.set(true);
                     error.set(None);
+                    for int_id in schedule_ids {
+                        let aid = id.clone();
+                        let mut integrations = integrations;
+                        wasm_bindgen_futures::spawn_local(async move {
+                            if let Ok(d) = api::fetch_integration_detail(&aid, &int_id).await {
+                                integrations.write().put_detail(d);
+                            }
+                        });
+                    }
                 }
                 Err(e) => {
                     web_sys::console::warn_1(&format!("fetch_integrations failed: {e}").into());
@@ -174,7 +197,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No HTTP integrations".to_string(),
                     show_add: true,
                     on_add: move |_| open_add(()),
-                    on_edit_click: move |detail| http_modal.set(Some(Some(detail))),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal),
                 }
                 IntegrationSection {
                     title: "MCP".to_string(),
@@ -183,7 +206,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No MCP integrations".to_string(),
                     show_add: false,
                     on_add: move |_| {},
-                    on_edit_click: move |detail| http_modal.set(Some(Some(detail))),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal),
                 }
                 IntegrationSection {
                     title: "Triggers".to_string(),
@@ -192,7 +215,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No schedules or webhooks".to_string(),
                     show_add: false,
                     on_add: move |_| {},
-                    on_edit_click: move |detail| http_modal.set(Some(Some(detail))),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal),
                 }
             }
 
@@ -204,7 +227,29 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     on_close: move |_| http_modal.set(None),
                 }
             }
+
+            // Schedule details modal (read-only).
+            if let Some(detail) = schedule_modal.read().clone() {
+                ScheduleDetailModal {
+                    integration: detail,
+                    on_close: move |_| schedule_modal.set(None),
+                }
+            }
         }
+    }
+}
+
+/// Pick the right modal for an integration kind. HTTP opens the editable
+/// form; schedule opens the read-only detail view; MCP and webhook fall
+/// back to the HTTP form for now (no detail surface yet).
+fn route_open_modal(
+    detail: Integration,
+    mut http_modal: Signal<Option<Option<Integration>>>,
+    mut schedule_modal: Signal<Option<Integration>>,
+) {
+    match detail.kind {
+        IntegrationKind::Schedule => schedule_modal.set(Some(detail)),
+        _ => http_modal.set(Some(Some(detail))),
     }
 }
 
@@ -285,7 +330,9 @@ fn IntegrationRow(
 
     let aid_edit = summary.agent_id.clone();
     let id_edit = summary.id.clone();
-    let on_edit = move |_| {
+    // Wrapped in a callback so the same logic feeds both the kebab's
+    // `EventHandler<()>` and the row's `onclick` (`Fn(MouseEvent)`).
+    let open_edit = use_callback(move |_: ()| {
         let aid = aid_edit.clone();
         let id = id_edit.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -301,7 +348,7 @@ fn IntegrationRow(
                 }
             }
         });
-    };
+    });
 
     let aid_remove = summary.agent_id.clone();
     let id_remove = summary.id.clone();
@@ -364,10 +411,13 @@ fn IntegrationRow(
         });
     };
 
+    let summary_for_body = summary.clone();
+
     rsx! {
         div {
-            class: "mb-1.5 px-2 py-1.5 bg-gray-850/50 border border-gray-800 rounded hover:border-gray-700",
+            class: "mb-1.5 px-2 py-1.5 bg-gray-850/50 border border-gray-800 rounded hover:border-gray-700 cursor-pointer",
             style: "background-color: rgba(31,41,55,0.4);",
+            onclick: move |_| open_edit(()),
 
             div {
                 class: "flex items-center gap-2 mb-1",
@@ -385,19 +435,16 @@ fn IntegrationRow(
                 }
                 RowKebabMenu {
                     kind: summary.kind,
-                    on_edit: on_edit,
+                    on_edit: move |_| open_edit(()),
                     on_test: on_test,
                     on_remove: on_remove,
                 }
             }
 
-            div {
-                class: "flex items-center gap-2 text-[10px]",
-                {status_pill}
-                if let Some(pill) = test_status.read().clone() {
-                    {render_test_pill(&pill)}
-                }
-            }
+            // Kind-specific body. Schedules render cron + next-fire from
+            // cached detail (eager-fetched after the list lands); other
+            // kinds keep the original status pill row.
+            {row_body(&summary_for_body, status_pill, test_status.read().clone())}
 
             div {
                 class: "mt-1 flex items-center gap-1.5 text-[10px] text-gray-500",
@@ -410,6 +457,82 @@ fn IntegrationRow(
                 span { "{provenance.label}" }
                 span { class: "text-gray-700", "·" }
                 span { "{relative_time(summary.created_at as f64)}" }
+            }
+        }
+    }
+}
+
+/// Per-kind row body. Schedules pull cron + fire times from the cached
+/// detail in `IntegrationsState`; HTTP/MCP/Webhook keep the simpler
+/// status-pill row.
+fn row_body(
+    summary: &IntegrationSummary,
+    status_pill: Element,
+    test_pill: Option<TestPill>,
+) -> Element {
+    if summary.kind == IntegrationKind::Schedule {
+        let integrations = use_context::<Signal<IntegrationsState>>();
+        let cfg = integrations
+            .read()
+            .details
+            .get(&summary.id)
+            .and_then(|d| match &d.config {
+                IntegrationConfig::Schedule(c) => Some(c.clone()),
+                _ => None,
+            });
+        return render_schedule_body(cfg);
+    }
+    rsx! {
+        div {
+            class: "flex items-center gap-2 text-[10px]",
+            {status_pill}
+            if let Some(pill) = test_pill {
+                {render_test_pill(&pill)}
+            }
+        }
+    }
+}
+
+fn render_schedule_body(cfg: Option<crate::models::ScheduleConfig>) -> Element {
+    let Some(cfg) = cfg else {
+        return rsx! {
+            div { class: "text-[10px] text-gray-500 italic", "loading schedule…" }
+        };
+    };
+
+    let is_oneshot = cfg.oneshot;
+    let primary = if is_oneshot {
+        cfg.fire_at
+            .map(|fa| format!("Once at {}", crate::helpers::format::format_local_datetime(fa as f64)))
+            .unwrap_or_else(|| "One-shot".to_string())
+    } else {
+        let cron = cfg.cron.clone().unwrap_or_default();
+        human_readable_cron(&cron).unwrap_or_else(|| format!("Cron: {cron}"))
+    };
+
+    let countdown = cfg
+        .next_fire_at
+        .map(|fa| relative_future(fa as f64));
+    let disabled_chip = !is_oneshot && cfg.enabled == Some(false);
+    let message_preview = crate::helpers::format::truncate_text(&cfg.message, 60);
+
+    rsx! {
+        div {
+            class: "flex items-center gap-2 text-[10px] text-gray-300",
+            span { class: "text-gray-100", "{primary}" }
+            if let Some(c) = countdown {
+                span { class: "text-gray-500", "·" }
+                span { class: "text-gray-400", "{c}" }
+            }
+            if disabled_chip {
+                span { class: "text-gray-500", "·" }
+                span { class: "text-gray-500 italic", "paused" }
+            }
+        }
+        if !cfg.message.is_empty() {
+            div {
+                class: "mt-0.5 text-[10px] text-gray-500 truncate",
+                "\u{201C}{message_preview}\u{201D}"
             }
         }
     }

@@ -14,6 +14,44 @@ pub fn relative_time(timestamp: f64) -> String {
     }
 }
 
+/// Render a future timestamp as a countdown ("in 2h 14m", "now", or
+/// "passed Xs ago" if already in the past).
+pub fn relative_future(timestamp: f64) -> String {
+    let now = js_sys::Date::now() / 1000.0;
+    let diff = timestamp - now;
+    if diff <= 0.0 {
+        return format!("passed {}", relative_time(timestamp));
+    }
+    if diff < 60.0 {
+        return format!("in {}s", diff as u64);
+    }
+    if diff < 3600.0 {
+        return format!("in {}m", (diff / 60.0) as u64);
+    }
+    if diff < 86400.0 {
+        let h = (diff / 3600.0) as u64;
+        let m = ((diff % 3600.0) / 60.0) as u64;
+        if m == 0 { format!("in {h}h") } else { format!("in {h}h {m}m") }
+    } else {
+        let d = (diff / 86400.0) as u64;
+        let h = ((diff % 86400.0) / 3600.0) as u64;
+        if h == 0 { format!("in {d}d") } else { format!("in {d}d {h}h") }
+    }
+}
+
+/// Format an epoch second as the user's local-tz absolute time
+/// (e.g. "Mon, May 5, 2:30 PM"). Uses the browser's locale settings.
+pub fn format_local_datetime(timestamp: f64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp * 1000.0));
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"weekday".into(), &"short".into());
+    let _ = js_sys::Reflect::set(&opts, &"month".into(), &"short".into());
+    let _ = js_sys::Reflect::set(&opts, &"day".into(), &"numeric".into());
+    let _ = js_sys::Reflect::set(&opts, &"hour".into(), &"numeric".into());
+    let _ = js_sys::Reflect::set(&opts, &"minute".into(), &"2-digit".into());
+    date.to_locale_string("en-US", &opts).into()
+}
+
 /// Format a byte count as a human-readable size string.
 pub fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {

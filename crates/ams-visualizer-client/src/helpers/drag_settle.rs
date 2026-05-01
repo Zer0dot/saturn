@@ -62,6 +62,7 @@ pub fn broadcast_settle_diff(
                 node_id: id,
                 x: p.x,
                 y: p.y,
+                pinned: p.pinned,
             },
         );
     }

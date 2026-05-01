@@ -37,7 +37,12 @@ pub enum ClientMessage {
     Cursor { x: f64, y: f64 },
     Focus { agent_id: Option<String> },
     Typing { agent_id: String },
-    PositionUpdate { node_id: String, x: f64, y: f64 },
+    PositionUpdate {
+        node_id: String,
+        x: f64,
+        y: f64,
+        pinned: bool,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -75,6 +80,8 @@ enum ServerMessage {
         node_id: String,
         x: f64,
         y: f64,
+        #[serde(default)]
+        pinned: bool,
     },
     #[serde(other)]
     Unknown,
@@ -355,7 +362,7 @@ fn handle_message(
                 );
             cb.forget();
         }
-        ServerMessage::PositionUpdate { node_id, x, y, .. } => {
+        ServerMessage::PositionUpdate { node_id, x, y, pinned, .. } => {
             // Skip if we're currently dragging this node — our own echoed
             // updates from the server are stale and would fight the live drag.
             if ui.peek().dragging_node.as_deref() == Some(node_id.as_str()) {
@@ -371,10 +378,10 @@ fn handle_message(
             let entry = pos_w.positions.entry(node_id).or_default();
             entry.x = x;
             entry.y = y;
-            // Remote user is actively dragging; pin so our sim doesn't fight them.
-            // The dragger unpins on drag-end via a PositionUpdate carrying the
-            // final resting position.
-            entry.pinned = true;
+            // Mirror the sender's local pinned state. During live-drag the
+            // sender pins so observers' sims don't fight; on release the
+            // sender unpins so observers' sims resume normal forces.
+            entry.pinned = pinned;
         }
         ServerMessage::Unknown => {}
     }

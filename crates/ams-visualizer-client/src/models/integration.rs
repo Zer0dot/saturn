@@ -105,13 +105,25 @@ pub struct McpIntegrationConfig {
     pub last_error: Option<String>,
 }
 
+/// Recurring (`oneshot=false`) carries `cron` + `enabled`. One-shot
+/// (`oneshot=true`) carries `fire_at` and no `enabled` toggle (delete
+/// to cancel). `next_fire_at` / `last_fire_at` are envelope-side
+/// fields surfaced inside config for convenience.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleConfig {
-    pub cron: String,
+    #[serde(default)]
+    pub oneshot: bool,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub fire_at: Option<i64>,
     pub message: String,
+    #[serde(default)]
     pub next_fire_at: Option<i64>,
+    #[serde(default)]
     pub last_fire_at: Option<i64>,
-    pub enabled: bool,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

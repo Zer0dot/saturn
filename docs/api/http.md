@@ -260,7 +260,7 @@ Create a new agent via the API. Agents created this way have no parent and defau
 
 **Status:** 201, 500
 
-**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If `model` is omitted, the agent uses the default tier model. The agent is immediately available for messages and integrations.
+**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If `model` is omitted, the agent uses the default tier model. The agent is immediately available for messages and effect connections.
 
 ---
 
@@ -644,9 +644,150 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 ---
 
+## Effects
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /effects | Create effect node |
+| GET | /effects | List all effect nodes |
+| GET | /effects/{id} | Get single effect node |
+| PUT | /effects/{id} | Update effect node |
+| DELETE | /effects/{id} | Delete effect node |
+| GET | /effects/{id}/agents | List agents connected to this effect |
+
+### POST /effects
+
+**Request:**
+```json
+{
+  "node_type": "http",
+  "title": "string",
+  "config": { },
+  "discoverable": true             // optional, default true
+}
+```
+
+**Response:** `EffectNode` (201)
+
+**Status:** 201, 400 (`invalid_tool_name`), 500
+
+**Behavior:** Creates an effect node with the given config. If `discoverable` is `false`, the effect is hidden from the `search_effects` agent tool. Emits `effect.created` SSE event. The node is inert until connected to an agent via `POST /agents/{id}/effects`.
+
+---
+
+### GET /effects
+
+**Response:** `EffectNode[]`
+
+**Status:** 200, 500
+
+---
+
+### GET /effects/{id}
+
+**Response:** `EffectNode`
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+### PUT /effects/{id}
+
+**Request:**
+```json
+{
+  "title": "string",              // optional
+  "config": { },                   // optional
+  "discoverable": true             // optional
+}
+```
+
+**Response:** `EffectNode`
+
+**Status:** 200, 400 (`invalid_tool_name`), 404 (`not_found`), 500
+
+**Behavior:** Partial update — only provided fields are changed. Emits `effect.updated` SSE event. Config changes take effect on the next agent turn (tool definitions are resolved at turn start).
+
+---
+
+### DELETE /effects/{id}
+
+**Response:**
+```json
+{
+  "deleted": true
+}
+```
+
+**Status:** 200, 404 (`not_found`), 500
+
+**Behavior:** Deletes the effect node and all agent connections to it. Emits `effect.deleted` SSE event.
+
+---
+
+### GET /effects/{id}/agents
+
+**Response:** `Agent[]` — agents connected to this effect node.
+
+**Status:** 200, 500
+
+---
+
+## Agent Effects (Connections)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /agents/{id}/effects | Connect agent to effect node |
+| GET | /agents/{id}/effects | List agent's connected effect nodes |
+| DELETE | /agents/{id}/effects/{effect_id} | Disconnect agent from effect |
+
+### POST /agents/{id}/effects
+
+**Request:**
+```json
+{
+  "effect_id": "string"
+}
+```
+
+**Response:** `AgentEffect` (201)
+
+**Status:** 201, 400 (`missing_tool_name`, `tool_name_collision`), 404 (`not_found`), 409 (`agent_terminated`), 500
+
+**Behavior:** Connects the agent to the effect node. The effect's tool is injected into the agent's tool set on the next turn. Validates that the effect config has a `tool_name` and that it doesn't collide with a built-in tool or an existing effect on the same agent. Emits `agent.effect_connected` SSE event.
+
+---
+
+### GET /agents/{id}/effects
+
+**Response:** `EffectNode[]` — effect nodes connected to this agent.
+
+**Status:** 200, 404 (`not_found`), 500
+
+---
+
+### DELETE /agents/{id}/effects/{effect_id}
+
+**Response:**
+```json
+{
+  "disconnected": true
+}
+```
+
+**Status:** 200, 404 (`not_found`), 500
+
+**Behavior:** Removes the connection. The tool is removed from the agent's tool set on the next turn. Emits `agent.effect_disconnected` SSE event.
+
+---
+
 ## Integrations (Stream 3)
 
-The `/agents/{id}/integrations` family is the post-rename, kind-discriminated successor to `/effects`. Tracks four kinds: `http` (live), `mcp` / `schedule` / `webhook` (shapes defined; runtimes ship in Streams 4b/4c/5).
+The `/agents/{id}/integrations` family is the post-rename, kind-discriminated successor to `/effects`. Tracks four kinds:
+
+- **`http`**: fully live (REST + agent tool `create_http_integration` from Stream 4a).
+- **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` from Stream 4b CRUD follow-on). REST POST still returns 422 — agent tool is the headline path.
+- **`mcp`** / **`webhook`**: shapes defined; runtimes ship in Streams 4c / 4d / 5.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -699,11 +840,13 @@ Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missin
 
 `auth_kind` ∈ `none | bearer | api_key | basic`. OAuth deliberately excluded — see `/auth/github/*` for the OAuth template.
 
-**Response:** 201 with the envelope, plus a top-level `credential_status: "set" | "missing" | "n_a"`. When `auth_kind != "none"` and no `credential_token` is supplied, the integration is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance.
+**Response:** 201 with the envelope. `credential_status` lives inside `envelope.config` for HTTP integrations (values: `"set" | "missing" | "n_a"`). Until Stream 4a wires credential persistence, every HTTP integration with `auth_kind != "none"` is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance.
 
-**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; handler returns `501 kind_not_yet_implemented` for now.
+**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; REST POST returns `422 kind_not_yet_implemented`. For `schedule`, use the agent tool `create_schedule` instead — that path is live and supports both recurring (`cron`) and one-shot (`fire_at`) variants. For `mcp` / `webhook`, runtimes are not yet shipped.
 
-**Status:** 201, 400 (validation), 401, 404 (agent not found), 501 (kind not yet implemented), 500.
+If `auth_kind != "none"` and `credential_token` is supplied, the request is rejected with `501 credential_persistence_not_wired` until Stream 4a wires the credential persistence flow. Create the integration without a token (status will be `missing`) and set the credential via the forthcoming credential-set flow.
+
+**Status:** 201, 400 (validation), 401, 404 (agent not found), 422 (kind not yet implemented), 501 (credential persistence not wired), 500.
 
 ### PUT `/agents/{id}/integrations/{int_id}`
 
@@ -715,13 +858,19 @@ Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missin
 }
 ```
 
-`config_patch` is a recursive merge: object keys are merged; arrays and scalars replace wholesale. Kind cannot change. Emits `integration.updated` with `fields_changed: ["name"]`/`["config"]`.
+`config_patch` is a typed kind-discriminated patch. The patch's `kind` must equal the existing integration's kind (else `400 kind_mismatch`). Mutable fields per kind:
+
+- `http`: `url`, `method`, `headers`, `body_schema`, `tool_name`, `tool_description`. Server-derived fields (`auth_kind`, `credential_status`, `credential_token`) are not mutable here.
+
+Field absence (`None`) means "leave alone"; unknown fields are rejected hard (`deny_unknown_fields`). Emits `integration.updated` with `fields_changed: ["name"]`/`["config"]`.
 
 **Status:** 200, 400, 401, 404, 500.
 
 ### POST `/agents/{id}/integrations/{int_id}/test`
 
-HTTP integrations only. Runs the configured HTTP request once (no template substitution beyond what the caller supplies) and returns:
+HTTP integrations only. Runs the configured HTTP request once (no template substitution beyond what the caller supplies).
+
+**Success (2xx/3xx upstream):** `200 OK` with:
 
 ```json
 {
@@ -732,11 +881,15 @@ HTTP integrations only. Runs the configured HTTP request once (no template subst
 }
 ```
 
-`ok` is `true` for 2xx/3xx. On failure (4xx/5xx or transport error) emits `integration.test_failed`.
+**Failure (4xx/5xx upstream OR transport / DNS / TLS error):** `502 Bad Gateway` with the same `TestResponse` shape, `ok: false`, plus a `failure_category` field. Categories: `timeout`, `dns`, `tls`, `http_status({code})`, `other`. The body still carries `body_preview` so the caller can render specifics.
+
+The `integration.test_failed` SSE event is emitted on any failure, but its `reason` is the coarse `failure_category` only — verbatim upstream content is never broadcast to all subscribers.
+
+**SSRF guards:** the URL must be `http`/`https` and resolve to a public IP. Loopback / RFC1918 / link-local / unique-local IPv6 / multicast / CGNAT addresses are rejected up front. Redirects are disabled. The headers `Authorization`, `Cookie`, `Host`, and any `Proxy-*` are stripped from the configured `headers` map before the upstream call.
 
 **Request body (optional):** `{ "payload": <json> }` — sent as the request body for non-GET methods.
 
-**Status:** 200 (response indicates `ok` true/false), 400 (`unsupported_kind` for non-HTTP), 401, 404, 500.
+**Status:** 200 (success), 400 (`unsupported_kind` for non-HTTP, or `invalid_config`), 401, 404, 502 (any test-call failure), 500.
 
 ---
 

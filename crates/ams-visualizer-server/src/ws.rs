@@ -167,8 +167,8 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
                     agent_id,
                 });
             }
-            ClientMessage::PositionUpdate { node_id, x, y } => {
-                // Persist to SQLite
+            ClientMessage::PositionUpdate { node_id, x, y, pinned } => {
+                // Persist to SQLite (position only; pinned is wire-only).
                 let db = inbound_state.db.clone();
                 let nid = node_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -182,6 +182,7 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
                     node_id,
                     x,
                     y,
+                    pinned,
                 });
             }
         }
