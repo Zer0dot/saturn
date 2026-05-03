@@ -2,9 +2,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use crate::components::shell::{QUESTIONS_PANEL_OUTSIDE_SELECTOR, QUESTIONS_PANEL_ROOT_ID};
+use crate::components::shell::{
+    QUESTIONS_PANEL_ANCHOR_ID, QUESTIONS_PANEL_OUTSIDE_SELECTOR, QUESTIONS_PANEL_ROOT_ID,
+};
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
 use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
@@ -60,8 +63,40 @@ pub fn QuestionsPanel() -> Element {
                 listeners.push(mousedown_handle);
                 listeners.push(keydown_handle);
             }
+            // Auto-focus the first reply textarea after mount. rAF
+            // because the DOM hasn't been updated yet inside this effect
+            // tick — querying for the panel right now would miss it.
+            if let Some(window) = web_sys::window() {
+                let cb = Closure::wrap(Box::new(move || {
+                    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+                    let Some(panel) = doc.get_element_by_id(QUESTIONS_PANEL_ROOT_ID) else { return };
+                    let Ok(Some(textarea)) = panel.query_selector("textarea") else { return };
+                    let Ok(html) = textarea.dyn_into::<web_sys::HtmlElement>() else { return };
+                    let _ = html.focus();
+                }) as Box<dyn FnMut()>);
+                let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+                cb.forget();
+            }
         } else {
             listeners_for_effect.borrow_mut().clear();
+            // Restore focus to the toolbar anchor on close, but only if
+            // focus is still inside the panel (i.e. closed by Esc or by
+            // pressing Send). If the user clicked elsewhere, their click
+            // already moved focus — don't yank it back.
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                if let Some(active) = doc.active_element() {
+                    if matches!(
+                        active.closest(&format!("#{QUESTIONS_PANEL_ROOT_ID}")),
+                        Ok(Some(_))
+                    ) {
+                        if let Some(anchor) = doc.get_element_by_id(QUESTIONS_PANEL_ANCHOR_ID) {
+                            if let Ok(html) = anchor.dyn_into::<web_sys::HtmlElement>() {
+                                let _ = html.focus();
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
 

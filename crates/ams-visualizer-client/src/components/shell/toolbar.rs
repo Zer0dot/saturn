@@ -153,7 +153,10 @@ pub fn Toolbar() -> Element {
                                     "text-gray-500 hover:text-gray-300 p-1 rounded transition-colors"
                                 },
                                 title: "{tooltip}",
-                                onclick: move |_| show_settings.set(true),
+                                onclick: move |_| {
+                                    ui.write().questions_panel_open = false;
+                                    show_settings.set(true);
+                                },
                                 GithubLogo { size: 16 }
                             }
                         }

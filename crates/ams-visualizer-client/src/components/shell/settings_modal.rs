@@ -9,7 +9,7 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
     rsx! {
         ModalBackdrop {
             on_close: move |_| on_close.call(()),
-            backdrop_class: "fixed inset-0 bg-black/50 z-40 flex items-center justify-center".to_string(),
+            backdrop_class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center".to_string(),
             div {
                 class: "bg-gray-900 border border-gray-700 rounded-lg shadow-2xl w-[440px] max-h-[85vh] flex flex-col",
                 div {

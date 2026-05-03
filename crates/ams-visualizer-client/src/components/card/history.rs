@@ -227,8 +227,25 @@ enum DisplayItem {
         call_entry: Option<HistoryEntry>,
         result_entry: Option<HistoryEntry>,
     },
+    /// Run of N≥2 consecutive `ToolUse` items with the same `tool_name`.
+    /// Collapsed into one row so iterative agent exploration (Bash×8 etc.)
+    /// doesn't push the conversation off-screen. See `coalesce_tool_runs`.
+    /// Each child keeps its own per-call key so per-child expand state
+    /// piggybacks on the same `expanded_set` the batch row uses for itself.
+    ToolUseBatch {
+        key: String,
+        tool_name: String,
+        items: Vec<ToolBatchItem>,
+    },
     SystemMsg(HistoryEntry),
     AgentMsg(HistoryEntry, String), // entry + agent name
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ToolBatchItem {
+    key: String,
+    call_entry: Option<HistoryEntry>,
+    result_entry: Option<HistoryEntry>,
 }
 
 impl DisplayItem {
@@ -237,7 +254,7 @@ impl DisplayItem {
             Self::UserMsg { entry: e, .. }
             | Self::AssistantMsg(e)
             | Self::SystemMsg(e) => format!("{}", e.created_at as i64),
-            Self::ToolUse { key, .. } => key.clone(),
+            Self::ToolUse { key, .. } | Self::ToolUseBatch { key, .. } => key.clone(),
             Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
         }
     }
@@ -256,6 +273,11 @@ impl DisplayItem {
                     .map(|e| e.created_at as i64)
                     .unwrap_or(0)
             }
+            Self::ToolUseBatch { items, .. } => items
+                .first()
+                .and_then(|i| i.call_entry.as_ref().or(i.result_entry.as_ref()))
+                .map(|e| e.created_at as i64)
+                .unwrap_or(0),
             Self::AgentMsg(e, _) => e.created_at as i64,
         }
     }
@@ -273,12 +295,14 @@ fn build_display_items(
     sender_info: &SenderInfo,
 ) -> Vec<(String, DisplayItem)> {
     let raw = build_display_items_raw(entries, graph, sender_info);
+    let coalesced = coalesce_tool_runs(raw);
     // Dedupe keys by suffixing collisions with an incrementing counter. We
     // intentionally keep the first occurrence un-suffixed so that the common
     // case (no collision) produces the same key as before, preserving any
     // expand/collapse state the user had toggled.
     let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    raw.into_iter()
+    coalesced
+        .into_iter()
         .map(|item| {
             let base = item.key();
             let count = seen.entry(base.clone()).or_insert(0);
@@ -305,17 +329,7 @@ fn build_display_items_raw(
         let kind = classify_entry(entry, graph);
         match kind {
             MessageKind::ToolUse => {
-                let tool_name = extract_tool_name(&entry.content);
-                // Build a unique key. Timestamp-only keys collide when an agent
-                // calls multiple tools in the same second (very common — agents
-                // chain tools rapidly). The call_id (e.g. "bash:0") is globally
-                // unique within an agent's history. Fall back to timestamp +
-                // index if call_id is missing for any reason.
-                let call_id = extract_call_id(&entry.content)
-                    .unwrap_or_else(|| format!("ts{}-{}", entry.created_at as i64, i));
                 let ts_i64 = entry.created_at as i64;
-                let unique_key = format!("tool-{call_id}-{ts_i64}");
-                // Check if this is a call (Assistant) followed by a result (Tool)
                 let is_call = entry.role == "Assistant";
                 if is_call {
                     // Mixed-content check: if the Assistant entry also contains
@@ -327,34 +341,118 @@ fn build_display_items_raw(
                         text_entry.content = text_content;
                         items.push(DisplayItem::AssistantMsg(text_entry));
                     }
-                    // Look ahead for matching ToolResponse
+
+                    // Parallel tool calls: one Assistant entry can carry N
+                    // `ToolCall` parts; the matching Tool entry carries N
+                    // `ToolResponse` parts. Emit one display row per call,
+                    // pairing by `call_id`.
+                    let calls = iter_tool_calls(&entry.content);
                     let next = entries.get(i + 1);
                     let has_result = next.is_some_and(|n| n.role == "Tool");
-                    if has_result {
+                    let responses: Vec<&Value> = if has_result {
+                        iter_tool_responses(&next.unwrap().content)
+                    } else {
+                        Vec::new()
+                    };
+                    let response_by_id: std::collections::HashMap<String, &Value> = responses
+                        .iter()
+                        .filter_map(|v| {
+                            v.get("call_id")
+                                .and_then(|c| c.as_str())
+                                .map(|id| (id.to_string(), *v))
+                        })
+                        .collect();
+
+                    if calls.is_empty() {
+                        // Defensive: classify said ToolUse but iter found no
+                        // tool_call parts. Fall back to old behavior so the
+                        // entry isn't dropped.
+                        let tool_name = extract_tool_name(&entry.content);
+                        let call_id = extract_call_id(&entry.content)
+                            .unwrap_or_else(|| format!("ts{ts_i64}-{i}"));
                         items.push(DisplayItem::ToolUse {
-                            key: unique_key,
+                            key: format!("tool-{call_id}-{ts_i64}"),
                             tool_name,
                             call_entry: Some(entry.clone()),
-                            result_entry: Some(entries[i + 1].clone()),
+                            result_entry: next.cloned(),
                         });
+                    } else {
+                        for (idx, call_part) in calls.iter().enumerate() {
+                            let call_part = *call_part;
+                            let call_id = call_part
+                                .get("call_id")
+                                .and_then(|c| c.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("ts{ts_i64}-{i}-{idx}"));
+                            let unique_key = format!("tool-{call_id}-{ts_i64}");
+                            let tool_name = tool_name_from_part(call_part);
+
+                            // Match by call_id; fall back to positional pairing
+                            // if call_id isn't present on the response.
+                            let matched = response_by_id
+                                .get(&call_id)
+                                .copied()
+                                .or_else(|| responses.get(idx).copied());
+
+                            let mut call_entry = entry.clone();
+                            call_entry.content = wrap_single_part("ToolCall", call_part);
+
+                            let result_entry = matched.map(|resp| {
+                                let mut e = next.unwrap().clone();
+                                e.content = wrap_single_part("ToolResponse", resp);
+                                e
+                            });
+
+                            items.push(DisplayItem::ToolUse {
+                                key: unique_key,
+                                tool_name,
+                                call_entry: Some(call_entry),
+                                result_entry,
+                            });
+                        }
+                    }
+
+                    if has_result {
                         i += 2;
                         continue;
                     }
-                    // Standalone tool call (no result yet)
-                    items.push(DisplayItem::ToolUse {
-                        key: unique_key,
-                        tool_name,
-                        call_entry: Some(entry.clone()),
-                        result_entry: None,
-                    });
                 } else {
-                    // Standalone tool result (orphaned — shouldn't happen often)
-                    items.push(DisplayItem::ToolUse {
-                        key: unique_key,
-                        tool_name,
-                        call_entry: None,
-                        result_entry: Some(entry.clone()),
-                    });
+                    // Standalone Tool entry without preceding Assistant call
+                    // (orphaned — shouldn't happen often). Could itself carry
+                    // multiple `tool_response` parts; emit one row per.
+                    let responses = iter_tool_responses(&entry.content);
+                    if responses.is_empty() {
+                        let tool_name = extract_tool_name(&entry.content);
+                        let call_id = extract_call_id(&entry.content)
+                            .unwrap_or_else(|| format!("ts{ts_i64}-{i}"));
+                        items.push(DisplayItem::ToolUse {
+                            key: format!("tool-{call_id}-{ts_i64}"),
+                            tool_name,
+                            call_entry: None,
+                            result_entry: Some(entry.clone()),
+                        });
+                    } else {
+                        for (idx, resp_part) in responses.iter().enumerate() {
+                            let resp_part = *resp_part;
+                            let call_id = resp_part
+                                .get("call_id")
+                                .and_then(|c| c.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("ts{ts_i64}-{i}-{idx}"));
+                            let tool_name = call_id
+                                .rsplit_once(':')
+                                .map(|(name, _)| name.to_string())
+                                .unwrap_or_else(|| "tool".to_string());
+                            let mut result_entry = entry.clone();
+                            result_entry.content = wrap_single_part("ToolResponse", resp_part);
+                            items.push(DisplayItem::ToolUse {
+                                key: format!("tool-{call_id}-{ts_i64}"),
+                                tool_name,
+                                call_entry: None,
+                                result_entry: Some(result_entry),
+                            });
+                        }
+                    }
                 }
             }
             MessageKind::User => {
@@ -384,6 +482,102 @@ fn build_display_items_raw(
         i += 1;
     }
     items
+}
+
+/// Collapse runs of N≥2 consecutive `ToolUse` items with the same `tool_name`
+/// into a single `ToolUseBatch`. A still-streaming tail (last item with no
+/// `result_entry`) is excluded from the batch and rendered as its own row so
+/// the user sees the live indicator. Singletons and runs that shrink below 2
+/// after excluding the tail pass through unchanged.
+fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
+    let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        let DisplayItem::ToolUse { tool_name: run_name, .. } = &items[i] else {
+            out.push(items[i].clone());
+            i += 1;
+            continue;
+        };
+
+        // Scan forward for matching consecutive ToolUse entries.
+        let run_name = run_name.clone();
+        let mut run_end = i;
+        while run_end + 1 < items.len() {
+            match &items[run_end + 1] {
+                DisplayItem::ToolUse { tool_name, .. } if *tool_name == run_name => {
+                    run_end += 1;
+                }
+                _ => break,
+            }
+        }
+
+        // Exclude trailing in-flight tool from the batch — keep its own row
+        // so the live "..." indicator stays visible.
+        let last_streaming = matches!(
+            &items[run_end],
+            DisplayItem::ToolUse { result_entry: None, .. }
+        );
+        let batch_end = if last_streaming && run_end > i {
+            run_end - 1
+        } else if last_streaming {
+            // Single in-flight item — no batch possible.
+            out.push(items[i].clone());
+            i += 1;
+            continue;
+        } else {
+            run_end
+        };
+
+        let batch_len = batch_end - i + 1;
+        if batch_len < 2 {
+            // After excluding the streaming tail, only the singleton remains.
+            out.extend(items[i..=run_end].iter().cloned());
+            i = run_end + 1;
+            continue;
+        }
+
+        let mut batch_items: Vec<ToolBatchItem> = Vec::with_capacity(batch_len);
+        for it in &items[i..=batch_end] {
+            if let DisplayItem::ToolUse {
+                key,
+                call_entry,
+                result_entry,
+                ..
+            } = it
+            {
+                batch_items.push(ToolBatchItem {
+                    key: key.clone(),
+                    call_entry: call_entry.clone(),
+                    result_entry: result_entry.clone(),
+                });
+            }
+        }
+
+        let first_ts = batch_items
+            .first()
+            .and_then(|x| x.call_entry.as_ref().or(x.result_entry.as_ref()))
+            .map(|e| e.created_at as i64)
+            .unwrap_or(0);
+        let last_ts = batch_items
+            .last()
+            .and_then(|x| x.result_entry.as_ref().or(x.call_entry.as_ref()))
+            .map(|e| e.created_at as i64)
+            .unwrap_or(0);
+        let batch_key = format!("batch-{run_name}-{first_ts}-{last_ts}");
+
+        out.push(DisplayItem::ToolUseBatch {
+            key: batch_key,
+            tool_name: run_name,
+            items: batch_items,
+        });
+
+        if last_streaming {
+            out.push(items[run_end].clone());
+        }
+
+        i = run_end + 1;
+    }
+    out
 }
 
 #[component]
@@ -787,18 +981,18 @@ pub fn HistoryView(agent_id: String) -> Element {
                 HistoryItemRow {
                     key: "{item_key}",
                     item: item.clone(),
+                    item_key: item_key.clone(),
                     agent_title: agent_title.clone(),
-                    is_expanded: expanded_snapshot.contains(item_key),
+                    expanded_keys: expanded_snapshot.clone(),
                     tick: t,
-                    on_toggle: {
-                        let key = item_key.clone();
+                    on_toggle_key: {
                         let mut set = expanded_set;
-                        move |_| {
+                        move |key: String| {
                             let mut s = set.write();
                             if s.contains(&key) {
                                 s.remove(&key);
                             } else {
-                                s.insert(key.clone());
+                                s.insert(key);
                             }
                         }
                     },
@@ -921,12 +1115,15 @@ fn scroll_to_bottom(id: &str) {
 #[component]
 fn HistoryItemRow(
     item: DisplayItem,
+    item_key: String,
     agent_title: String,
-    is_expanded: bool,
+    expanded_keys: std::collections::HashSet<String>,
     tick: u64,
-    on_toggle: EventHandler<()>,
+    on_toggle_key: EventHandler<String>,
 ) -> Element {
     let entry_dom_id = format!("history-entry-{}", item.timestamp_id());
+    let is_expanded = expanded_keys.contains(&item_key);
+    let self_key = item_key.clone();
     rsx! {
         div {
             id: "{entry_dom_id}",
@@ -953,7 +1150,23 @@ fn HistoryItemRow(
                         call_content: call_entry.as_ref().map(|e| e.content.clone()),
                         result_content: result_entry.as_ref().map(|e| e.content.clone()),
                         expanded: is_expanded,
-                        on_toggle: move |_| on_toggle.call(()),
+                        on_toggle: {
+                            let k = self_key.clone();
+                            move |_| on_toggle_key.call(k.clone())
+                        },
+                    }
+                },
+                DisplayItem::ToolUseBatch { tool_name, items, .. } => rsx! {
+                    ToolUseBatchRow {
+                        tool_name: tool_name.clone(),
+                        items: items.clone(),
+                        batch_expanded: is_expanded,
+                        child_expanded: expanded_keys.clone(),
+                        on_toggle_self: {
+                            let k = self_key.clone();
+                            move |_| on_toggle_key.call(k.clone())
+                        },
+                        on_toggle_child: on_toggle_key,
                     }
                 },
                 DisplayItem::SystemMsg(entry) => rsx! {
@@ -965,7 +1178,10 @@ fn HistoryItemRow(
                         agent_name: agent_name.clone(),
                         expanded: is_expanded,
                         tick,
-                        on_toggle: move |_| on_toggle.call(()),
+                        on_toggle: {
+                            let k = self_key.clone();
+                            move |_| on_toggle_key.call(k.clone())
+                        },
                     }
                 },
             }
@@ -1111,6 +1327,106 @@ fn ToolUseRow(
     }
 }
 
+/// Group of N≥2 same-named tool calls. Collapsed by default into a single
+/// `▶ Bash ×5 calls` header — click to expand into the tight stacked list
+/// of child rows, each itself click-to-expand for args + result detail.
+/// Two-level toggle: header collapses/expands the whole list; child rows
+/// collapse/expand individual call detail. Both states piggyback on the
+/// shared `expanded_set` from `HistoryView`.
+#[component]
+fn ToolUseBatchRow(
+    tool_name: String,
+    items: Vec<ToolBatchItem>,
+    batch_expanded: bool,
+    child_expanded: std::collections::HashSet<String>,
+    on_toggle_self: EventHandler<()>,
+    on_toggle_child: EventHandler<String>,
+) -> Element {
+    let count = items.len();
+    let arrow = if batch_expanded { "\u{25BC}" } else { "\u{25B6}" };
+    rsx! {
+        div {
+            class: "flex flex-col gap-0.5 border-l-2 border-amber-800/40 pl-2 my-1",
+            div {
+                class: "text-[11px] text-amber-300 font-semibold flex items-center gap-1.5 cursor-pointer hover:bg-amber-900/10 rounded px-1 py-0.5 transition-colors",
+                onclick: move |_| on_toggle_self.call(()),
+                span { class: "text-amber-400/60", "{arrow}" }
+                span { class: "font-mono", "{tool_name}" }
+                span { class: "text-amber-400/70 text-[10px] uppercase tracking-wider", "\u{00d7}{count} calls" }
+            }
+            if batch_expanded {
+                for item in items.iter() {
+                    ToolBatchChildRow {
+                        key: "{item.key}",
+                        tool_name: tool_name.clone(),
+                        call_content: item.call_entry.as_ref().map(|e| e.content.clone()),
+                        result_content: item.result_entry.as_ref().map(|e| e.content.clone()),
+                        expanded: child_expanded.contains(&item.key),
+                        on_toggle: {
+                            let k = item.key.clone();
+                            move |_| on_toggle_child.call(k.clone())
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One-line compact tool row for use inside `ToolUseBatchRow`. Tighter than
+/// `ToolUseRow` (no pill background, smaller padding) so a run of N tools
+/// stacks without dominating the chat. Click to expand the args + result
+/// detail inline.
+#[component]
+fn ToolBatchChildRow(
+    tool_name: String,
+    call_content: Option<Value>,
+    result_content: Option<Value>,
+    expanded: bool,
+    on_toggle: EventHandler<()>,
+) -> Element {
+    let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" };
+    let result_preview = result_content.as_ref().map(|c| {
+        truncate_text(&extract_tool_result_text(c), 80).to_string()
+    });
+    rsx! {
+        div {
+            class: "text-[11px] text-amber-300/70 cursor-pointer hover:bg-amber-900/10 rounded px-1 py-0.5 transition-colors",
+            onclick: move |_| on_toggle.call(()),
+            div {
+                class: "flex items-center gap-1.5",
+                span { class: "text-amber-400/50", "{arrow}" }
+                span { class: "font-mono text-amber-300/90", "{tool_name}" }
+                if let Some(ref preview) = result_preview {
+                    if !expanded {
+                        span { class: "text-gray-500 truncate", "{preview}" }
+                    }
+                }
+            }
+            if expanded {
+                div {
+                    class: "mt-1 ml-3 text-gray-400 text-[10px]",
+                    if let Some(ref cc) = call_content {
+                        div {
+                            class: "mb-1",
+                            {render_tool_call_args(cc)}
+                        }
+                    }
+                    if let Some(ref rc) = result_content {
+                        div {
+                            span { class: "text-amber-400/60 font-mono text-[9px]", "result" }
+                            pre {
+                                class: "mt-0.5 whitespace-pre-wrap break-words max-h-32 overflow-y-auto text-gray-400",
+                                {extract_tool_result_text(rc)}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn SystemDivider(entry: HistoryEntry) -> Element {
     // Strip the "[SYSTEM NOTICE]" prefix if present — we're already labeling this
@@ -1207,6 +1523,80 @@ fn get_tool_response(value: &Value) -> Option<&Value> {
         }),
         _ => None,
     }
+}
+
+/// All `ToolCall` parts, in order. One Assistant entry can carry multiple
+/// when the LLM does parallel tool calls (Claude Sonnet/Opus 4+ routinely);
+/// `get_tool_call` returns only the first via `find_map`, which silently
+/// drops the rest. `build_display_items_raw` uses this to emit one row per
+/// call.
+fn iter_tool_calls(value: &Value) -> Vec<&Value> {
+    match value {
+        Value::Object(map) => map
+            .get("ToolCall")
+            .or(map.get("tool_call"))
+            .map(|v| vec![v])
+            .unwrap_or_default(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                item.as_object()
+                    .and_then(|m| m.get("ToolCall").or(m.get("tool_call")))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn iter_tool_responses(value: &Value) -> Vec<&Value> {
+    match value {
+        Value::Object(map) => map
+            .get("ToolResponse")
+            .or(map.get("tool_response"))
+            .map(|v| vec![v])
+            .unwrap_or_default(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                item.as_object()
+                    .and_then(|m| m.get("ToolResponse").or(m.get("tool_response")))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Build a synthetic single-part content array wrapping one `ToolCall` or
+/// `ToolResponse` part, so existing renderers (which already handle Array
+/// content via `get_tool_call` / `get_tool_response`) Just Work after a
+/// parallel-call entry has been split into per-call display items.
+fn wrap_single_part(key: &str, part: &Value) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(key.to_string(), part.clone());
+    Value::Array(vec![Value::Object(m)])
+}
+
+/// Tool name from a single `tool_call` or `tool_response` part (not a full
+/// content value). Mirrors `extract_tool_name`'s field-fallback chain but
+/// without the wrapping unwrap.
+fn tool_name_from_part(part: &Value) -> String {
+    let direct = part
+        .get("fn_name")
+        .or(part.get("name"))
+        .or(part.get("function"))
+        .or(part.get("function_name"))
+        .or(part.get("tool_name"))
+        .and_then(|n| n.as_str());
+    if let Some(n) = direct {
+        return n.to_string();
+    }
+    if let Some(call_id) = part.get("call_id").and_then(|c| c.as_str()) {
+        if let Some((name, _)) = call_id.rsplit_once(':') {
+            return name.to_string();
+        }
+        return call_id.to_string();
+    }
+    "tool".to_string()
 }
 
 fn should_render_markdown(role: &str) -> bool {
