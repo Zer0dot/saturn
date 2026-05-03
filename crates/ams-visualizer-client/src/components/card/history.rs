@@ -749,6 +749,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let agent_title = agent_node.map(|n| n.title.clone()).unwrap_or_default();
     let agent_executing = agent_node
         .is_some_and(|n| matches!(n.status, crate::models::AgentStatus::Executing));
+    let agent_compacting = agent_node.is_some_and(|n| n.compacting);
 
     // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
     let display_items = build_display_items(&entry_list, &graph_read, &sender_info);
@@ -834,9 +835,19 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Executing indicator — shown when agent is processing but hasn't
-            // started streaming yet. Vanishes once StreamingPreview takes over.
-            if agent_executing && stream_text.is_none() {
+            // Activity indicator. Compacting takes priority over generic
+            // executing (and generic executing hides while StreamingPreview
+            // is taking over). Amber matches the compaction ring on the node.
+            if agent_compacting {
+                div {
+                    class: "flex justify-start",
+                    div {
+                        class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
+                        span { class: "text-amber-400 animate-pulse", "●" }
+                        "Compacting conversation…"
+                    }
+                }
+            } else if agent_executing && stream_text.is_none() {
                 div {
                     class: "flex justify-start",
                     div {

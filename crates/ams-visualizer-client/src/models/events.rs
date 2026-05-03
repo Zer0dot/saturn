@@ -93,12 +93,15 @@ pub enum SseEvent {
         workstream: String,
     },
 
-    #[serde(rename = "agent_compaction_started")]
+    // AMS sends `"type": "compaction_started"` / `"compaction_completed"` —
+    // the only events that don't carry the `agent_` prefix per docs/api/sse.md.
+    // Easy to mistakenly normalize them here; don't.
+    #[serde(rename = "compaction_started")]
     AgentCompactionStarted {
         agent_id: String,
     },
 
-    #[serde(rename = "agent_compaction_completed")]
+    #[serde(rename = "compaction_completed")]
     AgentCompactionCompleted {
         agent_id: String,
     },

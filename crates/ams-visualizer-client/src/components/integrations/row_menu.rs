@@ -21,9 +21,13 @@ pub fn RowKebabMenu(
     let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
 
+    // The signal read MUST happen inside the effect closure — that's what
+    // subscribes the effect to `open` changes. Reading outside subscribes
+    // the component but Dioxus 0.7's effect won't re-run unless its closure
+    // body reads a signal.
     let listeners_for_effect = listeners.clone();
-    let is_open = open();
     use_effect(move || {
+        let is_open = open();
         if is_open {
             if let Some(window) = web_sys::window() {
                 let target: web_sys::EventTarget = window.into();

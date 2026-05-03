@@ -14,16 +14,20 @@ use crate::models::LightboxState;
 #[component]
 pub fn Lightbox() -> Element {
     let mut lightbox = use_context::<Signal<LightboxState>>();
-    let url_opt = lightbox.read().url.clone();
 
     // Window-level Esc listener, registered while the lightbox is open. RAII
     // handle persists across renders via `use_hook` and is cleared when the
     // url goes back to None.
+    //
+    // The signal read MUST happen inside the effect closure — that's what
+    // subscribes the effect to `lightbox` changes. Reading outside subscribes
+    // the component but Dioxus 0.7's effect won't re-run unless its closure
+    // body reads a signal.
     let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
     let listeners_for_effect = listeners.clone();
-    let is_open = url_opt.is_some();
     use_effect(move || {
+        let is_open = lightbox.read().url.is_some();
         if is_open {
             if let Some(window) = web_sys::window() {
                 let target: web_sys::EventTarget = window.into();
@@ -41,7 +45,7 @@ pub fn Lightbox() -> Element {
         }
     });
 
-    let Some(url) = url_opt else {
+    let Some(url) = lightbox.read().url.clone() else {
         return rsx! {};
     };
 

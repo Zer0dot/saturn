@@ -17,11 +17,16 @@ pub fn QuestionsPanel() -> Element {
     // Window-level mousedown listener while open. Closes on outside click;
     // panel root + toolbar badge each stop_propagation so inside-clicks and
     // the toolbar toggle don't trip it.
+    //
+    // The signal read MUST happen inside the effect closure — that's what
+    // subscribes the effect to `ui` changes. Reading outside subscribes the
+    // component (so it re-renders) but Dioxus 0.7's effect won't re-run
+    // unless its closure body reads a signal.
     let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
     let listeners_for_effect = listeners.clone();
-    let is_open = ui.read().questions_panel_open;
     use_effect(move || {
+        let is_open = ui.read().questions_panel_open;
         if is_open {
             if let Some(window) = web_sys::window() {
                 let target: web_sys::EventTarget = window.into();
@@ -35,7 +40,7 @@ pub fn QuestionsPanel() -> Element {
         }
     });
 
-    if !is_open {
+    if !ui.read().questions_panel_open {
         return rsx! {};
     }
 
