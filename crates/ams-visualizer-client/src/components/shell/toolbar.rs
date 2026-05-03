@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use crate::models::{AskUserState, CurrentUserState, GithubAuthState, GraphState, UiState, WorkstreamState};
 use super::settings_modal::{GithubLogo, SettingsModal};
+use super::QUESTIONS_PANEL_ANCHOR_ID;
 
 #[component]
 pub fn Toolbar() -> Element {
@@ -94,9 +95,14 @@ pub fn Toolbar() -> Element {
                     };
                     rsx! {
                         button {
+                            // The id matches `QUESTIONS_PANEL_OUTSIDE_SELECTOR` in
+                            // `shell/mod.rs`, so a click on this badge while the
+                            // panel is open bypasses the window-level close
+                            // listener and lets the toggle below run cleanly
+                            // (no close-then-reopen race).
+                            id: QUESTIONS_PANEL_ANCHOR_ID,
                             class: "{btn_class}",
                             title: "Pending questions",
-                            onmousedown: move |evt| evt.stop_propagation(),
                             onclick: move |_| {
                                 let current = ui.read().questions_panel_open;
                                 ui.write().questions_panel_open = !current;

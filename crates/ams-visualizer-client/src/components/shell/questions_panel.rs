@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
 
+use crate::components::shell::{QUESTIONS_PANEL_OUTSIDE_SELECTOR, QUESTIONS_PANEL_ROOT_ID};
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
 use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
@@ -14,9 +16,16 @@ pub fn QuestionsPanel() -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
     let mut ui = use_context::<Signal<UiState>>();
 
-    // Window-level mousedown listener while open. Closes on outside click;
-    // panel root + toolbar badge each stop_propagation so inside-clicks and
-    // the toolbar toggle don't trip it.
+    // Window-level mousedown listener while open. Closes on outside click.
+    //
+    // We can't rely on `evt.stop_propagation()` inside the panel/badge to
+    // shield this listener: Dioxus 0.7's `stop_propagation` only stops the
+    // *synthetic* event from bubbling through the vdom — it does NOT call
+    // `stopPropagation()` on the native browser event (see
+    // dioxus-web/src/dom.rs, which only forwards `prevent_default`). So the
+    // native mousedown reaches `window` regardless. Instead we check the
+    // event target with `Element.closest()` — clicks inside the panel or
+    // the toolbar badge are ignored; everything else closes.
     //
     // The signal read MUST happen inside the effect closure — that's what
     // subscribes the effect to `ui` changes. Reading outside subscribes the
@@ -30,10 +39,26 @@ pub fn QuestionsPanel() -> Element {
         if is_open {
             if let Some(window) = web_sys::window() {
                 let target: web_sys::EventTarget = window.into();
-                let handle = add_listener(&target, "mousedown", move |_| {
+                let mousedown_handle = add_listener(&target, "mousedown", move |evt| {
+                    let Some(t) = evt.target() else { return };
+                    let Ok(elem) = t.dyn_into::<web_sys::Element>() else { return };
+                    if matches!(elem.closest(QUESTIONS_PANEL_OUTSIDE_SELECTOR), Ok(Some(_))) {
+                        return;
+                    }
                     ui.write().questions_panel_open = false;
                 });
-                listeners_for_effect.borrow_mut().push(handle);
+                // Esc closes regardless of focus — even if the user is
+                // typing in the reply textarea inside the panel. Standard
+                // popover UX. Mirrors `Lightbox` (`components/lightbox.rs`).
+                let keydown_handle = add_listener(&target, "keydown", move |evt| {
+                    let Ok(kev) = evt.dyn_into::<web_sys::KeyboardEvent>() else { return };
+                    if kev.key() == "Escape" {
+                        ui.write().questions_panel_open = false;
+                    }
+                });
+                let mut listeners = listeners_for_effect.borrow_mut();
+                listeners.push(mousedown_handle);
+                listeners.push(keydown_handle);
             }
         } else {
             listeners_for_effect.borrow_mut().clear();
@@ -48,9 +73,9 @@ pub fn QuestionsPanel() -> Element {
 
     rsx! {
         div {
+            id: QUESTIONS_PANEL_ROOT_ID,
             class: "fixed top-12 right-4 z-50 bg-gray-900/95 border border-purple-600/40 rounded-lg shadow-2xl backdrop-blur-sm",
             style: "width: 380px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 5rem);",
-            onmousedown: move |evt| evt.stop_propagation(),
 
             // Header
             div {

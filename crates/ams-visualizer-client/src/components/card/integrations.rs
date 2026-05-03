@@ -12,6 +12,7 @@
 use dioxus::prelude::*;
 
 use crate::components::integrations::http_form::HttpFormModal;
+use crate::components::integrations::mcp_form::McpDetailModal;
 use crate::components::integrations::row_menu::RowKebabMenu;
 use crate::components::integrations::schedule_form::ScheduleDetailModal;
 use crate::helpers::color::user_color;
@@ -36,9 +37,10 @@ pub fn IntegrationsView(agent_id: String) -> Element {
 
     // Modal state — kind-routed.
     // `http_modal`: `Some(None)` for Add, `Some(Some(detail))` for Edit.
-    // `schedule_modal`: `Some(detail)` for the read-only details modal.
+    // `schedule_modal` / `mcp_modal`: `Some(detail)` for read-only details.
     let mut http_modal = use_signal(|| Option::<Option<Integration>>::None);
     let mut schedule_modal = use_signal(|| Option::<Integration>::None);
+    let mut mcp_modal = use_signal(|| Option::<Integration>::None);
 
     // Reset on agent change.
     if *current_agent.read() != agent_id {
@@ -47,6 +49,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         error.set(None);
         http_modal.set(None);
         schedule_modal.set(None);
+        mcp_modal.set(None);
         last_invalidation.set(
             integrations
                 .read()
@@ -72,10 +75,11 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         }
     });
 
-    // Fetch (re-runs whenever loaded() flips back to false). Schedule
-    // rows render config-side fields (cron, message, fire times) that the
-    // list endpoint omits, so kick off detail fetches in parallel after
-    // the list lands.
+    // Fetch (re-runs whenever loaded() flips back to false). Schedule and
+    // MCP rows render config-side fields (cron/message/fire times for
+    // schedules; available_tools/server_target/last_error for MCP) that
+    // the list endpoint omits, so kick off detail fetches in parallel
+    // after the list lands.
     let _fetch = use_resource(move || {
         let id = current_agent.read().clone();
         async move {
@@ -84,15 +88,15 @@ pub fn IntegrationsView(agent_id: String) -> Element {
             }
             match api::fetch_integrations(&id).await {
                 Ok(list) => {
-                    let schedule_ids: Vec<String> = list
+                    let detail_ids: Vec<String> = list
                         .iter()
-                        .filter(|s| s.kind == IntegrationKind::Schedule)
+                        .filter(|s| matches!(s.kind, IntegrationKind::Schedule | IntegrationKind::Mcp))
                         .map(|s| s.id.clone())
                         .collect();
                     integrations.write().put_summaries(id.clone(), list);
                     loaded.set(true);
                     error.set(None);
-                    for int_id in schedule_ids {
+                    for int_id in detail_ids {
                         let aid = id.clone();
                         let mut integrations = integrations;
                         wasm_bindgen_futures::spawn_local(async move {
@@ -208,7 +212,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No HTTP integrations".to_string(),
                     show_add: true,
                     on_add: move |_| open_add(()),
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal),
                 }
                 IntegrationSection {
                     title: "MCP".to_string(),
@@ -217,7 +221,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No MCP integrations".to_string(),
                     show_add: false,
                     on_add: move |_| {},
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal),
                 }
                 IntegrationSection {
                     title: "Triggers".to_string(),
@@ -226,7 +230,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No schedules or webhooks".to_string(),
                     show_add: false,
                     on_add: move |_| {},
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal),
                 }
             }
 
@@ -246,20 +250,30 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     on_close: move |_| schedule_modal.set(None),
                 }
             }
+
+            // MCP details modal (read-only).
+            if let Some(detail) = mcp_modal.read().clone() {
+                McpDetailModal {
+                    integration: detail,
+                    on_close: move |_| mcp_modal.set(None),
+                }
+            }
         }
     }
 }
 
 /// Pick the right modal for an integration kind. HTTP opens the editable
-/// form; schedule opens the read-only detail view; MCP and webhook fall
-/// back to the HTTP form for now (no detail surface yet).
+/// form; schedule and MCP open read-only detail views; webhook falls
+/// back to the HTTP form for now (no dedicated detail surface yet).
 fn route_open_modal(
     detail: Integration,
     mut http_modal: Signal<Option<Option<Integration>>>,
     mut schedule_modal: Signal<Option<Integration>>,
+    mut mcp_modal: Signal<Option<Integration>>,
 ) {
     match detail.kind {
         IntegrationKind::Schedule => schedule_modal.set(Some(detail)),
+        IntegrationKind::Mcp => mcp_modal.set(Some(detail)),
         _ => http_modal.set(Some(Some(detail))),
     }
 }

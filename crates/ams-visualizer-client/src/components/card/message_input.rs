@@ -262,7 +262,11 @@ fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec<String>) {
 #[component]
 pub fn MessageInput(agent_id: String) -> Element {
     let mut input_text = use_signal(String::new);
-    let mut is_priority = use_signal(|| false);
+    // Default ON — user messages should interrupt the agent unless the user
+    // explicitly opts out via the toggle. Matches the Baymax-style "react
+    // now, don't queue" UX. AMS-side: routes through POST /agents/{id}/priority
+    // and signals the interrupt channel; non-priority sits in the inbox queue.
+    let mut is_priority = use_signal(|| true);
     let mut pending_files: Signal<Vec<PendingFile>> = use_signal(Vec::new);
     let mut next_file_id = use_signal(|| 0usize);
     let mut is_dragging = use_signal(|| false);
@@ -278,7 +282,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     if *aid.read() != agent_id {
         aid.set(agent_id.clone());
         input_text.set(String::new());
-        is_priority.set(false);
+        is_priority.set(true);
         revoke_all_object_urls(&pending_files.read());
         pending_files.set(Vec::new());
         next_file_id.set(0);
