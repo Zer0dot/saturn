@@ -107,8 +107,12 @@ pub struct McpIntegrationConfig {
 
 /// Recurring (`oneshot=false`) carries `cron` + `enabled`. One-shot
 /// (`oneshot=true`) carries `fire_at` and no `enabled` toggle (delete
-/// to cancel). `next_fire_at` / `last_fire_at` are envelope-side
-/// fields surfaced inside config for convenience.
+/// to cancel).
+///
+/// `next_fire_at` / `last_fire_at` live on the surrounding `Integration`
+/// envelope per `docs/api/models.md`, but observed AMS responses also
+/// surface them inside `config`. We accept either location with
+/// `#[serde(default)]` and prefer the envelope at the call site.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleConfig {
     #[serde(default)]
@@ -117,13 +121,14 @@ pub struct ScheduleConfig {
     pub cron: Option<String>,
     #[serde(default)]
     pub fire_at: Option<i64>,
+    #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub next_fire_at: Option<i64>,
     #[serde(default)]
     pub last_fire_at: Option<i64>,
-    #[serde(default)]
-    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +164,13 @@ pub struct Integration {
     pub created_by_agent: Option<String>,
     pub created_at: i64,
     pub config: IntegrationConfig,
+    /// Envelope-level for schedule integrations only; absent on others.
+    /// Per `docs/api/models.md` §ScheduleConfig — `next_fire_at`/`last_fire_at`
+    /// live on the `Integration` envelope, not inside `config`.
+    #[serde(default)]
+    pub next_fire_at: Option<i64>,
+    #[serde(default)]
+    pub last_fire_at: Option<i64>,
 }
 
 /// Summary form returned by the list endpoint (`GET /agents/{id}/integrations`).

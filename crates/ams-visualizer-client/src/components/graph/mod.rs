@@ -27,12 +27,6 @@ pub fn GraphLayer() -> Element {
     let _positions_read = positions.read();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
-    let pinned: std::collections::HashSet<String> = ui_read
-        .cards
-        .iter()
-        .filter(|(_, c)| c.pinned)
-        .map(|(id, _)| id.clone())
-        .collect();
     let creating = ui_read.creating_node;
     let camera = ui_read.camera.clone();
     drop(ui_read);
@@ -91,7 +85,7 @@ pub fn GraphLayer() -> Element {
                 status: node.status.clone(),
                 workstream: node.workstream.clone(),
                 inbox_count: node.inbox_count,
-                selected: selected.as_deref() == Some(node.id.as_str()) || pinned.contains(&node.id),
+                selected: selected.as_deref() == Some(node.id.as_str()),
                 compacting: node.compacting,
                 interrupted: node.interrupted,
             }

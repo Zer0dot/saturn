@@ -90,12 +90,6 @@ pub fn CardHeader(
                                             }
                                             drop(g);
                                             let mut ui_w = ui.write();
-                                            if let Some(card) = ui_w.cards.get_mut(&id) {
-                                                card.pinned = false;
-                                                card.position = None;
-                                                card.size = None;
-                                                card.z_index = 0;
-                                            }
                                             if ui_w.selected_node.as_deref() == Some(id.as_str()) {
                                                 ui_w.selected_node = None;
                                             }

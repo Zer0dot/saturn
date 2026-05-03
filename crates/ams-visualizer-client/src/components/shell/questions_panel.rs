@@ -1,5 +1,9 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 
+use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
 use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
 
@@ -8,9 +12,30 @@ use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
 #[component]
 pub fn QuestionsPanel() -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
-    let ui = use_context::<Signal<UiState>>();
+    let mut ui = use_context::<Signal<UiState>>();
 
-    if !ui.read().questions_panel_open {
+    // Window-level mousedown listener while open. Closes on outside click;
+    // panel root + toolbar badge each stop_propagation so inside-clicks and
+    // the toolbar toggle don't trip it.
+    let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
+        use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    let listeners_for_effect = listeners.clone();
+    let is_open = ui.read().questions_panel_open;
+    use_effect(move || {
+        if is_open {
+            if let Some(window) = web_sys::window() {
+                let target: web_sys::EventTarget = window.into();
+                let handle = add_listener(&target, "mousedown", move |_| {
+                    ui.write().questions_panel_open = false;
+                });
+                listeners_for_effect.borrow_mut().push(handle);
+            }
+        } else {
+            listeners_for_effect.borrow_mut().clear();
+        }
+    });
+
+    if !is_open {
         return rsx! {};
     }
 
@@ -20,6 +45,7 @@ pub fn QuestionsPanel() -> Element {
         div {
             class: "fixed top-12 right-4 z-50 bg-gray-900/95 border border-purple-600/40 rounded-lg shadow-2xl backdrop-blur-sm",
             style: "width: 380px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 5rem);",
+            onmousedown: move |evt| evt.stop_propagation(),
 
             // Header
             div {
@@ -135,6 +161,18 @@ fn QuestionCard(
                     "{agent_title}"
                 }
                 span { class: "text-gray-500 text-[10px]", "asks" }
+                if can_answer {
+                    button {
+                        class: "ml-auto text-gray-500 hover:text-gray-200 text-sm leading-none px-1 disabled:opacity-50 disabled:cursor-not-allowed",
+                        title: "Dismiss (sends \"User declined to answer.\")",
+                        disabled: sending(),
+                        onclick: {
+                            let mut send = send_answer.clone();
+                            move |_| send("User declined to answer.".into())
+                        },
+                        "\u{00D7}"
+                    }
+                }
             }
 
             // Question body

@@ -12,6 +12,12 @@ pub struct User {
     pub id: String,
     pub display_name: String,
     pub created_at: i64,
+    /// IANA timezone name (e.g. `"America/New_York"`), surfaced by AMS via
+    /// `/me` and `/login`. Read by the `get_timezone` agent tool when
+    /// resolving local-time scheduling requests. `None` until the visualizer
+    /// detects + sends the browser zone.
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 /// Tracks the currently authenticated session, surfaced via context.

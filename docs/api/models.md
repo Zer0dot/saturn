@@ -81,6 +81,7 @@ All error responses use this shape:
 {
   "id": "string (UUID)",
   "display_name": "string",
+  "timezone": "string | null",
   "created_at": "i64"
 }
 ```
@@ -88,6 +89,7 @@ All error responses use this shape:
 A human participant on the canvas. Identity is persistent across AMS restarts and agent-visible (used as message senders, `ask_user` targets, etc.).
 
 - `display_name`: unique within the AMS instance, ≤ 64 characters
+- `timezone`: IANA zone name (e.g. `"America/New_York"`) or `null` if the user hasn't set one. Set via `POST /login` body or `PUT /me/timezone`. Read by the `get_timezone` agent tool to convert local-time scheduling requests ("9am") into UTC cron expressions. When `null`, agents calling `get_timezone` get null time/offset fields back and are expected to `ask_user` for clarification.
 - **No color field.** Colors are visualizer-side state; the visualizer hashes `id` (or `display_name`) deterministically to assign one.
 
 ## Agent

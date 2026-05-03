@@ -15,11 +15,11 @@ use crate::components::integrations::http_form::HttpFormModal;
 use crate::components::integrations::row_menu::RowKebabMenu;
 use crate::components::integrations::schedule_form::ScheduleDetailModal;
 use crate::helpers::color::user_color;
-use crate::helpers::cron::human_readable_cron;
-use crate::helpers::format::{relative_future, relative_time};
+use crate::helpers::format::relative_time;
 use crate::helpers::hooks::use_tick;
+use crate::helpers::schedule::human_readable_schedule;
 use crate::models::{
-    GraphState, Integration, IntegrationConfig, IntegrationKind, IntegrationScope,
+    GraphState, Integration, IntegrationKind, IntegrationScope,
     IntegrationSummary, IntegrationsState, ToastKind, ToastState, UsersState,
 };
 use crate::net::api;
@@ -96,8 +96,19 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                         let aid = id.clone();
                         let mut integrations = integrations;
                         wasm_bindgen_futures::spawn_local(async move {
-                            if let Ok(d) = api::fetch_integration_detail(&aid, &int_id).await {
-                                integrations.write().put_detail(d);
+                            match api::fetch_integration_detail(&aid, &int_id).await {
+                                Ok(d) => {
+                                    integrations.write().put_detail(d);
+                                }
+                                Err(e) => {
+                                    // Silent failures here cause "loading schedule…" to stick.
+                                    // Surface so wire-shape drift is observable next time.
+                                    web_sys::console::warn_1(
+                                        &format!(
+                                            "[integrations] fetch_integration_detail({int_id}) failed: {e}"
+                                        ).into(),
+                                    );
+                                }
                             }
                         });
                     }
@@ -462,9 +473,9 @@ fn IntegrationRow(
     }
 }
 
-/// Per-kind row body. Schedules pull cron + fire times from the cached
-/// detail in `IntegrationsState`; HTTP/MCP/Webhook keep the simpler
-/// status-pill row.
+/// Per-kind row body. Schedules pull the friendly headline + message
+/// preview from the cached `Integration` detail in `IntegrationsState`;
+/// HTTP/MCP/Webhook keep the simpler status-pill row.
 fn row_body(
     summary: &IntegrationSummary,
     status_pill: Element,
@@ -472,15 +483,8 @@ fn row_body(
 ) -> Element {
     if summary.kind == IntegrationKind::Schedule {
         let integrations = use_context::<Signal<IntegrationsState>>();
-        let cfg = integrations
-            .read()
-            .details
-            .get(&summary.id)
-            .and_then(|d| match &d.config {
-                IntegrationConfig::Schedule(c) => Some(c.clone()),
-                _ => None,
-            });
-        return render_schedule_body(cfg);
+        let detail = integrations.read().details.get(&summary.id).cloned();
+        return render_schedule_body(detail);
     }
     rsx! {
         div {
@@ -493,41 +497,23 @@ fn row_body(
     }
 }
 
-fn render_schedule_body(cfg: Option<crate::models::ScheduleConfig>) -> Element {
-    let Some(cfg) = cfg else {
+fn render_schedule_body(detail: Option<Integration>) -> Element {
+    let Some(integration) = detail else {
         return rsx! {
             div { class: "text-[10px] text-gray-500 italic", "loading schedule…" }
         };
     };
-
-    let is_oneshot = cfg.oneshot;
-    let primary = if is_oneshot {
-        cfg.fire_at
-            .map(|fa| format!("Once at {}", crate::helpers::format::format_local_datetime(fa as f64)))
-            .unwrap_or_else(|| "One-shot".to_string())
-    } else {
-        let cron = cfg.cron.clone().unwrap_or_default();
-        human_readable_cron(&cron).unwrap_or_else(|| format!("Cron: {cron}"))
+    let crate::models::IntegrationConfig::Schedule(ref cfg) = integration.config else {
+        return rsx! {};
     };
 
-    let countdown = cfg
-        .next_fire_at
-        .map(|fa| relative_future(fa as f64));
-    let disabled_chip = !is_oneshot && cfg.enabled == Some(false);
+    let primary = human_readable_schedule(&integration);
     let message_preview = crate::helpers::format::truncate_text(&cfg.message, 60);
 
     rsx! {
         div {
-            class: "flex items-center gap-2 text-[10px] text-gray-300",
-            span { class: "text-gray-100", "{primary}" }
-            if let Some(c) = countdown {
-                span { class: "text-gray-500", "·" }
-                span { class: "text-gray-400", "{c}" }
-            }
-            if disabled_chip {
-                span { class: "text-gray-500", "·" }
-                span { class: "text-gray-500 italic", "paused" }
-            }
+            class: "text-[10px] text-gray-100",
+            "{primary}"
         }
         if !cfg.message.is_empty() {
             div {

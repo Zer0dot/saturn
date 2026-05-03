@@ -761,7 +761,18 @@ pub fn HistoryView(agent_id: String) -> Element {
     let more_loading_display = if loading() && initial_loaded() { "" } else { "display: none;" };
     let empty_display = if entry_list.is_empty() && !loading() { "" } else { "display: none;" };
 
+    // Reactivity-bound read (drives the conditional render below).
+    let show_jump = !is_at_bottom();
+    let scroll_id_jump = scroll_id.clone();
+    let on_jump_click = move |_| {
+        scroll_to_bottom(&scroll_id_jump);
+        is_at_bottom.set(true);
+    };
+
     rsx! {
+        div {
+            class: "relative h-full",
+
         div {
             id: "{scroll_id}",
             class: "h-full overflow-y-auto p-3 flex flex-col gap-1",
@@ -841,6 +852,19 @@ pub fn HistoryView(agent_id: String) -> Element {
                     StreamingPreview { text: text.clone() }
                 }
             }
+        }
+
+        // Jump-to-latest pill, centered above the bottom of the chat. Visible
+        // only when the user has scrolled up past the at-bottom threshold.
+        if show_jump {
+            button {
+                class: "absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 bg-gray-800/95 hover:bg-gray-700 border border-gray-700 rounded-full shadow-lg text-[11px] text-gray-200 flex items-center gap-1.5 backdrop-blur z-10",
+                onclick: on_jump_click,
+                span { class: "text-blue-300", "\u{2193}" }
+                "Jump to latest"
+            }
+        }
+
         }
     }
 }

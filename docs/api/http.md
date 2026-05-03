@@ -12,6 +12,7 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 | POST | /logout | End the current session |
 | GET | /me | Return the currently logged-in user |
 | GET | /users | List all users that have ever logged in |
+| PUT | /me/timezone | Set or clear the current user's IANA timezone |
 
 ### POST /login
 
@@ -19,16 +20,21 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 
 **Request:**
 ```json
-{ "display_name": "alice" }
+{
+  "display_name": "alice",
+  "timezone": "America/New_York"
+}
 ```
 
 - `display_name` is trimmed before validation
 - Must be non-empty after trim and ≤ 64 characters
 - Display names are unique per AMS instance — repeated logins with the same name return the same `User`
+- `timezone` is **optional** — IANA zone name (e.g. `"America/New_York"`, `"Europe/Berlin"`, `"Asia/Tokyo"`). When supplied on first login, persists on the user row so agents can look it up via the `get_timezone` tool. Validated against the `chrono-tz` IANA database; bogus values return `400 invalid_timezone`. Sending it on a repeat login also updates the stored value (a logged-in user moving across zones).
+  - **Visualizer integration:** read from `Intl.DateTimeFormat().resolvedOptions().timeZone` and include in the body. If the user is already logged in (cookie present), prefer `PUT /me/timezone` over re-logging.
 
-**Response:** `User` (200), with `Set-Cookie: ams_session=...; HttpOnly; SameSite=Lax; Path=/`
+**Response:** `User` (200), with `Set-Cookie: ams_session=...; HttpOnly; SameSite=Lax; Path=/`. The `User` body includes the `timezone` field (null if unset).
 
-**Status:** 200, 400 (`invalid_display_name`), 500
+**Status:** 200, 400 (`invalid_display_name`, `invalid_timezone`), 500
 
 ---
 
@@ -46,9 +52,27 @@ Clears the session cookie. Requires a valid session.
 
 Returns the currently authenticated user.
 
-**Response:** `User` (200)
+**Response:** `User` (200) — includes the `timezone` field (null if unset).
 
 **Status:** 200, 401 (`unauthorized`)
+
+---
+
+### PUT /me/timezone
+
+Set, change, or clear the current user's IANA timezone. The `get_timezone` agent tool reads from this — agents converting "9am" / "Monday morning" / "in two hours" requests into UTC cron expressions look it up here.
+
+**Request:**
+```json
+{ "timezone": "America/New_York" }
+```
+
+- `timezone`: IANA zone name (e.g. `"America/New_York"`). Validated against the `chrono-tz` database; bogus values return `400 invalid_timezone`.
+- To **clear** a previously-set timezone, pass `{ "timezone": null }` or `{ "timezone": "" }`.
+
+**Response:** `204 No Content` on success.
+
+**Status:** 204, 400 (`invalid_timezone`), 401 (`unauthorized`), 404 (`user_not_found` — only if the user was deleted between cookie issuance and this call), 500
 
 ---
 
@@ -787,7 +811,8 @@ The `/agents/{id}/integrations` family is the post-rename, kind-discriminated su
 
 - **`http`**: fully live (REST + agent tool `create_http_integration` from Stream 4a).
 - **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` from Stream 4b CRUD follow-on). REST POST still returns 422 — agent tool is the headline path.
-- **`mcp`** / **`webhook`**: shapes defined; runtimes ship in Streams 4c / 4d / 5.
+- **`webhook`**: live via the agent tool path (`create_inbound_webhook` from Stream 4c). The receiver lives at `POST /webhooks/{token}` (public, un-authenticated; URL token is the capability — see below). REST POST against `/agents/{id}/integrations` for `kind=webhook` still returns 422 — agent tool is the headline path.
+- **`mcp`**: shape defined; runtime ships in Stream 4d (depends on Stream 5 MCP client spike).
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -842,7 +867,7 @@ Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missin
 
 **Response:** 201 with the envelope. `credential_status` lives inside `envelope.config` for HTTP integrations (values: `"set" | "missing" | "n_a"`). Until Stream 4a wires credential persistence, every HTTP integration with `auth_kind != "none"` is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance.
 
-**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; REST POST returns `422 kind_not_yet_implemented`. For `schedule`, use the agent tool `create_schedule` instead — that path is live and supports both recurring (`cron`) and one-shot (`fire_at`) variants. For `mcp` / `webhook`, runtimes are not yet shipped.
+**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; REST POST returns `422 kind_not_yet_implemented`. For `schedule`, use the agent tool `create_schedule` (recurring or one-shot). For `webhook`, use the agent tool `create_inbound_webhook` (URL-as-capability). For `mcp`, runtime is not yet shipped (Stream 4d).
 
 If `auth_kind != "none"` and `credential_token` is supplied, the request is rejected with `501 credential_persistence_not_wired` until Stream 4a wires the credential persistence flow. Create the integration without a token (status will be `missing`) and set the credential via the forthcoming credential-set flow.
 
@@ -890,6 +915,57 @@ The `integration.test_failed` SSE event is emitted on any failure, but its `reas
 **Request body (optional):** `{ "payload": <json> }` — sent as the request body for non-GET methods.
 
 **Status:** 200 (success), 400 (`unsupported_kind` for non-HTTP, or `invalid_config`), 401, 404, 502 (any test-call failure), 500.
+
+---
+
+## Inbound webhooks (Stream 4c)
+
+Public, un-authenticated receiver mounted **outside `/api/v1`** because external senders (Stripe / Zapier / GitHub / forms) can't carry session cookies. Authentication is the URL token itself: `webhook_token` is 32 bytes of CSPRNG randomness embedded in the path. URL leak = revoke + regenerate.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /webhooks/{token} | Inbound webhook receiver. Translates the POST body into a System inbox message on every attached non-terminated agent. |
+
+### POST /webhooks/{token}
+
+**Auth:** the URL token is the secret. No session cookie or header signature required. The receiver is rate-unlimited (v1; per-token throttling is on the backlog).
+
+**Body:** any UTF-8-decodable bytes, capped at **64KB** (tighter than the `/api/v1` 1MB ceiling because anyone with a leaked URL can fire it). Bodies over 64KB are rejected with `413 Payload Too Large` by axum's body-limit layer.
+
+**Headers:** all request headers are forwarded into the agent's inbox payload **except**:
+
+- `Authorization`
+- `Cookie`
+- `X-AMS-Webhook-*` (reserved for AMS-internal signaling)
+
+The receiver does not honour any inbound `X-AMS-Webhook-Secret` / `X-Hub-Signature` style header in v1 — the URL token is the only auth.
+
+**Inbox payload shape (per attached agent):**
+
+```
+[trigger:webhook:<integration_id>]
+<context_prefix if set>
+Headers:
+  content-type: application/json
+  user-agent: stripe-test/1.0
+  ...
+Body:
+<UTF-8 lossy decode of request body, or "(empty)">
+```
+
+**Response:** **always `202 Accepted`** with `{"ok": true}` on the receiver path — including for unknown tokens, malformed kinds, terminated-only attached agents, etc. This is intentional: returning 404 on unknown tokens would let an attacker enumerate valid tokens via response-shape oracles. `5xx` responses indicate genuine internal failure (DB error, etc.) so the sender's built-in retry path delivers cleanly.
+
+**Delivery semantics:** **at-least-once.** Inserts to all attached agents' inboxes happen in a single DB transaction; on commit failure, the whole batch rolls back and the receiver returns 5xx, prompting the sender to retry. If your sender does not dedup, expect duplicates after retried failures. (No `X-AMS-Webhook-Delivery` idempotency header in v1.)
+
+**Side effects on success:**
+
+- `MessageSent` SSE event per delivered recipient.
+- One `TriggerFired` SSE event with `kind: "webhook"` (the first delivered agent_id is named; per-recipient detail is in the `MessageSent` events).
+- `integrations.last_received_at` (in JSON config) is stamped with the current epoch second.
+
+**Operator config requirements:** the agent tool `create_inbound_webhook` requires `[api] external_base_url` (or `AMS_API__EXTERNAL_BASE_URL`) when AMS is bound to a non-loopback host. Without it, the tool returns a clear error rather than minting an unreachable URL. Loopback hosts (`127.0.0.1`, `::1`, `localhost`) derive `http://localhost:<port>` for dev.
+
+**Status:** 202 (everything except 4xx/5xx below), 413 (body > 64KB), 500 (DB / internal failure).
 
 ---
 

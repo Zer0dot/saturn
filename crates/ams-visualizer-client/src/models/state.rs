@@ -43,12 +43,11 @@ pub struct PointerState {
     pub last_mouse_y: f64,
 }
 
+/// Per-agent persistent UI state for the docked agent panel. Today this
+/// only carries the active tab — the floating-card era's pinned/position/
+/// size/z_index fields were retired with the canvas-card UI itself.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CardState {
-    pub pinned: bool,
-    pub z_index: u32,
-    pub position: Option<(f64, f64)>,
-    pub size: Option<(f64, f64)>,
     pub tab: Option<String>,
 }
 
@@ -56,7 +55,6 @@ pub struct CardState {
 pub struct UiState {
     pub selected_node: Option<String>,
     pub cards: HashMap<String, CardState>,
-    pub next_z_index: u32,
     pub camera: Camera,
     pub dev_panel_open: bool,
     pub dragging_node: Option<String>,
@@ -105,7 +103,6 @@ impl Default for UiState {
         Self {
             selected_node: None,
             cards: HashMap::new(),
-            next_z_index: 1,
             // Start with camera centered so (0,0) world is in the middle of a typical viewport
             camera: Camera { x: 500.0, y: 350.0, zoom: 1.0 },
             dev_panel_open: false,
@@ -131,33 +128,8 @@ impl Default for UiState {
 }
 
 impl UiState {
-    #[allow(dead_code)]
-    pub fn card(&self, id: &str) -> Option<&CardState> {
-        self.cards.get(id)
-    }
-
     pub fn card_mut(&mut self, id: &str) -> &mut CardState {
         self.cards.entry(id.to_string()).or_default()
-    }
-
-    #[allow(dead_code)]
-    pub fn pinned(&self, id: &str) -> bool {
-        self.cards.get(id).is_some_and(|c| c.pinned)
-    }
-
-    #[allow(dead_code)]
-    pub fn z_index(&self, id: &str) -> u32 {
-        self.cards.get(id).map(|c| c.z_index).unwrap_or(0)
-    }
-
-    #[allow(dead_code)]
-    pub fn card_position(&self, id: &str) -> Option<(f64, f64)> {
-        self.cards.get(id).and_then(|c| c.position)
-    }
-
-    #[allow(dead_code)]
-    pub fn card_size(&self, id: &str) -> Option<(f64, f64)> {
-        self.cards.get(id).and_then(|c| c.size)
     }
 
     pub fn card_tab(&self, id: &str) -> Option<String> {

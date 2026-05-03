@@ -30,8 +30,9 @@ pub fn LoginScreen(visible: bool) -> Element {
         }
         submitting.set(true);
         current_user.write().error = None;
+        let tz = crate::helpers::timezone::browser_timezone();
         wasm_bindgen_futures::spawn_local(async move {
-            match api::login(&name).await {
+            match api::login(&name, tz.as_deref()).await {
                 Ok(user) => {
                     let mut cu = current_user.write();
                     cu.user = Some(user);

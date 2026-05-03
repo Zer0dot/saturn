@@ -631,10 +631,16 @@ struct ApiErrorBody {
     code: String,
 }
 
-/// `POST /login {display_name}` — creates or fetches the user, sets the
-/// `ams_session` cookie. The browser handles cookie storage automatically.
-pub async fn login(display_name: &str) -> Result<User, AuthError> {
-    let body = serde_json::json!({ "display_name": display_name });
+/// `POST /login {display_name, timezone?}` — creates or fetches the user,
+/// sets the `ams_session` cookie. The browser handles cookie storage
+/// automatically. `timezone` is the browser's IANA zone name; if `None`,
+/// the field is omitted from the body (server keeps any previously-stored
+/// value rather than clearing it).
+pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, AuthError> {
+    let mut body = serde_json::json!({ "display_name": display_name });
+    if let Some(tz) = timezone {
+        body["timezone"] = serde_json::Value::String(tz.to_string());
+    }
     let resp = post(&format!("{BASE_URL}/login"))
         .json(&body)
         .map_err(|e| AuthError::Network(format!("login serialize failed: {e}")))?
@@ -659,6 +665,29 @@ pub async fn login(display_name: &str) -> Result<User, AuthError> {
         return Err(AuthError::InvalidDisplayName(msg));
     }
     Err(AuthError::Network(format!("login returned status {status}")))
+}
+
+/// `PUT /me/timezone {timezone}` — set, change, or clear the stored zone.
+/// `Some(tz)` writes; `None` sends JSON null to clear.
+pub async fn set_timezone(timezone: Option<&str>) -> Result<(), AuthError> {
+    let body = serde_json::json!({
+        "timezone": timezone.map_or(serde_json::Value::Null, |s| s.into()),
+    });
+    let resp = put(&format!("{BASE_URL}/me/timezone"))
+        .json(&body)
+        .map_err(|e| AuthError::Network(format!("set_timezone serialize failed: {e}")))?
+        .send()
+        .await
+        .map_err(|e| AuthError::Network(format!("set_timezone request failed: {e}")))?;
+
+    let status = resp.status();
+    if status == 204 {
+        return Ok(());
+    }
+    if status == 401 {
+        return Err(AuthError::Unauthorized);
+    }
+    Err(AuthError::Network(format!("set_timezone returned status {status}")))
 }
 
 /// `POST /logout` — clears the session cookie. Best-effort: callers usually

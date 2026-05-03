@@ -228,6 +228,21 @@ fn App() -> Element {
         wasm_bindgen_futures::spawn_local(async move {
             match net::api::fetch_me().await {
                 Ok(user) => {
+                    // Reconcile stored timezone against the browser's current
+                    // zone. Catches the "user moved + repeat-logged-in" path
+                    // that POST /login on first login already covered. Silent:
+                    // a failure here doesn't block app boot.
+                    if let Some(browser_tz) = helpers::timezone::browser_timezone() {
+                        if user.timezone.as_deref() != Some(browser_tz.as_str()) {
+                            wasm_bindgen_futures::spawn_local(async move {
+                                if let Err(e) = net::api::set_timezone(Some(&browser_tz)).await {
+                                    web_sys::console::warn_1(
+                                        &format!("[bootstrap] set_timezone failed: {e}").into(),
+                                    );
+                                }
+                            });
+                        }
+                    }
                     let mut cu = current_user.write();
                     cu.user = Some(user);
                     cu.error = None;

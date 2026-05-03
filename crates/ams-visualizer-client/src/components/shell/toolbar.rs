@@ -96,6 +96,7 @@ pub fn Toolbar() -> Element {
                         button {
                             class: "{btn_class}",
                             title: "Pending questions",
+                            onmousedown: move |evt| evt.stop_propagation(),
                             onclick: move |_| {
                                 let current = ui.read().questions_panel_open;
                                 ui.write().questions_panel_open = !current;

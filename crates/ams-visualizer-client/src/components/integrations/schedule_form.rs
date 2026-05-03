@@ -13,6 +13,7 @@ use dioxus::prelude::*;
 use crate::components::shell::ModalBackdrop;
 use crate::helpers::cron::human_readable_cron;
 use crate::helpers::format::{format_local_datetime, relative_future, relative_time};
+use crate::helpers::schedule::human_readable_schedule;
 use crate::models::{Integration, IntegrationConfig, IntegrationsState, ScheduleConfig, ToastKind, ToastState};
 use crate::net::api;
 
@@ -67,10 +68,15 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
     };
 
     let cron_str = cfg.cron.clone().unwrap_or_default();
+    // Envelope-side next_fire_at is the documented shape; config-side is the
+    // observed shape. Prefer envelope, fall back to config — either populates
+    // the local-timezone renderer.
+    let next_fire_at = integration.next_fire_at.or(cfg.next_fire_at);
+    let last_fire_at = integration.last_fire_at.or(cfg.last_fire_at);
     let cron_human = if is_oneshot {
         None
     } else {
-        human_readable_cron(&cron_str)
+        human_readable_cron(&cron_str, next_fire_at)
     };
 
     rsx! {
@@ -101,6 +107,13 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
                 div {
                     class: "px-4 py-3 space-y-3 text-xs text-gray-300",
 
+                    // Friendly one-line headline first; raw cron/fire_at follow as
+                    // small monospace lines for power users.
+                    div {
+                        class: "text-sm text-gray-100",
+                        "{human_readable_schedule(&integration)}"
+                    }
+
                     if !is_oneshot {
                         ScheduleField { label: "Schedule".to_string(),
                             div {
@@ -117,14 +130,14 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
                         }
                     }
 
-                    if let Some(fire_at) = cfg.next_fire_at {
+                    if let Some(fire_at) = next_fire_at {
                         ScheduleField { label: "Next fire".to_string(),
                             div { class: "text-gray-100", "{format_local_datetime(fire_at as f64)}" }
                             div { class: "text-[10px] text-gray-500", "{relative_future(fire_at as f64)}" }
                         }
                     }
 
-                    if let Some(last) = cfg.last_fire_at {
+                    if let Some(last) = last_fire_at {
                         ScheduleField { label: "Last fire".to_string(),
                             div { class: "text-gray-400", "{relative_time(last as f64)}" }
                         }

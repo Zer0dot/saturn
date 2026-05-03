@@ -54,12 +54,12 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.effect_disconnected` | agent_id, effect_node_id | Agent disconnected from effect (tool removed) |
 | `github.connected` | github_login, by_user_id | A user completed GitHub OAuth; token now available to agents |
 | `github.disconnected` | by_user_id | A user cleared the GitHub connection |
-| `integration.created` | id, agent_id, kind, by_user_id?, by_agent_id? | Integration created via `/agents/{id}/integrations`. Provenance is mutually exclusive — exactly one of `by_user_id`/`by_agent_id` is set. |
-| `integration.updated` | id, agent_id, kind, fields_changed | Integration mutated; lightweight signal — visualizer refetches the affected integration |
-| `integration.deleted` | id, agent_id, kind | Integration removed (row gone). |
-| `integration.detached` | id, agent_id, kind | One agent unhooked from an integration that still exists for other agents. Distinct from `integration.deleted` — the row survives. Emitted by `delete_schedule` when other agents stay attached. |
+| `integration.created` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration created via `/agents/{id}/integrations`. `by` carries typed creator provenance. |
+| `integration.updated` | id, agent_id, kind, fields_changed, by: { kind: "user"\|"agent", id: "..." } | Integration mutated; lightweight signal — visualizer refetches the affected integration |
+| `integration.deleted` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration removed (row gone). |
+| `integration.detached` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | One agent unhooked from an integration that still exists for other agents. Distinct from `integration.deleted` — the row survives. Emitted by `delete_schedule` when other agents stay attached. |
 | `integration.test_failed` | id, agent_id, kind, reason | `/test` endpoint called and the outbound HTTP call failed (non-2xx or transport error) |
-| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule (or future webhook) fired and queued a message into the agent's inbox. Live for `kind="schedule"` (Stream 4b); `kind="webhook"` lands with Stream 4c. |
+| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule or webhook fired and queued a message into the agent's inbox. Live for `kind="schedule"` (Stream 4b) and `kind="webhook"` (Stream 4c). When multiple agents are attached, `agent_id` names the first delivered recipient; per-recipient detail is in the accompanying `message.sent` events. |
 | `integration.promotion_requested` | id, agent_id, kind, rationale | Agent called `request_promotion`; reviewer flow started. **Stream 6.** |
 | `integration.promoted` | id, agent_id, kind | Reviewer approved; integration's `scope` flips to `shared`. **Stream 6.** |
 | `integration.promotion_rejected` | id, agent_id, kind, reason | Reviewer declined; integration stays `self_only`. **Stream 6.** |
