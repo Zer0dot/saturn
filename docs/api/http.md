@@ -807,12 +807,13 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 ## Integrations (Stream 3)
 
-The `/agents/{id}/integrations` family is the post-rename, kind-discriminated successor to `/effects`. Tracks four kinds:
+The `/agents/{id}/integrations` family is the post-rename, kind-discriminated successor to `/effects`. Tracks five kinds:
 
-- **`http`**: fully live (REST + agent tool `create_http_integration` from Stream 4a).
+- **`http`**: fully live (REST + agent tool `create_http_integration` from Stream 4a). Catalog β added `auth_kind = url_inline` (URL-path credential substitution via `{{$credential}}` placeholder) and `credential_lookup_name` (sibling-credential reuse) — see [models.md](models.md) for the config shape.
 - **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` from Stream 4b CRUD follow-on). REST POST still returns 422 — agent tool is the headline path.
 - **`webhook`**: live via the agent tool path (`create_inbound_webhook` from Stream 4c). The receiver lives at `POST /webhooks/{token}` (public, un-authenticated; URL token is the capability — see below). REST POST against `/agents/{id}/integrations` for `kind=webhook` still returns 422 — agent tool is the headline path.
-- **`mcp`**: shape defined; runtime ships in Stream 4d (depends on Stream 5 MCP client spike).
+- **`mcp`**: live via the agent tool path (`create_mcp_integration` from Stream 4d). AMS spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
+- **`watcher`**: live via agent tools (`create_watcher` / `list_watchers` / `update_watcher` / `delete_watcher` from Stream watchers Phase 4, plus the catalog one-shot `install_common_integration` from catalog β). Polling primitive — fires the agent only on non-empty stdout (no LLM cost while idle). `interval_seconds=0` is continuous-mode for HTTP long-polls (Telegram-style sub-3s latency). Credentials collected via per-env-var `ask_user` callbacks (`purpose='watcher_credential'`) or reused from sibling MCP integrations (`env_credentials_to_reuse`); injected into the spawn env at poll time. REST POST returns 422 — see the **Watchers (Stream watchers)** section below for the runtime surface (inbox payload framing, overflow file, auto-disable system messages, deletion semantics).
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -867,7 +868,7 @@ Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missin
 
 **Response:** 201 with the envelope. `credential_status` lives inside `envelope.config` for HTTP integrations (values: `"set" | "missing" | "n_a"`). Until Stream 4a wires credential persistence, every HTTP integration with `auth_kind != "none"` is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance.
 
-**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; REST POST returns `422 kind_not_yet_implemented`. For `schedule`, use the agent tool `create_schedule` (recurring or one-shot). For `webhook`, use the agent tool `create_inbound_webhook` (URL-as-capability). For `mcp`, runtime is not yet shipped (Stream 4d).
+**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; REST POST returns `422 use_agent_tool`. For `schedule`, use the agent tool `create_schedule` (recurring or one-shot). For `webhook`, use the agent tool `create_inbound_webhook` (URL-as-capability). For `mcp`, use the agent tool `create_mcp_integration` (Stream 4d).
 
 If `auth_kind != "none"` and `credential_token` is supplied, the request is rejected with `501 credential_persistence_not_wired` until Stream 4a wires the credential persistence flow. Create the integration without a token (status will be `missing`) and set the credential via the forthcoming credential-set flow.
 
@@ -966,6 +967,77 @@ Body:
 **Operator config requirements:** the agent tool `create_inbound_webhook` requires `[api] external_base_url` (or `AMS_API__EXTERNAL_BASE_URL`) when AMS is bound to a non-loopback host. Without it, the tool returns a clear error rather than minting an unreachable URL. Loopback hosts (`127.0.0.1`, `::1`, `localhost`) derive `http://localhost:<port>` for dev.
 
 **Status:** 202 (everything except 4xx/5xx below), 413 (body > 64KB), 500 (DB / internal failure).
+
+---
+
+## Watchers (Stream watchers)
+
+Polling primitive that fills the gap between schedules (timer-driven, every fire = LLM dispatch) and webhooks (push from external service, needs a public URL). The agent owns a small `poll_command`; AMS owns the schedule, sandbox, output capture, and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM cost. Headline use case: chat-style triggers (Telegram `getUpdates`, Slack-without-MCP) at sub-3-second latency via `interval_seconds=0` continuous mode.
+
+There is **no REST surface** for watchers — they're agent-tool-only. REST `POST /agents/{id}/integrations` for `kind=watcher` returns `422 use_agent_tool` mirroring schedule / webhook / mcp.
+
+### Agent tools
+
+- **`create_watcher(name, poll_command, interval_seconds, on_fire_message, timeout_seconds?, description?, env_credentials_to_collect?, env_credentials_to_reuse?)`** — register a new watcher. `env_credentials_to_collect` queues `purpose='watcher_credential'` callbacks (one per entry); `env_credentials_to_reuse` lets the agent reference credentials already collected on attached MCP integrations (no re-prompt). Watcher's `next_fire_at` stays NULL until every referenced credential resolves, then a hook in `handle_callback_response` seeds it.
+- **`list_watchers(creator_only?)`** — list watchers visible to the calling agent (creator or attached target).
+- **`update_watcher(integration_id, ...)`** — patch any subset of `name`, `description`, `poll_command`, `interval_seconds`, `on_fire_message`, `timeout_seconds`, `enabled`. Re-enabling (`enabled: true` after `false`) reseeds `next_fire_at = now()` and resets `consecutive_errors = 0`; `last_errors` preserved as audit trail.
+- **`delete_watcher(integration_id)`** — detach + delete. Cleanup also (a) purges unprocessed `[trigger:watcher:<id>]` messages from the agent's inbox so a deleted watcher doesn't keep draining old fires, and (b) removes the overflow file.
+
+### Catalog (catalog β)
+
+The curated MCP catalog (`list_common_integrations` / `install_common_integration`) ships pre-vetted integration setups including watcher halves where applicable. Telegram is the v1 verified entry: `install_common_integration(slug="telegram")` creates a long-poll watcher (`getUpdates?timeout=25`) plus an HTTP integration (`telegram_send_message` via `auth_kind = url_inline`), both reusing one `TELEGRAM_BOT_TOKEN` credential collected via a single `ask_user`. No MCP layer — Telegram's bot API is direct enough that one would be gratuitous indirection (matches the architectural choice Hermes / OpenClaw made natively).
+
+### Inbox payload shape (per fire)
+
+Every watcher fire produces a `MessageType::System` inbox message on the attached agent. Format:
+
+```
+[trigger:watcher:<integration_id>]
+<rendered on_fire_message with placeholders substituted>
+```
+
+Five `on_fire_message` placeholders are substituted before delivery:
+
+| Placeholder | Value |
+|-------------|-------|
+| `{stdout}` | inline-truncated stdout (4KB cap) with overflow-file hint appended when truncated |
+| `{timestamp}` | ISO 8601 UTC of fire time |
+| `{watcher_name}` | the watcher's title |
+| `{watcher_id}` | integration id |
+| `{overflow_path}` | absolute path to the full-payload file (`<workspace>/.watcher/<integration_id>.last_output`) — call `read_file` on this if you need the rest |
+
+Unknown placeholders pass through verbatim. The `[trigger:watcher:<id>]` prefix is auto-prepended by the runtime (NORMS reply-rule depends on it; agent templates shouldn't include it manually or you'll double-prefix).
+
+### Auto-disable
+
+After 20 consecutive errors, AMS flips `enabled = false` and posts a `MessageType::System` inbox message:
+
+```
+[watcher-auto-disabled:<integration_id>] Watcher '<name>' was auto-disabled after 20 consecutive failures. Last error: <stderr>. Re-enable with update_watcher(integration_id="<id>", enabled=true) once you've fixed the upstream issue.
+```
+
+Distinct prefix from `[trigger:watcher:...]` so the NORMS reply rule doesn't fire on it (this is a notification, not a trigger to respond to).
+
+### Backoff formula
+
+On each consecutive error: `next_fire_at = now + min(max(interval_seconds, 1) * 2^N, 300)` where N is the post-increment error count. Caps at 5 minutes; resets to `interval_seconds` on first successful poll (regardless of fire/no-fire).
+
+### Tight-loop detector
+
+If `interval_seconds = 0` AND the previous run took less than 100ms, AMS sleeps 100ms before reissuing. Stops a misconfigured continuous-mode watcher (e.g., `poll_command` that fails fast locally without hitting the network) from spawning subprocesses at >50Hz when the upstream rate-limit isn't reached.
+
+### Credential model
+
+Two paths, can be combined:
+
+- **`env_credentials_to_collect: [{name, prompt, where_to_get?}]`** — AMS opens one `ask_user` callback per entry (`purpose='watcher_credential'`), encrypts the answer at rest under `watcher:<integration_id>:<env_var>`, and stores in the `credentials` table.
+- **`env_credentials_to_reuse: [{name, from_integration_id, from_env_var}]`** — reference a credential already collected on an attached MCP integration (currently MCP-only; HTTP integrations bind credentials differently). AMS validates the reference at create time (source must be attached, kind must be `mcp`, credential must exist).
+
+At poll time, every `credential_refs` entry is decrypted and injected via the spawn env. Plaintext lives only on the spawn task's stack — agent never sees it. The OS-level env-scrub (`apply_safe_env`) is applied before injection: AMS_* secrets and provider keys never cross the boundary.
+
+### Overflow file lifecycle
+
+Per fire, the full uncapped stdout writes to `<workspace>/.watcher/<integration_id>.last_output` (overwritten each fire; chowned to the agent user). `delete_watcher` removes it. Agent termination cascades via the workspace-dir wipe in `lifecycle::terminate_agent_with_cleanup` — no extra work.
 
 ---
 

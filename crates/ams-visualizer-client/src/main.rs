@@ -28,6 +28,8 @@ use models::{
 use net::api::AuthError;
 
 const DEV_SETTINGS_KEY: &str = "ams_viz_dev_settings";
+const SIM_SETTINGS_KEY: &str = "ams_viz_settings_sim";
+const UI_SETTINGS_KEY: &str = "ams_viz_settings_ui";
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct DevSettings {
@@ -39,6 +41,18 @@ struct DevSettings {
     sidebar_open: Option<bool>,
     #[serde(default)]
     agent_panel_open: Option<bool>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SimSettings {
+    params: SimParams,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UiSettings {
+    font_scale: f64,
+    sidebar_open: bool,
+    agent_panel_open: bool,
 }
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
@@ -80,44 +94,61 @@ fn App() -> Element {
     // runs once per session, even if the user logs out and back in.
     let mut bootstrapped = use_signal(|| false);
 
-    // Load persisted UI/dev settings (sim params, font scale, sidebar
-    // open-state) from localStorage. Runs once before the save effect below
-    // so defaults don't overwrite stored values. `settings_loaded` gates the
-    // save effect.
+    // Load persisted UI/dev settings from localStorage. Runs once before the
+    // save effects below so defaults don't overwrite stored values. New keys
+    // (`ams_viz_settings_sim`, `ams_viz_settings_ui`) win; the legacy combined
+    // key is read as a fallback so existing users don't lose their config.
     let mut settings_loaded = use_signal(|| false);
     use_hook(|| {
-        if let Some(stored) = helpers::storage::get_json::<DevSettings>(DEV_SETTINGS_KEY) {
-            if let Some(params) = stored.sim_params {
-                sim.write().params = params;
-            }
+        let legacy = helpers::storage::get_json::<DevSettings>(DEV_SETTINGS_KEY);
+
+        if let Some(stored) = helpers::storage::get_json::<SimSettings>(SIM_SETTINGS_KEY) {
+            sim.write().params = stored.params;
+        } else if let Some(params) = legacy.as_ref().and_then(|s| s.sim_params.clone()) {
+            sim.write().params = params;
+        }
+
+        if let Some(stored) = helpers::storage::get_json::<UiSettings>(UI_SETTINGS_KEY) {
+            let mut ui_w = ui.write();
+            ui_w.agent_panel_font_scale = stored.font_scale.clamp(0.5, 2.0);
+            ui_w.sidebar_open = stored.sidebar_open;
+            ui_w.agent_panel_open = stored.agent_panel_open;
+        } else if let Some(stored) = legacy {
+            let mut ui_w = ui.write();
             if let Some(scale) = stored.font_scale {
-                ui.write().agent_panel_font_scale = scale.clamp(0.5, 2.0);
+                ui_w.agent_panel_font_scale = scale.clamp(0.5, 2.0);
             }
             if let Some(open) = stored.sidebar_open {
-                ui.write().sidebar_open = open;
+                ui_w.sidebar_open = open;
             }
             if let Some(open) = stored.agent_panel_open {
-                ui.write().agent_panel_open = open;
+                ui_w.agent_panel_open = open;
             }
         }
+
         settings_loaded.set(true);
     });
 
-    // Persist settings on change. Skip the initial render before
-    // `settings_loaded` flips, so defaults don't clobber a stored config.
+    use_effect(move || {
+        if !settings_loaded() {
+            return;
+        }
+        let settings = SimSettings { params: sim.read().params.clone() };
+        helpers::storage::set_json(SIM_SETTINGS_KEY, &settings);
+    });
+
     use_effect(move || {
         if !settings_loaded() {
             return;
         }
         let ui_r = ui.read();
-        let settings = DevSettings {
-            sim_params: Some(sim.read().params.clone()),
-            font_scale: Some(ui_r.agent_panel_font_scale),
-            sidebar_open: Some(ui_r.sidebar_open),
-            agent_panel_open: Some(ui_r.agent_panel_open),
+        let settings = UiSettings {
+            font_scale: ui_r.agent_panel_font_scale,
+            sidebar_open: ui_r.sidebar_open,
+            agent_panel_open: ui_r.agent_panel_open,
         };
         drop(ui_r);
-        helpers::storage::set_json(DEV_SETTINGS_KEY, &settings);
+        helpers::storage::set_json(UI_SETTINGS_KEY, &settings);
     });
 
     // Window-level keyboard shortcuts. Using `window` instead of the app div's

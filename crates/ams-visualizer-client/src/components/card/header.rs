@@ -18,7 +18,7 @@ pub fn CardHeader(
     let mut ui = use_context::<Signal<UiState>>();
 
     let status_col = status_color(&status);
-    let status_label = format!("{:?}", status).to_lowercase();
+    let status_label = status.label();
     let ws_display = workstream.clone().unwrap_or_else(|| "none".to_string());
     let ws_color = workstream.as_ref().map(|ws| workstream_color(ws));
 

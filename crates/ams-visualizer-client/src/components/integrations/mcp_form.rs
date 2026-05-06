@@ -8,7 +8,7 @@
 
 use dioxus::prelude::*;
 
-use crate::components::shell::ModalBackdrop;
+use crate::components::integrations::{DetailField, DetailModal};
 use crate::models::{
     CredentialStatus, Integration, IntegrationConfig, IntegrationsState, McpIntegrationConfig,
     McpServerKind, McpStatus, ToastKind, ToastState,
@@ -88,124 +88,80 @@ pub fn McpDetailModal(integration: Integration, on_close: EventHandler<()>) -> E
     let tools_empty = tools.is_empty();
 
     rsx! {
-        ModalBackdrop {
+        DetailModal {
+            title: integration.name.clone(),
+            badge_text: kind_label.to_string(),
+            badge_class: "bg-gray-800 text-gray-300".to_string(),
+            header_truncate: true,
             on_close: move |_| on_close.call(()),
-            backdrop_class: None,
-            div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg shadow-xl w-[480px] max-h-[80vh] overflow-y-auto",
-                onclick: move |evt| evt.stop_propagation(),
+            on_remove: on_remove,
 
-                div {
-                    class: "flex items-center justify-between px-4 py-3 border-b border-gray-800",
+            div {
+                class: "px-4 py-3 space-y-3 text-xs text-gray-300",
+
+                DetailField { label: "Status".to_string(),
+                    span { class: "{status_class}", "{status_label}" }
+                }
+
+                DetailField { label: "Server target".to_string(),
                     div {
-                        class: "flex items-center gap-2 min-w-0",
-                        span {
-                            class: "shrink-0 px-1.5 py-0.5 rounded text-[10px] uppercase bg-gray-800 text-gray-300",
-                            "{kind_label}"
-                        }
-                        div { class: "text-sm font-medium text-gray-100 truncate", "{integration.name}" }
-                    }
-                    button {
-                        class: "shrink-0 text-gray-500 hover:text-gray-300 text-lg leading-none ml-2",
-                        onclick: move |_| on_close.call(()),
-                        "\u{00D7}"
+                        class: "px-2 py-1.5 bg-gray-950 border border-gray-800 rounded font-mono text-[11px] text-gray-200 break-all",
+                        "{cfg.server_target}"
                     }
                 }
 
-                div {
-                    class: "px-4 py-3 space-y-3 text-xs text-gray-300",
-
-                    McpField { label: "Status".to_string(),
-                        span { class: "{status_class}", "{status_label}" }
+                if let (Some(label), Some(class)) = (cred_label, cred_class) {
+                    DetailField { label: "Credentials".to_string(),
+                        span { class: "{class}", "{label}" }
                     }
+                }
 
-                    McpField { label: "Server target".to_string(),
+                if let Some(err) = cfg.last_error.as_ref() {
+                    DetailField { label: "Last error".to_string(),
                         div {
-                            class: "px-2 py-1.5 bg-gray-950 border border-gray-800 rounded font-mono text-[11px] text-gray-200 break-all",
-                            "{cfg.server_target}"
-                        }
-                    }
-
-                    if let (Some(label), Some(class)) = (cred_label, cred_class) {
-                        McpField { label: "Credentials".to_string(),
-                            span { class: "{class}", "{label}" }
-                        }
-                    }
-
-                    if let Some(err) = cfg.last_error.as_ref() {
-                        McpField { label: "Last error".to_string(),
-                            div {
-                                class: "px-2 py-1.5 bg-red-900/20 border border-red-900/40 rounded text-[11px] text-red-300 whitespace-pre-wrap break-words",
-                                "{err}"
-                            }
-                        }
-                    }
-
-                    McpField { label: format!("Tools ({})", tools.len()),
-                        if tools_empty {
-                            div {
-                                class: "text-[11px] text-gray-500 italic",
-                                if cfg.status == McpStatus::Connecting {
-                                    "Handshake in progress\u{2026}"
-                                } else {
-                                    "No tools advertised."
-                                }
-                            }
-                        } else {
-                            div {
-                                class: "text-[10px] text-gray-500 mb-1",
-                                "Exposed to the agent as "
-                                span { class: "font-mono text-gray-400", "{tool_namespace}" }
-                            }
-                            div {
-                                class: "flex flex-wrap gap-1",
-                                for tool in tools.iter() {
-                                    span {
-                                        key: "{tool}",
-                                        class: "px-1.5 py-0.5 bg-gray-800 border border-gray-700 rounded font-mono text-[10px] text-gray-300",
-                                        "{tool}"
-                                    }
-                                }
-                            }
+                            class: "px-2 py-1.5 bg-red-900/20 border border-red-900/40 rounded text-[11px] text-red-300 whitespace-pre-wrap break-words",
+                            "{err}"
                         }
                     }
                 }
 
-                div {
-                    class: "px-4 py-2 border-t border-gray-800 bg-gray-950/50",
-                    div {
-                        class: "text-[10px] text-gray-500 leading-relaxed",
-                        "To change the server, rotate credentials, or reconnect, ask the agent — for example: \u{201C}Recreate this MCP integration with a new token.\u{201D} Direct edit isn't wired yet."
-                    }
-                }
-
-                div {
-                    class: "flex items-center justify-end gap-2 px-4 py-3 border-t border-gray-800",
-                    button {
-                        class: "text-[11px] px-3 py-1 text-gray-400 hover:text-gray-200",
-                        onclick: move |_| on_close.call(()),
-                        "Close"
-                    }
-                    button {
-                        class: "text-[11px] px-3 py-1 bg-red-600 hover:bg-red-500 text-white rounded",
-                        onclick: on_remove,
-                        "Remove"
+                DetailField { label: format!("Tools ({})", tools.len()),
+                    if tools_empty {
+                        div {
+                            class: "text-[11px] text-gray-500 italic",
+                            if cfg.status == McpStatus::Connecting {
+                                "Handshake in progress\u{2026}"
+                            } else {
+                                "No tools advertised."
+                            }
+                        }
+                    } else {
+                        div {
+                            class: "text-[10px] text-gray-500 mb-1",
+                            "Exposed to the agent as "
+                            span { class: "font-mono text-gray-400", "{tool_namespace}" }
+                        }
+                        div {
+                            class: "flex flex-wrap gap-1",
+                            for tool in tools.iter() {
+                                span {
+                                    key: "{tool}",
+                                    class: "px-1.5 py-0.5 bg-gray-800 border border-gray-700 rounded font-mono text-[10px] text-gray-300",
+                                    "{tool}"
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-}
 
-#[component]
-fn McpField(label: String, children: Element) -> Element {
-    rsx! {
-        div {
             div {
-                class: "text-[10px] uppercase tracking-wider text-gray-500 font-semibold mb-0.5",
-                "{label}"
+                class: "px-4 py-2 border-t border-gray-800 bg-gray-950/50",
+                div {
+                    class: "text-[10px] text-gray-500 leading-relaxed",
+                    "To change the server, rotate credentials, or reconnect, ask the agent — for example: \u{201C}Recreate this MCP integration with a new token.\u{201D} Direct edit isn't wired yet."
+                }
             }
-            {children}
         }
     }
 }

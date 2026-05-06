@@ -47,9 +47,9 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user | Agent is asking the user a question |
-| `effect.created` | id, node_type, title, config | Effect node created |
-| `effect.updated` | id, title?, config? | Effect node config or title changed |
-| `effect.deleted` | id | Effect node removed |
+| `effect.created` | id, node_type, title, config | Effect node created (deprecated: use `integration.*` instead) |
+| `effect.updated` | id, title?, config? | Effect node config or title changed (deprecated: use `integration.*` instead) |
+| `effect.deleted` | id | Effect node removed (deprecated: use `integration.*` instead) |
 | `agent.effect_connected` | agent_id, effect_node_id | Agent connected to effect (tool injected) |
 | `agent.effect_disconnected` | agent_id, effect_node_id | Agent disconnected from effect (tool removed) |
 | `github.connected` | github_login, by_user_id | A user completed GitHub OAuth; token now available to agents |
@@ -59,7 +59,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `integration.deleted` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration removed (row gone). |
 | `integration.detached` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | One agent unhooked from an integration that still exists for other agents. Distinct from `integration.deleted` — the row survives. Emitted by `delete_schedule` when other agents stay attached. |
 | `integration.test_failed` | id, agent_id, kind, reason | `/test` endpoint called and the outbound HTTP call failed (non-2xx or transport error) |
-| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule or webhook fired and queued a message into the agent's inbox. Live for `kind="schedule"` (Stream 4b) and `kind="webhook"` (Stream 4c). When multiple agents are attached, `agent_id` names the first delivered recipient; per-recipient detail is in the accompanying `message.sent` events. |
+| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule, webhook, or watcher fired and queued a message into the agent's inbox. Live for `kind="schedule"` (Stream 4b), `kind="webhook"` (Stream 4c), and `kind="watcher"` (Stream watchers Phase 3 — fires on non-empty stdout from the watcher's `poll_command`). When multiple agents are attached, `agent_id` names the first delivered recipient; per-recipient detail is in the accompanying `message.sent` events. |
 | `integration.promotion_requested` | id, agent_id, kind, rationale | Agent called `request_promotion`; reviewer flow started. **Stream 6.** |
 | `integration.promoted` | id, agent_id, kind | Reviewer approved; integration's `scope` flips to `shared`. **Stream 6.** |
 | `integration.promotion_rejected` | id, agent_id, kind, reason | Reviewer declined; integration stays `self_only`. **Stream 6.** |
@@ -146,6 +146,15 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
   - `{"kind": "agent", "id": "uuid"}`: message from another agent
   - `{"kind": "system"}`: dispatcher callback ping or system-generated message
 - `attachments`: file paths attached to this message (empty array if none)
+
+**Trigger-prefix conventions** (system-sender messages with `msg_type: "system"`):
+
+- `[trigger:schedule:<integration_id>]\n...` — a schedule fired (recurring or one-shot).
+- `[trigger:webhook:<integration_id>]\n...` — a webhook receiver delivered an inbound POST.
+- `[trigger:watcher:<integration_id>]\n...` — a watcher's `poll_command` fired (exit 0 + non-empty stdout).
+- `[watcher-auto-disabled:<integration_id>] ...` — distinct prefix used by the watcher runtime when a watcher hits 20 consecutive errors and gets auto-disabled. Not a trigger; a notification telling the agent to diagnose + re-enable. Distinguished from `[trigger:watcher:...]` so the agent's NORMS reply rule doesn't fire on it.
+
+These prefixes are also a `trigger.fired` SSE event surface (see below) — but the inbox payload is the canonical record; SSE is the live notification.
 
 ### message.processed
 
@@ -301,7 +310,16 @@ An agent is asking the human user a question via the `ask_user` tool. Each quest
 
 To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) with `callback_id` set. This fulfills the callback and delivers the answer as a `callback_response` message. The agent continues working while waiting — it is not blocked.
 
+**Credential-collection variants.** Some `ask_user` callbacks carry a `purpose` server-side that triggers special handling on answer:
+
+- **`integration_credential`** (Stream 4a): emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; AMS will substitute at request time]` rather than the plaintext.
+- **`mcp_credential`** (Stream 4d): emitted by `create_mcp_integration` — one event per env var the MCP server needs (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, etc.). Answers are encrypted under the deterministic name `mcp:{integration_id}:{env_var}`. When the *last* `mcp_credential` callback for an integration is fulfilled, AMS spawns the MCP server and flips its `config.status` from `pending_credentials` to `connected` (or `error`). The agent's history shows `Answer: [credential supplied; AMS will inject into the MCP server's env at spawn time]`.
+
+The `purpose` is server-side state — it isn't carried on the `agent.ask_user` event itself. Visualizers don't need to special-case rendering; the prompt text written by the originating tool already disambiguates.
+
 ### effect.created
+
+> **Deprecated.** Use `integration.created` instead. Still emitted today; will be retired once the visualizer migrates off `effect.*`.
 
 ```json
 {
@@ -315,6 +333,8 @@ To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) 
 
 ### effect.updated
 
+> **Deprecated.** Use `integration.updated` instead. Still emitted today; will be retired once the visualizer migrates off `effect.*`.
+
 ```json
 {
   "type": "effect_node_updated",
@@ -327,6 +347,8 @@ To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) 
 Only changed fields are present; unchanged fields are `null`.
 
 ### effect.deleted
+
+> **Deprecated.** Use `integration.deleted` instead. Still emitted today; will be retired once the visualizer migrates off `effect.*`.
 
 ```json
 {
@@ -389,6 +411,25 @@ Agents pick up the new token on their next bash-tool invocation — this event i
 ```
 
 Emitted after a successful `POST /auth/github/disconnect`. Visualizer should flip UI back to disconnected state. Already-running bash commands that captured `GH_TOKEN` complete normally — AMS does not interrupt them.
+
+### trigger.fired
+
+```json
+{
+  "type": "trigger_fired",
+  "integration_id": "uuid",
+  "agent_id": "uuid",
+  "kind": "schedule",
+  "at": 1714000000,
+  "message_preview": "good morning — running daily summary…"
+}
+```
+
+Emitted when a schedule (Stream 4b) or inbound webhook (Stream 4c) successfully delivered at least one message into an agent's inbox. `kind` is `"schedule"` or `"webhook"`. `at` is the epoch second of the fire. `message_preview` is the first 80 chars of the delivered payload (UTF-8-safe truncation, `…` appended when longer) — useful for canvas tooltips like "this agent was woken by trigger X at Y".
+
+When multiple agents are attached to the same trigger, `agent_id` names the **first** delivered recipient; per-recipient detail is in the accompanying `message.sent` events fired alongside.
+
+The event is **not** emitted when zero agents end up receiving the message (orphan triggers, all-attached-agents-terminated). Subscribers can rely on the event meaning "at least one agent saw this trigger."
 
 ## Event Lifecycles
 

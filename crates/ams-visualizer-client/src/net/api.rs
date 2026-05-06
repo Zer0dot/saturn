@@ -1,5 +1,6 @@
 use gloo_net::http::RequestBuilder;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use web_sys::RequestCredentials;
 
 use crate::models::{
@@ -33,6 +34,68 @@ fn put(url: &str) -> RequestBuilder {
 
 fn delete(url: &str) -> RequestBuilder {
     gloo_net::http::Request::delete(url).credentials(RequestCredentials::Include)
+}
+
+// Most JSON endpoints share four failure modes — body serialize, network send,
+// non-2xx status, response parse — each needing a distinctly-prefixed error so
+// the message points at the failing layer. These helpers fold that chain into
+// one call while preserving per-endpoint name prefixes and the two error-body
+// formats AMS speaks (status-only vs status + response text).
+async fn api_call<T: DeserializeOwned>(
+    req: RequestBuilder,
+    body: Option<&serde_json::Value>,
+    name: &str,
+    verbose_error: bool,
+) -> Result<T, String> {
+    let resp = match body {
+        Some(b) => req
+            .json(b)
+            .map_err(|e| format!("{name} serialize failed: {e}"))?
+            .send()
+            .await,
+        None => req.send().await,
+    }
+    .map_err(|e| format!("{name} request failed: {e}"))?;
+
+    if !resp.ok() {
+        let status = resp.status();
+        if verbose_error {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("{name} returned {status}: {text}"));
+        }
+        return Err(format!("{name} returned status {status}"));
+    }
+
+    resp.json::<T>()
+        .await
+        .map_err(|e| format!("{name} parse failed: {e}"))
+}
+
+async fn api_call_unit(
+    req: RequestBuilder,
+    body: Option<&serde_json::Value>,
+    name: &str,
+    verbose_error: bool,
+) -> Result<(), String> {
+    let resp = match body {
+        Some(b) => req
+            .json(b)
+            .map_err(|e| format!("{name} serialize failed: {e}"))?
+            .send()
+            .await,
+        None => req.send().await,
+    }
+    .map_err(|e| format!("{name} request failed: {e}"))?;
+
+    if !resp.ok() {
+        let status = resp.status();
+        if verbose_error {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("{name} returned {status}: {text}"));
+        }
+        return Err(format!("{name} returned status {status}"));
+    }
+    Ok(())
 }
 
 /// Errors specific to auth-flow endpoints (`/login`, `/logout`, `/me`, `/users`).
@@ -110,87 +173,43 @@ pub fn initial_position_for(id: &str) -> (f64, f64) {
 
 /// Fetch a single agent's full details (includes system_prompt).
 pub async fn fetch_agent(id: &str) -> Result<AgentResponse, String> {
-    let resp = get(&format!("{BASE_URL}/agents/{id}"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_agent request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_agent returned status {}", resp.status()));
-    }
-
-    resp.json::<AgentResponse>()
-        .await
-        .map_err(|e| format!("fetch_agent parse failed: {e}"))
+    api_call(get(&format!("{BASE_URL}/agents/{id}")), None, "fetch_agent", false).await
 }
 
 pub async fn fetch_graph() -> Result<GraphResponse, String> {
-    let resp = get(&format!("{BASE_URL}/graph"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_graph request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_graph returned status {}", resp.status()));
-    }
-
-    resp.json::<GraphResponse>()
-        .await
-        .map_err(|e| format!("fetch_graph parse failed: {e}"))
+    api_call(get(&format!("{BASE_URL}/graph")), None, "fetch_graph", false).await
 }
 
 pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
-    let resp = get(&format!("{BASE_URL}/workstreams"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_workstreams request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_workstreams returned status {}", resp.status()));
-    }
-
-    resp.json::<Vec<WorkstreamData>>()
-        .await
-        .map_err(|e| format!("fetch_workstreams parse failed: {e}"))
+    api_call(get(&format!("{BASE_URL}/workstreams")), None, "fetch_workstreams", false).await
 }
 
 pub async fn fetch_history(agent_id: &str, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, String> {
     // Always request DESC so `offset` paginates older→older from the most recent entry.
     // Reverse client-side so callers still see ASC (oldest-first) — preserves the
     // chat-rendering contract while fixing the >200-entry truncation bug.
-    let resp = get(&format!(
-        "{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}&order=desc"
-    ))
-    .send()
-    .await
-    .map_err(|e| format!("fetch_history request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_history returned status {}", resp.status()));
-    }
-
-    let mut entries = resp
-        .json::<Vec<HistoryEntry>>()
-        .await
-        .map_err(|e| format!("fetch_history parse failed: {e}"))?;
+    let mut entries: Vec<HistoryEntry> = api_call(
+        get(&format!(
+            "{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}&order=desc"
+        )),
+        None,
+        "fetch_history",
+        false,
+    )
+    .await?;
     entries.reverse();
     Ok(entries)
 }
 
 /// `GET /agents/{id}/integrations` — list summaries connected to this agent.
 pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary>, String> {
-    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/integrations"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_integrations request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_integrations returned status {}", resp.status()));
-    }
-
-    resp.json::<Vec<IntegrationSummary>>()
-        .await
-        .map_err(|e| format!("fetch_integrations parse failed: {e}"))
+    api_call(
+        get(&format!("{BASE_URL}/agents/{agent_id}/integrations")),
+        None,
+        "fetch_integrations",
+        false,
+    )
+    .await
 }
 
 /// `GET /agents/{id}/integrations/{int_id}` — full integration detail with
@@ -199,21 +218,13 @@ pub async fn fetch_integration_detail(
     agent_id: &str,
     int_id: &str,
 ) -> Result<Integration, String> {
-    let resp = get(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_integration_detail request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!(
-            "fetch_integration_detail returned status {}",
-            resp.status()
-        ));
-    }
-
-    resp.json::<Integration>()
-        .await
-        .map_err(|e| format!("fetch_integration_detail parse failed: {e}"))
+    api_call(
+        get(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}")),
+        None,
+        "fetch_integration_detail",
+        false,
+    )
+    .await
 }
 
 /// `POST /agents/{id}/integrations` — create an HTTP integration. AMS only
@@ -238,6 +249,7 @@ pub async fn create_http_integration(
         HttpAuthKind::Bearer => "bearer",
         HttpAuthKind::ApiKey => "api_key",
         HttpAuthKind::Basic => "basic",
+        HttpAuthKind::UrlInline => "url_inline",
     };
     let mut body = serde_json::json!({
         "kind": "http",
@@ -256,22 +268,13 @@ pub async fn create_http_integration(
         }
     }
 
-    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/integrations"))
-        .json(&body)
-        .map_err(|e| format!("create_http_integration serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("create_http_integration request failed: {e}"))?;
-
-    if !resp.ok() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("create_http_integration returned {status}: {text}"));
-    }
-
-    resp.json::<Integration>()
-        .await
-        .map_err(|e| format!("create_http_integration parse failed: {e}"))
+    api_call(
+        post(&format!("{BASE_URL}/agents/{agent_id}/integrations")),
+        Some(&body),
+        "create_http_integration",
+        true,
+    )
+    .await
 }
 
 /// `PUT /agents/{id}/integrations/{int_id}` — partial update. Body shape:
@@ -292,35 +295,24 @@ pub async fn update_integration(
         body["config_patch"] = patch.clone();
     }
 
-    let resp = put(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}"))
-        .json(&body)
-        .map_err(|e| format!("update_integration serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("update_integration request failed: {e}"))?;
-
-    if !resp.ok() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("update_integration returned {status}: {text}"));
-    }
-
-    resp.json::<Integration>()
-        .await
-        .map_err(|e| format!("update_integration parse failed: {e}"))
+    api_call(
+        put(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}")),
+        Some(&body),
+        "update_integration",
+        true,
+    )
+    .await
 }
 
 /// `DELETE /agents/{id}/integrations/{int_id}` — works for all kinds.
 pub async fn delete_integration(agent_id: &str, int_id: &str) -> Result<(), String> {
-    let resp = delete(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}"))
-        .send()
-        .await
-        .map_err(|e| format!("delete_integration request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("delete_integration returned status {}", resp.status()));
-    }
-    Ok(())
+    api_call_unit(
+        delete(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}")),
+        None,
+        "delete_integration",
+        false,
+    )
+    .await
 }
 
 /// HTTP `/test` response. `ok` is `true` iff AMS got a 2xx/3xx back.
@@ -353,24 +345,15 @@ pub async fn test_http_integration(
         Some(p) => serde_json::json!({ "payload": p }),
         None => serde_json::json!({}),
     };
-    let resp = post(&format!(
-        "{BASE_URL}/agents/{agent_id}/integrations/{int_id}/test"
-    ))
-    .json(&body)
-    .map_err(|e| format!("test_http_integration serialize failed: {e}"))?
-    .send()
+    api_call(
+        post(&format!(
+            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}/test"
+        )),
+        Some(&body),
+        "test_http_integration",
+        true,
+    )
     .await
-    .map_err(|e| format!("test_http_integration request failed: {e}"))?;
-
-    if !resp.ok() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("test_http_integration returned {status}: {text}"));
-    }
-
-    resp.json::<IntegrationTestResponse>()
-        .await
-        .map_err(|e| format!("test_http_integration parse failed: {e}"))
 }
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
@@ -410,17 +393,13 @@ pub async fn send_message(agent_id: &str, payload: &str, attachments: &[String])
     } else {
         serde_json::json!({ "payload": payload, "attachments": attachments })
     };
-    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/inbox"))
-        .json(&body)
-        .map_err(|e| format!("send_message serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("send_message request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("send_message returned status {}", resp.status()));
-    }
-    Ok(())
+    api_call_unit(
+        post(&format!("{BASE_URL}/agents/{agent_id}/inbox")),
+        Some(&body),
+        "send_message",
+        false,
+    )
+    .await
 }
 
 pub async fn send_priority_message(
@@ -436,41 +415,33 @@ pub async fn send_priority_message(
     if let Some(cid) = callback_id {
         body["callback_id"] = serde_json::json!(cid);
     }
-    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/priority"))
-        .json(&body)
-        .map_err(|e| format!("send_priority serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("send_priority request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("send_priority returned status {}", resp.status()));
-    }
-    Ok(())
+    api_call_unit(
+        post(&format!("{BASE_URL}/agents/{agent_id}/priority")),
+        Some(&body),
+        "send_priority",
+        false,
+    )
+    .await
 }
 
 pub async fn terminate_agent(agent_id: &str) -> Result<(), String> {
-    let resp = post(&format!("{BASE_URL}/agents/{agent_id}/terminate"))
-        .send()
-        .await
-        .map_err(|e| format!("terminate_agent request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("terminate_agent returned status {}", resp.status()));
-    }
-    Ok(())
+    api_call_unit(
+        post(&format!("{BASE_URL}/agents/{agent_id}/terminate")),
+        None,
+        "terminate_agent",
+        false,
+    )
+    .await
 }
 
 pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> {
-    let resp = delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}"))
-        .send()
-        .await
-        .map_err(|e| format!("delete_message request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("delete_message returned status {}", resp.status()));
-    }
-    Ok(())
+    api_call_unit(
+        delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}")),
+        None,
+        "delete_message",
+        false,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,18 +459,13 @@ pub struct SystemPromptResponse {
 }
 
 pub async fn fetch_system_prompt() -> Result<Option<String>, String> {
-    let resp = get(&format!("{BASE_URL}/settings/system-prompt"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_system_prompt request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_system_prompt returned status {}", resp.status()));
-    }
-
-    let data = resp.json::<SystemPromptResponse>()
-        .await
-        .map_err(|e| format!("fetch_system_prompt parse failed: {e}"))?;
+    let data: SystemPromptResponse = api_call(
+        get(&format!("{BASE_URL}/settings/system-prompt")),
+        None,
+        "fetch_system_prompt",
+        false,
+    )
+    .await?;
     Ok(data.value)
 }
 
@@ -543,20 +509,13 @@ pub async fn create_agent(
     if let Some(m) = model {
         body["model"] = serde_json::json!(m);
     }
-    let resp = post(&format!("{BASE_URL}/agents"))
-        .json(&body)
-        .map_err(|e| format!("create_agent serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("create_agent request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("create_agent returned status {}", resp.status()));
-    }
-
-    resp.json::<AgentResponse>()
-        .await
-        .map_err(|e| format!("create_agent parse failed: {e}"))
+    api_call(
+        post(&format!("{BASE_URL}/agents")),
+        Some(&body),
+        "create_agent",
+        false,
+    )
+    .await
 }
 
 /// Update an existing agent via PUT /agents/{id}. Partial update.
@@ -577,20 +536,13 @@ pub async fn update_agent(
     }
     // Always include model — `None` serializes to JSON null (AMS: use default tier).
     body["model"] = serde_json::json!(model);
-    let resp = put(&format!("{BASE_URL}/agents/{id}"))
-        .json(&body)
-        .map_err(|e| format!("update_agent serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("update_agent request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("update_agent returned status {}", resp.status()));
-    }
-
-    resp.json::<AgentResponse>()
-        .await
-        .map_err(|e| format!("update_agent parse failed: {e}"))
+    api_call(
+        put(&format!("{BASE_URL}/agents/{id}")),
+        Some(&body),
+        "update_agent",
+        false,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,17 +557,13 @@ pub struct AgentResponse {
 
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {
     let body = serde_json::json!({ "value": value });
-    let resp = put(&format!("{BASE_URL}/settings/system-prompt"))
-        .json(&body)
-        .map_err(|e| format!("set_system_prompt serialize failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("set_system_prompt request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("set_system_prompt returned status {}", resp.status()));
-    }
-    Ok(())
+    api_call_unit(
+        put(&format!("{BASE_URL}/settings/system-prompt")),
+        Some(&body),
+        "set_system_prompt",
+        false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -763,18 +711,13 @@ pub struct PendingCallback {
 }
 
 pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
-    let resp = get(&format!("{BASE_URL}/callbacks/pending"))
-        .send()
-        .await
-        .map_err(|e| format!("fetch_pending_callbacks request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!("fetch_pending_callbacks returned status {}", resp.status()));
-    }
-
-    resp.json::<Vec<PendingCallback>>()
-        .await
-        .map_err(|e| format!("fetch_pending_callbacks parse failed: {e}"))
+    api_call(
+        get(&format!("{BASE_URL}/callbacks/pending")),
+        None,
+        "fetch_pending_callbacks",
+        false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -828,16 +771,11 @@ pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
 
 /// `POST /auth/github/disconnect` — clears the GitHub connection. Idempotent.
 pub async fn post_github_disconnect() -> Result<(), String> {
-    let resp = post(&format!("{BASE_URL}/auth/github/disconnect"))
-        .send()
-        .await
-        .map_err(|e| format!("post_github_disconnect request failed: {e}"))?;
-
-    if !resp.ok() {
-        return Err(format!(
-            "post_github_disconnect returned status {}",
-            resp.status()
-        ));
-    }
-    Ok(())
+    api_call_unit(
+        post(&format!("{BASE_URL}/auth/github/disconnect")),
+        None,
+        "post_github_disconnect",
+        false,
+    )
+    .await
 }

@@ -9,9 +9,15 @@ pub use node::NodeCircle;
 pub use particle::ParticleLayer;
 pub use workstream_hull::WorkstreamHulls;
 
+use std::collections::{HashMap, HashSet};
+
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, NodePositions, PointerState, SimState, UiState};
+use crate::helpers::color::user_color;
+use crate::models::{
+    AskUserState, CurrentUserState, GraphState, NodePositions, PointerState, PresenceState,
+    SimState, UiState,
+};
 use node::NODE_RADIUS;
 
 /// Renders all graph elements: hulls, edges, particles, then nodes.
@@ -22,6 +28,9 @@ pub fn GraphLayer() -> Element {
     let pointer = use_context::<Signal<PointerState>>();
     let ui = use_context::<Signal<UiState>>();
     let sim = use_context::<Signal<SimState>>();
+    let ask_user = use_context::<Signal<AskUserState>>();
+    let presence = use_context::<Signal<PresenceState>>();
+    let current_user = use_context::<Signal<CurrentUserState>>();
 
     let graph_read = graph.read();
     let _positions_read = positions.read();
@@ -30,6 +39,30 @@ pub fn GraphLayer() -> Element {
     let creating = ui_read.creating_node;
     let camera = ui_read.camera.clone();
     drop(ui_read);
+
+    // Derived per-node state computed once at the parent so a single AskUser /
+    // Presence / CurrentUser write doesn't re-render every node in the graph.
+    let pending_questions: HashSet<String> = ask_user
+        .read()
+        .pending
+        .iter()
+        .map(|q| q.agent_id.clone())
+        .collect();
+    let remote_focus_by_agent: HashMap<String, String> = presence
+        .read()
+        .cursors
+        .values()
+        .filter_map(|c| {
+            c.focused_agent
+                .as_ref()
+                .map(|a| (a.clone(), c.color.clone()))
+        })
+        .collect();
+    let current_user_color: Option<String> = current_user
+        .read()
+        .user
+        .as_ref()
+        .map(|u| user_color(&u.id).to_string());
     let (ghost_screen_x, ghost_screen_y) = {
         let p = pointer.read();
         (p.last_mouse_x, p.last_mouse_y)
@@ -88,6 +121,9 @@ pub fn GraphLayer() -> Element {
                 selected: selected.as_deref() == Some(node.id.as_str()),
                 compacting: node.compacting,
                 interrupted: node.interrupted,
+                has_pending_question: pending_questions.contains(&node.id),
+                remote_focus: remote_focus_by_agent.get(&node.id).cloned(),
+                current_user_color: current_user_color.clone(),
             }
         }
 

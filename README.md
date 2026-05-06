@@ -1,50 +1,34 @@
-# Development
+# AMS Visualizer
 
-Your new bare-bones project includes minimal organization with a single `main.rs` file and a few assets.
+AMS Visualizer — web-based real-time visualizer for AMS agent swarms. Dioxus 0.7 WASM client + Axum server (Cargo workspace).
 
-```
-project/
-├─ assets/ # Any assets that are used by the app should be placed here
-├─ src/
-│  ├─ main.rs # main.rs is the entry point to your application and currently contains all components for the app
-├─ Cargo.toml # The Cargo.toml file defines the dependencies and feature flags for your project
-```
+## Architecture
 
-### Automatic Tailwind (Dioxus 0.7+)
+Two crates: `ams-visualizer-client` (UI, talks to AMS at localhost:3000 via REST + SSE) and `ams-visualizer-server` (multiplayer presence + static asset host).
 
-As of Dioxus 0.7, there no longer is a need to manually install tailwind. Simply `dx serve` and you're good to go!
+## Build / Run
 
-Automatic tailwind is supported by checking for a file called `tailwind.css` in your app's manifest directory (next to Cargo.toml). To customize the file, use the dioxus.toml:
+Client (Dioxus WASM dev server with hot reload):
 
-```toml
-[application]
-tailwind_input = "my.css"
-tailwind_output = "assets/out.css" # also customize the location of the out file!
+```sh
+cd crates/ams-visualizer-client && dx serve --platform web
 ```
 
-### Tailwind Manual Install
+Server (Axum, binds 127.0.0.1:3100 by default; override via `VIZ_SERVER_BIND`):
 
-To use tailwind plugins or manually customize tailwind, you can can install the Tailwind CLI and use it directly.
-
-### Tailwind
-1. Install npm: https://docs.npmjs.com/downloading-and-installing-node-js-and-npm
-2. Install the Tailwind CSS CLI: https://tailwindcss.com/docs/installation/tailwind-cli
-3. Run the following command in the root of the project to start the Tailwind CSS compiler:
-
-```bash
-npx @tailwindcss/cli -i ./input.css -o ./assets/tailwind.css --watch
+```sh
+cargo run -p ams-visualizer-server
 ```
 
-### Serving Your App
+Workspace-wide:
 
-Run the following command in the root of your project to start developing with the default platform:
-
-```bash
-dx serve --platform web
+```sh
+cargo build
+cargo clippy -p ams-visualizer-client --target wasm32-unknown-unknown
+cargo fmt
+cargo test
 ```
 
-To run for a different platform, use the `--platform platform` flag. E.g.
-```bash
-dx serve --platform desktop
-```
+## Further Reading
 
+See `CLAUDE.md` for project context, conventions, and full architecture. See `SPEC.md` for the v1 feature spec.

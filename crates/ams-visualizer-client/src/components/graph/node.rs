@@ -1,10 +1,7 @@
 use dioxus::prelude::*;
 
-use crate::helpers::color::{node_fill, node_stroke, user_color, workstream_color};
-use crate::models::{
-    AgentStatus, AskUserState, CurrentUserState, NodePositions, PointerState, PresenceState,
-    UiState,
-};
+use crate::helpers::color::{node_fill, node_stroke, workstream_color};
+use crate::models::{AgentStatus, NodePositions, PointerState, UiState};
 
 pub const NODE_RADIUS: f64 = 20.0;
 
@@ -18,38 +15,20 @@ pub fn NodeCircle(
     selected: bool,
     compacting: bool,
     interrupted: bool,
+    has_pending_question: bool,
+    remote_focus: Option<String>,
+    current_user_color: Option<String>,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
-    let ask_user = use_context::<Signal<AskUserState>>();
-    let presence = use_context::<Signal<PresenceState>>();
-    let current_user = use_context::<Signal<CurrentUserState>>();
-    let has_pending_question = ask_user.read().pending.iter().any(|q| q.agent_id == id);
 
     // Read this node's current position. Position lives in its own signal so
     // that AgentPanel/HistoryView (which subscribe to `graph` only) aren't
     // re-rendered when positions change at 60Hz during drag or sim tick.
     let (x, y) = positions.read().xy(&id).unwrap_or((0.0, 0.0));
 
-    // Check if any remote user has this agent focused
-    let remote_focus = presence
-        .read()
-        .cursors
-        .values()
-        .find(|c| c.focused_agent.as_deref() == Some(id.as_str()))
-        .map(|c| c.color.clone());
-
-    // Local selection ring — current user's own selection, in their color
-    let local_selection_color = if selected {
-        current_user
-            .read()
-            .user
-            .as_ref()
-            .map(|u| user_color(&u.id).to_string())
-    } else {
-        None
-    };
+    let local_selection_color = if selected { current_user_color } else { None };
 
     let fill = node_fill(&status);
     let stroke = if let Some(ref ws) = workstream {

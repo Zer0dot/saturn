@@ -7,20 +7,19 @@ use std::collections::HashMap;
 /// Run one tick of the force simulation.
 /// Returns max node speed (used to decide when to sleep).
 pub fn tick(
+    agent_ids: &[String],
     nodes: &HashMap<String, AgentNode>,
     edges: &HashMap<EdgeKey, Edge>,
     positions: &mut HashMap<String, Position>,
     params: &SimParams,
 ) -> f64 {
-    let agent_ids: Vec<String> = nodes.keys().cloned().collect();
-
-    apply_repulsion(&agent_ids, positions, params);
-    apply_workstream_clustering(&agent_ids, nodes, positions, params);
+    apply_repulsion(agent_ids, positions, params);
+    apply_workstream_clustering(agent_ids, nodes, positions, params);
     apply_springs(edges, positions, params);
 
     // Integrate velocities + apply damping (agents only)
     let mut max_speed = 0.0_f64;
-    for id in &agent_ids {
+    for id in agent_ids {
         let Some(p) = positions.get_mut(id) else { continue };
         if p.pinned {
             p.vx = 0.0;

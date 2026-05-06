@@ -95,18 +95,15 @@ pub fn Toolbar() -> Element {
                     };
                     rsx! {
                         button {
-                            // The id matches `QUESTIONS_PANEL_OUTSIDE_SELECTOR` in
-                            // `shell/mod.rs`, so a click on this badge while the
-                            // panel is open bypasses the window-level close
-                            // listener and lets the toggle below run cleanly
-                            // (no close-then-reopen race).
+                            // `popovertarget` toggles the panel natively. The
+                            // panel is `popover="auto"` so the browser handles
+                            // outside-click + Esc dismiss. We keep the anchor
+                            // id only for focus-restore-on-close.
                             id: QUESTIONS_PANEL_ANCHOR_ID,
                             class: "{btn_class}",
                             title: "Pending questions",
-                            onclick: move |_| {
-                                let current = ui.read().questions_panel_open;
-                                ui.write().questions_panel_open = !current;
-                            },
+                            popovertarget: "questions-panel",
+                            popovertargetaction: "toggle",
                             svg {
                                 class: "w-4 h-4",
                                 view_box: "0 0 20 20",

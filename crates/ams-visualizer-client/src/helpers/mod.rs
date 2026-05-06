@@ -10,3 +10,4 @@ pub mod markdown;
 pub mod schedule;
 pub mod storage;
 pub mod timezone;
+pub mod watcher;

@@ -150,8 +150,8 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::CallbackCreated { id, from, to } => {
             handle_callback_created(ctx, id, from, to)
         }
-        SseEvent::CallbackFulfilled { id } => handle_callback_fulfilled(ctx, id),
-        SseEvent::CallbackFailed { id, .. } => handle_callback_failed(ctx, id),
+        SseEvent::CallbackFulfilled { id } => handle_callback_cleanup(ctx, id),
+        SseEvent::CallbackFailed { id, .. } => handle_callback_cleanup(ctx, id),
         SseEvent::AgentHistoryUpdated { agent_id, entry } => {
             handle_history_updated(ctx, agent_id, entry)
         }
@@ -206,6 +206,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::IntegrationTestFailed { reason, .. } => {
             handle_integration_test_failed(ctx, reason)
         }
+        SseEvent::TriggerFired { agent_id, .. } => handle_trigger_fired(ctx, agent_id),
     }
 }
 
@@ -438,17 +439,7 @@ fn handle_callback_created(ctx: SseSignals, id: String, from: String, to: String
     }
 }
 
-fn handle_callback_fulfilled(ctx: SseSignals, id: String) {
-    let SseSignals { mut graph, mut ask_user, .. } = ctx;
-    let mut g = graph.write();
-    for edge in g.edges.values_mut() {
-        edge.pending_callbacks.remove(&id);
-    }
-    drop(g);
-    ask_user.write().pending.retain(|q| q.callback_id != id);
-}
-
-fn handle_callback_failed(ctx: SseSignals, id: String) {
+fn handle_callback_cleanup(ctx: SseSignals, id: String) {
     let SseSignals { mut graph, mut ask_user, .. } = ctx;
     let mut g = graph.write();
     for edge in g.edges.values_mut() {
@@ -602,6 +593,11 @@ fn handle_integration_deleted(ctx: SseSignals, id: String, agent_id: String) {
     let mut s = integrations.write();
     s.forget(&id);
     s.invalidate_agent(&agent_id);
+}
+
+fn handle_trigger_fired(ctx: SseSignals, agent_id: String) {
+    let SseSignals { mut integrations, .. } = ctx;
+    integrations.write().invalidate_agent(&agent_id);
 }
 
 fn handle_integration_test_failed(ctx: SseSignals, reason: String) {

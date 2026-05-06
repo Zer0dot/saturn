@@ -14,17 +14,8 @@ pub use status_bar::*;
 pub use toasts::*;
 pub use toolbar::*;
 
-/// DOM ids shared between `questions_panel.rs` (the popover) and
-/// `toolbar.rs` (the trigger button). Used by the popover's window-level
-/// outside-click guard, which walks `evt.target.closest(...)` to ignore
-/// clicks landing on either element.
-///
-/// Why constants: synthetic `stop_propagation` doesn't shield native
-/// window listeners in Dioxus 0.7 (it only halts vdom dispatch). The
-/// outside-click guard relies on these ids being literal — keep them
-/// in sync between both call sites by importing instead of typing the
-/// string twice. See `(private notes)`.
-pub const QUESTIONS_PANEL_ROOT_ID: &str = "questions-panel-root";
+/// DOM id of the toolbar's questions-panel trigger button. Used by
+/// `questions_panel.rs` to restore focus to the anchor on close. The
+/// panel itself uses the matching constant `PANEL_ID` (private to
+/// `questions_panel.rs`) and `popovertarget` for native toggle.
 pub const QUESTIONS_PANEL_ANCHOR_ID: &str = "questions-panel-anchor";
-pub const QUESTIONS_PANEL_OUTSIDE_SELECTOR: &str =
-    "#questions-panel-root, #questions-panel-anchor";

@@ -47,6 +47,7 @@ pub enum SseEvent {
         msg_type: String,
         payload: String,
         created_at: i64,
+        // Deserialized from SSE but unused — workstream tracked on the agent node instead.
         #[allow(dead_code)]
         workstream: Option<String>,
         #[serde(default)]
@@ -165,5 +166,16 @@ pub enum SseEvent {
     #[serde(rename = "integration_test_failed")]
     IntegrationTestFailed {
         reason: String,
+    },
+
+    /// A schedule, webhook, or watcher fired and queued a system message
+    /// into the agent's inbox. Used to invalidate the integrations summary
+    /// cache so the row body shows fresh `last_polled_at` / `last_fire_at`.
+    #[serde(rename = "trigger_fired")]
+    TriggerFired {
+        agent_id: String,
+        // integration_id, kind, at, message_preview also arrive but the
+        // visualizer only needs agent_id to drive the invalidation. Add
+        // explicit fields if v2 needs to render fire toasts.
     },
 }

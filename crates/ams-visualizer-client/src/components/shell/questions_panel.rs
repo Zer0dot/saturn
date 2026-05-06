@@ -5,94 +5,79 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use crate::components::shell::{
-    QUESTIONS_PANEL_ANCHOR_ID, QUESTIONS_PANEL_OUTSIDE_SELECTOR, QUESTIONS_PANEL_ROOT_ID,
-};
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
 use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
 
+const PANEL_ID: &str = "questions-panel";
+const ANCHOR_ID: &str = "questions-panel-anchor";
+
 /// Dropdown panel anchored below the toolbar badge. Lists all pending
 /// `ask_user` questions with reply UI (or read-only for targeted questions).
+///
+/// Uses the native HTML Popover API (`popover="auto"`): the browser handles
+/// outside-click dismiss, Esc-to-close, and top-layer painting natively. The
+/// toolbar badge uses `popovertarget` for free toggle. We keep
+/// `ui.questions_panel_open: bool` as the source of truth and bidirectionally
+/// sync — `use_effect` drives `showPopover()` / `hidePopover()` on Signal
+/// change, and a `toggle` event listener mirrors browser-driven dismissal
+/// back into the Signal.
 #[component]
 pub fn QuestionsPanel() -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
     let mut ui = use_context::<Signal<UiState>>();
 
-    // Window-level mousedown listener while open. Closes on outside click.
-    //
-    // We can't rely on `evt.stop_propagation()` inside the panel/badge to
-    // shield this listener: Dioxus 0.7's `stop_propagation` only stops the
-    // *synthetic* event from bubbling through the vdom — it does NOT call
-    // `stopPropagation()` on the native browser event (see
-    // dioxus-web/src/dom.rs, which only forwards `prevent_default`). So the
-    // native mousedown reaches `window` regardless. Instead we check the
-    // event target with `Element.closest()` — clicks inside the panel or
-    // the toolbar badge are ignored; everything else closes.
-    //
-    // The signal read MUST happen inside the effect closure — that's what
-    // subscribes the effect to `ui` changes. Reading outside subscribes the
-    // component (so it re-renders) but Dioxus 0.7's effect won't re-run
-    // unless its closure body reads a signal.
+    // The toggle listener is registered once on mount and removed on drop.
+    // We use the popover element's own `toggle` event rather than a
+    // window-level mousedown — the browser tells us when light-dismiss /
+    // Esc has happened, no closest-selector dance needed.
     let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
-    let listeners_for_effect = listeners.clone();
+    let listeners_for_drop = listeners.clone();
+
     use_effect(move || {
-        let is_open = ui.read().questions_panel_open;
-        if is_open {
-            if let Some(window) = web_sys::window() {
-                let target: web_sys::EventTarget = window.into();
-                let mousedown_handle = add_listener(&target, "mousedown", move |evt| {
-                    let Some(t) = evt.target() else { return };
-                    let Ok(elem) = t.dyn_into::<web_sys::Element>() else { return };
-                    if matches!(elem.closest(QUESTIONS_PANEL_OUTSIDE_SELECTOR), Ok(Some(_))) {
-                        return;
-                    }
-                    ui.write().questions_panel_open = false;
-                });
-                // Esc closes regardless of focus — even if the user is
-                // typing in the reply textarea inside the panel. Standard
-                // popover UX. Mirrors `Lightbox` (`components/lightbox.rs`).
-                let keydown_handle = add_listener(&target, "keydown", move |evt| {
-                    let Ok(kev) = evt.dyn_into::<web_sys::KeyboardEvent>() else { return };
-                    if kev.key() == "Escape" {
-                        ui.write().questions_panel_open = false;
-                    }
-                });
-                let mut listeners = listeners_for_effect.borrow_mut();
-                listeners.push(mousedown_handle);
-                listeners.push(keydown_handle);
-            }
-            // Auto-focus the first reply textarea after mount. rAF
-            // because the DOM hasn't been updated yet inside this effect
-            // tick — querying for the panel right now would miss it.
+        let signal_open = ui.read().questions_panel_open;
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+        let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
+        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else { return };
+
+        // Read current popover state via `:popover-open`. Guard against
+        // redundant show/hide calls — would otherwise cause a feedback loop
+        // with the toggle-event listener writing back to the Signal.
+        let popover_open = elem.matches(":popover-open").unwrap_or(false);
+
+        if signal_open && !popover_open {
+            let _ = js_sys::Reflect::get(&html, &"showPopover".into())
+                .and_then(|f| f.dyn_into::<js_sys::Function>())
+                .and_then(|f| f.call0(&html));
+            // Auto-focus first reply textarea. rAF-deferred so the
+            // browser has actually rendered the popover open.
             if let Some(window) = web_sys::window() {
                 let cb = Closure::wrap(Box::new(move || {
                     let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-                    let Some(panel) = doc.get_element_by_id(QUESTIONS_PANEL_ROOT_ID) else { return };
+                    let Some(panel) = doc.get_element_by_id(PANEL_ID) else { return };
                     let Ok(Some(textarea)) = panel.query_selector("textarea") else { return };
-                    let Ok(html) = textarea.dyn_into::<web_sys::HtmlElement>() else { return };
-                    let _ = html.focus();
+                    let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else { return };
+                    let _ = ta_html.focus();
                 }) as Box<dyn FnMut()>);
                 let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
                 cb.forget();
             }
-        } else {
-            listeners_for_effect.borrow_mut().clear();
-            // Restore focus to the toolbar anchor on close, but only if
-            // focus is still inside the panel (i.e. closed by Esc or by
-            // pressing Send). If the user clicked elsewhere, their click
-            // already moved focus — don't yank it back.
-            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-                if let Some(active) = doc.active_element() {
-                    if matches!(
-                        active.closest(&format!("#{QUESTIONS_PANEL_ROOT_ID}")),
-                        Ok(Some(_))
-                    ) {
-                        if let Some(anchor) = doc.get_element_by_id(QUESTIONS_PANEL_ANCHOR_ID) {
-                            if let Ok(html) = anchor.dyn_into::<web_sys::HtmlElement>() {
-                                let _ = html.focus();
-                            }
+        } else if !signal_open && popover_open {
+            let _ = js_sys::Reflect::get(&html, &"hidePopover".into())
+                .and_then(|f| f.dyn_into::<js_sys::Function>())
+                .and_then(|f| f.call0(&html));
+            // Restore focus to the toolbar anchor only when focus still
+            // sits inside the panel (closed by Esc or Send). Clicks
+            // elsewhere already moved focus — don't yank it back.
+            if let Some(active) = doc.active_element() {
+                if matches!(
+                    active.closest(&format!("#{PANEL_ID}")),
+                    Ok(Some(_))
+                ) {
+                    if let Some(anchor) = doc.get_element_by_id(ANCHOR_ID) {
+                        if let Ok(anchor_html) = anchor.dyn_into::<web_sys::HtmlElement>() {
+                            let _ = anchor_html.focus();
                         }
                     }
                 }
@@ -100,17 +85,53 @@ pub fn QuestionsPanel() -> Element {
         }
     });
 
-    if !ui.read().questions_panel_open {
-        return rsx! {};
-    }
+    // Attach the toggle listener once. Deferred to rAF so the popover
+    // element exists by the time we look it up.
+    let listeners_for_init = listeners.clone();
+    use_hook(move || {
+        let Some(window) = web_sys::window() else { return };
+        let cb = Closure::wrap(Box::new(move || {
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+            let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
+            let target: web_sys::EventTarget = elem.into();
+            let handle = add_listener(&target, "toggle", move |evt| {
+                // ToggleEvent.newState = "open" | "closed". Sync Signal on close.
+                let new_state = js_sys::Reflect::get(&evt, &"newState".into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+                if new_state == "open" {
+                    let mut u = ui.write();
+                    if !u.questions_panel_open {
+                        u.questions_panel_open = true;
+                    }
+                } else if new_state == "closed" {
+                    let mut u = ui.write();
+                    if u.questions_panel_open {
+                        u.questions_panel_open = false;
+                    }
+                }
+            });
+            listeners_for_init.borrow_mut().push(handle);
+        }) as Box<dyn FnMut()>);
+        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+        cb.forget();
+    });
+    use_drop(move || {
+        listeners_for_drop.borrow_mut().clear();
+    });
 
     let pending = ask_user.read().pending.clone();
 
     rsx! {
         div {
-            id: QUESTIONS_PANEL_ROOT_ID,
-            class: "fixed top-12 right-4 z-50 bg-gray-900/95 border border-purple-600/40 rounded-lg shadow-2xl backdrop-blur-sm",
-            style: "width: 380px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 5rem);",
+            id: PANEL_ID,
+            popover: "auto",
+            class: "fixed top-12 right-4 z-50 bg-gray-900/95 border border-purple-600/40 rounded-lg shadow-2xl backdrop-blur-sm m-0",
+            // bottom/left explicitly cleared — native popover UA stylesheet
+            // sets `inset: 0`, which combined with our fixed width pins the
+            // box to the top-left in LTR (left: 0 wins over right: 1rem).
+            style: "width: 380px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 5rem); bottom: auto; left: auto;",
 
             // Header
             div {

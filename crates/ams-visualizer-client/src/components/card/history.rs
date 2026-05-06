@@ -485,10 +485,11 @@ fn build_display_items_raw(
 }
 
 /// Collapse runs of N≥2 consecutive `ToolUse` items with the same `tool_name`
-/// into a single `ToolUseBatch`. A still-streaming tail (last item with no
-/// `result_entry`) is excluded from the batch and rendered as its own row so
-/// the user sees the live indicator. Singletons and runs that shrink below 2
-/// after excluding the tail pass through unchanged.
+/// into a single `ToolUseBatch`. In-flight items (no `result_entry` yet) join
+/// the batch immediately — there's no per-tool live indicator to preserve
+/// (the bottom-of-chat "Processing…" pulse handles that), and excluding the
+/// tail caused a one-frame flash where a newly-arriving call renders as a
+/// singleton before snapping into the batch on result arrival.
 fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
     let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
     let mut i = 0;
@@ -499,7 +500,6 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
             continue;
         };
 
-        // Scan forward for matching consecutive ToolUse entries.
         let run_name = run_name.clone();
         let mut run_end = i;
         while run_end + 1 < items.len() {
@@ -511,33 +511,15 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
             }
         }
 
-        // Exclude trailing in-flight tool from the batch — keep its own row
-        // so the live "..." indicator stays visible.
-        let last_streaming = matches!(
-            &items[run_end],
-            DisplayItem::ToolUse { result_entry: None, .. }
-        );
-        let batch_end = if last_streaming && run_end > i {
-            run_end - 1
-        } else if last_streaming {
-            // Single in-flight item — no batch possible.
+        let batch_len = run_end - i + 1;
+        if batch_len < 2 {
             out.push(items[i].clone());
             i += 1;
-            continue;
-        } else {
-            run_end
-        };
-
-        let batch_len = batch_end - i + 1;
-        if batch_len < 2 {
-            // After excluding the streaming tail, only the singleton remains.
-            out.extend(items[i..=run_end].iter().cloned());
-            i = run_end + 1;
             continue;
         }
 
         let mut batch_items: Vec<ToolBatchItem> = Vec::with_capacity(batch_len);
-        for it in &items[i..=batch_end] {
+        for it in &items[i..=run_end] {
             if let DisplayItem::ToolUse {
                 key,
                 call_entry,
@@ -553,27 +535,20 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
             }
         }
 
-        let first_ts = batch_items
+        // Key off the first item's stable per-call key (call_id + ts, set
+        // once when AMS emits the entry). Including last_ts here would shift
+        // the batch's identity every time a new tool joins, collapsing any
+        // expand state the user had set on the row.
+        let batch_key = batch_items
             .first()
-            .and_then(|x| x.call_entry.as_ref().or(x.result_entry.as_ref()))
-            .map(|e| e.created_at as i64)
-            .unwrap_or(0);
-        let last_ts = batch_items
-            .last()
-            .and_then(|x| x.result_entry.as_ref().or(x.call_entry.as_ref()))
-            .map(|e| e.created_at as i64)
-            .unwrap_or(0);
-        let batch_key = format!("batch-{run_name}-{first_ts}-{last_ts}");
+            .map(|x| format!("batch-{run_name}-{}", x.key))
+            .unwrap_or_else(|| format!("batch-{run_name}"));
 
         out.push(DisplayItem::ToolUseBatch {
             key: batch_key,
             tool_name: run_name,
             items: batch_items,
         });
-
-        if last_streaming {
-            out.push(items[run_end].clone());
-        }
 
         i = run_end + 1;
     }
@@ -609,9 +584,7 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     let tick = use_tick(10_000);
 
-    // Reset state when agent changes (component is reused, not remounted)
-    if *current_agent.read() != agent_id {
-        current_agent.set(agent_id.clone());
+    let mut reset_view_state = move || {
         entries.set(Vec::new());
         offset.set(0);
         all_loaded.set(false);
@@ -623,6 +596,12 @@ pub fn HistoryView(agent_id: String) -> Element {
         last_pending_count.set(0);
         local_stream_text.set(None);
         expanded_set.set(std::collections::HashSet::new());
+    };
+
+    // Reset state when agent changes (component is reused, not remounted)
+    if *current_agent.read() != agent_id {
+        current_agent.set(agent_id.clone());
+        reset_view_state();
         // Baseline the invalidation counter so we don't refetch-loop on a
         // pre-existing bump that belongs to the old agent.
         last_invalidation.set(
@@ -647,17 +626,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             .unwrap_or(0);
         if current > last_invalidation() {
             last_invalidation.set(current);
-            entries.set(Vec::new());
-            offset.set(0);
-            all_loaded.set(false);
-            loading.set(false);
-            initial_loaded.set(false);
-            needs_scroll_bottom.set(false);
-            is_at_bottom.set(true);
-            last_stream_len.set(0);
-            last_pending_count.set(0);
-            local_stream_text.set(None);
-            expanded_set.set(std::collections::HashSet::new());
+            reset_view_state();
         }
     });
 
@@ -1280,51 +1249,7 @@ fn ToolUseRow(
     expanded: bool,
     on_toggle: EventHandler<()>,
 ) -> Element {
-    let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
-    // Extract a short result preview for the collapsed state
-    let result_preview = result_content.as_ref().map(|c| {
-        let raw = extract_tool_result_text(c);
-        truncate_text(&raw, 60).to_string()
-    });
-    rsx! {
-        div {
-            class: "flex justify-start",
-            div {
-                class: "max-w-[90%] px-3 py-1.5 rounded-lg bg-amber-900/10 border border-amber-800/20 text-xs text-amber-300/70 cursor-pointer hover:bg-amber-900/20 transition-colors",
-                onclick: move |_| on_toggle.call(()),
-                div {
-                    class: "flex items-center gap-2",
-                    span { class: "text-amber-400/50", "{arrow}" }
-                    span { class: "font-mono text-amber-300", "{tool_name}" }
-                    if let Some(ref preview) = result_preview {
-                        if !expanded {
-                            span { class: "text-gray-500 truncate", "{preview}" }
-                        }
-                    }
-                }
-                if expanded {
-                    div {
-                        class: "mt-2 border-t border-amber-800/20 pt-2 text-gray-400",
-                        if let Some(ref cc) = call_content {
-                            div {
-                                class: "mb-2",
-                                {render_tool_call_args(cc)}
-                            }
-                        }
-                        if let Some(ref rc) = result_content {
-                            div {
-                                span { class: "text-amber-400/60 font-mono text-[10px]", "result" }
-                                pre {
-                                    class: "mt-1 whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-gray-400",
-                                    {extract_tool_result_text(rc)}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    render_tool_row(tool_name, call_content, result_content, expanded, on_toggle, false)
 }
 
 /// Group of N≥2 same-named tool calls. Collapsed by default into a single
@@ -1349,7 +1274,10 @@ fn ToolUseBatchRow(
             class: "flex flex-col gap-0.5 border-l-2 border-amber-800/40 pl-2 my-1",
             div {
                 class: "text-[11px] text-amber-300 font-semibold flex items-center gap-1.5 cursor-pointer hover:bg-amber-900/10 rounded px-1 py-0.5 transition-colors",
-                onclick: move |_| on_toggle_self.call(()),
+                onclick: move |_| {
+                    if click_during_text_selection() { return; }
+                    on_toggle_self.call(());
+                },
                 span { class: "text-amber-400/60", "{arrow}" }
                 span { class: "font-mono", "{tool_name}" }
                 span { class: "text-amber-400/70 text-[10px] uppercase tracking-wider", "\u{00d7}{count} calls" }
@@ -1385,42 +1313,111 @@ fn ToolBatchChildRow(
     expanded: bool,
     on_toggle: EventHandler<()>,
 ) -> Element {
+    render_tool_row(tool_name, call_content, result_content, expanded, on_toggle, true)
+}
+
+/// True when the user just drag-selected text. Suppresses click-to-toggle on
+/// expandable rows so a select-and-release inside an expanded body (typical
+/// when copying a tool's args/result) doesn't also collapse the row.
+fn click_during_text_selection() -> bool {
+    web_sys::window()
+        .and_then(|w| w.get_selection().ok().flatten())
+        .and_then(|s| s.to_string().as_string())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+}
+
+fn render_tool_row(
+    tool_name: String,
+    call_content: Option<Value>,
+    result_content: Option<Value>,
+    expanded: bool,
+    on_toggle: EventHandler<()>,
+    compact: bool,
+) -> Element {
     let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" };
+    let preview_limit = if compact { 80 } else { 60 };
     let result_preview = result_content.as_ref().map(|c| {
-        truncate_text(&extract_tool_result_text(c), 80).to_string()
+        truncate_text(&extract_tool_result_text(c), preview_limit).to_string()
     });
-    rsx! {
+    let header_gap = if compact { "gap-1.5" } else { "gap-2" };
+    let name_class = if compact {
+        "font-mono text-amber-300/90"
+    } else {
+        "font-mono text-amber-300"
+    };
+    let details_class = if compact {
+        "mt-1 ml-3 text-gray-400 text-[10px]"
+    } else {
+        "mt-2 border-t border-amber-800/20 pt-2 text-gray-400"
+    };
+    let args_wrapper_class = if compact { "mb-1" } else { "mb-2" };
+    let result_label_class = if compact {
+        "text-amber-400/60 font-mono text-[9px]"
+    } else {
+        "text-amber-400/60 font-mono text-[10px]"
+    };
+    let result_pre_class = if compact {
+        "mt-0.5 whitespace-pre-wrap break-words max-h-32 overflow-y-auto text-gray-400"
+    } else {
+        "mt-1 whitespace-pre-wrap break-words max-h-48 overflow-y-auto text-gray-400"
+    };
+
+    let body = rsx! {
         div {
-            class: "text-[11px] text-amber-300/70 cursor-pointer hover:bg-amber-900/10 rounded px-1 py-0.5 transition-colors",
-            onclick: move |_| on_toggle.call(()),
+            class: "flex items-center {header_gap}",
+            span { class: "text-amber-400/50", "{arrow}" }
+            span { class: name_class, "{tool_name}" }
+            if let Some(ref preview) = result_preview {
+                if !expanded {
+                    span { class: "text-gray-500 truncate", "{preview}" }
+                }
+            }
+        }
+        if expanded {
             div {
-                class: "flex items-center gap-1.5",
-                span { class: "text-amber-400/50", "{arrow}" }
-                span { class: "font-mono text-amber-300/90", "{tool_name}" }
-                if let Some(ref preview) = result_preview {
-                    if !expanded {
-                        span { class: "text-gray-500 truncate", "{preview}" }
+                class: details_class,
+                if let Some(ref cc) = call_content {
+                    div {
+                        class: args_wrapper_class,
+                        {render_tool_call_args(cc)}
+                    }
+                }
+                if let Some(ref rc) = result_content {
+                    div {
+                        span { class: result_label_class, "result" }
+                        pre {
+                            class: result_pre_class,
+                            {extract_tool_result_text(rc)}
+                        }
                     }
                 }
             }
-            if expanded {
+        }
+    };
+
+    if compact {
+        rsx! {
+            div {
+                class: "text-[11px] text-amber-300/70 cursor-pointer hover:bg-amber-900/10 rounded px-1 py-0.5 transition-colors",
+                onclick: move |_| {
+                    if click_during_text_selection() { return; }
+                    on_toggle.call(());
+                },
+                {body}
+            }
+        }
+    } else {
+        rsx! {
+            div {
+                class: "flex justify-start",
                 div {
-                    class: "mt-1 ml-3 text-gray-400 text-[10px]",
-                    if let Some(ref cc) = call_content {
-                        div {
-                            class: "mb-1",
-                            {render_tool_call_args(cc)}
-                        }
-                    }
-                    if let Some(ref rc) = result_content {
-                        div {
-                            span { class: "text-amber-400/60 font-mono text-[9px]", "result" }
-                            pre {
-                                class: "mt-0.5 whitespace-pre-wrap break-words max-h-32 overflow-y-auto text-gray-400",
-                                {extract_tool_result_text(rc)}
-                            }
-                        }
-                    }
+                    class: "max-w-[90%] px-3 py-1.5 rounded-lg bg-amber-900/10 border border-amber-800/20 text-xs text-amber-300/70 cursor-pointer hover:bg-amber-900/20 transition-colors",
+                    onclick: move |_| {
+                        if click_during_text_selection() { return; }
+                        on_toggle.call(());
+                    },
+                    {body}
                 }
             }
         }
@@ -1469,7 +1466,10 @@ fn AgentMessageChip(
             class: "flex justify-start",
             div {
                 class: "max-w-[85%] px-3 py-1.5 rounded-lg bg-gray-800/30 border border-gray-600/30 text-xs cursor-pointer hover:bg-gray-800/50 transition-colors",
-                onclick: move |_| on_toggle.call(()),
+                onclick: move |_| {
+                    if click_during_text_selection() { return; }
+                    on_toggle.call(());
+                },
                 div {
                     class: "flex items-center gap-2",
                     span { class: "text-gray-400", "{arrow}" }

@@ -52,6 +52,7 @@ pub fn HttpFormModal(
                 body_schema: serde_json::json!({}),
                 auth_kind: HttpAuthKind::None,
                 credential_status: crate::models::CredentialStatus::NotApplicable,
+                credential_lookup_name: None,
                 tool_name: String::new(),
                 tool_description: String::new(),
             },
@@ -404,6 +405,7 @@ fn auth_kind_str(k: HttpAuthKind) -> &'static str {
         HttpAuthKind::Bearer => "bearer",
         HttpAuthKind::ApiKey => "api_key",
         HttpAuthKind::Basic => "basic",
+        HttpAuthKind::UrlInline => "url_inline",
     }
 }
 

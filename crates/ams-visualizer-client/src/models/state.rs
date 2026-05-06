@@ -28,7 +28,9 @@ impl GraphState {
     }
 
     pub fn ensure_edge(&mut self, from: String, to: String) -> &mut Edge {
-        self.edges.entry((from.clone(), to.clone())).or_insert_with(|| Edge::new(from, to))
+        self.edges
+            .entry((from, to))
+            .or_insert_with_key(|(f, t)| Edge::new(f.clone(), t.clone()))
     }
 }
 
@@ -188,6 +190,26 @@ impl Default for SimParams {
 pub struct SimState {
     pub running: bool,
     pub params: SimParams,
+    /// Cached agent-id list reused across `sim::tick()` calls so the 60Hz
+    /// rAF loop doesn't reallocate `Vec<String>` from `nodes.keys()` every
+    /// frame. Validated against the live topology before each tick and
+    /// rebuilt only when membership changes.
+    pub agent_ids: Vec<String>,
+}
+
+impl SimState {
+    /// Refresh `agent_ids` to match `nodes`'s key set. Returns the cached slice.
+    /// Cheap path: same length and every cached id still present (membership
+    /// unchanged) — no allocation. Otherwise rebuilds the cache from scratch.
+    pub fn sync_agent_ids<V>(&mut self, nodes: &HashMap<String, V>) -> &[String] {
+        let in_sync = self.agent_ids.len() == nodes.len()
+            && self.agent_ids.iter().all(|id| nodes.contains_key(id));
+        if !in_sync {
+            self.agent_ids.clear();
+            self.agent_ids.extend(nodes.keys().cloned());
+        }
+        &self.agent_ids
+    }
 }
 
 

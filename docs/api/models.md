@@ -227,7 +227,7 @@ A connection granting an agent access to an effect node's tool. When connected, 
 
 ## Integration (Stream 3)
 
-The successor to `EffectNode`. Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Four kinds, discriminated by the `kind` field on the envelope and on the nested `config`.
+The successor to `EffectNode`. Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Five kinds, discriminated by the `kind` field on the envelope and on the nested `config`.
 
 ```json
 {
@@ -243,7 +243,7 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
 }
 ```
 
-- `kind`: `"http" | "mcp" | "schedule" | "webhook"`. **Creatable via REST `POST /agents/{id}/integrations`:** `http` only. **Creatable via agent tools:** `http` (via `create_http_integration`, Stream 4a) and `schedule` (via `create_schedule`, Stream 4b). `mcp` and `webhook` ship in Streams 4c/4d/5; for now they return `422 kind_not_yet_implemented` on REST POST. Shapes for all four are defined here so the visualizer's types lock in.
+- `kind`: `"http" | "mcp" | "schedule" | "webhook" | "watcher"`. **Creatable via REST `POST /agents/{id}/integrations`:** `http` only. **Creatable via agent tools:** `http` (via `create_http_integration`, Stream 4a), `schedule` (via `create_schedule`, Stream 4b — recurring or one-shot), `webhook` (via `create_inbound_webhook`, Stream 4c), `mcp` (via `create_mcp_integration`, Stream 4d), and `watcher` (via `create_watcher` and the catalog one-shot `install_common_integration`, Stream watchers). REST POST for `schedule` / `webhook` / `mcp` / `watcher` returns `422 use_agent_tool`. Shapes for all five are defined here so the visualizer's types lock in.
 - `scope`: `"self_only" | "shared" | "pending_review"`. Default on create is `self_only`. Promotion to `shared` is gated on the reviewer flow (Stream 6).
 - `created_by` and `created_by_agent` are mutually exclusive — exactly one populated. User-created → `created_by`; agent-created via tool → `created_by_agent`.
 
@@ -252,34 +252,61 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
 ```json
 {
   "kind": "http",
-  "url": "string (templated, may contain {{placeholders}})",
+  "url": "string (templated, may contain {{placeholders}} and optionally {{$credential}})",
   "method": "GET | POST | PUT | PATCH | DELETE",
   "headers": { "key": "value" },
   "body_schema": "JSON schema describing the request body",
-  "auth_kind": "none | bearer | api_key | basic",
+  "auth_kind": "none | bearer | api_key | basic | url_inline",
   "credential_status": "set | missing | n_a",
   "tool_name": "string (agent-callable tool name)",
-  "tool_description": "string"
+  "tool_description": "string",
+  "credential_lookup_name": "string | null"
 }
 ```
 
-Note: no `credential_handling` field — HTTP integrations are always AMS-substituted (the secret never enters the agent's bash). If/when bash-env credentials become a real kind, they get a separate variant.
+**`auth_kind` semantics:**
+
+- `none` — unauthenticated request.
+- `bearer` — `Authorization: Bearer <decrypted>` header.
+- `api_key` — `Authorization: <decrypted>` header (raw, no scheme prefix).
+- `basic` — `Authorization: Basic <base64(user:pass)>` derived from a `user:password` plaintext credential.
+- `url_inline` — substitute the decrypted credential into the URL via the `{{$credential}}` placeholder; no `Authorization` header added. Used by APIs that authenticate via URL path (Telegram bot API: `https://api.telegram.org/bot{{$credential}}/sendMessage`). The URL **must** contain `{{$credential}}` when this auth_kind is set; AMS rejects at request time if missing.
+
+**`credential_lookup_name`** (catalog β): when set, `http_effect` resolves the credential by name lookup against the `credentials` table instead of via the FK column on the `integrations` row. Used when an HTTP integration shares a credential collected by a sibling integration — e.g., the catalog β Telegram entry's `telegram_send_message` HTTP integration reuses the watcher's `TELEGRAM_BOT_TOKEN` collection at `watcher:<watcher_id>:TELEGRAM_BOT_TOKEN`. **Mutually exclusive with the `credential_id` FK semantically — if both are set, lookup-by-name wins** so catalog-installed integrations can't fall back to a stale FK row.
+
+Note: no `credential_handling` field — HTTP integrations are always AMS-substituted (the secret never enters the agent's bash). The plaintext lives only on the request-handler stack frame; never logged, returned, or surfaced to the agent.
 
 ### `McpIntegrationConfig`
 
 ```json
 {
   "kind": "mcp",
-  "server_target": "string (stdio command path | http URL | sse URL)",
-  "server_kind": "stdio | http | sse",
-  "available_tools": ["tool1", "tool2"],
-  "status": "connecting | connected | disconnected | error",
-  "credential_status": "set | missing | n_a",
+  "server_target": "npx",
+  "server_kind": "stdio",
+  "available_tools": ["send_message", "list_chats"],
+  "status": "pending_credentials | connecting | connected | disconnected | error",
+  "credential_status": "missing | n_a",
+  "command": "npx",
+  "args": ["-y", "@modelcontextprotocol/server-telegram"],
+  "env_var_names": ["TELEGRAM_BOT_TOKEN"],
   "last_error": "string | null"
 }
 ```
 
-`status: "connecting"` is the in-flight handshake state — without it, child-process MCP servers flicker disconnected→connected on bootstrap.
+**Status flow** (Stream 4d wires this up):
+
+- `pending_credentials` — agent called `create_mcp_integration` with `env_credentials`; AMS opened one `ask_user` callback per env var and is waiting on user answers.
+- `connecting` — handshake in flight (transient; observable when credentials had been collected and AMS is spawning the child).
+- `connected` — handshake succeeded; tool catalog populated in `available_tools`. The agent sees these tools next turn prefixed as `mcp_<integration_name>_<tool>`.
+- `error` — handshake failed or server crashed; `last_error` carries the message. Agent can call `create_mcp_integration` again with corrected args / credentials.
+- `disconnected` — set by `supervisor.deregister` (currently only on `delete_integration`).
+
+**Stream 4d-specific extras** (not in the original Stream 3 contract reply but written by `create_mcp_integration`):
+
+- `command`, `args` — the spawn target. `command` is resolved via PATH (typically `npx`).
+- `env_var_names` — the names of env vars the user is being / was asked for via `ask_user`. The values themselves never appear in the config — they live in the `credentials` table under deterministic names (`mcp:{integration_id}:{env_var}`) and are decrypted + injected into the server's env at spawn time.
+
+**Tool catalog**: `available_tools` is a snapshot of the server's tool list captured at handshake. `tools/list_changed` notifications are not yet handled (Phase 5.2); a server that adds tools after handshake won't be visible until the integration is recreated.
 
 ### `ScheduleConfig`
 
@@ -320,13 +347,80 @@ Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and o
 {
   "kind": "webhook",
   "context_prefix": "User said:",
-  "url": "https://ams.example.com/webhooks/abc123",
-  "shared_secret_set": true,
+  "url": "/webhooks/abc123def456…",
   "last_received_at": 1714000000
 }
 ```
 
-The shared-secret value is never returned over the wire; only `shared_secret_set: bool`.
+**`url`** is the path-form URL (`/webhooks/<token>`); the visualizer composes the absolute URL by prefixing `window.location.origin`. The agent receives the absolute URL exactly once, when the `create_inbound_webhook` tool returns successfully. The token in the path is the secret — anyone who can read this string can fire the webhook (URL-as-capability pattern, mirroring Slack/Discord incoming webhooks). If the URL leaks, delete + recreate the integration to rotate.
+
+**`context_prefix`** is prepended to inbound payloads before the headers/body section. Optional.
+
+**`last_received_at`** is the epoch second of the most-recent inbound POST, or `null` if the webhook has never received one.
+
+There is no `shared_secret_set` field. The original contract proposed a header-based shared secret on top of the URL, but during Stream 4c the design moved to URL-as-capability — the URL token serves both roles. Removed for clarity; visualizers using the old field should drop it.
+
+### `WatcherConfig`
+
+Agent-defined polling primitive. AMS runs `poll_command` in the agent's sandbox on a cadence; exit 0 + non-empty stdout = fire (queues a system message in the agent's inbox), empty stdout = no fire = no LLM cost. Fills the gap between `schedule` (every fire = full LLM dispatch — wrong for chat) and `webhook` (the service pushes to your URL — needs a public URL).
+
+```json
+{
+  "kind": "watcher",
+  "poll_command": "curl -sS -m 30 \"https://api.telegram.org/bot$TG_TOKEN/getUpdates?timeout=25&offset=$(cat .offset)\" | jq -c ...",
+  "interval_seconds": 0,
+  "on_fire_message": "Telegram message at {timestamp}: {stdout}",
+  "timeout_seconds": 35,
+  "description": "Telegram bot inbox poller",
+  "enabled": true,
+  "last_polled_at": 1714000005,
+  "consecutive_errors": 0,
+  "last_errors": ["exit 1: Connection refused", "..."],
+  "credential_refs": [
+    { "name": "TG_TOKEN", "source_credential_name": "watcher:abc-123:TELEGRAM_BOT_TOKEN" }
+  ]
+}
+```
+
+**Timing**:
+
+- `interval_seconds = 0` is the headline mode: re-issue the poll command immediately after exit. Combined with a long-poll API (Telegram's `getUpdates?timeout=25`), this lands chat alerts at sub-3-second latency.
+- `interval_seconds > 0` waits that many wall-clock seconds between exits and the next start (suitable for RSS / GitHub PR list polling).
+- `timeout_seconds` is the per-poll hard cap (default 60, max 600). Long-poll watchers typically set 30+ to cover the API's poll window.
+- `last_polled_at` is the epoch second of the most recent poll completion (whether it fired or not). Distinct from `last_fire_at` (top-level integration-row column, only updates on actual fire).
+
+**Status flow** (surfaced via the integration summary's `status` field; derived on read, not stored):
+
+- `idle` — enabled but never polled (newly created, before first dispatcher tick).
+- `enabled` — enabled and successfully polling (`consecutive_errors == 0`).
+- `errors` — enabled but `consecutive_errors > 0`. Backoff is `max(interval_seconds, 1) * 2^N` capped at 300s.
+- `disabled` — `enabled = false`. Either the agent paused it via `update_watcher`, or auto-disabled after 20 consecutive errors. Auto-disable posts a `[watcher-auto-disabled:<id>]` system message to the owning agent's inbox naming the watcher and last error; agent re-enables via `update_watcher(enabled=true)` (resets `consecutive_errors=0` but preserves `last_errors` as audit trail).
+
+**`credential_refs`** is a list of `CredentialRef` objects (see below) that map env var names to credentials in the `credentials` table. At poll time, AMS decrypts each and injects via the spawn env. Plaintext lives only on the spawned task's stack — agent never sees it; AMS_* env vars stay scrubbed; safe-env whitelist still applies.
+
+**`on_fire_message`** is the entire prompt body the recipient agent sees on each fire (mirrors `create_schedule`'s `message`). AMS auto-prepends `[trigger:watcher:<integration_id>]\n` and substitutes five placeholders before delivery: `{stdout}` (4KB-inline-truncated), `{timestamp}` (ISO 8601 UTC), `{watcher_name}`, `{watcher_id}`, `{overflow_path}` (absolute path to the full-payload file).
+
+**Overflow file**: the full uncapped stdout is written per-fire to `<workspace>/.watcher/<integration_id>.last_output`. The agent reads it via `read_file` if the inline 4KB head isn't enough (Telegram batch with 30 messages, GitHub PR list with 50 results, etc.). `delete_watcher` removes the file as part of cleanup.
+
+**`last_errors`** is a 5-entry FIFO ring buffer of stderr-truncated entries (4KB cap each). New errors push to the back; the oldest gets dropped at length 5. **Not** reset on success — it's a sliding window for diagnostic continuity even after `consecutive_errors` resets.
+
+#### `CredentialRef`
+
+One env var the watcher's `poll_command` will see, sourced from the `credentials` table by name.
+
+```json
+{
+  "name": "TG_TOKEN",
+  "source_credential_name": "watcher:<integration_id>:<env_var>"
+}
+```
+
+- **`name`** — env var name the spawned `poll_command` sees (e.g., `TG_TOKEN`).
+- **`source_credential_name`** — lookup key in the `credentials` table. Two shapes:
+  - `mcp:<integration_id>:<env_var>` — reused from an MCP integration the agent already collected credentials for (`env_credentials_to_reuse` on `create_watcher`).
+  - `watcher:<integration_id>:<env_var>` — collected by this watcher's own `create_watcher` flow via a `watcher_credential` callback (`env_credentials_to_collect`).
+
+**Reference, not snapshot**: rotation in the source MCP propagates; deletion of the source MCP causes the next poll to error cleanly with the named env var so the agent can fix the reference.
 
 ## GithubConnectionStatus
 

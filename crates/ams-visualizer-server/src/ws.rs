@@ -113,8 +113,18 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
 
     // Outbound task: forward broadcast messages to this socket
     let outbound = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
-            // Don't echo cursor/focus/typing back to the sender
+        loop {
+            let msg = match rx.recv().await {
+                Ok(msg) => msg,
+                Err(broadcast::error::RecvError::Closed) => break,
+                // Cursors/typing/positions are eventually consistent — the next
+                // frame supersedes the dropped ones — so a lagged client is
+                // better off skipping ahead than getting disconnected.
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(skipped = n, "WS broadcast receiver lagged");
+                    continue;
+                }
+            };
             let skip = match &msg {
                 ServerMessage::Cursor { user_id, .. }
                 | ServerMessage::Focus { user_id, .. }

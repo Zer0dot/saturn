@@ -1,13 +1,12 @@
 //! Per-row kebab dropdown for an integration row. Edit · Test (HTTP only) ·
-//! Remove. Closes on outside-click via a window-level mousedown listener
-//! registered while open.
-
-use std::cell::RefCell;
-use std::rc::Rc;
+//! Remove. Uses the native HTML Popover API (`popover="auto"`) for
+//! light-dismiss, Esc-to-close, and single-click retarget (opening another
+//! row's kebab auto-closes this one). Baseline-supported since 2025; no
+//! window-level listener, no backdrop, no stop_propagation gymnastics.
+//! `popovertarget` on the trigger button toggles the popover natively.
 
 use dioxus::prelude::*;
 
-use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::models::IntegrationKind;
 
 #[component]
@@ -17,80 +16,56 @@ pub fn RowKebabMenu(
     on_test: EventHandler<()>,
     on_remove: EventHandler<()>,
 ) -> Element {
-    let mut open = use_signal(|| false);
-    let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
-
-    // The signal read MUST happen inside the effect closure — that's what
-    // subscribes the effect to `open` changes. Reading outside subscribes
-    // the component but Dioxus 0.7's effect won't re-run unless its closure
-    // body reads a signal.
-    let listeners_for_effect = listeners.clone();
-    use_effect(move || {
-        let is_open = open();
-        if is_open {
-            if let Some(window) = web_sys::window() {
-                let target: web_sys::EventTarget = window.into();
-                let handle = add_listener(&target, "mousedown", move |evt| {
-                    // Close on any outside click. The button click and menu
-                    // item clicks call stop_propagation in the rsx below so
-                    // the listener doesn't see them.
-                    if evt.target().is_some() {
-                        open.set(false);
-                    }
-                });
-                listeners_for_effect.borrow_mut().push(handle);
-            }
-        } else {
-            listeners_for_effect.borrow_mut().clear();
-        }
+    // Per-instance popover id so each row's button targets only its own menu.
+    let popover_id = use_hook(|| {
+        format!(
+            "kebab-{}",
+            (js_sys::Math::random() * 1.0e12) as u64
+        )
     });
-
     let is_http = kind == IntegrationKind::Http;
 
     rsx! {
         div {
             class: "relative",
-            onmousedown: move |evt| evt.stop_propagation(),
+            // The row's onclick opens the integration's edit modal — synthetic
+            // stop_propagation is fine here since that handler is also Dioxus-side.
             onclick: move |evt| evt.stop_propagation(),
             button {
                 class: "px-1.5 py-0.5 text-gray-500 hover:text-gray-200 hover:bg-gray-800 rounded text-sm leading-none",
-                onclick: move |_| {
-                    let cur = open();
-                    open.set(!cur);
-                },
+                popovertarget: popover_id.as_str(),
                 "\u{22ee}"
             }
-            if open() {
-                div {
-                    class: "absolute right-0 top-full mt-1 z-30 bg-gray-900 border border-gray-700 rounded shadow-xl min-w-[110px] py-1",
+            div {
+                id: popover_id.as_str(),
+                popover: "auto",
+                // Position relative to the trigger button. `popover="auto"`
+                // paints the menu in the top layer but its box-model + offset
+                // resolution still use the nearest positioned ancestor.
+                class: "absolute right-0 top-full mt-1 bg-gray-900 border border-gray-700 rounded shadow-xl min-w-[110px] py-1 m-0",
+                button {
+                    class: "w-full text-left text-[11px] px-3 py-1 hover:bg-gray-800 text-gray-200",
+                    popovertarget: popover_id.as_str(),
+                    popovertargetaction: "hide",
+                    onclick: move |_| on_edit.call(()),
+                    "Edit"
+                }
+                if is_http {
                     button {
                         class: "w-full text-left text-[11px] px-3 py-1 hover:bg-gray-800 text-gray-200",
-                        onclick: move |_| {
-                            open.set(false);
-                            on_edit.call(());
-                        },
-                        "Edit"
+                        popovertarget: popover_id.as_str(),
+                        popovertargetaction: "hide",
+                        onclick: move |_| on_test.call(()),
+                        "Test"
                     }
-                    if is_http {
-                        button {
-                            class: "w-full text-left text-[11px] px-3 py-1 hover:bg-gray-800 text-gray-200",
-                            onclick: move |_| {
-                                open.set(false);
-                                on_test.call(());
-                            },
-                            "Test"
-                        }
-                    }
-                    div { class: "h-px bg-gray-800 my-1" }
-                    button {
-                        class: "w-full text-left text-[11px] px-3 py-1 hover:bg-rose-900/40 text-rose-300",
-                        onclick: move |_| {
-                            open.set(false);
-                            on_remove.call(());
-                        },
-                        "Remove"
-                    }
+                }
+                div { class: "h-px bg-gray-800 my-1" }
+                button {
+                    class: "w-full text-left text-[11px] px-3 py-1 hover:bg-rose-900/40 text-rose-300",
+                    popovertarget: popover_id.as_str(),
+                    popovertargetaction: "hide",
+                    onclick: move |_| on_remove.call(()),
+                    "Remove"
                 }
             }
         }

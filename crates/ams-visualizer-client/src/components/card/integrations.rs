@@ -15,10 +15,12 @@ use crate::components::integrations::http_form::HttpFormModal;
 use crate::components::integrations::mcp_form::McpDetailModal;
 use crate::components::integrations::row_menu::RowKebabMenu;
 use crate::components::integrations::schedule_form::ScheduleDetailModal;
+use crate::components::integrations::watcher_form::WatcherDetailModal;
 use crate::helpers::color::user_color;
 use crate::helpers::format::relative_time;
 use crate::helpers::hooks::use_tick;
 use crate::helpers::schedule::human_readable_schedule;
+use crate::helpers::watcher::human_readable_watcher;
 use crate::models::{
     GraphState, Integration, IntegrationKind, IntegrationScope,
     IntegrationSummary, IntegrationsState, ToastKind, ToastState, UsersState,
@@ -37,10 +39,12 @@ pub fn IntegrationsView(agent_id: String) -> Element {
 
     // Modal state — kind-routed.
     // `http_modal`: `Some(None)` for Add, `Some(Some(detail))` for Edit.
-    // `schedule_modal` / `mcp_modal`: `Some(detail)` for read-only details.
+    // `schedule_modal` / `mcp_modal` / `watcher_modal`: `Some(detail)` for
+    // read-only details.
     let mut http_modal = use_signal(|| Option::<Option<Integration>>::None);
     let mut schedule_modal = use_signal(|| Option::<Integration>::None);
     let mut mcp_modal = use_signal(|| Option::<Integration>::None);
+    let mut watcher_modal = use_signal(|| Option::<Integration>::None);
 
     // Reset on agent change.
     if *current_agent.read() != agent_id {
@@ -50,6 +54,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         http_modal.set(None);
         schedule_modal.set(None);
         mcp_modal.set(None);
+        watcher_modal.set(None);
         last_invalidation.set(
             integrations
                 .read()
@@ -90,7 +95,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                 Ok(list) => {
                     let detail_ids: Vec<String> = list
                         .iter()
-                        .filter(|s| matches!(s.kind, IntegrationKind::Schedule | IntegrationKind::Mcp))
+                        .filter(|s| matches!(s.kind, IntegrationKind::Schedule | IntegrationKind::Mcp | IntegrationKind::Watcher))
                         .map(|s| s.id.clone())
                         .collect();
                     integrations.write().put_summaries(id.clone(), list);
@@ -147,7 +152,12 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         .collect();
     let triggers: Vec<IntegrationSummary> = list
         .iter()
-        .filter(|s| matches!(s.kind, IntegrationKind::Schedule | IntegrationKind::Webhook))
+        .filter(|s| {
+            matches!(
+                s.kind,
+                IntegrationKind::Schedule | IntegrationKind::Webhook | IntegrationKind::Watcher
+            )
+        })
         .cloned()
         .collect();
 
@@ -212,7 +222,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No HTTP integrations".to_string(),
                     show_add: true,
                     on_add: move |_| open_add(()),
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal, watcher_modal),
                 }
                 IntegrationSection {
                     title: "MCP".to_string(),
@@ -221,7 +231,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No MCP integrations".to_string(),
                     show_add: false,
                     on_add: move |_| {},
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal, watcher_modal),
                 }
                 IntegrationSection {
                     title: "Triggers".to_string(),
@@ -230,7 +240,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     empty_label: "No schedules or webhooks".to_string(),
                     show_add: false,
                     on_add: move |_| {},
-                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal),
+                    on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal, watcher_modal),
                 }
             }
 
@@ -258,22 +268,32 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     on_close: move |_| mcp_modal.set(None),
                 }
             }
+
+            // Watcher details modal (read-only).
+            if let Some(detail) = watcher_modal.read().clone() {
+                WatcherDetailModal {
+                    integration: detail,
+                    on_close: move |_| watcher_modal.set(None),
+                }
+            }
         }
     }
 }
 
 /// Pick the right modal for an integration kind. HTTP opens the editable
-/// form; schedule and MCP open read-only detail views; webhook falls
-/// back to the HTTP form for now (no dedicated detail surface yet).
+/// form; schedule, MCP, and watcher open read-only detail views; webhook
+/// falls back to the HTTP form for now (no dedicated detail surface yet).
 fn route_open_modal(
     detail: Integration,
     mut http_modal: Signal<Option<Option<Integration>>>,
     mut schedule_modal: Signal<Option<Integration>>,
     mut mcp_modal: Signal<Option<Integration>>,
+    mut watcher_modal: Signal<Option<Integration>>,
 ) {
     match detail.kind {
         IntegrationKind::Schedule => schedule_modal.set(Some(detail)),
         IntegrationKind::Mcp => mcp_modal.set(Some(detail)),
+        IntegrationKind::Watcher => watcher_modal.set(Some(detail)),
         _ => http_modal.set(Some(Some(detail))),
     }
 }
@@ -349,6 +369,7 @@ fn IntegrationRow(
         IntegrationKind::Mcp => ("mcp", "bg-gray-800 text-gray-300"),
         IntegrationKind::Schedule => ("schedule", "bg-purple-900/40 text-purple-300"),
         IntegrationKind::Webhook => ("webhook", "bg-cyan-900/40 text-cyan-300"),
+        IntegrationKind::Watcher => ("watcher", "bg-teal-900/40 text-teal-300"),
     };
 
     let status_pill = render_status_pill(&summary);
@@ -487,8 +508,8 @@ fn IntegrationRow(
     }
 }
 
-/// Per-kind row body. Schedules pull the friendly headline + message
-/// preview from the cached `Integration` detail in `IntegrationsState`;
+/// Per-kind row body. Schedules and watchers pull a friendly headline +
+/// message preview from the cached `Integration` detail in `IntegrationsState`;
 /// HTTP/MCP/Webhook keep the simpler status-pill row.
 fn row_body(
     summary: &IntegrationSummary,
@@ -499,6 +520,11 @@ fn row_body(
         let integrations = use_context::<Signal<IntegrationsState>>();
         let detail = integrations.read().details.get(&summary.id).cloned();
         return render_schedule_body(detail);
+    }
+    if summary.kind == IntegrationKind::Watcher {
+        let integrations = use_context::<Signal<IntegrationsState>>();
+        let detail = integrations.read().details.get(&summary.id).cloned();
+        return render_watcher_body(detail);
     }
     rsx! {
         div {
@@ -533,6 +559,33 @@ fn render_schedule_body(detail: Option<Integration>) -> Element {
             div {
                 class: "mt-0.5 text-[10px] text-gray-500 truncate",
                 "\u{201C}{message_preview}\u{201D}"
+            }
+        }
+    }
+}
+
+fn render_watcher_body(detail: Option<Integration>) -> Element {
+    let Some(integration) = detail else {
+        return rsx! {
+            div { class: "text-[10px] text-gray-500 italic", "loading watcher…" }
+        };
+    };
+    let crate::models::IntegrationConfig::Watcher(ref cfg) = integration.config else {
+        return rsx! {};
+    };
+
+    let primary = human_readable_watcher(&integration);
+    let preview = crate::helpers::format::truncate_text(&cfg.on_fire_message, 60);
+
+    rsx! {
+        div {
+            class: "text-[10px] text-gray-100",
+            "{primary}"
+        }
+        if !cfg.on_fire_message.is_empty() {
+            div {
+                class: "mt-0.5 text-[10px] text-gray-500 truncate",
+                "\u{201C}{preview}\u{201D}"
             }
         }
     }
@@ -577,6 +630,10 @@ fn render_status_pill(summary: &IntegrationSummary) -> Element {
         (IntegrationKind::Mcp, "connected") => ("connected", "text-emerald-400", ""),
         (IntegrationKind::Mcp, "disconnected") => ("disconnected", "text-gray-500", ""),
         (IntegrationKind::Mcp, "error") => ("error", "text-red-400", ""),
+        (IntegrationKind::Watcher, "idle") => ("idle", "text-gray-400", ""),
+        (IntegrationKind::Watcher, "enabled") => ("enabled", "text-emerald-400", ""),
+        (IntegrationKind::Watcher, "errors") => ("errors", "text-amber-300", ""),
+        (IntegrationKind::Watcher, "disabled") => ("paused", "text-gray-500", ""),
         _ => (s, "text-gray-500", ""),
     };
     if tooltip.is_empty() {

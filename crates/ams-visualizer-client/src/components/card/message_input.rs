@@ -151,6 +151,41 @@ fn build_markers_text(ids: &[usize]) -> String {
         .join(" ")
 }
 
+/// Process files from a FileList and, if any are accepted, build markers and insert
+/// them at the textarea cursor. Shared by paste, drop, and file-picker handlers.
+fn ingest_files(
+    files: &web_sys::FileList,
+    pending_files: Signal<Vec<PendingFile>>,
+    next_file_id: Signal<usize>,
+    input_text: Signal<String>,
+    aid: &str,
+) {
+    let ids = process_file_list(files, pending_files, next_file_id);
+    if !ids.is_empty() {
+        let markers = build_markers_text(&ids);
+        insert_text_at_cursor(input_text, aid, &markers);
+    }
+}
+
+/// Remove every occurrence of the given attachment marker (e.g. `[attachment:3]`) from
+/// `text` in a single pass. Returns None if no occurrence was found, so callers can
+/// avoid an unnecessary signal write.
+fn strip_marker(text: &str, marker: &str) -> Option<String> {
+    let mut result = String::with_capacity(text.len());
+    let mut remaining = text;
+    let mut found = false;
+    while let Some(idx) = remaining.find(marker) {
+        result.push_str(&remaining[..idx]);
+        remaining = &remaining[idx + marker.len()..];
+        found = true;
+    }
+    if !found {
+        return None;
+    }
+    result.push_str(remaining);
+    Some(result)
+}
+
 /// Insert text at the textarea's current cursor position, updating the input_text signal.
 /// Falls back to appending at the end if cursor position is unavailable.
 fn insert_text_at_cursor(mut input_text: Signal<String>, aid: &str, text_to_insert: &str) {
@@ -310,16 +345,13 @@ pub fn MessageInput(agent_id: String) -> Element {
                             if let Some(files) = dt.files() {
                                 if files.length() > 0 {
                                     evt.prevent_default();
-                                    let ids =
-                                        process_file_list(&files, pending_files, next_file_id);
-                                    if !ids.is_empty() {
-                                        let markers = build_markers_text(&ids);
-                                        insert_text_at_cursor(
-                                            input_text,
-                                            &aid.read(),
-                                            &markers,
-                                        );
-                                    }
+                                    ingest_files(
+                                        &files,
+                                        pending_files,
+                                        next_file_id,
+                                        input_text,
+                                        &aid.read(),
+                                    );
                                 }
                             }
                         }
@@ -341,12 +373,13 @@ pub fn MessageInput(agent_id: String) -> Element {
                     if let Some(drag) = evt.dyn_ref::<web_sys::DragEvent>() {
                         if let Some(dt) = drag.data_transfer() {
                             if let Some(files) = dt.files() {
-                                let ids =
-                                    process_file_list(&files, pending_files, next_file_id);
-                                if !ids.is_empty() {
-                                    let markers = build_markers_text(&ids);
-                                    insert_text_at_cursor(input_text, &aid.read(), &markers);
-                                }
+                                ingest_files(
+                                    &files,
+                                    pending_files,
+                                    next_file_id,
+                                    input_text,
+                                    &aid.read(),
+                                );
                             }
                         }
                     }
@@ -441,11 +474,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     let on_file_input_change = move |_evt: Event<FormData>| {
         if let Some(input) = get_file_input(&aid.read()) {
             if let Some(files) = input.files() {
-                let ids = process_file_list(&files, pending_files, next_file_id);
-                if !ids.is_empty() {
-                    let markers = build_markers_text(&ids);
-                    insert_text_at_cursor(input_text, &aid.read(), &markers);
-                }
+                ingest_files(&files, pending_files, next_file_id, input_text, &aid.read());
             }
             input.set_value("");
         }
@@ -465,9 +494,10 @@ pub fn MessageInput(agent_id: String) -> Element {
             return;
         }
         let text = input_text.read().clone();
-        let files = pending_files.read().clone();
-
-        let (payload, attachments) = resolve_markers(&text, &files);
+        let (payload, attachments) = {
+            let files = pending_files.read();
+            resolve_markers(&text, &files)
+        };
 
         if payload.trim().is_empty() {
             return;
@@ -523,11 +553,13 @@ pub fn MessageInput(agent_id: String) -> Element {
                                     files.remove(idx);
                                 }
                                 drop(files);
-                                // Remove corresponding marker from text
                                 let marker = format!("[attachment:{}]", local_id + 1);
-                                let text = input_text.read().clone();
-                                if text.contains(&marker) {
-                                    input_text.set(text.replace(&marker, ""));
+                                let stripped = {
+                                    let text = input_text.read();
+                                    strip_marker(&text, &marker)
+                                };
+                                if let Some(new_text) = stripped {
+                                    input_text.set(new_text);
                                 }
                             },
                         }

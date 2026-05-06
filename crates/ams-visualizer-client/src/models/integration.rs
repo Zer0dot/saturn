@@ -33,6 +33,7 @@ pub enum IntegrationKind {
     Mcp,
     Schedule,
     Webhook,
+    Watcher,
 }
 
 /// Promotion lifecycle. Per the AMS reply: `PendingReview` integrations stay
@@ -53,6 +54,11 @@ pub enum HttpAuthKind {
     Bearer,
     ApiKey,
     Basic,
+    /// Credential substituted directly into the URL via `{{$credential}}`
+    /// (Telegram bot pattern: `https://api.telegram.org/bot{{$credential}}/...`).
+    /// No `Authorization` header. Catalog β only — HttpFormModal doesn't
+    /// surface this in the create form yet.
+    UrlInline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +99,13 @@ pub struct HttpIntegrationConfig {
     pub credential_status: CredentialStatus,
     pub tool_name: String,
     pub tool_description: String,
+    /// Catalog β: when set, AMS resolves the credential by name lookup
+    /// against the `credentials` table instead of via the FK column.
+    /// Used when an HTTP integration shares a credential collected by
+    /// a sibling integration (e.g., Telegram's `telegram_send_message`
+    /// reusing the watcher's `TELEGRAM_BOT_TOKEN`).
+    #[serde(default)]
+    pub credential_lookup_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,8 +148,44 @@ pub struct ScheduleConfig {
 pub struct WebhookConfig {
     pub context_prefix: Option<String>,
     pub url: String,
-    pub shared_secret_set: bool,
     pub last_received_at: Option<i64>,
+}
+
+/// Polling primitive (Stream watchers Phase 3). AMS runs `poll_command` in
+/// the agent's sandbox on a cadence; exit 0 + non-empty stdout fires a
+/// system message into the agent's inbox. Empty stdout = no fire = no LLM
+/// cost. Read-only from the visualizer — `update_watcher` / `delete_watcher`
+/// agent tools own the lifecycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatcherConfig {
+    #[serde(default)]
+    pub poll_command: String,
+    #[serde(default)]
+    pub interval_seconds: u32,
+    #[serde(default)]
+    pub on_fire_message: String,
+    #[serde(default)]
+    pub timeout_seconds: u32,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_polled_at: Option<i64>,
+    #[serde(default)]
+    pub consecutive_errors: u32,
+    /// 5-entry FIFO ring buffer of stderr-truncated entries. Preserved
+    /// across success (sliding window for diagnostic continuity).
+    #[serde(default)]
+    pub last_errors: Vec<String>,
+    #[serde(default)]
+    pub credential_refs: Vec<CredentialRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialRef {
+    pub name: String,
+    pub source_credential_name: String,
 }
 
 /// Wire format: AMS sends a nested `config` object that *also* tags `kind`.
@@ -148,6 +197,7 @@ pub enum IntegrationConfig {
     Mcp(McpIntegrationConfig),
     Schedule(ScheduleConfig),
     Webhook(WebhookConfig),
+    Watcher(WatcherConfig),
 }
 
 /// Full integration detail. Returned by `GET /agents/{id}/integrations/{int_id}`.

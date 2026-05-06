@@ -78,7 +78,6 @@ pub fn SimLoop() -> Element {
                 }
 
                 if is_running {
-                    let params = sim_state.read().params.clone();
                     let dragging = ui.read().dragging_node.is_some();
 
                     // Positions live in their own signal so drag + sim writes
@@ -86,13 +85,22 @@ pub fn SimLoop() -> Element {
                     // `GraphState`. Read graph immutably for nodes + edges,
                     // mutate positions only.
                     let graph_r = graph.read();
+                    let mut sim_w = sim_state.write();
+                    sim_w.sync_agent_ids(&graph_r.nodes);
                     let mut pos_w = positions.write();
-                    let max_speed =
-                        sim::tick(&graph_r.nodes, &graph_r.edges, &mut pos_w.positions, &params);
+                    let max_speed = sim::tick(
+                        &sim_w.agent_ids,
+                        &graph_r.nodes,
+                        &graph_r.edges,
+                        &mut pos_w.positions,
+                        &sim_w.params,
+                    );
                     drop(pos_w);
+                    let params_threshold = sim_w.params.equilibrium_threshold;
+                    drop(sim_w);
                     drop(graph_r);
 
-                    if max_speed < params.equilibrium_threshold && !dragging {
+                    if max_speed < params_threshold && !dragging {
                         sim_state.write().running = false;
                         // Broadcast PositionUpdate for every node that moved
                         // past SETTLE_EPSILON during the drag → settle window.
