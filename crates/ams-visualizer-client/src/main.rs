@@ -552,6 +552,7 @@ fn fit_to_viewport(positions: &Signal<NodePositions>, ui: &mut Signal<UiState>) 
     ui_w.camera.zoom = zoom;
     ui_w.camera.x = vw / 2.0 - cx * zoom;
     ui_w.camera.y = vh / 2.0 - cy * zoom;
+    ui_w.camera_anim_id = None;
 }
 
 fn mock_graph() -> (GraphState, NodePositions) {

@@ -98,6 +98,13 @@ pub struct UiState {
     /// True between drag-end and the first sim-settle (or the 3s safety
     /// timeout) — whichever fires first runs the diff-and-broadcast.
     pub pending_settle_broadcast: bool,
+    /// Generation counter for in-flight camera animations. `Some(id)` while a
+    /// `helpers::camera_anim::animate_camera_to` task is running; the task
+    /// re-reads this each rAF and bails if the value no longer matches its
+    /// own id. Any direct camera write must clear this to `None` to cancel
+    /// the animation cleanly (otherwise the next animation tick would
+    /// overwrite the new value).
+    pub camera_anim_id: Option<u64>,
 }
 
 impl Default for UiState {
@@ -125,6 +132,7 @@ impl Default for UiState {
             scroll_target: None,
             drag_snapshot: None,
             pending_settle_broadcast: false,
+            camera_anim_id: None,
         }
     }
 }
@@ -397,17 +405,23 @@ pub struct FilesState {
 
 impl FilesState {
     /// Insert a file reference if it's not already present. Dedup key is
-    /// (filename, agent_id, created_at rounded to nearest second).
+    /// (filename, agent_id) — filenames are content-addressed SHA prefixes
+    /// (`docs/api/http.md`), so the same `(filename, agent_id)` is always the
+    /// same physical file. If an existing entry has a later `created_at`
+    /// (e.g. the user upload was scanned after a `read_upload` tool response),
+    /// keep the smallest one so the panel reflects the original share time.
     pub fn insert_unique(&mut self, file: FileRef) {
-        let ts_key = file.created_at as i64;
-        let exists = self.files.iter().any(|f| {
-            f.filename == file.filename
-                && f.agent_id == file.agent_id
-                && (f.created_at as i64) == ts_key
-        });
-        if !exists {
-            self.files.push(file);
+        if let Some(existing) = self
+            .files
+            .iter_mut()
+            .find(|f| f.filename == file.filename && f.agent_id == file.agent_id)
+        {
+            if file.created_at < existing.created_at {
+                existing.created_at = file.created_at;
+            }
+            return;
         }
+        self.files.push(file);
     }
 }
 

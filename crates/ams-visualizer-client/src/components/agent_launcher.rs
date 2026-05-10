@@ -88,6 +88,7 @@ fn LauncherInner() -> Element {
             let zoom = ui_w.camera.zoom;
             ui_w.camera.x = canvas_w / 2.0 - nx * zoom;
             ui_w.camera.y = canvas_h / 2.0 - ny * zoom;
+            ui_w.camera_anim_id = None;
             ui_w.selected_node = Some(id);
             ui_w.agent_panel_open = true;
             ui_w.agent_launcher_open = false;

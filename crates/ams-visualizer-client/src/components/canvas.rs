@@ -75,6 +75,7 @@ pub fn Canvas() -> Element {
                     let mut ui_w = ui.write();
                     ui_w.camera.x += dx;
                     ui_w.camera.y += dy;
+                    ui_w.camera_anim_id = None;
                     drop(ui_w);
                     let mut p = pointer.write();
                     p.last_mouse_x = mx;
@@ -258,6 +259,7 @@ pub fn Canvas() -> Element {
                 ui_w.camera.x = mx - (mx - ui_w.camera.x) * (new_zoom / old_zoom);
                 ui_w.camera.y = my - (my - ui_w.camera.y) * (new_zoom / old_zoom);
                 ui_w.camera.zoom = new_zoom;
+                ui_w.camera_anim_id = None;
             },
 
             // Background

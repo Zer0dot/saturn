@@ -1,3 +1,4 @@
+pub mod camera_anim;
 pub mod color;
 pub mod cron;
 pub mod dom;
