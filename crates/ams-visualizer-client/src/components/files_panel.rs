@@ -1,20 +1,82 @@
-use dioxus::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
+use dioxus::prelude::*;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
+
+use crate::helpers::camera_anim::animate_camera_to;
+use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::{relative_time, truncate_text};
-use crate::models::{FileRef, FilesState, GraphState, NodePositions, UiState};
+use crate::models::{Camera, FileRef, FilesState, GraphState, NodePositions, UiState};
 use crate::net::api::BASE_URL;
+
+const PANEL_ID: &str = "files-panel";
 
 /// Global Files panel. Aggregates all `[File: ...]` markers observed in agent
 /// history across all agents and renders them with download + jump-to-message.
-/// Toggled from the toolbar via `ui.files_panel_open`.
+///
+/// Uses the native HTML Popover API (`popover="auto"`) for outside-click +
+/// Esc dismissal. Toolbar button toggles via `ui.files_panel_open`; we
+/// drive the popover imperatively via `showPopover/hidePopover` and sync the
+/// browser-driven close back to the Signal via the `toggle` event.
 #[component]
 pub fn FilesPanel() -> Element {
-    let ui = use_context::<Signal<UiState>>();
-    if !ui.read().files_panel_open {
-        return rsx! {};
-    }
-
+    let mut ui = use_context::<Signal<UiState>>();
     let files_state = use_context::<Signal<FilesState>>();
+
+    // Imperative show/hide sync. The toolbar button mutates the Signal —
+    // unlike the questions panel, we can't use a popovertarget shortcut
+    // because the panel mounts/unmounts conditionally (no stable id at
+    // toolbar-render time). Same hide-only-when-Signal-says-closed
+    // discipline avoids the canvas-click race that bit questions_panel.
+    use_effect(move || {
+        let open = ui.read().files_panel_open;
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+        let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
+        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else { return };
+        let popover_open = elem.matches(":popover-open").unwrap_or(false);
+        let fn_name = if open && !popover_open {
+            "showPopover"
+        } else if !open && popover_open {
+            "hidePopover"
+        } else {
+            return;
+        };
+        let _ = js_sys::Reflect::get(&html, &fn_name.into())
+            .and_then(|f| f.dyn_into::<js_sys::Function>())
+            .and_then(|f| f.call0(&html));
+    });
+
+    // Mirror browser-driven dismiss (light-dismiss / Esc) back into the
+    // Signal so the toolbar button stays in sync.
+    let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
+        use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    let listeners_for_drop = listeners.clone();
+    use_hook(move || {
+        let Some(window) = web_sys::window() else { return };
+        let listeners_clone = listeners.clone();
+        let cb = Closure::wrap(Box::new(move || {
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+            let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
+            let target: web_sys::EventTarget = elem.into();
+            let handle = add_listener(&target, "toggle", move |evt| {
+                let new_state = js_sys::Reflect::get(&evt, &"newState".into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+                if new_state == "closed" {
+                    let mut u = ui.write();
+                    if u.files_panel_open { u.files_panel_open = false; }
+                }
+            });
+            listeners_clone.borrow_mut().push(handle);
+        }) as Box<dyn FnMut()>);
+        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+        cb.forget();
+    });
+    use_drop(move || { listeners_for_drop.borrow_mut().clear(); });
+
     // Clone to avoid holding the guard across the rsx! block
     let mut files: Vec<FileRef> = files_state.read().files.clone();
     // Newest first
@@ -22,29 +84,42 @@ pub fn FilesPanel() -> Element {
 
     rsx! {
         div {
-            class: "fixed top-16 right-4 bg-gray-900/95 border border-gray-700 rounded-lg shadow-2xl backdrop-blur-sm flex flex-col",
-            style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); z-index: 50;",
+            id: PANEL_ID,
+            popover: "auto",
+            // **No `flex` on the popover root.** Tailwind's `flex` class
+            // would override the UA stylesheet's `[popover] { display: none }`
+            // default (same specificity, later wins), making the popover
+            // permanently visible regardless of show/hidePopover calls.
+            // Flex layout lives on the inner wrapper below.
+            class: "fixed top-16 right-4 bg-gray-900/95 border border-gray-700 rounded-lg shadow-2xl backdrop-blur-sm m-0",
+            // bottom/left cleared — popover UA stylesheet's `inset: 0`
+            // pins the box top-left otherwise. Match questions_panel.
+            style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); z-index: 50; bottom: auto; left: auto;",
 
-            // Header
             div {
-                class: "flex items-center justify-between px-3 py-2 border-b border-gray-700/50",
-                span { class: "text-xs font-medium text-gray-200 uppercase tracking-wider", "Files" }
-                span { class: "text-xs text-gray-500", "{files.len()} total" }
-            }
+                class: "flex flex-col h-full max-h-[inherit]",
 
-            // Body — scrollable list
-            div {
-                class: "flex-1 min-h-0 overflow-y-auto p-2 flex flex-col gap-2",
-                if files.is_empty() {
-                    p {
-                        class: "text-xs text-gray-500 text-center py-6",
-                        "No files received yet"
-                    }
+                // Header
+                div {
+                    class: "flex items-center justify-between px-3 py-2 border-b border-gray-700/50",
+                    span { class: "text-xs font-medium text-gray-200 uppercase tracking-wider", "Files" }
+                    span { class: "text-xs text-gray-500", "{files.len()} total" }
                 }
-                for file in files.iter() {
-                    FileRow {
-                        key: "{file.agent_id}-{file.created_at as i64}-{file.filename}",
-                        file: file.clone(),
+
+                // Body — scrollable list
+                div {
+                    class: "flex-1 min-h-0 overflow-y-auto p-2 flex flex-col gap-2",
+                    if files.is_empty() {
+                        p {
+                            class: "text-xs text-gray-500 text-center py-6",
+                            "No files received yet"
+                        }
+                    }
+                    for file in files.iter() {
+                        FileRow {
+                            key: "{file.agent_id}-{file.created_at as i64}-{file.filename}",
+                            file: file.clone(),
+                        }
                     }
                 }
             }
@@ -75,31 +150,41 @@ fn FileRow(file: FileRef) -> Element {
     let jump_agent_id = file.agent_id.clone();
     let jump_created_at = file.created_at;
     let on_jump = move |_| {
-        // Focus camera on the agent node (centered at current zoom)
-        let node_pos = positions.read().xy(&jump_agent_id);
-        if let Some((nx, ny)) = node_pos {
-            // Read viewport size from the #canvas element (same as fit_to_viewport)
-            let (vw, vh) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id("canvas"))
-                .map(|el| {
-                    let rect = el.get_bounding_client_rect();
-                    (rect.width(), rect.height())
-                })
-                .unwrap_or((1200.0, 700.0));
+        let Some((nx, ny)) = positions.read().xy(&jump_agent_id) else { return };
+        let vw = web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1200.0);
+        let vh = web_sys::window()
+            .and_then(|w| w.inner_height().ok())
+            .and_then(|v| v.as_f64())
+            .unwrap_or(700.0);
+        let target = {
             let mut ui_w = ui.write();
-            let zoom = ui_w.camera.zoom.max(1.0); // don't zoom out further
-            ui_w.camera.zoom = zoom;
-            ui_w.camera.x = vw / 2.0 - nx * zoom;
-            ui_w.camera.y = vh / 2.0 - ny * zoom;
-            // Open the agent's card on the History tab
+            // Center on the *visible* canvas area after the right panel
+            // opens — otherwise the node lands behind the panel. Mirror
+            // the panel-width default in `agent_panel.rs` (vw/3).
+            let panel_w = ui_w.agent_panel_width.unwrap_or(vw / 3.0);
+            // Don't zoom out further than the current view.
+            let zoom = ui_w.camera.zoom.max(1.0);
+            let target = Camera {
+                x: (vw - panel_w) / 2.0 - nx * zoom,
+                y: vh / 2.0 - ny * zoom,
+                zoom,
+            };
+            // Right panel must be open or AgentPanel doesn't mount and the
+            // scroll-target effect in history.rs never runs. Tab slug is
+            // "chat" (renamed 2026-04-12); writing the wrong slug here was
+            // one of the prior-attempt failure modes.
+            ui_w.agent_panel_open = true;
             ui_w.selected_node = Some(jump_agent_id.clone());
-            ui_w.card_mut(&jump_agent_id).tab = Some("history".to_string());
-            // Request scroll to this specific entry
+            ui_w.card_mut(&jump_agent_id).tab = Some("chat".to_string());
             ui_w.scroll_target = Some((jump_agent_id.clone(), jump_created_at));
-            // Close the panel so the user sees the chat
             ui_w.files_panel_open = false;
-        }
+            target
+        };
+        // Guard dropped above so the helper can take its own write guard.
+        animate_camera_to(ui, target, 250.0);
     };
 
     rsx! {

@@ -720,10 +720,12 @@ pub fn HistoryView(agent_id: String) -> Element {
             if let Some(win) = web_sys::window() {
                 if let Some(doc) = win.document() {
                     if let Some(el) = doc.get_element_by_id(&element_id) {
-                        // Best-effort smooth scroll via scrollIntoView. We use
-                        // scroll_into_view_with_bool(true) which aligns to top;
-                        // browser will clamp if already visible.
-                        el.scroll_into_view_with_bool(true);
+                        // Align to bottom — chat scrolls top→down newest-last,
+                        // and a "Jump to message" lands on the file-attachment
+                        // marker which is naturally at the bottom of its
+                        // message bubble. Aligning to top would push the
+                        // marker below the visible window.
+                        el.scroll_into_view_with_bool(false);
                     }
                 }
             }

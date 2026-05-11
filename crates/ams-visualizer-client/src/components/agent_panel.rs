@@ -43,6 +43,26 @@ pub fn AgentPanel(agent_id: String) -> Element {
     };
     let mut active_tab = use_signal(move || initial_tab);
 
+    // Sync `active_tab` to external writes of `ui.card_tab(agent_id)`
+    // (e.g. Files-panel Jump). Without this, `active_tab` stays pinned to
+    // its `use_signal` initial value and external slug writes are no-ops.
+    // Guarded against the feedback loop (tab-button onclick writes both
+    // `active_tab` and the slug) by an inequality check.
+    let aid_tab_sync = agent_id.clone();
+    use_effect(move || {
+        let persisted = ui.read().card_tab(&aid_tab_sync);
+        let target_tab = match persisted.as_deref() {
+            Some("config") => Tab::Config,
+            Some("chat") => Tab::History,
+            Some("inbox") => Tab::Inbox,
+            Some("integrations") => Tab::Integrations,
+            _ => return,
+        };
+        if active_tab() != target_tab {
+            active_tab.set(target_tab);
+        }
+    });
+
     let mut current_agent = use_signal(String::new);
     let mut inbox_messages = use_signal(Vec::<InboxMessage>::new);
     let mut inbox_loaded = use_signal(|| false);

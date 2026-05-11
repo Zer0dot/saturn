@@ -8,14 +8,10 @@
 //! pan, a zoom). Direct camera writers MUST clear `camera_anim_id` to `None`
 //! so they don't fight an in-flight animation frame-by-frame.
 //!
-//! Currently no callers — preserved as ready-to-use infrastructure for the
-//! next attempt at the Files-panel jump-to-message flow (and any other
-//! transition that wants a smooth camera move). The cancel hooks in
-//! `canvas.rs`, `main.rs`, and `agent_launcher.rs` stay wired so that when
-//! a caller is reintroduced, user gestures and other camera writers cancel
-//! the in-flight animation cleanly without re-plumbing.
-
-#![allow(dead_code)]
+//! Caller: `components/files_panel.rs::on_jump` for the Jump-to-message pan.
+//! The cancel hooks in `canvas.rs`, `main.rs`, and `agent_launcher.rs` clear
+//! `camera_anim_id` on any direct camera write (user pan, fit-to-view, agent
+//! launcher) so user gestures pre-empt the in-flight tween cleanly.
 
 use std::cell::RefCell;
 use std::rc::Rc;

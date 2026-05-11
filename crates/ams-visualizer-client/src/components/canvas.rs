@@ -28,16 +28,23 @@ pub fn Canvas() -> Element {
             class: "flex-1 w-full bg-gray-950",
             style: "min-height: 0; cursor: {cur};",
 
-            // Pan: mousedown on empty space (skip if dragging or creating)
+            // Pan: mousedown on empty space (skip if dragging or creating).
+            // Also explicitly dismisses any open floating panels — native
+            // popover light-dismiss is unreliable when the click target is
+            // inside an SVG, so we close them ourselves.
             onmousedown: move |evt| {
                 let ui_read = ui.read();
                 if ui_read.dragging_node.is_none() && ui_read.creating_node.is_none() {
+                    let close_questions = ui_read.questions_panel_open;
+                    let close_files = ui_read.files_panel_open;
                     drop(ui_read);
                     let coords = evt.page_coordinates();
                     let mut ui_w = ui.write();
                     ui_w.panning = true;
                     ui_w.mouse_down_x = coords.x;
                     ui_w.mouse_down_y = coords.y;
+                    if close_questions { ui_w.questions_panel_open = false; }
+                    if close_files { ui_w.files_panel_open = false; }
                     drop(ui_w);
                     let mut p = pointer.write();
                     p.last_mouse_x = coords.x;

@@ -35,55 +35,41 @@ pub fn QuestionsPanel() -> Element {
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
     let listeners_for_drop = listeners.clone();
 
+    // Hide-only sync: when external code (e.g. GitHub-badge click in the
+    // toolbar) writes `questions_panel_open = false`, call `hidePopover()`.
+    //
+    // **No show branch.** The panel opens only via the toolbar badge's
+    // native `popovertarget` — there's no programmatic-open path. A show
+    // branch here would race with native light-dismiss: when a canvas
+    // click triggers light-dismiss, the toggle event fires and the canvas
+    // `onmousedown` writes `ui` (panning). Those two writes can leave the
+    // effect observing `signal=true, popover=closed` in a transient
+    // window, and a show branch reopens the popover. Hide-only sidesteps
+    // it entirely.
     use_effect(move || {
         let signal_open = ui.read().questions_panel_open;
+        if signal_open { return; }
         let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
         let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
         let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else { return };
-
-        // Read current popover state via `:popover-open`. Guard against
-        // redundant show/hide calls — would otherwise cause a feedback loop
-        // with the toggle-event listener writing back to the Signal.
-        let popover_open = elem.matches(":popover-open").unwrap_or(false);
-
-        if signal_open && !popover_open {
-            let _ = js_sys::Reflect::get(&html, &"showPopover".into())
-                .and_then(|f| f.dyn_into::<js_sys::Function>())
-                .and_then(|f| f.call0(&html));
-            // Auto-focus first reply textarea. rAF-deferred so the
-            // browser has actually rendered the popover open.
-            if let Some(window) = web_sys::window() {
-                let cb = Closure::wrap(Box::new(move || {
-                    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-                    let Some(panel) = doc.get_element_by_id(PANEL_ID) else { return };
-                    let Ok(Some(textarea)) = panel.query_selector("textarea") else { return };
-                    let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else { return };
-                    let _ = ta_html.focus();
-                }) as Box<dyn FnMut()>);
-                let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-                cb.forget();
-            }
-        } else if !signal_open && popover_open {
-            let _ = js_sys::Reflect::get(&html, &"hidePopover".into())
-                .and_then(|f| f.dyn_into::<js_sys::Function>())
-                .and_then(|f| f.call0(&html));
-            // Restore focus to the toolbar anchor only when focus still
-            // sits inside the panel (closed by Esc or Send). Clicks
-            // elsewhere already moved focus — don't yank it back.
-            if let Some(active) = doc.active_element() {
-                if matches!(
-                    active.closest(&format!("#{PANEL_ID}")),
-                    Ok(Some(_))
-                ) {
-                    if let Some(anchor) = doc.get_element_by_id(ANCHOR_ID) {
-                        if let Ok(anchor_html) = anchor.dyn_into::<web_sys::HtmlElement>() {
-                            let _ = anchor_html.focus();
-                        }
+        if !elem.matches(":popover-open").unwrap_or(false) { return; }
+        let _ = js_sys::Reflect::get(&html, &"hidePopover".into())
+            .and_then(|f| f.dyn_into::<js_sys::Function>())
+            .and_then(|f| f.call0(&html));
+        // Restore focus to the toolbar anchor only when focus still sits
+        // inside the panel (closed by Send / programmatic close). Clicks
+        // elsewhere already moved focus — don't yank it back.
+        if let Some(active) = doc.active_element() {
+            if matches!(active.closest(&format!("#{PANEL_ID}")), Ok(Some(_))) {
+                if let Some(anchor) = doc.get_element_by_id(ANCHOR_ID) {
+                    if let Ok(anchor_html) = anchor.dyn_into::<web_sys::HtmlElement>() {
+                        let _ = anchor_html.focus();
                     }
                 }
             }
         }
     });
+
 
     // Attach the toggle listener once. Deferred to rAF so the popover
     // element exists by the time we look it up.
@@ -95,7 +81,9 @@ pub fn QuestionsPanel() -> Element {
             let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
             let target: web_sys::EventTarget = elem.into();
             let handle = add_listener(&target, "toggle", move |evt| {
-                // ToggleEvent.newState = "open" | "closed". Sync Signal on close.
+                // ToggleEvent.newState = "open" | "closed". Sync Signal both
+                // directions so external code can react to / drive the
+                // panel state via the Signal.
                 let new_state = js_sys::Reflect::get(&evt, &"newState".into())
                     .ok()
                     .and_then(|v| v.as_string())
@@ -104,6 +92,20 @@ pub fn QuestionsPanel() -> Element {
                     let mut u = ui.write();
                     if !u.questions_panel_open {
                         u.questions_panel_open = true;
+                    }
+                    drop(u);
+                    // Auto-focus the first reply textarea. rAF-deferred so
+                    // the popover is actually painted before we focus.
+                    if let Some(window) = web_sys::window() {
+                        let cb = Closure::wrap(Box::new(move || {
+                            let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+                            let Some(panel) = doc.get_element_by_id(PANEL_ID) else { return };
+                            let Ok(Some(textarea)) = panel.query_selector("textarea") else { return };
+                            let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else { return };
+                            let _ = ta_html.focus();
+                        }) as Box<dyn FnMut()>);
+                        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+                        cb.forget();
                     }
                 } else if new_state == "closed" {
                     let mut u = ui.write();
