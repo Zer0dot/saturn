@@ -11,6 +11,9 @@ pub fn DevPanel() -> Element {
     let params = sim.read().params.clone();
     let is_running = sim.read().running;
     let font_scale = ui.read().agent_panel_font_scale;
+    let typewriter_enabled = ui.read().typewriter_enabled;
+    let typewriter_rate = ui.read().typewriter_rate_cps;
+    let typewriter_drain = ui.read().typewriter_drain_multiplier;
     let logged_in_as = current_user
         .read()
         .user
@@ -159,6 +162,82 @@ pub fn DevPanel() -> Element {
                                     ui.write().agent_panel_font_scale = (v / 100.0).clamp(0.5, 2.0);
                                 }
                             },
+                        }
+                    }
+                }
+            }
+
+            // Streaming preview (typewriter)
+            div {
+                class: "mt-3 pt-3 border-t border-gray-700",
+                div {
+                    class: "flex items-center justify-between mb-2",
+                    label {
+                        class: "flex items-center gap-2 cursor-pointer select-none",
+                        input {
+                            r#type: "checkbox",
+                            checked: typewriter_enabled,
+                            onchange: move |evt| {
+                                ui.write().typewriter_enabled = evt.value() == "true";
+                            },
+                        }
+                        span { "Typewriter streaming" }
+                    }
+                }
+
+                // Rate slider (gated visually by enabled state but still operable)
+                {
+                    let rate_pct = typewriter_rate.round() as i32;
+                    rsx! {
+                        div {
+                            class: "mb-2",
+                            div {
+                                class: "flex justify-between mb-0.5",
+                                span { "Typewriter Rate" }
+                                span { class: "text-gray-500", "{rate_pct} cps" }
+                            }
+                            input {
+                                r#type: "range",
+                                class: "w-full h-1 accent-blue-500",
+                                min: "30",
+                                max: "1500",
+                                step: "10",
+                                value: "{rate_pct}",
+                                oninput: move |evt| {
+                                    if let Ok(v) = evt.value().parse::<f64>() {
+                                        ui.write().typewriter_rate_cps = v.clamp(30.0, 1500.0);
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+
+                // Drain speedup (post-stream_end multiplier)
+                {
+                    let drain_tenths = (typewriter_drain * 10.0).round() as i32;
+                    let drain_display = format!("{:.1}x", typewriter_drain);
+                    rsx! {
+                        div {
+                            class: "mb-2",
+                            div {
+                                class: "flex justify-between mb-0.5",
+                                span { "Drain Speedup" }
+                                span { class: "text-gray-500", "{drain_display}" }
+                            }
+                            input {
+                                r#type: "range",
+                                class: "w-full h-1 accent-blue-500",
+                                min: "10",
+                                max: "100",
+                                step: "5",
+                                value: "{drain_tenths}",
+                                oninput: move |evt| {
+                                    if let Ok(v) = evt.value().parse::<f64>() {
+                                        ui.write().typewriter_drain_multiplier = (v / 10.0).clamp(1.0, 10.0);
+                                    }
+                                },
+                            }
                         }
                     }
                 }

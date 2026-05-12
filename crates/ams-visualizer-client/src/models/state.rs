@@ -105,6 +105,18 @@ pub struct UiState {
     /// the animation cleanly (otherwise the next animation tick would
     /// overwrite the new value).
     pub camera_anim_id: Option<u64>,
+
+    /// Master toggle for the per-character typewriter rendering of the LLM
+    /// streaming preview bubble. When false, falls back to snap-on-chunk.
+    pub typewriter_enabled: bool,
+    /// Target chars-per-second for the typewriter loop while the stream is
+    /// still live (i.e. `agent.stream_chunk` events are arriving).
+    pub typewriter_rate_cps: f64,
+    /// Multiplier applied to `typewriter_rate_cps` after `agent.stream_end`
+    /// fires but the visible cursor hasn't caught up to the target yet.
+    /// Drains the backlog quickly so the bubble settles before the
+    /// finalized history entry arrives.
+    pub typewriter_drain_multiplier: f64,
 }
 
 impl Default for UiState {
@@ -133,6 +145,9 @@ impl Default for UiState {
             drag_snapshot: None,
             pending_settle_broadcast: false,
             camera_anim_id: None,
+            typewriter_enabled: true,
+            typewriter_rate_cps: 250.0,
+            typewriter_drain_multiplier: 3.0,
         }
     }
 }

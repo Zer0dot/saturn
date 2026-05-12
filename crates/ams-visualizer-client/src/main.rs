@@ -53,6 +53,12 @@ struct UiSettings {
     font_scale: f64,
     sidebar_open: bool,
     agent_panel_open: bool,
+    #[serde(default)]
+    typewriter_enabled: Option<bool>,
+    #[serde(default)]
+    typewriter_rate_cps: Option<f64>,
+    #[serde(default)]
+    typewriter_drain_multiplier: Option<f64>,
 }
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
@@ -113,6 +119,15 @@ fn App() -> Element {
             ui_w.agent_panel_font_scale = stored.font_scale.clamp(0.5, 2.0);
             ui_w.sidebar_open = stored.sidebar_open;
             ui_w.agent_panel_open = stored.agent_panel_open;
+            if let Some(v) = stored.typewriter_enabled {
+                ui_w.typewriter_enabled = v;
+            }
+            if let Some(v) = stored.typewriter_rate_cps {
+                ui_w.typewriter_rate_cps = v.clamp(30.0, 1500.0);
+            }
+            if let Some(v) = stored.typewriter_drain_multiplier {
+                ui_w.typewriter_drain_multiplier = v.clamp(1.0, 10.0);
+            }
         } else if let Some(stored) = legacy {
             let mut ui_w = ui.write();
             if let Some(scale) = stored.font_scale {
@@ -146,6 +161,9 @@ fn App() -> Element {
             font_scale: ui_r.agent_panel_font_scale,
             sidebar_open: ui_r.sidebar_open,
             agent_panel_open: ui_r.agent_panel_open,
+            typewriter_enabled: Some(ui_r.typewriter_enabled),
+            typewriter_rate_cps: Some(ui_r.typewriter_rate_cps),
+            typewriter_drain_multiplier: Some(ui_r.typewriter_drain_multiplier),
         };
         drop(ui_r);
         helpers::storage::set_json(UI_SETTINGS_KEY, &settings);
@@ -203,6 +221,14 @@ fn App() -> Element {
                         ui_w.agent_launcher_open = false;
                     } else if ui_w.creating_node.is_some() {
                         ui_w.creating_node = None;
+                    } else if ui_w.agent_panel_open || ui_w.sidebar_open {
+                        // Close both M (right agent panel) and N (left nodes
+                        // sidebar) on a single Esc. Modal-stack-clear semantics
+                        // — matches what users expect from Esc-everywhere.
+                        // Modals + popovers handle their own Esc; this branch
+                        // is for the persistent sidebars.
+                        ui_w.agent_panel_open = false;
+                        ui_w.sidebar_open = false;
                     }
                 }
                 _ => {}

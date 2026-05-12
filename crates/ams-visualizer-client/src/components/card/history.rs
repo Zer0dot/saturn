@@ -8,6 +8,7 @@ use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
 use crate::helpers::color::user_color;
+use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
     CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, PendingSendsState,
     SimState, StreamingState, UiState,
@@ -576,8 +577,13 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut last_invalidation = use_signal(|| 0u64);
     let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
-    let mut local_stream_text = use_signal(|| Option::<String>::None);
-    let mut last_stream_len = use_signal(|| 0usize);
+    // Two-buffer typewriter model: `stream_target` holds the full accumulated
+    // SSE text; `stream_visible_len` (in chars) drives what the bubble renders.
+    // `typewriter_anim_id` is the generation-counter cancellation token for
+    // the rAF loop in `helpers::typewriter`.
+    let mut stream_target = use_signal(|| Option::<String>::None);
+    let mut stream_visible_len = use_signal(|| 0usize);
+    let mut typewriter_anim_id = use_signal(|| Option::<u64>::None);
     let mut last_pending_count = use_signal(|| 0usize);
     // Track which entries are expanded (tool calls, tool responses, agent messages)
     let mut expanded_set = use_signal(std::collections::HashSet::<String>::new);
@@ -592,9 +598,10 @@ pub fn HistoryView(agent_id: String) -> Element {
         initial_loaded.set(false);
         needs_scroll_bottom.set(false);
         is_at_bottom.set(true);
-        last_stream_len.set(0);
         last_pending_count.set(0);
-        local_stream_text.set(None);
+        stream_target.set(None);
+        stream_visible_len.set(0);
+        typewriter_anim_id.set(None);
         expanded_set.set(std::collections::HashSet::new());
     };
 
@@ -773,8 +780,12 @@ pub fn HistoryView(agent_id: String) -> Element {
                     let new_count = fresh.len() as u32;
                     entries.write().extend(fresh);
                     offset.set(offset() + new_count);
-                    local_stream_text.set(None);
-                    last_stream_len.set(0);
+                    // Atomic swap: finalized entry replaces the streaming
+                    // bubble. Clearing `typewriter_anim_id` here cancels any
+                    // in-flight rAF loop on its next tick.
+                    stream_target.set(None);
+                    stream_visible_len.set(0);
+                    typewriter_anim_id.set(None);
                     if is_at_bottom() {
                         needs_scroll_bottom.set(true);
                     }
@@ -782,20 +793,44 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
         }
 
-        // Stream-shadow branch: global streaming text → local signal. Only
-        // writes on length change so this is a no-op when streaming text
-        // hasn't grown, and doesn't clear (the drain branch above clears
-        // atomically when the finalized entry arrives).
+        // Stream-shadow branch: global streaming text → local target. We track
+        // the *target* (full accumulated text); the typewriter rAF loop
+        // controls how fast `stream_visible_len` chases it. Snap mode (toggle
+        // off) is handled by jumping `visible_len` straight to the end.
         let text = streaming.read().streams.get(&aid_effect).cloned();
         if let Some(ref t) = text {
-            let len = t.len();
-            let prev = last_stream_len();
-            if len != prev {
-                local_stream_text.set(text);
-                if len > prev && is_at_bottom() {
-                    needs_scroll_bottom.set(true);
+            let new_total_chars = t.chars().count();
+            let prev_total_chars = stream_target
+                .read()
+                .as_ref()
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            if new_total_chars != prev_total_chars {
+                stream_target.set(Some(t.clone()));
+                let enabled = ui.read().typewriter_enabled;
+                if !enabled {
+                    stream_visible_len.set(new_total_chars);
+                    if new_total_chars > prev_total_chars && is_at_bottom() {
+                        needs_scroll_bottom.set(true);
+                    }
+                } else if typewriter_anim_id.read().is_none() {
+                    // No loop running — kick one off. The loop self-bails on
+                    // catch-up or when `typewriter_anim_id` flips to None.
+                    start_typewriter(
+                        TypewriterSignals {
+                            streaming,
+                            ui,
+                            stream_target,
+                            visible_len: stream_visible_len,
+                            anim_id: typewriter_anim_id,
+                            needs_scroll: needs_scroll_bottom,
+                            is_at_bottom,
+                        },
+                        aid_effect.clone(),
+                    );
                 }
-                last_stream_len.set(len);
+                // If a loop is already running, it picks up the new target
+                // length on its next tick — nothing else to do here.
             }
         }
 
@@ -886,7 +921,21 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
 
     let entry_list = entries.read().clone();
-    let stream_text = local_stream_text.read().clone();
+    // Char-cursor slice of the target. `char_indices().nth(n)` gives the byte
+    // boundary at the start of char `n`, keeping the slice safe across
+    // multi-byte UTF-8 (emoji, accents). `None` here = no active stream.
+    let stream_text = {
+        let target_read = stream_target.read();
+        let n = stream_visible_len();
+        target_read.as_ref().map(|t| {
+            let cut = t
+                .char_indices()
+                .nth(n)
+                .map(|(i, _)| i)
+                .unwrap_or(t.len());
+            t[..cut].to_string()
+        })
+    };
     let graph_read = graph.read();
     let t = tick;
     let expanded_snapshot = expanded_set.read().clone();
