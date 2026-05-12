@@ -92,49 +92,89 @@ pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
     let cb_inner = cb.clone();
 
     *cb.borrow_mut() = Some(Closure::new(move |_ts: f64| {
-        // Cancelled by a later call or by HistoryView's drain/reset path.
-        if *anim_id_signal.read() != Some(anim_id) {
+        // Defensive: most of these signals (`stream_target`, `visible_len`,
+        // `anim_id_signal`, `needs_scroll`, `is_at_bottom`) are `use_signal`
+        // handles owned by `HistoryView`. If the panel unmounts (M-toggle,
+        // logout) while an rAF is pending, the storage is dropped but the
+        // browser still calls us. `try_read`/`try_write` returns `Err` on
+        // dropped storage instead of panicking — we treat that as "loop is
+        // orphaned, terminate cleanly." `ui` and `streaming` are context
+        // signals (app-lifetime) but we still use `try_*` for uniformity.
+        let bail = || {
             let _ = cb_inner.borrow_mut().take();
-            return;
+        };
+
+        // Cancelled by a later call or by HistoryView's drain/reset path.
+        match anim_id_signal.try_read() {
+            Ok(guard) if *guard == Some(anim_id) => {}
+            _ => {
+                bail();
+                return;
+            }
         }
 
-        // Target gone (drain branch finalized). Bail; caller already cleared
-        // visible_len.
-        let target_snapshot = stream_target.read().clone();
+        // Target gone (drain branch finalized). Bail.
+        let target_snapshot = match stream_target.try_read() {
+            Ok(g) => g.clone(),
+            Err(_) => {
+                bail();
+                return;
+            }
+        };
         let Some(target) = target_snapshot else {
-            anim_id_signal.set(None);
-            let _ = cb_inner.borrow_mut().take();
+            let _ = anim_id_signal.try_write().map(|mut g| *g = None);
+            bail();
             return;
         };
 
         let total_chars = target.chars().count();
-        let current_visible = *visible_len.read();
-        let stream_live = streaming.read().streams.contains_key(&agent_id);
+        let current_visible = match visible_len.try_read() {
+            Ok(g) => *g,
+            Err(_) => {
+                bail();
+                return;
+            }
+        };
+        let stream_live = match streaming.try_read() {
+            Ok(g) => g.streams.contains_key(&agent_id),
+            Err(_) => {
+                bail();
+                return;
+            }
+        };
 
         // Caught up + stream ended → bail but leave target/visible alone so
         // the bubble stays visible (with the full text) until the drain branch
         // swaps in the finalized entry. Clearing here would create a
         // bubble-vanish flash.
         if current_visible >= total_chars && !stream_live {
-            anim_id_signal.set(None);
-            let _ = cb_inner.borrow_mut().take();
+            let _ = anim_id_signal.try_write().map(|mut g| *g = None);
+            bail();
             return;
         }
 
-        let ui_r = ui.read();
-        let enabled = ui_r.typewriter_enabled;
-        let base_rate = ui_r.typewriter_rate_cps.max(1.0);
-        let drain_mult = ui_r.typewriter_drain_multiplier.max(1.0);
-        drop(ui_r);
+        let (enabled, base_rate, drain_mult) = match ui.try_read() {
+            Ok(g) => (
+                g.typewriter_enabled,
+                g.typewriter_rate_cps.max(1.0),
+                g.typewriter_drain_multiplier.max(1.0),
+            ),
+            Err(_) => {
+                bail();
+                return;
+            }
+        };
+
+        let at_bottom = is_at_bottom.try_read().map(|g| *g).unwrap_or(false);
 
         // Toggle flipped off mid-stream: snap to full text, clear, bail.
         if !enabled {
-            visible_len.set(total_chars);
-            if is_at_bottom() {
-                needs_scroll.set(true);
+            let _ = visible_len.try_write().map(|mut g| *g = total_chars);
+            if at_bottom {
+                let _ = needs_scroll.try_write().map(|mut g| *g = true);
             }
-            anim_id_signal.set(None);
-            let _ = cb_inner.borrow_mut().take();
+            let _ = anim_id_signal.try_write().map(|mut g| *g = None);
+            bail();
             return;
         }
 
@@ -156,9 +196,12 @@ pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
         let new_visible = (current_visible + advance_n).min(total_chars);
 
         if new_visible != current_visible {
-            visible_len.set(new_visible);
-            if is_at_bottom() {
-                needs_scroll.set(true);
+            if visible_len.try_write().map(|mut g| *g = new_visible).is_err() {
+                bail();
+                return;
+            }
+            if at_bottom {
+                let _ = needs_scroll.try_write().map(|mut g| *g = true);
             }
         }
 
