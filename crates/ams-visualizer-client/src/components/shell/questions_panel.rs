@@ -7,7 +7,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
-use crate::models::{AskUserState, CurrentUserState, ToastState, UiState, UsersState};
+use crate::models::{AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState, UsersState};
 
 const PANEL_ID: &str = "questions-panel";
 const ANCHOR_ID: &str = "questions-panel-anchor";
@@ -186,6 +186,7 @@ fn QuestionCard(
     let current_user = use_context::<Signal<CurrentUserState>>();
     let users = use_context::<Signal<UsersState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
+    let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let mut reply_text = use_signal(String::new);
     let mut sending = use_signal(|| false);
 
@@ -210,12 +211,25 @@ fn QuestionCard(
             sending.set(true);
             let a_id = agent_id.clone();
             let cb_id = callback_id.clone();
+            // Optimistic "Sending…" bubble in the recipient agent's chat tab.
+            // The SSE echo of the priority message arrives `from: "user[:uuid]"`
+            // and the HistoryView drain branch removes the matching pending
+            // entry by agent_id, same path as a chat-tab textarea send.
+            pending_sends.write().messages.push((a_id.clone(), answer.clone()));
             wasm_bindgen_futures::spawn_local(async move {
                 match crate::net::api::send_priority_message(&a_id, &answer, &[], Some(&cb_id)).await {
                     Ok(()) => {
                         ask_user.write().pending.retain(|q| q.callback_id != cb_id);
                     }
                     Err(e) => {
+                        // Roll back the optimistic bubble so the user isn't
+                        // misled into thinking the reply is still in flight.
+                        {
+                            let mut ps = pending_sends.write();
+                            if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &a_id) {
+                                ps.messages.remove(idx);
+                            }
+                        }
                         crate::helpers::errors::report_api_error(
                             &mut toasts,
                             "Send reply",
