@@ -11,7 +11,7 @@ use crate::helpers::color::user_color;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
     CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, PendingSendsState,
-    SimState, StreamingState, UiState,
+    SimState, StreamingState, ToastState, UiState,
 };
 use crate::net::api;
 
@@ -577,6 +577,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut last_invalidation = use_signal(|| 0u64);
     let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
     // Two-buffer typewriter model: `stream_target` holds the full accumulated
     // SSE text; `stream_visible_len` (in chars) drives what the bubble renders.
     // `typewriter_anim_id` is the generation-counter cancellation token for
@@ -679,7 +680,11 @@ pub fn HistoryView(agent_id: String) -> Element {
                     needs_scroll_bottom.set(true);
                 }
                 Err(e) => {
-                    web_sys::console::warn_1(&format!("fetch_history failed: {e}").into());
+                    crate::helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Load chat history",
+                        e,
+                    );
                 }
             }
             loading.set(false);
@@ -909,8 +914,10 @@ pub fn HistoryView(agent_id: String) -> Element {
                             }
                         }
                         Err(e) => {
-                            web_sys::console::warn_1(
-                                &format!("fetch_history (load more) failed: {e}").into(),
+                            crate::helpers::errors::report_api_error(
+                                &mut toasts,
+                                "Load older history",
+                                e,
                             );
                         }
                     }
@@ -921,6 +928,18 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
 
     let entry_list = entries.read().clone();
+    // Read pending sends at the top level so reactivity tracking subscribes
+    // the component to `pending_sends`. Reading this inside a block-wrapped
+    // rsx in the body silently fails to track (see MEMORY.md: block-wrapped
+    // rsx kills reactivity) — the optimistic "Sending…" bubble would only
+    // appear when something *else* re-rendered the component.
+    let pending_for_agent: Vec<String> = pending_sends
+        .read()
+        .messages
+        .iter()
+        .filter(|(id, _)| id == &agent_id)
+        .map(|(_, text)| text.clone())
+        .collect();
     // Char-cursor slice of the target. `char_indices().nth(n)` gives the byte
     // boundary at the start of char `n`, keeping the slice safe across
     // multi-byte UTF-8 (emoji, accents). `None` here = no active stream.
@@ -1020,30 +1039,22 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
 
             // Pending sends — optimistic "Sending..." bubbles for messages
-            // the user has sent but SSE hasn't echoed yet.
-            {
-                let ps = pending_sends.read();
-                let pending: Vec<_> = ps.messages.iter()
-                    .filter(|(id, _)| id == &agent_id)
-                    .map(|(_, text)| text.clone())
-                    .collect();
-                drop(ps);
-                rsx! {
-                    for (idx, text) in pending.iter().enumerate() {
+            // the user has sent but SSE hasn't echoed yet. The filtered list
+            // is computed at the top level (above this rsx) so reactivity
+            // tracking works; rendering inline here as a flat `for` loop.
+            for (idx, text) in pending_for_agent.iter().enumerate() {
+                div {
+                    key: "pending-{idx}",
+                    class: "flex justify-end",
+                    div {
+                        class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/20 border border-blue-800/30 text-xs opacity-60",
                         div {
-                            key: "pending-{idx}",
-                            class: "flex justify-end",
-                            div {
-                                class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/20 border border-blue-800/30 text-xs opacity-60",
-                                div {
-                                    class: "text-gray-300 break-words",
-                                    "{text}"
-                                }
-                                div {
-                                    class: "text-right mt-1",
-                                    span { class: "text-gray-500 text-[10px] italic", "Sending..." }
-                                }
-                            }
+                            class: "text-gray-300 break-words",
+                            "{text}"
+                        }
+                        div {
+                            class: "text-right mt-1",
+                            span { class: "text-gray-500 text-[10px] italic", "Sending..." }
                         }
                     }
                 }

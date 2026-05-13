@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::format_file_size;
-use crate::models::PendingSendsState;
+use crate::models::{PendingSendsState, ToastState};
 use crate::net::{api, ws};
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
@@ -488,6 +488,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     drop(files_ref);
 
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
 
     let mut do_send = move || {
         if !can_send {
@@ -514,10 +515,21 @@ pub fn MessageInput(agent_id: String) -> Element {
 
         let priority = is_priority();
         wasm_bindgen_futures::spawn_local(async move {
-            if priority {
-                let _ = api::send_priority_message(&id, &payload, &attachments, None).await;
+            let result = if priority {
+                api::send_priority_message(&id, &payload, &attachments, None).await
             } else {
-                let _ = api::send_message(&id, &payload, &attachments).await;
+                api::send_message(&id, &payload, &attachments).await
+            };
+            if let Err(e) = result {
+                // Clear the stuck "Sending..." bubble for this agent so the user
+                // isn't misled into thinking it's still in flight.
+                {
+                    let mut ps = pending_sends.write();
+                    if let Some(idx) = ps.messages.iter().position(|(aid, _)| aid == &id) {
+                        ps.messages.remove(idx);
+                    }
+                }
+                crate::helpers::errors::report_api_error(&mut toasts, "Send message", e);
             }
         });
 

@@ -4,7 +4,7 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::models::{GraphState, InboxMessage, InboxStreamState, PresenceState, UiState};
+use crate::models::{GraphState, InboxMessage, InboxStreamState, PresenceState, ToastState, UiState};
 use crate::net::api;
 use crate::components::card::header::CardHeader;
 use crate::components::card::config::ConfigView;
@@ -68,6 +68,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let mut inbox_loaded = use_signal(|| false);
     let mut last_inbox_invalidation = use_signal(|| 0u64);
     let mut inbox_stream = use_context::<Signal<InboxStreamState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
 
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
@@ -97,7 +98,11 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     inbox_loaded.set(true);
                 }
                 Err(e) => {
-                    web_sys::console::warn_1(&format!("fetch_inbox failed: {e}").into());
+                    crate::helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Load inbox",
+                        e,
+                    );
                 }
             }
         }

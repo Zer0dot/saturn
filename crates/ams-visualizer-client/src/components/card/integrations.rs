@@ -31,6 +31,7 @@ use crate::net::api;
 pub fn IntegrationsView(agent_id: String) -> Element {
     let _tick = use_tick(10_000);
     let mut integrations = use_context::<Signal<IntegrationsState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
 
     let mut current_agent = use_signal(String::new);
     let mut loaded = use_signal(|| false);
@@ -112,10 +113,10 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                                 Err(e) => {
                                     // Silent failures here cause "loading schedule…" to stick.
                                     // Surface so wire-shape drift is observable next time.
-                                    web_sys::console::warn_1(
-                                        &format!(
-                                            "[integrations] fetch_integration_detail({int_id}) failed: {e}"
-                                        ).into(),
+                                    crate::helpers::errors::report_api_error(
+                                        &mut toasts,
+                                        &format!("Load integration {int_id}"),
+                                        e,
                                     );
                                 }
                             }
@@ -123,7 +124,11 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     }
                 }
                 Err(e) => {
-                    web_sys::console::warn_1(&format!("fetch_integrations failed: {e}").into());
+                    crate::helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Load integrations",
+                        &e,
+                    );
                     error.set(Some(e));
                     loaded.set(true);
                 }

@@ -3,6 +3,7 @@ pub mod color;
 pub mod cron;
 pub mod dom;
 pub mod drag_settle;
+pub mod errors;
 pub mod files;
 pub mod format;
 pub mod geometry;

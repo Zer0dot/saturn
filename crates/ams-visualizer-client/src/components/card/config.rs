@@ -4,7 +4,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::models::{GraphState, UiState};
+use crate::models::{GraphState, ToastState, UiState};
 use crate::net::api;
 
 const DEBOUNCE_MS: u32 = 1000;
@@ -41,6 +41,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     let mut current_config_agent = use_signal(String::new);
     let mut confirming_delete = use_signal(|| false);
     let mut focus_requested = use_signal(|| false);
+    let mut toasts = use_context::<Signal<ToastState>>();
 
     // Mounted flag: checked after every `.await` before touching any
     // component-local signal. `perform_save` calls `replace_node_id` for
@@ -86,7 +87,11 @@ pub fn ConfigView(agent_id: String) -> Element {
                     prompt_loaded.set(true);
                 }
                 Err(e) => {
-                    web_sys::console::warn_1(&format!("[fetch_agent] {e}").into());
+                    crate::helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Load agent config",
+                        e,
+                    );
                 }
             }
         });

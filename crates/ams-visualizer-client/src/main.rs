@@ -368,18 +368,27 @@ fn App() -> Element {
                     *graph.write() = GraphState { nodes, edges };
 
                     // Fetch user registry (for multi-user sender attribution)
-                    if let Ok(user_list) = net::api::fetch_users().await {
-                        let mut us = users.write();
-                        for u in user_list {
-                            us.users.insert(u.id.clone(), u);
+                    match net::api::fetch_users().await {
+                        Ok(user_list) => {
+                            let mut us = users.write();
+                            for u in user_list {
+                                us.users.insert(u.id.clone(), u);
+                            }
                         }
+                        Err(e) => helpers::errors::report_api_error(
+                            &mut toasts,
+                            "Fetch users",
+                            &e,
+                        ),
                     }
 
                     // Fetch GitHub OAuth connection status
                     match net::api::fetch_github_status().await {
                         Ok(state) => github_auth.set(state),
-                        Err(e) => web_sys::console::warn_1(
-                            &format!("[bootstrap] fetch_github_status failed: {e}").into(),
+                        Err(e) => helpers::errors::report_api_error(
+                            &mut toasts,
+                            "Fetch GitHub status",
+                            &e,
                         ),
                     }
 
@@ -392,40 +401,54 @@ fn App() -> Element {
                     );
 
                     // Fetch workstreams
-                    if let Ok(ws_data) = net::api::fetch_workstreams().await {
-                        let mut ws = WorkstreamState::default();
-                        for wd in ws_data {
-                            ws.workstreams.insert(wd.id.clone(), WorkstreamInfo {
-                                color: helpers::color::workstream_color(&wd.id),
-                                id: wd.id,
-                                agent_count: wd.agent_count,
-                            });
+                    match net::api::fetch_workstreams().await {
+                        Ok(ws_data) => {
+                            let mut ws = WorkstreamState::default();
+                            for wd in ws_data {
+                                ws.workstreams.insert(wd.id.clone(), WorkstreamInfo {
+                                    color: helpers::color::workstream_color(&wd.id),
+                                    id: wd.id,
+                                    agent_count: wd.agent_count,
+                                });
+                            }
+                            *workstreams.write() = ws;
                         }
-                        *workstreams.write() = ws;
+                        Err(e) => helpers::errors::report_api_error(
+                            &mut toasts,
+                            "Fetch workstreams",
+                            &e,
+                        ),
                     }
 
                     // Fetch pending ask_user callbacks so questions survive refresh.
-                    if let Ok(callbacks) = net::api::fetch_pending_callbacks().await {
-                        let g = graph.read();
-                        let mut questions = Vec::new();
-                        for cb in callbacks {
-                            let agent_title = g.nodes.get(&cb.from_agent)
-                                .map(|n| n.title.clone())
-                                .unwrap_or_else(|| cb.from_agent[..8.min(cb.from_agent.len())].to_string());
-                            questions.push(models::PendingQuestion {
-                                agent_id: cb.from_agent,
-                                agent_title,
-                                callback_id: cb.id,
-                                question: cb.question.unwrap_or_default(),
-                                options: cb.options.unwrap_or_default(),
-                                target_user: cb.target_user_id,
-                                created_at: js_sys::Date::now() / 1000.0,
-                            });
+                    match net::api::fetch_pending_callbacks().await {
+                        Ok(callbacks) => {
+                            let g = graph.read();
+                            let mut questions = Vec::new();
+                            for cb in callbacks {
+                                let agent_title = g.nodes.get(&cb.from_agent)
+                                    .map(|n| n.title.clone())
+                                    .unwrap_or_else(|| cb.from_agent[..8.min(cb.from_agent.len())].to_string());
+                                questions.push(models::PendingQuestion {
+                                    agent_id: cb.from_agent,
+                                    agent_title,
+                                    callback_id: cb.id,
+                                    question: cb.question.unwrap_or_default(),
+                                    options: cb.options.unwrap_or_default(),
+                                    target_user: cb.target_user_id,
+                                    created_at: js_sys::Date::now() / 1000.0,
+                                });
+                            }
+                            drop(g);
+                            if !questions.is_empty() {
+                                ask_user.write().pending = questions;
+                            }
                         }
-                        drop(g);
-                        if !questions.is_empty() {
-                            ask_user.write().pending = questions;
-                        }
+                        Err(e) => helpers::errors::report_api_error(
+                            &mut toasts,
+                            "Fetch pending callbacks",
+                            &e,
+                        ),
                     }
                 }
                 Err(e) => {
@@ -438,7 +461,13 @@ fn App() -> Element {
                         cu.error = Some("session expired, please log in again".into());
                         bootstrapped.set(false);
                     } else {
-                        // No AMS server — use mock data so the canvas isn't empty.
+                        // No AMS server — toast so the mock-graph mode is visible,
+                        // then fall back to mock data so the canvas isn't empty.
+                        helpers::errors::report_api_error(
+                            &mut toasts,
+                            "Couldn't reach AMS — showing mock graph",
+                            &e,
+                        );
                         let (mock_g, mock_pos) = mock_graph();
                         *graph.write() = mock_g;
                         *positions.write() = mock_pos;

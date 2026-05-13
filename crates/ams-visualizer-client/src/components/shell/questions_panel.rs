@@ -7,7 +7,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
-use crate::models::{AskUserState, CurrentUserState, UiState, UsersState};
+use crate::models::{AskUserState, CurrentUserState, ToastState, UiState, UsersState};
 
 const PANEL_ID: &str = "questions-panel";
 const ANCHOR_ID: &str = "questions-panel-anchor";
@@ -185,6 +185,7 @@ fn QuestionCard(
     let mut ui = use_context::<Signal<UiState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let users = use_context::<Signal<UsersState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
     let mut reply_text = use_signal(String::new);
     let mut sending = use_signal(|| false);
 
@@ -215,7 +216,11 @@ fn QuestionCard(
                         ask_user.write().pending.retain(|q| q.callback_id != cb_id);
                     }
                     Err(e) => {
-                        web_sys::console::warn_1(&format!("[ask_user reply] {e}").into());
+                        crate::helpers::errors::report_api_error(
+                            &mut toasts,
+                            "Send reply",
+                            e,
+                        );
                         sending.set(false);
                     }
                 }
