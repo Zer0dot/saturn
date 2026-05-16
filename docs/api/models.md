@@ -106,7 +106,11 @@ A human participant on the canvas. Identity is persistent across AMS restarts an
   "idle_timeout_secs": "i64 | null",
   "system_prompt": "string | null",
   "model": "string | null",
-  "created_at": "i64"
+  "created_at": "i64",
+  "auto_terminate_after_callback": "bool",
+  "spawn_callback_id": "string | null",
+  "ephemeral_parent_id": "string | null",
+  "ephemeral_history_snapshot_rowid": "i64 | null"
 }
 ```
 
@@ -116,6 +120,10 @@ A human participant on the canvas. Identity is persistent across AMS restarts an
 - `parent_id`: UUID of the agent that spawned this one; `null` for the root agent or API-created agents
 - `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
 - `system_prompt`: per-agent system prompt addendum appended after the global addendum. `null` = none
+- `auto_terminate_after_callback`: when `true`, the agent terminates as soon as its `spawn_callback_id` resolves (fulfilled OR failed). Always `true` for ephemeral forks.
+- `spawn_callback_id`: the callback whose resolution auto-terminates this agent. `null` for persistent agents.
+- `ephemeral_parent_id`: set on ephemeral forks — points at the persistent target agent whose history this fork inherited. `null` for persistent agents. Forks are answer-only: cannot be revived, are excluded from `search_agents` and `find_agent_by_title`, and reject inbound `ask_agent` requests.
+- `ephemeral_history_snapshot_rowid`: parent's max `agent_history.rowid` at fork creation time. The fork's executor reads parent's history WHERE `rowid <= this`, plus the fork's own rows. SQLite ROWID is monotonic so this gives correct insertion-order bounds.
 
 ## MessageSender
 
@@ -161,7 +169,8 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 ```json
 {
   "id": "string (UUID)",
-  "from_agent": "string",
+  "from_agent": "string | null",
+  "from_user_id": "string | null",
   "to_agent": "string | null",
   "status": "CallbackStatus",
   "created_at": "i64",
@@ -171,21 +180,36 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
   "question": "string | null",
   "options": "string[] | null",
   "purpose": "string | null",
-  "purpose_ref": "string | null"
+  "purpose_ref": "string | null",
+  "response_payload": "string | null"
 }
 ```
 
-- `from_agent`: the agent waiting for a response
-- `to_agent`: the agent that must respond; `null` for user-facing callbacks (from `ask_user` tool)
+**Asker side** — exactly one of `from_agent` / `from_user_id` is set (DB CHECK enforces the XOR):
+
+- `from_agent`: agent asking. Set for `ask_user`, `ask_agent`, and `spawn_agent + request_callback=true` callbacks.
+- `from_user_id`: user asking. Set for `POST /agents/{id}/ask` callbacks. The fork's response is delivered via SSE (`user.callback_fulfilled`) and persisted on `response_payload`, since users have no inbox.
+
+**Responder side:**
+
+- `to_agent`: the agent that must respond; `null` for user-facing `ask_user` callbacks (paired with `target_user_id` for strict targeting).
+- `target_user_id`: if set, only this user can fulfill the callback (`ask_user` targeting); `null` means any user can answer.
+
+**Common fields:**
+
 - `expected_wait_secs`: expected response timeout in seconds; used by the dispatcher to delay the first callback ping
 - `last_pinged_at`: timestamp of the last dispatcher callback ping; `null` if never pinged
-- `target_user_id`: if set, only this user can fulfill the callback (strict targeting); `null` means any user can answer
-- `question`: question text from `ask_user` tool; `null` for agent-to-agent callbacks
-- `options`: array of choices from `ask_user` tool; `null` for free-form questions or agent-to-agent callbacks
+- `question`: question text from `ask_user` / `ask_agent` / `POST /agents/{id}/ask`; `null` for plain agent-to-agent callbacks (spawn callback without a question)
+- `options`: array of choices; `null` for free-form questions or callbacks without options
 - `purpose`: server-side intent that drives special handling on fulfillment. Today's values: `"integration_credential"` (HTTP integration credential collection), `"mcp_credential"` (one per env var the MCP server needs), `"watcher_credential"` (watcher poll-command env credential). `null` for plain `ask_user`. Visualizers should render non-null `_credential` values with masked input + a lock affordance; encryption-at-rest is server-side regardless.
 - `purpose_ref`: referenced entity id when `purpose` is set (integration_id for credential callbacks)
-- Agents with pending obligations (`to_agent`) cannot be auto-terminated
-- Agents with pending `from_agent` callbacks (awaiting responses) cannot be auto-terminated
+- `response_payload`: the fork's answer when the asker is a user. `null` until fulfilled. Populated by the `send_message` tool when responding to a user-asker callback.
+
+**Lifecycle invariants:**
+
+- Agents with pending obligations (`to_agent`) cannot be auto-terminated.
+- Agents with pending `from_agent` callbacks (awaiting responses) cannot be auto-terminated.
+- When an ephemeral agent terminates, its pending outgoing asks (where it is `from_agent`) are failed too — the cascade walks down chained ephemeral forks via `auto_terminate_after_callback`.
 
 ## EffectNode
 
@@ -473,7 +497,7 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 | `callback_request` | Sender expects a response; creates a callback obligation |
 | `callback_response` | Response fulfilling a callback obligation |
 | `callback_failed` | System notification: responder terminated without responding |
-| `user_priority` | User message that bypasses workstream filtering and interrupts executing agents |
+| `priority` | High-priority message that bypasses workstream filtering and interrupts executing agents. Source-agnostic — emitted by `POST /agents/{id}/priority` and by schedule fires that need to wake the recipient on time. |
 | `workstream_invite` | Invitation to join a workstream |
 | `system` | System-generated message (e.g., dispatcher callback ping to remind an agent of pending obligations) |
 
@@ -489,7 +513,7 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 
 Messages are dequeued by the executor in this priority order (highest first):
 
-1. `user_priority` (bypasses workstream filter)
+1. `priority` (bypasses workstream filter)
 2. `callback_response` (bypasses workstream filter)
 3. `callback_failed` (bypasses workstream filter)
 4. `system` (bypasses workstream filter)

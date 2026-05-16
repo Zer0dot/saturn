@@ -333,7 +333,42 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled.
+**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. When the terminated agent is itself an ephemeral fork, its pending outbound asks (where it is `from_agent`) are also failed, cascading auto-termination down any chained ephemeral subtree.
+
+---
+
+### POST /agents/{id}/ask
+
+Forks the target agent into a one-turn ephemeral responder that inherits the target's history, answers the user's question via callback, then auto-terminates. The target's permanent history is **not** touched. Multiple parallel asks against the same target run as concurrent forks.
+
+**Request:**
+```json
+{
+  "question": "what's in the README?",
+  "options": ["yes", "no", "needs more info"],
+  "expected_wait_secs": 30
+}
+```
+
+- `question` (required): the question text the fork will answer.
+- `options` (optional): list of constrained answers the fork should pick from. Omit for free-form.
+- `expected_wait_secs` (optional): hint for callback ping cadence. Clamped to at least `callback_ping_interval_secs`.
+
+**Response:**
+```json
+{
+  "fork_id": "uuid",
+  "callback_id": "uuid"
+}
+```
+
+**Status:** 201, 400 (`target_terminated` / `target_is_ephemeral_fork` / `setup_failed`), 401 (`unauthorized`), 404 (`target_not_found`), 500
+
+**Behavior:** Creates an ephemeral fork (auto-terminate on callback resolve), inserts a fork-specific system marker row in the fork's history, creates a user-asker callback (`from_user_id = current_user.id`, `to_agent = fork.id`), pins it as the fork's spawn callback, and queues the question as a `CallbackRequest` message with `MessageSender::User(...)` sender. Emits `agent.spawned`, `callback.created`, `message.sent`, and `user.ask_agent` SSE events. The fork answers via the agent-side `send_message` tool with `callback_id` set; the response is persisted on the callback's `response_payload` column and emitted as `user.callback_fulfilled`. If the fork terminates before answering (any path), `user.callback_failed` fires.
+
+If the target is itself an ephemeral fork (`ephemeral_parent_id IS NOT NULL`), the request is rejected — forks are answer-only; ask the persistent target instead.
+
+If any post-creation setup step fails, the fork is rolled back via the standard `lifecycle::terminate` path so no orphan forks linger.
 
 ---
 
@@ -404,13 +439,15 @@ Terminates the agent and fails any pending callback obligations it holds.
 ```
 
 - `attachments` (optional): same semantics as POST inbox (see above).
-- `callback_id` (optional): same semantics as POST inbox — fulfills an `ask_user` callback, creating a `callback_response` message instead of `user_priority`.
+- `callback_id` (optional): same semantics as POST inbox — fulfills an `ask_user` callback, creating a `callback_response` message instead of `priority`.
 
 **Response:** `Message` (201)
 
 **Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Without `callback_id`: creates a `user_priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
+**Behavior:** Without `callback_id`: creates a `priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
+
+The `priority` type is source-agnostic — schedule fires (and any future emitter that needs to wake an executing agent) use the same type. The `MessageSender` field on `message.sent` distinguishes origin.
 
 ---
 
@@ -436,7 +473,8 @@ Deletes an unprocessed message from the agent's inbox.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /agents/{id}/callbacks | Get agent's callback state |
-| GET | /callbacks/pending | Get pending user-facing callbacks for the current user |
+| GET | /callbacks/pending | Get pending user-facing callbacks the current user can answer (ask_user inverse) |
+| GET | /callbacks/asked | Get the current user's outbound asks (from POST /agents/{id}/ask) |
 
 ### GET /agents/{id}/callbacks
 
@@ -464,6 +502,20 @@ Used by the visualizer to prepopulate `ask_user` questions on login (since SSE e
 **Response:** `Callback[]`
 
 Each callback includes `question` (the question text) and `options` (array of choices, or `null` for free-form). The `from_agent` field is the agent that asked the question.
+
+**Status:** 200, 401 (`unauthorized`), 500
+
+---
+
+### GET /callbacks/asked
+
+Returns the current user's outbound asks — callbacks created via `POST /agents/{id}/ask`. Strictly filtered by `from_user_id = current_user.id`, so multiplayer users only see their own asks.
+
+Both pending and fulfilled callbacks are returned. Fulfilled callbacks carry `response_payload` (the fork's answer). Used by the visualizer to render "questions I asked" with their answers, and as the reconnect path when a user wasn't connected at the moment `user.callback_fulfilled` fired.
+
+**Response:** `Callback[]` (sorted newest-first by `created_at`)
+
+For user-asker callbacks, `from_agent` is `null` and `from_user_id` is set. `to_agent` is the fork id.
 
 **Status:** 200, 401 (`unauthorized`), 500
 

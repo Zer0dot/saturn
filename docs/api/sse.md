@@ -29,7 +29,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 
 | Event | Key Fields | Trigger |
 |-------|------------|---------|
-| `agent.spawned` | id, parent_id, title, role | Agent created (root init or spawn_agent tool) |
+| `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. |
 | `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
 | `agent.status_changed` | id, status | Agent transitions: idle/executing |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
@@ -47,6 +47,10 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user, purpose | Agent is asking the user a question |
+| `agent.ask_agent` | asker_id, target_id, fork_id, callback_id, question, options | Agent forked another agent via `ask_agent` for an ephemeral one-turn answer |
+| `user.ask_agent` | user_id, target_id, fork_id, callback_id, question, options | User forked an agent via `POST /agents/{id}/ask` |
+| `user.callback_fulfilled` | callback_id, user_id, response, options | A user's outbound ask was answered — `response` carries the fork's reply inline |
+| `user.callback_failed` | callback_id, user_id, reason | A user's outbound ask failed (responder fork terminated or message deleted before processing) |
 | `effect.created` | id, node_type, title, config | Effect node created (deprecated: use `integration.*` instead) |
 | `effect.updated` | id, title?, config? | Effect node config or title changed (deprecated: use `integration.*` instead) |
 | `effect.deleted` | id | Effect node removed (deprecated: use `integration.*` instead) |
@@ -74,9 +78,14 @@ The JSON payload always includes a `type` field (snake_case version of the event
   "id": "uuid",
   "parent_id": "uuid | null",
   "title": "Root",
-  "role": "root | null"
+  "role": "root | null",
+  "ephemeral_parent_id": "uuid | null"
 }
 ```
+
+`ephemeral_parent_id` is set when the spawn is an ephemeral fork created via `ask_agent` (agent tool) or `POST /agents/{id}/ask` (user). Its value is the persistent target agent whose history the fork inherited. The visualizer reads this inline (no `/graph` round-trip needed) and renders the fork as an orbital satellite of that target.
+
+For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the asker's) so the fork's system prompt stays byte-identical to the target for prompt-cache stability. The asker is identifiable via the matching `callback.created` or `agent.ask_agent` / `user.ask_agent` event.
 
 ### agent.terminated
 
@@ -133,7 +142,7 @@ Emitted both when an agent voluntarily exits and when its workstream is auto-dis
   "id": "uuid",
   "sender": { "kind": "user", "id": "user-uuid" },
   "to": "uuid",
-  "msg_type": "standard | callback_request | callback_response | callback_failed | user_priority | workstream_invite | system",
+  "msg_type": "standard | callback_request | callback_response | callback_failed | priority | workstream_invite | system",
   "payload": "string",
   "created_at": 1708700000,
   "workstream": "string | null",
@@ -319,6 +328,69 @@ To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) 
 - **`watcher_credential`** (Stream watchers): emitted by `create_watcher` (and by `install_common_integration`'s watcher half for catalog entries that bundle a watcher). One event per credential the watcher's `poll_command` needs. Answers are encrypted under `watcher:{integration_id}:{env_var}`. The agent's history shows `Answer: [credential supplied; AMS will inject into the watcher's poll_command env at poll time]`.
 
 Visualizers may use `purpose` to render credential asks with a lock affordance + masked input (`<input type="password">` or equivalent). Encryption-at-rest is server-side and happens regardless of how the visualizer renders the input — `purpose` is a UX hint, not a security control. The same `purpose` field is mirrored on the `Callback` shape returned from `GET /callbacks/pending` so a user logging in mid-flow gets the same hint via REST bootstrap.
+
+### agent.ask_agent
+
+```json
+{
+  "type": "agent_ask_agent",
+  "asker_id": "uuid",
+  "target_id": "uuid",
+  "fork_id": "uuid",
+  "callback_id": "uuid",
+  "question": "what's in the README?",
+  "options": []
+}
+```
+
+An agent forked another agent for a one-turn answer via the `ask_agent` tool. The fork inherits the target's history virtually (up to a snapshot rowid), answers via callback, and auto-terminates. Multiple parallel asks to the same target run as concurrent forks.
+
+Visualizer guidance: render the fork (`fork_id`) as a dashed/translucent orbital satellite of `target_id`, plus a transient dotted "asked" edge from `asker_id` → `target_id` (NOT to the fork). Both fade on the matching `callback.fulfilled` / `callback.failed` + `agent.terminated`.
+
+### user.ask_agent
+
+```json
+{
+  "type": "user_ask_agent",
+  "user_id": "uuid",
+  "target_id": "uuid",
+  "fork_id": "uuid",
+  "callback_id": "uuid",
+  "question": "what's the weather?",
+  "options": ["sunny", "cloudy", "rainy"]
+}
+```
+
+User-as-asker mirror of `agent.ask_agent`. Emitted on `POST /agents/{id}/ask`. The visualizer renders the same orbital satellite, but the dotted "asked" edge originates at the user node rather than an agent. `user_id` lets clients filter for their own asks (forward-compatible with per-user SSE gating).
+
+### user.callback_fulfilled
+
+```json
+{
+  "type": "user_callback_fulfilled",
+  "callback_id": "uuid",
+  "user_id": "uuid",
+  "response": "The README describes...",
+  "options": ["sunny", "cloudy", "rainy"]
+}
+```
+
+A user's outbound ask was answered. `response` carries the fork's reply inline so the UI can render the answer without a follow-up fetch. Also persisted on `callbacks.response_payload` and surfaced via `GET /callbacks/asked` for users who reconnect after the event fired. `options` echoes the original options array (for UIs that render constrained choices).
+
+### user.callback_failed
+
+```json
+{
+  "type": "user_callback_failed",
+  "callback_id": "uuid",
+  "user_id": "uuid",
+  "reason": "responder_terminated"
+}
+```
+
+A user's outbound ask failed before being answered. Reasons:
+- `"responder_terminated"`: the fork (or any agent in its cascade chain) was terminated before fulfilling.
+- `"Message deleted before processing"`: the queued question message was deleted before the fork picked it up.
 
 ### effect.created
 
