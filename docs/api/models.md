@@ -169,7 +169,9 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
   "last_pinged_at": "i64 | null",
   "target_user_id": "string | null",
   "question": "string | null",
-  "options": "string[] | null"
+  "options": "string[] | null",
+  "purpose": "string | null",
+  "purpose_ref": "string | null"
 }
 ```
 
@@ -180,6 +182,8 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 - `target_user_id`: if set, only this user can fulfill the callback (strict targeting); `null` means any user can answer
 - `question`: question text from `ask_user` tool; `null` for agent-to-agent callbacks
 - `options`: array of choices from `ask_user` tool; `null` for free-form questions or agent-to-agent callbacks
+- `purpose`: server-side intent that drives special handling on fulfillment. Today's values: `"integration_credential"` (HTTP integration credential collection), `"mcp_credential"` (one per env var the MCP server needs), `"watcher_credential"` (watcher poll-command env credential). `null` for plain `ask_user`. Visualizers should render non-null `_credential` values with masked input + a lock affordance; encryption-at-rest is server-side regardless.
+- `purpose_ref`: referenced entity id when `purpose` is set (integration_id for credential callbacks)
 - Agents with pending obligations (`to_agent`) cannot be auto-terminated
 - Agents with pending `from_agent` callbacks (awaiting responses) cannot be auto-terminated
 
@@ -256,7 +260,7 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
   "method": "GET | POST | PUT | PATCH | DELETE",
   "headers": { "key": "value" },
   "body_schema": "JSON schema describing the request body",
-  "auth_kind": "none | bearer | api_key | basic | url_inline",
+  "auth_kind": "none | bearer | bot | api_key | basic | url_inline",
   "credential_status": "set | missing | n_a",
   "tool_name": "string (agent-callable tool name)",
   "tool_description": "string",
@@ -268,6 +272,7 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
 
 - `none` — unauthenticated request.
 - `bearer` — `Authorization: Bearer <decrypted>` header.
+- `bot` — `Authorization: Bot <decrypted>` header. Used by Discord and a handful of other bot-style APIs that pick this scheme over `Bearer`. Same plumbing as Bearer; only the literal prefix differs.
 - `api_key` — `Authorization: <decrypted>` header (raw, no scheme prefix).
 - `basic` — `Authorization: Basic <base64(user:pass)>` derived from a `user:password` plaintext credential.
 - `url_inline` — substitute the decrypted credential into the URL via the `{{$credential}}` placeholder; no `Authorization` header added. Used by APIs that authenticate via URL path (Telegram bot API: `https://api.telegram.org/bot{{$credential}}/sendMessage`). The URL **must** contain `{{$credential}}` when this auth_kind is set; AMS rejects at request time if missing.

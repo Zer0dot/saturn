@@ -46,7 +46,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.interrupted` | id | Agent's execution interrupted by priority message |
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
-| `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user | Agent is asking the user a question |
+| `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user, purpose | Agent is asking the user a question |
 | `effect.created` | id, node_type, title, config | Effect node created (deprecated: use `integration.*` instead) |
 | `effect.updated` | id, title?, config? | Effect node config or title changed (deprecated: use `integration.*` instead) |
 | `effect.deleted` | id | Effect node removed (deprecated: use `integration.*` instead) |
@@ -300,13 +300,15 @@ Signals the LLM stream has finished. An `agent.history_updated` event with the c
   "callback_id": "uuid",
   "question": "Which database should we use?",
   "options": ["PostgreSQL", "SQLite", "MongoDB"],
-  "target_user": "user-uuid | null"
+  "target_user": "user-uuid | null",
+  "purpose": "string | null"
 }
 ```
 
 An agent is asking the human user a question via the `ask_user` tool. Each question creates its own callback and emits its own event. The `options` array may be empty for free-form questions.
 
 - `target_user`: if set, only this user (by ID) can answer (the visualizer should render the question as "being asked" for other users and show the input only to the target). If `null`, any user can answer. Note: agents pass a display name to the `ask_user` tool's `target_user` param; the server resolves it to a user ID before storing and emitting.
+- `purpose`: server-side intent hint. `null` for plain `ask_user` (the common case). For credential-collection callbacks one of `"integration_credential"`, `"mcp_credential"`, `"watcher_credential"`. Visualizers should treat any non-null value ending in `_credential` as a credential ask (masked input + lock affordance); fall back to plain text input for `null` or unknown values. The wire shape is a free-form string so future credential subtypes appear as new string values without a protocol bump.
 
 To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) with `callback_id` set. This fulfills the callback and delivers the answer as a `callback_response` message. The agent continues working while waiting — it is not blocked.
 
@@ -314,8 +316,9 @@ To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) 
 
 - **`integration_credential`** (Stream 4a): emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; AMS will substitute at request time]` rather than the plaintext.
 - **`mcp_credential`** (Stream 4d): emitted by `create_mcp_integration` — one event per env var the MCP server needs (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, etc.). Answers are encrypted under the deterministic name `mcp:{integration_id}:{env_var}`. When the *last* `mcp_credential` callback for an integration is fulfilled, AMS spawns the MCP server and flips its `config.status` from `pending_credentials` to `connected` (or `error`). The agent's history shows `Answer: [credential supplied; AMS will inject into the MCP server's env at spawn time]`.
+- **`watcher_credential`** (Stream watchers): emitted by `create_watcher` (and by `install_common_integration`'s watcher half for catalog entries that bundle a watcher). One event per credential the watcher's `poll_command` needs. Answers are encrypted under `watcher:{integration_id}:{env_var}`. The agent's history shows `Answer: [credential supplied; AMS will inject into the watcher's poll_command env at poll time]`.
 
-The `purpose` is server-side state — it isn't carried on the `agent.ask_user` event itself. Visualizers don't need to special-case rendering; the prompt text written by the originating tool already disambiguates.
+Visualizers may use `purpose` to render credential asks with a lock affordance + masked input (`<input type="password">` or equivalent). Encryption-at-rest is server-side and happens regardless of how the visualizer renders the input — `purpose` is a UX hint, not a security control. The same `purpose` field is mirrored on the `Callback` shape returned from `GET /callbacks/pending` so a user logging in mid-flow gets the same hint via REST bootstrap.
 
 ### effect.created
 
@@ -507,7 +510,7 @@ workstream.dissolved {workstream: ws}
 
 ```
 callback.created {from: agent-uuid, to: "user"}
-agent.ask_user {agent_id, callback_id, question, options}
+agent.ask_user {agent_id, callback_id, question, options, target_user, purpose}
   -- Agent continues working on other tasks --
   -- User responds via POST /agents/{id}/inbox with callback_id --
 callback.fulfilled {id: callback-uuid}

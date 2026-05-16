@@ -864,7 +864,7 @@ Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missin
 }
 ```
 
-`auth_kind` ∈ `none | bearer | api_key | basic`. OAuth deliberately excluded — see `/auth/github/*` for the OAuth template.
+`auth_kind` ∈ `none | bearer | bot | api_key | basic`. `bot` adds `Authorization: Bot <token>` (Discord-style); `bearer` adds `Authorization: Bearer <token>`. OAuth deliberately excluded — see `/auth/github/*` for the OAuth template.
 
 **Response:** 201 with the envelope. `credential_status` lives inside `envelope.config` for HTTP integrations (values: `"set" | "missing" | "n_a"`). Until Stream 4a wires credential persistence, every HTTP integration with `auth_kind != "none"` is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance.
 
