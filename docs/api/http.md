@@ -857,15 +857,15 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 ---
 
-## Integrations (Stream 3)
+## Integrations
 
-The `/agents/{id}/integrations` family is the post-rename, kind-discriminated successor to `/effects`. Tracks five kinds:
+The `/agents/{id}/integrations` family is the kind-discriminated successor to the deprecated `/effects` surface. Tracks five kinds:
 
-- **`http`**: fully live (REST + agent tool `create_http_integration` from Stream 4a). Catalog β added `auth_kind = url_inline` (URL-path credential substitution via `{{$credential}}` placeholder) and `credential_lookup_name` (sibling-credential reuse) — see [models.md](models.md) for the config shape.
-- **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` from Stream 4b CRUD follow-on). REST POST still returns 422 — agent tool is the headline path.
-- **`webhook`**: live via the agent tool path (`create_inbound_webhook` from Stream 4c). The receiver lives at `POST /webhooks/{token}` (public, un-authenticated; URL token is the capability — see below). REST POST against `/agents/{id}/integrations` for `kind=webhook` still returns 422 — agent tool is the headline path.
-- **`mcp`**: live via the agent tool path (`create_mcp_integration` from Stream 4d). AMS spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
-- **`watcher`**: live via agent tools (`create_watcher` / `list_watchers` / `update_watcher` / `delete_watcher` from Stream watchers Phase 4, plus the catalog one-shot `install_common_integration` from catalog β). Polling primitive — fires the agent only on non-empty stdout (no LLM cost while idle). `interval_seconds=0` is continuous-mode for HTTP long-polls (Telegram-style sub-3s latency). Credentials collected via per-env-var `ask_user` callbacks (`purpose='watcher_credential'`) or reused from sibling MCP integrations (`env_credentials_to_reuse`); injected into the spawn env at poll time. REST POST returns 422 — see the **Watchers (Stream watchers)** section below for the runtime surface (inbox payload framing, overflow file, auto-disable system messages, deletion semantics).
+- **`http`**: fully live (REST + agent tool `create_http_integration`). The catalog adds `auth_kind = url_inline` (URL-path credential substitution via `{{$credential}}` placeholder) and `credential_lookup_name` (sibling-credential reuse) — see [models.md](models.md) for the config shape.
+- **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` CRUD tools). REST POST returns 422 — agent tool is the headline path.
+- **`webhook`**: live via the agent tool path (`create_inbound_webhook`). The receiver lives at `POST /webhooks/{token}` (public, un-authenticated; URL token is the capability — see below). REST POST against `/agents/{id}/integrations` for `kind=webhook` returns 422 — agent tool is the headline path.
+- **`mcp`**: live via the agent tool path (`create_mcp_integration`). AMS spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
+- **`watcher`**: live via agent tools (`create_watcher` / `list_watchers` / `update_watcher` / `delete_watcher`, plus the catalog one-shot `install_common_integration`). Polling primitive — fires the agent only on non-empty stdout (no LLM cost while idle). `interval_seconds=0` is continuous-mode for HTTP long-polls (Telegram-style sub-3s latency). Credentials collected via per-env-var `ask_user` callbacks (`purpose='watcher_credential'`) or reused from sibling MCP integrations (`env_credentials_to_reuse`); injected into the spawn env at poll time. REST POST returns 422 — see the **Watchers** section below for the runtime surface (inbox payload framing, overflow file, auto-disable system messages, deletion semantics).
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -916,13 +916,13 @@ Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missin
 }
 ```
 
-`auth_kind` ∈ `none | bearer | bot | api_key | basic`. `bot` adds `Authorization: Bot <token>` (Discord-style); `bearer` adds `Authorization: Bearer <token>`. OAuth deliberately excluded — see `/auth/github/*` for the OAuth template.
+`auth_kind` ∈ `none | bearer | bot | api_key | basic | url_inline`. `bot` adds `Authorization: Bot <token>` (Discord-style); `bearer` adds `Authorization: Bearer <token>`; `url_inline` substitutes the credential into the URL via a `{{$credential}}` placeholder (used by catalog entries like Telegram that put the token in the path). OAuth deliberately excluded — see `/auth/github/*` for the OAuth template.
 
-**Response:** 201 with the envelope. `credential_status` lives inside `envelope.config` for HTTP integrations (values: `"set" | "missing" | "n_a"`). Until Stream 4a wires credential persistence, every HTTP integration with `auth_kind != "none"` is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance.
+**Response:** 201 with the envelope. `credential_status` lives inside `envelope.config` for HTTP integrations (values: `"set" | "missing" | "n_a"`). The REST surface deliberately does not accept credentials inline — every HTTP integration created via REST with `auth_kind != "none"` is persisted with `credential_status: "missing"` so the visualizer can surface a follow-up "set credential" affordance. The supported credential-collection path is the agent tool `create_http_integration`, which opens an `ask_user` callback and encrypts the answer at rest.
 
-**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; REST POST returns `422 use_agent_tool`. For `schedule`, use the agent tool `create_schedule` (recurring or one-shot). For `webhook`, use the agent tool `create_inbound_webhook` (URL-as-capability). For `mcp`, use the agent tool `create_mcp_integration` (Stream 4d).
+**Other kinds** (`mcp`, `schedule`, `webhook`): payload shapes accepted by the deserializer; REST POST returns `422 use_agent_tool`. For `schedule`, use the agent tool `create_schedule` (recurring or one-shot). For `webhook`, use the agent tool `create_inbound_webhook` (URL-as-capability). For `mcp`, use the agent tool `create_mcp_integration`.
 
-If `auth_kind != "none"` and `credential_token` is supplied, the request is rejected with `501 credential_persistence_not_wired` until Stream 4a wires the credential persistence flow. Create the integration without a token (status will be `missing`) and set the credential via the forthcoming credential-set flow.
+If `auth_kind != "none"` and `credential_token` is supplied, the request is rejected with `501 credential_persistence_not_wired`. The REST surface refuses inline credentials rather than silently dropping them. Either create the integration without a token (status will be `missing`) and have the user set the credential via a follow-up flow, or use the agent tool `create_http_integration` which does the encrypt-at-rest collection automatically.
 
 **Status:** 201, 400 (validation), 401, 404 (agent not found), 422 (kind not yet implemented), 501 (credential persistence not wired), 500.
 
@@ -971,7 +971,7 @@ The `integration.test_failed` SSE event is emitted on any failure, but its `reas
 
 ---
 
-## Inbound webhooks (Stream 4c)
+## Inbound webhooks
 
 Public, un-authenticated receiver mounted **outside `/api/v1`** because external senders (Stripe / Zapier / GitHub / forms) can't carry session cookies. Authentication is the URL token itself: `webhook_token` is 32 bytes of CSPRNG randomness embedded in the path. URL leak = revoke + regenerate.
 
@@ -1022,7 +1022,7 @@ Body:
 
 ---
 
-## Watchers (Stream watchers)
+## Watchers
 
 Polling primitive that fills the gap between schedules (timer-driven, every fire = LLM dispatch) and webhooks (push from external service, needs a public URL). The agent owns a small `poll_command`; AMS owns the schedule, sandbox, output capture, and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM cost. Headline use case: chat-style triggers (Telegram `getUpdates`, Slack-without-MCP) at sub-3-second latency via `interval_seconds=0` continuous mode.
 

@@ -225,7 +225,7 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 }
 ```
 
-- `node_type`: the effect type — `"http"` for Phase 1. Future: `"schedule"`, `"timer"`, `"webhook"`
+- `node_type`: the effect type — `"http"` is the only kind on the legacy effect-node surface. The newer `Integration` shape below is the supported path for `schedule` / `webhook` / `mcp` / `watcher`.
 - `config`: type-specific JSON configuration. For HTTP effects:
   ```json
   {
@@ -253,7 +253,7 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 
 A connection granting an agent access to an effect node's tool. When connected, the effect's tool definition is injected into the agent's tool set at the start of each turn. Disconnecting removes the tool on the next turn.
 
-## Integration (Stream 3)
+## Integration
 
 The successor to `EffectNode`. Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Five kinds, discriminated by the `kind` field on the envelope and on the nested `config`.
 
@@ -271,8 +271,8 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
 }
 ```
 
-- `kind`: `"http" | "mcp" | "schedule" | "webhook" | "watcher"`. **Creatable via REST `POST /agents/{id}/integrations`:** `http` only. **Creatable via agent tools:** `http` (via `create_http_integration`, Stream 4a), `schedule` (via `create_schedule`, Stream 4b — recurring or one-shot), `webhook` (via `create_inbound_webhook`, Stream 4c), `mcp` (via `create_mcp_integration`, Stream 4d), and `watcher` (via `create_watcher` and the catalog one-shot `install_common_integration`, Stream watchers). REST POST for `schedule` / `webhook` / `mcp` / `watcher` returns `422 use_agent_tool`. Shapes for all five are defined here so the visualizer's types lock in.
-- `scope`: `"self_only" | "shared" | "pending_review"`. Default on create is `self_only`. Promotion to `shared` is gated on the reviewer flow (Stream 6).
+- `kind`: `"http" | "mcp" | "schedule" | "webhook" | "watcher"`. **Creatable via REST `POST /agents/{id}/integrations`:** `http` only. **Creatable via agent tools:** `http` (via `create_http_integration`), `schedule` (via `create_schedule` — recurring or one-shot), `webhook` (via `create_inbound_webhook`), `mcp` (via `create_mcp_integration`), and `watcher` (via `create_watcher` and the catalog one-shot `install_common_integration`). REST POST for `schedule` / `webhook` / `mcp` / `watcher` returns `422 use_agent_tool`. Shapes for all five are defined here so the visualizer's types lock in.
+- `scope`: `"self_only" | "shared" | "pending_review"`. Default on create is `self_only`. Promotion to `shared` is gated on the reviewer flow (not yet shipped).
 - `created_by` and `created_by_agent` are mutually exclusive — exactly one populated. User-created → `created_by`; agent-created via tool → `created_by_agent`.
 
 ### `HttpIntegrationConfig`
@@ -322,7 +322,7 @@ Note: no `credential_handling` field — HTTP integrations are always AMS-substi
 }
 ```
 
-**Status flow** (Stream 4d wires this up):
+**Status flow:**
 
 - `pending_credentials` — agent called `create_mcp_integration` with `env_credentials`; AMS opened one `ask_user` callback per env var and is waiting on user answers.
 - `connecting` — handshake in flight (transient; observable when credentials had been collected and AMS is spawning the child).
@@ -330,12 +330,12 @@ Note: no `credential_handling` field — HTTP integrations are always AMS-substi
 - `error` — handshake failed or server crashed; `last_error` carries the message. Agent can call `create_mcp_integration` again with corrected args / credentials.
 - `disconnected` — set by `supervisor.deregister` (currently only on `delete_integration`).
 
-**Stream 4d-specific extras** (not in the original Stream 3 contract reply but written by `create_mcp_integration`):
+**Fields written by `create_mcp_integration`:**
 
 - `command`, `args` — the spawn target. `command` is resolved via PATH (typically `npx`).
 - `env_var_names` — the names of env vars the user is being / was asked for via `ask_user`. The values themselves never appear in the config — they live in the `credentials` table under deterministic names (`mcp:{integration_id}:{env_var}`) and are decrypted + injected into the server's env at spawn time.
 
-**Tool catalog**: `available_tools` is a snapshot of the server's tool list captured at handshake. `tools/list_changed` notifications are not yet handled (Phase 5.2); a server that adds tools after handshake won't be visible until the integration is recreated.
+**Tool catalog**: `available_tools` is a snapshot of the server's tool list captured at handshake. `tools/list_changed` notifications are not yet handled; a server that adds tools after handshake won't be visible until the integration is recreated.
 
 ### `ScheduleConfig`
 
@@ -387,7 +387,7 @@ Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and o
 
 **`last_received_at`** is the epoch second of the most-recent inbound POST, or `null` if the webhook has never received one.
 
-There is no `shared_secret_set` field. The original contract proposed a header-based shared secret on top of the URL, but during Stream 4c the design moved to URL-as-capability — the URL token serves both roles. Removed for clarity; visualizers using the old field should drop it.
+There is no `shared_secret_set` field. The design is URL-as-capability — the URL token serves both routing and authentication; an additional header-based shared secret would be redundant. Visualizers using the old field should drop it.
 
 ### `WatcherConfig`
 

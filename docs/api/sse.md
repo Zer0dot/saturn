@@ -63,10 +63,10 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `integration.deleted` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration removed (row gone). |
 | `integration.detached` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | One agent unhooked from an integration that still exists for other agents. Distinct from `integration.deleted` — the row survives. Emitted by `delete_schedule` when other agents stay attached. |
 | `integration.test_failed` | id, agent_id, kind, reason | `/test` endpoint called and the outbound HTTP call failed (non-2xx or transport error) |
-| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule, webhook, or watcher fired and queued a message into the agent's inbox. Live for `kind="schedule"` (Stream 4b), `kind="webhook"` (Stream 4c), and `kind="watcher"` (Stream watchers Phase 3 — fires on non-empty stdout from the watcher's `poll_command`). When multiple agents are attached, `agent_id` names the first delivered recipient; per-recipient detail is in the accompanying `message.sent` events. |
-| `integration.promotion_requested` | id, agent_id, kind, rationale | Agent called `request_promotion`; reviewer flow started. **Stream 6.** |
-| `integration.promoted` | id, agent_id, kind | Reviewer approved; integration's `scope` flips to `shared`. **Stream 6.** |
-| `integration.promotion_rejected` | id, agent_id, kind, reason | Reviewer declined; integration stays `self_only`. **Stream 6.** |
+| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule, webhook, or watcher fired and queued a message into the agent's inbox. Live for `kind="schedule"`, `kind="webhook"`, and `kind="watcher"` (watcher fires on non-empty stdout from the `poll_command`). When multiple agents are attached, `agent_id` names the first delivered recipient; per-recipient detail is in the accompanying `message.sent` events. |
+| `integration.promotion_requested` | id, agent_id, kind, rationale | Agent called `request_promotion`; reviewer flow started. _Reviewer flow — not yet shipped._ |
+| `integration.promoted` | id, agent_id, kind | Reviewer approved; integration's `scope` flips to `shared`. _Reviewer flow — not yet shipped._ |
+| `integration.promotion_rejected` | id, agent_id, kind, reason | Reviewer declined; integration stays `self_only`. _Reviewer flow — not yet shipped._ |
 
 ## Event Details
 
@@ -323,9 +323,9 @@ To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) 
 
 **Credential-collection variants.** Some `ask_user` callbacks carry a `purpose` server-side that triggers special handling on answer:
 
-- **`integration_credential`** (Stream 4a): emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; AMS will substitute at request time]` rather than the plaintext.
-- **`mcp_credential`** (Stream 4d): emitted by `create_mcp_integration` — one event per env var the MCP server needs (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, etc.). Answers are encrypted under the deterministic name `mcp:{integration_id}:{env_var}`. When the *last* `mcp_credential` callback for an integration is fulfilled, AMS spawns the MCP server and flips its `config.status` from `pending_credentials` to `connected` (or `error`). The agent's history shows `Answer: [credential supplied; AMS will inject into the MCP server's env at spawn time]`.
-- **`watcher_credential`** (Stream watchers): emitted by `create_watcher` (and by `install_common_integration`'s watcher half for catalog entries that bundle a watcher). One event per credential the watcher's `poll_command` needs. Answers are encrypted under `watcher:{integration_id}:{env_var}`. The agent's history shows `Answer: [credential supplied; AMS will inject into the watcher's poll_command env at poll time]`.
+- **`integration_credential`**: emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; AMS will substitute at request time]` rather than the plaintext.
+- **`mcp_credential`**: emitted by `create_mcp_integration` — one event per env var the MCP server needs (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, etc.). Answers are encrypted under the deterministic name `mcp:{integration_id}:{env_var}`. When the *last* `mcp_credential` callback for an integration is fulfilled, AMS spawns the MCP server and flips its `config.status` from `pending_credentials` to `connected` (or `error`). The agent's history shows `Answer: [credential supplied; AMS will inject into the MCP server's env at spawn time]`.
+- **`watcher_credential`**: emitted by `create_watcher` (and by `install_common_integration`'s watcher half for catalog entries that bundle a watcher). One event per credential the watcher's `poll_command` needs. Answers are encrypted under `watcher:{integration_id}:{env_var}`. The agent's history shows `Answer: [credential supplied; AMS will inject into the watcher's poll_command env at poll time]`.
 
 Visualizers may use `purpose` to render credential asks with a lock affordance + masked input (`<input type="password">` or equivalent). Encryption-at-rest is server-side and happens regardless of how the visualizer renders the input — `purpose` is a UX hint, not a security control. The same `purpose` field is mirrored on the `Callback` shape returned from `GET /callbacks/pending` so a user logging in mid-flow gets the same hint via REST bootstrap.
 
@@ -500,7 +500,7 @@ Emitted after a successful `POST /auth/github/disconnect`. Visualizer should fli
 }
 ```
 
-Emitted when a schedule (Stream 4b) or inbound webhook (Stream 4c) successfully delivered at least one message into an agent's inbox. `kind` is `"schedule"` or `"webhook"`. `at` is the epoch second of the fire. `message_preview` is the first 80 chars of the delivered payload (UTF-8-safe truncation, `…` appended when longer) — useful for canvas tooltips like "this agent was woken by trigger X at Y".
+Emitted when a schedule or inbound webhook successfully delivered at least one message into an agent's inbox. `kind` is `"schedule"` or `"webhook"`. `at` is the epoch second of the fire. `message_preview` is the first 80 chars of the delivered payload (UTF-8-safe truncation, `…` appended when longer) — useful for canvas tooltips like "this agent was woken by trigger X at Y".
 
 When multiple agents are attached to the same trigger, `agent_id` names the **first** delivered recipient; per-recipient detail is in the accompanying `message.sent` events fired alongside.
 
