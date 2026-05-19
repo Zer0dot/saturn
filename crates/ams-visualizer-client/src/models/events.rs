@@ -11,6 +11,11 @@ pub struct MessageSender {
     pub id: Option<String>,
 }
 
+/// Wire events from AMS. Many variants carry hint fields the visualizer
+/// doesn't act on yet (`fork_id`, `callback_id` on user-asker events, etc.);
+/// `#[allow(dead_code)]` suppresses the rustc-dead-code chatter without
+/// dropping the fields from the parsed wire shape.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum SseEvent {
@@ -20,6 +25,8 @@ pub enum SseEvent {
         parent_id: Option<String>,
         title: String,
         role: Option<String>,
+        #[serde(default)]
+        ephemeral_parent_id: Option<String>,
     },
 
     #[serde(rename = "agent_terminated")]
@@ -133,6 +140,46 @@ pub enum SseEvent {
         options: Vec<String>,
         #[serde(default)]
         target_user: Option<String>,
+        #[serde(default)]
+        purpose: Option<String>,
+    },
+
+    #[serde(rename = "agent_ask_agent")]
+    AgentAskAgent {
+        asker_id: String,
+        target_id: String,
+        fork_id: String,
+        callback_id: String,
+        question: String,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+
+    #[serde(rename = "user_ask_agent")]
+    UserAskAgent {
+        user_id: String,
+        target_id: String,
+        fork_id: String,
+        callback_id: String,
+        question: String,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+
+    #[serde(rename = "user_callback_fulfilled")]
+    UserCallbackFulfilled {
+        callback_id: String,
+        user_id: String,
+        response: String,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+
+    #[serde(rename = "user_callback_failed")]
+    UserCallbackFailed {
+        callback_id: String,
+        user_id: String,
+        reason: String,
     },
 
     #[serde(rename = "github_connected")]

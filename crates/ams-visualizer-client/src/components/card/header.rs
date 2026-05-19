@@ -13,6 +13,7 @@ pub fn CardHeader(
     agent_id: String,
     compacting: bool,
     interrupted: bool,
+    is_ephemeral: bool,
 ) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
@@ -26,6 +27,7 @@ pub fn CardHeader(
     let is_terminated = matches!(status, AgentStatus::Terminated);
 
     let terminate_id = agent_id.clone();
+    let ask_id = agent_id.clone();
 
     rsx! {
         div {
@@ -72,43 +74,60 @@ pub fn CardHeader(
                     }
                 }
 
-                // Terminate button
-                if !is_terminated {
-                    if confirming_terminate() {
-                        div {
-                            class: "flex items-center gap-1",
-                            span { class: "text-xs text-red-400", "Terminate?" }
-                            button {
-                                class: "text-xs px-1.5 py-0.5 bg-red-600 hover:bg-red-500 text-white rounded",
-                                onclick: move |_| {
-                                    let id = terminate_id.clone();
-                                    wasm_bindgen_futures::spawn_local(async move {
-                                        if api::terminate_agent(&id).await.is_ok() {
-                                            let mut g = graph.write();
-                                            if let Some(node) = g.nodes.get_mut(&id) {
-                                                node.status = AgentStatus::Terminated;
-                                            }
-                                            drop(g);
-                                            let mut ui_w = ui.write();
-                                            if ui_w.selected_node.as_deref() == Some(id.as_str()) {
-                                                ui_w.selected_node = None;
-                                            }
-                                        }
-                                    });
-                                },
-                                "Yes"
-                            }
-                            button {
-                                class: "text-xs px-1.5 py-0.5 bg-gray-600 hover:bg-gray-500 text-white rounded",
-                                onclick: move |_| confirming_terminate.set(false),
-                                "No"
-                            }
-                        }
-                    } else {
+                div {
+                    class: "flex items-center gap-1",
+                    // Ephemeral forks are answer-only — `POST /agents/{id}/ask`
+                    // rejects them with `target_is_ephemeral_fork`. Hide the
+                    // affordance.
+                    if !is_terminated && !is_ephemeral {
                         button {
-                            class: "text-xs px-1.5 py-0.5 bg-gray-700 hover:bg-red-700 text-gray-400 hover:text-white rounded transition-colors",
-                            onclick: move |_| confirming_terminate.set(true),
-                            "Terminate"
+                            class: "text-xs px-1.5 py-0.5 bg-gray-700 hover:bg-blue-700 text-gray-300 hover:text-white rounded transition-colors",
+                            title: "Fork this agent to answer one question — target's history isn't touched.",
+                            onclick: move |_| {
+                                ui.write().ask_composer_target = Some(ask_id.clone());
+                            },
+                            "Ask one-off"
+                        }
+                    }
+
+                    // Terminate button
+                    if !is_terminated {
+                        if confirming_terminate() {
+                            div {
+                                class: "flex items-center gap-1",
+                                span { class: "text-xs text-red-400", "Terminate?" }
+                                button {
+                                    class: "text-xs px-1.5 py-0.5 bg-red-600 hover:bg-red-500 text-white rounded",
+                                    onclick: move |_| {
+                                        let id = terminate_id.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if api::terminate_agent(&id).await.is_ok() {
+                                                let mut g = graph.write();
+                                                if let Some(node) = g.nodes.get_mut(&id) {
+                                                    node.status = AgentStatus::Terminated;
+                                                }
+                                                drop(g);
+                                                let mut ui_w = ui.write();
+                                                if ui_w.selected_node.as_deref() == Some(id.as_str()) {
+                                                    ui_w.selected_node = None;
+                                                }
+                                            }
+                                        });
+                                    },
+                                    "Yes"
+                                }
+                                button {
+                                    class: "text-xs px-1.5 py-0.5 bg-gray-600 hover:bg-gray-500 text-white rounded",
+                                    onclick: move |_| confirming_terminate.set(false),
+                                    "No"
+                                }
+                            }
+                        } else {
+                            button {
+                                class: "text-xs px-1.5 py-0.5 bg-gray-700 hover:bg-red-700 text-gray-400 hover:text-white rounded transition-colors",
+                                onclick: move |_| confirming_terminate.set(true),
+                                "Terminate"
+                            }
                         }
                     }
                 }

@@ -19,8 +19,8 @@ use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
 use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
-    AgentNode, AgentStatus, AskUserState, ConnectionState, CurrentUserState, Edge, EdgeKey,
-    FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState,
+    AgentNode, AgentStatus, AskUserState, AskedEdgesState, ConnectionState, CurrentUserState,
+    Edge, EdgeKey, FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState,
     IntegrationsState, LightboxState, NodePositions, ParticleState, PendingSendsState,
     PointerState, Position, PresenceState, SimParams, SimState, StreamingState, ToastKind,
     ToastState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
@@ -83,6 +83,7 @@ fn App() -> Element {
     let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
     let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
+    let asked_edges = use_context_provider(|| Signal::new(AskedEdgesState::default()));
     let _pending_sends = use_context_provider(|| Signal::new(PendingSendsState::default()));
     let files = use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
@@ -325,7 +326,7 @@ fn App() -> Element {
         // (REST overwrites); edge/particle creation for absent nodes is harmless.
         net::sse::connect_sse(net::sse::SseSignals {
             graph, positions, sim, conn, workstreams, ui, particles,
-            history_stream, inbox_stream, streaming, ask_user, files,
+            history_stream, inbox_stream, streaming, ask_user, asked_edges, files,
             github_auth, toasts, users, current_user, integrations,
         });
 
@@ -436,6 +437,7 @@ fn App() -> Element {
                                     question: cb.question.unwrap_or_default(),
                                     options: cb.options.unwrap_or_default(),
                                     target_user: cb.target_user_id,
+                                    purpose: cb.purpose,
                                     created_at: js_sys::Date::now() / 1000.0,
                                 });
                             }
@@ -532,6 +534,7 @@ fn App() -> Element {
             components::shell::questions_panel::QuestionsPanel {}
             FilesPanel {}
             SimLoop {}
+            components::ask_composer::AskComposer {}
         }
         Toasts {}
         Lightbox {}
@@ -614,28 +617,28 @@ fn mock_graph() -> (GraphState, NodePositions) {
     let mut nodes = HashMap::new();
     let mut pos_map: HashMap<String, Position> = HashMap::new();
 
-    let mut orch = AgentNode::new("a1".into(), "orchestrator".into(), Some("coordinator".into()), None);
+    let mut orch = AgentNode::new("a1".into(), "orchestrator".into(), Some("coordinator".into()), None, None);
     orch.status = AgentStatus::Executing;
     orch.inbox_count = 3;
     nodes.insert("a1".into(), orch);
     pos_map.insert("a1".into(), Position::at(0.0, 0.0));
 
-    let researcher = AgentNode::new("a2".into(), "researcher".into(), Some("code_review".into()), Some("a1".into()));
+    let researcher = AgentNode::new("a2".into(), "researcher".into(), Some("code_review".into()), Some("a1".into()), None);
     nodes.insert("a2".into(), AgentNode { workstream: Some("ws-auth".into()), ..researcher });
     pos_map.insert("a2".into(), Position::at(150.0, -120.0));
 
-    let mut writer = AgentNode::new("a3".into(), "writer".into(), Some("documentation".into()), Some("a1".into()));
+    let mut writer = AgentNode::new("a3".into(), "writer".into(), Some("documentation".into()), Some("a1".into()), None);
     writer.workstream = Some("ws-auth".into());
     writer.inbox_count = 1;
     nodes.insert("a3".into(), writer);
     pos_map.insert("a3".into(), Position::at(150.0, 120.0));
 
-    let mut reviewer = AgentNode::new("a4".into(), "reviewer".into(), Some("qa".into()), Some("a2".into()));
+    let mut reviewer = AgentNode::new("a4".into(), "reviewer".into(), Some("qa".into()), Some("a2".into()), None);
     reviewer.status = AgentStatus::Terminated;
     nodes.insert("a4".into(), reviewer);
     pos_map.insert("a4".into(), Position::at(300.0, -60.0));
 
-    let mut deployer = AgentNode::new("a5".into(), "deployer".into(), Some("ops".into()), Some("a1".into()));
+    let mut deployer = AgentNode::new("a5".into(), "deployer".into(), Some("ops".into()), Some("a1".into()), None);
     deployer.status = AgentStatus::Executing;
     deployer.workstream = Some("ws-deploy".into());
     nodes.insert("a5".into(), deployer);

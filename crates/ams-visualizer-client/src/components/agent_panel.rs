@@ -250,6 +250,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 agent_id: agent_id.clone(),
                 compacting: node.compacting,
                 interrupted: node.interrupted,
+                is_ephemeral: node.is_ephemeral(),
             }
 
             // Tab bar. `disabled` is set per-tab — Config is always enabled,

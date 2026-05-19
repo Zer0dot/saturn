@@ -31,6 +31,10 @@ pub struct AgentNode {
     pub status: AgentStatus,
     pub workstream: Option<String>,
     pub parent_id: Option<String>,
+    /// Set on ephemeral forks — points at the persistent target agent whose
+    /// history this fork inherited. `None` for persistent agents. Forks orbit
+    /// their parent and are excluded from the force sim.
+    pub ephemeral_parent_id: Option<String>,
 
     // Config
     pub prompt_addendum: Option<String>,
@@ -44,7 +48,13 @@ pub struct AgentNode {
 }
 
 impl AgentNode {
-    pub fn new(id: String, title: String, role: Option<String>, parent_id: Option<String>) -> Self {
+    pub fn new(
+        id: String,
+        title: String,
+        role: Option<String>,
+        parent_id: Option<String>,
+        ephemeral_parent_id: Option<String>,
+    ) -> Self {
         Self {
             id,
             title,
@@ -52,11 +62,16 @@ impl AgentNode {
             status: AgentStatus::default(),
             workstream: None,
             parent_id,
+            ephemeral_parent_id,
             prompt_addendum: None,
             model: None,
             inbox_count: 0,
             compacting: false,
             interrupted: false,
         }
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral_parent_id.is_some()
     }
 }

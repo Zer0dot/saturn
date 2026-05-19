@@ -134,6 +134,8 @@ pub struct GraphNodeData {
     pub status: String,
     pub workstream: Option<String>,
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub ephemeral_parent_id: Option<String>,
 }
 
 impl From<GraphNodeData> for AgentNode {
@@ -151,6 +153,7 @@ impl From<GraphNodeData> for AgentNode {
             status,
             workstream: data.workstream,
             parent_id: data.parent_id,
+            ephemeral_parent_id: data.ephemeral_parent_id,
             prompt_addendum: None,
             model: None,
             inbox_count: 0,
@@ -708,6 +711,8 @@ pub struct PendingCallback {
     pub question: Option<String>,
     #[serde(default)]
     pub options: Option<Vec<String>>,
+    #[serde(default)]
+    pub purpose: Option<String>,
 }
 
 pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
@@ -715,6 +720,63 @@ pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
         get(&format!("{BASE_URL}/callbacks/pending")),
         None,
         "fetch_pending_callbacks",
+        false,
+    )
+    .await
+}
+
+/// One of the current user's outbound ephemeral asks from `POST /agents/{id}/ask`.
+/// Returned by `GET /callbacks/asked`. Pending entries have `response_payload = None`;
+/// fulfilled entries carry the fork's reply inline.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct AskedCallback {
+    pub id: String,
+    /// The fork that's answering. Persistent target is reachable via the
+    /// fork's `ephemeral_parent_id`.
+    pub to_agent: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub options: Option<Vec<String>>,
+    #[serde(default)]
+    pub response_payload: Option<String>,
+}
+
+#[allow(dead_code)] // bootstrap surface for the asked-questions panel — pending follow-up
+pub async fn fetch_asked_callbacks() -> Result<Vec<AskedCallback>, String> {
+    api_call(
+        get(&format!("{BASE_URL}/callbacks/asked")),
+        None,
+        "fetch_asked_callbacks",
+        false,
+    )
+    .await
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+pub struct AskAgentResponse {
+    pub fork_id: String,
+    pub callback_id: String,
+}
+
+/// Fork the target agent into a one-turn ephemeral responder.
+/// `POST /agents/{id}/ask` — see docs/api/http.md.
+pub async fn ask_agent(
+    target_id: &str,
+    question: &str,
+    options: &[String],
+) -> Result<AskAgentResponse, String> {
+    let mut body = serde_json::json!({ "question": question });
+    if !options.is_empty() {
+        body["options"] = serde_json::json!(options);
+    }
+    api_call(
+        post(&format!("{BASE_URL}/agents/{target_id}/ask")),
+        Some(&body),
+        "ask_agent",
         false,
     )
     .await

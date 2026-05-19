@@ -18,6 +18,7 @@ pub fn NodeCircle(
     has_pending_question: bool,
     remote_focus: Option<String>,
     current_user_color: Option<String>,
+    is_ephemeral: bool,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
@@ -38,7 +39,17 @@ pub fn NodeCircle(
     };
 
     let stroke_width = if selected { "3" } else { "2" };
-    let opacity = if matches!(status, AgentStatus::Terminated) { "0.4" } else { "1.0" };
+    // Ephemeral forks render smaller + translucent so the eye reads them as a
+    // transient probe of the parent rather than a citizen of the canvas. They
+    // orbit their parent (positioned by `sim::update_orbits`) and skip drag.
+    let radius = if is_ephemeral { NODE_RADIUS * 0.5 } else { NODE_RADIUS };
+    let opacity = if matches!(status, AgentStatus::Terminated) {
+        "0.4"
+    } else if is_ephemeral {
+        "0.6"
+    } else {
+        "1.0"
+    };
 
     let display_title = title.clone();
     let is_executing = matches!(status, AgentStatus::Executing);
@@ -49,12 +60,19 @@ pub fn NodeCircle(
     // Tooltip text
     let tooltip = format!("{title} | {} | inbox: {inbox_count}", status.label());
 
-    // Glow ring circumference for executing animation
-    let glow_circumference = 2.0 * std::f64::consts::PI * (NODE_RADIUS + 4.0);
-
-    // Badge offset values (precomputed for readability)
-    let badge_x = NODE_RADIUS * 0.7;
-    let badge_y = -(NODE_RADIUS * 0.7);
+    // Ring + badge geometry derived from the rendered `radius` (not the
+    // constant NODE_RADIUS) so ephemeral half-radius forks render with
+    // proportionally-sized status/selection/focus rings + inbox badge.
+    // Otherwise an executing fork would have a full-size glow ring floating
+    // 10px outside a 10px circle.
+    let status_ring_r = radius + 4.0;
+    let select_ring_r = radius + 7.0;
+    let focus_ring_r = radius + 10.0;
+    let glow_circumference = 2.0 * std::f64::consts::PI * status_ring_r;
+    let badge_x = radius * 0.7;
+    let badge_y = -(radius * 0.7);
+    let badge_r = radius * 0.4;
+    let badge_font_size = (radius * 0.45).max(6.0);
 
     // Disable CSS transition while this node is being dragged locally —
     // otherwise the 100ms transition makes the node lag behind the cursor.
@@ -87,7 +105,7 @@ pub fn NodeCircle(
                     circle {
                         cx: "0",
                         cy: "0",
-                        r: "{NODE_RADIUS + 4.0}",
+                        r: "{status_ring_r}",
                         fill: "none",
                         stroke: "{ring_stroke}",
                         stroke_width: "2",
@@ -110,7 +128,7 @@ pub fn NodeCircle(
                     circle {
                         cx: "0",
                         cy: "0",
-                        r: "{NODE_RADIUS + 7.0}",
+                        r: "{select_ring_r}",
                         fill: "none",
                         stroke: "{sel_stroke}",
                         stroke_width: "2.5",
@@ -130,7 +148,7 @@ pub fn NodeCircle(
                     circle {
                         cx: "0",
                         cy: "0",
-                        r: "{NODE_RADIUS + 10.0}",
+                        r: "{focus_ring_r}",
                         fill: "none",
                         stroke: "{focus_stroke}",
                         stroke_width: "2",
@@ -139,11 +157,12 @@ pub fn NodeCircle(
                 }
             }
 
-            // Node circle
+            // Node circle. Forks are non-draggable — orbit overrides any drag
+            // every frame, so allowing drag would just feel broken.
             circle {
                 cx: "0",
                 cy: "0",
-                r: "{NODE_RADIUS}",
+                r: "{radius}",
                 fill: "{fill}",
                 stroke: "{stroke}",
                 stroke_width: "{stroke_width}",
@@ -161,8 +180,27 @@ pub fn NodeCircle(
                         ui_w.agent_panel_open = true;
                     }
                 },
+                oncontextmenu: {
+                    let node_id_ctx = id.clone();
+                    let is_terminated = matches!(status, AgentStatus::Terminated);
+                    move |evt| {
+                        // Right-click → open the user-as-asker composer for
+                        // this agent. Forks are answer-only (`/ask` rejects
+                        // them server-side); skip the affordance to avoid
+                        // surfacing a guaranteed 400.
+                        evt.prevent_default();
+                        evt.stop_propagation();
+                        if is_ephemeral || is_terminated {
+                            return;
+                        }
+                        ui.write().ask_composer_target = Some(node_id_ctx.clone());
+                    }
+                },
                 onmousedown: move |evt| {
                     evt.stop_propagation();
+                    if is_ephemeral {
+                        return;
+                    }
                     // Unpin the previously pinned node
                     let prev_pinned = ui.read().pinned_node.clone();
                     if let Some(ref prev_id) = prev_pinned {
@@ -187,35 +225,46 @@ pub fn NodeCircle(
                 title { "{tooltip}" }
             }
 
-            // Title label below node
-            text {
-                x: "0",
-                y: "{NODE_RADIUS + 14.0}",
-                text_anchor: "middle",
-                fill: "#94a3b8",
-                font_size: "11",
-                class: "node-label",
-                "{display_title}"
+            // Title label below node. Skipped for ephemerals — they live ~1s,
+            // and the label clutter would dominate at any concurrency.
+            {
+                let label_opacity = if is_ephemeral { "0" } else { "1" };
+                rsx! {
+                    text {
+                        x: "0",
+                        y: "{radius + 14.0}",
+                        text_anchor: "middle",
+                        fill: "#94a3b8",
+                        font_size: "11",
+                        class: "node-label",
+                        opacity: "{label_opacity}",
+                        "{display_title}"
+                    }
+                }
             }
 
             // Inbox count badge — always rendered, hidden via opacity.
             // Same Dioxus 0.7 VDOM workaround as status ring above.
             {
                 let badge_opacity = if inbox_count > 0 { "1" } else { "0" };
+                // Vertical baseline offset scales with font so the digit stays
+                // centered. ~0.39 of font size approximates the cap-height/2
+                // for default SVG font metrics.
+                let badge_text_y = badge_y + badge_font_size * 0.39;
                 rsx! {
                     circle {
                         cx: "{badge_x}",
                         cy: "{badge_y}",
-                        r: "8",
+                        r: "{badge_r}",
                         fill: "#ef4444",
                         opacity: "{badge_opacity}",
                     }
                     text {
                         x: "{badge_x}",
-                        y: "{badge_y + 3.5}",
+                        y: "{badge_text_y}",
                         text_anchor: "middle",
                         fill: "white",
-                        font_size: "9",
+                        font_size: "{badge_font_size}",
                         font_weight: "bold",
                         class: "node-label",
                         opacity: "{badge_opacity}",

@@ -25,6 +25,7 @@ pub struct SseSignals {
     pub inbox_stream: Signal<InboxStreamState>,
     pub streaming: Signal<StreamingState>,
     pub ask_user: Signal<AskUserState>,
+    pub asked_edges: Signal<AskedEdgesState>,
     pub files: Signal<FilesState>,
     pub github_auth: Signal<GithubAuthState>,
     pub toasts: Signal<ToastState>,
@@ -44,6 +45,10 @@ const EVENT_NAMES: &[&str] = &[
     "callback.fulfilled",
     "callback.failed",
     "agent.ask_user",
+    "agent.ask_agent",
+    "user.ask_agent",
+    "user.callback_fulfilled",
+    "user.callback_failed",
     "agent.status_changed",
     "agent.history_updated",
     "workstream.dissolved",
@@ -58,6 +63,7 @@ const EVENT_NAMES: &[&str] = &[
     "integration.updated",
     "integration.deleted",
     "integration.test_failed",
+    "trigger.fired",
 ];
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -124,8 +130,8 @@ fn register_event(es: &web_sys::EventSource, event_name: &str, ctx: SseSignals) 
 
 fn dispatch(event: SseEvent, ctx: SseSignals) {
     match event {
-        SseEvent::AgentSpawned { id, parent_id, title, role } => {
-            handle_agent_spawned(ctx, id, parent_id, title, role)
+        SseEvent::AgentSpawned { id, parent_id, title, role, ephemeral_parent_id } => {
+            handle_agent_spawned(ctx, id, parent_id, title, role, ephemeral_parent_id)
         }
         SseEvent::AgentTerminated { id, .. } => handle_agent_terminated(ctx, id),
         SseEvent::AgentWorkstreamEntered { id, workstream } => {
@@ -150,8 +156,16 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::CallbackCreated { id, from, to } => {
             handle_callback_created(ctx, id, from, to)
         }
-        SseEvent::CallbackFulfilled { id } => handle_callback_cleanup(ctx, id),
-        SseEvent::CallbackFailed { id, .. } => handle_callback_cleanup(ctx, id),
+        SseEvent::CallbackFulfilled { id } => {
+            let mut asked = ctx.asked_edges;
+            asked.write().by_callback.remove(&id);
+            handle_callback_cleanup(ctx, id);
+        }
+        SseEvent::CallbackFailed { id, .. } => {
+            let mut asked = ctx.asked_edges;
+            asked.write().by_callback.remove(&id);
+            handle_callback_cleanup(ctx, id);
+        }
         SseEvent::AgentHistoryUpdated { agent_id, entry } => {
             handle_history_updated(ctx, agent_id, entry)
         }
@@ -179,6 +193,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             question,
             options,
             target_user,
+            purpose,
         } => handle_ask_user(
             ctx,
             agent_id,
@@ -187,7 +202,25 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             question,
             options,
             target_user,
+            purpose,
         ),
+        SseEvent::AgentAskAgent { asker_id, target_id, callback_id, .. } => {
+            let mut asked = ctx.asked_edges;
+            asked.write().by_callback.insert(
+                callback_id,
+                AskedEdge { asker_id, target_id },
+            );
+        }
+        // No asked-edge for user-asker: no user node to anchor to. The fork
+        // orbiting the target already conveys "something is happening at that
+        // target"; asker provenance lives in the asked-questions surface.
+        SseEvent::UserAskAgent { .. } => {}
+        SseEvent::UserCallbackFulfilled { user_id, response, .. } => {
+            handle_user_callback_fulfilled(ctx, user_id, response);
+        }
+        SseEvent::UserCallbackFailed { user_id, reason, .. } => {
+            handle_user_callback_failed(ctx, user_id, reason);
+        }
         SseEvent::GithubConnected { github_login, by_user_id } => {
             handle_github_connected(ctx, github_login, by_user_id)
         }
@@ -216,6 +249,7 @@ fn handle_agent_spawned(
     parent_id: Option<String>,
     title: String,
     role: Option<String>,
+    ephemeral_parent_id: Option<String>,
 ) {
     let SseSignals { mut graph, mut positions, mut sim, mut ui, .. } = ctx;
     let mut g = graph.write();
@@ -246,7 +280,8 @@ fn handle_agent_spawned(
             ui_w.cards.insert(id.clone(), card);
         }
     } else {
-        let node = AgentNode::new(id.clone(), title, role, parent_id.clone());
+        let node =
+            AgentNode::new(id.clone(), title, role, parent_id.clone(), ephemeral_parent_id);
 
         let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
         let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
@@ -270,8 +305,21 @@ fn handle_agent_spawned(
         let spawn_x = base_x + angle.cos() * offset;
         let spawn_y = base_y + angle.sin() * offset;
 
-        if let Some(ref pid) = parent_id {
-            g.ensure_edge(pid.clone(), id.clone());
+        // Ephemerals: skip spawn edge entirely (their parent_id mirrors the
+        // *target's* parent, not the asker — drawing a spawn line would be
+        // misleading). The orbit relationship + asked-edge convey the actual
+        // semantic. For initial placement, anchor at the target so the orbit
+        // step's next frame lands the fork in the right ring.
+        let is_ephemeral = node.ephemeral_parent_id.is_some();
+        let (init_x, init_y) = if let Some(ref eph_pid) = node.ephemeral_parent_id {
+            positions.read().xy(eph_pid).unwrap_or((spawn_x, spawn_y))
+        } else {
+            (spawn_x, spawn_y)
+        };
+        if !is_ephemeral {
+            if let Some(ref pid) = parent_id {
+                g.ensure_edge(pid.clone(), id.clone());
+            }
         }
         let inserted = !g.nodes.contains_key(&id);
         g.nodes.entry(id.clone()).or_insert(node);
@@ -279,14 +327,14 @@ fn handle_agent_spawned(
         if inserted {
             positions
                 .write()
-                .insert(id, crate::models::Position::at(spawn_x, spawn_y));
+                .insert(id, crate::models::Position::at(init_x, init_y));
         }
     }
     sim.write().running = true;
 }
 
 fn handle_agent_terminated(ctx: SseSignals, id: String) {
-    let SseSignals { mut graph, mut workstreams, mut ui, .. } = ctx;
+    let SseSignals { mut graph, mut workstreams, mut ui, mut asked_edges, .. } = ctx;
     let mut g = graph.write();
     let ws_to_cleanup = if let Some(node) = g.nodes.get_mut(&id) {
         let ws = node.workstream.take();
@@ -311,6 +359,16 @@ fn handle_agent_terminated(ctx: SseSignals, id: String) {
     if ui_w.selected_node.as_deref() == Some(id.as_str()) {
         ui_w.selected_node = None;
     }
+    drop(ui_w);
+
+    // Clean asked-edge entries pointing to/from this agent. Normally the edge
+    // is removed when its callback resolves, but if SSE delivers
+    // `agent.terminated` ahead of the matching `callback.fulfilled` /
+    // `callback.failed` (e.g. cascade termination), the entry would leak.
+    asked_edges
+        .write()
+        .by_callback
+        .retain(|_, ask| ask.asker_id != id && ask.target_id != id);
 }
 
 fn handle_workstream_entered(ctx: SseSignals, id: String, workstream: String) {
@@ -391,9 +449,17 @@ fn handle_message_sent(
         return;
     }
     let from_id = sender.id.unwrap_or_default();
-    let edge = g.ensure_edge(from_id.clone(), to.clone());
-    edge.message_count += 1;
-    edge.last_message_at = Some(js_sys::Date::now() / 1000.0);
+    // Skip persistent edge creation if either side is an ephemeral fork. The
+    // asker→target asked-edge + orbit ring already convey the relationship;
+    // a permanent message edge to/from a fork would survive past the fork's
+    // ~1s lifetime and clutter the graph.
+    let from_is_ephemeral = g.nodes.get(&from_id).is_some_and(|n| n.is_ephemeral());
+    let to_is_ephemeral = g.nodes.get(&to).is_some_and(|n| n.is_ephemeral());
+    if !from_is_ephemeral && !to_is_ephemeral {
+        let edge = g.ensure_edge(from_id.clone(), to.clone());
+        edge.message_count += 1;
+        edge.last_message_at = Some(js_sys::Date::now() / 1000.0);
+    }
     if let Some(target) = g.nodes.get_mut(&to) {
         target.inbox_count += 1;
     }
@@ -449,6 +515,7 @@ fn handle_callback_cleanup(ctx: SseSignals, id: String) {
     ask_user.write().pending.retain(|q| q.callback_id != id);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_ask_user(
     ctx: SseSignals,
     agent_id: String,
@@ -457,6 +524,7 @@ fn handle_ask_user(
     question: String,
     options: Vec<String>,
     target_user: Option<String>,
+    purpose: Option<String>,
 ) {
     let SseSignals { mut ask_user, .. } = ctx;
     let now = js_sys::Date::now() / 1000.0;
@@ -467,9 +535,50 @@ fn handle_ask_user(
         question,
         options,
         target_user,
+        purpose,
         created_at: now,
     };
     ask_user.write().pending.push(q);
+}
+
+fn handle_user_callback_fulfilled(ctx: SseSignals, user_id: String, response: String) {
+    // Only toast if the recipient is the *current* user — other users' asks
+    // also stream through this event in multiplayer.
+    let SseSignals { current_user, mut toasts, .. } = ctx;
+    let is_me = current_user
+        .read()
+        .user
+        .as_ref()
+        .is_some_and(|u| u.id == user_id);
+    if !is_me {
+        return;
+    }
+    let preview = crate::helpers::format::truncate_text(&response, 140);
+    toasts
+        .write()
+        .push(ToastKind::Success, format!("Answered: {preview}"));
+}
+
+fn handle_user_callback_failed(ctx: SseSignals, user_id: String, reason: String) {
+    let SseSignals { current_user, mut toasts, .. } = ctx;
+    let is_me = current_user
+        .read()
+        .user
+        .as_ref()
+        .is_some_and(|u| u.id == user_id);
+    if !is_me {
+        return;
+    }
+    // Map wire-level reason codes to user-friendly text. Unknown reasons fall
+    // through verbatim (better than swallowing).
+    let friendly = match reason.as_str() {
+        "responder_terminated" => "agent terminated before answering",
+        "Message deleted before processing" => "question was cancelled before the agent picked it up",
+        other => other,
+    };
+    toasts
+        .write()
+        .push(ToastKind::Error, format!("Ask failed: {friendly}"));
 }
 
 fn handle_status_changed(ctx: SseSignals, id: String, status: String) {

@@ -180,7 +180,7 @@ pub fn Canvas() -> Element {
                     // (or the debounced save fires). Agent is not created in
                     // AMS until the user commits a name.
                     let node = AgentNode::new(
-                        local_id.clone(), String::new(), None, None,
+                        local_id.clone(), String::new(), None, None, None,
                     );
                     graph.write().nodes.insert(local_id.clone(), node);
                     positions.write().insert(

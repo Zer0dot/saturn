@@ -45,3 +45,35 @@ pub fn EdgeLine(
         }
     }
 }
+
+/// Dotted blue edge from an `ask_agent` asker to the target while a fork is
+/// answering. Renders only the asker→target line, not the fork — the fork
+/// itself orbits the target. Removed when the callback resolves.
+#[component]
+pub fn AskedEdgeLine(asker_id: String, target_id: String) -> Element {
+    let positions = use_context::<Signal<NodePositions>>();
+    let p = positions.read();
+
+    let (x1, y1) = match p.xy(&asker_id) {
+        Some(pos) => pos,
+        None => return rsx! {},
+    };
+    let (x2, y2) = match p.xy(&target_id) {
+        Some(pos) => pos,
+        None => return rsx! {},
+    };
+
+    rsx! {
+        line {
+            x1: "{x1}",
+            y1: "{y1}",
+            x2: "{x2}",
+            y2: "{y2}",
+            stroke: "#60a5fa",
+            stroke_width: "1.5",
+            stroke_dasharray: "4,4",
+            opacity: "0.7",
+            pointer_events: "none",
+        }
+    }
+}

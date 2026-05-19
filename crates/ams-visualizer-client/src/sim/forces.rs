@@ -1,5 +1,12 @@
-use crate::models::{AgentNode, Edge, EdgeKey, Position, SimParams};
+use crate::models::{AgentNode, AgentStatus, Edge, EdgeKey, Position, SimParams, SimState};
 use std::collections::HashMap;
+
+/// Pixels from parent center to each fork's orbit ring.
+pub const ORBIT_RADIUS: f64 = 50.0;
+
+/// Radians added to `SimState.orbit_angle` per frame. At 60 FPS this works out
+/// to a ~6s full revolution.
+pub const ORBIT_ANGULAR_VEL_PER_TICK: f64 = std::f64::consts::TAU / (60.0 * 6.0);
 
 /// Node-node repulsion (inverse-square falloff). Operates over agent ids only.
 pub fn apply_repulsion(
@@ -89,6 +96,68 @@ pub fn apply_springs(
             if let Some(p) = positions.get_mut(&edge.to) {
                 p.vx -= fx / m2;
                 p.vy -= fy / m2;
+            }
+        }
+    }
+}
+
+/// Position each live ephemeral fork at a fixed-radius rotating offset from
+/// its `ephemeral_parent_id` target. Siblings sharing a parent are evenly
+/// spaced around the orbit ring (slot index = rank within sorted-by-id
+/// siblings).
+///
+/// Skips terminated forks (their position is frozen at last orbit point so the
+/// fade-out visual doesn't pop) and forks whose parent has no position
+/// recorded yet (avoids the (0, 0) origin pile-up). Advances
+/// `state.orbit_angle` once per call. Call this *every frame* regardless of
+/// force-sim sleep state so the orbit motion stays smooth.
+pub fn update_orbits(
+    state: &mut SimState,
+    nodes: &HashMap<String, AgentNode>,
+    positions: &mut HashMap<String, Position>,
+) {
+    state.orbit_angle = (state.orbit_angle + ORBIT_ANGULAR_VEL_PER_TICK) % std::f64::consts::TAU;
+    if state.ephemeral_ids.is_empty() {
+        return;
+    }
+
+    // Group LIVE forks by parent so we can assign even slot offsets per orbit.
+    // Terminated forks fall out of the orbit ring on this pass — their
+    // position stays frozen at wherever they were last placed (visually they
+    // get faded by the Terminated opacity treatment in node.rs).
+    let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
+    for fork_id in &state.ephemeral_ids {
+        let Some(node) = nodes.get(fork_id) else { continue };
+        if matches!(node.status, AgentStatus::Terminated) {
+            continue;
+        }
+        let Some(parent_id) = node.ephemeral_parent_id.as_deref() else { continue };
+        // Skip when the target has no recorded position. Falling back to
+        // (0, 0) caused orphan-fork pile-up at the origin; leaving the fork's
+        // last-known position alone is the lesser evil (fork stays put while
+        // the target hydrates, then jumps into the ring on the next frame).
+        if !positions.contains_key(parent_id) {
+            continue;
+        }
+        groups.entry(parent_id).or_default().push(fork_id);
+    }
+    for siblings in groups.values_mut() {
+        siblings.sort();
+    }
+
+    let tau = std::f64::consts::TAU;
+    for (parent_id, siblings) in &groups {
+        let Some(parent_pos) = positions.get(*parent_id) else { continue };
+        let (px, py) = (parent_pos.x, parent_pos.y);
+        let n = siblings.len() as f64;
+        for (slot, fork_id) in siblings.iter().enumerate() {
+            let slot_offset = (slot as f64) * tau / n;
+            let angle = state.orbit_angle + slot_offset;
+            if let Some(p) = positions.get_mut(*fork_id) {
+                p.x = px + ORBIT_RADIUS * angle.cos();
+                p.y = py + ORBIT_RADIUS * angle.sin();
+                p.vx = 0.0;
+                p.vy = 0.0;
             }
         }
     }

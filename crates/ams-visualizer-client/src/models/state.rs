@@ -117,6 +117,11 @@ pub struct UiState {
     /// Drains the backlog quickly so the bubble settles before the
     /// finalized history entry arrives.
     pub typewriter_drain_multiplier: f64,
+
+    /// `Some(target_agent_id)` when the user-as-asker ephemeral question
+    /// composer modal is open. Set by the agent-card header button + the
+    /// node right-click "Ask one-off…" entry. Cleared on submit / cancel.
+    pub ask_composer_target: Option<String>,
 }
 
 impl Default for UiState {
@@ -148,6 +153,7 @@ impl Default for UiState {
             typewriter_enabled: true,
             typewriter_rate_cps: 250.0,
             typewriter_drain_multiplier: 3.0,
+            ask_composer_target: None,
         }
     }
 }
@@ -213,25 +219,47 @@ impl Default for SimParams {
 pub struct SimState {
     pub running: bool,
     pub params: SimParams,
-    /// Cached agent-id list reused across `sim::tick()` calls so the 60Hz
-    /// rAF loop doesn't reallocate `Vec<String>` from `nodes.keys()` every
-    /// frame. Validated against the live topology before each tick and
-    /// rebuilt only when membership changes.
+    /// Persistent agents participating in the force sim. Cached across ticks
+    /// so the 60Hz rAF loop doesn't reallocate from `nodes.keys()` every
+    /// frame. Excludes ephemeral forks (those go in `ephemeral_ids` and are
+    /// positioned by the orbit step, not the force model).
     pub agent_ids: Vec<String>,
+    /// Ephemeral forks. Excluded from force sim; positioned by
+    /// `sim::update_orbits` at fixed radius around their `ephemeral_parent_id`.
+    pub ephemeral_ids: Vec<String>,
+    /// Monotonically-advancing orbit angle (radians). Incremented once per
+    /// frame by `update_orbits`; each fork's render angle adds a per-slot
+    /// offset on top.
+    pub orbit_angle: f64,
 }
 
 impl SimState {
-    /// Refresh `agent_ids` to match `nodes`'s key set. Returns the cached slice.
-    /// Cheap path: same length and every cached id still present (membership
-    /// unchanged) — no allocation. Otherwise rebuilds the cache from scratch.
-    pub fn sync_agent_ids<V>(&mut self, nodes: &HashMap<String, V>) -> &[String] {
-        let in_sync = self.agent_ids.len() == nodes.len()
-            && self.agent_ids.iter().all(|id| nodes.contains_key(id));
-        if !in_sync {
-            self.agent_ids.clear();
-            self.agent_ids.extend(nodes.keys().cloned());
+    /// Refresh `agent_ids` + `ephemeral_ids` to match `nodes`. Cheap path
+    /// (same membership): no allocation. Otherwise rebuilds both caches.
+    /// Ephemerals are recognized by `ephemeral_parent_id.is_some()`.
+    pub fn sync_agent_ids(&mut self, nodes: &HashMap<String, super::AgentNode>) {
+        // Cheap-path check: total membership unchanged AND each cached id
+        // still has the same ephemeral classification.
+        let total = self.agent_ids.len() + self.ephemeral_ids.len();
+        let total_in_sync = total == nodes.len()
+            && self.agent_ids.iter().all(|id| {
+                nodes.get(id).is_some_and(|n| n.ephemeral_parent_id.is_none())
+            })
+            && self.ephemeral_ids.iter().all(|id| {
+                nodes.get(id).is_some_and(|n| n.ephemeral_parent_id.is_some())
+            });
+        if total_in_sync {
+            return;
         }
-        &self.agent_ids
+        self.agent_ids.clear();
+        self.ephemeral_ids.clear();
+        for (id, node) in nodes {
+            if node.ephemeral_parent_id.is_some() {
+                self.ephemeral_ids.push(id.clone());
+            } else {
+                self.agent_ids.push(id.clone());
+            }
+        }
     }
 }
 
@@ -375,6 +403,24 @@ impl InboxStreamState {
     }
 }
 
+/// In-flight `ask_agent` relationships. Drives the dotted asker→target edge
+/// rendered while a fork is answering. Populated on `agent.ask_agent` SSE,
+/// removed on the matching `callback.fulfilled` / `callback.failed`.
+///
+/// Only carries the *agent*-as-asker case. `user.ask_agent` events skip this
+/// state — there's no user node to anchor the edge to.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AskedEdgesState {
+    /// `callback_id` → `(asker_id, target_id)`.
+    pub by_callback: HashMap<String, AskedEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskedEdge {
+    pub asker_id: String,
+    pub target_id: String,
+}
+
 /// A pending `ask_user` callback from an agent that needs a user response.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingQuestion {
@@ -384,6 +430,10 @@ pub struct PendingQuestion {
     pub question: String,
     pub options: Vec<String>,
     pub target_user: Option<String>,
+    /// Server-side intent hint. `None` for plain `ask_user`. Non-null values
+    /// ending in `_credential` (e.g. `integration_credential`, `mcp_credential`,
+    /// `watcher_credential`) request a masked-input + lock affordance.
+    pub purpose: Option<String>,
     pub created_at: f64,
 }
 

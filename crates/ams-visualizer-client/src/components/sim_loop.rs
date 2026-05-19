@@ -71,12 +71,19 @@ pub fn SimLoop() -> Element {
                     p.particles.retain_mut(|particle| particle.tick());
                 }
 
-                let is_running = sim_state.read().running;
-                if !is_running && !has_particles {
+                let (is_running, has_ephemerals) = {
+                    let s = sim_state.read();
+                    (s.running, !s.ephemeral_ids.is_empty())
+                };
+                if !is_running && !has_particles && !has_ephemerals {
                     schedule_next_frame(&cb_clone, &raf_id_clone);
                     return;
                 }
 
+                // Force-sim tick. Scoped in its own block so all signal write
+                // guards are released before the orbit step below acquires
+                // its own — avoids the double-borrow trap that would
+                // otherwise rely on hand-managed drop() ordering.
                 if is_running {
                     let dragging = ui.read().dragging_node.is_some();
 
@@ -84,21 +91,20 @@ pub fn SimLoop() -> Element {
                     // at 60Hz don't invalidate subscribers of the topology-only
                     // `GraphState`. Read graph immutably for nodes + edges,
                     // mutate positions only.
-                    let graph_r = graph.read();
-                    let mut sim_w = sim_state.write();
-                    sim_w.sync_agent_ids(&graph_r.nodes);
-                    let mut pos_w = positions.write();
-                    let max_speed = sim::tick(
-                        &sim_w.agent_ids,
-                        &graph_r.nodes,
-                        &graph_r.edges,
-                        &mut pos_w.positions,
-                        &sim_w.params,
-                    );
-                    drop(pos_w);
-                    let params_threshold = sim_w.params.equilibrium_threshold;
-                    drop(sim_w);
-                    drop(graph_r);
+                    let (max_speed, params_threshold) = {
+                        let graph_r = graph.read();
+                        let mut sim_w = sim_state.write();
+                        sim_w.sync_agent_ids(&graph_r.nodes);
+                        let mut pos_w = positions.write();
+                        let ms = sim::tick(
+                            &sim_w.agent_ids,
+                            &graph_r.nodes,
+                            &graph_r.edges,
+                            &mut pos_w.positions,
+                            &sim_w.params,
+                        );
+                        (ms, sim_w.params.equilibrium_threshold)
+                    };
 
                     if max_speed < params_threshold && !dragging {
                         sim_state.write().running = false;
@@ -110,6 +116,19 @@ pub fn SimLoop() -> Element {
                             ui, positions, ws_socket,
                         );
                     }
+                }
+
+                // Always advance ephemeral orbits while forks exist, even if
+                // the force sim is asleep. Orbits are visual animation, not
+                // physics — they need to keep rotating so the eye reads
+                // "in-flight ephemeral probe" rather than "stuck dot." Scoped
+                // so guards drop at block end without manual ordering.
+                if has_ephemerals {
+                    let graph_r = graph.read();
+                    let mut sim_w = sim_state.write();
+                    sim_w.sync_agent_ids(&graph_r.nodes);
+                    let mut pos_w = positions.write();
+                    sim::forces::update_orbits(&mut sim_w, &graph_r.nodes, &mut pos_w.positions);
                 }
 
                 schedule_next_frame(&cb_clone, &raf_id_clone);

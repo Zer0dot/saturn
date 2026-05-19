@@ -4,7 +4,7 @@ mod node;
 mod particle;
 mod workstream_hull;
 
-pub use edge_line::EdgeLine;
+pub use edge_line::{AskedEdgeLine, EdgeLine};
 pub use node::NodeCircle;
 pub use particle::ParticleLayer;
 pub use workstream_hull::WorkstreamHulls;
@@ -15,8 +15,8 @@ use dioxus::prelude::*;
 
 use crate::helpers::color::user_color;
 use crate::models::{
-    AskUserState, CurrentUserState, GraphState, NodePositions, PointerState, PresenceState,
-    SimState, UiState,
+    AskUserState, AskedEdgesState, CurrentUserState, GraphState, NodePositions, PointerState,
+    PresenceState, SimState, UiState,
 };
 use node::NODE_RADIUS;
 
@@ -29,6 +29,7 @@ pub fn GraphLayer() -> Element {
     let ui = use_context::<Signal<UiState>>();
     let sim = use_context::<Signal<SimState>>();
     let ask_user = use_context::<Signal<AskUserState>>();
+    let asked_edges = use_context::<Signal<AskedEdgesState>>();
     let presence = use_context::<Signal<PresenceState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
 
@@ -106,6 +107,15 @@ pub fn GraphLayer() -> Element {
             }
         }
 
+        // Asked edges (dotted blue) — agent-asker → target while a fork answers.
+        for (cb_id, ask) in asked_edges.read().by_callback.iter() {
+            AskedEdgeLine {
+                key: "{cb_id}",
+                asker_id: ask.asker_id.clone(),
+                target_id: ask.target_id.clone(),
+            }
+        }
+
         // Particles (animated messages)
         ParticleLayer {}
 
@@ -124,6 +134,7 @@ pub fn GraphLayer() -> Element {
                 has_pending_question: pending_questions.contains(&node.id),
                 remote_focus: remote_focus_by_agent.get(&node.id).cloned(),
                 current_user_color: current_user_color.clone(),
+                is_ephemeral: node.is_ephemeral(),
             }
         }
 

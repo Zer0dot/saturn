@@ -14,7 +14,7 @@ pub fn workstream_color(workstream_id: &str) -> String {
 pub fn message_type_color(msg_type: &MessageType) -> &'static str {
     match msg_type {
         MessageType::Standard => "#0d9488",
-        MessageType::UserPriority => "#f97316",
+        MessageType::Priority => "#f97316",
         MessageType::CallbackRequest => "#3b82f6",
         MessageType::CallbackResponse => "#22c55e",
         MessageType::CallbackFailed => "#ef4444",

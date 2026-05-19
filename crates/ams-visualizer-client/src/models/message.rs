@@ -17,7 +17,7 @@ pub enum MessageType {
     CallbackRequest,
     CallbackResponse,
     CallbackFailed,
-    UserPriority,
+    Priority,
     WorkstreamInvite,
     System,
 }
@@ -29,7 +29,7 @@ impl MessageType {
             Self::CallbackRequest => "callback_req",
             Self::CallbackResponse => "callback_res",
             Self::CallbackFailed => "callback_fail",
-            Self::UserPriority => "priority",
+            Self::Priority => "priority",
             Self::WorkstreamInvite => "ws_invite",
             Self::System => "system",
         }
@@ -41,7 +41,7 @@ impl MessageType {
             "callback_request" => Self::CallbackRequest,
             "callback_response" => Self::CallbackResponse,
             "callback_failed" => Self::CallbackFailed,
-            "user_priority" => Self::UserPriority,
+            "priority" => Self::Priority,
             "workstream_invite" => Self::WorkstreamInvite,
             "system" => Self::System,
             _ => Self::Standard,
