@@ -1,10 +1,3 @@
-/// Compute a point along a line segment at progress t (0.0 to 1.0).
-pub fn point_on_line(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> (f64, f64) {
-    let x = x1 + (x2 - x1) * t;
-    let y = y1 + (y2 - y1) * t;
-    (x, y)
-}
-
 /// Compute the convex hull of a set of points using Andrew's monotone chain algorithm.
 /// Returns the hull points in counter-clockwise order.
 pub fn convex_hull(points: &[(f64, f64)]) -> Vec<(f64, f64)> {

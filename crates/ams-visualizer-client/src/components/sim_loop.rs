@@ -3,10 +3,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
-use crate::models::{GraphState, NodePositions, ParticleState, SimState, UiState};
+use crate::models::{GraphState, NodePositions, ParticleState, SimState, UiState, MSG_LIFETIME_MS};
 use crate::sim;
-
-use crate::models::{PARTICLE_FRAME_HIGH, PARTICLE_FRAME_LOW};
 
 type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
@@ -59,16 +57,18 @@ pub fn SimLoop() -> Element {
                     }
                 }
 
-                // Tick particles regardless of sim running state
-                let has_particles = !particles.read().particles.is_empty();
-                if has_particles {
-                    let mut p = particles.write();
-                    // Cap particles to prevent frame spikes after tab refocus
-                    let len = p.particles.len();
-                    if len > PARTICLE_FRAME_HIGH {
-                        p.particles.drain(..len - PARTICLE_FRAME_LOW);
-                    }
-                    p.particles.retain_mut(|particle| particle.tick());
+                // Particles + bursts are GPU-animated via CSS keyframes — no
+                // per-frame tick. O(1) front-of-queue expiry check per frame;
+                // signal write only fires when something actually needs
+                // sweeping, so the common case is zero re-renders.
+                let now_ms = js_sys::Date::now();
+                let (has_particles, needs_sweep) = {
+                    let p = particles.read();
+                    let empty = p.is_empty();
+                    (!empty, !empty && p.front_expired(now_ms))
+                };
+                if needs_sweep {
+                    particles.write().sweep_expired(now_ms);
                 }
 
                 let (is_running, has_ephemerals) = {
@@ -129,6 +129,34 @@ pub fn SimLoop() -> Element {
                     sim_w.sync_agent_ids(&graph_r.nodes);
                     let mut pos_w = positions.write();
                     sim::forces::update_orbits(&mut sim_w, &graph_r.nodes, &mut pos_w.positions);
+                }
+
+                // Live-update message particle cx/cy so the dot stays on the
+                // edge line even while endpoints drag/jitter. Bypasses Dioxus
+                // entirely — reads two signals (particles, positions) but
+                // never writes, then mutates the DOM directly via web_sys.
+                // No vdom diff, no re-render. ~5 µs per particle.
+                if has_particles {
+                    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                        let particles_read = particles.read();
+                        let positions_read = positions.read();
+                        for p in &particles_read.particles {
+                            let from = positions_read.xy(&p.from_id);
+                            let to = positions_read.xy(&p.to_id);
+                            if let (Some((fx, fy)), Some((tx, ty))) = (from, to) {
+                                let elapsed = now_ms - p.spawn_at;
+                                let t = (elapsed / MSG_LIFETIME_MS).clamp(0.0, 1.0);
+                                let x = fx + t * (tx - fx);
+                                let y = fy + t * (ty - fy);
+                                if let Some(elt) =
+                                    doc.get_element_by_id(&format!("particle-{}", p.key))
+                                {
+                                    let _ = elt.set_attribute("cx", &x.to_string());
+                                    let _ = elt.set_attribute("cy", &y.to_string());
+                                }
+                            }
+                        }
+                    }
                 }
 
                 schedule_next_frame(&cb_clone, &raf_id_clone);

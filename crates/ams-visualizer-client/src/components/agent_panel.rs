@@ -88,7 +88,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let _inbox_fetch = use_resource(move || {
         let id = current_agent.read().clone();
         async move {
-            if id.is_empty() || inbox_loaded() {
+            if id.is_empty() || id.starts_with("local-") || inbox_loaded() {
                 return;
             }
             match api::fetch_inbox(&id).await {

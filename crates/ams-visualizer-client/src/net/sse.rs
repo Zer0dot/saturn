@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::helpers::color::workstream_color;
+use crate::helpers::color::{node_stroke, workstream_color};
 use crate::models::*;
 use crate::net::api::BASE_URL;
 
@@ -334,23 +334,83 @@ fn handle_agent_spawned(
 }
 
 fn handle_agent_terminated(ctx: SseSignals, id: String) {
-    let SseSignals { mut graph, mut workstreams, mut ui, mut asked_edges, .. } = ctx;
-    let mut g = graph.write();
-    let ws_to_cleanup = if let Some(node) = g.nodes.get_mut(&id) {
-        let ws = node.workstream.take();
-        node.status = AgentStatus::Terminated;
-        ws
-    } else {
-        None
-    };
-    drop(g);
+    let SseSignals {
+        mut graph,
+        mut positions,
+        mut particles,
+        mut sim,
+        mut workstreams,
+        mut ui,
+        mut asked_edges,
+        ..
+    } = ctx;
 
-    if let Some(ws_id) = ws_to_cleanup {
-        let mut ws = workstreams.write();
-        if let Some(info) = ws.workstreams.get_mut(&ws_id) {
-            info.agent_count = info.agent_count.saturating_sub(1);
-            if info.agent_count == 0 {
-                ws.workstreams.remove(&ws_id);
+    // Detect ephemeral + snapshot color BEFORE mutating status. The dust
+    // matches the orbit ring the user just saw: workstream color if any,
+    // else the pre-terminated status stroke. Position is captured separately
+    // — if it's missing (race between spawn and terminate), we still remove
+    // the node but skip the burst rather than leaking a phantom node.
+    let ephemeral_data: Option<(Option<(f64, f64)>, String)> = {
+        let g = graph.read();
+        match g.nodes.get(&id) {
+            Some(node) if node.is_ephemeral() => {
+                let color = node
+                    .workstream
+                    .as_deref()
+                    .map(workstream_color)
+                    .unwrap_or_else(|| node_stroke(&node.status).to_string());
+                let pos = positions.read().xy(&id);
+                Some((pos, color))
+            }
+            _ => None,
+        }
+    };
+
+    if let Some((pos, color)) = ephemeral_data {
+        // Ephemeral fork: dissolve, then remove the node so there isn't a
+        // static dead dot left behind. `sync_agent_ids` in the orbit step
+        // drops the stale id from `ephemeral_ids` on the next tick.
+        graph.write().nodes.remove(&id);
+        positions.write().positions.remove(&id);
+
+        if let Some((bx, by)) = pos {
+            let dust = generate_dust(BURST_PARTICLE_COUNT);
+            let mut pw = particles.write();
+            let key = pw.next_key();
+            pw.bursts.push(BurstSpawn {
+                key,
+                x: bx,
+                y: by,
+                color,
+                spawn_at: js_sys::Date::now(),
+                dust,
+            });
+            drop(pw);
+
+            // Keep the rAF awake so the expiry sweep runs once the burst
+            // ends. The wake condition already covers
+            // `!particles.is_empty()`; this is belt-and-suspenders against
+            // any edge case where the rAF was already deep-idle.
+            sim.write().running = true;
+        }
+    } else {
+        // Persistent agent: existing behavior. Stay on canvas at the
+        // terminated rendering so users can see who died.
+        let ws_to_cleanup = {
+            let mut g = graph.write();
+            g.nodes.get_mut(&id).and_then(|node| {
+                let ws = node.workstream.take();
+                node.status = AgentStatus::Terminated;
+                ws
+            })
+        };
+        if let Some(ws_id) = ws_to_cleanup {
+            let mut ws = workstreams.write();
+            if let Some(info) = ws.workstreams.get_mut(&ws_id) {
+                info.agent_count = info.agent_count.saturating_sub(1);
+                if info.agent_count == 0 {
+                    ws.workstreams.remove(&ws_id);
+                }
             }
         }
     }
@@ -417,7 +477,7 @@ fn handle_message_sent(
     created_at: i64,
     attachments: Vec<String>,
 ) {
-    let SseSignals { mut graph, mut sim, mut particles, mut inbox_stream, .. } = ctx;
+    let SseSignals { mut graph, positions, mut sim, mut particles, mut inbox_stream, .. } = ctx;
     let inbox_msg = InboxMessage {
         id: id.clone(),
         sender: None,
@@ -472,13 +532,52 @@ fn handle_message_sent(
         .map(|d| d.hidden())
         .unwrap_or(false);
     if !tab_hidden {
-        let mut pw = particles.write();
-        pw.particles.push(ActiveParticle::new(from_id, to, color));
-        let len = pw.particles.len();
-        if len > crate::models::PARTICLE_CAP_HIGH {
-            pw.particles.drain(..len - crate::models::PARTICLE_CAP_LOW);
+        // Re-route particles through an ephemeral fork's parent. Forks live
+        // ~1s and terminate immediately after responding, so a particle
+        // anchored to the fork freezes/vanishes mid-flight (target's
+        // position gets removed by the dissolution step). Substituting the
+        // fork's `ephemeral_parent_id` (the agent the user/asker actually
+        // asked) keeps the particle anchored to a stable node. Purely
+        // visual — message routing through AMS is unchanged.
+        let (particle_from, particle_to) = {
+            let g = graph.read();
+            let from_via_parent = g
+                .nodes
+                .get(&from_id)
+                .and_then(|n| n.ephemeral_parent_id.clone())
+                .unwrap_or_else(|| from_id.clone());
+            let to_via_parent = g
+                .nodes
+                .get(&to)
+                .and_then(|n| n.ephemeral_parent_id.clone())
+                .unwrap_or_else(|| to.clone());
+            (from_via_parent, to_via_parent)
+        };
+        let endpoints = {
+            let pos = positions.read();
+            match (pos.xy(&particle_from), pos.xy(&particle_to)) {
+                (Some(from_xy), Some(to_xy)) => Some((from_xy, to_xy)),
+                _ => None,
+            }
+        };
+        if let Some(((fx, fy), _)) = endpoints {
+            let mut pw = particles.write();
+            let key = pw.next_key();
+            pw.particles.push(ActiveParticle {
+                key,
+                from_id: particle_from,
+                to_id: particle_to,
+                from_x: fx,
+                from_y: fy,
+                color,
+                spawn_at: js_sys::Date::now(),
+            });
+            let len = pw.particles.len();
+            if len > crate::models::PARTICLE_CAP_HIGH {
+                pw.particles.drain(..len - crate::models::PARTICLE_CAP_LOW);
+            }
+            drop(pw);
         }
-        drop(pw);
     }
 
     sim.write().running = true;
