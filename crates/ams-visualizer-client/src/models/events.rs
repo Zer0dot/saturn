@@ -77,11 +77,17 @@ pub enum SseEvent {
     #[serde(rename = "callback_fulfilled")]
     CallbackFulfilled {
         id: String,
+        #[serde(default)]
+        response: String,
+        #[serde(default)]
+        options: Vec<String>,
     },
 
     #[serde(rename = "callback_failed")]
     CallbackFailed {
         id: String,
+        #[serde(default)]
+        reason: String,
     },
 
     #[serde(rename = "agent_history_updated")]

@@ -63,6 +63,21 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
+/// Map a wire-level callback failure reason code to user-friendly text.
+/// Used by both user-asker (`user.callback_failed`) and agent-asker
+/// (`callback.failed`) handlers so failure copy is consistent.
+/// Unknown reasons fall through verbatim — better than swallowing.
+pub fn friendly_callback_reason(reason: &str) -> &str {
+    match reason {
+        "responder_terminated" => "agent terminated before answering",
+        "asker_terminated" => "asker terminated before the answer arrived",
+        "message_deleted" => "question was cancelled before the agent picked it up",
+        "Message deleted before processing" => "question was cancelled before the agent picked it up",
+        "timeout" => "timed out waiting for the agent",
+        other => other,
+    }
+}
+
 /// Truncate text to max_len characters, appending "..." if truncated.
 pub fn truncate_text(text: &str, max_len: usize) -> String {
     if text.chars().count() <= max_len {

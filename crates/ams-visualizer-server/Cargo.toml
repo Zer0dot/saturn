@@ -5,6 +5,7 @@ authors.workspace = true
 edition.workspace = true
 
 [dependencies]
+ams-visualizer-auth = { path = "../ams-visualizer-auth" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
@@ -14,10 +15,6 @@ tower-http = { version = "0.6", features = ["trace", "fs"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rusqlite = { version = "0.34", features = ["bundled"] }
-hmac = "0.12"
-sha2 = "0.10"
-base64 = "0.22"
-subtle = "2"
 futures = "0.3"
 uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"

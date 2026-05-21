@@ -599,6 +599,69 @@ pub struct LightboxState {
     pub url: Option<String>,
 }
 
+/// Per-target history of questions asked of an agent — accumulates from
+/// `agent.ask_agent` / `user.ask_agent` SSE forward-only. Indexed by target
+/// agent id so the "Asked" tab on the agent panel can subscribe to only its
+/// own slice via the per-target invalidation counter (mirrors
+/// `InboxStreamState`'s pattern). Forward-only for v1; v2 will hydrate from
+/// `GET /agents/{id}/asked-questions` on connect.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AskedQuestionsState {
+    pub by_target: HashMap<String, Vec<AskedQuestion>>,
+    pub invalidations: HashMap<String, u64>,
+}
+
+impl AskedQuestionsState {
+    pub fn push(&mut self, target_id: String, q: AskedQuestion) {
+        self.by_target.entry(target_id.clone()).or_default().push(q);
+        *self.invalidations.entry(target_id).or_insert(0) += 1;
+    }
+
+    /// Find an entry by callback id across all targets and update its status.
+    /// Bumps the matching target's invalidation counter on hit.
+    pub fn update_status(&mut self, callback_id: &str, status: AskedQuestionStatus) {
+        for (target_id, entries) in self.by_target.iter_mut() {
+            if let Some(entry) = entries.iter_mut().find(|e| e.callback_id == callback_id) {
+                entry.status = status;
+                *self.invalidations.entry(target_id.clone()).or_insert(0) += 1;
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskedQuestion {
+    pub callback_id: String,
+    pub asker: Asker,
+    pub fork_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    /// Seconds since epoch (matches `helpers::format::relative_time`).
+    pub asked_at: f64,
+    pub status: AskedQuestionStatus,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asker {
+    User(String),
+    Agent(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskedQuestionStatus {
+    Pending,
+    Resolved {
+        response: String,
+        options: Vec<String>,
+        at: f64,
+    },
+    Failed {
+        reason: String,
+        at: f64,
+    },
+}
+
 /// GitHub OAuth connection state. Sourced from AMS via `GET /auth/github/status`
 /// and updated live through `github.connected` / `github.disconnected` SSE events.
 #[derive(Debug, Clone, PartialEq, Default)]

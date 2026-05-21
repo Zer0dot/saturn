@@ -6,6 +6,7 @@ use wasm_bindgen::JsCast;
 
 use crate::models::{GraphState, InboxMessage, InboxStreamState, PresenceState, ToastState, UiState};
 use crate::net::api;
+use crate::components::card::asked::AskedQuestionsView;
 use crate::components::card::header::CardHeader;
 use crate::components::card::config::ConfigView;
 use crate::components::card::history::HistoryView;
@@ -14,7 +15,7 @@ use crate::components::card::message_input::MessageInput;
 use crate::components::card::message_list::MessageList;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { Config, History, Inbox, Integrations }
+enum Tab { Config, History, Inbox, Asked, Integrations }
 
 #[component]
 pub fn AgentPanel(agent_id: String) -> Element {
@@ -33,6 +34,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
         Some("config") => Tab::Config,
         Some("chat") => Tab::History,
         Some("inbox") => Tab::Inbox,
+        Some("asked") => Tab::Asked,
         Some("integrations") => Tab::Integrations,
         _ => {
             let tab = if is_local { Tab::Config } else { Tab::History };
@@ -55,6 +57,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
             Some("config") => Tab::Config,
             Some("chat") => Tab::History,
             Some("inbox") => Tab::Inbox,
+            Some("asked") => Tab::Asked,
             Some("integrations") => Tab::Integrations,
             _ => return,
         };
@@ -154,6 +157,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let config_active = current_tab == Tab::Config;
     let history_active = current_tab == Tab::History;
     let inbox_active = current_tab == Tab::Inbox;
+    let asked_active = current_tab == Tab::Asked;
     let integrations_active = current_tab == Tab::Integrations;
 
     let tab_class = |active: bool, disabled: bool| -> &'static str {
@@ -261,6 +265,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     (Tab::Config, "config", "Config", false),
                     (Tab::History, "chat", "Chat", is_local),
                     (Tab::Inbox, "inbox", "Inbox", is_local),
+                    (Tab::Asked, "asked", "Asked", is_local),
                     (Tab::Integrations, "integrations", "Integrations", is_local),
                 ] {
                     button {
@@ -291,6 +296,9 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 }
                 if inbox_active {
                     MessageList { messages: messages, agent_id: agent_id.clone() }
+                }
+                if asked_active {
+                    AskedQuestionsView { agent_id: agent_id.clone() }
                 }
                 if integrations_active {
                     IntegrationsView { agent_id: agent_id.clone() }

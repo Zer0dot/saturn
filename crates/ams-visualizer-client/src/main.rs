@@ -19,11 +19,11 @@ use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
 use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
-    AgentNode, AgentStatus, AskUserState, AskedEdgesState, ConnectionState, CurrentUserState,
-    Edge, EdgeKey, FilesState, GithubAuthState, GraphState, HistoryStreamState, InboxStreamState,
-    IntegrationsState, LightboxState, NodePositions, ParticleState, PendingSendsState,
-    PointerState, Position, PresenceState, SimParams, SimState, StreamingState, ToastKind,
-    ToastState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    AgentNode, AgentStatus, AskUserState, AskedEdgesState, AskedQuestionsState, ConnectionState,
+    CurrentUserState, Edge, EdgeKey, FilesState, GithubAuthState, GraphState, HistoryStreamState,
+    InboxStreamState, IntegrationsState, LightboxState, NodePositions, ParticleState,
+    PendingSendsState, PointerState, Position, PresenceState, SimParams, SimState, StreamingState,
+    ToastKind, ToastState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -84,6 +84,7 @@ fn App() -> Element {
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
     let mut ask_user = use_context_provider(|| Signal::new(AskUserState::default()));
     let asked_edges = use_context_provider(|| Signal::new(AskedEdgesState::default()));
+    let asked_questions = use_context_provider(|| Signal::new(AskedQuestionsState::default()));
     let _pending_sends = use_context_provider(|| Signal::new(PendingSendsState::default()));
     let files = use_context_provider(|| Signal::new(FilesState::default()));
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
@@ -326,7 +327,7 @@ fn App() -> Element {
         // (REST overwrites); edge/particle creation for absent nodes is harmless.
         net::sse::connect_sse(net::sse::SseSignals {
             graph, positions, sim, conn, workstreams, ui, particles,
-            history_stream, inbox_stream, streaming, ask_user, asked_edges, files,
+            history_stream, inbox_stream, streaming, ask_user, asked_edges, asked_questions, files,
             github_auth, toasts, users, current_user, integrations,
         });
 

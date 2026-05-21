@@ -8,13 +8,13 @@
 //! - Shared HMAC session cookie with AMS for auth on WS upgrade.
 //! - Serve static WASM assets for the Dioxus client (production, deferred).
 
-mod auth;
 mod db;
 mod protocol;
 mod ws;
 
 use std::sync::Arc;
 
+use ams_visualizer_auth::SessionSecret;
 use axum::{routing::get, Router};
 use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
@@ -32,7 +32,7 @@ async fn main() {
         .init();
 
     // Derive signing key from shared secret (panics if missing)
-    let secret = auth::SessionSecret::from_env();
+    let secret = SessionSecret::from_env();
 
     // Initialize SQLite database
     let database = db::init_db();

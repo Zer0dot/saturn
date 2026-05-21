@@ -26,6 +26,7 @@ pub struct SseSignals {
     pub streaming: Signal<StreamingState>,
     pub ask_user: Signal<AskUserState>,
     pub asked_edges: Signal<AskedEdgesState>,
+    pub asked_questions: Signal<AskedQuestionsState>,
     pub files: Signal<FilesState>,
     pub github_auth: Signal<GithubAuthState>,
     pub toasts: Signal<ToastState>,
@@ -156,14 +157,24 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::CallbackCreated { id, from, to } => {
             handle_callback_created(ctx, id, from, to)
         }
-        SseEvent::CallbackFulfilled { id } => {
+        SseEvent::CallbackFulfilled { id, response, options } => {
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.remove(&id);
+            let now = js_sys::Date::now();
+            ctx.asked_questions.clone().write().update_status(
+                &id,
+                AskedQuestionStatus::Resolved { response, options, at: now },
+            );
             handle_callback_cleanup(ctx, id);
         }
-        SseEvent::CallbackFailed { id, .. } => {
+        SseEvent::CallbackFailed { id, reason } => {
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.remove(&id);
+            let now = js_sys::Date::now();
+            ctx.asked_questions.clone().write().update_status(
+                &id,
+                AskedQuestionStatus::Failed { reason, at: now },
+            );
             handle_callback_cleanup(ctx, id);
         }
         SseEvent::AgentHistoryUpdated { agent_id, entry } => {
@@ -204,21 +215,80 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             target_user,
             purpose,
         ),
-        SseEvent::AgentAskAgent { asker_id, target_id, callback_id, .. } => {
+        SseEvent::AgentAskAgent {
+            asker_id,
+            target_id,
+            fork_id,
+            callback_id,
+            question,
+            options,
+        } => {
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.insert(
-                callback_id,
-                AskedEdge { asker_id, target_id },
+                callback_id.clone(),
+                AskedEdge {
+                    asker_id: asker_id.clone(),
+                    target_id: target_id.clone(),
+                },
+            );
+            ctx.asked_questions.clone().write().push(
+                target_id,
+                AskedQuestion {
+                    callback_id,
+                    asker: Asker::Agent(asker_id),
+                    fork_id,
+                    question,
+                    options,
+                    asked_at: js_sys::Date::now(),
+                    status: AskedQuestionStatus::Pending,
+                },
             );
         }
         // No asked-edge for user-asker: no user node to anchor to. The fork
         // orbiting the target already conveys "something is happening at that
-        // target"; asker provenance lives in the asked-questions surface.
-        SseEvent::UserAskAgent { .. } => {}
-        SseEvent::UserCallbackFulfilled { user_id, response, .. } => {
+        // target". Asker provenance + Q&A history lives in the Asked tab.
+        SseEvent::UserAskAgent {
+            user_id,
+            target_id,
+            fork_id,
+            callback_id,
+            question,
+            options,
+        } => {
+            ctx.asked_questions.clone().write().push(
+                target_id,
+                AskedQuestion {
+                    callback_id,
+                    asker: Asker::User(user_id),
+                    fork_id,
+                    question,
+                    options,
+                    asked_at: js_sys::Date::now(),
+                    status: AskedQuestionStatus::Pending,
+                },
+            );
+        }
+        SseEvent::UserCallbackFulfilled { callback_id, user_id, response, options } => {
+            let now = js_sys::Date::now();
+            ctx.asked_questions.clone().write().update_status(
+                &callback_id,
+                AskedQuestionStatus::Resolved {
+                    response: response.clone(),
+                    options,
+                    at: now,
+                },
+            );
             handle_user_callback_fulfilled(ctx, user_id, response);
         }
-        SseEvent::UserCallbackFailed { user_id, reason, .. } => {
+        SseEvent::UserCallbackFailed { callback_id, user_id, reason } => {
+            let now = js_sys::Date::now();
+            ctx.asked_questions.clone().write().update_status(
+                &callback_id,
+                AskedQuestionStatus::Failed {
+                    reason: reason.clone(),
+                    at: now,
+                },
+            );
             handle_user_callback_failed(ctx, user_id, reason);
         }
         SseEvent::GithubConnected { github_login, by_user_id } => {
@@ -668,13 +738,7 @@ fn handle_user_callback_failed(ctx: SseSignals, user_id: String, reason: String)
     if !is_me {
         return;
     }
-    // Map wire-level reason codes to user-friendly text. Unknown reasons fall
-    // through verbatim (better than swallowing).
-    let friendly = match reason.as_str() {
-        "responder_terminated" => "agent terminated before answering",
-        "Message deleted before processing" => "question was cancelled before the agent picked it up",
-        other => other,
-    };
+    let friendly = crate::helpers::format::friendly_callback_reason(&reason);
     toasts
         .write()
         .push(ToastKind::Error, format!("Ask failed: {friendly}"));

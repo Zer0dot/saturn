@@ -1,7 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ams-visualizer-auth",
     "crates/ams-visualizer-client",
+    "crates/ams-visualizer-edge",
     "crates/ams-visualizer-server",
 ]
 

@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::auth::{extract_session_cookie, SessionSecret};
+use ams_visualizer_auth::{extract_session_cookie, SessionSecret};
 use crate::db::{self, Db};
 use crate::protocol::{ClientMessage, ConnectedUser, ServerMessage};
 
