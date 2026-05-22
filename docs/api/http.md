@@ -333,7 +333,7 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. When the terminated agent is itself an ephemeral fork, its pending outbound asks (where it is `from_agent`) are also failed, cascading auto-termination down any chained ephemeral subtree.
+**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. When the terminated agent is itself an ephemeral fork, its pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) are also failed, cascading auto-termination down any chained ephemeral subtree.
 
 ---
 
@@ -364,7 +364,7 @@ Forks the target agent into a one-turn ephemeral responder that inherits the tar
 
 **Status:** 201, 400 (`target_terminated` / `target_is_ephemeral_fork` / `setup_failed`), 401 (`unauthorized`), 404 (`target_not_found`), 500
 
-**Behavior:** Creates an ephemeral fork (auto-terminate on callback resolve), inserts a fork-specific system marker row in the fork's history, creates a user-asker callback (`from_user_id = current_user.id`, `to_agent = fork.id`), pins it as the fork's spawn callback, and queues the question as a `CallbackRequest` message with `MessageSender::User(...)` sender. Emits `agent.spawned`, `callback.created`, `message.sent`, and `user.ask_agent` SSE events. The fork answers via the agent-side `send_message` tool with `callback_id` set; the response is persisted on the callback's `response_payload` column and emitted as `user.callback_fulfilled`. If the fork terminates before answering (any path), `user.callback_failed` fires.
+**Behavior:** Creates an ephemeral fork (auto-terminate on callback resolve), inserts a fork-specific system marker row in the fork's history, creates a user-asker callback (`asker = {kind: "user", id: current_user.id}`, `to_agent = fork.id`), pins it as the fork's spawn callback, and queues the question as a `CallbackRequest` message with `MessageSender::User(...)` sender. Emits `agent.spawned`, `callback.created`, `message.sent`, and `user.ask_agent` SSE events. The fork answers via the agent-side `send_message` tool with `callback_id` set; the response is persisted on the callback's `response_payload` column and emitted as `user.callback_fulfilled`. If the fork terminates before answering (any path), `user.callback_failed` fires.
 
 If the target is itself an ephemeral fork (`ephemeral_parent_id IS NOT NULL`), the request is rejected — forks are answer-only; ask the persistent target instead.
 
@@ -381,6 +381,7 @@ If any post-creation setup step fails, the fork is rolled back via the standard 
 | GET | /agents/{id}/outbox | Get agent's sent messages |
 | POST | /agents/{id}/priority | Send priority message (interrupts agent) |
 | DELETE | /agents/{id}/inbox/{msg_id} | Delete unprocessed message |
+| POST | /agents/{id}/inbox/clear | Drain all unprocessed messages with cascade |
 
 ### GET /agents/{id}/inbox
 
@@ -464,7 +465,39 @@ Deletes an unprocessed message from the agent's inbox.
 
 **Status:** 200, 403 (`wrong_agent`), 404 (`not_found`), 409 (`already_processed`), 500
 
-**Behavior:** If the deleted message was a `callback_request`, the associated callback is failed and a `callback_failed` message is sent to the waiting agent.
+**Behavior:** If the deleted message was a `callback_request`, the linked callback is transitioned to `failed`, a `CallbackFailed` SSE event is emitted (`reason: "Message deleted before processing"`), and the asker is notified per its kind:
+- **Agent-asker:** a `callback_failed` message is written to the asker's inbox (links back via `callback_id`).
+- **User-asker:** a `UserCallbackFailed` SSE event fires (users have no inbox).
+- **System-asker:** no notification (no inbox, no user-facing observer); the auto-terminate cascade below handles cleanup.
+
+Then `maybe_auto_terminate_after_callback` runs on the responder side: if the responder is an ephemeral fork whose spawn callback this was, the fork terminates (which itself cascades through any nested ephemeral subtree via `fail_outgoing_asks`).
+
+Already-processed messages return `409 already_processed` — once the executor has popped a message off the inbox queue, the delete window is closed.
+
+---
+
+### POST /agents/{id}/inbox/clear
+
+Drains every unprocessed message from the agent's inbox in one call. Per-message cascade is identical to `DELETE /agents/{id}/inbox/{msg_id}`: each removed `callback_request` fails its linked callback, emits `CallbackFailed` (and `UserCallbackFailed` for user-asker callbacks), writes a `callback_failed` notice into the asker's inbox, and fires `auto_terminate_after_callback` so ephemeral forks on the responder side unwind.
+
+Use for recovery from a runaway producer (operator drain). No filter param — all unprocessed messages go. Idempotent: a second call on an empty inbox returns all-zero counts.
+
+**Response:**
+```json
+{
+  "deleted": 7,
+  "callbacks_failed": 2,
+  "auto_terminated_forks": 1
+}
+```
+
+- `deleted` — count of message rows hard-deleted.
+- `callbacks_failed` — count of pending callbacks transitioned to `failed` because a `callback_request` was drained.
+- `auto_terminated_forks` — count of ephemeral forks reaped by the cascade.
+
+Already-processed messages are not affected. A message that completes processing between the inbox fetch and the per-row delete is skipped silently (does NOT 409 — partial completion under concurrent load is normal).
+
+**Status:** 200, 404 (`not_found` if the agent doesn't exist), 500
 
 ---
 
@@ -487,7 +520,7 @@ Deletes an unprocessed message from the agent's inbox.
 ```
 
 - `obligations`: callbacks this agent must fulfill (it is the `to_agent`)
-- `awaiting`: callbacks this agent is waiting for (it is the `from_agent`)
+- `awaiting`: callbacks this agent is waiting for (it appears as `asker = {kind: "agent", id: this_agent_id}`)
 
 **Status:** 200, 404 (`not_found`), 500
 
@@ -501,7 +534,7 @@ Used by the visualizer to prepopulate `ask_user` questions on login (since SSE e
 
 **Response:** `Callback[]`
 
-Each callback includes `question` (the question text) and `options` (array of choices, or `null` for free-form). The `from_agent` field is the agent that asked the question.
+Each callback includes `question` (the question text) and `options` (array of choices, or `null` for free-form). The `asker` object identifies who asked (typically `{kind: "agent", id: ...}` for `ask_user`-shaped callbacks).
 
 **Status:** 200, 401 (`unauthorized`), 500
 
@@ -509,13 +542,13 @@ Each callback includes `question` (the question text) and `options` (array of ch
 
 ### GET /callbacks/asked
 
-Returns the current user's outbound asks — callbacks created via `POST /agents/{id}/ask`. Strictly filtered by `from_user_id = current_user.id`, so multiplayer users only see their own asks.
+Returns the current user's outbound asks — callbacks created via `POST /agents/{id}/ask`. Strictly filtered by `asker.kind = "user" AND asker.id = current_user.id`, so multiplayer users only see their own asks.
 
 Both pending and fulfilled callbacks are returned. Fulfilled callbacks carry `response_payload` (the fork's answer). Used by the visualizer to render "questions I asked" with their answers, and as the reconnect path when a user wasn't connected at the moment `user.callback_fulfilled` fired.
 
 **Response:** `Callback[]` (sorted newest-first by `created_at`)
 
-For user-asker callbacks, `from_agent` is `null` and `from_user_id` is set. `to_agent` is the fork id.
+For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_agent` is the fork id.
 
 **Status:** 200, 401 (`unauthorized`), 500
 

@@ -169,8 +169,7 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 ```json
 {
   "id": "string (UUID)",
-  "from_agent": "string | null",
-  "from_user_id": "string | null",
+  "asker": { "kind": "agent | user | system", "id": "string (omitted when kind=system)" },
   "to_agent": "string | null",
   "status": "CallbackStatus",
   "created_at": "i64",
@@ -185,10 +184,11 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 }
 ```
 
-**Asker side** — exactly one of `from_agent` / `from_user_id` is set (DB CHECK enforces the XOR):
+**Asker side** — `asker` is a typed `MessageSender` mirroring the messages table. Exactly one variant per row, enforced by a DB CHECK (`sender_kind` IN `'agent'/'user'/'system'`; `sender_id` non-null when kind is `agent`/`user`, null when kind is `system`):
 
-- `from_agent`: agent asking. Set for `ask_user`, `ask_agent`, and `spawn_agent + request_callback=true` callbacks.
-- `from_user_id`: user asking. Set for `POST /agents/{id}/ask` callbacks. The fork's response is delivered via SSE (`user.callback_fulfilled`) and persisted on `response_payload`, since users have no inbox.
+- `{"kind": "agent", "id": "<agent_id>"}` — agent asking. Set for `ask_user`, `ask_agent`, and `spawn_agent + request_callback=true` callbacks.
+- `{"kind": "user", "id": "<user_id>"}` — user asking. Set for `POST /agents/{id}/ask` callbacks. The fork's response is delivered via SSE (`user.callback_fulfilled`) and persisted on `response_payload`, since users have no inbox.
+- `{"kind": "system"}` — system asking. Used by ephemeral-schedule fork spawn callbacks: the fork resolves the callback to terminate; fulfillment emits `CallbackFulfilled` SSE and fires the auto-terminate hook, with no inbox delivery (system has no inbox).
 
 **Responder side:**
 
@@ -208,8 +208,8 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 **Lifecycle invariants:**
 
 - Agents with pending obligations (`to_agent`) cannot be auto-terminated.
-- Agents with pending `from_agent` callbacks (awaiting responses) cannot be auto-terminated.
-- When an ephemeral agent terminates, its pending outgoing asks (where it is `from_agent`) are failed too — the cascade walks down chained ephemeral forks via `auto_terminate_after_callback`.
+- Agents with pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) cannot be auto-terminated.
+- When an ephemeral agent terminates, its pending outgoing asks are failed too — the cascade walks down chained ephemeral forks via `auto_terminate_after_callback`.
 
 ## EffectNode
 
@@ -349,7 +349,8 @@ Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and o
   "oneshot": false,
   "cron": "0 0 8 * * *",
   "message": "string sent to agent on fire",
-  "enabled": true
+  "enabled": true,
+  "ephemeral": true
 }
 ```
 
@@ -362,11 +363,14 @@ Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and o
   "kind": "schedule",
   "oneshot": true,
   "fire_at": 1714000000,
-  "message": "string sent to agent on fire"
+  "message": "string sent to agent on fire",
+  "ephemeral": true
 }
 ```
 
 `fire_at` is the epoch second (UTC) at which the schedule fires once and then deletes itself (and its `agent_integrations` rows). One-shots have no `enabled` toggle — to cancel, call `delete_schedule`.
+
+**`ephemeral`** (default `true`): each fire spawns an ephemeral fork of the target agent that processes the trigger in one turn and then terminates. The target's permanent `agent_history` is untouched. Set `ephemeral: false` only when the fire's output should land in the target's ongoing record (weekly planning, review compilations). Persistent fires create a `priority` message in the target's inbox and signal its interrupt channel; ephemeral fires create a fork with a system-asker spawn callback and do not signal the target. Absent from older config rows defaults to `true`.
 
 **Both flavors** also expose `next_fire_at` and `last_fire_at` columns in the `Integration` envelope's surrounding fields (not in `config`). For one-shots, `next_fire_at == fire_at` until the row is deleted.
 

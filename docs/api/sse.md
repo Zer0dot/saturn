@@ -49,6 +49,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user, purpose | Agent is asking the user a question |
 | `agent.ask_agent` | asker_id, target_id, fork_id, callback_id, question, options | Agent forked another agent via `ask_agent` for an ephemeral one-turn answer |
 | `user.ask_agent` | user_id, target_id, fork_id, callback_id, question, options | User forked an agent via `POST /agents/{id}/ask` |
+| `schedule.fire_forked` | schedule_id, target_id, fork_id, callback_id, message | Ephemeral schedule fired and forked the target |
 | `user.callback_fulfilled` | callback_id, user_id, response, options | A user's outbound ask was answered — `response` carries the fork's reply inline |
 | `user.callback_failed` | callback_id, user_id, reason | A user's outbound ask failed (responder fork terminated or message deleted before processing) |
 | `effect.created` | id, node_type, title, config | Effect node created (deprecated: use `integration.*` instead) |
@@ -191,9 +192,16 @@ These prefixes are also a `trigger.fired` SSE event surface (see below) — but 
 ```json
 {
   "type": "callback_fulfilled",
-  "id": "uuid"
+  "id": "uuid",
+  "response": "string",
+  "options": ["string", ...]
 }
 ```
+
+Emitted when a pending callback transitions to `fulfilled`. The same shape fires for every asker kind (agent, user, system); the user-asker case ALSO emits a sibling `user.callback_fulfilled` carrying `user_id` so per-user UIs can filter cheaply.
+
+- `response` — the responder's answer payload, identical to the string stored on the callback's `response_payload` column.
+- `options` — the original options list from the `ask_user` / `ask_agent` call. Empty array for free-form callbacks.
 
 ### callback.failed
 
@@ -362,6 +370,23 @@ Visualizer guidance: render the fork (`fork_id`) as a dashed/translucent orbital
 ```
 
 User-as-asker mirror of `agent.ask_agent`. Emitted on `POST /agents/{id}/ask`. The visualizer renders the same orbital satellite, but the dotted "asked" edge originates at the user node rather than an agent. `user_id` lets clients filter for their own asks (forward-compatible with per-user SSE gating).
+
+### schedule.fire_forked
+
+```json
+{
+  "type": "schedule_fire_forked",
+  "schedule_id": "uuid",
+  "target_id": "uuid",
+  "fork_id": "uuid",
+  "callback_id": "uuid",
+  "message": "weekly report"
+}
+```
+
+Schedule-as-asker mirror of `agent.ask_agent` / `user.ask_agent`. Emitted when an ephemeral schedule fires (`ephemeral: true`, default) and spawns a fork against the persistent target. The visualizer renders the same orbital satellite; the "asked" edge originates from the schedule integration node (or its visual representative on the canvas) rather than an agent or user. The eventual `callback.fulfilled` carries the fork's response payload, keyed by `callback_id` — so the "Asked" tab on the target's panel can agglomerate agent-asked, user-asked, and schedule-fired forks in one list.
+
+The persistent path (`ephemeral: false`) emits the existing `trigger.fired` + `message.sent` events instead; no fork is created.
 
 ### user.callback_fulfilled
 
