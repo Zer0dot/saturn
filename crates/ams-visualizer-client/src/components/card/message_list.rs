@@ -1,9 +1,10 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::message_type_color;
+use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
-use crate::models::{CurrentUserState, InboxMessage, UsersState};
+use crate::models::{CurrentUserState, InboxMessage, MessageType, ToastState, UsersState};
 use crate::net::api;
 
 #[component]
@@ -73,6 +74,14 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     let msg_id = msg.id.clone();
     let aid = agent_id.clone();
 
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let is_callback_req = matches!(msg.msg_type, MessageType::CallbackRequest);
+    let delete_title = if is_callback_req {
+        "Delete this message (will fail the asker's callback)"
+    } else {
+        "Delete this message"
+    };
+
     rsx! {
         div {
             class: "mb-2 p-2 bg-gray-800 rounded text-xs",
@@ -91,18 +100,24 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                 div {
                     class: "flex items-center gap-2",
                     span { class: "text-gray-500", "{time_str}" }
-                    // Delete button for unprocessed messages
+                    // Delete button for unprocessed messages.
+                    // Callback_request deletes cascade — the asker's callback
+                    // fails. Tooltip warns; toast surfaces server-side errors.
                     if !msg.processed {
                         button {
-                            class: "text-gray-500 hover:text-red-400 text-xs",
+                            class: "text-gray-400 hover:text-red-500 hover:bg-gray-700 rounded px-1.5 py-0.5 leading-none transition-colors text-sm",
+                            title: "{delete_title}",
+                            "aria-label": "{delete_title}",
                             onclick: move |_| {
                                 let id = msg_id.clone();
                                 let agent = aid.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
-                                    let _ = api::delete_message(&agent, &id).await;
+                                    if let Err(e) = api::delete_message(&agent, &id).await {
+                                        report_api_error(&mut toasts, "Delete message", e);
+                                    }
                                 });
                             },
-                            "x"
+                            "✕"
                         }
                     }
                 }
