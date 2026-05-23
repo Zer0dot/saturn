@@ -428,18 +428,26 @@ fn App() -> Element {
                             let g = graph.read();
                             let mut questions = Vec::new();
                             for cb in callbacks {
-                                let agent_title = g.nodes.get(&cb.from_agent)
+                                // `/callbacks/pending` returns user-facing callbacks; in
+                                // practice the asker is always an agent. Defensive skip
+                                // if the wire shape ever broadens to user/system askers.
+                                let Some(agent_id) =
+                                    cb.asker.id.filter(|_| cb.asker.kind == "agent")
+                                else {
+                                    continue;
+                                };
+                                let agent_title = g.nodes.get(&agent_id)
                                     .map(|n| n.title.clone())
-                                    .unwrap_or_else(|| cb.from_agent[..8.min(cb.from_agent.len())].to_string());
+                                    .unwrap_or_else(|| agent_id[..8.min(agent_id.len())].to_string());
                                 questions.push(models::PendingQuestion {
-                                    agent_id: cb.from_agent,
+                                    agent_id,
                                     agent_title,
                                     callback_id: cb.id,
                                     question: cb.question.unwrap_or_default(),
                                     options: cb.options.unwrap_or_default(),
                                     target_user: cb.target_user_id,
                                     purpose: cb.purpose,
-                                    created_at: js_sys::Date::now() / 1000.0,
+                                    created_at: cb.created_at as f64,
                                 });
                             }
                             drop(g);

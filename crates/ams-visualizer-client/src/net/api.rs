@@ -721,11 +721,23 @@ pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
     Err(AuthError::Network(format!("fetch_users returned status {status}")))
 }
 
-/// Pending user-facing callbacks from `GET /callbacks/pending`.
+/// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`
+/// per `docs/api/models.md` → Callback.
+#[derive(Debug, Deserialize)]
+pub struct AskerRef {
+    pub kind: String,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// Pending user-facing callbacks from `GET /callbacks/pending`. Shape matches
+/// the `Callback` model — only the fields the visualizer consumes are listed
+/// (serde ignores unknown fields by default).
 #[derive(Debug, Deserialize)]
 pub struct PendingCallback {
     pub id: String,
-    pub from_agent: String,
+    pub asker: AskerRef,
+    pub created_at: i64,
     #[serde(default)]
     pub target_user_id: Option<String>,
     #[serde(default)]
