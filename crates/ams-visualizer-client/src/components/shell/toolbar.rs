@@ -1,7 +1,13 @@
 use dioxus::prelude::*;
 
-use crate::models::{AskUserState, CurrentUserState, GithubAuthState, GraphState, UiState, WorkstreamState};
+use crate::helpers::errors::report_api_error;
+use crate::models::{
+    AgentStatus, AskUserState, CurrentUserState, GithubAuthState, GraphState, ToastKind,
+    ToastState, UiState, WorkstreamState,
+};
+use crate::net::api;
 use super::settings_modal::{GithubLogo, SettingsModal};
+use super::ModalBackdrop;
 use super::QUESTIONS_PANEL_ANCHOR_ID;
 
 #[component]
@@ -15,9 +21,27 @@ pub fn Toolbar() -> Element {
     let github_auth = use_context::<Signal<GithubAuthState>>();
 
     let mut show_settings = use_signal(|| false);
+    let mut show_stop_all = use_signal(|| false);
+    let mut toasts = use_context::<Signal<ToastState>>();
 
-    let agent_count = graph.read().agent_count();
-    let message_count = graph.read().message_count();
+    // Single read of `graph` so the component subscribes once and we don't
+    // risk a transient .write() racing with the other reads as the file
+    // grows. Stop-all live/executing counts target non-terminated agents.
+    let (agent_count, message_count, live_count, executing_count) = {
+        let g = graph.read();
+        let mut live = 0u32;
+        let mut executing = 0u32;
+        for node in g.nodes.values() {
+            if matches!(node.status, AgentStatus::Terminated) {
+                continue;
+            }
+            live += 1;
+            if matches!(node.status, AgentStatus::Executing) {
+                executing += 1;
+            }
+        }
+        (g.agent_count(), g.message_count(), live, executing)
+    };
     let ws_count = workstreams.read().count();
     let display_name = current_user
         .read()
@@ -82,6 +106,36 @@ pub fn Toolbar() -> Element {
                         fill: "currentColor",
                         path {
                             d: "M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z",
+                        }
+                    }
+                }
+                // Stop-all — halts every non-terminated agent in one fan-out.
+                // Disabled when there's nothing to stop. Opens a confirm modal
+                // because canvas-wide halts are easy to misfire.
+                button {
+                    class: if live_count > 0 {
+                        "text-gray-400 hover:text-red-400 p-1 rounded transition-colors"
+                    } else {
+                        "text-gray-700 p-1 rounded cursor-not-allowed"
+                    },
+                    title: if live_count > 0 {
+                        format!("Stop all {live_count} active agents")
+                    } else {
+                        "No active agents to stop".to_string()
+                    },
+                    disabled: live_count == 0,
+                    onclick: move |_| {
+                        if live_count > 0 {
+                            show_stop_all.set(true);
+                        }
+                    },
+                    svg {
+                        class: "w-4 h-4",
+                        view_box: "0 0 20 20",
+                        fill: "currentColor",
+                        // Simple stop square — universal "halt" affordance.
+                        path {
+                            d: "M5 5h10v10H5z",
                         }
                     }
                 }
@@ -180,6 +234,116 @@ pub fn Toolbar() -> Element {
         if show_settings() {
             SettingsModal {
                 on_close: move |_| show_settings.set(false),
+            }
+        }
+        if show_stop_all() {
+            StopAllModal {
+                live_count,
+                executing_count,
+                on_close: move |_| show_stop_all.set(false),
+                on_confirmed: move |resp: api::StopAllResponse| {
+                    show_stop_all.set(false);
+                    // "callback" matches the modal body + per-agent toast
+                    // wording; the AMS wire field is `obligations_failed_total`
+                    // but operators think in "callbacks" / "questions."
+                    let msg = if resp.obligations_failed_total > 0 {
+                        format!(
+                            "Stopped {} agent{} — {} pending callback{} failed",
+                            resp.stopped,
+                            if resp.stopped == 1 { "" } else { "s" },
+                            resp.obligations_failed_total,
+                            if resp.obligations_failed_total == 1 { "" } else { "s" },
+                        )
+                    } else {
+                        format!(
+                            "Stopped {} agent{}",
+                            resp.stopped,
+                            if resp.stopped == 1 { "" } else { "s" },
+                        )
+                    };
+                    toasts.write().push(ToastKind::Info, msg);
+                },
+                on_error: move |e: String| {
+                    show_stop_all.set(false);
+                    report_api_error(&mut toasts, "Stop all", e);
+                },
+            }
+        }
+    }
+}
+
+/// Confirm modal for canvas-wide Stop-all. Stays open during the API call and
+/// shows a spinning button so the user gets feedback during the cascade.
+/// Cancel/Esc/backdrop dismissal is gated against `stopping()` so the user
+/// can't unmount the modal mid-call; success + error toasts fire from the
+/// parent on completion, which then sets `show_stop_all = false`.
+#[component]
+fn StopAllModal(
+    live_count: u32,
+    executing_count: u32,
+    on_close: EventHandler<()>,
+    on_confirmed: EventHandler<api::StopAllResponse>,
+    on_error: EventHandler<String>,
+) -> Element {
+    let mut stopping = use_signal(|| false);
+
+    rsx! {
+        ModalBackdrop {
+            on_close: move |_| {
+                if !stopping() {
+                    on_close.call(());
+                }
+            },
+            div {
+                class: "bg-gray-900 border border-gray-700 rounded-lg p-5 max-w-md w-full mx-4 shadow-xl",
+                h3 {
+                    class: "text-base font-bold text-white mb-2",
+                    "Stop all agents?"
+                }
+                p {
+                    class: "text-sm text-gray-300 mb-3",
+                    "This halts every active agent on the canvas — "
+                    span { class: "text-white font-medium", "{live_count}" }
+                    " total"
+                    if executing_count > 0 {
+                        ", "
+                        span { class: "text-amber-400 font-medium", "{executing_count} currently executing" }
+                    }
+                    "."
+                }
+                p {
+                    class: "text-xs text-gray-400 mb-4",
+                    "Stop is recoverable — agents stay alive and return to idle. Pending callbacks they owe will fail; askers get notified."
+                }
+                div {
+                    class: "flex justify-end gap-2",
+                    button {
+                        class: "text-xs px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded disabled:opacity-60 disabled:cursor-not-allowed",
+                        disabled: stopping(),
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        class: "text-xs px-3 py-1.5 bg-red-700 hover:bg-red-600 text-white rounded font-medium disabled:opacity-60 disabled:cursor-not-allowed",
+                        disabled: stopping(),
+                        onclick: move |_| {
+                            if stopping() { return; }
+                            stopping.set(true);
+                            wasm_bindgen_futures::spawn_local(async move {
+                                match api::stop_all().await {
+                                    Ok(resp) => on_confirmed.call(resp),
+                                    Err(e) => on_error.call(e),
+                                }
+                            });
+                        },
+                        if stopping() {
+                            span { class: "inline-block animate-spin mr-1", "⟳" }
+                            "Stopping…"
+                        } else {
+                            "Stop all"
+                        }
+                    }
+                }
             }
         }
     }

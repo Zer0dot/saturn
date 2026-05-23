@@ -156,6 +156,21 @@ pub enum SseEvent {
     #[serde(rename = "agent_interrupted")]
     AgentInterrupted {
         id: String,
+        // AMS also sends `cause` (priority_message / operator_stop / terminated)
+        // but the visualizer doesn't differentiate today — `interrupted` badge
+        // looks identical regardless. Re-add typed field if/when UX wants
+        // cause-specific copy.
+    },
+
+    /// Operator stopped the agent (POST /agents/{id}/stop or /stop-all).
+    /// `was_executing` predicts whether an `agent.interrupted` event will
+    /// follow. Status is NOT flipped by AMS — the executor's post-turn cleanup
+    /// handles Executing→Idle when the interrupted turn unwinds.
+    #[serde(rename = "agent_stopped")]
+    AgentStopped {
+        id: String,
+        #[serde(default)]
+        was_executing: bool,
     },
 
     #[serde(rename = "agent_ask_user")]

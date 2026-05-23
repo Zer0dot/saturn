@@ -1,7 +1,8 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::{status_color, workstream_color};
-use crate::models::{AgentStatus, GraphState, UiState};
+use crate::helpers::errors::report_api_error;
+use crate::models::{AgentStatus, GraphState, ToastKind, ToastState, UiState};
 use crate::net::api;
 
 #[component]
@@ -24,9 +25,19 @@ pub fn CardHeader(
     let ws_color = workstream.as_ref().map(|ws| workstream_color(ws));
 
     let mut confirming_terminate = use_signal(|| false);
+    let mut stopping = use_signal(|| false);
+    let mut toasts = use_context::<Signal<ToastState>>();
     let is_terminated = matches!(status, AgentStatus::Terminated);
+    // Errored agents are halted but recoverable via the Retry banner — Stop
+    // would just toast "Already idle" since `was_executing` is false; hide it
+    // so the user reaches for Retry instead. Ephemeral forks are one-turn
+    // answer-only; Stop on a fork would fail its spawn callback unexpectedly.
+    let stop_visible = !is_terminated
+        && !is_ephemeral
+        && !matches!(status, AgentStatus::Errored);
 
     let terminate_id = agent_id.clone();
+    let stop_id = agent_id.clone();
     let ask_id = agent_id.clone();
 
     rsx! {
@@ -87,6 +98,60 @@ pub fn CardHeader(
                                 ui.write().ask_composer_target = Some(ask_id.clone());
                             },
                             "Ask one-off"
+                        }
+                    }
+
+                    // Stop button — halts current turn without terminating.
+                    // Hidden on terminated / errored / ephemeral agents (see
+                    // `stop_visible` above for why). Single-click (no confirm)
+                    // — unlike terminate, stop is recoverable.
+                    if stop_visible {
+                        button {
+                            class: "text-xs px-1.5 py-0.5 bg-gray-700 hover:bg-amber-700 text-gray-300 hover:text-white rounded transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
+                            disabled: stopping(),
+                            title: if stopping() { "Stopping…" } else { "Halt current turn (agent stays alive, returns to idle)" },
+                            onclick: move |_| {
+                                if stopping() { return; }
+                                stopping.set(true);
+                                let id = stop_id.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    let result = api::stop_agent(&id).await;
+                                    // `try_write` instead of `.set()`: if the
+                                    // CardHeader unmounted while the await was
+                                    // pending (user closed the agent panel
+                                    // via M, terminated the agent, etc.) the
+                                    // signal storage is gone and `.set()` would
+                                    // panic. Toast still fires either way —
+                                    // it's wired to an app-lifetime context.
+                                    if let Ok(mut s) = stopping.try_write() {
+                                        *s = false;
+                                    }
+                                    match result {
+                                        Ok(resp) => {
+                                            let msg = if !resp.was_executing {
+                                                "Already idle".to_string()
+                                            } else if resp.obligations_failed > 0 {
+                                                format!(
+                                                    "Stopped — {} pending callback{} failed",
+                                                    resp.obligations_failed,
+                                                    if resp.obligations_failed == 1 { "" } else { "s" },
+                                                )
+                                            } else {
+                                                "Stopped".to_string()
+                                            };
+                                            toasts.write().push(ToastKind::Info, msg);
+                                        }
+                                        Err(e) => {
+                                            report_api_error(&mut toasts, "Stop agent", e);
+                                        }
+                                    }
+                                });
+                            },
+                            if stopping() {
+                                span { class: "inline-block animate-spin", "⟳" }
+                            } else {
+                                "Stop"
+                            }
                         }
                     }
 

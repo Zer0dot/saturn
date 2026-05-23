@@ -458,6 +458,48 @@ pub async fn retry_agent(agent_id: &str) -> Result<(), String> {
     .await
 }
 
+/// Response shape for `POST /agents/{id}/stop`. Used to drive the toast copy
+/// — `was_executing` predicts whether an `agent.interrupted` event will
+/// follow, `obligations_failed` is the cascade count.
+#[derive(Debug, Deserialize)]
+pub struct StopAgentResponse {
+    #[allow(dead_code)]
+    pub stopped: bool,
+    pub was_executing: bool,
+    pub obligations_failed: u32,
+}
+
+/// Halt an agent's current turn without terminating it. Idempotent on already-
+/// idle agents (returns `was_executing: false`). 409 on already-terminated.
+pub async fn stop_agent(agent_id: &str) -> Result<StopAgentResponse, String> {
+    api_call(
+        post(&format!("{BASE_URL}/agents/{agent_id}/stop")),
+        None,
+        "stop_agent",
+        false,
+    )
+    .await
+}
+
+/// Response shape for `POST /agents/stop-all`. AMS fans the per-agent stop
+/// primitive across every non-terminated agent; per-agent errors are logged
+/// but don't fail the call.
+#[derive(Debug, Deserialize)]
+pub struct StopAllResponse {
+    pub stopped: u32,
+    pub obligations_failed_total: u32,
+}
+
+pub async fn stop_all() -> Result<StopAllResponse, String> {
+    api_call(
+        post(&format!("{BASE_URL}/agents/stop-all")),
+        None,
+        "stop_all",
+        false,
+    )
+    .await
+}
+
 pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> {
     api_call_unit(
         delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}")),

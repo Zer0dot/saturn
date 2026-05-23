@@ -58,6 +58,12 @@ const EVENT_NAMES: &[&str] = &[
     "agent.compaction_started",
     "agent.compaction_completed",
     "agent.interrupted",
+    "agent.stopped",
+    // `agents.stopped_all` is deliberately NOT registered. Per-agent
+    // `agent.stopped` events drive node visual state; the aggregate event
+    // is operator-toast-only and the toolbar handler uses the HTTP response
+    // body directly. Add a handler here if multiplayer wants other viewers
+    // to see "operator stopped everything" feedback.
     "agent.stream_chunk",
     "agent.stream_end",
     "github.connected",
@@ -205,6 +211,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::AgentStreamEnd { agent_id } => handle_stream_end(ctx, agent_id),
         SseEvent::AgentInterrupted { id } => handle_agent_interrupted(ctx, id),
+        SseEvent::AgentStopped { id, was_executing } => {
+            handle_agent_stopped(ctx, id, was_executing)
+        }
         SseEvent::AgentAskUser {
             agent_id,
             agent_title,
@@ -846,6 +855,22 @@ fn handle_compaction_completed(ctx: SseSignals, agent_id: String) {
 }
 
 fn handle_agent_interrupted(ctx: SseSignals, id: String) {
+    let SseSignals { mut graph, .. } = ctx;
+    let mut g = graph.write();
+    if let Some(node) = g.nodes.get_mut(&id) {
+        node.interrupted = true;
+    }
+}
+
+fn handle_agent_stopped(ctx: SseSignals, id: String, was_executing: bool) {
+    // AMS does NOT flip status here — the executor's post-turn cleanup handles
+    // Executing→Idle when the interrupted turn unwinds. We mirror the existing
+    // interrupted badge if a turn was actually in flight; otherwise (no-op stop
+    // on an idle agent) there's nothing to surface from the SSE side. The
+    // button's onclick handles toast feedback for the operator who pressed it.
+    if !was_executing {
+        return;
+    }
     let SseSignals { mut graph, .. } = ctx;
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
