@@ -298,12 +298,14 @@ pub fn ConfigView(agent_id: String) -> Element {
                 class: "flex items-center justify-end pt-2",
 
                 {
+                    // Saturn voice: primary action gold, saved feedback uses
+                    // the --good semantic token with dark-bg text.
                     let (label, btn_class) = if status == "Saving..." {
-                        ("Saving...", "text-xs px-3 py-1 bg-gray-600 text-gray-300 rounded cursor-wait")
+                        ("Saving...", "text-xs px-3 py-1 bg-gray-700 text-mute rounded cursor-wait")
                     } else if status == "Saved" {
-                        ("Saved!", "text-xs px-3 py-1 bg-green-700 text-white rounded")
+                        ("Saved!", "text-xs px-3 py-1 bg-good text-bg font-semibold rounded")
                     } else {
-                        ("Save", "text-xs px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded transition-colors cursor-pointer")
+                        ("Save", "text-xs px-3 py-1 bg-gold hover:bg-amber text-bg font-semibold rounded transition-colors cursor-pointer")
                     };
                     let is_saving = status == "Saving...";
                     rsx! {

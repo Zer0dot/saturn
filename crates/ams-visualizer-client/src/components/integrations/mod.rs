@@ -45,8 +45,13 @@ pub fn DetailModal(
             on_close: move |_| on_close.call(()),
             backdrop_class: None,
             div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg shadow-xl w-[480px] max-h-[80vh] overflow-y-auto",
+                class: "relative shadow-2xl w-[480px] max-h-[80vh] overflow-y-auto",
+                style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
                 onclick: move |evt| evt.stop_propagation(),
+                span { class: "brk tl" }
+                span { class: "brk tr" }
+                span { class: "brk bl" }
+                span { class: "brk br" }
 
                 div {
                     class: "flex items-center justify-between px-4 py-3 border-b border-gray-800",

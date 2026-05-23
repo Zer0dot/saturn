@@ -238,6 +238,16 @@ enum DisplayItem {
         tool_name: String,
         items: Vec<ToolBatchItem>,
     },
+    /// Saturn brief: consecutive *different-named* singleton tool calls
+    /// collapse into one muted `· N tool calls · show` summary row. Same-name
+    /// runs are already folded into `ToolUseBatch`; this catches the mixed
+    /// case so a chain of `bash → read → grep → write` doesn't push the
+    /// conversation off-screen either. Produced by
+    /// `coalesce_singleton_tool_runs` as a second pass.
+    ToolUseGroup {
+        key: String,
+        items: Vec<DisplayItem>, // each is a ToolUse singleton
+    },
     SystemMsg(HistoryEntry),
     AgentMsg(HistoryEntry, String), // entry + agent name
 }
@@ -255,7 +265,9 @@ impl DisplayItem {
             Self::UserMsg { entry: e, .. }
             | Self::AssistantMsg(e)
             | Self::SystemMsg(e) => format!("{}", e.created_at as i64),
-            Self::ToolUse { key, .. } | Self::ToolUseBatch { key, .. } => key.clone(),
+            Self::ToolUse { key, .. }
+            | Self::ToolUseBatch { key, .. }
+            | Self::ToolUseGroup { key, .. } => key.clone(),
             Self::AgentMsg(e, _) => format!("{}", e.created_at as i64),
         }
     }
@@ -279,6 +291,10 @@ impl DisplayItem {
                 .and_then(|i| i.call_entry.as_ref().or(i.result_entry.as_ref()))
                 .map(|e| e.created_at as i64)
                 .unwrap_or(0),
+            Self::ToolUseGroup { items, .. } => items
+                .first()
+                .map(|i| i.timestamp_id())
+                .unwrap_or(0),
             Self::AgentMsg(e, _) => e.created_at as i64,
         }
     }
@@ -297,6 +313,10 @@ fn build_display_items(
 ) -> Vec<(String, DisplayItem)> {
     let raw = build_display_items_raw(entries, graph, sender_info);
     let coalesced = coalesce_tool_runs(raw);
+    // Saturn brief: also fold any remaining run of N≥2 *singleton* tool
+    // calls (different names) into one muted `· N tool calls · show`
+    // summary. Same-name runs were already folded into ToolUseBatch above.
+    let coalesced = coalesce_singleton_tool_runs(coalesced);
     // Dedupe keys by suffixing collisions with an incrementing counter. We
     // intentionally keep the first occurrence un-suffixed so that the common
     // case (no collision) produces the same key as before, preserving any
@@ -549,6 +569,55 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
             key: batch_key,
             tool_name: run_name,
             items: batch_items,
+        });
+
+        i = run_end + 1;
+    }
+    out
+}
+
+/// Second-pass coalesce: any remaining run of N≥2 *singleton* `ToolUse`
+/// items (different names — same-name runs already became `ToolUseBatch`)
+/// gets wrapped in a `ToolUseGroup`. Saturn brief: a chain of mixed tools
+/// should fold into one `· N tool calls · show` summary so the conversation
+/// stays readable.
+///
+/// `ToolUseBatch` items are *not* swept into groups — each batch already
+/// represents a structurally interesting cluster (e.g. "Bash×8"), and
+/// wrapping it in another collapse layer would force two clicks to see
+/// any individual call.
+fn coalesce_singleton_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
+    let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        if !matches!(items[i], DisplayItem::ToolUse { .. }) {
+            out.push(items[i].clone());
+            i += 1;
+            continue;
+        }
+
+        let mut run_end = i;
+        while run_end + 1 < items.len()
+            && matches!(items[run_end + 1], DisplayItem::ToolUse { .. })
+        {
+            run_end += 1;
+        }
+
+        let run_len = run_end - i + 1;
+        if run_len < 2 {
+            out.push(items[i].clone());
+            i += 1;
+            continue;
+        }
+
+        let group_items: Vec<DisplayItem> = items[i..=run_end].to_vec();
+        // Key off the first child's key so the group's expand state survives
+        // a new sibling joining the tail (same reasoning as ToolUseBatch).
+        let group_key = format!("group-{}", group_items[0].key());
+
+        out.push(DisplayItem::ToolUseGroup {
+            key: group_key,
+            items: group_items,
         });
 
         i = run_end + 1;
@@ -971,7 +1040,9 @@ pub fn HistoryView(agent_id: String) -> Element {
             },
             None => SenderInfo {
                 default_name: "User".to_string(),
-                default_color: "#3b82f6".to_string(),
+                // Saturn sky tone — fallback when current_user signal is
+                // empty (rare; bootstrap window only).
+                default_color: "#7a92b0".to_string(),
                 current_user_id: None,
             },
         }
@@ -1068,7 +1139,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                     class: "flex justify-start",
                     div {
                         class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
-                        span { class: "text-amber-400 animate-pulse", "●" }
+                        span { class: "text-amber animate-pulse", "●" }
                         "Compacting conversation…"
                     }
                 }
@@ -1077,7 +1148,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                     class: "flex justify-start",
                     div {
                         class: "px-3 py-2 text-xs text-gray-400 italic flex items-center gap-2",
-                        span { class: "text-blue-400 animate-pulse", "●" }
+                        span { class: "text-sky animate-pulse", "●" }
                         "Processing…"
                     }
                 }
@@ -1094,9 +1165,9 @@ pub fn HistoryView(agent_id: String) -> Element {
         // only when the user has scrolled up past the at-bottom threshold.
         if show_jump {
             button {
-                class: "absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 bg-gray-800/95 hover:bg-gray-700 border border-gray-700 rounded-full shadow-lg text-[11px] text-gray-200 flex items-center gap-1.5 backdrop-blur z-10",
+                class: "absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 bg-gray-800/95 hover:bg-gray-700 border border-gold/50 rounded-full shadow-lg text-[11px] text-cream flex items-center gap-1.5 backdrop-blur z-10",
                 onclick: on_jump_click,
-                span { class: "text-blue-300", "\u{2193}" }
+                span { class: "text-amber", "\u{2193}" }
                 "Jump to latest"
             }
         }
@@ -1115,7 +1186,7 @@ fn StreamingPreview(text: String) -> Element {
                 class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
                 div {
                     class: "flex items-center gap-2 mb-1",
-                    span { class: "text-green-400 animate-pulse text-xs", "●" }
+                    span { class: "text-good animate-pulse text-xs", "●" }
                 }
                 div {
                     class: "text-gray-300 break-words",
@@ -1215,6 +1286,18 @@ fn HistoryItemRow(
                         },
                     }
                 },
+                DisplayItem::ToolUseGroup { items, .. } => rsx! {
+                    ToolUseGroupRow {
+                        items: items.clone(),
+                        group_expanded: is_expanded,
+                        child_expanded: expanded_keys.clone(),
+                        on_toggle_self: {
+                            let k = self_key.clone();
+                            move |_| on_toggle_key.call(k.clone())
+                        },
+                        on_toggle_child: on_toggle_key,
+                    }
+                },
             }
         }
     }
@@ -1272,8 +1355,9 @@ fn ChatBubbleAssistant(entry: HistoryEntry, agent_title: String, tick: u64) -> E
             div {
                 class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
                 if !agent_title.is_empty() {
+                    // Saturn brief: other-agent author name in sky-blue.
                     div {
-                        class: "text-[10px] font-medium text-gray-400 mb-0.5",
+                        class: "text-[10px] font-semibold text-sky mb-0.5",
                         "{agent_title}"
                     }
                 }
@@ -1356,6 +1440,62 @@ fn ToolUseBatchRow(
                             let k = item.key.clone();
                             move |_| on_toggle_child.call(k.clone())
                         },
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Saturn-brief group row: a mute `· N tool calls · show` summary collapsing
+/// a run of N≥2 different-named singleton tool calls. Click anywhere on the
+/// row to expand; the expanded state delegates each child to a normal
+/// `ToolUseRow`, with per-child expansion driven by the same shared
+/// `child_expanded` set as the batch row above. Two-level toggle: group
+/// header collapses/expands the list; each child independently expands
+/// args + result detail.
+#[component]
+fn ToolUseGroupRow(
+    items: Vec<DisplayItem>,
+    group_expanded: bool,
+    child_expanded: std::collections::HashSet<String>,
+    on_toggle_self: EventHandler<()>,
+    on_toggle_child: EventHandler<String>,
+) -> Element {
+    let count = items.len();
+    rsx! {
+        div {
+            class: "flex flex-col gap-0.5 my-1",
+            // Mute summary row — Saturn brief: 10.5px mono, 60% opacity,
+            // small dot bullet, `show` link on the right.
+            div {
+                class: "flex items-center gap-2 cursor-pointer text-mute hover:text-cream transition-colors px-1 py-0.5 rounded",
+                style: "opacity: 0.6;",
+                onclick: move |_| {
+                    if click_during_text_selection() { return; }
+                    on_toggle_self.call(());
+                },
+                span {
+                    class: "inline-block w-1.5 h-1.5 bg-mute",
+                    style: "border-radius: 50%;",
+                }
+                span { class: "font-mono text-[10.5px]", "{count} tool calls" }
+                span { class: "ml-auto font-mono text-[10px] text-gold", if group_expanded { "hide" } else { "show" } }
+            }
+            if group_expanded {
+                for child in items.iter() {
+                    if let DisplayItem::ToolUse { key, tool_name, call_entry, result_entry } = child {
+                        ToolUseRow {
+                            key: "{key}",
+                            tool_name: tool_name.clone(),
+                            call_content: call_entry.as_ref().map(|e| e.content.clone()),
+                            result_content: result_entry.as_ref().map(|e| e.content.clone()),
+                            expanded: child_expanded.contains(key),
+                            on_toggle: {
+                                let k = key.clone();
+                                move |_| on_toggle_child.call(k.clone())
+                            },
+                        }
                     }
                 }
             }
@@ -1534,8 +1674,9 @@ fn AgentMessageChip(
                 },
                 div {
                     class: "flex items-center gap-2",
-                    span { class: "text-gray-400", "{arrow}" }
-                    span { class: "font-medium text-purple-300", "{agent_name}" }
+                    span { class: "text-mute", "{arrow}" }
+                    // Saturn brief: other-agent author name in sky-blue.
+                    span { class: "font-semibold text-sky", "{agent_name}" }
                     if !expanded {
                         span { class: "text-gray-500 truncate", "{preview}" }
                     }

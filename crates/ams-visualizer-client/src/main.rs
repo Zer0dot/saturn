@@ -15,8 +15,8 @@ use components::canvas::Canvas;
 use components::files_panel::FilesPanel;
 use components::lightbox::Lightbox;
 use components::login_screen::LoginScreen;
+use components::overlays::OverlayLayer;
 use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
-use components::sidebar::Sidebar;
 use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, AskedEdgesState, AskedQuestionsState, ConnectionState,
@@ -499,6 +499,27 @@ fn App() -> Element {
         );
     });
 
+    // Auto-fit on first load — same effect as pressing F once nodes have
+    // populated. Runs once per session, gated by `auto_fit_done`, fired
+    // after a short delay so the canvas element is in the DOM with a real
+    // bounding rect (otherwise `fit_to_viewport` falls back to its default
+    // dimensions and centres slightly off).
+    let mut auto_fit_done = use_signal(|| false);
+    use_effect(move || {
+        if auto_fit_done() {
+            return;
+        }
+        let has_positions = !positions.read().positions.is_empty();
+        if !has_positions {
+            return;
+        }
+        auto_fit_done.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(100).await;
+            fit_to_viewport(&positions, &mut ui);
+        });
+    });
+
     let logged_in = current_user.read().user.is_some();
 
     rsx! {
@@ -514,8 +535,14 @@ fn App() -> Element {
             Toolbar {}
             div {
                 class: "flex flex-1 min-h-0",
-                Sidebar {}
-                Canvas {}
+                // Canvas + floating HUD overlays. The wrapper is `relative` so
+                // OverlayLayer's `absolute inset-0` anchors to the canvas area
+                // (not the viewport), keeping panels off the toolbar/statusbar.
+                div {
+                    class: "relative flex-1 min-h-0 flex",
+                    Canvas {}
+                    OverlayLayer {}
+                }
                 // Right sidebar: agent chat panel (toggle with M key)
                 {
                     let ui_r = ui.read();
@@ -612,7 +639,7 @@ fn fit_to_viewport(positions: &Signal<NodePositions>, ui: &mut Signal<UiState>) 
         })
         .unwrap_or((1200.0, 700.0));
 
-    let zoom = (vw / graph_w).min(vh / graph_h).clamp(0.2, 3.0);
+    let zoom = (vw / graph_w).min(vh / graph_h).clamp(0.5, 3.0);
     let cx = (min_x + max_x) / 2.0;
     let cy = (min_y + max_y) / 2.0;
 
@@ -620,6 +647,9 @@ fn fit_to_viewport(positions: &Signal<NodePositions>, ui: &mut Signal<UiState>) 
     ui_w.camera.zoom = zoom;
     ui_w.camera.x = vw / 2.0 - cx * zoom;
     ui_w.camera.y = vh / 2.0 - cy * zoom;
+    // Programmatic move — sync parallax tracker to the new camera position
+    // so the backdrop snaps into the right parallax offset for this view.
+    ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
     ui_w.camera_anim_id = None;
 }
 

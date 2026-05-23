@@ -22,13 +22,18 @@ pub fn EdgeLine(
         None => return rsx! {},
     };
 
-    // Log-scale thickness: 1 + ln(1 + count)
-    let thickness = 1.0 + (1.0 + message_count as f64).ln();
+    // Saturn brief: edges are faint gold whispers, 0.8px flat. Keep a hint
+    // of log-scale weighting on top of that so high-traffic edges read with
+    // slightly more presence — `0.8 + ln(1+count) * 0.15` lands at 0.8 for
+    // a fresh edge, ~1.15 at 10 messages, ~1.5 at 100. Subtle.
+    let thickness = 0.8 + (1.0 + message_count as f64).ln() * 0.15;
 
+    // Pending-callback edges pop in amber so a live ask is unmissable;
+    // resolved edges sit in the brief's gold-rgba whisper tone.
     let (stroke, dash) = if pending_callback {
-        ("#3b82f6", "8,4")
+        ("rgba(232,154,60,0.85)", "8,4")
     } else {
-        ("#334155", "")
+        ("rgba(212,168,87,0.42)", "")
     };
 
     rsx! {
@@ -69,10 +74,12 @@ pub fn AskedEdgeLine(asker_id: String, target_id: String) -> Element {
             y1: "{y1}",
             x2: "{x2}",
             y2: "{y2}",
-            stroke: "#60a5fa",
-            stroke_width: "1.5",
+            // Saturn voice: gold-dashed comm channel. Higher opacity than
+            // resolved edges so the transient ask reads as live.
+            stroke: "rgba(212,168,87,0.75)",
+            stroke_width: "1.2",
             stroke_dasharray: "4,4",
-            opacity: "0.7",
+            opacity: "1",
             pointer_events: "none",
         }
     }

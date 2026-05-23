@@ -1,1 +1,175 @@
 @import "tailwindcss";
+
+/*
+ * Saturn theme overrides. Phase 1 (token pass) of the Saturn redesign —
+ * remaps the gray scale to Saturn surfaces, warms the blue scale toward
+ * sky-tones for chat accents, swaps the radius scale to 2px-flat, and
+ * loads Inter Tight + JetBrains Mono.
+ *
+ * Deliberately conservative: existing `bg-blue-500 text-white` buttons
+ * stay legible (blue → deeper sky, not gold), so we don't have to retouch
+ * every button in one go. Explicit Saturn gold/amber accents land in
+ * later phases via the new `bg-gold` / `text-cream` / `border-amber`
+ * utilities introduced below.
+ *
+ * Source vars (--bg, --gold, etc.) live in assets/main.css :root for use
+ * in inline `style:` attrs and the SVG canvas; this file only exposes
+ * them as Tailwind utilities and overrides the defaults.
+ */
+@theme {
+    /* Type. */
+    --font-sans: 'Inter', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* New Saturn-only colors. Usable as bg-gold, text-cream, border-amber, etc. */
+    --color-gold:      #d4a857;
+    --color-amber:     #e89a3c;
+    --color-rust:      #b8772a;
+    --color-cream:     #ede4c8;
+    --color-mute:      #7c8699;
+    --color-sky:       #7a92b0;
+    --color-good:      #5ec27a;
+    --color-hot:       #ff9a3c;
+    --color-bg:        #0a0d12;
+    --color-bg-2:      #0e131c;
+    --color-surface:   #141a24;
+    --color-surface-2: #1b2330;
+
+    /*
+     * Gray scale → Saturn surfaces (warm near-black ramp) and text (cream
+     * top end). Picked up by ~250 bg-gray-* and ~190 text-gray-* usages
+     * across the codebase without touching component code.
+     */
+    --color-gray-950: #0a0d12;
+    --color-gray-900: #0e131c;
+    --color-gray-800: #141a24;
+    --color-gray-700: #1b2330;
+    --color-gray-600: #2a3340;
+    --color-gray-500: #7c8699;
+    --color-gray-400: #94a3b8;
+    --color-gray-300: #c8d2dc;
+    --color-gray-200: #e8dfc8;
+    --color-gray-100: #ede4c8;
+    --color-gray-50:  #f5efd9;
+
+    /*
+     * Blue scale → sky-blue tones. Chat author names + accents read as
+     * Saturn-cool. Critically, blue-500 / blue-600 (used by primary
+     * buttons with text-white) stay dark enough to keep white text
+     * readable — no contrast regressions vs. the old palette.
+     */
+    --color-blue-200: #b8c5d6;
+    --color-blue-300: #a0b4cc;
+    --color-blue-400: #7a92b0;
+    --color-blue-500: #5a7290;
+    --color-blue-600: #4a5e7c;
+    --color-blue-700: #364a64;
+    --color-blue-800: #283750;
+    --color-blue-900: #1a2538;
+
+    /*
+     * Amber scale — Tailwind ships its own `amber-*` palette (gold-yellow,
+     * #fbbf24 etc.) which doesn't match Saturn `--amber` (#e89a3c, warmer
+     * and more orange-leaning). Remap so existing `text-amber-400` /
+     * `bg-amber-900/20` etc. read Saturn-correct without per-call edits.
+     * Opacity modifiers (e.g. `/80`) keep working.
+     *
+     * 400→500 monotonicity: Tailwind convention is "higher number = darker",
+     * so amber-500 must be darker than amber-400. The Saturn `--gold` token
+     * (#d4a857) is *lighter* than `--amber` and lives at amber-300, not 500.
+     */
+    --color-amber-200: #f5e0b8;
+    --color-amber-300: #d4a857;  /* Saturn --gold (lighter than amber) */
+    --color-amber-400: #e89a3c;  /* Saturn --amber base */
+    --color-amber-500: #cf8830;  /* one step darker than amber */
+    --color-amber-600: #b8772a;  /* Saturn --rust */
+    --color-amber-700: #8a5820;
+    --color-amber-800: #5c3a14;
+    --color-amber-900: #3c2a14;
+
+    /*
+     * Red / rose: ONLY the light shades (200/300/400) remap to Saturn
+     * `--hot` for warning text and faint error washes. The mid/dark shades
+     * (500–900) intentionally fall through to Tailwind's defaults so
+     * destructive buttons (`bg-red-600`, `bg-rose-900/60`) keep red's
+     * "danger" affordance — Saturn voice for *errors* is amber-hot, but
+     * Saturn has no "destructive action" token of its own, and folding red
+     * into the warm palette makes Delete/Disconnect/Stop indistinguishable
+     * from primary actions. See /parallel-audit pass 1 for the rationale.
+     */
+    --color-red-200: #ffc89a;
+    --color-red-300: #ffb070;
+    --color-red-400: #ff9a3c;
+    --color-rose-200: #ffc89a;
+    --color-rose-300: #ffb070;
+    --color-rose-400: #ff9a3c;
+
+    /*
+     * Green / emerald scales → Saturn `--good` (#5ec27a). Success +
+     * "answered" states across the codebase resolve to a single calm green
+     * instead of two different Tailwind families.
+     */
+    --color-green-200: #b8e5c5;
+    --color-green-300: #8fd5a3;
+    --color-green-400: #5ec27a;
+    --color-green-500: #4ca866;
+    --color-green-600: #3a8a52;
+    --color-green-700: #2a6a3e;
+    --color-green-800: #1c4a2c;
+    --color-green-900: #0f2e1a;
+    --color-emerald-200: #b8e5c5;
+    --color-emerald-300: #8fd5a3;
+    --color-emerald-400: #5ec27a;
+    --color-emerald-500: #4ca866;
+    --color-emerald-600: #3a8a52;
+    --color-emerald-700: #2a6a3e;
+    --color-emerald-800: #1c4a2c;
+    --color-emerald-900: #0f2e1a;
+
+    /*
+     * Yellow → Saturn `--amber`. Tailwind yellow is too cold/lemon; folding
+     * it into amber keeps the warning/caution voice without introducing a
+     * second warm palette. Same 400→500 monotonicity as amber.
+     */
+    --color-yellow-300: #d4a857;
+    --color-yellow-400: #e89a3c;
+    --color-yellow-500: #cf8830;
+
+    /*
+     * Purple scale → sky (cool/info). Originally remapped to amber so the
+     * questions UI's purple "ask" character would carry through, but
+     * /parallel-audit caught the downstream collision: schedule badges
+     * (one-shot/recurring) and files-panel "Jump to message" chips also
+     * use purple as neutral metadata — turning them amber made them visually
+     * compete with the questions CTA. Purple is now the cool/info voice;
+     * the questions panel opts into amber explicitly via Saturn tokens.
+     */
+    --color-purple-200: #b8c5d6;
+    --color-purple-300: #a0b4cc;
+    --color-purple-400: #7a92b0;
+    --color-purple-500: #5a7290;
+    --color-purple-600: #4a5e7c;
+    --color-purple-700: #364a64;
+    --color-purple-800: #283750;
+    --color-purple-900: #1a2538;
+
+    /* Radii — Saturn brief: 2px panels/inputs, avoid >4px anywhere. */
+    --radius-xs: 1px;
+    --radius-sm: 2px;
+    --radius-md: 2px;
+    --radius-lg: 3px;
+    --radius-xl: 4px;
+    --radius-2xl: 4px;
+    --radius-3xl: 4px;
+}
+
+/*
+ * Tailwind 4 emits the bare `.rounded` utility with a hardcoded
+ * `border-radius: 0.25rem` (not via --radius-*), so the @theme override
+ * above doesn't cover it. Unlayered rule takes precedence over the
+ * utilities layer, sharpening all 89 bare `rounded` usages to 2px in
+ * one shot.
+ */
+.rounded {
+    border-radius: 2px;
+}

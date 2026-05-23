@@ -1,9 +1,11 @@
+mod backdrop;
 mod cursors;
 mod edge_line;
 mod node;
 mod particle;
 mod workstream_hull;
 
+pub use backdrop::{BackdropDefs, ViewportBackdrop, ViewportRingBand, ViewportStarfield};
 pub use edge_line::{AskedEdgeLine, EdgeLine};
 pub use node::NodeCircle;
 pub use particle::ParticleLayer;
@@ -76,16 +78,23 @@ pub fn GraphLayer() -> Element {
     let now = js_sys::Date::now() / 1000.0;
 
     rsx! {
-        // Arrowhead marker definition
+        // Arrowhead marker. With Saturn nodes at r=3.5, the default
+        // marker_units (strokeWidth) leaves the arrow tip floating well
+        // away from the node; switch to userSpaceOnUse so ref_x is in
+        // world units and the tip lands just outside the visible node.
+        // Phase 3 will repaint the arrow to gold edge color.
         defs {
             marker {
                 id: "arrowhead",
+                marker_units: "userSpaceOnUse",
                 marker_width: "10",
                 marker_height: "7",
-                ref_x: "28",
+                ref_x: "18",
                 ref_y: "3.5",
                 orient: "auto",
-                fill: "#475569",
+                // Match edge whisper tone — arrowheads sit at slightly higher
+                // opacity than the line so direction stays readable.
+                fill: "rgba(212,168,87,0.65)",
                 polygon {
                     points: "0 0, 10 3.5, 0 7",
                 }
@@ -151,16 +160,27 @@ pub fn GraphLayer() -> Element {
             } else {
                 (0.0, 0.0)
             };
-            let label_y = gy + NODE_RADIUS + 14.0;
+            // Ghost: a slightly larger amber dashed ring telegraphs placement
+            // before commit. Sized bigger than NODE_RADIUS so it reads as an
+            // affordance, not a real node about to render in place.
+            let label_y = gy + 18.0;
             rsx! {
                 circle {
                     cx: "{gx}",
                     cy: "{gy}",
+                    r: "10",
+                    fill: "none",
+                    stroke: "#e89a3c",
+                    stroke_width: "1.2",
+                    stroke_dasharray: "3 3",
+                    opacity: "{ghost_opacity}",
+                    pointer_events: "none",
+                }
+                circle {
+                    cx: "{gx}",
+                    cy: "{gy}",
                     r: "{NODE_RADIUS}",
-                    fill: "#1e293b",
-                    stroke: "#3b82f6",
-                    stroke_width: "2",
-                    stroke_dasharray: "6,3",
+                    fill: "#e89a3c",
                     opacity: "{ghost_opacity}",
                     pointer_events: "none",
                 }
@@ -168,12 +188,14 @@ pub fn GraphLayer() -> Element {
                     x: "{gx}",
                     y: "{label_y}",
                     text_anchor: "middle",
-                    fill: "#94a3b8",
-                    font_size: "11",
+                    fill: "#e89a3c",
+                    font_size: "9",
+                    font_family: "'JetBrains Mono', ui-monospace, monospace",
+                    letter_spacing: "0.12em",
                     opacity: "{ghost_opacity}",
                     pointer_events: "none",
                     class: "node-label",
-                    "Drop to place"
+                    "DROP TO PLACE"
                 }
             }
         }

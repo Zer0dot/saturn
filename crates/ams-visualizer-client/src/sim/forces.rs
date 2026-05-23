@@ -1,8 +1,10 @@
 use crate::models::{AgentNode, AgentStatus, Edge, EdgeKey, Position, SimParams, SimState};
 use std::collections::HashMap;
 
-/// Pixels from parent center to each fork's orbit ring.
-pub const ORBIT_RADIUS: f64 = 50.0;
+/// Pixels from parent center to each fork's orbit ring. Sized in lockstep
+/// with NODE_RADIUS (currently 10.5) + ring band so forks read as proximate
+/// probes rather than distant strangers.
+pub const ORBIT_RADIUS: f64 = 45.0;
 
 /// Radians added to `SimState.orbit_angle` per frame. At 60 FPS this works out
 /// to a ~6s full revolution.

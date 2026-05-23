@@ -547,7 +547,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         div {
             id: "{container_id}",
             class: "p-2 border-t border-gray-700 transition-colors",
-            class: if is_dragging() { "bg-blue-900/20 border-blue-500" } else { "" },
+            class: if is_dragging() { "bg-gold/10 border-gold/60" } else { "" },
 
             if !files_snapshot.is_empty() {
                 div {
@@ -638,16 +638,24 @@ pub fn MessageInput(agent_id: String) -> Element {
                 div {
                     class: "flex items-center gap-1",
                     button {
-                        class: "text-xs px-2 py-1 rounded transition-colors",
-                        class: if is_priority() { "bg-orange-600 text-white" } else { "bg-gray-700 text-gray-400 hover:bg-gray-600" },
+                        class: "font-mono text-[10px] font-bold px-2 py-1 border transition-colors",
+                        style: "letter-spacing: 0.18em; border-radius: 2px;",
+                        // Saturn voice: Priority ON pops amber-tinted; OFF is
+                        // mute ghost. No more loud bg-orange-600.
+                        class: if is_priority() {
+                            "text-amber border-amber/60 bg-amber/15 hover:bg-amber/20"
+                        } else {
+                            "text-mute border-gray-700 hover:text-cream hover:border-mute/60"
+                        },
                         onclick: move |_| {
                             let current = is_priority();
                             is_priority.set(!current);
                         },
-                        if is_priority() { "Priority ON" } else { "Priority" }
+                        if is_priority() { "PRIORITY ON" } else { "PRIORITY" }
                     }
                     button {
-                        class: "text-xs px-2 py-1 text-gray-400 hover:text-white rounded transition-colors",
+                        class: "text-xs px-2 py-1 text-mute hover:text-cream transition-colors",
+                        style: "border-radius: 2px;",
                         title: "Attach file",
                         onclick: open_file_picker,
                         svg {
@@ -663,11 +671,18 @@ pub fn MessageInput(agent_id: String) -> Element {
                     }
                 }
                 button {
-                    class: "text-xs px-3 py-1 rounded",
-                    class: if can_send { "bg-blue-600 hover:bg-blue-500 text-white" } else { "bg-gray-600 text-gray-400 cursor-not-allowed" },
+                    class: "font-mono text-[11px] font-bold px-4 py-1.5 border transition-colors",
+                    style: "letter-spacing: 0.18em; border-radius: 2px;",
+                    // Saturn voice: Send is the primary gold action when
+                    // armed; mute ghost when not.
+                    class: if can_send {
+                        "text-bg bg-gold border-gold hover:bg-amber hover:border-amber"
+                    } else {
+                        "text-mute/60 border-gray-700 bg-transparent cursor-not-allowed"
+                    },
                     disabled: !can_send,
                     onclick: move |_| do_send(),
-                    "Send"
+                    "SEND"
                 }
             }
 
@@ -689,9 +704,9 @@ fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) -> Element 
     let local_id = file.local_id;
 
     let (status_class, status_icon) = match &file.status {
-        UploadStatus::Uploading => ("text-blue-400 animate-pulse", "..."),
-        UploadStatus::Done => ("text-green-400", "ok"),
-        UploadStatus::Error(_) => ("text-red-400", "err"),
+        UploadStatus::Uploading => ("text-sky animate-pulse", "..."),
+        UploadStatus::Done => ("text-good", "ok"),
+        UploadStatus::Error(_) => ("text-hot", "err"),
     };
 
     rsx! {
@@ -725,7 +740,7 @@ fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) -> Element 
                 "{status_icon}"
             }
             button {
-                class: "text-gray-500 hover:text-red-400 text-xs leading-none",
+                class: "text-mute hover:text-hot text-xs leading-none",
                 onclick: move |_| on_remove.call(local_id),
                 "x"
             }

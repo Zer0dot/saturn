@@ -211,7 +211,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     "Try telling this agent: \u{201C}Set up a Slack integration so you can post to #notifications.\u{201D} It'll register the integration itself."
                 }
                 button {
-                    class: "text-[11px] px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded",
+                    class: "text-[11px] px-3 py-1.5 bg-gold hover:bg-amber text-bg font-semibold rounded transition-colors",
                     onclick: move |_| open_add(()),
                     "Add HTTP integration manually"
                 }
@@ -369,12 +369,15 @@ fn IntegrationRow(
         IntegrationScope::PendingReview => ("under review", "text-amber-300 bg-amber-900/30"),
     };
 
+    // Saturn-palette tags for each integration kind — replaces the
+    // pre-Saturn purple/cyan/teal mix with tones from the Saturn vocabulary
+    // (rust / gold / amber / sky / mute) while preserving kind separation.
     let (kind_label, kind_class) = match summary.kind {
-        IntegrationKind::Http => ("http", "bg-gray-800 text-gray-300"),
-        IntegrationKind::Mcp => ("mcp", "bg-gray-800 text-gray-300"),
-        IntegrationKind::Schedule => ("schedule", "bg-purple-900/40 text-purple-300"),
-        IntegrationKind::Webhook => ("webhook", "bg-cyan-900/40 text-cyan-300"),
-        IntegrationKind::Watcher => ("watcher", "bg-teal-900/40 text-teal-300"),
+        IntegrationKind::Http => ("http", "bg-gray-800 text-mute"),
+        IntegrationKind::Mcp => ("mcp", "bg-gray-800 text-cream"),
+        IntegrationKind::Schedule => ("schedule", "bg-rust/20 text-gold"),
+        IntegrationKind::Webhook => ("webhook", "bg-sky/15 text-sky"),
+        IntegrationKind::Watcher => ("watcher", "bg-amber/15 text-amber"),
     };
 
     let status_pill = render_status_pill(&summary);
@@ -606,15 +609,15 @@ enum TestPill {
 fn render_test_pill(pill: &TestPill) -> Element {
     match pill {
         TestPill::Pending => rsx! {
-            span { class: "text-blue-400 animate-pulse", "testing…" }
+            span { class: "text-sky animate-pulse", "testing…" }
         },
         TestPill::Ok(status) => rsx! {
-            span { class: "text-emerald-400", "test ok ({status})" }
+            span { class: "text-good", "test ok ({status})" }
         },
         TestPill::Err(msg) => {
             let truncated = crate::helpers::format::truncate_text(msg, 40).to_string();
             rsx! {
-                span { class: "text-red-400", title: "{msg}", "test failed: {truncated}" }
+                span { class: "text-hot", title: "{msg}", "test failed: {truncated}" }
             }
         }
     }
@@ -624,21 +627,21 @@ fn render_test_pill(pill: &TestPill) -> Element {
 fn render_status_pill(summary: &IntegrationSummary) -> Element {
     let s = summary.status.as_str();
     let (label, class, tooltip) = match (summary.kind, s) {
-        (IntegrationKind::Http, "set") => ("cred \u{2713}", "text-emerald-400", ""),
+        (IntegrationKind::Http, "set") => ("cred \u{2713}", "text-good", ""),
         (IntegrationKind::Http, "missing") => (
             "cred missing",
-            "text-amber-300",
+            "text-amber",
             "An agent will prompt for this when first calling the tool",
         ),
         (IntegrationKind::Http, "n_a") => return rsx! {},
-        (IntegrationKind::Mcp, "connecting") => ("connecting", "text-blue-400 animate-pulse", ""),
-        (IntegrationKind::Mcp, "connected") => ("connected", "text-emerald-400", ""),
-        (IntegrationKind::Mcp, "disconnected") => ("disconnected", "text-gray-500", ""),
-        (IntegrationKind::Mcp, "error") => ("error", "text-red-400", ""),
-        (IntegrationKind::Watcher, "idle") => ("idle", "text-gray-400", ""),
-        (IntegrationKind::Watcher, "enabled") => ("enabled", "text-emerald-400", ""),
-        (IntegrationKind::Watcher, "errors") => ("errors", "text-amber-300", ""),
-        (IntegrationKind::Watcher, "disabled") => ("paused", "text-gray-500", ""),
+        (IntegrationKind::Mcp, "connecting") => ("connecting", "text-sky animate-pulse", ""),
+        (IntegrationKind::Mcp, "connected") => ("connected", "text-good", ""),
+        (IntegrationKind::Mcp, "disconnected") => ("disconnected", "text-mute", ""),
+        (IntegrationKind::Mcp, "error") => ("error", "text-hot", ""),
+        (IntegrationKind::Watcher, "idle") => ("idle", "text-mute", ""),
+        (IntegrationKind::Watcher, "enabled") => ("enabled", "text-good", ""),
+        (IntegrationKind::Watcher, "errors") => ("errors", "text-amber", ""),
+        (IntegrationKind::Watcher, "disabled") => ("paused", "text-mute", ""),
         _ => (s, "text-gray-500", ""),
     };
     if tooltip.is_empty() {

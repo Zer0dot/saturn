@@ -122,6 +122,16 @@ pub struct UiState {
     /// composer modal is open. Set by the agent-card header button + the
     /// node right-click "Ask one-off…" entry. Cleared on submit / cancel.
     pub ask_composer_target: Option<String>,
+
+    /// Parallax tracker for the viewport-anchored chart backdrop (ring band +
+    /// starfield). Mirrors `camera.{x,y}` for pan operations but is **not
+    /// updated by zoom-around-cursor** — so the rings/stars don't shift when
+    /// the user zooms. Programmatic camera moves (fit-to-viewport, agent
+    /// launcher, animate_camera_to) sync this to the new camera position so
+    /// "pan to L" and "snap to L via F" give the same parallax offset.
+    /// Default matches initial camera so the backdrop is in position before
+    /// auto-fit fires.
+    pub parallax_pan: (f64, f64),
 }
 
 impl Default for UiState {
@@ -154,6 +164,7 @@ impl Default for UiState {
             typewriter_rate_cps: 250.0,
             typewriter_drain_multiplier: 3.0,
             ask_composer_target: None,
+            parallax_pan: (500.0, 350.0),
         }
     }
 }

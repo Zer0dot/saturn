@@ -96,7 +96,12 @@ pub fn LoginScreen(visible: bool) -> Element {
                         }
                     }
                     button {
-                        class: "w-full bg-blue-600 hover:bg-blue-500 disabled:bg-gray-700 disabled:text-gray-400 text-white text-sm font-medium rounded px-4 py-2 transition-colors",
+                        class: "w-full text-sm font-medium rounded px-4 py-2 transition-colors",
+                        class: if button_disabled {
+                            "bg-gray-700 text-gray-400 cursor-not-allowed"
+                        } else {
+                            "bg-gold hover:bg-amber text-bg"
+                        },
                         r#type: "submit",
                         disabled: button_disabled,
                         "{button_label}"

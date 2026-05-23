@@ -10,47 +10,40 @@ pub fn workstream_color(workstream_id: &str) -> String {
     format!("hsl({hue}, 70%, 60%)")
 }
 
-/// Color for a message type particle/badge.
+/// Color for a message type particle/badge. Saturn palette is amber-dominant
+/// — Standard messages stream as amber dots along edges (the visual baseline),
+/// with the warm family (amber/gold/hot/cream) carrying most semantic
+/// distinctions. Sky + good are the only cool outliers, used for the
+/// request/response semantic pair where a meaningful break aids legibility.
 pub fn message_type_color(msg_type: &MessageType) -> &'static str {
     match msg_type {
-        MessageType::Standard => "#0d9488",
-        MessageType::Priority => "#f97316",
-        MessageType::CallbackRequest => "#3b82f6",
-        MessageType::CallbackResponse => "#22c55e",
-        MessageType::CallbackFailed => "#ef4444",
-        MessageType::WorkstreamInvite => "#a78bfa",
-        MessageType::System => "#475569",
+        MessageType::Standard => "#e89a3c",         // amber — workhorse
+        MessageType::Priority => "#d4a857",         // gold — denser warm
+        MessageType::CallbackRequest => "#7a92b0",  // sky — info request
+        MessageType::CallbackResponse => "#5ec27a", // good — answer arrived
+        MessageType::CallbackFailed => "#ff9a3c",   // hot — urgent warm
+        MessageType::WorkstreamInvite => "#ede4c8", // cream — quiet ceremonial
+        MessageType::System => "#7c8699",           // mute — filtered upstream
     }
 }
 
-/// Status color for a node.
-pub fn status_color(status: &AgentStatus) -> &'static str {
-    match status {
-        AgentStatus::Idle => "#64748b",
-        AgentStatus::Executing => "#3b82f6",
-        AgentStatus::Errored => "#ef4444",
-        AgentStatus::Terminated => "#4b5563",
-    }
-}
-
-/// Fill color for a node based on status.
+/// Fill color for a node based on status. Saturn nodes are filled dots,
+/// no stroke; identity reads from the fill alone.
 pub fn node_fill(status: &AgentStatus) -> &'static str {
     match status {
-        AgentStatus::Idle => "#1e293b",
-        AgentStatus::Executing => "#1e3a5f",
-        AgentStatus::Errored => "#3a1212",
-        AgentStatus::Terminated => "#1f2937",
+        AgentStatus::Idle => "#ede4c8",       // cream
+        AgentStatus::Executing => "#e89a3c",  // amber
+        AgentStatus::Errored => "#ff9a3c",    // hot
+        AgentStatus::Terminated => "#7c8699", // mute
     }
 }
 
-/// Stroke color for a node based on status.
-pub fn node_stroke(status: &AgentStatus) -> &'static str {
-    match status {
-        AgentStatus::Idle => "#475569",
-        AgentStatus::Executing => "#3b82f6",
-        AgentStatus::Errored => "#dc2626",
-        AgentStatus::Terminated => "#374151",
-    }
+/// Stroke color for a node. Saturn removes per-node strokes — workstream
+/// identity is carried by the background hulls, not by stroking each node.
+/// Kept as a function (returning "none") so callers can stay structurally
+/// the same; the workstream-color stroke override in `NodeCircle` is gone.
+pub fn node_stroke(_status: &AgentStatus) -> &'static str {
+    "none"
 }
 
 /// 10 dark-theme-friendly accent colors for human sender identification.

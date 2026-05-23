@@ -11,15 +11,25 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
             on_close: move |_| on_close.call(()),
             backdrop_class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center".to_string(),
             div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg shadow-2xl w-[440px] max-h-[85vh] flex flex-col",
+                class: "relative shadow-2xl w-[440px] max-h-[85vh] flex flex-col",
+                style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+                span { class: "brk tl" }
+                span { class: "brk tr" }
+                span { class: "brk bl" }
+                span { class: "brk br" }
                 div {
                     class: "flex items-center justify-between p-4 border-b border-gray-700",
-                    h3 {
-                        class: "text-sm font-bold text-white",
-                        "Settings"
+                    div {
+                        class: "flex items-center gap-2",
+                        span { class: "w-1.5 h-1.5 bg-gold", style: "border-radius: 1px;" }
+                        h3 {
+                            class: "font-mono text-[11px] text-cream font-bold",
+                            style: "letter-spacing: 0.22em;",
+                            "SETTINGS"
+                        }
                     }
                     button {
-                        class: "text-gray-400 hover:text-white text-lg leading-none",
+                        class: "text-mute hover:text-cream text-lg leading-none",
                         onclick: move |_| on_close.call(()),
                         "\u{00d7}"
                     }
@@ -102,7 +112,8 @@ fn SystemPromptSection(on_close: EventHandler) -> Element {
             div {
                 class: "flex justify-end",
                 button {
-                    class: "text-xs px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded disabled:opacity-50",
+                    class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50",
+                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
                     disabled: saving(),
                     onclick: save_handler,
                     "{save_text}"

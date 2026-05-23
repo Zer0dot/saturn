@@ -8,6 +8,6 @@ pub mod graph;
 pub mod integrations;
 pub mod lightbox;
 pub mod login_screen;
+pub mod overlays;
 pub mod shell;
-pub mod sidebar;
 pub mod sim_loop;

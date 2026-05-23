@@ -175,13 +175,15 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let asked_active = current_tab == Tab::Asked;
     let integrations_active = current_tab == Tab::Integrations;
 
+    // Saturn voice: mono caps with amber underline on active. Tracking
+    // 0.18em matches the rest of the HUD chrome (counters, kbd hints).
     let tab_class = |active: bool, disabled: bool| -> &'static str {
         if disabled {
-            "flex-1 py-1.5 text-xs font-medium text-center text-gray-600 border-b-2 border-transparent cursor-not-allowed"
+            "flex-1 py-2 font-mono text-[10px] font-bold text-center text-mute/40 border-b-2 border-transparent cursor-not-allowed"
         } else if active {
-            "flex-1 py-1.5 text-xs font-medium text-center text-white border-b-2 border-blue-500"
+            "flex-1 py-2 font-mono text-[10px] font-bold text-center text-cream border-b-2 border-amber cursor-pointer"
         } else {
-            "flex-1 py-1.5 text-xs font-medium text-center text-gray-400 hover:text-gray-200 border-b-2 border-transparent cursor-pointer"
+            "flex-1 py-2 font-mono text-[10px] font-bold text-center text-mute hover:text-cream border-b-2 border-transparent cursor-pointer transition-colors"
         }
     };
 
@@ -241,12 +243,30 @@ pub fn AgentPanel(agent_id: String) -> Element {
 
     rsx! {
         div {
-            class: "flex-shrink-0 bg-gray-900 border-l border-gray-700 flex flex-row h-full {resize_class}",
-            style: "width: {w}px;",
+            // Saturn glass + hot-gold seam per brief: the chart↔chat boundary
+            // is the only "active" 1px border in the app and reads as the
+            // primary attention anchor. `relative` so the corner brackets
+            // below anchor here. Border-hot rgba inlined since Tailwind
+            // arbitrary-alpha isn't reliable on the gold token.
+            //
+            // 1px margin on top/right/bottom so the brackets at `inset: -1px`
+            // have breathing room from the toolbar/viewport-right/statusbar
+            // and aren't clipped by the body's `overflow: hidden`. Left
+            // stays flush so the hot-gold seam reads as a continuous edge
+            // against the canvas.
+            class: "relative flex-shrink-0 flex flex-row {resize_class}",
+            style: "width: {w}px; margin: 1px 1px 1px 0; background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
 
-            // Resize handle (left edge of panel)
+            // Corner brackets — gold L-shapes anchoring the active panel.
+            span { class: "brk tl" }
+            span { class: "brk tr" }
+            span { class: "brk bl" }
+            span { class: "brk br" }
+
+            // Resize handle (left edge of panel) — gold hover/active tones
+            // for the Saturn primary-accent voice.
             div {
-                class: "w-1 cursor-col-resize hover:bg-blue-500/30 active:bg-blue-500/50 flex-shrink-0",
+                class: "w-1 cursor-col-resize hover:bg-gold/30 active:bg-gold/50 flex-shrink-0",
                 onmousedown: move |evt| {
                     evt.stop_propagation();
                     resizing.set(true);
@@ -287,16 +307,17 @@ pub fn AgentPanel(agent_id: String) -> Element {
             div {
                 class: "flex border-b border-gray-700 shrink-0",
                 for (tab, slug, label, disabled) in [
-                    (Tab::Config, "config", "Config", false),
-                    (Tab::History, "chat", "Chat", is_local),
-                    (Tab::Inbox, "inbox", "Inbox", is_local),
-                    (Tab::Asked, "asked", "Asked", is_local),
-                    (Tab::Integrations, "integrations", "Integrations", is_local),
+                    (Tab::Config, "config", "CONFIG", false),
+                    (Tab::History, "chat", "CHAT", is_local),
+                    (Tab::Inbox, "inbox", "INBOX", is_local),
+                    (Tab::Asked, "asked", "ASKED", is_local),
+                    (Tab::Integrations, "integrations", "INTEGRATIONS", is_local),
                 ] {
                     button {
                         key: "{slug}",
                         class: tab_class(current_tab == tab, disabled),
                         disabled,
+                        style: "letter-spacing: 0.18em;",
                         onclick: {
                             let aid = agent_id.clone();
                             move |_| {

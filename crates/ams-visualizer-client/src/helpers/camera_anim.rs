@@ -68,6 +68,9 @@ pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f
     if duration_ms <= 0.0 {
         let mut ui_w = ui.write();
         ui_w.camera = target;
+        // Programmatic camera move — keep the parallax tracker in lock-step
+        // so the backdrop ends up at the right offset for the new view.
+        ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
         ui_w.camera_anim_id = None;
         return;
     }
@@ -102,6 +105,9 @@ pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f
             return;
         }
         ui_w.camera = lerp(&from, &target, eased);
+        // Sync parallax tracker per frame so the backdrop rides the lerp
+        // smoothly instead of snapping at end-of-animation.
+        ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
 
         if t >= 1.0 {
             ui_w.camera_anim_id = None;

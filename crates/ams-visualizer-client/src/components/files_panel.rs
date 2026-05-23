@@ -91,10 +91,18 @@ pub fn FilesPanel() -> Element {
             // default (same specificity, later wins), making the popover
             // permanently visible regardless of show/hidePopover calls.
             // Flex layout lives on the inner wrapper below.
-            class: "fixed top-16 right-4 bg-gray-900/95 border border-gray-700 rounded-lg shadow-2xl backdrop-blur-sm m-0",
-            // bottom/left cleared — popover UA stylesheet's `inset: 0`
-            // pins the box top-left otherwise. Match questions_panel.
-            style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); z-index: 50; bottom: auto; left: auto;",
+            class: "fixed top-14 right-4 shadow-2xl m-0 overflow-hidden",
+            // Saturn glass + hot-gold border + brackets. `bottom/left`
+            // cleared — popover UA stylesheet's `inset: 0` pins the box
+            // top-left otherwise. `overflow-hidden` on the root suppresses
+            // unwanted scrollbars; the inner body has its own overflow-y-auto.
+            style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); z-index: 50; bottom: auto; left: auto; background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+
+            // Corner brackets — gold L-shapes anchoring the active panel.
+            span { class: "brk tl" }
+            span { class: "brk tr" }
+            span { class: "brk bl" }
+            span { class: "brk br" }
 
             div {
                 class: "flex flex-col h-full max-h-[inherit]",
@@ -102,8 +110,20 @@ pub fn FilesPanel() -> Element {
                 // Header
                 div {
                     class: "flex items-center justify-between px-3 py-2 border-b border-gray-700/50",
-                    span { class: "text-xs font-medium text-gray-200 uppercase tracking-wider", "Files" }
-                    span { class: "text-xs text-gray-500", "{files.len()} total" }
+                    div {
+                        class: "flex items-center gap-2",
+                        span { class: "w-1.5 h-1.5 bg-gold", style: "border-radius: 1px;" }
+                        span {
+                            class: "font-mono text-[10px] text-mute font-bold",
+                            style: "letter-spacing: 0.22em;",
+                            "FILES"
+                        }
+                    }
+                    span {
+                        class: "font-mono text-[10px] text-cream",
+                        style: "letter-spacing: 0.08em;",
+                        "{files.len()} TOTAL"
+                    }
                 }
 
                 // Body — scrollable list
@@ -218,6 +238,11 @@ fn FileRow(file: FileRef) -> Element {
                 }
                 div {
                     class: "flex items-center gap-2 mt-1",
+                    // Download is the passive secondary action — sky/neutral
+                    // wash. Jump-to-message is the active navigation —
+                    // explicit Saturn gold so the two adjacent chips read as
+                    // distinct affordances (Phase 8 purple→sky remap had
+                    // collapsed them onto the same blue chip).
                     a {
                         href: "{url}",
                         download: "{file.filename}",
@@ -226,7 +251,8 @@ fn FileRow(file: FileRef) -> Element {
                         "Download"
                     }
                     button {
-                        class: "text-[10px] px-2 py-0.5 rounded bg-purple-900/40 hover:bg-purple-900/60 border border-purple-800/40 text-purple-200 transition-colors",
+                        class: "text-[10px] px-2 py-0.5 rounded text-cream transition-colors",
+                        style: "background-color: rgba(212,168,87,0.12); border: 1px solid rgba(212,168,87,0.4);",
                         onclick: on_jump,
                         "Jump to message"
                     }

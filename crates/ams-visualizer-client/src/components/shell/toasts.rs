@@ -43,7 +43,10 @@ fn ToastItem(toast: Toast) -> Element {
 
     let (bg, border, icon) = match toast.kind {
         ToastKind::Info => ("bg-gray-800", "border-gray-600", "ℹ"),
-        ToastKind::Success => ("bg-emerald-900", "border-emerald-600", "✓"),
+        // emerald-800 (not 900) — 900 reads near-black against the Info
+        // toast's gray-800 surface, making the success state hard to
+        // distinguish from a neutral toast at a glance.
+        ToastKind::Success => ("bg-emerald-800", "border-emerald-600", "✓"),
         ToastKind::Error => ("bg-rose-900", "border-rose-600", "✕"),
     };
 

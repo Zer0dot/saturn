@@ -172,11 +172,16 @@ pub fn AskComposer() -> Element {
         ModalBackdrop {
             on_close: close_backdrop,
             div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg shadow-xl w-[480px] max-w-[90vw] p-4",
+                class: "relative shadow-2xl w-[480px] max-w-[90vw] p-4",
+                style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+                span { class: "brk tl" }
+                span { class: "brk tr" }
+                span { class: "brk bl" }
+                span { class: "brk br" }
                 h3 {
-                    class: "text-sm font-bold text-white mb-2",
+                    class: "text-sm font-bold text-cream mb-2",
                     "Ask "
-                    span { class: "text-blue-400", "{target_title}" }
+                    span { class: "text-sky", "{target_title}" }
                     " one-off"
                 }
                 p {
@@ -200,15 +205,17 @@ pub fn AskComposer() -> Element {
                 div {
                     class: "flex items-center justify-end gap-2",
                     button {
-                        class: "px-3 py-1.5 text-xs bg-gray-700 hover:bg-gray-600 text-gray-200 rounded",
+                        class: "font-mono text-[11px] font-bold px-3 py-1.5 border border-gray-700 text-mute hover:text-cream rounded transition-colors",
+                        style: "letter-spacing: 0.18em;",
                         onclick: close_btn,
-                        "Cancel"
+                        "CANCEL"
                     }
                     button {
-                        class: "px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 text-white rounded disabled:opacity-50",
+                        class: "font-mono text-[11px] font-bold px-3 py-1.5 bg-gold hover:bg-amber text-bg rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                        style: "letter-spacing: 0.18em;",
                         disabled: question.read().trim().is_empty() || submitting(),
                         onclick: submit_click,
-                        if submitting() { "Asking…" } else { "Ask" }
+                        if submitting() { "ASKING…" } else { "ASK" }
                     }
                 }
             }

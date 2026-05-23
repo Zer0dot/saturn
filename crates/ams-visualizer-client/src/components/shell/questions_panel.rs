@@ -129,18 +129,33 @@ pub fn QuestionsPanel() -> Element {
         div {
             id: PANEL_ID,
             popover: "auto",
-            class: "fixed top-12 right-4 z-50 bg-gray-900/95 border border-purple-600/40 rounded-lg shadow-2xl backdrop-blur-sm m-0",
+            class: "fixed top-14 right-4 z-50 shadow-2xl m-0 overflow-hidden",
+            // Saturn glass + hot-gold border (this popover is "active" by
+            // definition — only shown when there are pending questions).
+            // Aligned with files_panel (top-14, 400px wide) so swapping
+            // between them doesn't shift the user's eye. `overflow-hidden`
+            // on the root suppresses unwanted scrollbars; the inner body
+            // has its own overflow-y-auto.
             // bottom/left explicitly cleared — native popover UA stylesheet
             // sets `inset: 0`, which combined with our fixed width pins the
             // box to the top-left in LTR (left: 0 wins over right: 1rem).
-            style: "width: 380px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 5rem); bottom: auto; left: auto;",
+            style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); bottom: auto; left: auto; background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+            span { class: "brk tl" }
+            span { class: "brk tr" }
+            span { class: "brk bl" }
+            span { class: "brk br" }
 
             // Header
             div {
                 class: "flex items-center justify-between px-3 py-2 border-b border-gray-700/50",
-                span {
-                    class: "text-purple-300 text-xs font-medium",
-                    "Pending Questions ({pending.len()})"
+                div {
+                    class: "flex items-center gap-2",
+                    span { class: "w-1.5 h-1.5 bg-gold", style: "border-radius: 1px;" }
+                    span {
+                        class: "font-mono text-[10px] text-cream font-bold",
+                        style: "letter-spacing: 0.22em;",
+                        "PENDING · {pending.len()}"
+                    }
                 }
             }
 
@@ -261,9 +276,12 @@ fn QuestionCard(
             // Header
             div {
                 class: "flex items-center gap-2 mb-2 pb-2 border-b border-gray-700/50",
-                span { class: "text-purple-400 text-xs", "?" }
+                // Saturn amber for the "ask" identity — matches the canvas
+                // pending-question ring + amber-edge convention. Explicit
+                // tokens (not the purple-* remap) since purple is now sky.
+                span { class: "text-amber text-xs", "?" }
                 span {
-                    class: "text-purple-300 font-medium text-xs cursor-pointer hover:text-purple-200 transition-colors",
+                    class: "text-amber font-medium text-xs cursor-pointer hover:text-gold transition-colors",
                     onclick: on_focus,
                     "{agent_title}"
                 }
@@ -298,7 +316,8 @@ fn QuestionCard(
                                 let mut send = send_answer.clone();
                                 rsx! {
                                     button {
-                                        class: "text-left px-3 py-1.5 rounded bg-purple-900/30 hover:bg-purple-900/50 border border-purple-700/40 text-xs text-gray-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                                        class: "text-left px-3 py-1.5 rounded text-xs text-cream transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                                        style: "background-color: rgba(232,154,60,0.12); border: 1px solid rgba(232,154,60,0.4);",
                                         disabled: sending(),
                                         onclick: move |_| send(opt_text.clone()),
                                         "{option}"
@@ -312,7 +331,7 @@ fn QuestionCard(
                 div {
                     class: "flex flex-col gap-1.5",
                     textarea {
-                        class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-purple-500",
+                        class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-amber",
                         rows: "2",
                         placeholder: "Type a reply…",
                         value: "{reply_text}",
@@ -320,7 +339,12 @@ fn QuestionCard(
                         oninput: move |evt| reply_text.set(evt.value()),
                     }
                     button {
-                        class: "self-end px-3 py-1 rounded bg-purple-600 hover:bg-purple-500 text-xs text-white font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                        class: "self-end px-3 py-1 rounded text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                        class: if sending() || reply_text.read().trim().is_empty() {
+                            "text-mute/60 border border-gray-700 bg-transparent"
+                        } else {
+                            "text-bg bg-gold hover:bg-amber"
+                        },
                         disabled: sending() || reply_text.read().trim().is_empty(),
                         onclick: send_free_text,
                         if sending() { "Sending…" } else { "Send" }
@@ -328,7 +352,7 @@ fn QuestionCard(
                 }
             } else {
                 div {
-                    class: "text-purple-400/70 text-[10px] italic",
+                    class: "text-amber/70 text-[10px] italic",
                     if let Some(ref name) = target_name {
                         "{name} is being asked"
                     } else {

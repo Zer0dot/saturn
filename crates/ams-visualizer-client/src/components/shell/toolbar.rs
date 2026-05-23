@@ -1,4 +1,5 @@
 use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::helpers::errors::report_api_error;
 use crate::helpers::hooks::use_tick;
@@ -10,6 +11,18 @@ use crate::net::api;
 use super::settings_modal::{GithubLogo, SettingsModal};
 use super::ModalBackdrop;
 use super::QUESTIONS_PANEL_ANCHOR_ID;
+
+/// Call `Element.hidePopover()` by id. No-op if the element doesn't exist
+/// or isn't currently an open popover. Used by the toolbar's files-button
+/// onclick to close the questions popover when swapping between the two.
+fn hide_popover_by_id(id: &str) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Some(elem) = doc.get_element_by_id(id) else { return };
+    let Ok(f) = js_sys::Reflect::get(&elem, &"hidePopover".into()) else { return };
+    if let Ok(func) = f.dyn_into::<js_sys::Function>() {
+        let _ = func.call0(&elem);
+    }
+}
 
 #[component]
 pub fn Toolbar() -> Element {
@@ -57,12 +70,15 @@ pub fn Toolbar() -> Element {
 
     rsx! {
         div {
-            class: "flex items-center justify-between px-4 py-2 bg-gray-900 border-b border-gray-700 text-sm text-gray-300 select-none relative z-[9999]",
+            // 38px topbar per Saturn brief, blurred glass over a dark gradient.
+            // `relative` so the corner brackets anchor here.
+            class: "relative flex items-center justify-between px-4 bg-gray-800/85 backdrop-blur border-b border-gray-700 text-[14px] text-cream font-bold select-none z-[9999]",
+            style: "height: 44px;",
             div {
-                class: "flex items-center gap-6",
+                class: "flex items-center gap-5 whitespace-nowrap",
                 // Sidebar toggle
                 button {
-                    class: "text-gray-400 hover:text-white p-1 rounded transition-colors",
+                    class: "text-mute hover:text-cream p-1 rounded transition-colors",
                     title: "Toggle nodes panel (N)",
                     onclick: move |_| {
                         let current = ui.read().sidebar_open;
@@ -77,32 +93,47 @@ pub fn Toolbar() -> Element {
                         }
                     }
                 }
-                span {
-                    class: "text-white font-bold text-base tracking-wide",
-                    "AMS"
-                }
-                span { "agents: {agent_count}" }
-                span { "messages: {message_count}" }
-                span { "workstreams: {ws_count}" }
-                if let Some(name) = display_name {
+                // Brand: planet glyph + AMS wordmark.
+                div {
+                    class: "flex items-center gap-2",
+                    span { class: "saturn-glyph" }
                     span {
-                        class: "text-blue-300",
+                        class: "text-cream text-[17px]",
+                        style: "letter-spacing: 0.32em; font-weight: 800;",
+                        "AMS"
+                    }
+                }
+                span { class: "w-px h-3.5 bg-gray-700" }
+                Counter { label: "AGENTS", value: agent_count as i64 }
+                span { class: "text-mute opacity-50", "·" }
+                Counter { label: "MESSAGES", value: message_count as i64 }
+                span { class: "text-mute opacity-50", "·" }
+                Counter { label: "WORKSTREAMS", value: ws_count as i64 }
+                if let Some(name) = display_name {
+                    span { class: "w-px h-3.5 bg-gray-700" }
+                    span {
+                        class: "text-gold font-mono font-bold text-[14px]",
+                        style: "letter-spacing: 0.08em;",
                         "@{name}"
                     }
                 }
             }
             div {
-                class: "flex items-center gap-4 text-xs text-gray-500",
-                span { "N: nodes" }
-                span { "M: chat" }
-                span { "D: dev panel" }
-                span { "F: fit view" }
-                span { "Ctrl+E: search" }
-                // Files panel toggle
+                class: "flex items-center gap-2.5 whitespace-nowrap",
+                KbdHint { combo: "N", label: "nodes" }
+                KbdHint { combo: "M", label: "chat" }
+                KbdHint { combo: "D", label: "dev" }
+                KbdHint { combo: "F", label: "fit" }
+                KbdHint { combo: "⌘E", label: "search" }
+                span { class: "w-px h-3.5 bg-gray-700 mx-1" }
+                // Files panel toggle. Also closes the questions popover so
+                // clicking files-when-questions-is-open swaps in one click
+                // instead of requiring two (close, then open).
                 button {
-                    class: "text-gray-400 hover:text-white p-1 rounded transition-colors",
+                    class: "text-mute hover:text-cream p-1 rounded transition-colors",
                     title: "Files received from agents",
                     onclick: move |_| {
+                        hide_popover_by_id("questions-panel");
                         let current = ui.read().files_panel_open;
                         ui.write().files_panel_open = !current;
                     },
@@ -229,21 +260,26 @@ pub fn Toolbar() -> Element {
                 {
                     let q_count = ask_user.read().pending.len();
                     let btn_class = if q_count > 0 {
-                        "relative text-purple-400 hover:text-purple-300 p-1 rounded transition-colors"
+                        "relative text-amber hover:text-gold p-1 rounded transition-colors"
                     } else {
-                        "relative text-gray-400 hover:text-white p-1 rounded transition-colors"
+                        "relative text-mute hover:text-cream p-1 rounded transition-colors"
                     };
                     rsx! {
                         button {
-                            // `popovertarget` toggles the panel natively. The
-                            // panel is `popover="auto"` so the browser handles
-                            // outside-click + Esc dismiss. We keep the anchor
-                            // id only for focus-restore-on-close.
+                            // Native popovertarget handles the open/close
+                            // (more reliable than calling togglePopover() via
+                            // Reflect — that method is recent and silently
+                            // no-ops in older browsers). The onclick side
+                            // effect just closes the files panel so swapping
+                            // between the two happens in one click.
                             id: QUESTIONS_PANEL_ANCHOR_ID,
                             class: "{btn_class}",
                             title: "Pending questions",
                             popovertarget: "questions-panel",
                             popovertargetaction: "toggle",
+                            onclick: move |_| {
+                                ui.write().files_panel_open = false;
+                            },
                             svg {
                                 class: "w-4 h-4",
                                 view_box: "0 0 20 20",
@@ -256,16 +292,14 @@ pub fn Toolbar() -> Element {
                             }
                             if q_count > 0 {
                                 span {
-                                    class: "absolute -top-1 -right-1 bg-purple-600 text-white text-[9px] font-bold rounded-full w-4 h-4 flex items-center justify-center",
+                                    class: "absolute -top-1 -right-1 bg-amber text-bg text-[9px] font-bold rounded-full w-4 h-4 flex items-center justify-center",
                                     "{q_count}"
                                 }
                             }
                         }
                     }
                 }
-                // GitHub connection indicator — visible when server is
-                // configured; filled when connected, outlined when not. Click
-                // opens settings modal where the user can connect/disconnect.
+                // GitHub connection indicator
                 {
                     let gh = github_auth.read().clone();
                     let (visible, connected, tooltip) = match gh {
@@ -285,9 +319,9 @@ pub fn Toolbar() -> Element {
                         if visible {
                             button {
                                 class: if connected {
-                                    "text-white hover:text-gray-200 p-1 rounded transition-colors"
+                                    "text-cream hover:text-gold p-1 rounded transition-colors"
                                 } else {
-                                    "text-gray-500 hover:text-gray-300 p-1 rounded transition-colors"
+                                    "text-mute hover:text-cream p-1 rounded transition-colors"
                                 },
                                 title: "{tooltip}",
                                 onclick: move |_| {
@@ -301,7 +335,7 @@ pub fn Toolbar() -> Element {
                 }
                 // Settings gear icon
                 button {
-                    class: "text-gray-400 hover:text-white p-1 rounded transition-colors",
+                    class: "text-mute hover:text-cream p-1 rounded transition-colors",
                     title: "Settings",
                     onclick: move |_| show_settings.set(true),
                     svg {
@@ -517,6 +551,35 @@ fn PausedBanner() -> Element {
                     "Resume"
                 }
             }
+        }
+    }
+}
+
+/// Mono-caps `LABEL · value` counter used in the topbar.
+#[component]
+fn Counter(label: &'static str, value: i64) -> Element {
+    rsx! {
+        span {
+            class: "flex items-center gap-1.5 font-mono text-[14px] font-bold",
+            style: "letter-spacing: 0.18em;",
+            span { class: "text-mute", "{label}" }
+            span { class: "text-cream", "{value}" }
+        }
+    }
+}
+
+/// Faint `<kbd>`-style keyboard hint chip — mono cap key + lowercase label.
+/// `combo` (not `key`) because `key` is a Dioxus-reserved prop name.
+#[component]
+fn KbdHint(combo: &'static str, label: &'static str) -> Element {
+    rsx! {
+        span {
+            class: "flex items-center gap-1.5 text-mute text-[14px] font-bold",
+            kbd {
+                class: "font-mono text-[13px] font-bold text-cream bg-gray-700/40 border border-gray-700 rounded px-1.5 py-0.5",
+                "{combo}"
+            }
+            span { "{label}" }
         }
     }
 }

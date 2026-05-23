@@ -88,6 +88,7 @@ fn LauncherInner() -> Element {
             let zoom = ui_w.camera.zoom;
             ui_w.camera.x = canvas_w / 2.0 - nx * zoom;
             ui_w.camera.y = canvas_h / 2.0 - ny * zoom;
+            ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
             ui_w.camera_anim_id = None;
             ui_w.selected_node = Some(id);
             ui_w.agent_panel_open = true;
@@ -106,11 +107,16 @@ fn LauncherInner() -> Element {
             on_close: move |_| close(),
             backdrop_class: "fixed inset-0 bg-black/50 z-[10000] flex items-start justify-center pt-[20vh]".to_string(),
             div {
-                class: "bg-gray-900 border border-gray-700 rounded-lg shadow-2xl w-[400px] max-h-[60vh] flex flex-col overflow-hidden",
+                class: "relative shadow-2xl w-[400px] max-h-[60vh] flex flex-col overflow-hidden",
+                style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+                span { class: "brk tl" }
+                span { class: "brk tr" }
+                span { class: "brk bl" }
+                span { class: "brk br" }
 
                 input {
                     id: LAUNCHER_INPUT_ID,
-                    class: "w-full px-4 py-3 bg-gray-900 text-gray-200 text-sm border-b border-gray-700 focus:outline-none placeholder:text-gray-500",
+                    class: "w-full px-4 py-3 bg-transparent text-cream text-sm border-b border-gray-700 focus:outline-none placeholder:text-mute",
                     placeholder: "Search agents...",
                     value: "{query}",
                     oninput: move |evt| {
@@ -150,10 +156,13 @@ fn LauncherInner() -> Element {
                     for (i, (id, title)) in matches.iter().enumerate() {
                         {
                             let is_selected = i == idx;
+                            // Saturn voice: selected row gets a faint gold wash
+                            // matching the Saturn primary accent; hover stays
+                            // neutral so the active state stays dominant.
                             let row_class = if is_selected {
-                                "px-4 py-2 flex items-center gap-3 cursor-pointer bg-blue-900/40"
+                                "px-4 py-2 flex items-center gap-3 cursor-pointer bg-gold/10 border-l-2 border-gold"
                             } else {
-                                "px-4 py-2 flex items-center gap-3 cursor-pointer hover:bg-gray-800"
+                                "px-4 py-2 flex items-center gap-3 cursor-pointer hover:bg-gray-800 border-l-2 border-transparent"
                             };
                             let id_clone = id.clone();
                             let short_id = &id[..8.min(id.len())];

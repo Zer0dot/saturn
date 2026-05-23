@@ -1,9 +1,28 @@
 use dioxus::prelude::*;
 
-use crate::helpers::color::{node_fill, node_stroke, workstream_color};
+use crate::helpers::color::node_fill;
 use crate::models::{AgentStatus, NodePositions, PointerState, UiState};
 
-pub const NODE_RADIUS: f64 = 20.0;
+/// Visible radius of a node. The Saturn brief specifies r=3.5; this is
+/// scaled ~3× because at literal 3.5 the dots were unreadable + unclickable
+/// without Phase 5's nodes-list overlay carrying selection load. All Saturn
+/// crosshair / pulse / focus geometry below scales together to preserve
+/// proportions.
+pub const NODE_RADIUS: f64 = 10.5;
+/// Invisible click/drag hit target. Wider than the visible dot for forgiving
+/// mouse precision.
+pub const HIT_RADIUS: f64 = 27.0;
+
+// Selection crosshair geometry — fixed values, all nodes are the same size
+// so the crosshair is too. Scaled in lockstep with NODE_RADIUS above.
+const CROSSHAIR_INNER_R: f64 = 24.0;
+const CROSSHAIR_OUTER_R: f64 = 42.0;
+const CROSSHAIR_TICK_INNER: f64 = 33.0;
+const CROSSHAIR_TICK_OUTER: f64 = 48.0;
+const SATURN_AMBER: &str = "#e89a3c";
+
+// Remote focus ring sits outside the crosshair so both can coexist.
+const REMOTE_FOCUS_R: f64 = 57.0;
 
 #[component]
 pub fn NodeCircle(
@@ -29,20 +48,17 @@ pub fn NodeCircle(
     // re-rendered when positions change at 60Hz during drag or sim tick.
     let (x, y) = positions.read().xy(&id).unwrap_or((0.0, 0.0));
 
-    let local_selection_color = if selected { current_user_color } else { None };
-
     let fill = node_fill(&status);
-    let stroke = if let Some(ref ws) = workstream {
-        workstream_color(ws)
-    } else {
-        node_stroke(&status).to_string()
-    };
+    // workstream identity now reads from the background hulls, not per-node
+    // stroke; current_user_color used to drive a local-selection ring that's
+    // replaced by the amber crosshair below.
+    let _ = (workstream, &current_user_color);
 
-    let stroke_width = if selected { "3" } else { "2" };
-    // Ephemeral forks render smaller + translucent so the eye reads them as a
-    // transient probe of the parent rather than a citizen of the canvas. They
-    // orbit their parent (positioned by `sim::update_orbits`) and skip drag.
+    // Ephemeral forks render at half radius + reduced opacity so the eye
+    // reads them as transient probes. They orbit their parent (positioned by
+    // `sim::update_orbits`) and skip drag/right-click handlers.
     let radius = if is_ephemeral { NODE_RADIUS * 0.5 } else { NODE_RADIUS };
+    let hit_radius = if is_ephemeral { HIT_RADIUS * 0.7 } else { HIT_RADIUS };
     let opacity = if matches!(status, AgentStatus::Terminated) {
         "0.4"
     } else if is_ephemeral {
@@ -51,33 +67,60 @@ pub fn NodeCircle(
         "1.0"
     };
 
-    let display_title = title.clone();
     let is_executing = matches!(status, AgentStatus::Executing);
+
+    // Status ring: priority interrupted > compacting > pending_question >
+    // executing. Each maps to a Saturn-palette color. Executing uses the
+    // expanding `saturn-pulse` animation; the others keep their pre-existing
+    // animation classes (compaction-ring opacity pulse / glow-ring transform
+    // rotate) so they remain visually distinct from busy.
+    let (status_stroke, status_class, status_r) = if interrupted {
+        (Some("#ff9a3c"), "compaction-ring", 21.0_f64)
+    } else if compacting {
+        (Some("#b8772a"), "compaction-ring", 21.0_f64)
+    } else if has_pending_question {
+        (Some("#d4a857"), "glow-ring", 21.0_f64)
+    } else if is_executing {
+        (Some(SATURN_AMBER), "saturn-pulse", 13.0_f64) // r overridden by keyframe
+    } else {
+        (None, "", 0.0_f64)
+    };
 
     let node_id_click = id.clone();
     let node_id_down = id.clone();
 
-    // Tooltip text
-    let tooltip = format!("{title} | {} | inbox: {inbox_count}", status.label());
-
-    // Ring + badge geometry derived from the rendered `radius` (not the
-    // constant NODE_RADIUS) so ephemeral half-radius forks render with
-    // proportionally-sized status/selection/focus rings + inbox badge.
-    // Otherwise an executing fork would have a full-size glow ring floating
-    // 10px outside a 10px circle.
-    let status_ring_r = radius + 4.0;
-    let select_ring_r = radius + 7.0;
-    let focus_ring_r = radius + 10.0;
-    let glow_circumference = 2.0 * std::f64::consts::PI * status_ring_r;
-    let badge_x = radius * 0.7;
-    let badge_y = -(radius * 0.7);
-    let badge_r = radius * 0.4;
-    let badge_font_size = (radius * 0.45).max(6.0);
+    let tooltip = format!("{title} | {} | inbox: {}", status.label(), inbox_count);
 
     // Disable CSS transition while this node is being dragged locally —
     // otherwise the 100ms transition makes the node lag behind the cursor.
     let is_dragging = ui.read().dragging_node.as_deref() == Some(id.as_str());
     let transition = if is_dragging { "transition: none;" } else { "transition: transform 50ms linear;" };
+
+    // Fixed-size inbox badge — sized in absolute pixels rather than relative
+    // to node radius, since r=3.5 would otherwise produce an illegible 1.4px
+    // badge. Positioned NE of the node, just outside the visible dot.
+    const BADGE_R: f64 = 7.0;
+    const BADGE_X: f64 = 11.0;
+    const BADGE_Y: f64 = -11.0;
+    const BADGE_FONT_SIZE: f64 = 9.0;
+    let badge_text_y = BADGE_Y + BADGE_FONT_SIZE * 0.39;
+
+    // Label position is conditional: when unselected, sit close above the
+    // node (12px above its edge); when selected, jump above the entire
+    // crosshair (6px above the outer tick) so the label doesn't clash with
+    // the N tick and inner rings. Smoothed by a CSS transition on `y`
+    // (SVG2 geometry properties are CSS-animatable in modern browsers).
+    let label_y = if selected {
+        -(CROSSHAIR_TICK_OUTER + 6.0)
+    } else {
+        -(radius + 12.0)
+    };
+
+    // Crosshair tick endpoints precomputed — Dioxus rsx attribute values
+    // don't accept a `-{expr}` prefix in format strings; bind the negated
+    // values as plain locals and interpolate normally.
+    let tick_in_neg = -CROSSHAIR_TICK_INNER;
+    let tick_out_neg = -CROSSHAIR_TICK_OUTER;
 
     rsx! {
         g {
@@ -85,87 +128,173 @@ pub fn NodeCircle(
             transform: "translate({x}, {y})",
             opacity: "{opacity}",
 
-            // Status ring — always rendered, hidden via opacity when inactive.
-            // Dioxus 0.7 VDOM workaround: conditional SVG elements crash the
-            // diffing engine during rapid re-renders. Remove on 0.8+.
-            // Priority: interrupted > compacting > pending_question > executing
+            // (1) Busy pulse / status ring — rendered at world origin around
+            // the node. `saturn-pulse` animates `r` via CSS keyframes; the
+            // base r attr is its 0% value. Other status classes animate
+            // opacity / dashoffset and respect the static r attr.
+            //
+            // Always-rendered + opacity-toggled per Dioxus 0.7 VDOM workaround
+            // (conditional inserts crash diffing on rapid re-renders).
             {
-                let (ring_stroke, ring_opacity, ring_class) = if interrupted {
-                    ("#ef4444", "0.8", "compaction-ring")
-                } else if compacting {
-                    ("#f59e0b", "0.7", "compaction-ring")
-                } else if has_pending_question {
-                    ("#a855f7", "0.8", "glow-ring")
-                } else if is_executing {
-                    ("#3b82f6", "0.6", "glow-ring")
+                let visible = status_stroke.is_some();
+                let stroke = status_stroke.unwrap_or("none");
+                let op = if visible { "1" } else { "0" };
+                // Dasharray in **absolute** path-length units (no pathLength
+                // normalisation) so the saturn-pulse `r` animation creates a
+                // multi-arc burst: as r grows 13 → 39 the same fixed-length
+                // dash pattern wraps more times around the larger circle,
+                // breaking the expanding ring into several arcs of varying
+                // visible lengths.
+                //
+                // For glow-ring, the dashoffset wraparound has to land at
+                // exactly -circumference for a seamless loop. We pass that
+                // value to the keyframe via the `--glow-cycle` CSS custom
+                // property (computed in Rust at the status_r used for
+                // glow-ring), so the offset is precise.
+                let circumference = 2.0 * std::f64::consts::PI * status_r;
+                let dasharray = if status_class.is_empty() {
+                    "none".to_string()
                 } else {
-                    ("none", "0", "")
+                    format!("{:.3} {:.3}", circumference * 0.25, circumference * 0.75)
+                };
+                let style_inline = if status_class == "glow-ring" {
+                    format!("--glow-cycle: {circumference:.3}px;")
+                } else {
+                    String::new()
                 };
                 rsx! {
                     circle {
                         cx: "0",
                         cy: "0",
-                        r: "{status_ring_r}",
+                        r: "{status_r}",
                         fill: "none",
-                        stroke: "{ring_stroke}",
-                        stroke_width: "2",
-                        stroke_dasharray: "{glow_circumference * 0.25},{glow_circumference * 0.75}",
-                        class: "{ring_class}",
-                        opacity: "{ring_opacity}",
+                        stroke: "{stroke}",
+                        stroke_width: "1.5",
+                        stroke_dasharray: "{dasharray}",
+                        class: "{status_class}",
+                        style: "{style_inline}",
+                        opacity: "{op}",
+                        pointer_events: "none",
                     }
                 }
             }
 
-            // Local selection ring — shows in current user's color when they
-            // have this agent selected. Higher opacity than remote focus so
-            // the user's own selection feels prominent.
+            // (2) Selection crosshair — Saturn brief, amber, only on the
+            // selected node. Inner solid ring + outer dashed ring + four
+            // ticks at N/S/E/W. Always-rendered + opacity-toggled.
             {
-                let (sel_stroke, sel_opacity) = match &local_selection_color {
-                    Some(color) => (color.as_str(), "0.9"),
-                    None => ("none", "0"),
-                };
+                let op_solid = if selected { "0.75" } else { "0" };
+                let op_dashed = if selected { "0.55" } else { "0" };
+                let op_tick = if selected { "0.55" } else { "0" };
                 rsx! {
                     circle {
-                        cx: "0",
-                        cy: "0",
-                        r: "{select_ring_r}",
+                        cx: "0", cy: "0",
+                        r: "{CROSSHAIR_INNER_R}",
                         fill: "none",
-                        stroke: "{sel_stroke}",
-                        stroke_width: "2.5",
-                        opacity: "{sel_opacity}",
+                        stroke: "{SATURN_AMBER}",
+                        stroke_width: "1.2",
+                        opacity: "{op_solid}",
+                        pointer_events: "none",
+                    }
+                    circle {
+                        cx: "0", cy: "0",
+                        r: "{CROSSHAIR_OUTER_R}",
+                        fill: "none",
+                        stroke: "{SATURN_AMBER}",
+                        stroke_width: "1",
+                        stroke_dasharray: "2 3",
+                        opacity: "{op_dashed}",
+                        pointer_events: "none",
+                    }
+                    // N/S/E/W ticks
+                    line {
+                        x1: "0", y1: "{tick_in_neg}",
+                        x2: "0", y2: "{tick_out_neg}",
+                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
+                        opacity: "{op_tick}", pointer_events: "none",
+                    }
+                    line {
+                        x1: "0", y1: "{CROSSHAIR_TICK_INNER}",
+                        x2: "0", y2: "{CROSSHAIR_TICK_OUTER}",
+                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
+                        opacity: "{op_tick}", pointer_events: "none",
+                    }
+                    line {
+                        x1: "{CROSSHAIR_TICK_INNER}", y1: "0",
+                        x2: "{CROSSHAIR_TICK_OUTER}", y2: "0",
+                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
+                        opacity: "{op_tick}", pointer_events: "none",
+                    }
+                    line {
+                        x1: "{tick_in_neg}", y1: "0",
+                        x2: "{tick_out_neg}", y2: "0",
+                        stroke: "{SATURN_AMBER}", stroke_width: "1.2",
+                        opacity: "{op_tick}", pointer_events: "none",
                     }
                 }
             }
 
-            // Remote user focus ring — shows when another user has this agent selected.
-            // Slightly larger than the local selection ring so both can coexist.
+            // (3) Remote-user focus ring — sits outside the crosshair so it
+            // can coexist with local selection. Uses the remote user's color.
             {
                 let (focus_stroke, focus_opacity) = match &remote_focus {
-                    Some(color) => (color.as_str(), "0.4"),
+                    Some(c) => (c.as_str(), "0.55"),
                     None => ("none", "0"),
                 };
                 rsx! {
                     circle {
-                        cx: "0",
-                        cy: "0",
-                        r: "{focus_ring_r}",
+                        cx: "0", cy: "0",
+                        r: "{REMOTE_FOCUS_R}",
                         fill: "none",
                         stroke: "{focus_stroke}",
-                        stroke_width: "2",
+                        stroke_width: "1.5",
+                        stroke_dasharray: "3 4",
                         opacity: "{focus_opacity}",
+                        pointer_events: "none",
+                    }
+                }
+            }
+            // (3b) Saturn ring — thin rust halo around every node, gives
+            // each agent a planet-ring silhouette. Color from the brief's
+            // "ring base" token (--rust #b8772a). Opacity tuned low so the
+            // ring reads as identity vocabulary, not visual noise, and
+            // doesn't compete with status rings / pulse / crosshair.
+            {
+                let ring_r = radius + 4.5;
+                rsx! {
+                    circle {
+                        cx: "0",
+                        cy: "0",
+                        r: "{ring_r}",
+                        fill: "none",
+                        stroke: "#b8772a",
+                        stroke_width: "1",
+                        opacity: "0.55",
+                        pointer_events: "none",
                     }
                 }
             }
 
-            // Node circle. Forks are non-draggable — orbit overrides any drag
-            // every frame, so allowing drag would just feel broken.
+            // (4) Visible node circle — Saturn dot, no stroke, fill only.
+            // Pointer-events off so the wider hit target below catches input.
             circle {
                 cx: "0",
                 cy: "0",
                 r: "{radius}",
                 fill: "{fill}",
-                stroke: "{stroke}",
-                stroke_width: "{stroke_width}",
+                pointer_events: "none",
+            }
+
+            // (5) Invisible hit-target circle — `fill: none` with
+            // `pointer_events: all` is hit-testable without painting. All
+            // click / drag / context handlers live here so the user only
+            // needs to land within HIT_RADIUS of the visible dot.
+            circle {
+                cx: "0",
+                cy: "0",
+                r: "{hit_radius}",
+                fill: "none",
+                pointer_events: "all",
                 cursor: "pointer",
                 onclick: move |evt| {
                     evt.stop_propagation();
@@ -184,10 +313,6 @@ pub fn NodeCircle(
                     let node_id_ctx = id.clone();
                     let is_terminated = matches!(status, AgentStatus::Terminated);
                     move |evt| {
-                        // Right-click → open the user-as-asker composer for
-                        // this agent. Forks are answer-only (`/ask` rejects
-                        // them server-side); skip the affordance to avoid
-                        // surfacing a guaranteed 400.
                         evt.prevent_default();
                         evt.stop_propagation();
                         if is_ephemeral || is_terminated {
@@ -201,7 +326,6 @@ pub fn NodeCircle(
                     if is_ephemeral {
                         return;
                     }
-                    // Unpin the previously pinned node
                     let prev_pinned = ui.read().pinned_node.clone();
                     if let Some(ref prev_id) = prev_pinned {
                         if prev_id != &node_id_down {
@@ -221,53 +345,71 @@ pub fn NodeCircle(
                     p.last_mouse_x = coords.x;
                     p.last_mouse_y = coords.y;
                 },
-                // SVG title element for native tooltip
                 title { "{tooltip}" }
             }
 
-            // Title label below node. Skipped for ephemerals — they live ~1s,
-            // and the label clutter would dominate at any concurrency.
+            // (6) Label — Saturn brief: selected = amber 11px mono UPPERCASE,
+            // busy = cream 9px mono, idle = none (hover-only, TBD). For now,
+            // show all labels (idle in mute) so users keep their bearings
+            // pre-nodes-list. Hover-only idle labels land in Phase 5.
             {
                 let label_opacity = if is_ephemeral { "0" } else { "1" };
+                let (label_color, label_size, label_weight) = if selected {
+                    (SATURN_AMBER, "11", "600")
+                } else if is_executing {
+                    ("#ede4c8", "9", "500")
+                } else {
+                    ("#7c8699", "9", "400")
+                };
+                let label_text = if selected { title.to_uppercase() } else { title.clone() };
                 rsx! {
                     text {
                         x: "0",
-                        y: "{radius + 14.0}",
+                        // y="0" + transform: translateY() so the CSS transition
+                        // actually fires. SVG2 makes `y` a CSS property in
+                        // theory, but Dioxus diffs the attribute and the
+                        // browser doesn't reliably trigger a transition off an
+                        // attribute change — transforms are bulletproof.
+                        y: "0",
                         text_anchor: "middle",
-                        fill: "#94a3b8",
-                        font_size: "11",
+                        fill: "{label_color}",
+                        font_size: "{label_size}",
+                        font_weight: "{label_weight}",
+                        font_family: "'JetBrains Mono', ui-monospace, monospace",
+                        letter_spacing: "0.08em",
                         class: "node-label",
                         opacity: "{label_opacity}",
-                        "{display_title}"
+                        pointer_events: "none",
+                        style: "transform: translateY({label_y}px); transition: transform 200ms cubic-bezier(0.2, 0.7, 0.3, 1);",
+                        "{label_text}"
                     }
                 }
             }
 
-            // Inbox count badge — always rendered, hidden via opacity.
-            // Same Dioxus 0.7 VDOM workaround as status ring above.
+            // (7) Inbox count badge — fixed-size, positioned NE of node.
+            // Always-rendered + opacity-toggled per Dioxus 0.7 VDOM workaround.
             {
                 let badge_opacity = if inbox_count > 0 { "1" } else { "0" };
-                // Vertical baseline offset scales with font so the digit stays
-                // centered. ~0.39 of font size approximates the cap-height/2
-                // for default SVG font metrics.
-                let badge_text_y = badge_y + badge_font_size * 0.39;
                 rsx! {
                     circle {
-                        cx: "{badge_x}",
-                        cy: "{badge_y}",
-                        r: "{badge_r}",
-                        fill: "#ef4444",
+                        cx: "{BADGE_X}",
+                        cy: "{BADGE_Y}",
+                        r: "{BADGE_R}",
+                        fill: "#ff9a3c",
                         opacity: "{badge_opacity}",
+                        pointer_events: "none",
                     }
                     text {
-                        x: "{badge_x}",
+                        x: "{BADGE_X}",
                         y: "{badge_text_y}",
                         text_anchor: "middle",
-                        fill: "white",
-                        font_size: "{badge_font_size}",
-                        font_weight: "bold",
+                        fill: "#0a0d12",
+                        font_size: "{BADGE_FONT_SIZE}",
+                        font_weight: "700",
+                        font_family: "'JetBrains Mono', ui-monospace, monospace",
                         class: "node-label",
                         opacity: "{badge_opacity}",
+                        pointer_events: "none",
                         "{inbox_count}"
                     }
                 }

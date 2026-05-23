@@ -1,6 +1,8 @@
 use dioxus::prelude::*;
 
-use crate::components::graph::GraphLayer;
+use crate::components::graph::{
+    BackdropDefs, GraphLayer, ViewportBackdrop, ViewportRingBand, ViewportStarfield,
+};
 use crate::models::{
     AgentNode, GraphState, NodePositions, PointerState, Position, SimState, UiState,
 };
@@ -82,6 +84,12 @@ pub fn Canvas() -> Element {
                     let mut ui_w = ui.write();
                     ui_w.camera.x += dx;
                     ui_w.camera.y += dy;
+                    // Mirror onto the parallax tracker so the backdrop ring
+                    // band + starfield follow the pan. Zoom intentionally
+                    // doesn't touch this — that's how the backdrop stays
+                    // still when the user scrolls to zoom.
+                    ui_w.parallax_pan.0 += dx;
+                    ui_w.parallax_pan.1 += dy;
                     ui_w.camera_anim_id = None;
                     drop(ui_w);
                     let mut p = pointer.write();
@@ -188,7 +196,13 @@ pub fn Canvas() -> Element {
                         Position { x: wx, y: wy, pinned: true, ..Default::default() },
                     );
                     sim.write().running = true;
-                    ui.write().selected_node = Some(local_id);
+                    // Open the agent panel so the user lands directly in the
+                    // chat/config view of the agent they just created — matches
+                    // NodesPanel's selection behavior so the two creation paths
+                    // converge on the same end state.
+                    let mut ui_w2 = ui.write();
+                    ui_w2.selected_node = Some(local_id);
+                    ui_w2.agent_panel_open = true;
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
                     // Mark for settle-diff. SimLoop runs the broadcast on the
@@ -235,11 +249,15 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Mouse leave: stop interactions
+            // Mouse leave: stop in-progress pan/drag. `creating_node` (set by
+            // the floating + button or future drag-from-launcher) is NOT
+            // cleared here — the user often arms placement, then sweeps the
+            // cursor off the canvas to dismiss a tooltip or reach the toolbar.
+            // The intent persists across that; Esc + the button's own
+            // toggle-off are the cancellation paths.
             onmouseleave: move |_| {
                 let mut ui_w = ui.write();
                 ui_w.panning = false;
-                ui_w.creating_node = None;
                 let drag_id = ui_w.dragging_node.take();
                 drop(ui_w);
                 if let Some(id) = drag_id {
@@ -261,7 +279,7 @@ pub fn Canvas() -> Element {
 
                 let mut ui_w = ui.write();
                 let old_zoom = ui_w.camera.zoom;
-                let new_zoom = (old_zoom * zoom_factor).clamp(0.1, 5.0);
+                let new_zoom = (old_zoom * zoom_factor).clamp(0.5, 5.0);
 
                 ui_w.camera.x = mx - (mx - ui_w.camera.x) * (new_zoom / old_zoom);
                 ui_w.camera.y = my - (my - ui_w.camera.y) * (new_zoom / old_zoom);
@@ -269,14 +287,16 @@ pub fn Canvas() -> Element {
                 ui_w.camera_anim_id = None;
             },
 
-            // Background
-            rect {
-                width: "100%",
-                height: "100%",
-                fill: "#0a0a0f",
-            }
+            // Saturn chart backdrop, all viewport-anchored. Starfield sits
+            // between the gradient/dot stack and the ring band — slower
+            // parallax than the rings so they read as deeper background.
+            BackdropDefs {}
+            ViewportBackdrop {}
+            ViewportStarfield {}
+            ViewportRingBand {}
 
-            // Camera transform group
+            // Camera transform group — only the network itself zooms/pans
+            // at full rate; everything behind it parallaxes (or sits still).
             g {
                 transform: "{transform}",
                 GraphLayer {}
