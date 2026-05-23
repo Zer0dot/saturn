@@ -48,6 +48,8 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.interrupted` | id, cause | Agent's turn interrupted (priority message / operator stop) |
 | `agent.stopped` | id, was_executing | Operator stopped the agent (no termination) |
 | `agents.stopped_all` | stopped | Canvas-wide STOP ALL completed |
+| `dispatcher.paused` | paused_since | Operator paused the dispatcher |
+| `dispatcher.resumed` | (empty) | Operator resumed the dispatcher |
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user, purpose | Agent is asking the user a question |
@@ -354,6 +356,27 @@ Operator stopped the agent via `POST /agents/{id}/stop` or `POST /agents/stop-al
 ```
 
 Fired once after `POST /agents/stop-all` completes its fan-out. `stopped` is the number of agents the call actually stopped (excludes already-terminated rows). Per-agent `agent.stopped` events still fire individually.
+
+### dispatcher.paused
+
+```json
+{
+  "type": "dispatcher_paused",
+  "paused_since": 1747984000
+}
+```
+
+Emitted when an operator pauses the dispatcher via `POST /dispatcher/pause`. Fires **only on actual state flip** — repeated pause calls return 200 but don't re-emit. While paused, the dispatcher's per-tick body (scheduler, watcher, auto-terminate, pings, dispatch) is fully skipped. Visualizer typically renders a "PAUSED <duration>" banner using `paused_since`.
+
+### dispatcher.resumed
+
+```json
+{
+  "type": "dispatcher_resumed"
+}
+```
+
+Emitted when an operator resumes the dispatcher via `POST /dispatcher/resume`. Fires **only on actual state flip**. Schedules that became due during the pause fire in a single sweep on the next tick (no double-fires).
 
 ### agent.stream_chunk
 

@@ -255,6 +255,9 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 | POST | /agents/{id}/stop | Halt current turn + fail pending obligations |
 | POST | /agents/stop-all | Canvas-wide STOP ALL |
 | POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick |
+| POST | /dispatcher/pause | Freeze the dispatcher (all per-tick steps) |
+| POST | /dispatcher/resume | Unfreeze the dispatcher |
+| GET | /dispatcher/status | Current pause state + paused_since |
 
 ### GET /agents
 
@@ -394,6 +397,61 @@ Clears the agent's `errored` state and lets the dispatcher pick it up again on i
 **Status:** 200, 404 (`not_found`), 409 (`not_errored`), 500
 
 **Behavior:** UPDATE filtered on `status='errored'` — only errored agents can be retried (idle / executing / terminated all return 409). Emits `agent.status_changed { status: "idle" }`. No retry-specific event; the existing status_changed signal is enough. The `error_message` column is cleared atomically with the status transition.
+
+---
+
+### POST /dispatcher/pause
+
+Freezes the dispatcher loop. While paused, the per-tick body (scheduler tick, watcher tick, auto-terminate, callback pings, `find_ready_agents` dispatch) is fully skipped. Currently-executing agent tasks run to natural completion; pause only blocks new spawns + the canvas-level fabric.
+
+**Response:**
+```json
+{
+  "paused": true,
+  "paused_since": 1747984000
+}
+```
+
+**Status:** 200
+
+**Behavior:** Idempotent — a second `POST /dispatcher/pause` returns 200 with the existing `paused_since` and does NOT re-emit `dispatcher.paused`. Emits `dispatcher.paused { paused_since }` only on actual state flip. In-memory only — restart implies unpaused.
+
+**Schedule catch-up note:** schedules whose `next_fire_at < now()` accumulated during pause will fire in a single sweep on `resume`. No double-fires (each fire advances `next_fire_at`).
+
+---
+
+### POST /dispatcher/resume
+
+Unfreezes the dispatcher loop.
+
+**Response:**
+```json
+{
+  "paused": false
+}
+```
+
+**Status:** 200
+
+**Behavior:** Idempotent — resume on an already-unpaused dispatcher is a no-op + does NOT emit `dispatcher.resumed`. Emits `dispatcher.resumed` only on actual state flip.
+
+---
+
+### GET /dispatcher/status
+
+Current dispatcher pause state. Visualizer uses this to render a "paused" banner.
+
+**Response:**
+```json
+{
+  "paused": true,
+  "paused_since": 1747984000
+}
+```
+
+`paused_since` is `null` when not paused.
+
+**Status:** 200
 
 ---
 

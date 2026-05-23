@@ -500,6 +500,31 @@ pub async fn stop_all() -> Result<StopAllResponse, String> {
     .await
 }
 
+/// Response shape for `POST /agents/{id}/inbox/clear`. AMS drains every
+/// unprocessed message in one call; cascade per row matches single-delete
+/// (linked callback fails → asker notified → `auto_terminate_after_callback`
+/// fires on ephemeral askers).
+#[derive(Debug, Deserialize)]
+pub struct ClearInboxResponse {
+    pub deleted: u32,
+    pub callbacks_failed: u32,
+    pub auto_terminated_forks: u32,
+}
+
+/// Idempotent on empty inbox (returns all zeros). Already-processed messages
+/// are not affected. AMS silently skips rows that complete processing
+/// between fetch and per-row delete — partial completion under concurrent
+/// load is normal and does NOT 409.
+pub async fn clear_inbox(agent_id: &str) -> Result<ClearInboxResponse, String> {
+    api_call(
+        post(&format!("{BASE_URL}/agents/{agent_id}/inbox/clear")),
+        None,
+        "clear_inbox",
+        false,
+    )
+    .await
+}
+
 pub async fn delete_message(agent_id: &str, msg_id: &str) -> Result<(), String> {
     api_call_unit(
         delete(&format!("{BASE_URL}/agents/{agent_id}/inbox/{msg_id}")),
