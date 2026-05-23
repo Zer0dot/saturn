@@ -48,6 +48,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.interrupted` | id, cause | Agent's turn interrupted (priority message / operator stop) |
 | `agent.stopped` | id, was_executing | Operator stopped the agent (no termination) |
 | `agents.stopped_all` | stopped | Canvas-wide STOP ALL completed |
+| `agents.inboxes_cleared` | aggregate counters | Canvas-wide clear-all completed |
 | `dispatcher.paused` | paused_since | Operator paused the dispatcher |
 | `dispatcher.resumed` | (empty) | Operator resumed the dispatcher |
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
@@ -356,6 +357,22 @@ Operator stopped the agent via `POST /agents/{id}/stop` or `POST /agents/stop-al
 ```
 
 Fired once after `POST /agents/stop-all` completes its fan-out. `stopped` is the number of agents the call actually stopped (excludes already-terminated rows). Per-agent `agent.stopped` events still fire individually.
+
+### agents.inboxes_cleared
+
+```json
+{
+  "type": "agents_inboxes_cleared",
+  "agents_cleared": 5,
+  "messages_deleted_total": 27,
+  "outbound_callbacks_failed": 3,
+  "awaiting_user_callbacks_failed": 1,
+  "inbound_callbacks_failed": 12,
+  "auto_terminated_forks": 2
+}
+```
+
+Fired once after `POST /agents/clear-all` completes its two-pass drain. Aggregate counters across the whole canvas. Per-message `message.deleted { reason: "cleared" }` events still fire during the inbox-drain pass. Terminated agents are not counted.
 
 ### dispatcher.paused
 

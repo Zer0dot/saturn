@@ -254,6 +254,7 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 | POST | /agents/{id}/terminate | Terminate agent |
 | POST | /agents/{id}/stop | Halt current turn + fail pending obligations |
 | POST | /agents/stop-all | Canvas-wide STOP ALL |
+| POST | /agents/clear-all | Canvas-wide drain: fail all pending callbacks + clear inboxes |
 | POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick |
 | POST | /dispatcher/pause | Freeze the dispatcher (all per-tick steps) |
 | POST | /dispatcher/resume | Unfreeze the dispatcher |
@@ -383,6 +384,32 @@ Canvas-wide STOP ALL — fans `POST /agents/{id}/stop` across every non-terminat
 
 ---
 
+### POST /agents/clear-all
+
+Canvas-wide drain. Two-pass over every non-terminated agent:
+1. **Pass 1** — fail all pending callbacks where the agent is the asker (outbound asks to other agents + awaiting-user `ask_user` callbacks). Writes `callback_failed` cascade messages into responder inboxes as a side-effect.
+2. **Pass 2** — drain every agent's unprocessed inbox. Sweeps Pass 1's cascade byproducts AND any pre-existing queued work. A cascade-dedup guard in `apply_inbox_message_cascade` skips the re-cascade for callbacks already failed in Pass 1, so no duplicate events fire.
+
+Pairs with `POST /dispatcher/pause` for the panic-button composition — pause first so the dispatcher can't pick up agents between passes.
+
+**Response:**
+```json
+{
+  "agents_cleared": 5,
+  "messages_deleted_total": 27,
+  "outbound_callbacks_failed": 3,
+  "awaiting_user_callbacks_failed": 1,
+  "inbound_callbacks_failed": 12,
+  "auto_terminated_forks": 2
+}
+```
+
+**Status:** 200, 500
+
+**Behavior:** Emits one `agents.inboxes_cleared { ...aggregate_counters }` event at the end. Per-message `message.deleted { reason: "cleared" }` events still fire during Pass 2's inbox drain. Terminated agents are skipped (excluded by `list_agents` filter).
+
+---
+
 ### POST /agents/{id}/retry
 
 Clears the agent's `errored` state and lets the dispatcher pick it up again on its next tick. Use after a genai-error halt (rate limit / 5xx / auth / schema-reject) — the agent's original un-processed message is still queued, so the next dispatch re-runs the same turn against the LLM. If the queued message itself is the problem (it keeps tripping the LLM), `DELETE /agents/{id}/inbox/{msg_id}` first, then retry.
@@ -417,6 +444,8 @@ Freezes the dispatcher loop. While paused, the per-tick body (scheduler tick, wa
 **Behavior:** Idempotent — a second `POST /dispatcher/pause` returns 200 with the existing `paused_since` and does NOT re-emit `dispatcher.paused`. Emits `dispatcher.paused { paused_since }` only on actual state flip. In-memory only — restart implies unpaused.
 
 **Schedule catch-up note:** schedules whose `next_fire_at < now()` accumulated during pause will fire in a single sweep on `resume`. No double-fires (each fire advances `next_fire_at`).
+
+**Panic-button composition:** pause + `/agents/stop-all` + (forthcoming) `/agents/clear-all` + `/dispatcher/resume` compose into a canvas-wide halt. Pause must be FIRST so the dispatcher can't pick up cascade messages between the stop and the clear. Each primitive is independently useful — pause alone is the right verb for "inspect the canvas without freezing it permanently."
 
 ---
 
