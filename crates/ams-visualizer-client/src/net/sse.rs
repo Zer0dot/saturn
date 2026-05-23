@@ -60,11 +60,12 @@ const EVENT_NAMES: &[&str] = &[
     "agent.compaction_completed",
     "agent.interrupted",
     "agent.stopped",
-    // `agents.stopped_all` is deliberately NOT registered. Per-agent
-    // `agent.stopped` events drive node visual state; the aggregate event
-    // is operator-toast-only and the toolbar handler uses the HTTP response
-    // body directly. Add a handler here if multiplayer wants other viewers
-    // to see "operator stopped everything" feedback.
+    // `agents.stopped_all` + `agents.inboxes_cleared` are deliberately NOT
+    // registered. The per-agent companions (`agent.stopped` + per-row
+    // `message.deleted { reason: "cleared" }`) drive node visual state; the
+    // aggregate events are operator-toast-only and each toolbar handler uses
+    // the HTTP response body directly. Add handlers here if multiplayer wants
+    // other viewers to see "operator wiped everything" feedback.
     "agent.stream_chunk",
     "agent.stream_end",
     "github.connected",

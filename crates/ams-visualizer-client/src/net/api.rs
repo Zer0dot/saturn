@@ -500,6 +500,34 @@ pub async fn stop_all() -> Result<StopAllResponse, String> {
     .await
 }
 
+/// Response shape for `POST /agents/clear-all`. Two-pass drain: pass 1 fails
+/// every outbound asker callback (incl. awaiting-user `ask_user`s), pass 2
+/// drains every agent's unprocessed inbox. AMS de-dups the inbound-callback
+/// cascade so pass-1 failures don't get re-cascaded in pass 2.
+#[derive(Debug, Deserialize)]
+pub struct ClearAllResponse {
+    pub agents_cleared: u32,
+    pub messages_deleted_total: u32,
+    pub outbound_callbacks_failed: u32,
+    pub awaiting_user_callbacks_failed: u32,
+    pub inbound_callbacks_failed: u32,
+    pub auto_terminated_forks: u32,
+}
+
+/// Canvas-wide drain. Pairs with `pause_dispatcher` for the panic-button
+/// composition. Per-row UI drain still flows through the existing
+/// `message.deleted { reason: "cleared" }` SSE events; this call's return body
+/// carries the aggregate counters for the operator toast.
+pub async fn clear_all() -> Result<ClearAllResponse, String> {
+    api_call(
+        post(&format!("{BASE_URL}/agents/clear-all")),
+        None,
+        "clear_all",
+        false,
+    )
+    .await
+}
+
 /// Response shape for `GET /dispatcher/status` and `POST /dispatcher/pause`.
 /// `paused_since` is `None` when not paused; `Some(unix_seconds)` otherwise.
 /// AMS doesn't emit `paused_since` on the `/resume` response, which carries

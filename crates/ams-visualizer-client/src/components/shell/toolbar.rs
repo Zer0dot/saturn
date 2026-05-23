@@ -37,6 +37,7 @@ pub fn Toolbar() -> Element {
 
     let mut show_settings = use_signal(|| false);
     let mut show_stop_all = use_signal(|| false);
+    let mut show_clear_all = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
     // In-flight gate for the dispatcher pause/resume POST. Local to the
     // toolbar; the spinner replaces the icon while the call is mid-flight.
@@ -256,6 +257,41 @@ pub fn Toolbar() -> Element {
                         }
                     }
                 }
+                // Clear-all — drains every non-terminated agent's inbox in
+                // one two-pass call. Cascade-aware (failed askers' callbacks
+                // get notified, ephemeral forks may auto-terminate). Disabled
+                // when there are no live agents to clear.
+                button {
+                    class: if live_count > 0 {
+                        "text-gray-400 hover:text-red-400 p-1 rounded transition-colors"
+                    } else {
+                        "text-gray-700 p-1 rounded cursor-not-allowed"
+                    },
+                    title: if live_count > 0 {
+                        format!("Clear every inbox on the canvas ({live_count} agents)")
+                    } else {
+                        "No live agents to clear".to_string()
+                    },
+                    disabled: live_count == 0,
+                    onclick: move |_| {
+                        if live_count > 0 {
+                            show_clear_all.set(true);
+                        }
+                    },
+                    svg {
+                        class: "w-4 h-4",
+                        view_box: "0 0 20 20",
+                        fill: "currentColor",
+                        // Trash glyph — reads as "wipe / drain". Distinct
+                        // shape from Stop-all's solid square so they don't
+                        // collide visually when sitting side by side.
+                        path {
+                            fill_rule: "evenodd",
+                            d: "M8 3a1 1 0 00-1 1v1H4a1 1 0 100 2h12a1 1 0 100-2h-3V4a1 1 0 00-1-1H8zM5 8a1 1 0 011 1v7a2 2 0 002 2h4a2 2 0 002-2V9a1 1 0 112 0v7a4 4 0 01-4 4H8a4 4 0 01-4-4V9a1 1 0 011-1z",
+                            clip_rule: "evenodd",
+                        }
+                    }
+                }
                 // Questions inbox badge
                 {
                     let q_count = ask_user.read().pending.len();
@@ -395,6 +431,47 @@ pub fn Toolbar() -> Element {
                 },
             }
         }
+        if show_clear_all() {
+            ClearAllModal {
+                live_count,
+                on_close: move |_| show_clear_all.set(false),
+                on_confirmed: move |resp: api::ClearAllResponse| {
+                    show_clear_all.set(false);
+                    // Authoritative cascade counters come from the response;
+                    // we build the toast incrementally so zero-count branches
+                    // collapse cleanly (matches the inbox-clear toast pattern).
+                    let mut parts = vec![format!(
+                        "Cleared {} inbox{} — {} message{} deleted",
+                        resp.agents_cleared,
+                        if resp.agents_cleared == 1 { "" } else { "es" },
+                        resp.messages_deleted_total,
+                        if resp.messages_deleted_total == 1 { "" } else { "s" },
+                    )];
+                    let callbacks_failed = resp.outbound_callbacks_failed
+                        + resp.awaiting_user_callbacks_failed
+                        + resp.inbound_callbacks_failed;
+                    if callbacks_failed > 0 {
+                        parts.push(format!(
+                            "{} callback{} failed",
+                            callbacks_failed,
+                            if callbacks_failed == 1 { "" } else { "s" },
+                        ));
+                    }
+                    if resp.auto_terminated_forks > 0 {
+                        parts.push(format!(
+                            "{} fork{} terminated",
+                            resp.auto_terminated_forks,
+                            if resp.auto_terminated_forks == 1 { "" } else { "s" },
+                        ));
+                    }
+                    toasts.write().push(ToastKind::Info, parts.join(" — "));
+                },
+                on_error: move |e: String| {
+                    show_clear_all.set(false);
+                    report_api_error(&mut toasts, "Clear all", e);
+                },
+            }
+        }
     }
 }
 
@@ -467,6 +544,79 @@ fn StopAllModal(
                             "Stopping…"
                         } else {
                             "Stop all"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Confirm modal for canvas-wide Clear-all. Mirrors StopAllModal — stays open
+/// + spins during the two-pass API call (callbacks fail in pass 1, inboxes
+/// drain in pass 2). Cancel/Esc/backdrop dismissal gated against `clearing()`.
+/// Modal can't preview per-agent message counts (inbox state is lazy-loaded
+/// on panel open) — the response toast carries the authoritative numbers.
+#[component]
+fn ClearAllModal(
+    live_count: u32,
+    on_close: EventHandler<()>,
+    on_confirmed: EventHandler<api::ClearAllResponse>,
+    on_error: EventHandler<String>,
+) -> Element {
+    let mut clearing = use_signal(|| false);
+
+    rsx! {
+        ModalBackdrop {
+            on_close: move |_| {
+                if !clearing() {
+                    on_close.call(());
+                }
+            },
+            div {
+                class: "bg-gray-900 border border-gray-700 rounded-lg p-5 max-w-md w-full mx-4 shadow-xl",
+                h3 {
+                    class: "text-base font-bold text-white mb-2",
+                    "Clear every inbox on the canvas?"
+                }
+                p {
+                    class: "text-sm text-gray-300 mb-3",
+                    "Drains the unprocessed inbox of "
+                    span { class: "text-white font-medium", "{live_count}" }
+                    " live agent"
+                    if live_count != 1 { "s" }
+                    "."
+                }
+                p {
+                    class: "text-xs text-gray-400 mb-4",
+                    "Pending callbacks across the canvas will fail — askers get notified and ephemeral forks may auto-terminate. The dispatcher keeps ticking; pair with Pause first if you need a clean snapshot."
+                }
+                div {
+                    class: "flex justify-end gap-2",
+                    button {
+                        class: "text-xs px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-white rounded disabled:opacity-60 disabled:cursor-not-allowed",
+                        disabled: clearing(),
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        class: "text-xs px-3 py-1.5 bg-red-700 hover:bg-red-600 text-white rounded font-medium disabled:opacity-60 disabled:cursor-not-allowed",
+                        disabled: clearing(),
+                        onclick: move |_| {
+                            if clearing() { return; }
+                            clearing.set(true);
+                            wasm_bindgen_futures::spawn_local(async move {
+                                match api::clear_all().await {
+                                    Ok(resp) => on_confirmed.call(resp),
+                                    Err(e) => on_error.call(e),
+                                }
+                            });
+                        },
+                        if clearing() {
+                            span { class: "inline-block animate-spin mr-1", "⟳" }
+                            "Clearing…"
+                        } else {
+                            "Clear all"
                         }
                     }
                 }
