@@ -42,6 +42,7 @@ const EVENT_NAMES: &[&str] = &[
     "agent.workstream_exited",
     "message.sent",
     "message.processed",
+    "message.deleted",
     "callback.created",
     "callback.fulfilled",
     "callback.failed",
@@ -153,6 +154,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         } => handle_message_sent(ctx, id, sender, to, msg_type, payload, created_at, attachments),
         SseEvent::MessageProcessed { id, agent_id } => {
             handle_message_processed(ctx, id, agent_id)
+        }
+        SseEvent::MessageDeleted { id, agent_id, .. } => {
+            handle_message_deleted(ctx, id, agent_id)
         }
         SseEvent::CallbackCreated { id, from, to } => {
             handle_callback_created(ctx, id, from, to)
@@ -663,6 +667,24 @@ fn handle_message_processed(ctx: SseSignals, id: String, agent_id: String) {
 
     let mut stream = inbox_stream.write();
     stream.push_processed(agent_id.clone(), id);
+    stream.invalidate_agent(&agent_id);
+}
+
+/// Inbox row removed before processing (user click, bulk clear, future cascade).
+/// Mirrors `handle_message_processed` — same `inbox_count` decrement, same
+/// invalidation bump — but pushes into the `removed_ids` channel so the
+/// `agent_panel` drain effect retains the row out of view entirely instead of
+/// merely marking it processed.
+fn handle_message_deleted(ctx: SseSignals, id: String, agent_id: String) {
+    let SseSignals { mut graph, mut inbox_stream, .. } = ctx;
+    let mut g = graph.write();
+    if let Some(node) = g.nodes.get_mut(&agent_id) {
+        node.inbox_count = node.inbox_count.saturating_sub(1);
+    }
+    drop(g);
+
+    let mut stream = inbox_stream.write();
+    stream.push_removed(agent_id.clone(), id);
     stream.invalidate_agent(&agent_id);
 }
 

@@ -110,7 +110,8 @@ A human participant on the canvas. Identity is persistent across AMS restarts an
   "auto_terminate_after_callback": "bool",
   "spawn_callback_id": "string | null",
   "ephemeral_parent_id": "string | null",
-  "ephemeral_history_snapshot_rowid": "i64 | null"
+  "ephemeral_history_snapshot_rowid": "i64 | null",
+  "error_message": "string | null"
 }
 ```
 
@@ -124,6 +125,7 @@ A human participant on the canvas. Identity is persistent across AMS restarts an
 - `spawn_callback_id`: the callback whose resolution auto-terminates this agent. `null` for persistent agents.
 - `ephemeral_parent_id`: set on ephemeral forks — points at the persistent target agent whose history this fork inherited. `null` for persistent agents. Forks are answer-only: cannot be revived, are excluded from `search_agents` and `find_agent_by_title`, and reject inbound `ask_agent` requests.
 - `ephemeral_history_snapshot_rowid`: parent's max `agent_history.rowid` at fork creation time. The fork's executor reads parent's history WHERE `rowid <= this`, plus the fork's own rows. SQLite ROWID is monotonic so this gives correct insertion-order bounds.
+- `error_message`: populated when `status == "errored"`. Holds the `Display` rendering of the genai error that halted the agent. Cleared atomically with the status transition on `POST /agents/{id}/retry`.
 
 ## MessageSender
 
@@ -491,6 +493,7 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 |-------|---------|
 | `idle` | Ready for next message |
 | `executing` | Currently processing a message (LLM call or tool execution) |
+| `errored` | LLM call failed and the agent is halted. `error_message` column is populated. Excluded from dispatch until `POST /agents/{id}/retry` clears the state. |
 | `terminated` | Permanently stopped; cannot receive messages |
 
 ### MessageType

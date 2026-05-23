@@ -126,9 +126,13 @@ pub fn AgentPanel(agent_id: String) -> Element {
         }
         last_inbox_invalidation.set(current);
 
-        let (new_msgs, proc_ids) = {
+        let (new_msgs, proc_ids, removed_ids) = {
             let mut stream = inbox_stream.write();
-            (stream.take_new(&aid_inbox), stream.take_processed(&aid_inbox))
+            (
+                stream.take_new(&aid_inbox),
+                stream.take_processed(&aid_inbox),
+                stream.take_removed(&aid_inbox),
+            )
         };
 
         if !new_msgs.is_empty() {
@@ -147,6 +151,14 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     msg.processed = true;
                 }
             }
+        }
+
+        // Deleted rows leave the inbox entirely — distinct from `processed`
+        // (which keeps the row visible with a "processed" badge). Position-
+        // agnostic retain by id; order of surviving rows is preserved.
+        if !removed_ids.is_empty() {
+            let mut msgs = inbox_messages.write();
+            msgs.retain(|m| !removed_ids.contains(&m.id));
         }
     });
 

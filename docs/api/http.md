@@ -252,6 +252,9 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 | GET | /agents/{id} | Get single agent |
 | PUT | /agents/{id} | Update agent fields |
 | POST | /agents/{id}/terminate | Terminate agent |
+| POST | /agents/{id}/stop | Halt current turn + fail pending obligations |
+| POST | /agents/stop-all | Canvas-wide STOP ALL |
+| POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick |
 
 ### GET /agents
 
@@ -334,6 +337,63 @@ Terminates the agent and fails any pending callback obligations it holds.
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
 **Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. When the terminated agent is itself an ephemeral fork, its pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) are also failed, cascading auto-termination down any chained ephemeral subtree.
+
+---
+
+### POST /agents/{id}/stop
+
+Halts the agent's current activity without terminating it. Fails the agent's pending **inbound** callback obligations (where it is the responder) with reason `responder_stopped` so askers — agents, users, ephemeral forks — get unblocked instead of waiting on a halted responder, and signals the agent's interrupt channel so any in-flight LLM round yields with a `[Turn stopped by operator...]` history entry.
+
+**Response:**
+```json
+{
+  "stopped": true,
+  "was_executing": true,
+  "obligations_failed": 2
+}
+```
+
+- `was_executing` is `true` iff the agent was in `executing` status at stop time. Visualizers use it to predict whether an `agent.interrupted` SSE event will follow.
+- `obligations_failed` is the count of inbound callbacks failed with `responder_stopped`.
+
+**Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
+
+**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; user-asker callbacks additionally emit `user.callback_failed`. If the agent was executing, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk). Does **not** transition status — the executor's post-turn cleanup flips Executing→Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
+
+---
+
+### POST /agents/stop-all
+
+Canvas-wide STOP ALL — fans `POST /agents/{id}/stop` across every non-terminated agent. Stops are best-effort per agent; per-agent errors are logged and the loop continues.
+
+**Response:**
+```json
+{
+  "stopped": 3,
+  "obligations_failed_total": 7
+}
+```
+
+**Status:** 200, 500
+
+**Behavior:** Emits one `agents.stopped_all { stopped }` event after the fan-out completes, in addition to the per-agent `agent.stopped` events the primitive already fires.
+
+---
+
+### POST /agents/{id}/retry
+
+Clears the agent's `errored` state and lets the dispatcher pick it up again on its next tick. Use after a genai-error halt (rate limit / 5xx / auth / schema-reject) — the agent's original un-processed message is still queued, so the next dispatch re-runs the same turn against the LLM. If the queued message itself is the problem (it keeps tripping the LLM), `DELETE /agents/{id}/inbox/{msg_id}` first, then retry.
+
+**Response:**
+```json
+{
+  "retried": true
+}
+```
+
+**Status:** 200, 404 (`not_found`), 409 (`not_errored`), 500
+
+**Behavior:** UPDATE filtered on `status='errored'` — only errored agents can be retried (idle / executing / terminated all return 409). Emits `agent.status_changed { status: "idle" }`. No retry-specific event; the existing status_changed signal is enough. The `error_message` column is cleared atomically with the status transition.
 
 ---
 

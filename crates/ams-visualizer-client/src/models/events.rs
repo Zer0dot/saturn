@@ -67,6 +67,18 @@ pub enum SseEvent {
         agent_id: String,
     },
 
+    /// Inbox row removed before processing — user click on the trash button,
+    /// bulk `inbox/clear`, or future cascade reasons (`schedule_deleted` etc.).
+    /// Treat `reason` as an open enum; visualizer currently only uses it for
+    /// debug logging.
+    #[serde(rename = "message_deleted")]
+    MessageDeleted {
+        id: String,
+        agent_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+
     #[serde(rename = "callback_created")]
     CallbackCreated {
         id: String,

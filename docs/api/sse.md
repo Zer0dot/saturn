@@ -31,7 +31,8 @@ The JSON payload always includes a `type` field (snake_case version of the event
 |-------|------------|---------|
 | `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. |
 | `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
-| `agent.status_changed` | id, status | Agent transitions: idle/executing |
+| `agent.status_changed` | id, status | Agent transitions: idle/executing/errored |
+| `agent.errored` | id, error_message | LLM call failed; agent halted into errored state |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
 | `agent.workstream_exited` | id, workstream | Agent leaves workstream (tool or auto-dissolve) |
 | `message.sent` | id, sender, to, msg_type, payload, created_at, workstream, attachments | Message created (any source) |
@@ -43,7 +44,10 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.compaction_started` | agent_id, token_count | History compaction beginning |
 | `agent.compaction_completed` | agent_id, summary_len | History compaction finished |
 | `workstream.dissolved` | workstream | All agents in workstream idle; workstream cleared |
-| `agent.interrupted` | id | Agent's execution interrupted by priority message |
+| `message.deleted` | id, agent_id, reason | Inbox message removed (single delete / bulk clear / future cascade) |
+| `agent.interrupted` | id, cause | Agent's turn interrupted (priority message / operator stop) |
+| `agent.stopped` | id, was_executing | Operator stopped the agent (no termination) |
+| `agents.stopped_all` | stopped | Canvas-wide STOP ALL completed |
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user, purpose | Agent is asking the user a question |
@@ -107,11 +111,28 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 {
   "type": "agent_status_changed",
   "id": "uuid",
-  "status": "idle | executing"
+  "status": "idle | executing | errored"
 }
 ```
 
-Emitted when dispatcher marks agent executing (about to call LLM) or idle (turn complete). Not emitted for termination — use `agent.terminated` for that.
+Emitted when the dispatcher transitions the agent's lifecycle status:
+- `"executing"` — dispatcher picked the agent up; about to call LLM.
+- `"idle"` — turn complete (success path) OR retry endpoint cleared an errored state.
+- `"errored"` — genai call failed; paired with an `agent.errored` event carrying the error message (see below). Agent stays halted until `POST /agents/{id}/retry`.
+
+Not emitted for termination — use `agent.terminated` for that.
+
+### agent.errored
+
+```json
+{
+  "type": "agent_errored",
+  "id": "uuid",
+  "error_message": "LLM error: HttpError { status: 429, ... }"
+}
+```
+
+Fires alongside `agent.status_changed { status: "errored" }` when the dispatcher catches an `ExecutorError::Llm(_)` (rate limit, 5xx, auth, malformed stream, schema reject — anything `rust-genai` surfaces as an error). The agent transitions to the `errored` state, its inbox message stays un-processed, and the agent is excluded from future dispatch ticks until `POST /agents/{id}/retry`. Clients use `error_message` to populate an error banner on the agent panel; the message is also persisted to `agents.error_message` and exposed via `GET /agents/{id}` for late SSE subscribers.
 
 ### agent.workstream_entered
 
@@ -176,6 +197,26 @@ These prefixes are also a `trigger.fired` SSE event surface (see below) — but 
 }
 ```
 
+### message.deleted
+
+```json
+{
+  "type": "message_deleted",
+  "id": "<msg_uuid>",
+  "agent_id": "<agent_uuid>",
+  "reason": "user_deleted"
+}
+```
+
+Emitted when an unprocessed inbox message is removed before the agent processed it. Clients use this to drop the message bubble from the inbox panel without re-polling.
+
+Known `reason` values:
+
+- `"user_deleted"` — operator hit `DELETE /agents/{id}/inbox/{msg_id}`.
+- `"cleared"` — operator hit `POST /agents/{id}/inbox/clear`; one event fires per drained row (no separate aggregate event — the response body carries the count).
+
+Treat `reason` as an open enum — future cascade paths (e.g. `schedule_deleted` / `watcher_deleted` when an integration with attached targets is removed) may add values. Cascade `callback.failed` events on the same callback (e.g. `reason: "message_deleted"`) fire alongside `message.deleted` for `callback_request`-typed messages; both shapes use `message_deleted` as the cascade-reason string but the events serve different purposes — `message.deleted` is the row-removal signal, `callback.failed` is the obligation-cancel signal.
+
 ### callback.created
 
 ```json
@@ -216,6 +257,7 @@ Emitted when a pending callback transitions to `fulfilled`. The same shape fires
 Emitted when a pending callback transitions to `failed`. Known `reason` values:
 
 - `"responder_terminated"` — the agent that owed a response was terminated (via `POST /agents/{id}/terminate` or auto-termination). The asking agent is also sent a `callback_failed` message so its next turn sees the failure inline.
+- `"responder_stopped"` — the agent that owed a response was stopped (via `POST /agents/{id}/stop` or `POST /agents/stop-all`). The agent stays alive — only this obligation is failed. The asking agent's inbox receives a cascade `callback_failed` message; user/system askers are notified via SSE only.
 - `"asker_terminated"` — the agent holding an `ask_user` question was terminated before a human answered. The question disappears from `GET /callbacks/pending`.
 - `"message_deleted"` — a user deleted a pending `callback_request` message from the inbox before it was processed.
 
@@ -278,11 +320,40 @@ Preceded by `agent.workstream_exited` for each agent in the dissolved workstream
 ```json
 {
   "type": "agent_interrupted",
-  "id": "uuid"
+  "id": "uuid",
+  "cause": "priority_message"
 }
 ```
 
-The agent's current execution was interrupted by a priority message. The interrupted message is marked as processed (partial work saved to history). The agent will process the priority message next.
+The agent's current execution was interrupted at one of the three executor check points (pre-LLM, stream-connection, per-chunk). Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
+
+- `"priority_message"` — a Priority message landed in the agent's inbox (`POST /agents/{id}/priority` or a schedule fire). The agent will process the priority message next turn.
+- `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`, or the agent was terminated mid-turn. The turn ends; next dispatch resumes only if there's still queued work.
+
+Treat as an open-ended enum — future causes may be added.
+
+### agent.stopped
+
+```json
+{
+  "type": "agent_stopped",
+  "id": "uuid",
+  "was_executing": true
+}
+```
+
+Operator stopped the agent via `POST /agents/{id}/stop` or `POST /agents/stop-all`. `was_executing` is `true` iff the agent was in `executing` status at stop time — clients use it to predict whether a follow-on `agent.interrupted { cause: "operator_stop" }` will arrive. Per-obligation cascade events (`callback.failed` / `user.callback_failed` with `reason: "responder_stopped"`) fire separately.
+
+### agents.stopped_all
+
+```json
+{
+  "type": "agents_stopped_all",
+  "stopped": 3
+}
+```
+
+Fired once after `POST /agents/stop-all` completes its fan-out. `stopped` is the number of agents the call actually stopped (excludes already-terminated rows). Per-agent `agent.stopped` events still fire individually.
 
 ### agent.stream_chunk
 

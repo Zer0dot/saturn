@@ -75,6 +75,10 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     let aid = agent_id.clone();
 
     let mut toasts = use_context::<Signal<ToastState>>();
+    // Per-row in-flight delete state. Disables the button + shows a spinner
+    // until the SSE event drains the row out (Ok path) or the API errors
+    // and we restore the clickable state (Err path).
+    let mut deleting = use_signal(|| false);
     let is_callback_req = matches!(msg.msg_type, MessageType::CallbackRequest);
     let delete_title = if is_callback_req {
         "Delete this message (will fail the asker's callback)"
@@ -100,24 +104,43 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                 div {
                     class: "flex items-center gap-2",
                     span { class: "text-gray-500", "{time_str}" }
-                    // Delete button for unprocessed messages.
-                    // Callback_request deletes cascade — the asker's callback
-                    // fails. Tooltip warns; toast surfaces server-side errors.
+                    // Delete button for unprocessed messages. Disabled +
+                    // spinning while the API call is in-flight so a frantic
+                    // double-click can't issue a second DELETE that 404s
+                    // after the first one already removed the row server-side.
                     if !msg.processed {
                         button {
-                            class: "text-gray-400 hover:text-red-500 hover:bg-gray-700 rounded px-1.5 py-0.5 leading-none transition-colors text-sm",
-                            title: "{delete_title}",
-                            "aria-label": "{delete_title}",
+                            class: "text-gray-400 hover:text-red-500 hover:bg-gray-700 rounded px-1.5 py-0.5 leading-none transition-colors text-sm disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-400",
+                            disabled: deleting(),
+                            title: if deleting() { "Deleting…" } else { delete_title },
+                            "aria-label": if deleting() { "Deleting…" } else { delete_title },
                             onclick: move |_| {
+                                if deleting() {
+                                    return;
+                                }
+                                deleting.set(true);
                                 let id = msg_id.clone();
                                 let agent = aid.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Err(e) = api::delete_message(&agent, &id).await {
+                                        // Restore clickable state so the user
+                                        // can retry. Success path: SSE
+                                        // `message.deleted` arrives → drain
+                                        // removes the whole row → this signal
+                                        // is dropped with the component.
+                                        deleting.set(false);
                                         report_api_error(&mut toasts, "Delete message", e);
                                     }
                                 });
                             },
-                            "✕"
+                            // animate-spin needs a block-level child to rotate
+                            // around its center. Inline-block on a span keeps
+                            // the glyph compact.
+                            if deleting() {
+                                span { class: "inline-block animate-spin", "⟳" }
+                            } else {
+                                "✕"
+                            }
                         }
                     }
                 }

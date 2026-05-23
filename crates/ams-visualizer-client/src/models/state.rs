@@ -361,6 +361,7 @@ pub struct StreamingState {
 pub struct InboxStreamState {
     pub new_messages: HashMap<String, Vec<InboxMessage>>,
     pub processed_ids: HashMap<String, Vec<String>>,
+    pub removed_ids: HashMap<String, Vec<String>>,
     pub invalidations: HashMap<String, u64>,
 }
 
@@ -383,6 +384,15 @@ impl InboxStreamState {
         }
     }
 
+    pub fn push_removed(&mut self, agent_id: String, id: String) {
+        let bucket = self.removed_ids.entry(agent_id).or_default();
+        bucket.push(id);
+        if bucket.len() > INBOX_BUFFER_HIGH {
+            let excess = bucket.len() - INBOX_BUFFER_LOW;
+            bucket.drain(..excess);
+        }
+    }
+
     pub fn take_new(&mut self, agent_id: &str) -> Vec<InboxMessage> {
         self.new_messages
             .get_mut(agent_id)
@@ -392,6 +402,13 @@ impl InboxStreamState {
 
     pub fn take_processed(&mut self, agent_id: &str) -> Vec<String> {
         self.processed_ids
+            .get_mut(agent_id)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn take_removed(&mut self, agent_id: &str) -> Vec<String> {
+        self.removed_ids
             .get_mut(agent_id)
             .map(std::mem::take)
             .unwrap_or_default()
