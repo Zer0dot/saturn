@@ -273,6 +273,18 @@ pub struct ConnectionState {
     pub reconnecting: bool,
 }
 
+/// AMS dispatcher pause state. Sourced from `GET /dispatcher/status` on SSE
+/// connect and reconciled live by `dispatcher.paused` / `dispatcher.resumed`
+/// events. Pause is in-memory-only AMS-side, so we re-fetch on every SSE
+/// reconnect — paused state can flip during our disconnect window.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DispatcherState {
+    pub paused: bool,
+    /// Unix seconds. `None` when not paused. Used by the paused banner to
+    /// render a live "paused 4m 12s ago" counter.
+    pub paused_since: Option<u64>,
+}
+
 
 #[derive(Debug, Clone, PartialEq)]
 #[derive(Default)]

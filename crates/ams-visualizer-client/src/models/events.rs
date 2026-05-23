@@ -268,4 +268,18 @@ pub enum SseEvent {
         // visualizer only needs agent_id to drive the invalidation. Add
         // explicit fields if v2 needs to render fire toasts.
     },
+
+    /// Operator froze the dispatcher via `POST /dispatcher/pause`. Fires only
+    /// on actual state flip — repeated pause calls don't re-emit. `paused_since`
+    /// drives the live "paused 4m 12s" counter in the banner.
+    #[serde(rename = "dispatcher_paused")]
+    DispatcherPaused {
+        paused_since: u64,
+    },
+
+    /// Operator unfroze the dispatcher via `POST /dispatcher/resume`. Fires
+    /// only on actual state flip. Schedules that became due during the pause
+    /// fire in a single sweep on the next tick (no double-fires).
+    #[serde(rename = "dispatcher_resumed")]
+    DispatcherResumed,
 }

@@ -18,6 +18,7 @@ pub struct SseSignals {
     pub positions: Signal<NodePositions>,
     pub sim: Signal<SimState>,
     pub conn: Signal<ConnectionState>,
+    pub dispatcher: Signal<DispatcherState>,
     pub workstreams: Signal<WorkstreamState>,
     pub ui: Signal<UiState>,
     pub particles: Signal<ParticleState>,
@@ -73,6 +74,8 @@ const EVENT_NAMES: &[&str] = &[
     "integration.deleted",
     "integration.test_failed",
     "trigger.fired",
+    "dispatcher.paused",
+    "dispatcher.resumed",
 ];
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -92,11 +95,25 @@ pub fn connect_sse(ctx: SseSignals) {
 
     let es_rc = Rc::new(es);
 
+    let mut dispatcher_bootstrap = ctx.dispatcher;
     let on_open = Closure::<dyn FnMut()>::new(move || {
         let mut c = conn.write();
         c.sse_connected = true;
         c.reconnect_attempts = 0;
         c.reconnecting = false;
+        drop(c);
+        // Dispatcher pause is in-memory only AMS-side, so the state can flip
+        // during our disconnect window. Re-fetch on every (re)connect so the
+        // banner reflects truth instead of relying on whatever the last
+        // observed SSE event said.
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(status) = crate::net::api::fetch_dispatcher_status().await {
+                if let Ok(mut d) = dispatcher_bootstrap.try_write() {
+                    d.paused = status.paused;
+                    d.paused_since = status.paused_since;
+                }
+            }
+        });
     });
     es_rc.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     on_open.forget();
@@ -327,6 +344,8 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             handle_integration_test_failed(ctx, reason)
         }
         SseEvent::TriggerFired { agent_id, .. } => handle_trigger_fired(ctx, agent_id),
+        SseEvent::DispatcherPaused { paused_since } => handle_dispatcher_paused(ctx, paused_since),
+        SseEvent::DispatcherResumed => handle_dispatcher_resumed(ctx),
     }
 }
 
@@ -946,6 +965,20 @@ fn handle_integration_test_failed(ctx: SseSignals, reason: String) {
     toasts
         .write()
         .push(ToastKind::Error, format!("Integration test failed: {reason}"));
+}
+
+fn handle_dispatcher_paused(ctx: SseSignals, paused_since: u64) {
+    let SseSignals { mut dispatcher, .. } = ctx;
+    let mut d = dispatcher.write();
+    d.paused = true;
+    d.paused_since = Some(paused_since);
+}
+
+fn handle_dispatcher_resumed(ctx: SseSignals) {
+    let SseSignals { mut dispatcher, .. } = ctx;
+    let mut d = dispatcher.write();
+    d.paused = false;
+    d.paused_since = None;
 }
 
 /// Resolve a user_id into a toast-friendly actor string: "You" when it matches

@@ -1,9 +1,10 @@
 use dioxus::prelude::*;
 
 use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::use_tick;
 use crate::models::{
-    AgentStatus, AskUserState, CurrentUserState, GithubAuthState, GraphState, ToastKind,
-    ToastState, UiState, WorkstreamState,
+    AgentStatus, AskUserState, CurrentUserState, DispatcherState, GithubAuthState, GraphState,
+    ToastKind, ToastState, UiState, WorkstreamState,
 };
 use crate::net::api;
 use super::settings_modal::{GithubLogo, SettingsModal};
@@ -19,10 +20,15 @@ pub fn Toolbar() -> Element {
 
     let ask_user = use_context::<Signal<AskUserState>>();
     let github_auth = use_context::<Signal<GithubAuthState>>();
+    let mut dispatcher = use_context::<Signal<DispatcherState>>();
 
     let mut show_settings = use_signal(|| false);
     let mut show_stop_all = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
+    // In-flight gate for the dispatcher pause/resume POST. Local to the
+    // toolbar; the spinner replaces the icon while the call is mid-flight.
+    let mut dispatcher_busy = use_signal(|| false);
+    let paused = dispatcher.read().paused;
 
     // Single read of `graph` so the component subscribes once and we don't
     // risk a transient .write() racing with the other reads as the file
@@ -106,6 +112,86 @@ pub fn Toolbar() -> Element {
                         fill: "currentColor",
                         path {
                             d: "M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z",
+                        }
+                    }
+                }
+                // Dispatcher pause / resume — frictionless single click (no
+                // confirm). Pause is reversible and the banner makes the state
+                // obvious. Optimistic local state update on POST response so
+                // the UI doesn't wait for the SSE round-trip; the matching
+                // `dispatcher.paused` / `.resumed` event arrives shortly after
+                // and just re-asserts the same state (idempotent writes).
+                button {
+                    class: if paused {
+                        "text-amber-400 hover:text-amber-300 p-1 rounded transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                    } else {
+                        "text-gray-400 hover:text-white p-1 rounded transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                    },
+                    title: if dispatcher_busy() {
+                        if paused { "Resuming…".to_string() } else { "Pausing…".to_string() }
+                    } else if paused {
+                        "Resume dispatcher".to_string()
+                    } else {
+                        "Pause dispatcher (freezes new dispatch ticks, currently-running turns finish)".to_string()
+                    },
+                    disabled: dispatcher_busy(),
+                    onclick: move |_| {
+                        if dispatcher_busy() { return; }
+                        dispatcher_busy.set(true);
+                        let was_paused = dispatcher.read().paused;
+                        wasm_bindgen_futures::spawn_local(async move {
+                            if was_paused {
+                                let result = api::resume_dispatcher().await;
+                                // `try_write` in case the toolbar unmounted
+                                // mid-call (extremely unlikely — toolbar is
+                                // mounted for the app's lifetime once logged
+                                // in — but mirrors the Stop pattern).
+                                if let Ok(mut b) = dispatcher_busy.try_write() {
+                                    *b = false;
+                                }
+                                match result {
+                                    Ok(()) => {
+                                        if let Ok(mut d) = dispatcher.try_write() {
+                                            d.paused = false;
+                                            d.paused_since = None;
+                                        }
+                                    }
+                                    Err(e) => report_api_error(&mut toasts, "Resume dispatcher", e),
+                                }
+                            } else {
+                                let result = api::pause_dispatcher().await;
+                                if let Ok(mut b) = dispatcher_busy.try_write() {
+                                    *b = false;
+                                }
+                                match result {
+                                    Ok(status) => {
+                                        if let Ok(mut d) = dispatcher.try_write() {
+                                            d.paused = status.paused;
+                                            d.paused_since = status.paused_since;
+                                        }
+                                    }
+                                    Err(e) => report_api_error(&mut toasts, "Pause dispatcher", e),
+                                }
+                            }
+                        });
+                    },
+                    if dispatcher_busy() {
+                        span { class: "inline-block animate-spin text-sm leading-none", "⟳" }
+                    } else if paused {
+                        // Play / resume triangle.
+                        svg {
+                            class: "w-4 h-4",
+                            view_box: "0 0 20 20",
+                            fill: "currentColor",
+                            path { d: "M5 4l11 6-11 6V4z" }
+                        }
+                    } else {
+                        // Pause — two vertical bars.
+                        svg {
+                            class: "w-4 h-4",
+                            view_box: "0 0 20 20",
+                            fill: "currentColor",
+                            path { d: "M6 4h3v12H6zM11 4h3v12h-3z" }
                         }
                     }
                 }
@@ -231,6 +317,12 @@ pub fn Toolbar() -> Element {
                 }
             }
         }
+        // Amber sticky strip directly below the toolbar when the dispatcher
+        // is paused. Lives here (and not in App's chrome stack) so it stacks
+        // naturally between toolbar and canvas without absolute positioning.
+        if paused {
+            PausedBanner {}
+        }
         if show_settings() {
             SettingsModal {
                 on_close: move |_| show_settings.set(false),
@@ -343,6 +435,86 @@ fn StopAllModal(
                             "Stop all"
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Live "Dispatcher paused {elapsed}" strip rendered under the toolbar while
+/// the dispatcher is frozen. Inline Resume button so the operator doesn't have
+/// to hunt the toolbar icon. `use_tick(1_000)` only mounts while the banner is
+/// visible — the timer goes away as soon as resume succeeds.
+#[component]
+fn PausedBanner() -> Element {
+    let mut dispatcher = use_context::<Signal<DispatcherState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut busy = use_signal(|| false);
+    let _tick = use_tick(1_000);
+
+    let paused_since = dispatcher.read().paused_since;
+    let elapsed = paused_since.map(|since| {
+        let now = (js_sys::Date::now() / 1000.0) as i64;
+        // Clamp negative deltas (clock skew / future timestamps) to 0 rather
+        // than rendering "-3s" — the banner is supposed to feel calm.
+        (now - since as i64).max(0) as u64
+    });
+    let elapsed_label = match elapsed {
+        Some(secs) if secs < 60 => format!("{secs}s ago"),
+        Some(secs) if secs < 3600 => format!("{}m {}s ago", secs / 60, secs % 60),
+        Some(secs) if secs < 86400 => format!("{}h {}m ago", secs / 3600, (secs % 3600) / 60),
+        Some(secs) => format!("{}d ago", secs / 86400),
+        None => "just now".to_string(),
+    };
+
+    rsx! {
+        div {
+            class: "flex items-center justify-between gap-3 px-4 py-1.5 bg-amber-950/60 border-b border-amber-700/50 text-amber-200 text-xs",
+            div {
+                class: "flex items-center gap-2 min-w-0",
+                // Pause glyph echoes the toolbar icon so the state link is obvious.
+                svg {
+                    class: "w-3.5 h-3.5 shrink-0",
+                    view_box: "0 0 20 20",
+                    fill: "currentColor",
+                    path { d: "M6 4h3v12H6zM11 4h3v12h-3z" }
+                }
+                span {
+                    class: "font-medium",
+                    "Dispatcher paused {elapsed_label}"
+                }
+                span {
+                    class: "text-amber-300/70 truncate",
+                    "— agents won't pick up new work, schedules + watchers + auto-terminate are frozen"
+                }
+            }
+            button {
+                class: "shrink-0 text-xs px-2 py-0.5 bg-amber-800 hover:bg-amber-700 text-white rounded transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
+                disabled: busy(),
+                onclick: move |_| {
+                    if busy() { return; }
+                    busy.set(true);
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let result = api::resume_dispatcher().await;
+                        if let Ok(mut b) = busy.try_write() {
+                            *b = false;
+                        }
+                        match result {
+                            Ok(()) => {
+                                if let Ok(mut d) = dispatcher.try_write() {
+                                    d.paused = false;
+                                    d.paused_since = None;
+                                }
+                            }
+                            Err(e) => report_api_error(&mut toasts, "Resume dispatcher", e),
+                        }
+                    });
+                },
+                if busy() {
+                    span { class: "inline-block animate-spin mr-1", "⟳" }
+                    "Resuming…"
+                } else {
+                    "Resume"
                 }
             }
         }
