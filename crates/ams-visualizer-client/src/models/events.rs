@@ -114,6 +114,16 @@ pub enum SseEvent {
         status: String,
     },
 
+    /// Fires alongside `agent.status_changed { status: "errored" }` when the
+    /// dispatcher catches a genai error (rate limit / 5xx / auth / schema-
+    /// reject). Carries the raw error text for an inline banner. Agent stays
+    /// halted until `POST /agents/{id}/retry`.
+    #[serde(rename = "agent_errored")]
+    AgentErrored {
+        id: String,
+        error_message: String,
+    },
+
     #[serde(rename = "workstream_dissolved")]
     WorkstreamDissolved {
         workstream: String,

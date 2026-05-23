@@ -358,7 +358,7 @@ Halts the agent's current activity without terminating it. Fails the agent's pen
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; user-asker callbacks additionally emit `user.callback_failed`. If the agent was executing, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk). Does **not** transition status — the executor's post-turn cleanup flips Executing→Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
+**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; user-asker callbacks additionally emit `user.callback_failed`. If the agent was executing, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk / during tool execution). Does **not** transition status — the executor's post-turn cleanup flips Executing→Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
 
 ---
 

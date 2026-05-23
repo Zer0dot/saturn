@@ -325,7 +325,7 @@ Preceded by `agent.workstream_exited` for each agent in the dissolved workstream
 }
 ```
 
-The agent's current execution was interrupted at one of the three executor check points (pre-LLM, stream-connection, per-chunk). Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
+The agent's current execution was interrupted at one of the four executor check points (pre-LLM, stream-connection, per-chunk, during tool execution). When interrupted mid-tool, the in-flight tool future is dropped (`kill_on_drop` kills any spawned process; `reqwest` connections close) and a synthetic `tool_result` with `{"interrupted": true, "cause": "..."}` is persisted for the in-flight call and every un-started call in the same round — keeping `tool_use ↔ tool_result` balance for the next prompt. Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
 
 - `"priority_message"` — a Priority message landed in the agent's inbox (`POST /agents/{id}/priority` or a schedule fire). The agent will process the priority message next turn.
 - `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`, or the agent was terminated mid-turn. The turn ends; next dispatch resumes only if there's still queued work.

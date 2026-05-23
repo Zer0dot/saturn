@@ -4,7 +4,10 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::models::{GraphState, InboxMessage, InboxStreamState, PresenceState, ToastState, UiState};
+use crate::helpers::errors::report_api_error;
+use crate::models::{
+    AgentStatus, GraphState, InboxMessage, InboxStreamState, PresenceState, ToastState, UiState,
+};
 use crate::net::api;
 use crate::components::card::asked::AskedQuestionsView;
 use crate::components::card::header::CardHeader;
@@ -261,12 +264,22 @@ pub fn AgentPanel(agent_id: String) -> Element {
             CardHeader {
                 title: node.title.clone(),
                 role: node.role.clone().unwrap_or_default(),
-                status: status,
+                status: status.clone(),
                 workstream: node.workstream.clone(),
                 agent_id: agent_id.clone(),
                 compacting: node.compacting,
                 interrupted: node.interrupted,
                 is_ephemeral: node.is_ephemeral(),
+            }
+
+            // Errored banner — sits at panel level (not per-tab) so the error
+            // context is visible regardless of which tab the user is on.
+            // Cleared by `handle_status_changed` when AMS atomically clears
+            // `error_message` on transition out of errored.
+            if matches!(status, AgentStatus::Errored) {
+                if let Some(msg) = node.error_message.clone() {
+                    ErroredBanner { agent_id: agent_id.clone(), error_message: msg }
+                }
             }
 
             // Tab bar. `disabled` is set per-tab — Config is always enabled,
@@ -326,6 +339,55 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 MessageInput { agent_id: agent_id.clone() }
             }
             } // close panel content div
+        }
+    }
+}
+
+/// Red banner shown above the tab bar when an agent is halted on an LLM
+/// error. Retry button posts `/agents/{id}/retry`; success path doesn't
+/// mutate local state — the resulting `agent.status_changed{idle}` SSE
+/// event clears the banner via the existing handler.
+#[component]
+fn ErroredBanner(agent_id: String, error_message: String) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut retrying = use_signal(|| false);
+    let aid = agent_id.clone();
+
+    rsx! {
+        div {
+            class: "bg-red-950/50 border-y border-red-700 px-3 py-2 flex items-start gap-2",
+            div {
+                class: "flex-1 min-w-0",
+                div { class: "text-[10px] font-medium text-red-300 uppercase tracking-wide mb-0.5", "LLM error — agent halted" }
+                div {
+                    class: "text-xs text-red-100 font-mono break-words whitespace-pre-wrap",
+                    "{error_message}"
+                }
+            }
+            button {
+                class: "shrink-0 text-xs px-2 py-1 bg-red-700 hover:bg-red-600 text-white rounded font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
+                disabled: retrying(),
+                title: if retrying() { "Retrying…" } else { "Retry — re-runs the queued message against the LLM" },
+                onclick: move |_| {
+                    if retrying() { return; }
+                    retrying.set(true);
+                    let id = aid.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Err(e) = api::retry_agent(&id).await {
+                            // Restore clickable state so user can retry. Success
+                            // path: SSE `agent.status_changed{idle}` arrives →
+                            // banner unmounts → this signal is dropped.
+                            retrying.set(false);
+                            report_api_error(&mut toasts, "Retry agent", e);
+                        }
+                    });
+                },
+                if retrying() {
+                    span { class: "inline-block animate-spin", "⟳" }
+                } else {
+                    "Retry"
+                }
+            }
         }
     }
 }

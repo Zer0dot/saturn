@@ -105,6 +105,7 @@ pub fn CardHeader(
                                                 let mut g = graph.write();
                                                 if let Some(node) = g.nodes.get_mut(&id) {
                                                     node.status = AgentStatus::Terminated;
+                                                    node.error_message = None;
                                                 }
                                                 drop(g);
                                                 let mut ui_w = ui.write();

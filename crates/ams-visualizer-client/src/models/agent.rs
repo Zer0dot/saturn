@@ -7,6 +7,7 @@ pub enum AgentStatus {
     #[default]
     Idle,
     Executing,
+    Errored,
     Terminated,
 }
 
@@ -15,6 +16,7 @@ impl AgentStatus {
         match self {
             Self::Idle => "idle",
             Self::Executing => "executing",
+            Self::Errored => "errored",
             Self::Terminated => "terminated",
         }
     }
@@ -45,6 +47,12 @@ pub struct AgentNode {
     pub inbox_count: u32,
     pub compacting: bool,
     pub interrupted: bool,
+
+    /// Populated when `status == Errored`. Raw `Display` rendering of the
+    /// genai error AMS surfaced. Cleared atomically by AMS when status
+    /// transitions out of errored (via `/retry`); mirrored client-side in
+    /// `handle_status_changed`.
+    pub error_message: Option<String>,
 }
 
 impl AgentNode {
@@ -68,6 +76,7 @@ impl AgentNode {
             inbox_count: 0,
             compacting: false,
             interrupted: false,
+            error_message: None,
         }
     }
 

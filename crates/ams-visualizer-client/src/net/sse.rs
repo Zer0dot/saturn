@@ -52,6 +52,7 @@ const EVENT_NAMES: &[&str] = &[
     "user.callback_fulfilled",
     "user.callback_failed",
     "agent.status_changed",
+    "agent.errored",
     "agent.history_updated",
     "workstream.dissolved",
     "agent.compaction_started",
@@ -186,6 +187,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::AgentStatusChanged { id, status } => {
             handle_status_changed(ctx, id, status)
+        }
+        SseEvent::AgentErrored { id, error_message } => {
+            handle_agent_errored(ctx, id, error_message)
         }
         SseEvent::WorkstreamDissolved { workstream } => {
             handle_workstream_dissolved(ctx, workstream)
@@ -771,6 +775,7 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
     let new_status = match status.as_str() {
         "executing" => AgentStatus::Executing,
         "idle" => AgentStatus::Idle,
+        "errored" => AgentStatus::Errored,
         _ => AgentStatus::Idle,
     };
     let mut g = graph.write();
@@ -780,7 +785,24 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
         if new_status == AgentStatus::Executing {
             node.interrupted = false;
         }
+        // Mirror AMS's atomic clear: leaving errored (typically via /retry
+        // → status_changed{idle}) drops the banner alongside the status flip.
+        if new_status != AgentStatus::Errored {
+            node.error_message = None;
+        }
         node.status = new_status;
+    }
+}
+
+fn handle_agent_errored(ctx: SseSignals, id: String, error_message: String) {
+    let SseSignals { mut graph, .. } = ctx;
+    let mut g = graph.write();
+    if let Some(node) = g.nodes.get_mut(&id) {
+        // Both fields set here — the paired `agent.status_changed{errored}`
+        // event is idempotent on status. Setting both keeps us correct under
+        // either arrival order.
+        node.status = AgentStatus::Errored;
+        node.error_message = Some(error_message);
     }
 }
 

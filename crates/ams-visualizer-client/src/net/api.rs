@@ -136,6 +136,11 @@ pub struct GraphNodeData {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub ephemeral_parent_id: Option<String>,
+    /// Populated when `status == "errored"`. Persisted on the AMS side so
+    /// late-arriving clients see the banner without needing the live
+    /// `agent.errored` SSE event.
+    #[serde(default)]
+    pub error_message: Option<String>,
 }
 
 impl From<GraphNodeData> for AgentNode {
@@ -143,6 +148,7 @@ impl From<GraphNodeData> for AgentNode {
         let status = match data.status.as_str() {
             "idle" => AgentStatus::Idle,
             "executing" => AgentStatus::Executing,
+            "errored" => AgentStatus::Errored,
             "terminated" => AgentStatus::Terminated,
             _ => AgentStatus::Idle,
         };
@@ -159,6 +165,7 @@ impl From<GraphNodeData> for AgentNode {
             inbox_count: 0,
             compacting: false,
             interrupted: false,
+            error_message: data.error_message,
         }
     }
 }
@@ -432,6 +439,20 @@ pub async fn terminate_agent(agent_id: &str) -> Result<(), String> {
         post(&format!("{BASE_URL}/agents/{agent_id}/terminate")),
         None,
         "terminate_agent",
+        false,
+    )
+    .await
+}
+
+/// Clear an agent's `errored` state so the dispatcher re-picks it up. The
+/// queued message that originally tripped the LLM stays in the inbox and
+/// re-runs on the next tick — caller is responsible for deleting that message
+/// first if the message itself is the problem.
+pub async fn retry_agent(agent_id: &str) -> Result<(), String> {
+    api_call_unit(
+        post(&format!("{BASE_URL}/agents/{agent_id}/retry")),
+        None,
+        "retry_agent",
         false,
     )
     .await
