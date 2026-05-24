@@ -8,3 +8,7 @@
 
 # viz-server runtime database
 viz-server.db
+
+.env
+.env.*
+!.env.example
