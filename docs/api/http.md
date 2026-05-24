@@ -1,4 +1,4 @@
-# AMS HTTP API Reference
+# Saturn HTTP API Reference
 
 All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schemas, enums, and error format.
 
@@ -28,7 +28,7 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 
 - `display_name` is trimmed before validation
 - Must be non-empty after trim and ≤ 64 characters
-- Display names are unique per AMS instance — repeated logins with the same name return the same `User`
+- Display names are unique per Saturn instance — repeated logins with the same name return the same `User`
 - `timezone` is **optional** — IANA zone name (e.g. `"America/New_York"`, `"Europe/Berlin"`, `"Asia/Tokyo"`). When supplied on first login, persists on the user row so agents can look it up via the `get_timezone` tool. Validated against the `chrono-tz` IANA database; bogus values return `400 invalid_timezone`. Sending it on a repeat login also updates the stored value (a logged-in user moving across zones).
   - **Visualizer integration:** read from `Intl.DateTimeFormat().resolvedOptions().timeZone` and include in the body. If the user is already logged in (cookie present), prefer `PUT /me/timezone` over re-logging.
 
@@ -78,7 +78,7 @@ Set, change, or clear the current user's IANA timezone. The `get_timezone` agent
 
 ### GET /users
 
-Returns all users that have ever logged in to this AMS instance, ordered by `created_at` ascending. Used by the visualizer to resolve sender display names in message history.
+Returns all users that have ever logged in to this Saturn instance, ordered by `created_at` ascending. Used by the visualizer to resolve sender display names in message history.
 
 **Response:** `User[]` (200)
 
@@ -88,12 +88,12 @@ Returns all users that have ever logged in to this AMS instance, ordered by `cre
 
 ## GitHub OAuth
 
-Connects a single GitHub account to this AMS canvas. All agents share the connection — their `gh` CLI calls and `git push`/`git clone` operations authenticate as the connected account.
+Connects a single GitHub account to this Saturn canvas. All agents share the connection — their `gh` CLI calls and `git push`/`git clone` operations authenticate as the connected account.
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /auth/github/start | Initiate OAuth redirect to GitHub |
-| GET | /auth/github/callback | OAuth callback (handled by AMS; do not call from client code) |
+| GET | /auth/github/callback | OAuth callback (handled by Saturn; do not call from client code) |
 | GET | /auth/github/status | Current connection state (never returns the token) |
 | POST | /auth/github/disconnect | Clear the connection |
 
@@ -101,7 +101,7 @@ Connects a single GitHub account to this AMS canvas. All agents share the connec
 
 ```
 ┌─────────────┐      1. window.location = '/api/v1/auth/github/start'
-│ Visualizer  │ ─────────────────────────────────────────────────────▶ AMS
+│ Visualizer  │ ─────────────────────────────────────────────────────▶ Saturn
 └─────────────┘
                                                         2. Set state cookie
                                                         3. 303 → github.com/login/oauth/authorize?...
@@ -110,12 +110,12 @@ Connects a single GitHub account to this AMS canvas. All agents share the connec
 │ github.com │
 └────────────┘      5. 302 → {callback_url}?code=&state=
 
-                    6. AMS verifies state, exchanges code, fetches /user, saves connection
+                    6. Saturn verifies state, exchanges code, fetches /user, saves connection
                     7. 303 → {post_auth_redirect}?github_auth=success
                        (on failure: ?github_auth=error&code=<code>)
 
 ┌─────────────┐     8. Visualizer reads query params, shows toast, reloads state
-│ Visualizer  │ ◀──────────────────────────────────────────────────── AMS
+│ Visualizer  │ ◀──────────────────────────────────────────────────── Saturn
 │             │     9. GET /auth/github/status → { connected: true, ... }
 └─────────────┘     10. SSE: github.connected event fires for all canvas subscribers
 ```
@@ -124,7 +124,7 @@ The **callback** endpoint is invoked only by GitHub's redirect. The visualizer m
 
 ### GET /auth/github/start
 
-**This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's authorize page can redirect back to the callback on AMS's origin with cookies intact.
+**This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's authorize page can redirect back to the callback on Saturn's origin with cookies intact.
 
 **In the visualizer:**
 ```ts
@@ -149,7 +149,7 @@ fetch('/api/v1/auth/github/start', { credentials: 'include' });
 
 ### GET /auth/github/callback
 
-**Handled by AMS; do not call from client code.** GitHub redirects the user here after authorization.
+**Handled by Saturn; do not call from client code.** GitHub redirects the user here after authorization.
 
 Query params: `code` + `state` on success, or `error` + `error_description` on denial.
 
@@ -170,7 +170,7 @@ Query params: `code` + `state` on success, or `error` + `error_description` on d
 | `missing_code` | GitHub didn't include `code` in the redirect (malformed request) |
 | `missing_state` | GitHub didn't include `state` (malformed request) |
 | `invalid_state` | State cookie missing/expired, OR state cookie doesn't match query param (CSRF signal) |
-| `session_lost` | No session cookie, or the cookie points to a user row that no longer exists (most commonly: AMS restarted with a wiped DB while the browser kept its old cookie). The fix is to log out and back in. |
+| `session_lost` | No session cookie, or the cookie points to a user row that no longer exists (most commonly: Saturn restarted with a wiped DB while the browser kept its old cookie). The fix is to log out and back in. |
 | `oauth_exchange_failed` | GitHub's token endpoint returned non-2xx or malformed JSON |
 | `github_user_fetch_failed` | `GET /user` on GitHub returned non-2xx or malformed JSON |
 | `db_error` | Failed to save the connection row |
@@ -216,7 +216,7 @@ Returns the current connection state. Safe to poll on bootstrap; the response ne
 - `github_login`: the GitHub account's login handle (`@octocat`)
 - `github_name`: the GitHub profile's display name. May be absent if the user hasn't set one on GitHub (omitted from the JSON, not `null`).
 - `scopes`: space- or comma-separated scope string as GitHub returned it
-- `connected_by`: the AMS user who performed the OAuth flow. May be absent if the referenced user was deleted.
+- `connected_by`: the Saturn user who performed the OAuth flow. May be absent if the referenced user was deleted.
 - **Never contains** `access_token` or any credential material
 
 **Live updates:** the visualizer should also subscribe to `github.connected` and `github.disconnected` SSE events — another user on the same canvas can change the connection state at any time, and the UI needs to reflect that without a refresh.
@@ -232,7 +232,7 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 **Effect:**
 - Deletes the `github_connection` row.
 - Emits `github.disconnected` SSE event to all canvas subscribers.
-- Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured the token will complete with it — AMS does not interrupt running commands.
+- Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured the token will complete with it — Saturn does not interrupt running commands.
 
 **Response (200):**
 ```json
@@ -1044,7 +1044,7 @@ The `/agents/{id}/integrations` family is the kind-discriminated successor to th
 - **`http`**: fully live (REST + agent tool `create_http_integration`). The catalog adds `auth_kind = url_inline` (URL-path credential substitution via `{{$credential}}` placeholder) and `credential_lookup_name` (sibling-credential reuse) — see [models.md](models.md) for the config shape.
 - **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` CRUD tools). REST POST returns 422 — agent tool is the headline path.
 - **`webhook`**: live via the agent tool path (`create_inbound_webhook`). The receiver lives at `POST /webhooks/{token}` (public, un-authenticated; URL token is the capability — see below). REST POST against `/agents/{id}/integrations` for `kind=webhook` returns 422 — agent tool is the headline path.
-- **`mcp`**: live via the agent tool path (`create_mcp_integration`). AMS spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
+- **`mcp`**: live via the agent tool path (`create_mcp_integration`). Saturn spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
 - **`watcher`**: live via agent tools (`create_watcher` / `list_watchers` / `update_watcher` / `delete_watcher`, plus the catalog one-shot `install_common_integration`). Polling primitive — fires the agent only on non-empty stdout (no LLM cost while idle). `interval_seconds=0` is continuous-mode for HTTP long-polls (Telegram-style sub-3s latency). Credentials collected via per-env-var `ask_user` callbacks (`purpose='watcher_credential'`) or reused from sibling MCP integrations (`env_credentials_to_reuse`); injected into the spawn env at poll time. REST POST returns 422 — see the **Watchers** section below for the runtime surface (inbox payload framing, overflow file, auto-disable system messages, deletion semantics).
 
 | Method | Path | Description |
@@ -1169,9 +1169,9 @@ Public, un-authenticated receiver mounted **outside `/api/v1`** because external
 
 - `Authorization`
 - `Cookie`
-- `X-AMS-Webhook-*` (reserved for AMS-internal signaling)
+- `X-Saturn-Webhook-*` (reserved for Saturn-internal signaling)
 
-The receiver does not honour any inbound `X-AMS-Webhook-Secret` / `X-Hub-Signature` style header in v1 — the URL token is the only auth.
+The receiver does not honour any inbound `X-Saturn-Webhook-Secret` / `X-Hub-Signature` style header in v1 — the URL token is the only auth.
 
 **Inbox payload shape (per attached agent):**
 
@@ -1188,7 +1188,7 @@ Body:
 
 **Response:** **always `202 Accepted`** with `{"ok": true}` on the receiver path — including for unknown tokens, malformed kinds, terminated-only attached agents, etc. This is intentional: returning 404 on unknown tokens would let an attacker enumerate valid tokens via response-shape oracles. `5xx` responses indicate genuine internal failure (DB error, etc.) so the sender's built-in retry path delivers cleanly.
 
-**Delivery semantics:** **at-least-once.** Inserts to all attached agents' inboxes happen in a single DB transaction; on commit failure, the whole batch rolls back and the receiver returns 5xx, prompting the sender to retry. If your sender does not dedup, expect duplicates after retried failures. (No `X-AMS-Webhook-Delivery` idempotency header in v1.)
+**Delivery semantics:** **at-least-once.** Inserts to all attached agents' inboxes happen in a single DB transaction; on commit failure, the whole batch rolls back and the receiver returns 5xx, prompting the sender to retry. If your sender does not dedup, expect duplicates after retried failures. (No `X-Saturn-Webhook-Delivery` idempotency header in v1.)
 
 **Side effects on success:**
 
@@ -1196,7 +1196,7 @@ Body:
 - One `TriggerFired` SSE event with `kind: "webhook"` (the first delivered agent_id is named; per-recipient detail is in the `MessageSent` events).
 - `integrations.last_received_at` (in JSON config) is stamped with the current epoch second.
 
-**Operator config requirements:** the agent tool `create_inbound_webhook` requires `[api] external_base_url` (or `AMS_API__EXTERNAL_BASE_URL`) when AMS is bound to a non-loopback host. Without it, the tool returns a clear error rather than minting an unreachable URL. Loopback hosts (`127.0.0.1`, `::1`, `localhost`) derive `http://localhost:<port>` for dev.
+**Operator config requirements:** the agent tool `create_inbound_webhook` requires `[api] external_base_url` (or `AMS_API__EXTERNAL_BASE_URL`) when Saturn is bound to a non-loopback host. Without it, the tool returns a clear error rather than minting an unreachable URL. Loopback hosts (`127.0.0.1`, `::1`, `localhost`) derive `http://localhost:<port>` for dev.
 
 **Status:** 202 (everything except 4xx/5xx below), 413 (body > 64KB), 500 (DB / internal failure).
 
@@ -1204,7 +1204,7 @@ Body:
 
 ## Watchers
 
-Polling primitive that fills the gap between schedules (timer-driven, every fire = LLM dispatch) and webhooks (push from external service, needs a public URL). The agent owns a small `poll_command`; AMS owns the schedule, sandbox, output capture, and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM cost. Headline use case: chat-style triggers (Telegram `getUpdates`, Slack-without-MCP) at sub-3-second latency via `interval_seconds=0` continuous mode.
+Polling primitive that fills the gap between schedules (timer-driven, every fire = LLM dispatch) and webhooks (push from external service, needs a public URL). The agent owns a small `poll_command`; Saturn owns the schedule, sandbox, output capture, and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM cost. Headline use case: chat-style triggers (Telegram `getUpdates`, Slack-without-MCP) at sub-3-second latency via `interval_seconds=0` continuous mode.
 
 There is **no REST surface** for watchers — they're agent-tool-only. REST `POST /agents/{id}/integrations` for `kind=watcher` returns `422 use_agent_tool` mirroring schedule / webhook / mcp.
 
@@ -1242,7 +1242,7 @@ Unknown placeholders pass through verbatim. The `[trigger:watcher:<id>]` prefix 
 
 ### Auto-disable
 
-After 20 consecutive errors, AMS flips `enabled = false` and posts a `MessageType::System` inbox message:
+After 20 consecutive errors, Saturn flips `enabled = false` and posts a `MessageType::System` inbox message:
 
 ```
 [watcher-auto-disabled:<integration_id>] Watcher '<name>' was auto-disabled after 20 consecutive failures. Last error: <stderr>. Re-enable with update_watcher(integration_id="<id>", enabled=true) once you've fixed the upstream issue.
@@ -1256,14 +1256,14 @@ On each consecutive error: `next_fire_at = now + min(max(interval_seconds, 1) * 
 
 ### Tight-loop detector
 
-If `interval_seconds = 0` AND the previous run took less than 100ms, AMS sleeps 100ms before reissuing. Stops a misconfigured continuous-mode watcher (e.g., `poll_command` that fails fast locally without hitting the network) from spawning subprocesses at >50Hz when the upstream rate-limit isn't reached.
+If `interval_seconds = 0` AND the previous run took less than 100ms, Saturn sleeps 100ms before reissuing. Stops a misconfigured continuous-mode watcher (e.g., `poll_command` that fails fast locally without hitting the network) from spawning subprocesses at >50Hz when the upstream rate-limit isn't reached.
 
 ### Credential model
 
 Two paths, can be combined:
 
-- **`env_credentials_to_collect: [{name, prompt, where_to_get?}]`** — AMS opens one `ask_user` callback per entry (`purpose='watcher_credential'`), encrypts the answer at rest under `watcher:<integration_id>:<env_var>`, and stores in the `credentials` table.
-- **`env_credentials_to_reuse: [{name, from_integration_id, from_env_var}]`** — reference a credential already collected on an attached MCP integration (currently MCP-only; HTTP integrations bind credentials differently). AMS validates the reference at create time (source must be attached, kind must be `mcp`, credential must exist).
+- **`env_credentials_to_collect: [{name, prompt, where_to_get?}]`** — Saturn opens one `ask_user` callback per entry (`purpose='watcher_credential'`), encrypts the answer at rest under `watcher:<integration_id>:<env_var>`, and stores in the `credentials` table.
+- **`env_credentials_to_reuse: [{name, from_integration_id, from_env_var}]`** — reference a credential already collected on an attached MCP integration (currently MCP-only; HTTP integrations bind credentials differently). Saturn validates the reference at create time (source must be attached, kind must be `mcp`, credential must exist).
 
 At poll time, every `credential_refs` entry is decrypted and injected via the spawn env. Plaintext lives only on the spawn task's stack — agent never sees it. The OS-level env-scrub (`apply_safe_env`) is applied before injection: AMS_* secrets and provider keys never cross the boundary.
 

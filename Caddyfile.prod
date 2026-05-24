@@ -8,7 +8,7 @@
 		reverse_proxy localhost:3100
 	}
 	handle {
-		root * target/dx/ams-visualizer-client/release/web/public
+		root * target/dx/saturn-app-client/release/web/public
 		try_files {path} /index.html
 		file_server {
 			precompressed gzip br

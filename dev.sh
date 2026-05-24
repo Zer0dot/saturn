@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Start the Dioxus client dev server, viz-server, and Caddy reverse proxy.
-# AMS must already be running at localhost:3000 with the same AMS_SESSION__SECRET.
+# Saturn must already be running at localhost:3000 with the same AMS_SESSION__SECRET.
 #
 # Usage:
-#   export AMS_SESSION__SECRET="your-secret-here"   # must match AMS
+#   export AMS_SESSION__SECRET="your-secret-here"   # must match Saturn
 #   ./dev.sh
 #
 # For remote access (e.g. sharing a demo), run ngrok in a separate terminal:
@@ -13,7 +13,7 @@ set -euo pipefail
 
 if [ -z "${AMS_SESSION__SECRET:-}" ]; then
   echo "ERROR: AMS_SESSION__SECRET is not set."
-  echo "Export it with the same value AMS uses, then re-run."
+  echo "Export it with the same value Saturn uses, then re-run."
   exit 1
 fi
 
@@ -26,11 +26,11 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Starting viz-server on :3100..."
-cargo run -p ams-visualizer-server &
+cargo run -p saturn-app-server &
 VIZ_PID=$!
 
 echo "Starting dx serve on :8080..."
-(cd crates/ams-visualizer-client && dx serve --platform web) &
+(cd crates/saturn-app-client && dx serve --platform web) &
 DX_PID=$!
 
 echo "Starting Caddy reverse proxy on :9000..."
@@ -38,7 +38,7 @@ caddy run --config Caddyfile --adapter caddyfile 2>&1 | sed 's/^/[caddy] /' &
 CADDY_PID=$!
 
 echo ""
-echo "  AMS:        http://localhost:3000  (must be running separately)"
+echo "  Saturn:        http://localhost:3000  (must be running separately)"
 echo "  Visualizer: http://localhost:9000  (via Caddy proxy)"
 echo "  Direct:     http://localhost:8080  (dx serve, no proxy)"
 echo "  viz-server: http://localhost:3100"

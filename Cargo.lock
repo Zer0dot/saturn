@@ -12,78 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ams-visualizer-auth"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "hmac 0.12.1",
- "sha2 0.10.9",
- "subtle",
-]
-
-[[package]]
-name = "ams-visualizer-client"
-version = "0.1.0"
-dependencies = [
- "dioxus",
- "gloo-net",
- "gloo-timers",
- "js-sys",
- "pulldown-cmark",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "ams-visualizer-edge"
-version = "0.1.0"
-dependencies = [
- "ams-visualizer-auth",
- "axum",
- "axum-reverse-proxy",
- "base64 0.22.1",
- "deadpool-postgres",
- "futures",
- "moka",
- "openidconnect",
- "rand 0.8.6",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-postgres",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "ams-visualizer-server"
-version = "0.1.0"
-dependencies = [
- "ams-visualizer-auth",
- "axum",
- "futures",
- "parking_lot",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3536,6 +3464,78 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saturn-app-auth"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "sha2 0.10.9",
+ "subtle",
+]
+
+[[package]]
+name = "saturn-app-client"
+version = "0.1.0"
+dependencies = [
+ "dioxus",
+ "gloo-net",
+ "gloo-timers",
+ "js-sys",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "saturn-app-edge"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "axum-reverse-proxy",
+ "base64 0.22.1",
+ "deadpool-postgres",
+ "futures",
+ "moka",
+ "openidconnect",
+ "rand 0.8.6",
+ "reqwest",
+ "rustls",
+ "saturn-app-auth",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "saturn-app-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "parking_lot",
+ "rusqlite",
+ "saturn-app-auth",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
