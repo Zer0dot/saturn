@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::format_file_size;
-use crate::models::{PendingSendsState, ToastState};
+use crate::models::{AgentStatus, GraphState, PendingSendsState, ToastKind, ToastState, UiState};
 use crate::net::{api, ws};
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
@@ -489,6 +489,8 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
+    let graph = use_context::<Signal<GraphState>>();
+    let mut ui = use_context::<Signal<UiState>>();
 
     let mut do_send = move || {
         if !can_send {
@@ -602,6 +604,58 @@ pub fn MessageInput(agent_id: String) -> Element {
                         }
                     },
                     onkeydown: move |evt| {
+                        // Esc behavior depends on agent status:
+                        //   Executing → Stop the agent (keyboard shortcut for
+                        //               the header Stop button). Panel stays
+                        //               open so the user can keep the agent in
+                        //               view.
+                        //   Otherwise → close the agent panel (and N sidebar)
+                        //               via the same chain as the window-level
+                        //               Esc handler (main.rs:221–236). The
+                        //               window handler skips when a textarea is
+                        //               focused, so we have to do it here.
+                        if evt.key() == Key::Escape {
+                            let executing = graph
+                                .read()
+                                .nodes
+                                .get(&*aid.read())
+                                .map(|n| matches!(n.status, AgentStatus::Executing))
+                                .unwrap_or(false);
+                            evt.prevent_default();
+                            if executing {
+                                let id = aid.read().clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    match api::stop_agent(&id).await {
+                                        Ok(resp) => {
+                                            let msg = if resp.was_executing {
+                                                "Stopped"
+                                            } else {
+                                                "Already idle"
+                                            };
+                                            toasts.write().push(ToastKind::Info, msg);
+                                        }
+                                        Err(e) => {
+                                            crate::helpers::errors::report_api_error(
+                                                &mut toasts,
+                                                "Stop agent",
+                                                e,
+                                            );
+                                        }
+                                    }
+                                });
+                            } else {
+                                let mut ui_w = ui.write();
+                                if ui_w.agent_launcher_open {
+                                    ui_w.agent_launcher_open = false;
+                                } else if ui_w.creating_node.is_some() {
+                                    ui_w.creating_node = None;
+                                } else if ui_w.agent_panel_open || ui_w.sidebar_open {
+                                    ui_w.agent_panel_open = false;
+                                    ui_w.sidebar_open = false;
+                                }
+                            }
+                            return;
+                        }
                         if evt.key() == Key::Enter && !evt.modifiers().shift() {
                             evt.prevent_default();
                             do_send();

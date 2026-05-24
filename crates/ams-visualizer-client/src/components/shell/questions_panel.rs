@@ -265,6 +265,24 @@ fn QuestionCard(
         }
     };
 
+    // Enter sends, Shift+Enter inserts a newline — matches the AskComposer +
+    // MessageInput convention so muscle memory carries across the three
+    // textareas. Empty / in-flight guards mirror the Send button's gate.
+    let on_keydown = {
+        let mut send = send_answer.clone();
+        move |evt: KeyboardEvent| {
+            if evt.key() != Key::Enter || evt.modifiers().shift() {
+                return;
+            }
+            evt.prevent_default();
+            let text = reply_text.read().clone();
+            if text.trim().is_empty() || sending() {
+                return;
+            }
+            send(text);
+        }
+    };
+
     let target_name = target_user.as_ref().and_then(|tid| {
         users.read().users.get(tid).map(|u| u.display_name.clone())
     });
@@ -333,10 +351,11 @@ fn QuestionCard(
                     textarea {
                         class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-amber",
                         rows: "2",
-                        placeholder: "Type a reply…",
+                        placeholder: "Type a reply… (Enter to send, Shift+Enter for newline)",
                         value: "{reply_text}",
                         disabled: sending(),
                         oninput: move |evt| reply_text.set(evt.value()),
+                        onkeydown: on_keydown,
                     }
                     button {
                         class: "self-end px-3 py-1 rounded text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
