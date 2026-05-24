@@ -61,7 +61,7 @@ struct UiSettings {
     typewriter_drain_multiplier: Option<f64>,
 }
 
-const FAVICON: Asset = asset!("/assets/favicon.ico");
+const FAVICON: Asset = asset!("/assets/favicon.svg");
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 const TAILWIND_CSS: Asset = asset!("/assets/tailwind.css");
 
@@ -523,7 +523,7 @@ fn App() -> Element {
     let logged_in = current_user.read().user.is_some();
 
     rsx! {
-        document::Link { rel: "icon", href: FAVICON }
+        document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: MAIN_CSS }
         document::Stylesheet { href: TAILWIND_CSS }
         // LoginScreen is always rendered (per CLAUDE.md "always-render + display
