@@ -748,7 +748,7 @@ struct ApiErrorBody {
 }
 
 /// `POST /login {display_name, timezone?}` — creates or fetches the user,
-/// sets the `ams_session` cookie. The browser handles cookie storage
+/// sets the `saturn_session` cookie. The browser handles cookie storage
 /// automatically. `timezone` is the browser's IANA zone name; if `None`,
 /// the field is omitted from the body (server keeps any previously-stored
 /// value rather than clearing it).

@@ -1,7 +1,7 @@
 //! WebSocket client for viz-server multiplayer presence.
 //!
 //! Connects to `ws://<host>:3100/ws`, sends cursor/focus updates, receives
-//! remote users' presence data. The browser sends the `ams_session` cookie
+//! remote users' presence data. The browser sends the `saturn_session` cookie
 //! automatically (same-origin).
 
 use dioxus::prelude::*;

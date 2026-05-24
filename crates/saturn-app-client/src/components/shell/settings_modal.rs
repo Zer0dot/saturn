@@ -151,7 +151,7 @@ fn GithubSection() -> Element {
                         p {
                             class: "text-[10px] text-gray-600",
                             "Ask the operator to set "
-                            code { class: "text-gray-500", "AMS_GITHUB__CLIENT_ID" }
+                            code { class: "text-gray-500", "SATURN_GITHUB__CLIENT_ID" }
                             " and related env vars."
                         }
                     },

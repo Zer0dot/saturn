@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use saturn_app_auth::{extract_session_cookie, SessionSecret};
+use saturn_app_auth::{extract_session_cookie, SessionSecret, COOKIE_NAME};
 use crate::db::{self, Db};
 use crate::protocol::{ClientMessage, ConnectedUser, ServerMessage};
 
@@ -37,7 +37,7 @@ pub async fn ws_handler(
     let cookie_value = match extract_session_cookie(&headers) {
         Some(v) => v,
         None => {
-            tracing::warn!("WS upgrade rejected: no ams_session cookie");
+            tracing::warn!("WS upgrade rejected: no {COOKIE_NAME} cookie");
             return StatusCode::UNAUTHORIZED.into_response();
         }
     };

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Start the Dioxus client dev server, viz-server, and Caddy reverse proxy.
-# Saturn must already be running at localhost:3000 with the same AMS_SESSION__SECRET.
+# Saturn must already be running at localhost:3000 with the same SATURN_SESSION__SECRET.
 #
 # Usage:
-#   export AMS_SESSION__SECRET="your-secret-here"   # must match Saturn
+#   export SATURN_SESSION__SECRET="your-secret-here"   # must match Saturn
 #   ./dev.sh
 #
 # For remote access (e.g. sharing a demo), run ngrok in a separate terminal:
@@ -11,8 +11,8 @@
 
 set -euo pipefail
 
-if [ -z "${AMS_SESSION__SECRET:-}" ]; then
-  echo "ERROR: AMS_SESSION__SECRET is not set."
+if [ -z "${SATURN_SESSION__SECRET:-}" ]; then
+  echo "ERROR: SATURN_SESSION__SECRET is not set."
   echo "Export it with the same value Saturn uses, then re-run."
   exit 1
 fi
