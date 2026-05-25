@@ -610,9 +610,7 @@ fn TierModelsSection() -> Element {
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_tier_models(pf_cheap, pf_normal, pf_powerful).await {
                 Ok(()) => {
-                    // Optimistic write — SSE `settings.tier_models_updated`
-                    // will re-assert idempotently. Without this the UI feels
-                    // dead until the next browser refresh.
+                    // Optimistic write for instant UI response.
                     {
                         let mut st = tier_models.write();
                         if let Some(v) = pf_cheap {
@@ -628,6 +626,13 @@ fn TierModelsSection() -> Element {
                     toasts
                         .write()
                         .push(ToastKind::Success, "Tier defaults set".to_string());
+                    // Belt-and-suspenders: refetch the canonical state to
+                    // catch any divergence (Saturn-side persistence quirks,
+                    // SSE events arriving with stale payloads, race with
+                    // bootstrap fetch). Truth wins over optimistic preview.
+                    if let Ok(fresh) = api::fetch_tier_models().await {
+                        tier_models.write().tiers = fresh;
+                    }
                 }
                 Err(e) => report_api_error(&mut toasts, "Set tier models", e),
             }
@@ -728,8 +733,12 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
             };
             match res {
                 Ok(()) => {
-                    // Optimistic local write — SSE re-assert is idempotent.
+                    // Optimistic write for instant feedback.
                     tier_models.write().set_alias(tier, value);
+                    // Then refetch to catch any divergence (see do_prefill).
+                    if let Ok(fresh) = api::fetch_tier_models().await {
+                        tier_models.write().tiers = fresh;
+                    }
                 }
                 Err(e) => report_api_error(&mut toasts, "Set tier model", e),
             }
@@ -846,11 +855,12 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
                 wasm_bindgen_futures::spawn_local(async move {
                     match api::set_default_tier(tier).await {
                         Ok(()) => {
-                            // Optimistic local write — `settings.default_tier_updated`
-                            // SSE will re-assert idempotently. Without this the
-                            // button's selected state lags until the next page
-                            // reload.
+                            // Optimistic write for instant feedback.
                             tier_models.write().default_tier = tier;
+                            // Refetch to catch any divergence.
+                            if let Ok(fresh) = api::fetch_default_tier().await {
+                                tier_models.write().default_tier = fresh;
+                            }
                         }
                         Err(e) => report_api_error(&mut toasts, "Set default tier", e),
                     }
