@@ -586,6 +586,22 @@ fn TierModelsSection() -> Element {
         .flatten()
         .all(|alias| aliases.iter().any(|a| a == alias));
 
+    // Which tiers point at an alias that isn't currently dispatchable. Drives
+    // the warning banner — common case is the user reshuffled BYOK keys
+    // after running Auto-prefill once, leaving tier-models pointed at a
+    // provider they no longer have a key for. Saturn errors at dispatch
+    // ("no provider key for {provider}") but the visualizer can surface
+    // the mismatch up-front.
+    let broken_tiers: Vec<&'static str> = [
+        ("Cheap", &state.tiers.cheap),
+        ("Normal", &state.tiers.normal),
+        ("Powerful", &state.tiers.powerful),
+    ]
+    .iter()
+    .filter(|(_, alias)| !alias.is_empty() && !aliases.iter().any(|a| a == *alias))
+    .map(|(name, _)| *name)
+    .collect();
+
     let do_prefill = move |_| {
         if saving() {
             return;
@@ -630,6 +646,27 @@ fn TierModelsSection() -> Element {
                 p {
                     class: "text-[11px] text-amber-400/80",
                     "No dispatchable models yet — add an Anthropic or Moonshot key above."
+                }
+            } else if !broken_tiers.is_empty() {
+                // Tier-config drift after a BYOK change. The Auto-prefill
+                // button above is the one-click fix when the heuristic
+                // resolves; otherwise the user has to pick a new alias for
+                // each broken tier manually.
+                div {
+                    class: "text-[11px] text-amber-400/80 bg-amber-950/30 border border-amber-700/40 rounded px-2 py-1.5",
+                    {
+                        let tiers_list = broken_tiers.join(", ");
+                        rsx! {
+                            "{tiers_list} point at a model whose provider has no key set. "
+                            if prefill_aliases_dispatchable {
+                                "Click "
+                                em { "Auto-prefill from keys" }
+                                " above to fix, or pick a new model below."
+                            } else {
+                                "Pick a new model below, or add an Anthropic or Moonshot key above."
+                            }
+                        }
+                    }
                 }
             }
             TierRow { tier: TierName::Cheap,    current: state.tiers.cheap.clone(),    aliases: aliases.clone() }

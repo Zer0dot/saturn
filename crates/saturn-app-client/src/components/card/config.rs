@@ -4,7 +4,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::models::{GraphState, ModelsState, ToastState, UiState};
+use crate::models::{GraphState, ModelsState, TierModelsState, ToastState, UiState};
 use crate::net::api;
 
 const DEBOUNCE_MS: u32 = 1000;
@@ -20,6 +20,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
     let models_registry = use_context::<Signal<ModelsState>>();
+    let tier_models = use_context::<Signal<TierModelsState>>();
 
     // Monotonic ticket bumped on every keystroke (Debounced) and every Enter /
     // Save click (Immediate). The single save effect reads `(mode, ticket)`,
@@ -158,27 +159,46 @@ pub fn ConfigView(agent_id: String) -> Element {
     drop(graph_r);
 
     // Model picker entries come from Saturn's `/models` registry. The option
-    // `value` is the registry entry's **genai_name** (e.g. `openai::kimi-k2.6`),
-    // not its alias `id` (`kimi`). Reason: Saturn's `POST/PUT /agents` model
-    // field doesn't run through the alias resolver that tier-models uses —
-    // sending the bare alias "kimi" lands at the Ollama adapter at dispatch
-    // time instead of Moonshot. Sending the fully-namespaced genai_name lets
-    // the dispatcher route correctly without the resolver.
+    // `value` is the registry entry's alias `id` (e.g. `kimi`). Saturn resolves
+    // the alias to a fully-namespaced genai string at dispatch time. Labels
+    // are enriched with the tier context that maps to each alias so the user
+    // sees "Cheap (haiku)" rather than the bare "haiku" — the tier name is
+    // the meaningful axis once they've set up the tier picker in Settings.
     let registry = models_registry.read();
+    let tier_state = tier_models.read();
+    // alias → tier name lookup. If multiple tiers map to the same alias
+    // (common after "Auto-prefill from keys" with Moonshot — all three tiers
+    // = kimi), pick the lowest tier so the label stays terse.
+    let tier_for_alias = |alias: &str| -> Option<&'static str> {
+        if tier_state.tiers.cheap == alias {
+            Some("Cheap")
+        } else if tier_state.tiers.normal == alias {
+            Some("Normal")
+        } else if tier_state.tiers.powerful == alias {
+            Some("Powerful")
+        } else {
+            None
+        }
+    };
     let stored_in_registry =
-        model.is_empty() || registry.models.iter().any(|m| m.genai_name == model);
+        model.is_empty() || registry.models.iter().any(|m| m.id == model);
     let registry_entries: Vec<(String, String, bool)> = registry
         .models
         .iter()
         .map(|m| {
-            let label = if m.dispatchable {
-                m.label.clone()
-            } else {
-                format!("{} (no key)", m.label)
+            let base = match tier_for_alias(&m.id) {
+                Some(tier) => format!("{tier} ({})", m.label),
+                None => m.label.clone(),
             };
-            (m.genai_name.clone(), label, !m.dispatchable)
+            let label = if m.dispatchable {
+                base
+            } else {
+                format!("{base} — no key")
+            };
+            (m.id.clone(), label, !m.dispatchable)
         })
         .collect();
+    drop(tier_state);
     drop(registry);
 
     let agent_for_title = agent_id.clone();
