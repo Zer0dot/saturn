@@ -1,0 +1,187 @@
+# syntax=docker/dockerfile:1.7
+#
+# Saturn-tenant image — single image baked once, deployed to both Fly apps:
+#   edge-app   (public OAuth + tenant routing layer)
+#   tenant-app (tenant Machine pool, internal-only)
+#
+# Role-dispatch happens at runtime via docker/entrypoint.sh on $ROLE.
+#
+# Build with scripts/build-image.sh (handles the buildx extra-context for the
+# Saturn runtime source). Manual:
+#   docker buildx build \
+#     --tag registry.example.com/app:<sha> \
+#     --build-context saturn=$HOME/projects/ams \
+#     --platform linux/amd64 \
+#     --push .
+
+# -----------------------------------------------------------------------------
+# Stage 1: Rust + dx WASM builder.
+# Builds all four artifacts:
+#   /usr/local/bin/saturn               (from the Saturn runtime sibling repo)
+#   /usr/local/bin/saturn-app-edge      (this workspace)
+#   /usr/local/bin/saturn-app-server    (this workspace)
+#   /app/static/web/public/             (dx WASM bundle for the client)
+#
+# Cache mounts on /usr/local/cargo/registry and per-workspace target dirs
+# keep warm rebuilds in the ~60s range. Cold builds are ~5-10min.
+# -----------------------------------------------------------------------------
+FROM rust:1-bookworm AS builder
+
+ENV CARGO_TERM_COLOR=always
+
+# pkg-config + libssl-dev for crates that pull openssl-sys
+# (genai, reqwest in some configs). sqlite is bundled via sqlx / rusqlite
+# features, so no libsqlite3-dev.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config \
+      libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add wasm32-unknown-unknown
+
+# Pin dx CLI version — keep in sync with the local dev install so builds are
+# reproducible across `dx serve` (local) and this Dockerfile (CI/Fly).
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    cargo install --locked --version 0.7.9 dioxus-cli
+
+# --- Saturn runtime ---
+WORKDIR /build/saturn
+COPY --from=saturn . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    --mount=type=cache,target=/build/saturn/target,id=saturn-target \
+    cargo build --release --bin saturn \
+    && cp target/release/saturn /usr/local/bin/saturn
+
+# --- Visualizer server-side binaries ---
+WORKDIR /build/visualizer
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    --mount=type=cache,target=/build/visualizer/target,id=viz-target \
+    cargo build --release -p saturn-app-edge -p saturn-app-server \
+    && cp target/release/saturn-app-edge   /usr/local/bin/saturn-app-edge \
+    && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server \
+    && cp target/release/provision         /usr/local/bin/provision
+
+# --- Visualizer WASM bundle ---
+# Shares the viz-target cache with the cargo build above so dx warm-loads.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    --mount=type=cache,target=/build/visualizer/target,id=viz-target \
+    cd crates/saturn-app-client \
+    && dx build --release --platform web \
+    && mkdir -p /app/static/web \
+    && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
+
+# -----------------------------------------------------------------------------
+# Stage 2: Ubuntu 24.04 runtime.
+# Mirrors the Saturn runtime image's security model (unprivileged `agent` user,
+# scoped sudoers, gh + node + python toolchains) plus Caddy for the tenant-role
+# reverse proxy + static serving.
+# -----------------------------------------------------------------------------
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Baseline toolchain — agents install anything else they need at runtime via
+# the scoped sudoers (PKG_INSTALL) allowlist below.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      sudo \
+      ca-certificates \
+      curl \
+      wget \
+      gnupg \
+      git \
+      jq \
+      build-essential \
+      pkg-config \
+      python3 \
+      python3-pip \
+      python3-venv \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# GitHub CLI — agents use `gh` for PR creation, reviews, etc.
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      | tee /etc/apt/sources.list.d/github-cli.list > /dev/null \
+    && apt-get update && apt-get install -y gh \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Node.js 20 LTS. Ubuntu 24.04 ships Node 18 (too old for Vite 8 / React 19).
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Caddy — used only in tenant role for /api → Saturn, /ws → viz-server,
+# /* → static WASM. Pinned to 2.8.4 (Aug 2024 release, stable). Saturn-edge
+# role doesn't use it.
+RUN curl -fsSL https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_linux_amd64.tar.gz \
+      -o /tmp/caddy.tgz \
+    && tar -xzf /tmp/caddy.tgz -C /usr/local/bin/ caddy \
+    && rm /tmp/caddy.tgz \
+    && chmod +x /usr/local/bin/caddy
+
+WORKDIR /app
+
+# Binaries from the builder stage. `provision` is the tenant-row INSERT tool;
+# baked into the edge image so scripts/provision-tenant.sh can `fly ssh
+# console -C` it (the only place that has both Fly-network reachability to
+# MPG and the DATABASE_URL secret in its env).
+COPY --from=builder /usr/local/bin/saturn            /usr/local/bin/saturn
+COPY --from=builder /usr/local/bin/saturn-app-edge   /usr/local/bin/saturn-app-edge
+COPY --from=builder /usr/local/bin/saturn-app-server /usr/local/bin/saturn-app-server
+COPY --from=builder /usr/local/bin/provision         /usr/local/bin/provision
+
+# Static WASM bundle (served by Caddy in tenant role).
+COPY --from=builder /app/static /app/static
+
+# Saturn baseline config from the runtime repo's extra-context. Fly-specific
+# overrides (paths, GitHub callback URL, etc.) come from env vars in
+# fly.tenant.toml — see SATURN_DATABASE__PATH etc. there.
+COPY --from=saturn saturn.docker.toml /app/saturn.toml
+
+# Caddyfile + entrypoint.
+COPY docker/Caddyfile     /app/Caddyfile
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+# Unprivileged `agent` user. Home is on the volume (/data/workspace) so
+# agent worktrees + npm caches persist across restarts. The dir itself is
+# created by entrypoint.sh on first boot (the volume mount shadows anything
+# the image bakes here, so seeding at build time is pointless).
+RUN useradd --home-dir /data/workspace --shell /bin/bash agent
+
+# Scoped sudoers — agent can sudo apt-get / dpkg / npm / pip / pip3 only,
+# with !setenv blocking LD_PRELOAD / PYTHONPATH passthrough. Same defense
+# against `sudo cat /proc/1/environ` env-var exfiltration as the Saturn
+# runtime image. Absolute paths defeat PATH-hijack attacks where the agent
+# drops a fake `apt-get` in its workspace.
+RUN printf 'Cmnd_Alias PKG_INSTALL = /usr/bin/apt-get, /usr/bin/dpkg, /usr/bin/npm, /usr/bin/pip, /usr/bin/pip3\nDefaults!PKG_INSTALL !setenv\nagent ALL=(root) NOPASSWD: PKG_INSTALL\n' > /etc/sudoers.d/agent \
+    && chmod 0440 /etc/sudoers.d/agent
+
+# Note: the agent's gitconfig (credential helper for transparent `gh auth
+# git-credential` over HTTPS, default branch = main) is NOT written here — the
+# agent user's $HOME is /data/workspace, which is on the volume and doesn't
+# exist at build time. entrypoint.sh seeds /data/workspace/.gitconfig on first
+# boot, idempotently.
+
+# `/data` is the single Fly Machine volume mount. Layout, populated by
+# entrypoint.sh on first boot:
+#   /data/saturn.db       root:root 0600  (Saturn sqlite — sensitive)
+#   /data/viz.db          root:root 0600  (viz-server sqlite — positions table)
+#   /data/uploads/        agent:agent 0755 (user files; agents read via read_upload)
+#   /data/workspace/      agent:agent 0755 (per-agent worktrees + scratch)
+#
+# Permission discipline is what protects the DBs from agent reads — the volume
+# itself is shared but file-level perms keep saturn.db root-only. Mirrors the
+# Saturn runtime image's design, just compacted onto one volume because Fly
+# Machines mount one volume per Machine.
+VOLUME ["/data"]
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

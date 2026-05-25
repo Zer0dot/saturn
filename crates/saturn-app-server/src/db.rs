@@ -10,12 +10,23 @@ use crate::protocol::Position;
 // take down every subsequent position upsert.
 pub type Db = Arc<Mutex<rusqlite::Connection>>;
 
-const DB_PATH: &str = "viz-server.db";
+/// Default SQLite path when `VIZ_DB_PATH` is not set. Local-dev convention —
+/// the file lives at the repo root via the `cargo run` cwd.
+const DEFAULT_DB_PATH: &str = "viz-server.db";
 
 /// Open (or create) the SQLite database and run migrations.
+///
+/// Resolves the file path from `VIZ_DB_PATH` env var if set, otherwise falls
+/// back to `viz-server.db` in cwd. Production / Fly tenant Machines set
+/// `VIZ_DB_PATH=/data/viz.db` so the file lives on the per-tenant volume
+/// instead of inside the container's writable layer (which gets wiped on
+/// every redeploy).
 pub fn init_db() -> Db {
-    let conn =
-        rusqlite::Connection::open(DB_PATH).expect("failed to open viz-server SQLite database");
+    let db_path =
+        std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
+
+    let conn = rusqlite::Connection::open(&db_path)
+        .unwrap_or_else(|e| panic!("failed to open viz-server SQLite database at {db_path}: {e}"));
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS positions (
@@ -29,7 +40,7 @@ pub fn init_db() -> Db {
     )
     .expect("failed to create positions table");
 
-    tracing::info!("SQLite database ready at {DB_PATH}");
+    tracing::info!("SQLite database ready at {db_path}");
     Arc::new(Mutex::new(conn))
 }
 

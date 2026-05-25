@@ -1,4 +1,4 @@
-# Saturn Data Models & Conventions
+# AMS Data Models & Conventions
 
 ## Conventions
 
@@ -17,7 +17,7 @@
 The session cookie is `ams_session`, HTTP-only, signed with HMAC-SHA256 (key derived from `AMS_SESSION__SECRET` on the server). It carries the authenticated `user_id`. Clients never construct or read this cookie directly — the browser handles it automatically once `POST /login` returns.
 
 **Visualizer / browser client requirements:**
-- All `fetch` calls to Saturn must use `credentials: 'include'`
+- All `fetch` calls to AMS must use `credentials: 'include'`
 - All `EventSource` connections must use `withCredentials: true`
 - The visualizer must serve from `http://localhost` or `http://127.0.0.1` for CORS to allow the request (any port is fine)
 - The cookie is `SameSite=Lax`, `Path=/`, no `Secure` flag (so it works on plain HTTP localhost; this changes for production HTTPS deployments)
@@ -86,9 +86,9 @@ All error responses use this shape:
 }
 ```
 
-A human participant on the canvas. Identity is persistent across Saturn restarts and agent-visible (used as message senders, `ask_user` targets, etc.).
+A human participant on the canvas. Identity is persistent across AMS restarts and agent-visible (used as message senders, `ask_user` targets, etc.).
 
-- `display_name`: unique within the Saturn instance, ≤ 64 characters
+- `display_name`: unique within the AMS instance, ≤ 64 characters
 - `timezone`: IANA zone name (e.g. `"America/New_York"`) or `null` if the user hasn't set one. Set via `POST /login` body or `PUT /me/timezone`. Read by the `get_timezone` agent tool to convert local-time scheduling requests ("9am") into UTC cron expressions. When `null`, agents calling `get_timezone` get null time/offset fields back and are expected to `ask_user` for clarification.
 - **No color field.** Colors are visualizer-side state; the visualizer hashes `id` (or `display_name`) deterministically to assign one.
 
@@ -301,11 +301,11 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
 - `bot` — `Authorization: Bot <decrypted>` header. Used by Discord and a handful of other bot-style APIs that pick this scheme over `Bearer`. Same plumbing as Bearer; only the literal prefix differs.
 - `api_key` — `Authorization: <decrypted>` header (raw, no scheme prefix).
 - `basic` — `Authorization: Basic <base64(user:pass)>` derived from a `user:password` plaintext credential.
-- `url_inline` — substitute the decrypted credential into the URL via the `{{$credential}}` placeholder; no `Authorization` header added. Used by APIs that authenticate via URL path (Telegram bot API: `https://api.telegram.org/bot{{$credential}}/sendMessage`). The URL **must** contain `{{$credential}}` when this auth_kind is set; Saturn rejects at request time if missing.
+- `url_inline` — substitute the decrypted credential into the URL via the `{{$credential}}` placeholder; no `Authorization` header added. Used by APIs that authenticate via URL path (Telegram bot API: `https://api.telegram.org/bot{{$credential}}/sendMessage`). The URL **must** contain `{{$credential}}` when this auth_kind is set; AMS rejects at request time if missing.
 
 **`credential_lookup_name`** (catalog β): when set, `http_effect` resolves the credential by name lookup against the `credentials` table instead of via the FK column on the `integrations` row. Used when an HTTP integration shares a credential collected by a sibling integration — e.g., the catalog β Telegram entry's `telegram_send_message` HTTP integration reuses the watcher's `TELEGRAM_BOT_TOKEN` collection at `watcher:<watcher_id>:TELEGRAM_BOT_TOKEN`. **Mutually exclusive with the `credential_id` FK semantically — if both are set, lookup-by-name wins** so catalog-installed integrations can't fall back to a stale FK row.
 
-Note: no `credential_handling` field — HTTP integrations are always Saturn-substituted (the secret never enters the agent's bash). The plaintext lives only on the request-handler stack frame; never logged, returned, or surfaced to the agent.
+Note: no `credential_handling` field — HTTP integrations are always AMS-substituted (the secret never enters the agent's bash). The plaintext lives only on the request-handler stack frame; never logged, returned, or surfaced to the agent.
 
 ### `McpIntegrationConfig`
 
@@ -326,8 +326,8 @@ Note: no `credential_handling` field — HTTP integrations are always Saturn-sub
 
 **Status flow:**
 
-- `pending_credentials` — agent called `create_mcp_integration` with `env_credentials`; Saturn opened one `ask_user` callback per env var and is waiting on user answers.
-- `connecting` — handshake in flight (transient; observable when credentials had been collected and Saturn is spawning the child).
+- `pending_credentials` — agent called `create_mcp_integration` with `env_credentials`; AMS opened one `ask_user` callback per env var and is waiting on user answers.
+- `connecting` — handshake in flight (transient; observable when credentials had been collected and AMS is spawning the child).
 - `connected` — handshake succeeded; tool catalog populated in `available_tools`. The agent sees these tools next turn prefixed as `mcp_<integration_name>_<tool>`.
 - `error` — handshake failed or server crashed; `last_error` carries the message. Agent can call `create_mcp_integration` again with corrected args / credentials.
 - `disconnected` — set by `supervisor.deregister` (currently only on `delete_integration`).
@@ -397,7 +397,7 @@ There is no `shared_secret_set` field. The design is URL-as-capability — the U
 
 ### `WatcherConfig`
 
-Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandbox on a cadence; exit 0 + non-empty stdout = fire (queues a system message in the agent's inbox), empty stdout = no fire = no LLM cost. Fills the gap between `schedule` (every fire = full LLM dispatch — wrong for chat) and `webhook` (the service pushes to your URL — needs a public URL).
+Agent-defined polling primitive. AMS runs `poll_command` in the agent's sandbox on a cadence; exit 0 + non-empty stdout = fire (queues a system message in the agent's inbox), empty stdout = no fire = no LLM cost. Fills the gap between `schedule` (every fire = full LLM dispatch — wrong for chat) and `webhook` (the service pushes to your URL — needs a public URL).
 
 ```json
 {
@@ -431,9 +431,9 @@ Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandb
 - `errors` — enabled but `consecutive_errors > 0`. Backoff is `max(interval_seconds, 1) * 2^N` capped at 300s.
 - `disabled` — `enabled = false`. Either the agent paused it via `update_watcher`, or auto-disabled after 20 consecutive errors. Auto-disable posts a `[watcher-auto-disabled:<id>]` system message to the owning agent's inbox naming the watcher and last error; agent re-enables via `update_watcher(enabled=true)` (resets `consecutive_errors=0` but preserves `last_errors` as audit trail).
 
-**`credential_refs`** is a list of `CredentialRef` objects (see below) that map env var names to credentials in the `credentials` table. At poll time, Saturn decrypts each and injects via the spawn env. Plaintext lives only on the spawned task's stack — agent never sees it; AMS_* env vars stay scrubbed; safe-env whitelist still applies.
+**`credential_refs`** is a list of `CredentialRef` objects (see below) that map env var names to credentials in the `credentials` table. At poll time, AMS decrypts each and injects via the spawn env. Plaintext lives only on the spawned task's stack — agent never sees it; AMS_* env vars stay scrubbed; safe-env whitelist still applies.
 
-**`on_fire_message`** is the entire prompt body the recipient agent sees on each fire (mirrors `create_schedule`'s `message`). Saturn auto-prepends `[trigger:watcher:<integration_id>]\n` and substitutes five placeholders before delivery: `{stdout}` (4KB-inline-truncated), `{timestamp}` (ISO 8601 UTC), `{watcher_name}`, `{watcher_id}`, `{overflow_path}` (absolute path to the full-payload file).
+**`on_fire_message`** is the entire prompt body the recipient agent sees on each fire (mirrors `create_schedule`'s `message`). AMS auto-prepends `[trigger:watcher:<integration_id>]\n` and substitutes five placeholders before delivery: `{stdout}` (4KB-inline-truncated), `{timestamp}` (ISO 8601 UTC), `{watcher_name}`, `{watcher_id}`, `{overflow_path}` (absolute path to the full-payload file).
 
 **Overflow file**: the full uncapped stdout is written per-fire to `<workspace>/.watcher/<integration_id>.last_output`. The agent reads it via `read_file` if the inline 4KB head isn't enough (Telegram batch with 30 messages, GitHub PR list with 50 results, etc.). `delete_watcher` removes the file as part of cleanup.
 
@@ -480,10 +480,10 @@ The response shape of `GET /auth/github/status`.
 - `github_login`: the GitHub account's login handle (e.g. `"octocat"`). Never prefixed with `@`. Present iff `connected: true`.
 - `github_name`: GitHub profile display name. **Omitted (not `null`)** when the connected account has not set a name. Clients should use `github_login` as the fallback display.
 - `scopes`: the scope string GitHub returned after authorization (space- or comma-separated, per GitHub's own formatting). Present iff `connected: true`.
-- `connected_by`: the Saturn user who performed the OAuth flow. **Omitted** if that user no longer exists (was deleted) — this can happen on long-lived canvases.
+- `connected_by`: the AMS user who performed the OAuth flow. **Omitted** if that user no longer exists (was deleted) — this can happen on long-lived canvases.
 - **Never contains** `access_token` or any credential material. The token is exposed to agents only via the bash tool's environment (`GH_TOKEN`).
 
-Agents receive live GitHub identity via their system prompt — the visualizer does not need to forward status to the Saturn runtime. For real-time UI updates, subscribe to `github.connected` / `github.disconnected` SSE events (see [sse.md](sse.md)).
+Agents receive live GitHub identity via their system prompt — the visualizer does not need to forward status to the AMS runtime. For real-time UI updates, subscribe to `github.connected` / `github.disconnected` SSE events (see [sse.md](sse.md)).
 
 ## Enums
 

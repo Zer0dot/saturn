@@ -1,0 +1,37 @@
+# Tenant-container Caddyfile.
+#
+# Caddy listens on :8080 (Fly's exposed port for the tenant Machine) and
+# splits paths:
+#   /api/*  → Saturn runtime (localhost:3000)
+#   /ws     → saturn-app-server / viz-server (localhost:3100)
+#   /*      → static WASM bundle at /app/static/web/public
+#
+# Mirrors Caddyfile.prod (used by run.sh for local release-build smokes) but
+# bound to 8080 + serving from the in-container static asset path.
+# `flush_interval -1` on /api/* keeps SSE streams un-buffered.
+
+:8080 {
+	handle /health {
+		respond "ok" 200
+	}
+
+	handle /api/* {
+		reverse_proxy localhost:3000 {
+			flush_interval -1
+		}
+	}
+
+	handle /ws {
+		reverse_proxy localhost:3100
+	}
+
+	handle {
+		root * /app/static/web/public
+		try_files {path} /index.html
+		file_server {
+			precompressed gzip br
+		}
+		@wasm path *.wasm
+		header @wasm Content-Type application/wasm
+	}
+}

@@ -1,0 +1,41 @@
+# Cargo build artifacts — built inside Docker, not copied from host.
+target/
+**/target/
+
+# Git internals + scripts that don't belong in the image.
+.git/
+.gitignore
+scripts/
+
+# Local config / secrets.
+.env
+.env.*
+
+# Editor / OS noise.
+.DS_Store
+*.log
+
+# Per-Claude-session caches.
+.claude/
+.claude-memory/
+claude-memory/
+
+# Local sqlite files (dev only — viz-server.db gets recreated on every run).
+viz-server.db
+data/
+
+# Docs + spec material — not needed at runtime.
+docs/
+TODO.md
+SPEC.md
+AGENTS.md
+README.md
+
+# Other Fly tomls — only the Dockerfile is needed in the build context.
+# (Caddyfile.prod is the local-run variant; docker/Caddyfile is what we copy.)
+fly.edge.toml
+fly.tenant.toml
+Caddyfile
+Caddyfile.prod
+dev.sh
+run.sh

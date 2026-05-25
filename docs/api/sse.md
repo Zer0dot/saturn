@@ -1,4 +1,4 @@
-# Saturn Server-Sent Events Reference
+# AMS Server-Sent Events Reference
 
 ## Connection
 
@@ -75,6 +75,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `integration.promotion_requested` | id, agent_id, kind, rationale | Agent called `request_promotion`; reviewer flow started. _Reviewer flow — not yet shipped._ |
 | `integration.promoted` | id, agent_id, kind | Reviewer approved; integration's `scope` flips to `shared`. _Reviewer flow — not yet shipped._ |
 | `integration.promotion_rejected` | id, agent_id, kind, reason | Reviewer declined; integration stays `self_only`. _Reviewer flow — not yet shipped._ |
+| `provider_key.updated` | provider, kind, set_by_user_id | BYOK provider API key set (`kind="set"`) or removed (`kind="removed"`) via `POST/DELETE /provider-keys`. Value NEVER in payload. |
 
 ## Event Details
 
@@ -442,9 +443,9 @@ To respond, send a message via `POST /agents/{agent_id}/inbox` (or `/priority`) 
 
 **Credential-collection variants.** Some `ask_user` callbacks carry a `purpose` server-side that triggers special handling on answer:
 
-- **`integration_credential`**: emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; Saturn will substitute at request time]` rather than the plaintext.
-- **`mcp_credential`**: emitted by `create_mcp_integration` — one event per env var the MCP server needs (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, etc.). Answers are encrypted under the deterministic name `mcp:{integration_id}:{env_var}`. When the *last* `mcp_credential` callback for an integration is fulfilled, Saturn spawns the MCP server and flips its `config.status` from `pending_credentials` to `connected` (or `error`). The agent's history shows `Answer: [credential supplied; Saturn will inject into the MCP server's env at spawn time]`.
-- **`watcher_credential`**: emitted by `create_watcher` (and by `install_common_integration`'s watcher half for catalog entries that bundle a watcher). One event per credential the watcher's `poll_command` needs. Answers are encrypted under `watcher:{integration_id}:{env_var}`. The agent's history shows `Answer: [credential supplied; Saturn will inject into the watcher's poll_command env at poll time]`.
+- **`integration_credential`**: emitted by `create_http_integration`. The user's answer is encrypted at rest and linked to the integration's `credential_id`. The agent's history shows `Answer: [credential supplied; AMS will substitute at request time]` rather than the plaintext.
+- **`mcp_credential`**: emitted by `create_mcp_integration` — one event per env var the MCP server needs (`SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, etc.). Answers are encrypted under the deterministic name `mcp:{integration_id}:{env_var}`. When the *last* `mcp_credential` callback for an integration is fulfilled, AMS spawns the MCP server and flips its `config.status` from `pending_credentials` to `connected` (or `error`). The agent's history shows `Answer: [credential supplied; AMS will inject into the MCP server's env at spawn time]`.
+- **`watcher_credential`**: emitted by `create_watcher` (and by `install_common_integration`'s watcher half for catalog entries that bundle a watcher). One event per credential the watcher's `poll_command` needs. Answers are encrypted under `watcher:{integration_id}:{env_var}`. The agent's history shows `Answer: [credential supplied; AMS will inject into the watcher's poll_command env at poll time]`.
 
 Visualizers may use `purpose` to render credential asks with a lock affordance + masked input (`<input type="password">` or equivalent). Encryption-at-rest is server-side and happens regardless of how the visualizer renders the input — `purpose` is a UX hint, not a security control. The same `purpose` field is mirrored on the `Callback` shape returned from `GET /callbacks/pending` so a user logging in mid-flow gets the same hint via REST bootstrap.
 
@@ -621,7 +622,7 @@ Agents pick up the new token on their next bash-tool invocation — this event i
 }
 ```
 
-Emitted after a successful `POST /auth/github/disconnect`. Visualizer should flip UI back to disconnected state. Already-running bash commands that captured `GH_TOKEN` complete normally — Saturn does not interrupt them.
+Emitted after a successful `POST /auth/github/disconnect`. Visualizer should flip UI back to disconnected state. Already-running bash commands that captured `GH_TOKEN` complete normally — AMS does not interrupt them.
 
 ### trigger.fired
 
@@ -641,6 +642,19 @@ Emitted when a schedule or inbound webhook successfully delivered at least one m
 When multiple agents are attached to the same trigger, `agent_id` names the **first** delivered recipient; per-recipient detail is in the accompanying `message.sent` events fired alongside.
 
 The event is **not** emitted when zero agents end up receiving the message (orphan triggers, all-attached-agents-terminated). Subscribers can rely on the event meaning "at least one agent saw this trigger."
+
+### provider_key.updated
+
+```json
+{
+  "type": "provider_key_updated",
+  "provider": "anthropic",
+  "kind": "set",
+  "set_by_user_id": "user-xyz"
+}
+```
+
+Emitted when a BYOK provider key is set or removed via `POST /provider-keys` / `DELETE /provider-keys/{provider}`. `provider` is one of `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, `deepseek`. `kind` is `"set"` (POST) or `"removed"` (DELETE). The key value is **never** part of the payload — visualizer should re-call `GET /provider-keys` only if it needs the updated boolean summary; the wire shape carries enough state to update inline.
 
 ## Event Lifecycles
 
@@ -738,7 +752,7 @@ agent.history_updated (compacted summary entry)
 
 ```
   -- User clicks "Connect GitHub" → full-page navigation to /auth/github/start
-  -- GitHub redirects back to /auth/github/callback, Saturn finishes the flow
+  -- GitHub redirects back to /auth/github/callback, AMS finishes the flow
 github.connected {github_login: "octocat", by_user_id: "alice-uuid"}
   -- All subscribers refresh status + update UI --
   -- Later, someone clicks Disconnect
