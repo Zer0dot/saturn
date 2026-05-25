@@ -198,6 +198,23 @@ pub fn ConfigView(agent_id: String) -> Element {
             (m.id.clone(), label, !m.dispatchable)
         })
         .collect();
+
+    // What the agent's null-model path resolves to: the alias the user's
+    // currently-selected default tier maps to. "Default (haiku)" is more
+    // informative than the literal "Default (tier)" — the user sees what
+    // their agent will dispatch with, not just an opaque "tier" word.
+    let default_alias = match tier_state.default_tier {
+        crate::models::TierName::Cheap => tier_state.tiers.cheap.clone(),
+        crate::models::TierName::Normal => tier_state.tiers.normal.clone(),
+        crate::models::TierName::Powerful => tier_state.tiers.powerful.clone(),
+    };
+    let default_label = if tier_state.loaded && !default_alias.is_empty() {
+        format!("Default ({default_alias})")
+    } else {
+        // Tier-models hasn't loaded yet (initial fetch in flight) — keep the
+        // generic copy. Re-renders once `loaded` flips true.
+        "Default (tier)".to_string()
+    };
     drop(tier_state);
     drop(registry);
 
@@ -310,13 +327,15 @@ pub fn ConfigView(agent_id: String) -> Element {
                         save_request.set((SaveMode::Debounced, next));
                         save_status.set("");
                     },
-                    // "Default (tier)" sentinel — empty string serializes to
-                    // JSON null in the agent body, which Saturn interprets as
-                    // "use the configured default tier."
+                    // "Default" sentinel — empty string serializes to JSON null
+                    // in the agent body, which Saturn interprets as "use the
+                    // configured default tier." Label resolves the alias the
+                    // default tier currently points at so the user sees what
+                    // the agent will actually dispatch with.
                     option {
                         value: "",
                         selected: model.is_empty(),
-                        "Default (tier)"
+                        "{default_label}"
                     }
                     // Surface a stored value that the registry doesn't know
                     // about so the dropdown reflects reality (e.g. legacy

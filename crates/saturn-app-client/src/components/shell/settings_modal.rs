@@ -554,7 +554,7 @@ fn friendly_byok_error(err: &str) -> String {
 #[component]
 fn TierModelsSection() -> Element {
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
-    let tier_models = use_context::<Signal<TierModelsState>>();
+    let mut tier_models = use_context::<Signal<TierModelsState>>();
     let models_registry = use_context::<Signal<ModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
@@ -609,9 +609,26 @@ fn TierModelsSection() -> Element {
         saving.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_tier_models(pf_cheap, pf_normal, pf_powerful).await {
-                Ok(()) => toasts
-                    .write()
-                    .push(ToastKind::Success, "Tier defaults set".to_string()),
+                Ok(()) => {
+                    // Optimistic write — SSE `settings.tier_models_updated`
+                    // will re-assert idempotently. Without this the UI feels
+                    // dead until the next browser refresh.
+                    {
+                        let mut st = tier_models.write();
+                        if let Some(v) = pf_cheap {
+                            st.tiers.cheap = v.to_string();
+                        }
+                        if let Some(v) = pf_normal {
+                            st.tiers.normal = v.to_string();
+                        }
+                        if let Some(v) = pf_powerful {
+                            st.tiers.powerful = v.to_string();
+                        }
+                    }
+                    toasts
+                        .write()
+                        .push(ToastKind::Success, "Tier defaults set".to_string());
+                }
                 Err(e) => report_api_error(&mut toasts, "Set tier models", e),
             }
             if let Ok(mut s) = saving.try_write() {
@@ -678,6 +695,7 @@ fn TierModelsSection() -> Element {
 
 #[component]
 fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
+    let mut tier_models = use_context::<Signal<TierModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
 
@@ -708,8 +726,12 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
                 TierName::Normal => api::set_tier_models(None, Some(&value), None).await,
                 TierName::Powerful => api::set_tier_models(None, None, Some(&value)).await,
             };
-            if let Err(e) = res {
-                report_api_error(&mut toasts, "Set tier model", e);
+            match res {
+                Ok(()) => {
+                    // Optimistic local write — SSE re-assert is idempotent.
+                    tier_models.write().set_alias(tier, value);
+                }
+                Err(e) => report_api_error(&mut toasts, "Set tier model", e),
             }
             if let Ok(mut s) = saving.try_write() {
                 *s = false;
@@ -802,6 +824,7 @@ fn DefaultTierSection() -> Element {
 
 #[component]
 fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
+    let mut tier_models = use_context::<Signal<TierModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
 
@@ -821,8 +844,15 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
                 if saving() { return; }
                 saving.set(true);
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Err(e) = api::set_default_tier(tier).await {
-                        report_api_error(&mut toasts, "Set default tier", e);
+                    match api::set_default_tier(tier).await {
+                        Ok(()) => {
+                            // Optimistic local write — `settings.default_tier_updated`
+                            // SSE will re-assert idempotently. Without this the
+                            // button's selected state lags until the next page
+                            // reload.
+                            tier_models.write().default_tier = tier;
+                        }
+                        Err(e) => report_api_error(&mut toasts, "Set default tier", e),
                     }
                     if let Ok(mut s) = saving.try_write() {
                         *s = false;
