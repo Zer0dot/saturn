@@ -123,6 +123,11 @@ pub struct UiState {
     /// node right-click "Ask one-off…" entry. Cleared on submit / cancel.
     pub ask_composer_target: Option<String>,
 
+    /// Toolbar gear icon + the spawn-gate (CreateButton with no provider keys
+    /// set) both flip this. Lifted out of Toolbar's local `use_signal` so
+    /// CreateButton can open the modal without a separate provider-router.
+    pub settings_modal_open: bool,
+
     /// Parallax tracker for the viewport-anchored chart backdrop (ring band +
     /// starfield). Mirrors `camera.{x,y}` for pan operations but is **not
     /// updated by zoom-around-cursor** — so the rings/stars don't shift when
@@ -164,6 +169,7 @@ impl Default for UiState {
             typewriter_rate_cps: 250.0,
             typewriter_drain_multiplier: 3.0,
             ask_composer_target: None,
+            settings_modal_open: false,
             parallax_pan: (500.0, 350.0),
         }
     }

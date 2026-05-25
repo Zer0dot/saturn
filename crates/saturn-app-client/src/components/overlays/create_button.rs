@@ -8,7 +8,7 @@
 
 use dioxus::prelude::*;
 
-use crate::models::UiState;
+use crate::models::{ProviderKeysState, ToastKind, ToastState, UiState};
 use super::nodes_panel::PANEL_WIDTH_PX;
 
 const BTN_SIZE_PX: i32 = 32;
@@ -17,6 +17,8 @@ const GAP_PX: i32 = 8;
 #[component]
 pub fn CreateButton() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
+    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
 
     let ui_r = ui.read();
     let panel_open = ui_r.sidebar_open;
@@ -60,6 +62,34 @@ pub fn CreateButton() -> Element {
             title: "{tooltip}",
             aria_label: "{label}",
             onclick: move |_| {
+                let pk = provider_keys.read();
+                // Gate spawn on BYOK — if no keys are configured the agent
+                // would error on first dispatch. Funnel users into the
+                // settings modal instead so they BYOK first. The `loaded`
+                // flag is set to true on every bootstrap outcome (success
+                // OR error), so `!loaded` only blocks the gate during the
+                // in-flight initial fetch window — after that we fail
+                // closed on missing keys.
+                let has_keys = !pk.loaded || pk.summary.any_set();
+                drop(pk);
+                if !has_keys {
+                    let modal_already_open = ui.read().settings_modal_open;
+                    let mut ui_w = ui.write();
+                    // Cancel an armed placement — the user can't actually
+                    // place anything until they BYOK, and leaving
+                    // `creating_node = Some` set means the canvas stays in
+                    // ghost-preview mode behind the modal.
+                    ui_w.creating_node = None;
+                    ui_w.settings_modal_open = true;
+                    drop(ui_w);
+                    if !modal_already_open {
+                        toasts.write().push(
+                            ToastKind::Info,
+                            "Add an LLM API key to spawn agents".to_string(),
+                        );
+                    }
+                    return;
+                }
                 let mut ui_w = ui.write();
                 if ui_w.creating_node.is_some() {
                     ui_w.creating_node = None;

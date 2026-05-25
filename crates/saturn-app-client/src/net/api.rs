@@ -4,8 +4,9 @@ use serde::de::DeserializeOwned;
 use web_sys::RequestCredentials;
 
 use crate::models::{
-    AgentNode, AgentStatus, GithubAuthState, GraphEdgeData, HistoryEntry, UserRef,
-    HttpAuthKind, InboxMessage, Integration, IntegrationSummary, User, WorkstreamData,
+    AgentNode, AgentStatus, DefaultTierResponse, GithubAuthState, GraphEdgeData, HistoryEntry,
+    HttpAuthKind, InboxMessage, Integration, IntegrationSummary, ModelEntry, ModelsResponse,
+    ProviderKeysSummary, TierModels, TierName, User, UserRef, WorkstreamData,
 };
 use std::collections::HashMap;
 
@@ -723,6 +724,131 @@ pub struct AgentResponse {
     pub model: Option<String>,
 }
 
+// ============================================================================
+// BYOK provider-keys + tier-model settings — see docs/api/http.md → Provider
+// keys (BYOK) and the 2026-05-25 contract for tier-models endpoints.
+// ============================================================================
+
+pub async fn fetch_provider_keys() -> Result<ProviderKeysSummary, String> {
+    api_call(
+        get(&format!("{BASE_URL}/provider-keys")),
+        None,
+        "fetch_provider_keys",
+        false,
+    )
+    .await
+}
+
+pub async fn set_provider_key(provider: &str, value: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "provider": provider, "value": value });
+    api_call_unit(
+        post(&format!("{BASE_URL}/provider-keys")),
+        Some(&body),
+        "set_provider_key",
+        true,
+    )
+    .await
+}
+
+pub async fn delete_provider_key(provider: &str) -> Result<(), String> {
+    api_call_unit(
+        delete(&format!("{BASE_URL}/provider-keys/{provider}")),
+        None,
+        "delete_provider_key",
+        false,
+    )
+    .await
+}
+
+pub async fn fetch_tier_models() -> Result<TierModels, String> {
+    api_call(
+        get(&format!("{BASE_URL}/settings/tier-models")),
+        None,
+        "fetch_tier_models",
+        false,
+    )
+    .await
+}
+
+/// Sparse update: each of `cheap` / `normal` / `powerful` is sent only when
+/// `Some`. All-`None` is short-circuited locally — Saturn would 400 with
+/// `empty_body`; surfacing that as a wire error rather than a no-op invites
+/// caller bugs ("why didn't my POST work? oh, I forgot to pass anything").
+pub async fn set_tier_models(
+    cheap: Option<&str>,
+    normal: Option<&str>,
+    powerful: Option<&str>,
+) -> Result<(), String> {
+    if cheap.is_none() && normal.is_none() && powerful.is_none() {
+        return Err("set_tier_models called with no fields".into());
+    }
+    let mut body = serde_json::json!({});
+    if let Some(v) = cheap {
+        body["cheap"] = serde_json::json!(v);
+    }
+    if let Some(v) = normal {
+        body["normal"] = serde_json::json!(v);
+    }
+    if let Some(v) = powerful {
+        body["powerful"] = serde_json::json!(v);
+    }
+    api_call_unit(
+        post(&format!("{BASE_URL}/settings/tier-models")),
+        Some(&body),
+        "set_tier_models",
+        true,
+    )
+    .await
+}
+
+/// Built-in model catalog. Returns `[{id, genai_name, provider, label,
+/// dispatchable}]`. `dispatchable` is a server-computed snapshot against the
+/// current BYOK state — refresh on `models.updated` SSE events.
+pub async fn fetch_models() -> Result<Vec<ModelEntry>, String> {
+    let resp: ModelsResponse = api_call(
+        get(&format!("{BASE_URL}/models")),
+        None,
+        "fetch_models",
+        false,
+    )
+    .await?;
+    Ok(resp.models)
+}
+
+/// Revert a single tier's alias to the compile default. Idempotent on Saturn
+/// side. Pairs with the `tier_models_updated { model: null }` SSE event.
+pub async fn delete_tier_model(tier: TierName) -> Result<(), String> {
+    api_call_unit(
+        delete(&format!("{BASE_URL}/settings/tier-models/{}", tier.as_str())),
+        None,
+        "delete_tier_model",
+        false,
+    )
+    .await
+}
+
+pub async fn fetch_default_tier() -> Result<TierName, String> {
+    let resp: DefaultTierResponse = api_call(
+        get(&format!("{BASE_URL}/settings/models/default")),
+        None,
+        "fetch_default_tier",
+        false,
+    )
+    .await?;
+    Ok(resp.tier)
+}
+
+pub async fn set_default_tier(tier: TierName) -> Result<(), String> {
+    let body = serde_json::json!({ "tier": tier.as_str() });
+    api_call_unit(
+        post(&format!("{BASE_URL}/settings/models/default")),
+        Some(&body),
+        "set_default_tier",
+        true,
+    )
+    .await
+}
+
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {
     let body = serde_json::json!({ "value": value });
     api_call_unit(
@@ -781,6 +907,47 @@ pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, A
         return Err(AuthError::InvalidDisplayName(msg));
     }
     Err(AuthError::Network(format!("login returned status {status}")))
+}
+
+/// `PUT /me/display-name {display_name}` — rename the current user. Primary
+/// use case: edge-OAuth onboarding where Saturn auto-provisioned the row
+/// with a `user-<8hex>` fallback (name collision) and the user wants a real
+/// name. Trimmed + 64-char cap + reserved `"system"` rejected server-side;
+/// collisions with existing users / active agent titles return 409.
+pub async fn set_display_name(display_name: &str) -> Result<User, AuthError> {
+    let body = serde_json::json!({ "display_name": display_name });
+    let resp = put(&format!("{BASE_URL}/me/display-name"))
+        .json(&body)
+        .map_err(|e| AuthError::Network(format!("set_display_name serialize failed: {e}")))?
+        .send()
+        .await
+        .map_err(|e| AuthError::Network(format!("set_display_name request failed: {e}")))?;
+
+    let status = resp.status();
+    if status == 200 {
+        return resp
+            .json::<User>()
+            .await
+            .map_err(|e| AuthError::Network(format!("set_display_name parse failed: {e}")));
+    }
+    if status == 401 {
+        return Err(AuthError::Unauthorized);
+    }
+    if status == 400 || status == 409 {
+        let msg = resp
+            .json::<ApiErrorBody>()
+            .await
+            .map(|b| b.error)
+            .unwrap_or_else(|_| match status {
+                400 => "invalid display name".to_string(),
+                409 => "that name is taken".to_string(),
+                _ => "rename failed".to_string(),
+            });
+        return Err(AuthError::InvalidDisplayName(msg));
+    }
+    Err(AuthError::Network(format!(
+        "set_display_name returned status {status}"
+    )))
 }
 
 /// `PUT /me/timezone {timezone}` — set, change, or clear the stored zone.

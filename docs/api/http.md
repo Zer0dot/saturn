@@ -1,8 +1,12 @@
-# AMS HTTP API Reference
+# Saturn HTTP API Reference
 
 All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schemas, enums, and error format.
 
-**All endpoints except `POST /login` require a valid session cookie (`ams_session`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
+**All endpoints except `POST /login` require a valid session cookie (`saturn_session`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
+
+**Auto-provisioning:** when a request carries a verified `saturn_session` (HMAC matches `SATURN_SESSION__SECRET`) but no `users` row exists for its id, the middleware creates the row on the fly using the cookie value as both `id` and initial `display_name` (control chars stripped, capped at 64 chars, empty fallback `"user"`). This is the edge OAuth bridge — the edge mints cookies after Google verification and Saturn trusts the HMAC. The reserved `system` id is rejected with `403 forbidden`. Clients can rename via [`PUT /me/display-name`](#put-medisplay-name) after the first request.
+
+If the cookie value (after normalization) collides with an existing user's `display_name` OR an active agent's title, the middleware substitutes a salted `user-<8hex>` fallback so the client is never wedged at 500. The salt is server-side, derived from `SATURN_SESSION__SECRET`. Friends who see `user-3a7f1b2c` instead of their sub on first load can rename via `PUT /me/display-name`.
 
 ## Auth
 
@@ -12,6 +16,7 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 | POST | /logout | End the current session |
 | GET | /me | Return the currently logged-in user |
 | GET | /users | List all users that have ever logged in |
+| PUT | /me/display-name | Rename the current user |
 | PUT | /me/timezone | Set or clear the current user's IANA timezone |
 
 ### POST /login
@@ -28,11 +33,11 @@ All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schem
 
 - `display_name` is trimmed before validation
 - Must be non-empty after trim and ≤ 64 characters
-- Display names are unique per AMS instance — repeated logins with the same name return the same `User`
+- Display names are unique per Saturn instance — repeated logins with the same name return the same `User`
 - `timezone` is **optional** — IANA zone name (e.g. `"America/New_York"`, `"Europe/Berlin"`, `"Asia/Tokyo"`). When supplied on first login, persists on the user row so agents can look it up via the `get_timezone` tool. Validated against the `chrono-tz` IANA database; bogus values return `400 invalid_timezone`. Sending it on a repeat login also updates the stored value (a logged-in user moving across zones).
   - **Visualizer integration:** read from `Intl.DateTimeFormat().resolvedOptions().timeZone` and include in the body. If the user is already logged in (cookie present), prefer `PUT /me/timezone` over re-logging.
 
-**Response:** `User` (200), with `Set-Cookie: ams_session=...; HttpOnly; SameSite=Lax; Path=/`. The `User` body includes the `timezone` field (null if unset).
+**Response:** `User` (200), with `Set-Cookie: saturn_session=...; HttpOnly; SameSite=Lax; Path=/`. The `User` body includes the `timezone` field (null if unset).
 
 **Status:** 200, 400 (`invalid_display_name`, `invalid_timezone`), 500
 
@@ -58,6 +63,26 @@ Returns the currently authenticated user.
 
 ---
 
+### PUT /me/display-name
+
+Rename the current user. Primary client: edge-OAuth flows where the auto-provisioned display_name (initially derived from the opaque Google sub) is ugly and the user wants a real name.
+
+**Request:**
+```json
+{ "display_name": "alice" }
+```
+
+- Trimmed before validation
+- Must be non-empty after trim and ≤ 64 characters
+- `system` is reserved (case-insensitive)
+- Must not collide with an active agent's title or another user's display_name
+
+**Response:** updated `User` (200).
+
+**Status:** 200, 400 (`invalid_display_name`), 401 (`unauthorized`), 404 (`user_not_found`), 409 (`name_collision`), 500
+
+---
+
 ### PUT /me/timezone
 
 Set, change, or clear the current user's IANA timezone. The `get_timezone` agent tool reads from this — agents converting "9am" / "Monday morning" / "in two hours" requests into UTC cron expressions look it up here.
@@ -78,7 +103,7 @@ Set, change, or clear the current user's IANA timezone. The `get_timezone` agent
 
 ### GET /users
 
-Returns all users that have ever logged in to this AMS instance, ordered by `created_at` ascending. Used by the visualizer to resolve sender display names in message history.
+Returns all users that have ever logged in to this Saturn instance, ordered by `created_at` ascending. Used by the visualizer to resolve sender display names in message history.
 
 **Response:** `User[]` (200)
 
@@ -88,12 +113,12 @@ Returns all users that have ever logged in to this AMS instance, ordered by `cre
 
 ## GitHub OAuth
 
-Connects a single GitHub account to this AMS canvas. All agents share the connection — their `gh` CLI calls and `git push`/`git clone` operations authenticate as the connected account.
+Connects a single GitHub account to this Saturn canvas. All agents share the connection — their `gh` CLI calls and `git push`/`git clone` operations authenticate as the connected account.
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /auth/github/start | Initiate OAuth redirect to GitHub |
-| GET | /auth/github/callback | OAuth callback (handled by AMS; do not call from client code) |
+| GET | /auth/github/callback | OAuth callback (handled by Saturn; do not call from client code) |
 | GET | /auth/github/status | Current connection state (never returns the token) |
 | POST | /auth/github/disconnect | Clear the connection |
 
@@ -101,7 +126,7 @@ Connects a single GitHub account to this AMS canvas. All agents share the connec
 
 ```
 ┌─────────────┐      1. window.location = '/api/v1/auth/github/start'
-│ Visualizer  │ ─────────────────────────────────────────────────────▶ AMS
+│ Visualizer  │ ─────────────────────────────────────────────────────▶ Saturn
 └─────────────┘
                                                         2. Set state cookie
                                                         3. 303 → github.com/login/oauth/authorize?...
@@ -110,12 +135,12 @@ Connects a single GitHub account to this AMS canvas. All agents share the connec
 │ github.com │
 └────────────┘      5. 302 → {callback_url}?code=&state=
 
-                    6. AMS verifies state, exchanges code, fetches /user, saves connection
+                    6. Saturn verifies state, exchanges code, fetches /user, saves connection
                     7. 303 → {post_auth_redirect}?github_auth=success
                        (on failure: ?github_auth=error&code=<code>)
 
 ┌─────────────┐     8. Visualizer reads query params, shows toast, reloads state
-│ Visualizer  │ ◀──────────────────────────────────────────────────── AMS
+│ Visualizer  │ ◀──────────────────────────────────────────────────── Saturn
 │             │     9. GET /auth/github/status → { connected: true, ... }
 └─────────────┘     10. SSE: github.connected event fires for all canvas subscribers
 ```
@@ -124,7 +149,7 @@ The **callback** endpoint is invoked only by GitHub's redirect. The visualizer m
 
 ### GET /auth/github/start
 
-**This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's authorize page can redirect back to the callback on AMS's origin with cookies intact.
+**This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's authorize page can redirect back to the callback on Saturn's origin with cookies intact.
 
 **In the visualizer:**
 ```ts
@@ -138,10 +163,10 @@ fetch('/api/v1/auth/github/start', { credentials: 'include' });
 ```
 
 **Behavior:**
-1. Sets a signed HTTP-only `ams_github_oauth_state` cookie (short-lived, session-scoped) containing a random CSRF state value.
+1. Sets a signed HTTP-only `saturn_github_oauth_state` cookie (short-lived, session-scoped) containing a random CSRF state value.
 2. Returns a 303 redirect to `https://github.com/login/oauth/authorize` with `client_id`, `redirect_uri` (the configured `callback_url`), `scope`, and `state` query params.
 
-**Response:** `303 See Other` with `Location: https://github.com/login/oauth/authorize?...` and `Set-Cookie: ams_github_oauth_state=...`
+**Response:** `303 See Other` with `Location: https://github.com/login/oauth/authorize?...` and `Set-Cookie: saturn_github_oauth_state=...`
 
 **Status:** 303, 401 (`unauthorized`), 503 (`github_not_configured` — server has no GitHub OAuth credentials), 500
 
@@ -149,7 +174,7 @@ fetch('/api/v1/auth/github/start', { credentials: 'include' });
 
 ### GET /auth/github/callback
 
-**Handled by AMS; do not call from client code.** GitHub redirects the user here after authorization.
+**Handled by Saturn; do not call from client code.** GitHub redirects the user here after authorization.
 
 Query params: `code` + `state` on success, or `error` + `error_description` on denial.
 
@@ -170,7 +195,7 @@ Query params: `code` + `state` on success, or `error` + `error_description` on d
 | `missing_code` | GitHub didn't include `code` in the redirect (malformed request) |
 | `missing_state` | GitHub didn't include `state` (malformed request) |
 | `invalid_state` | State cookie missing/expired, OR state cookie doesn't match query param (CSRF signal) |
-| `session_lost` | No session cookie, or the cookie points to a user row that no longer exists (most commonly: AMS restarted with a wiped DB while the browser kept its old cookie). The fix is to log out and back in. |
+| `session_lost` | No session cookie, or the cookie points to a user row that no longer exists (most commonly: Saturn restarted with a wiped DB while the browser kept its old cookie). The fix is to log out and back in. |
 | `oauth_exchange_failed` | GitHub's token endpoint returned non-2xx or malformed JSON |
 | `github_user_fetch_failed` | `GET /user` on GitHub returned non-2xx or malformed JSON |
 | `db_error` | Failed to save the connection row |
@@ -216,7 +241,7 @@ Returns the current connection state. Safe to poll on bootstrap; the response ne
 - `github_login`: the GitHub account's login handle (`@octocat`)
 - `github_name`: the GitHub profile's display name. May be absent if the user hasn't set one on GitHub (omitted from the JSON, not `null`).
 - `scopes`: space- or comma-separated scope string as GitHub returned it
-- `connected_by`: the AMS user who performed the OAuth flow. May be absent if the referenced user was deleted.
+- `connected_by`: the Saturn user who performed the OAuth flow. May be absent if the referenced user was deleted.
 - **Never contains** `access_token` or any credential material
 
 **Live updates:** the visualizer should also subscribe to `github.connected` and `github.disconnected` SSE events — another user on the same canvas can change the connection state at any time, and the UI needs to reflect that without a refresh.
@@ -232,7 +257,7 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 **Effect:**
 - Deletes the `github_connection` row.
 - Emits `github.disconnected` SSE event to all canvas subscribers.
-- Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured the token will complete with it — AMS does not interrupt running commands.
+- Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured the token will complete with it — Saturn does not interrupt running commands.
 
 **Response (200):**
 ```json
@@ -890,7 +915,7 @@ Upload a file via multipart/form-data. Files are stored locally and can be refer
 
 Serve an uploaded file by filename. The filename is the content-addressed SHA-256 hash prefix assigned during upload (e.g. `a1b2c3d4e5f67890.png`).
 
-**Auth:** session-gated like the rest of `/api/v1`. URLs are not capability tokens — a leaked URL alone cannot fetch the file without a valid `ams_session` cookie.
+**Auth:** session-gated like the rest of `/api/v1`. URLs are not capability tokens — a leaked URL alone cannot fetch the file without a valid `saturn_session` cookie.
 
 **Response:** Raw file bytes with appropriate `Content-Type` and `Cache-Control: public, max-age=86400` headers.
 
@@ -1046,7 +1071,7 @@ The `/agents/{id}/integrations` family is the kind-discriminated successor to th
 - **`http`**: fully live (REST + agent tool `create_http_integration`). The catalog adds `auth_kind = url_inline` (URL-path credential substitution via `{{$credential}}` placeholder) and `credential_lookup_name` (sibling-credential reuse) — see [models.md](models.md) for the config shape.
 - **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` CRUD tools). REST POST returns 422 — agent tool is the headline path.
 - **`webhook`**: live via the agent tool path (`create_inbound_webhook`). The receiver lives at `POST /webhooks/{token}` (public, un-authenticated; URL token is the capability — see below). REST POST against `/agents/{id}/integrations` for `kind=webhook` returns 422 — agent tool is the headline path.
-- **`mcp`**: live via the agent tool path (`create_mcp_integration`). AMS spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
+- **`mcp`**: live via the agent tool path (`create_mcp_integration`). Saturn spawns the MCP server as a long-lived child process; tool catalog is exposed to the agent on the next turn prefixed `mcp_<name>_<tool>` (e.g. `mcp_telegram_send_message`). Credentials collected via per-env-var `ask_user` callbacks (`purpose='mcp_credential'`) and injected into the server's env at spawn. REST POST against `/agents/{id}/integrations` for `kind=mcp` returns 422 — agent tool is the headline path.
 - **`watcher`**: live via agent tools (`create_watcher` / `list_watchers` / `update_watcher` / `delete_watcher`, plus the catalog one-shot `install_common_integration`). Polling primitive — fires the agent only on non-empty stdout (no LLM cost while idle). `interval_seconds=0` is continuous-mode for HTTP long-polls (Telegram-style sub-3s latency). Credentials collected via per-env-var `ask_user` callbacks (`purpose='watcher_credential'`) or reused from sibling MCP integrations (`env_credentials_to_reuse`); injected into the spawn env at poll time. REST POST returns 422 — see the **Watchers** section below for the runtime surface (inbox payload framing, overflow file, auto-disable system messages, deletion semantics).
 
 | Method | Path | Description |
@@ -1171,9 +1196,9 @@ Public, un-authenticated receiver mounted **outside `/api/v1`** because external
 
 - `Authorization`
 - `Cookie`
-- `X-AMS-Webhook-*` (reserved for AMS-internal signaling)
+- `X-Saturn-Webhook-*` (reserved for Saturn-internal signaling)
 
-The receiver does not honour any inbound `X-AMS-Webhook-Secret` / `X-Hub-Signature` style header in v1 — the URL token is the only auth.
+The receiver does not honour any inbound `X-Saturn-Webhook-Secret` / `X-Hub-Signature` style header in v1 — the URL token is the only auth.
 
 **Inbox payload shape (per attached agent):**
 
@@ -1190,7 +1215,7 @@ Body:
 
 **Response:** **always `202 Accepted`** with `{"ok": true}` on the receiver path — including for unknown tokens, malformed kinds, terminated-only attached agents, etc. This is intentional: returning 404 on unknown tokens would let an attacker enumerate valid tokens via response-shape oracles. `5xx` responses indicate genuine internal failure (DB error, etc.) so the sender's built-in retry path delivers cleanly.
 
-**Delivery semantics:** **at-least-once.** Inserts to all attached agents' inboxes happen in a single DB transaction; on commit failure, the whole batch rolls back and the receiver returns 5xx, prompting the sender to retry. If your sender does not dedup, expect duplicates after retried failures. (No `X-AMS-Webhook-Delivery` idempotency header in v1.)
+**Delivery semantics:** **at-least-once.** Inserts to all attached agents' inboxes happen in a single DB transaction; on commit failure, the whole batch rolls back and the receiver returns 5xx, prompting the sender to retry. If your sender does not dedup, expect duplicates after retried failures. (No `X-Saturn-Webhook-Delivery` idempotency header in v1.)
 
 **Side effects on success:**
 
@@ -1198,7 +1223,7 @@ Body:
 - One `TriggerFired` SSE event with `kind: "webhook"` (the first delivered agent_id is named; per-recipient detail is in the `MessageSent` events).
 - `integrations.last_received_at` (in JSON config) is stamped with the current epoch second.
 
-**Operator config requirements:** the agent tool `create_inbound_webhook` requires `[api] external_base_url` (or `AMS_API__EXTERNAL_BASE_URL`) when AMS is bound to a non-loopback host. Without it, the tool returns a clear error rather than minting an unreachable URL. Loopback hosts (`127.0.0.1`, `::1`, `localhost`) derive `http://localhost:<port>` for dev.
+**Operator config requirements:** the agent tool `create_inbound_webhook` requires `[api] external_base_url` (or `SATURN_API__EXTERNAL_BASE_URL`) when Saturn is bound to a non-loopback host. Without it, the tool returns a clear error rather than minting an unreachable URL. Loopback hosts (`127.0.0.1`, `::1`, `localhost`) derive `http://localhost:<port>` for dev.
 
 **Status:** 202 (everything except 4xx/5xx below), 413 (body > 64KB), 500 (DB / internal failure).
 
@@ -1206,7 +1231,7 @@ Body:
 
 ## Watchers
 
-Polling primitive that fills the gap between schedules (timer-driven, every fire = LLM dispatch) and webhooks (push from external service, needs a public URL). The agent owns a small `poll_command`; AMS owns the schedule, sandbox, output capture, and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM cost. Headline use case: chat-style triggers (Telegram `getUpdates`, Slack-without-MCP) at sub-3-second latency via `interval_seconds=0` continuous mode.
+Polling primitive that fills the gap between schedules (timer-driven, every fire = LLM dispatch) and webhooks (push from external service, needs a public URL). The agent owns a small `poll_command`; Saturn owns the schedule, sandbox, output capture, and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM cost. Headline use case: chat-style triggers (Telegram `getUpdates`, Slack-without-MCP) at sub-3-second latency via `interval_seconds=0` continuous mode.
 
 There is **no REST surface** for watchers — they're agent-tool-only. REST `POST /agents/{id}/integrations` for `kind=watcher` returns `422 use_agent_tool` mirroring schedule / webhook / mcp.
 
@@ -1244,7 +1269,7 @@ Unknown placeholders pass through verbatim. The `[trigger:watcher:<id>]` prefix 
 
 ### Auto-disable
 
-After 20 consecutive errors, AMS flips `enabled = false` and posts a `MessageType::System` inbox message:
+After 20 consecutive errors, Saturn flips `enabled = false` and posts a `MessageType::System` inbox message:
 
 ```
 [watcher-auto-disabled:<integration_id>] Watcher '<name>' was auto-disabled after 20 consecutive failures. Last error: <stderr>. Re-enable with update_watcher(integration_id="<id>", enabled=true) once you've fixed the upstream issue.
@@ -1258,16 +1283,16 @@ On each consecutive error: `next_fire_at = now + min(max(interval_seconds, 1) * 
 
 ### Tight-loop detector
 
-If `interval_seconds = 0` AND the previous run took less than 100ms, AMS sleeps 100ms before reissuing. Stops a misconfigured continuous-mode watcher (e.g., `poll_command` that fails fast locally without hitting the network) from spawning subprocesses at >50Hz when the upstream rate-limit isn't reached.
+If `interval_seconds = 0` AND the previous run took less than 100ms, Saturn sleeps 100ms before reissuing. Stops a misconfigured continuous-mode watcher (e.g., `poll_command` that fails fast locally without hitting the network) from spawning subprocesses at >50Hz when the upstream rate-limit isn't reached.
 
 ### Credential model
 
 Two paths, can be combined:
 
-- **`env_credentials_to_collect: [{name, prompt, where_to_get?}]`** — AMS opens one `ask_user` callback per entry (`purpose='watcher_credential'`), encrypts the answer at rest under `watcher:<integration_id>:<env_var>`, and stores in the `credentials` table.
-- **`env_credentials_to_reuse: [{name, from_integration_id, from_env_var}]`** — reference a credential already collected on an attached MCP integration (currently MCP-only; HTTP integrations bind credentials differently). AMS validates the reference at create time (source must be attached, kind must be `mcp`, credential must exist).
+- **`env_credentials_to_collect: [{name, prompt, where_to_get?}]`** — Saturn opens one `ask_user` callback per entry (`purpose='watcher_credential'`), encrypts the answer at rest under `watcher:<integration_id>:<env_var>`, and stores in the `credentials` table.
+- **`env_credentials_to_reuse: [{name, from_integration_id, from_env_var}]`** — reference a credential already collected on an attached MCP integration (currently MCP-only; HTTP integrations bind credentials differently). Saturn validates the reference at create time (source must be attached, kind must be `mcp`, credential must exist).
 
-At poll time, every `credential_refs` entry is decrypted and injected via the spawn env. Plaintext lives only on the spawn task's stack — agent never sees it. The OS-level env-scrub (`apply_safe_env`) is applied before injection: AMS_* secrets and provider keys never cross the boundary.
+At poll time, every `credential_refs` entry is decrypted and injected via the spawn env. Plaintext lives only on the spawn task's stack — agent never sees it. The OS-level env-scrub (`apply_safe_env`) is applied before injection: SATURN_* secrets and provider keys never cross the boundary.
 
 ### Overflow file lifecycle
 
@@ -1275,11 +1300,134 @@ Per fire, the full uncapped stdout writes to `<workspace>/.watcher/<integration_
 
 ---
 
+## Model discovery
+
+Built-in model registry surfaced to the visualizer so it can render the spawn-picker dropdown without hardcoding the alias list, provider mapping, or display labels.
+
+**Scope (v0):** built-in CLI-shortcut aliases only (`haiku` / `sonnet` / `opus` / `kimi`). Operator `[models.*]` entries in `saturn.toml` are NOT enumerated — that's a self-hoster feature and the env-routed path is being retired. Custom-model support for hosted users belongs in a future runtime model registration endpoint.
+
+### GET /models
+
+**Response:**
+
+```json
+{
+  "models": [
+    {
+      "id": "haiku",
+      "genai_name": "claude-haiku-4-5",
+      "provider": "anthropic",
+      "label": "Claude Haiku 4.5",
+      "dispatchable": true
+    },
+    {
+      "id": "kimi",
+      "genai_name": "openai::kimi-k2.6",
+      "provider": "moonshot",
+      "label": "Kimi K2.6 (Moonshot)",
+      "dispatchable": false
+    }
+  ]
+}
+```
+
+- `id` — the CLI alias (`-m kimi`); what `POST /agents` accepts in the `model` field.
+- `genai_name` — fully resolved genai model string. Bare (`"claude-haiku-4-5"`) for native-adapter built-ins; namespaced (`"openai::kimi-k2.6"`) for entries that need alias-level routing (custom endpoint, alias-specific BYOK provider).
+- `provider` — BYOK slot that backs the entry. Matches the `provider` field on `/provider-keys`.
+- `label` — human-readable display name for the dropdown.
+- `dispatchable` — `true` iff the entry's `provider` BYOK slot is populated. Server-computed snapshot at request time; cross-referenced against `GET /provider-keys`.
+
+Order matches the compile-time registry (haiku, sonnet, opus, kimi). Visualizer alphabetizes for display if desired.
+
+**Status:** 200 on success, 401 without session.
+
+### SSE: `models.updated`
+
+Fires alongside `provider_key.updated` on every `POST` / `DELETE` to `/provider-keys` — i.e. whenever the dispatchable set may have shifted. Payload:
+
+```json
+{ "provider": "moonshot" }
+```
+
+Names the BYOK slot whose mutation triggered the change. Visualizer re-fetches `GET /models` (or updates client-side entries whose `provider` matches). NOT fired on tier-settings writes (those don't change the model list) or on startup.
+
+## Tier-model settings
+
+Per-tier model aliases (cheap/normal/powerful) and the default-tier selector live in the `settings` table. Reads/writes go through `AppState.tiers: Arc<RwLock<ResolvedTiers>>` so settings mutations are visible to the dispatcher on the very next agent turn — no restart needed.
+
+Stored values are **alias strings as POSTed** (e.g. `"kimi"`, `"haiku"`, or a raw namespaced `"openai::gpt-4o"`). The runtime resolves aliases to genai model strings via the merged-built-ins-plus-`[models.*]` map.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /settings/tier-models | Read current per-tier aliases |
+| POST | /settings/tier-models | Upsert one or more tier aliases (sparse) |
+| DELETE | /settings/tier-models/{tier} | Revert a single tier to `saturn.toml`/compile default |
+| GET | /settings/models/default | Read the current default-tier selector |
+| POST | /settings/models/default | Set the default-tier selector |
+
+### GET /settings/tier-models
+
+**Response:** `{cheap: string, normal: string, powerful: string}` — alias strings as last POSTed, or the `saturn.toml [tiers]` / compile-time default when nothing is stored. Compile defaults are all `"kimi"`.
+
+**Status:** 200, 401.
+
+### POST /settings/tier-models
+
+**Body:** `{cheap?: string, normal?: string, powerful?: string}` — sparse; only sent keys get upserted.
+
+Each provided alias must resolve via the merged models map (built-in aliases `haiku`/`sonnet`/`opus`/`kimi` + operator `[models.*]` entries) OR be a namespaced genai model name (`adapter::model`). Typos fail at this boundary.
+
+**Status:** 204 (success), 400 (`unknown_model` — alias doesn't resolve; `empty_body` — no fields), 401 (no session).
+
+### DELETE /settings/tier-models/{tier}
+
+Removes the DB override for `{tier}`. Subsequent reads return the `saturn.toml`/compile default for that slot.
+
+Idempotent — DELETEing a tier that was never POSTed still returns 204.
+
+`{tier}` must be one of `cheap` / `normal` / `powerful`.
+
+**Status:** 204 (success), 401, 404 (`unknown_tier`).
+
+### GET /settings/models/default
+
+**Response:** `{tier: "cheap"|"normal"|"powerful"}`. Returns the stored default-tier override, or `dispatcher.default_model` from `saturn.toml` (default `"normal"`) when unset.
+
+**Status:** 200, 401.
+
+### POST /settings/models/default
+
+**Body:** `{tier: "cheap"|"normal"|"powerful"}`. The selector chooses which tier drives `ResolvedTiers.default_model` (used when an agent's `model` field is `None`).
+
+**No DELETE on this endpoint** — the selector is always one of three values; revert-to-config happens by POSTing the saturn.toml default.
+
+**Status:** 204 (success), 400 (`invalid_tier`), 401.
+
+### SSE: `settings.tier_models_updated`
+
+Emitted on every `POST /settings/tier-models` (per tier — one event per modified key) and on every `DELETE /settings/tier-models/{tier}`. Payload:
+
+```json
+{ "tier": "normal", "model": "haiku", "set_by_user_id": "user-xyz" }
+```
+
+`model` is the alias string as POSTed. On DELETE, `model` is `null` — signal to the visualizer that the tier reverted to its `saturn.toml`/compile default.
+
+### SSE: `settings.default_tier_updated`
+
+Emitted on `POST /settings/models/default`. Payload:
+
+```json
+{ "tier": "powerful", "set_by_user_id": "user-xyz" }
+```
+
 ## Provider keys (BYOK)
 
-Bring-your-own-key endpoints for LLM provider API keys (Anthropic, OpenAI, Groq, Gemini, Cohere, xAI, DeepSeek). Keys are encrypted at rest with `AMS_CREDENTIALS__KEY` and held in memory by AMS; the genai service-target resolver reads the captured value on every LLM dispatch.
+Bring-your-own-key endpoints for LLM provider API keys (Anthropic, OpenAI, Groq, Gemini, Cohere, xAI, DeepSeek, Moonshot). Keys are encrypted at rest with `SATURN_CREDENTIALS__KEY` and held in memory by Saturn; the genai service-target resolver reads the captured value on every LLM dispatch.
 
 The deployment model is **BYOK-only**: there is no operator-env fallback for built-in adapters. If no key is set for the provider an agent needs, the next dispatch flips that agent to `errored` with an actionable message. Custom-model `[models.X.api_key_env]` configs are unaffected (env-read path still works).
+
+Moonshot is alias-routed rather than adapter-routed — the `kimi` model alias dispatches through the OpenAI adapter with a Moonshot endpoint, so the resolver picks the Moonshot BYOK slot off the alias's `byok_provider` field, never off `AdapterKind::OpenAI`. Real-OpenAI dispatches (gpt-4o, etc.) continue to read the OpenAI BYOK slot.
 
 Keys are stored canvas-globally (one row per provider; last writer wins) — there is no per-user routing in this version. Per-user routing is deferred to the multiplayer pivot.
 
@@ -1296,15 +1444,15 @@ Keys are stored canvas-globally (one row per provider; last writer wins) — the
 { "provider": "anthropic", "value": "sk-ant-..." }
 ```
 
-`provider` must be one of: `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, `deepseek`. UPSERT semantics — re-POSTing the same provider replaces the stored value.
+`provider` must be one of: `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, `deepseek`, `moonshot`. UPSERT semantics — re-POSTing the same provider replaces the stored value.
 
-The captured value is encrypted with `AMS_CREDENTIALS__KEY` before persisting. The handler does not log the value; the response body is empty; no SSE event payload carries the value either.
+The captured value is encrypted with `SATURN_CREDENTIALS__KEY` before persisting. The handler does not log the value; the response body is empty; no SSE event payload carries the value either.
 
 **Status:** 204 (success), 400 (invalid provider name, empty value), 401 (no session).
 
 ### GET /provider-keys
 
-**Response:** `{anthropic: bool, openai: bool, ..., deepseek: bool}` — booleans indicating which providers have a key set. **Never returns values.**
+**Response:** `{anthropic: bool, openai: bool, groq: bool, gemini: bool, cohere: bool, xai: bool, deepseek: bool, moonshot: bool}` — booleans indicating which providers have a key set. **Never returns values.**
 
 **Status:** 200 (success), 401 (no session).
 

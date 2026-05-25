@@ -282,4 +282,46 @@ pub enum SseEvent {
     /// fire in a single sweep on the next tick (no double-fires).
     #[serde(rename = "dispatcher_resumed")]
     DispatcherResumed,
+
+    /// A BYOK provider key was set or removed via `POST/DELETE /provider-keys`.
+    /// The key value is never on the wire — visualizer only flips the relevant
+    /// `ProviderKeysSummary` boolean inline.
+    #[serde(rename = "provider_key_updated")]
+    ProviderKeyUpdated {
+        provider: String,
+        kind: String,
+        #[serde(default)]
+        set_by_user_id: String,
+    },
+
+    /// One tier alias changed via `POST/DELETE /settings/tier-models`. `model`
+    /// is `Some` on POST (new alias), `None` on DELETE (revert to compile
+    /// default — visualizer should re-fetch the GET shape to get the new
+    /// effective value).
+    #[serde(rename = "tier_models_updated")]
+    TierModelsUpdated {
+        tier: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        set_by_user_id: String,
+    },
+
+    /// Default tier selector changed via `POST /settings/models/default`.
+    #[serde(rename = "default_tier_updated")]
+    DefaultTierUpdated {
+        tier: String,
+        #[serde(default)]
+        set_by_user_id: String,
+    },
+
+    /// Server-side model registry's `dispatchable` set may have shifted —
+    /// fires alongside `provider_key.updated` on every BYOK POST/DELETE.
+    /// `provider` names the slot that mutated; visualizer refetches
+    /// `GET /models` to pick up the new dispatchability bits.
+    #[serde(rename = "models_updated")]
+    ModelsUpdated {
+        #[serde(default)]
+        provider: String,
+    },
 }

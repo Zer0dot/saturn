@@ -35,7 +35,6 @@ pub fn Toolbar() -> Element {
     let github_auth = use_context::<Signal<GithubAuthState>>();
     let mut dispatcher = use_context::<Signal<DispatcherState>>();
 
-    let mut show_settings = use_signal(|| false);
     let mut show_stop_all = use_signal(|| false);
     let mut show_clear_all = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
@@ -361,8 +360,9 @@ pub fn Toolbar() -> Element {
                                 },
                                 title: "{tooltip}",
                                 onclick: move |_| {
-                                    ui.write().questions_panel_open = false;
-                                    show_settings.set(true);
+                                    let mut ui_w = ui.write();
+                                    ui_w.questions_panel_open = false;
+                                    ui_w.settings_modal_open = true;
                                 },
                                 GithubLogo { size: 16 }
                             }
@@ -373,7 +373,7 @@ pub fn Toolbar() -> Element {
                 button {
                     class: "text-mute hover:text-cream p-1 rounded transition-colors",
                     title: "Settings",
-                    onclick: move |_| show_settings.set(true),
+                    onclick: move |_| ui.write().settings_modal_open = true,
                     svg {
                         class: "w-4 h-4",
                         view_box: "0 0 20 20",
@@ -393,9 +393,9 @@ pub fn Toolbar() -> Element {
         if paused {
             PausedBanner {}
         }
-        if show_settings() {
+        if ui.read().settings_modal_open {
             SettingsModal {
-                on_close: move |_| show_settings.set(false),
+                on_close: move |_| ui.write().settings_modal_open = false,
             }
         }
         if show_stop_all() {

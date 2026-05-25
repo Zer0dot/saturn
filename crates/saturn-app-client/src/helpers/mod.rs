@@ -9,6 +9,7 @@ pub mod format;
 pub mod geometry;
 pub mod hooks;
 pub mod markdown;
+pub mod provider_models;
 pub mod schedule;
 pub mod storage;
 pub mod timezone;

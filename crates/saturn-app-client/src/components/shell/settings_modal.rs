@@ -1,7 +1,12 @@
 use dioxus::prelude::*;
 
 use crate::components::shell::{LabeledTextarea, ModalBackdrop};
-use crate::models::{CurrentUserState, GithubAuthState, ToastKind, ToastState};
+use crate::helpers::errors::report_api_error;
+use crate::helpers::provider_models::{label_for, prefill_tiers, PROVIDERS};
+use crate::models::{
+    CurrentUserState, GithubAuthState, ModelsState, ProviderKeysState, TierModelsState, TierName,
+    ToastKind, ToastState, UsersState,
+};
 use crate::net::api;
 
 #[component]
@@ -36,7 +41,15 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                 }
                 div {
                     class: "flex-1 overflow-y-auto",
+                    ProviderKeysSection {}
+                    div { class: "border-t border-gray-800" }
+                    TierModelsSection {}
+                    div { class: "border-t border-gray-800" }
+                    DefaultTierSection {}
+                    div { class: "border-t border-gray-800" }
                     SystemPromptSection { on_close }
+                    div { class: "border-t border-gray-800" }
+                    DisplayNameSection {}
                     div { class: "border-t border-gray-800" }
                     GithubSection {}
                 }
@@ -324,6 +337,620 @@ fn GithubConnectedView(
                 if disconnecting() { "Disconnecting..." } else { "Disconnect" }
             }
         }
+    }
+}
+
+// ============================================================================
+// BYOK provider-keys + tier-model sections
+// ============================================================================
+
+#[component]
+fn ProviderKeysSection() -> Element {
+    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+
+    let mut selected_provider = use_signal(|| PROVIDERS[0].id.to_string());
+    let mut key_input = use_signal(String::new);
+    let mut saving = use_signal(|| false);
+    let mut error_msg = use_signal(|| None::<String>);
+
+    let summary = provider_keys.read().summary.clone();
+    let any_set = summary.any_set();
+
+    let mut do_save = move || {
+        if saving() {
+            return;
+        }
+        let value = key_input.read().trim().to_string();
+        if value.is_empty() {
+            error_msg.set(Some("Paste a key first.".into()));
+            return;
+        }
+        let provider = selected_provider.read().clone();
+        // Snapshot the "was already set" bit BEFORE the wire flips the bool
+        // so the toast can distinguish first-time set vs overwrite. The
+        // contract is UPSERT — both are 204 — but the user wants different
+        // feedback.
+        let was_set = provider_keys.read().summary.get(&provider);
+        saving.set(true);
+        error_msg.set(None);
+        // Local signals (`saving`, `key_input`, `error_msg`) live with this
+        // component instance; if the user closes the modal mid-save, the
+        // conditional `if settings_modal_open { SettingsModal {} }` in toolbar
+        // unmounts the subtree and drops the signal storage. Resolved future
+        // writing through .set() would panic. try_write() short-circuits
+        // cleanly on a dropped signal. Toasts is a context signal
+        // (app-lifetime), so .write() is fine there.
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::set_provider_key(&provider, &value).await {
+                Ok(()) => {
+                    if let Ok(mut k) = key_input.try_write() {
+                        *k = String::new();
+                    }
+                    let verb = if was_set { "updated" } else { "saved" };
+                    toasts.write().push(
+                        ToastKind::Success,
+                        format!("{} key {verb}", label_for(&provider)),
+                    );
+                }
+                Err(e) => {
+                    // Inline `error_msg` IS the user-facing channel for save
+                    // failures — the toast would just say the same thing in
+                    // an uglier voice (raw wire status text). Console-log
+                    // the unfriendly form for debugging without surfacing it.
+                    web_sys::console::warn_1(
+                        &format!("set_provider_key failed: {e}").into(),
+                    );
+                    if let Ok(mut em) = error_msg.try_write() {
+                        *em = Some(friendly_byok_error(&e));
+                    }
+                }
+            }
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "p-4 flex flex-col gap-3",
+            h4 {
+                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
+                "API Keys"
+            }
+            p {
+                class: "text-xs text-gray-500",
+                "Saturn calls LLMs with your keys. Encrypted at rest, never echoed back."
+            }
+            // Add-key row
+            div {
+                class: "flex flex-col gap-2",
+                div {
+                    class: "flex gap-2",
+                    select {
+                        class: "flex-shrink-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold",
+                        value: "{selected_provider.read()}",
+                        onchange: move |evt| selected_provider.set(evt.value()),
+                        for p in PROVIDERS {
+                            option { value: "{p.id}", "{p.label}" }
+                        }
+                    }
+                    input {
+                        r#type: "password",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        placeholder: "Paste API key…",
+                        class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
+                        value: "{key_input.read()}",
+                        oninput: move |evt| key_input.set(evt.value()),
+                        onkeydown: move |evt: KeyboardEvent| {
+                            if evt.key() == Key::Enter {
+                                evt.prevent_default();
+                                do_save();
+                            }
+                        },
+                    }
+                    button {
+                        class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
+                        class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
+                        disabled: saving(),
+                        onclick: move |_| do_save(),
+                        if saving() { "Saving…" } else { "Save" }
+                    }
+                }
+                if let Some(ref err) = *error_msg.read() {
+                    p { class: "text-xs text-red-400", "{err}" }
+                }
+            }
+            // Set providers — clickable Remove rows
+            if any_set {
+                div {
+                    class: "flex flex-col gap-1.5 pt-1",
+                    for p in PROVIDERS.iter().filter(|p| summary.get(p.id)) {
+                        ProviderKeyRow { provider_id: p.id, provider_label: p.label }
+                    }
+                }
+            } else {
+                p {
+                    class: "text-[11px] text-amber-400/80 pt-1",
+                    "No keys set. Agents will error on dispatch until you add one."
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ProviderKeyRow(provider_id: &'static str, provider_label: &'static str) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut removing = use_signal(|| false);
+
+    let on_remove = move |_| {
+        if removing() {
+            return;
+        }
+        let msg = format!(
+            "Remove the {provider_label} API key? Agents using {provider_label} models will error on the next dispatch."
+        );
+        let confirmed = web_sys::window()
+            .and_then(|w| w.confirm_with_message(&msg).ok())
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        removing.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::delete_provider_key(provider_id).await {
+                Ok(()) => toasts
+                    .write()
+                    .push(ToastKind::Info, format!("{provider_label} key removed")),
+                Err(e) => report_api_error(&mut toasts, "Remove provider key", e),
+            }
+            // try_write — row may have been unmounted by SSE-driven re-render
+            // when the parent's `if any_set` flips false.
+            if let Ok(mut r) = removing.try_write() {
+                *r = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "flex items-center justify-between gap-2 text-xs px-2 py-1.5 bg-gray-800/40 border border-gray-800 rounded",
+            div {
+                class: "flex items-center gap-2 min-w-0",
+                span {
+                    class: "w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0",
+                }
+                span { class: "text-cream truncate", "{provider_label}" }
+            }
+            button {
+                class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40 disabled:opacity-50",
+                disabled: removing(),
+                onclick: on_remove,
+                if removing() { "Removing…" } else { "Remove" }
+            }
+        }
+    }
+}
+
+/// Map common 400-code error strings from Saturn's BYOK endpoint to a
+/// user-readable line. Catches the two documented 400 codes; everything else
+/// (401, 5xx, network) collapses to a generic retry prompt rather than
+/// dumping raw status text into the modal.
+fn friendly_byok_error(err: &str) -> String {
+    if err.contains("empty_value") {
+        "Empty value rejected — paste an actual key.".into()
+    } else if err.contains("invalid_provider") {
+        "Saturn doesn't recognize that provider.".into()
+    } else if err.contains("returned 401") {
+        "Session expired — refresh the page and sign in again.".into()
+    } else {
+        "Couldn't save — try again.".into()
+    }
+}
+
+#[component]
+fn TierModelsSection() -> Element {
+    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let tier_models = use_context::<Signal<TierModelsState>>();
+    let models_registry = use_context::<Signal<ModelsState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut saving = use_signal(|| false);
+
+    let summary = provider_keys.read().summary.clone();
+    // Dispatchable set comes from Saturn's `/models` registry now —
+    // server-computed snapshot against the live BYOK state. Used to be
+    // hardcoded in `provider_models.rs`; switched once Saturn shipped the
+    // endpoint so new aliases (operator [models.*] entries, future
+    // built-ins) surface without a visualizer release.
+    let aliases = models_registry.read().dispatchable_ids();
+    let state = tier_models.read().clone();
+
+    let (pf_cheap, pf_normal, pf_powerful) = prefill_tiers(&summary);
+    let prefill_available = pf_cheap.is_some() || pf_normal.is_some() || pf_powerful.is_some();
+
+    // Did the prefill actually differ from current state? Don't show the button
+    // when current tiers already match the recommendation.
+    let prefill_would_change = (pf_cheap.is_some_and(|v| v != state.tiers.cheap))
+        || (pf_normal.is_some_and(|v| v != state.tiers.normal))
+        || (pf_powerful.is_some_and(|v| v != state.tiers.powerful));
+
+    // If a prefill recommendation references an alias the server doesn't
+    // consider dispatchable right now (e.g. user has Anthropic-key but the
+    // `/models` registry hasn't loaded yet), skip the button — the
+    // recommendation could just confuse the user.
+    let prefill_aliases_dispatchable = [pf_cheap, pf_normal, pf_powerful]
+        .iter()
+        .flatten()
+        .all(|alias| aliases.iter().any(|a| a == alias));
+
+    let do_prefill = move |_| {
+        if saving() {
+            return;
+        }
+        saving.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::set_tier_models(pf_cheap, pf_normal, pf_powerful).await {
+                Ok(()) => toasts
+                    .write()
+                    .push(ToastKind::Success, "Tier defaults set".to_string()),
+                Err(e) => report_api_error(&mut toasts, "Set tier models", e),
+            }
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "p-4 flex flex-col gap-3",
+            div {
+                class: "flex items-center justify-between gap-2",
+                h4 {
+                    class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
+                    "Model Tiers"
+                }
+                if prefill_available && prefill_would_change && prefill_aliases_dispatchable {
+                    button {
+                        class: "text-[11px] px-2 py-0.5 rounded border border-gold/50 text-gold hover:bg-gold/10 disabled:opacity-50",
+                        disabled: saving(),
+                        onclick: do_prefill,
+                        "Auto-prefill from keys"
+                    }
+                }
+            }
+            p {
+                class: "text-xs text-gray-500",
+                "Which model each tier maps to. Agents that don't pin a model use the default tier below."
+            }
+            if aliases.is_empty() {
+                p {
+                    class: "text-[11px] text-amber-400/80",
+                    "No dispatchable models yet — add an Anthropic or Moonshot key above."
+                }
+            }
+            TierRow { tier: TierName::Cheap,    current: state.tiers.cheap.clone(),    aliases: aliases.clone() }
+            TierRow { tier: TierName::Normal,   current: state.tiers.normal.clone(),   aliases: aliases.clone() }
+            TierRow { tier: TierName::Powerful, current: state.tiers.powerful.clone(), aliases: aliases.clone() }
+        }
+    }
+}
+
+#[component]
+fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut saving = use_signal(|| false);
+
+    let tier_label = match tier {
+        TierName::Cheap => "Cheap",
+        TierName::Normal => "Normal",
+        TierName::Powerful => "Powerful",
+    };
+
+    // `current` may not be in the dispatchable-aliases list (e.g. provider key
+    // was removed but the tier still points at it). Surface it as a disabled
+    // option so the dropdown reflects reality.
+    let current_in_list = aliases.iter().any(|a| a == &current);
+    let current_clone = current.clone();
+
+    let on_change = move |evt: Event<FormData>| {
+        if saving() {
+            return;
+        }
+        let value = evt.value();
+        if value.is_empty() || value == current_clone {
+            return;
+        }
+        saving.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            let res = match tier {
+                TierName::Cheap => api::set_tier_models(Some(&value), None, None).await,
+                TierName::Normal => api::set_tier_models(None, Some(&value), None).await,
+                TierName::Powerful => api::set_tier_models(None, None, Some(&value)).await,
+            };
+            if let Err(e) = res {
+                report_api_error(&mut toasts, "Set tier model", e);
+            }
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
+        });
+    };
+
+    let on_reset = move |_| {
+        if saving() {
+            return;
+        }
+        saving.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::delete_tier_model(tier).await {
+                // Success toast — the visible result (dropdown swap) only fires
+                // if the compile default differs from the previous value, so a
+                // silent success leaves the user wondering whether the click
+                // registered. Toast gives unconditional feedback.
+                Ok(()) => toasts.write().push(
+                    ToastKind::Info,
+                    format!("{} tier reset to default", match tier {
+                        TierName::Cheap => "Cheap",
+                        TierName::Normal => "Normal",
+                        TierName::Powerful => "Powerful",
+                    }),
+                ),
+                Err(e) => report_api_error(&mut toasts, "Reset tier model", e),
+            }
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "flex items-center gap-2",
+            span {
+                class: "text-xs text-mute w-20 flex-shrink-0",
+                "{tier_label}"
+            }
+            select {
+                class: "flex-1 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold disabled:opacity-50",
+                disabled: saving() || aliases.is_empty(),
+                value: "{current}",
+                onchange: on_change,
+                if !current_in_list && !current.is_empty() {
+                    option { value: "{current}", disabled: true, "{current} (no key)" }
+                }
+                for alias in aliases.iter() {
+                    option { value: "{alias}", "{alias}" }
+                }
+            }
+            button {
+                class: "text-[11px] px-2 py-1 rounded text-mute hover:text-cream hover:bg-gray-800 disabled:opacity-30 flex-shrink-0",
+                title: "Reset to compile default",
+                disabled: saving(),
+                onclick: on_reset,
+                "Reset"
+            }
+        }
+    }
+}
+
+#[component]
+fn DefaultTierSection() -> Element {
+    let tier_models = use_context::<Signal<TierModelsState>>();
+    let current = tier_models.read().default_tier;
+
+    rsx! {
+        div {
+            class: "p-4 flex flex-col gap-3",
+            h4 {
+                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
+                "Default Tier"
+            }
+            p {
+                class: "text-xs text-gray-500",
+                "Tier used by agents that don't pin a model."
+            }
+            div {
+                class: "flex gap-2",
+                DefaultTierButton { tier: TierName::Cheap,    current }
+                DefaultTierButton { tier: TierName::Normal,   current }
+                DefaultTierButton { tier: TierName::Powerful, current }
+            }
+        }
+    }
+}
+
+#[component]
+fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut saving = use_signal(|| false);
+
+    let label = match tier {
+        TierName::Cheap => "Cheap",
+        TierName::Normal => "Normal",
+        TierName::Powerful => "Powerful",
+    };
+    let is_current = tier == current;
+
+    rsx! {
+        button {
+            class: "flex-1 text-xs px-3 py-1.5 rounded border transition-colors disabled:opacity-50",
+            class: if is_current { "border-gold text-gold bg-gold/10" } else { "border-gray-700 text-mute hover:text-cream hover:border-gray-600" },
+            disabled: saving() || is_current,
+            onclick: move |_| {
+                if saving() { return; }
+                saving.set(true);
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(e) = api::set_default_tier(tier).await {
+                        report_api_error(&mut toasts, "Set default tier", e);
+                    }
+                    if let Ok(mut s) = saving.try_write() {
+                        *s = false;
+                    }
+                });
+            },
+            "{label}"
+        }
+    }
+}
+
+// ============================================================================
+// Display name rename — for users who landed with the Saturn-side
+// `user-<8hex>` fallback (cookie value collided with an existing user/agent
+// title at first sign-in) and want a real name.
+// ============================================================================
+
+#[component]
+fn DisplayNameSection() -> Element {
+    let mut current_user = use_context::<Signal<CurrentUserState>>();
+    let mut users = use_context::<Signal<UsersState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+
+    let mut input = use_signal(|| {
+        current_user
+            .read()
+            .user
+            .as_ref()
+            .map(|u| u.display_name.clone())
+            .unwrap_or_default()
+    });
+    let mut saving = use_signal(|| false);
+    let mut error_msg = use_signal(|| None::<String>);
+
+    // Track the current user's name in a signal so we can detect external
+    // changes (another tab renamed; or the initial /me fetch landed after
+    // first render) and reseed the input. Without this, the input freezes
+    // on its first value forever.
+    let mut seeded_for = use_signal(|| None::<String>);
+    let live_name = current_user
+        .read()
+        .user
+        .as_ref()
+        .map(|u| u.display_name.clone());
+    if seeded_for() != live_name {
+        if let Some(ref n) = live_name {
+            input.set(n.clone());
+        }
+        seeded_for.set(live_name.clone());
+    }
+
+    let mut do_save = move || {
+        if saving() {
+            return;
+        }
+        let value = input.read().trim().to_string();
+        if value.is_empty() {
+            error_msg.set(Some("Pick a name.".into()));
+            return;
+        }
+        let current_name = current_user
+            .read()
+            .user
+            .as_ref()
+            .map(|u| u.display_name.clone())
+            .unwrap_or_default();
+        if value == current_name {
+            // No-op; don't pester the server.
+            return;
+        }
+        saving.set(true);
+        error_msg.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match crate::net::api::set_display_name(&value).await {
+                Ok(user) => {
+                    let new_name = user.display_name.clone();
+                    let user_id = user.id.clone();
+                    // Mirror into UsersState so anything resolving by id
+                    // (sender attribution, asked-questions panel) sees the
+                    // new name without a reload. There's no SSE event for
+                    // display-name updates today; other users' views go
+                    // stale until they refetch /users.
+                    if let Ok(mut us) = users.try_write() {
+                        us.users.insert(user_id, user.clone());
+                    }
+                    if let Ok(mut cu) = current_user.try_write() {
+                        cu.user = Some(user);
+                    }
+                    toasts.write().push(
+                        ToastKind::Success,
+                        format!("Renamed to {new_name}"),
+                    );
+                }
+                Err(e) => {
+                    let friendly = friendly_rename_error(&e);
+                    if let Ok(mut em) = error_msg.try_write() {
+                        *em = Some(friendly);
+                    }
+                    web_sys::console::warn_1(
+                        &format!("set_display_name failed: {e}").into(),
+                    );
+                }
+            }
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "p-4 flex flex-col gap-3",
+            h4 {
+                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
+                "Display Name"
+            }
+            p {
+                class: "text-xs text-gray-500",
+                "What other users on this canvas see. Agents may reference you by this name."
+            }
+            div {
+                class: "flex gap-2",
+                input {
+                    r#type: "text",
+                    autocomplete: "off",
+                    spellcheck: "false",
+                    maxlength: "64",
+                    class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold",
+                    value: "{input.read()}",
+                    oninput: move |evt| input.set(evt.value()),
+                    onkeydown: move |evt: KeyboardEvent| {
+                        if evt.key() == Key::Enter {
+                            evt.prevent_default();
+                            do_save();
+                        }
+                    },
+                }
+                button {
+                    class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
+                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
+                    disabled: saving(),
+                    onclick: move |_| do_save(),
+                    if saving() { "Saving…" } else { "Save" }
+                }
+            }
+            if let Some(ref err) = *error_msg.read() {
+                p { class: "text-xs text-red-400", "{err}" }
+            }
+        }
+    }
+}
+
+fn friendly_rename_error(err: &crate::net::api::AuthError) -> String {
+    use crate::net::api::AuthError;
+    match err {
+        AuthError::Unauthorized => {
+            "Session expired — refresh the page and sign in again.".into()
+        }
+        AuthError::InvalidDisplayName(msg) => {
+            // Saturn returns the structured error body; surface it verbatim
+            // (it's already user-readable per docs/api/http.md). Catches
+            // both `invalid_display_name` (400) and `name_collision` (409).
+            msg.clone()
+        }
+        AuthError::Network(_) => "Couldn't save — try again.".into(),
     }
 }
 

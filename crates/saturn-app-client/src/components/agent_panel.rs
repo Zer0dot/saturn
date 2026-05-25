@@ -295,10 +295,13 @@ pub fn AgentPanel(agent_id: String) -> Element {
             // Errored banner — sits at panel level (not per-tab) so the error
             // context is visible regardless of which tab the user is on.
             // Cleared by `handle_status_changed` when Saturn atomically clears
-            // `error_message` on transition out of errored.
+            // `error_message` on transition out of errored. Renders even when
+            // `error_message` is None (Saturn race, restart, or a path that
+            // didn't persist the detail) so Retry is always reachable.
             if matches!(status, AgentStatus::Errored) {
-                if let Some(msg) = node.error_message.clone() {
-                    ErroredBanner { agent_id: agent_id.clone(), error_message: msg }
+                ErroredBanner {
+                    agent_id: agent_id.clone(),
+                    error_message: node.error_message.clone(),
                 }
             }
 
@@ -367,9 +370,11 @@ pub fn AgentPanel(agent_id: String) -> Element {
 /// Red banner shown above the tab bar when an agent is halted on an LLM
 /// error. Retry button posts `/agents/{id}/retry`; success path doesn't
 /// mutate local state — the resulting `agent.status_changed{idle}` SSE
-/// event clears the banner via the existing handler.
+/// event clears the banner via the existing handler. `error_message` is
+/// optional so the banner stays present (and Retry stays clickable) even
+/// when Saturn didn't surface a per-message description.
 #[component]
-fn ErroredBanner(agent_id: String, error_message: String) -> Element {
+fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut retrying = use_signal(|| false);
     let aid = agent_id.clone();
@@ -382,7 +387,11 @@ fn ErroredBanner(agent_id: String, error_message: String) -> Element {
                 div { class: "text-[10px] font-medium text-red-300 uppercase tracking-wide mb-0.5", "LLM error — agent halted" }
                 div {
                     class: "text-xs text-red-100 font-mono break-words whitespace-pre-wrap",
-                    "{error_message}"
+                    if let Some(ref msg) = error_message {
+                        "{msg}"
+                    } else {
+                        "Cause not captured. Retry re-runs the queued message; if it fails again, check the agent's last inbox entry and the LLM provider's status."
+                    }
                 }
             }
             button {

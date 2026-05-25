@@ -34,6 +34,9 @@ pub struct SseSignals {
     pub users: Signal<UsersState>,
     pub current_user: Signal<CurrentUserState>,
     pub integrations: Signal<IntegrationsState>,
+    pub provider_keys: Signal<ProviderKeysState>,
+    pub tier_models: Signal<TierModelsState>,
+    pub models_registry: Signal<ModelsState>,
 }
 
 const EVENT_NAMES: &[&str] = &[
@@ -77,6 +80,10 @@ const EVENT_NAMES: &[&str] = &[
     "trigger.fired",
     "dispatcher.paused",
     "dispatcher.resumed",
+    "provider_key.updated",
+    "settings.tier_models_updated",
+    "settings.default_tier_updated",
+    "models.updated",
 ];
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -347,6 +354,14 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::TriggerFired { agent_id, .. } => handle_trigger_fired(ctx, agent_id),
         SseEvent::DispatcherPaused { paused_since } => handle_dispatcher_paused(ctx, paused_since),
         SseEvent::DispatcherResumed => handle_dispatcher_resumed(ctx),
+        SseEvent::ProviderKeyUpdated { provider, kind, .. } => {
+            handle_provider_key_updated(ctx, provider, kind)
+        }
+        SseEvent::TierModelsUpdated { tier, model, .. } => {
+            handle_tier_models_updated(ctx, tier, model)
+        }
+        SseEvent::DefaultTierUpdated { tier, .. } => handle_default_tier_updated(ctx, tier),
+        SseEvent::ModelsUpdated { .. } => handle_models_updated(ctx),
     }
 }
 
@@ -980,6 +995,57 @@ fn handle_dispatcher_resumed(ctx: SseSignals) {
     let mut d = dispatcher.write();
     d.paused = false;
     d.paused_since = None;
+}
+
+fn handle_provider_key_updated(ctx: SseSignals, provider: String, kind: String) {
+    let SseSignals { mut provider_keys, .. } = ctx;
+    let value = kind == "set";
+    provider_keys.write().summary.set(&provider, value);
+}
+
+fn handle_tier_models_updated(ctx: SseSignals, tier: String, model: Option<String>) {
+    let Some(tier_name) = TierName::from_str(&tier) else {
+        return;
+    };
+    let SseSignals { mut tier_models, .. } = ctx;
+    if let Some(m) = model {
+        tier_models.write().set_alias(tier_name, m);
+    } else {
+        // Revert-to-compile-default: re-fetch the GET shape so we land on
+        // whatever the server's now serving.
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(fresh) = crate::net::api::fetch_tier_models().await {
+                if let Ok(mut st) = tier_models.try_write() {
+                    st.tiers = fresh;
+                }
+            }
+        });
+    }
+}
+
+fn handle_default_tier_updated(ctx: SseSignals, tier: String) {
+    let Some(tier_name) = TierName::from_str(&tier) else {
+        return;
+    };
+    let SseSignals { mut tier_models, .. } = ctx;
+    tier_models.write().default_tier = tier_name;
+}
+
+/// `models.updated` fires alongside `provider_key.updated` whenever the
+/// server-computed `dispatchable` set may have shifted. The payload's
+/// `provider` field is just a hint — we re-fetch the whole list rather than
+/// patching one entry, since the cost is small (one GET, <2KB) and the
+/// invalidation is rare. Could be made surgical if it becomes a hot path.
+fn handle_models_updated(ctx: SseSignals) {
+    let SseSignals { mut models_registry, .. } = ctx;
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(models) = crate::net::api::fetch_models().await {
+            if let Ok(mut st) = models_registry.try_write() {
+                st.models = models;
+                st.loaded = true;
+            }
+        }
+    });
 }
 
 /// Resolve a user_id into a toast-friendly actor string: "You" when it matches

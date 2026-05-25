@@ -4,7 +4,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::models::{GraphState, ToastState, UiState};
+use crate::models::{GraphState, ModelsState, ToastState, UiState};
 use crate::net::api;
 
 const DEBOUNCE_MS: u32 = 1000;
@@ -15,20 +15,11 @@ enum SaveMode {
     Immediate,
 }
 
-/// Available model presets shown in the config dropdown. Empty string = use Saturn
-/// tier default (sent as JSON null). Swap for a `GET /models` fetch when Saturn
-/// exposes that endpoint.
-const MODEL_OPTIONS: &[(&str, &str)] = &[
-    ("", "Default (tier)"),
-    ("claude-opus-4-6", "Claude Opus 4.6"),
-    ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
-    ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
-];
-
 #[component]
 pub fn ConfigView(agent_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let ui = use_context::<Signal<UiState>>();
+    let models_registry = use_context::<Signal<ModelsState>>();
 
     // Monotonic ticket bumped on every keystroke (Debounced) and every Enter /
     // Save click (Immediate). The single save effect reads `(mode, ticket)`,
@@ -166,6 +157,30 @@ pub fn ConfigView(agent_id: String) -> Element {
     };
     drop(graph_r);
 
+    // Model picker entries come from Saturn's `/models` registry. The option
+    // `value` is the registry entry's **genai_name** (e.g. `openai::kimi-k2.6`),
+    // not its alias `id` (`kimi`). Reason: Saturn's `POST/PUT /agents` model
+    // field doesn't run through the alias resolver that tier-models uses —
+    // sending the bare alias "kimi" lands at the Ollama adapter at dispatch
+    // time instead of Moonshot. Sending the fully-namespaced genai_name lets
+    // the dispatcher route correctly without the resolver.
+    let registry = models_registry.read();
+    let stored_in_registry =
+        model.is_empty() || registry.models.iter().any(|m| m.genai_name == model);
+    let registry_entries: Vec<(String, String, bool)> = registry
+        .models
+        .iter()
+        .map(|m| {
+            let label = if m.dispatchable {
+                m.label.clone()
+            } else {
+                format!("{} (no key)", m.label)
+            };
+            (m.genai_name.clone(), label, !m.dispatchable)
+        })
+        .collect();
+    drop(registry);
+
     let agent_for_title = agent_id.clone();
     let agent_for_addendum = agent_id.clone();
     let agent_for_model = agent_id.clone();
@@ -275,10 +290,32 @@ pub fn ConfigView(agent_id: String) -> Element {
                         save_request.set((SaveMode::Debounced, next));
                         save_status.set("");
                     },
-                    for (value, label) in MODEL_OPTIONS.iter() {
+                    // "Default (tier)" sentinel — empty string serializes to
+                    // JSON null in the agent body, which Saturn interprets as
+                    // "use the configured default tier."
+                    option {
+                        value: "",
+                        selected: model.is_empty(),
+                        "Default (tier)"
+                    }
+                    // Surface a stored value that the registry doesn't know
+                    // about so the dropdown reflects reality (e.g. legacy
+                    // raw genai names like `claude-opus-4-6` from before the
+                    // alias refactor). Disabled so the user must replace it
+                    // with a known entry to "fix" the agent.
+                    if !stored_in_registry {
+                        option {
+                            value: "{model}",
+                            selected: true,
+                            disabled: true,
+                            "{model} (unknown)"
+                        }
+                    }
+                    for (value, label, is_disabled) in registry_entries.iter() {
                         option {
                             value: "{value}",
-                            selected: *value == model.as_str(),
+                            selected: value == &model,
+                            disabled: *is_disabled,
                             "{label}"
                         }
                     }

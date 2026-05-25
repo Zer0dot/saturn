@@ -21,9 +21,10 @@ use components::sim_loop::SimLoop;
 use models::{
     AgentNode, AgentStatus, AskUserState, AskedEdgesState, AskedQuestionsState, ConnectionState,
     CurrentUserState, DispatcherState, Edge, EdgeKey, FilesState, GithubAuthState, GraphState,
-    HistoryStreamState, InboxStreamState, IntegrationsState, LightboxState, NodePositions,
-    ParticleState, PendingSendsState, PointerState, Position, PresenceState, SimParams, SimState,
-    StreamingState, ToastKind, ToastState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    HistoryStreamState, InboxStreamState, IntegrationsState, LightboxState, ModelsState,
+    NodePositions, ParticleState, PendingSendsState, PointerState, Position, PresenceState,
+    ProviderKeysState, SimParams, SimState, StreamingState, TierModelsState, ToastKind, ToastState,
+    UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -94,6 +95,9 @@ fn App() -> Element {
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     let _lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));
+    let provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
+    let tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
+    let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
@@ -335,7 +339,75 @@ fn App() -> Element {
         net::sse::connect_sse(net::sse::SseSignals {
             graph, positions, sim, conn, dispatcher, workstreams, ui, particles,
             history_stream, inbox_stream, streaming, ask_user, asked_edges, asked_questions, files,
-            github_auth, toasts, users, current_user, integrations,
+            github_auth, toasts, users, current_user, integrations, provider_keys, tier_models,
+            models_registry,
+        });
+
+        // BYOK + tier-model + model-registry bootstrap — runs as a SIBLING
+        // task to the graph fetch below (not nested inside its Ok arm). If
+        // the graph fetch fails and we fall back to mock_graph, this still
+        // completes — the spawn-gate would otherwise stay open forever
+        // because `loaded` wouldn't get set. Four independent GETs run
+        // concurrently via join4; `loaded = true` is asserted on every
+        // outcome so the gate fails CLOSED on network errors.
+        wasm_bindgen_futures::spawn_local(async move {
+            let (pk_res, tm_res, dt_res, models_res) = futures_util::future::join4(
+                net::api::fetch_provider_keys(),
+                net::api::fetch_tier_models(),
+                net::api::fetch_default_tier(),
+                net::api::fetch_models(),
+            )
+            .await;
+
+            {
+                let mut provider_keys = provider_keys;
+                let mut st = provider_keys.write();
+                match pk_res {
+                    Ok(summary) => st.summary = summary,
+                    Err(e) => helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Fetch provider keys",
+                        &e,
+                    ),
+                }
+                st.loaded = true;
+            }
+
+            {
+                let mut tier_models = tier_models;
+                let mut st = tier_models.write();
+                match tm_res {
+                    Ok(tiers) => st.tiers = tiers,
+                    Err(e) => helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Fetch tier models",
+                        &e,
+                    ),
+                }
+                match dt_res {
+                    Ok(tier) => st.default_tier = tier,
+                    Err(e) => helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Fetch default tier",
+                        &e,
+                    ),
+                }
+                st.loaded = true;
+            }
+
+            {
+                let mut models_registry = models_registry;
+                let mut st = models_registry.write();
+                match models_res {
+                    Ok(models) => st.models = models,
+                    Err(e) => helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Fetch models",
+                        &e,
+                    ),
+                }
+                st.loaded = true;
+            }
         });
 
         wasm_bindgen_futures::spawn_local(async move {
