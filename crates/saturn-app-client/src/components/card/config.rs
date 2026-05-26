@@ -166,19 +166,25 @@ pub fn ConfigView(agent_id: String) -> Element {
     // the meaningful axis once they've set up the tier picker in Settings.
     let registry = models_registry.read();
     let tier_state = tier_models.read();
-    // alias → tier name lookup. If multiple tiers map to the same alias
-    // (common after "Auto-prefill from keys" with Moonshot — all three tiers
-    // = kimi), pick the lowest tier so the label stays terse.
-    let tier_for_alias = |alias: &str| -> Option<&'static str> {
-        if tier_state.tiers.cheap == alias {
-            Some("Cheap")
-        } else if tier_state.tiers.normal == alias {
-            Some("Normal")
-        } else if tier_state.tiers.powerful == alias {
-            Some("Powerful")
-        } else {
-            None
+    // alias → tier names lookup. When multiple tiers map to the same alias
+    // (e.g. Normal=Powerful=sonnet, common when the user only has Anthropic
+    // keys), surface all of them joined with `/` so every tier is visible
+    // — otherwise tiers further down the list silently disappear when they
+    // overlap with earlier ones.
+    let tiers_for_alias = |alias: &str| -> Vec<&'static str> {
+        let mut tiers = Vec::new();
+        if !alias.is_empty() {
+            if tier_state.tiers.cheap == alias {
+                tiers.push("Cheap");
+            }
+            if tier_state.tiers.normal == alias {
+                tiers.push("Normal");
+            }
+            if tier_state.tiers.powerful == alias {
+                tiers.push("Powerful");
+            }
         }
+        tiers
     };
     let stored_in_registry =
         model.is_empty() || registry.models.iter().any(|m| m.id == model);
@@ -186,9 +192,11 @@ pub fn ConfigView(agent_id: String) -> Element {
         .models
         .iter()
         .map(|m| {
-            let base = match tier_for_alias(&m.id) {
-                Some(tier) => format!("{tier} ({})", m.label),
-                None => m.label.clone(),
+            let tiers = tiers_for_alias(&m.id);
+            let base = if tiers.is_empty() {
+                m.label.clone()
+            } else {
+                format!("{} ({})", tiers.join("/"), m.label)
             };
             let label = if m.dispatchable {
                 base

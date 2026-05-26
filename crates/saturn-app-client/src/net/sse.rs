@@ -1003,32 +1003,45 @@ fn handle_provider_key_updated(ctx: SseSignals, provider: String, kind: String) 
     provider_keys.write().summary.set(&provider, value);
 }
 
-fn handle_tier_models_updated(ctx: SseSignals, tier: String, model: Option<String>) {
-    let Some(tier_name) = TierName::from_str(&tier) else {
-        return;
-    };
+fn handle_tier_models_updated(ctx: SseSignals, _tier: String, _model: Option<String>) {
+    // Never trust the SSE payload's `model` field — it has been observed to
+    // diverge from what Saturn actually persists. Refetch GET instead.
+    //
+    // Suppress the refetch entirely when a local POST is in flight: the
+    // POST-success refetch is canonical, and a parallel SSE refetch can
+    // overtake it and write a stale read-path response, silently reverting
+    // the user's selection. The re-check after `.await` covers the case
+    // where the user starts a new POST between the gate and the fetch.
     let SseSignals { mut tier_models, .. } = ctx;
-    if let Some(m) = model {
-        tier_models.write().set_alias(tier_name, m);
-    } else {
-        // Revert-to-compile-default: re-fetch the GET shape so we land on
-        // whatever the server's now serving.
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Ok(fresh) = crate::net::api::fetch_tier_models().await {
-                if let Ok(mut st) = tier_models.try_write() {
+    if tier_models.read().tier_models_pending > 0 {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(fresh) = crate::net::api::fetch_tier_models().await {
+            if let Ok(mut st) = tier_models.try_write() {
+                if st.tier_models_pending == 0 {
                     st.tiers = fresh;
                 }
             }
-        });
-    }
+        }
+    });
 }
 
-fn handle_default_tier_updated(ctx: SseSignals, tier: String) {
-    let Some(tier_name) = TierName::from_str(&tier) else {
-        return;
-    };
+fn handle_default_tier_updated(ctx: SseSignals, _tier: String) {
+    // Same gating as `handle_tier_models_updated`.
     let SseSignals { mut tier_models, .. } = ctx;
-    tier_models.write().default_tier = tier_name;
+    if tier_models.read().default_tier_pending > 0 {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(fresh) = crate::net::api::fetch_default_tier().await {
+            if let Ok(mut st) = tier_models.try_write() {
+                if st.default_tier_pending == 0 {
+                    st.default_tier = fresh;
+                }
+            }
+        }
+    });
 }
 
 /// `models.updated` fires alongside `provider_key.updated` whenever the

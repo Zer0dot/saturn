@@ -30,15 +30,6 @@ impl TierName {
             TierName::Powerful => "powerful",
         }
     }
-
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "cheap" => Some(TierName::Cheap),
-            "normal" => Some(TierName::Normal),
-            "powerful" => Some(TierName::Powerful),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -51,14 +42,12 @@ pub struct TierModelsState {
     pub tiers: TierModels,
     pub default_tier: TierName,
     pub loaded: bool,
-}
-
-impl TierModelsState {
-    pub fn set_alias(&mut self, tier: TierName, alias: String) {
-        match tier {
-            TierName::Cheap => self.tiers.cheap = alias,
-            TierName::Normal => self.tiers.normal = alias,
-            TierName::Powerful => self.tiers.powerful = alias,
-        }
-    }
+    /// In-flight POST counter for `set_tier_models` / `delete_tier_model`.
+    /// The SSE `tier_models_updated` handler skips its refetch while this is
+    /// non-zero so the POST-success refetch is canonical. Without this gate
+    /// the SSE refetch can overtake the POST refetch and write a stale
+    /// read-path response, silently reverting the user's selection.
+    pub tier_models_pending: u32,
+    /// Same as `tier_models_pending`, for `set_default_tier`.
+    pub default_tier_pending: u32,
 }

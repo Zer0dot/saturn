@@ -558,6 +558,7 @@ fn TierModelsSection() -> Element {
     let models_registry = use_context::<Signal<ModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
+    let mut just_saved = use_signal(|| false);
 
     let summary = provider_keys.read().summary.clone();
     // Dispatchable set comes from Saturn's `/models` registry now —
@@ -607,37 +608,63 @@ fn TierModelsSection() -> Element {
             return;
         }
         saving.set(true);
+        tier_models.write().tier_models_pending += 1;
         wasm_bindgen_futures::spawn_local(async move {
+            let mut ok = false;
             match api::set_tier_models(pf_cheap, pf_normal, pf_powerful).await {
                 Ok(()) => {
-                    // Optimistic write for instant UI response.
-                    {
-                        let mut st = tier_models.write();
-                        if let Some(v) = pf_cheap {
-                            st.tiers.cheap = v.to_string();
+                    // Wait for Saturn to confirm via refetch — no optimistic
+                    // write. SSE handler skips its refetch while
+                    // tier_models_pending > 0, so this refetch is canonical.
+                    match api::fetch_tier_models().await {
+                        Ok(fresh) => {
+                            {
+                                let mut st = tier_models.write();
+                                st.tiers = fresh;
+                                if st.tier_models_pending > 0 {
+                                    st.tier_models_pending -= 1;
+                                }
+                            }
+                            toasts
+                                .write()
+                                .push(ToastKind::Success, "Tier defaults set".to_string());
+                            ok = true;
                         }
-                        if let Some(v) = pf_normal {
-                            st.tiers.normal = v.to_string();
+                        Err(e) => {
+                            {
+                                let mut st = tier_models.write();
+                                if st.tier_models_pending > 0 {
+                                    st.tier_models_pending -= 1;
+                                }
+                            }
+                            report_api_error(&mut toasts, "Refetch tier models", &e);
                         }
-                        if let Some(v) = pf_powerful {
-                            st.tiers.powerful = v.to_string();
-                        }
-                    }
-                    toasts
-                        .write()
-                        .push(ToastKind::Success, "Tier defaults set".to_string());
-                    // Belt-and-suspenders: refetch the canonical state to
-                    // catch any divergence (Saturn-side persistence quirks,
-                    // SSE events arriving with stale payloads, race with
-                    // bootstrap fetch). Truth wins over optimistic preview.
-                    if let Ok(fresh) = api::fetch_tier_models().await {
-                        tier_models.write().tiers = fresh;
                     }
                 }
-                Err(e) => report_api_error(&mut toasts, "Set tier models", e),
+                Err(e) => {
+                    {
+                        let mut st = tier_models.write();
+                        if st.tier_models_pending > 0 {
+                            st.tier_models_pending -= 1;
+                        }
+                    }
+                    report_api_error(&mut toasts, "Set tier models", e);
+                }
             }
             if let Ok(mut s) = saving.try_write() {
                 *s = false;
+            }
+            if ok {
+                if let Ok(mut js) = just_saved.try_write() {
+                    *js = true;
+                }
+                let mut js = just_saved;
+                wasm_bindgen_futures::spawn_local(async move {
+                    gloo_timers::future::TimeoutFuture::new(1500).await;
+                    if let Ok(mut s) = js.try_write() {
+                        *s = false;
+                    }
+                });
             }
         });
     };
@@ -652,11 +679,22 @@ fn TierModelsSection() -> Element {
                     "Model Tiers"
                 }
                 if prefill_available && prefill_would_change && prefill_aliases_dispatchable {
-                    button {
-                        class: "text-[11px] px-2 py-0.5 rounded border border-gold/50 text-gold hover:bg-gold/10 disabled:opacity-50",
-                        disabled: saving(),
-                        onclick: do_prefill,
-                        "Auto-prefill from keys"
+                    div {
+                        class: "flex items-center gap-1.5",
+                        button {
+                            class: "text-[11px] px-2 py-0.5 rounded border border-gold/50 text-gold hover:bg-gold/10 disabled:opacity-50",
+                            disabled: saving(),
+                            onclick: do_prefill,
+                            "Auto-prefill from keys"
+                        }
+                        span {
+                            class: "w-4 text-center text-xs flex-shrink-0",
+                            if saving() {
+                                span { class: "inline-block animate-spin text-mute", title: "Saving…", "⟳" }
+                            } else if just_saved() {
+                                span { class: "text-gold", title: "Saved", "✓" }
+                            }
+                        }
                     }
                 }
             }
@@ -703,6 +741,13 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
     let mut tier_models = use_context::<Signal<TierModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
+    let mut just_saved = use_signal(|| false);
+    // Local pending value lets the dropdown visually retain the user's pick
+    // while the POST + refetch round-trip is in flight. NOT an optimistic
+    // write to `TierModelsState` — only this dropdown reads it; other
+    // components (per-agent dropdown, default-tier button) keep seeing the
+    // canonical cached value until the refetch lands.
+    let mut pending: Signal<Option<String>> = use_signal(|| None);
 
     let tier_label = match tier {
         TierName::Cheap => "Cheap",
@@ -710,40 +755,95 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
         TierName::Powerful => "Powerful",
     };
 
-    // `current` may not be in the dispatchable-aliases list (e.g. provider key
-    // was removed but the tier still points at it). Surface it as a disabled
-    // option so the dropdown reflects reality.
-    let current_in_list = aliases.iter().any(|a| a == &current);
-    let current_clone = current.clone();
+    let pending_val = pending.read().clone();
+    let displayed = pending_val.clone().unwrap_or_else(|| current.clone());
+    // `displayed` may not be in the dispatchable-aliases list (e.g. provider
+    // key was removed but the tier still points at it). Surface it as a
+    // disabled option so the dropdown reflects reality.
+    let current_in_list = aliases.iter().any(|a| a == &displayed);
+    let displayed_for_handler = displayed.clone();
 
     let on_change = move |evt: Event<FormData>| {
         if saving() {
             return;
         }
         let value = evt.value();
-        if value.is_empty() || value == current_clone {
+        if value.is_empty() || value == displayed_for_handler {
             return;
         }
+        pending.set(Some(value.clone()));
         saving.set(true);
+        tier_models.write().tier_models_pending += 1;
         wasm_bindgen_futures::spawn_local(async move {
             let res = match tier {
                 TierName::Cheap => api::set_tier_models(Some(&value), None, None).await,
                 TierName::Normal => api::set_tier_models(None, Some(&value), None).await,
                 TierName::Powerful => api::set_tier_models(None, None, Some(&value)).await,
             };
+            let mut ok = false;
             match res {
-                Ok(()) => {
-                    // Optimistic write for instant feedback.
-                    tier_models.write().set_alias(tier, value);
-                    // Then refetch to catch any divergence (see do_prefill).
-                    if let Ok(fresh) = api::fetch_tier_models().await {
-                        tier_models.write().tiers = fresh;
+                Ok(()) => match api::fetch_tier_models().await {
+                    Ok(fresh) => {
+                        // Diagnostic: warn if Saturn didn't actually persist
+                        // what we just POSTed. Common cause is a Saturn-side
+                        // persistence bug — the POST returns 204 but the row
+                        // doesn't update.
+                        let actual = match tier {
+                            TierName::Cheap => fresh.cheap.clone(),
+                            TierName::Normal => fresh.normal.clone(),
+                            TierName::Powerful => fresh.powerful.clone(),
+                        };
+                        if actual != value {
+                            web_sys::console::warn_1(&format!(
+                                "[tier-models] POSTed {tier:?}={value} but Saturn returned {actual} on refetch"
+                            ).into());
+                        }
+                        {
+                            let mut st = tier_models.write();
+                            st.tiers = fresh;
+                            if st.tier_models_pending > 0 {
+                                st.tier_models_pending -= 1;
+                            }
+                        }
+                        ok = true;
                     }
+                    Err(e) => {
+                        {
+                            let mut st = tier_models.write();
+                            if st.tier_models_pending > 0 {
+                                st.tier_models_pending -= 1;
+                            }
+                        }
+                        report_api_error(&mut toasts, "Refetch tier models", &e);
+                    }
+                },
+                Err(e) => {
+                    {
+                        let mut st = tier_models.write();
+                        if st.tier_models_pending > 0 {
+                            st.tier_models_pending -= 1;
+                        }
+                    }
+                    report_api_error(&mut toasts, "Set tier model", e);
                 }
-                Err(e) => report_api_error(&mut toasts, "Set tier model", e),
             }
             if let Ok(mut s) = saving.try_write() {
                 *s = false;
+            }
+            if let Ok(mut p) = pending.try_write() {
+                *p = None;
+            }
+            if ok {
+                if let Ok(mut js) = just_saved.try_write() {
+                    *js = true;
+                }
+                let mut js = just_saved;
+                wasm_bindgen_futures::spawn_local(async move {
+                    gloo_timers::future::TimeoutFuture::new(1500).await;
+                    if let Ok(mut s) = js.try_write() {
+                        *s = false;
+                    }
+                });
             }
         });
     };
@@ -753,24 +853,74 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
             return;
         }
         saving.set(true);
+        tier_models.write().tier_models_pending += 1;
         wasm_bindgen_futures::spawn_local(async move {
+            let mut ok = false;
             match api::delete_tier_model(tier).await {
                 // Success toast — the visible result (dropdown swap) only fires
                 // if the compile default differs from the previous value, so a
                 // silent success leaves the user wondering whether the click
                 // registered. Toast gives unconditional feedback.
-                Ok(()) => toasts.write().push(
-                    ToastKind::Info,
-                    format!("{} tier reset to default", match tier {
-                        TierName::Cheap => "Cheap",
-                        TierName::Normal => "Normal",
-                        TierName::Powerful => "Powerful",
-                    }),
-                ),
-                Err(e) => report_api_error(&mut toasts, "Reset tier model", e),
+                Ok(()) => {
+                    toasts.write().push(
+                        ToastKind::Info,
+                        format!(
+                            "{} tier reset to default",
+                            match tier {
+                                TierName::Cheap => "Cheap",
+                                TierName::Normal => "Normal",
+                                TierName::Powerful => "Powerful",
+                            }
+                        ),
+                    );
+                    // Explicit refetch because the SSE handler skips its refetch
+                    // while `tier_models_pending` is non-zero.
+                    match api::fetch_tier_models().await {
+                        Ok(fresh) => {
+                            {
+                                let mut st = tier_models.write();
+                                st.tiers = fresh;
+                                if st.tier_models_pending > 0 {
+                                    st.tier_models_pending -= 1;
+                                }
+                            }
+                            ok = true;
+                        }
+                        Err(e) => {
+                            {
+                                let mut st = tier_models.write();
+                                if st.tier_models_pending > 0 {
+                                    st.tier_models_pending -= 1;
+                                }
+                            }
+                            report_api_error(&mut toasts, "Refetch tier models", &e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    {
+                        let mut st = tier_models.write();
+                        if st.tier_models_pending > 0 {
+                            st.tier_models_pending -= 1;
+                        }
+                    }
+                    report_api_error(&mut toasts, "Reset tier model", e);
+                }
             }
             if let Ok(mut s) = saving.try_write() {
                 *s = false;
+            }
+            if ok {
+                if let Ok(mut js) = just_saved.try_write() {
+                    *js = true;
+                }
+                let mut js = just_saved;
+                wasm_bindgen_futures::spawn_local(async move {
+                    gloo_timers::future::TimeoutFuture::new(1500).await;
+                    if let Ok(mut s) = js.try_write() {
+                        *s = false;
+                    }
+                });
             }
         });
     };
@@ -785,13 +935,22 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
             select {
                 class: "flex-1 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold disabled:opacity-50",
                 disabled: saving() || aliases.is_empty(),
-                value: "{current}",
+                value: "{displayed}",
                 onchange: on_change,
-                if !current_in_list && !current.is_empty() {
-                    option { value: "{current}", disabled: true, "{current} (no key)" }
+                if !current_in_list && !displayed.is_empty() {
+                    option {
+                        value: "{displayed}",
+                        selected: true,
+                        disabled: true,
+                        "{displayed} (no key)"
+                    }
                 }
                 for alias in aliases.iter() {
-                    option { value: "{alias}", "{alias}" }
+                    option {
+                        value: "{alias}",
+                        selected: alias == &displayed,
+                        "{alias}"
+                    }
                 }
             }
             button {
@@ -800,6 +959,14 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
                 disabled: saving(),
                 onclick: on_reset,
                 "Reset"
+            }
+            span {
+                class: "w-4 text-center text-xs flex-shrink-0",
+                if saving() {
+                    span { class: "inline-block animate-spin text-mute", title: "Saving…", "⟳" }
+                } else if just_saved() {
+                    span { class: "text-gold", title: "Saved", "✓" }
+                }
             }
         }
     }
@@ -836,40 +1003,101 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
     let mut tier_models = use_context::<Signal<TierModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
+    let mut just_saved = use_signal(|| false);
 
-    let label = match tier {
+    // Show the resolved alias alongside the tier name (e.g. "Cheap (haiku)")
+    // so the user can see at a glance which model each tier maps to.
+    let alias = {
+        let st = tier_models.read();
+        match tier {
+            TierName::Cheap => st.tiers.cheap.clone(),
+            TierName::Normal => st.tiers.normal.clone(),
+            TierName::Powerful => st.tiers.powerful.clone(),
+        }
+    };
+    let tier_name = match tier {
         TierName::Cheap => "Cheap",
         TierName::Normal => "Normal",
         TierName::Powerful => "Powerful",
+    };
+    let label = if alias.is_empty() {
+        tier_name.to_string()
+    } else {
+        format!("{tier_name} ({alias})")
     };
     let is_current = tier == current;
 
     rsx! {
         button {
-            class: "flex-1 text-xs px-3 py-1.5 rounded border transition-colors disabled:opacity-50",
+            class: "flex-1 text-xs px-3 py-1.5 rounded border transition-colors disabled:opacity-50 flex items-center justify-center gap-1",
             class: if is_current { "border-gold text-gold bg-gold/10" } else { "border-gray-700 text-mute hover:text-cream hover:border-gray-600" },
             disabled: saving() || is_current,
             onclick: move |_| {
                 if saving() { return; }
                 saving.set(true);
+                tier_models.write().default_tier_pending += 1;
                 wasm_bindgen_futures::spawn_local(async move {
+                    let mut ok = false;
                     match api::set_default_tier(tier).await {
                         Ok(()) => {
-                            // Optimistic write for instant feedback.
-                            tier_models.write().default_tier = tier;
-                            // Refetch to catch any divergence.
-                            if let Ok(fresh) = api::fetch_default_tier().await {
-                                tier_models.write().default_tier = fresh;
+                            // No optimistic write — refetch is authoritative.
+                            // SSE handler skips its refetch while
+                            // default_tier_pending > 0.
+                            match api::fetch_default_tier().await {
+                                Ok(fresh) => {
+                                    {
+                                        let mut st = tier_models.write();
+                                        st.default_tier = fresh;
+                                        if st.default_tier_pending > 0 {
+                                            st.default_tier_pending -= 1;
+                                        }
+                                    }
+                                    ok = true;
+                                }
+                                Err(e) => {
+                                    {
+                                        let mut st = tier_models.write();
+                                        if st.default_tier_pending > 0 {
+                                            st.default_tier_pending -= 1;
+                                        }
+                                    }
+                                    report_api_error(&mut toasts, "Refetch default tier", &e);
+                                }
                             }
                         }
-                        Err(e) => report_api_error(&mut toasts, "Set default tier", e),
+                        Err(e) => {
+                            {
+                                let mut st = tier_models.write();
+                                if st.default_tier_pending > 0 {
+                                    st.default_tier_pending -= 1;
+                                }
+                            }
+                            report_api_error(&mut toasts, "Set default tier", e);
+                        }
                     }
                     if let Ok(mut s) = saving.try_write() {
                         *s = false;
                     }
+                    if ok {
+                        if let Ok(mut js) = just_saved.try_write() {
+                            *js = true;
+                        }
+                        let mut js = just_saved;
+                        wasm_bindgen_futures::spawn_local(async move {
+                            gloo_timers::future::TimeoutFuture::new(1500).await;
+                            if let Ok(mut s) = js.try_write() {
+                                *s = false;
+                            }
+                        });
+                    }
                 });
             },
             "{label}"
+            if saving() {
+                span { class: "inline-block animate-spin", title: "Saving…", "⟳" }
+            } else if just_saved() {
+                span { title: "Saved", "✓" }
+            }
         }
     }
 }
