@@ -320,7 +320,9 @@ fn App() -> Element {
                 Err(AuthError::Unauthorized) => {} // expected on first visit
                 Err(e) => current_user.write().error = Some(format!("{e}")),
             }
-            current_user.write().loading = false;
+            let mut cu = current_user.write();
+            cu.loading = false;
+            cu.bootstrap_complete = true;
         });
     });
 
@@ -481,6 +483,23 @@ fn App() -> Element {
                         ws_socket,
                     );
 
+                    // Fallback gate: if Welcome hasn't flipped
+                    // `positions.authoritative` within 1.5s (WS failed,
+                    // viz-server offline, slow network), flip it anyway so
+                    // GraphLayer + auto-fit don't hang on a blank canvas.
+                    // Seeded ring positions become canonical in that case.
+                    {
+                        let mut positions = positions;
+                        wasm_bindgen_futures::spawn_local(async move {
+                            gloo_timers::future::TimeoutFuture::new(1500).await;
+                            if let Ok(mut p) = positions.try_write() {
+                                if !p.authoritative {
+                                    p.authoritative = true;
+                                }
+                            }
+                        });
+                    }
+
                     // Fetch workstreams
                     match net::api::fetch_workstreams().await {
                         Ok(ws_data) => {
@@ -605,28 +624,46 @@ fn App() -> Element {
     });
 
     // Auto-fit on first load — same effect as pressing F once nodes have
-    // populated. Runs once per session, gated by `auto_fit_done`, fired
-    // after a short delay so the canvas element is in the DOM with a real
-    // bounding rect (otherwise `fit_to_viewport` falls back to its default
-    // dimensions and centres slightly off).
+    // populated. Runs once per session, gated by `auto_fit_done`, and gated
+    // on `positions.authoritative` so the fit happens against the user's
+    // saved layout (not the seeded ring fallbacks).
+    //
+    // The effect fires after vdom commit, by which point the canvas has
+    // been mounted for hundreds of ms (since login flipped logged_in true).
+    // So `get_bounding_client_rect()` inside `fit_to_viewport` returns real
+    // dimensions immediately — no async delay needed. We also flip
+    // `display_ready` here in the same effect tick, so GraphLayer's next
+    // render sees nodes + camera as one atomic state. The user goes from
+    // "backdrop only" straight to "nodes at their fitted position", no
+    // intermediate seeded-camera frame.
     let mut auto_fit_done = use_signal(|| false);
     use_effect(move || {
         if auto_fit_done() {
             return;
         }
-        let has_positions = !positions.read().positions.is_empty();
-        if !has_positions {
+        let p = positions.read();
+        if !p.authoritative || p.positions.is_empty() {
             return;
         }
+        drop(p);
         auto_fit_done.set(true);
-        wasm_bindgen_futures::spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(100).await;
-            fit_to_viewport(&positions, &mut ui);
-        });
+        fit_to_viewport(&positions, &mut ui);
+        if let Ok(mut p) = positions.try_write() {
+            p.display_ready = true;
+        }
     });
 
-    let logged_in = current_user.read().user.is_some();
+    let cu = current_user.read();
+    let logged_in = cu.user.is_some();
+    let bootstrap_complete = cu.bootstrap_complete;
+    drop(cu);
     let show_cold_start = logged_in && slow_loading();
+    // Hide both LoginScreen and the app shell until the initial /me probe
+    // resolves. Without this gate, a logged-in user sees "Sign in with
+    // Google" for ~50-200ms before the auth check completes and the app
+    // takes over.
+    let show_login = bootstrap_complete && !logged_in;
+    let show_app = bootstrap_complete && logged_in;
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
@@ -634,10 +671,11 @@ fn App() -> Element {
         document::Stylesheet { href: TAILWIND_CSS }
         // LoginScreen is always rendered (per CLAUDE.md "always-render + display
         // toggle" pattern to avoid Dioxus 0.7 VDOM HierarchyRequestError on
-        // conditional component insert/remove). It hides itself when logged in.
-        LoginScreen { visible: !logged_in }
+        // conditional component insert/remove). It hides itself when logged in
+        // or before the /me probe has finished.
+        LoginScreen { visible: show_login }
         div {
-            class: if logged_in { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
+            class: if show_app { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
             Toolbar {}
             div {
                 class: "flex flex-1 min-h-0",
@@ -821,6 +859,12 @@ fn mock_graph() -> (GraphState, NodePositions) {
 
     (
         GraphState { nodes, edges },
-        NodePositions { positions: pos_map },
+        NodePositions {
+            positions: pos_map,
+            // Mock graph is offline-only fallback (no Saturn, no viz-server),
+            // so these positions ARE the canonical layout — render immediately.
+            authoritative: true,
+            display_ready: true,
+        },
     )
 }

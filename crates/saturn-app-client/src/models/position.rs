@@ -43,6 +43,17 @@ impl Position {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NodePositions {
     pub positions: HashMap<String, Position>,
+    /// True once we've received the viz-server `Welcome` snapshot (or the
+    /// fallback bootstrap timeout has fired). Until then, the entries in
+    /// `positions` are seeded ring fallbacks from `initial_position_for()`,
+    /// not the user's saved layout. The auto-fit effect gates on this.
+    pub authoritative: bool,
+    /// True after the auto-fit effect has written its initial camera. Until
+    /// then GraphLayer must stay empty — otherwise nodes paint once at the
+    /// default camera transform and then snap again when fit lands, which
+    /// the user sees as "nodes appear in the middle, then jump." Set in the
+    /// same write as the camera so the next paint sees both at once.
+    pub display_ready: bool,
 }
 
 impl NodePositions {

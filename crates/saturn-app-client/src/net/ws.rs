@@ -221,6 +221,10 @@ fn handle_message(
         } => {
             // Apply server-persisted positions. Only write entries whose node
             // exists in the graph (skip stale positions for since-deleted nodes).
+            // Flip `authoritative` so GraphLayer starts rendering and auto-fit
+            // can fire against the real layout (first-time users with no saved
+            // positions still flip the flag — seeded ring positions become
+            // canonical in that case).
             {
                 let g = graph.read();
                 let mut pos_w = positions.write();
@@ -229,6 +233,7 @@ fn handle_message(
                         pos_w.upsert_xy(pos.node_id, pos.x, pos.y);
                     }
                 }
+                pos_w.authoritative = true;
             }
             let has_unknown = connected
                 .iter()

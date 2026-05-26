@@ -35,6 +35,16 @@ pub fn GraphLayer() -> Element {
     let presence = use_context::<Signal<PresenceState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
 
+    // Don't render any nodes/edges/hulls until positions AND the initial
+    // camera fit are both settled. `display_ready` flips in the same write
+    // as the auto-fit's camera update, so the first paint with nodes shows
+    // them at their final position with the final camera — no seeded-layout
+    // flash, no nodes-then-jump. The chart backdrop sits above this in
+    // canvas.rs and keeps rendering throughout.
+    if !positions.read().display_ready {
+        return rsx! {};
+    }
+
     let graph_read = graph.read();
     let _positions_read = positions.read();
     let ui_read = ui.read();

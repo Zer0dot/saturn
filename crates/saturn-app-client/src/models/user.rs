@@ -22,14 +22,21 @@ pub struct User {
 
 /// Tracks the currently authenticated session, surfaced via context.
 ///
-/// - `user.is_none() && !loading` → render `LoginScreen`
-/// - `loading == true` → initial `/me` probe in flight; render nothing yet
-/// - `user.is_some()` → run main bootstrap, render app shell
+/// - `!bootstrap_complete` → first `/me` probe still in flight; render
+///   neither LoginScreen nor app (body shows the dark backdrop only)
+/// - `bootstrap_complete && user.is_none()` → render `LoginScreen`
+/// - `bootstrap_complete && user.is_some()` → run main bootstrap, render
+///   app shell
 #[derive(Default, Clone)]
 pub struct CurrentUserState {
     pub user: Option<User>,
     pub loading: bool,
     pub error: Option<String>,
+    /// Flips to true after the initial `/me` probe resolves (success or
+    /// error). Until then, both LoginScreen and the app shell stay hidden
+    /// so the user doesn't see a brief "Sign in with Google" flash before
+    /// the authenticated UI mounts.
+    pub bootstrap_complete: bool,
 }
 
 /// Registry of every user known to this Saturn instance, keyed by id.
