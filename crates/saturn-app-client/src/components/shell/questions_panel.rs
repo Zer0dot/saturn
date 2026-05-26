@@ -124,6 +124,12 @@ pub fn QuestionsPanel() -> Element {
     });
 
     let pending = ask_user.read().pending.clone();
+    // Same font-scale knob the AgentPanel obeys (`agent_panel_font_scale`,
+    // adjustable via the dev panel). Without this the QuestionsPanel stays
+    // at 1.0× while the agent panel scales — visually desynced. Applied on
+    // a wrapper inside the popover root so the popover's anchor + width
+    // calculations stay in unscaled pixels; only the visible content scales.
+    let font_scale = ui.read().agent_panel_font_scale;
 
     rsx! {
         div {
@@ -144,6 +150,9 @@ pub fn QuestionsPanel() -> Element {
             span { class: "brk tr" }
             span { class: "brk bl" }
             span { class: "brk br" }
+
+            div {
+                style: "zoom: {font_scale};",
 
             // Header
             div {
@@ -180,9 +189,11 @@ pub fn QuestionsPanel() -> Element {
                         question: question.question.clone(),
                         options: question.options.clone(),
                         target_user: question.target_user.clone(),
+                        purpose: question.purpose.clone(),
                     }
                 }
             }
+            } // zoom wrapper
         }
     }
 }
@@ -195,6 +206,7 @@ fn QuestionCard(
     question: String,
     options: Vec<String>,
     target_user: Option<String>,
+    purpose: Option<String>,
 ) -> Element {
     let mut ask_user = use_context::<Signal<AskUserState>>();
     let mut ui = use_context::<Signal<UiState>>();
@@ -210,6 +222,15 @@ fn QuestionCard(
         None => true,
         Some(tid) => my_id.as_deref() == Some(tid.as_str()),
     };
+
+    // Per docs/api/sse.md: any purpose ending in `_credential` is a credential
+    // ask — show masked input + lock affordance so the user visually
+    // confirms they're entering a real secret (not pasting it into a public
+    // chat reply). Future-proof against new `*_credential` purposes Saturn
+    // may add (the wire shape is intentionally a free-form string).
+    let is_credential = purpose
+        .as_deref()
+        .is_some_and(|p| p.ends_with("_credential"));
 
     let aid_focus = agent_id.clone();
     let on_focus = move |_| {
@@ -303,7 +324,19 @@ fn QuestionCard(
                     onclick: on_focus,
                     "{agent_title}"
                 }
-                span { class: "text-gray-500 text-[10px]", "asks" }
+                span { class: "text-gray-500 text-[10px]",
+                    if is_credential { "asks for a credential" } else { "asks" }
+                }
+                if is_credential {
+                    // Visual reinforcement of the masked-input affordance —
+                    // user sees the lock before they paste, so the secret
+                    // identity of the field is unambiguous.
+                    span {
+                        class: "text-amber text-xs",
+                        title: "Credential ask — input will be masked",
+                        "\u{1F512}"
+                    }
+                }
                 if can_answer {
                     button {
                         class: "ml-auto text-gray-500 hover:text-gray-200 text-sm leading-none px-1 disabled:opacity-50 disabled:cursor-not-allowed",
@@ -348,14 +381,36 @@ fn QuestionCard(
 
                 div {
                     class: "flex flex-col gap-1.5",
-                    textarea {
-                        class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-amber",
-                        rows: "2",
-                        placeholder: "Type a reply… (Enter to send, Shift+Enter for newline)",
-                        value: "{reply_text}",
-                        disabled: sending(),
-                        oninput: move |evt| reply_text.set(evt.value()),
-                        onkeydown: on_keydown,
+                    if is_credential {
+                        // `type=password` masks input by default (browser
+                        // renders bullets); `autocomplete=new-password`
+                        // suppresses both autofill from prior saved entries
+                        // AND the "save password?" prompt; `spellcheck=false`
+                        // avoids red-underlining long opaque tokens. Single
+                        // line — credentials are almost always single-line
+                        // tokens (API keys, OAuth secrets). Multi-line cases
+                        // (PEM keys, certs) currently unsupported.
+                        input {
+                            r#type: "password",
+                            autocomplete: "new-password",
+                            spellcheck: "false",
+                            class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 focus:outline-none focus:border-amber font-mono",
+                            placeholder: "Paste credential… (Enter to send)",
+                            value: "{reply_text}",
+                            disabled: sending(),
+                            oninput: move |evt| reply_text.set(evt.value()),
+                            onkeydown: on_keydown,
+                        }
+                    } else {
+                        textarea {
+                            class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-amber",
+                            rows: "2",
+                            placeholder: "Type a reply… (Enter to send, Shift+Enter for newline)",
+                            value: "{reply_text}",
+                            disabled: sending(),
+                            oninput: move |evt| reply_text.set(evt.value()),
+                            onkeydown: on_keydown,
+                        }
                     }
                     button {
                         class: "self-end px-3 py-1 rounded text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed",

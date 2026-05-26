@@ -765,8 +765,29 @@ fn handle_ask_user(
     target_user: Option<String>,
     purpose: Option<String>,
 ) {
-    let SseSignals { mut ask_user, .. } = ctx;
+    let SseSignals { mut ask_user, mut toasts, current_user, .. } = ctx;
     let now = js_sys::Date::now() / 1000.0;
+    // Only toast when the ask is for *this* user — questions targeted at
+    // someone else still arrive on our SSE stream (multiplayer), but
+    // notifying us would be noise. `target_user: None` means "anyone can
+    // answer," so we DO want the toast in that case.
+    let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let for_me = match (&target_user, &my_id) {
+        (None, _) => true,
+        (Some(tid), Some(mid)) => tid == mid,
+        (Some(_), None) => false,
+    };
+    if for_me {
+        let is_credential = purpose
+            .as_deref()
+            .is_some_and(|p| p.ends_with("_credential"));
+        let msg = if is_credential {
+            format!("{agent_title} is requesting a credential \u{1F512}")
+        } else {
+            format!("{agent_title} is asking you a question")
+        };
+        toasts.write().push(ToastKind::Info, msg);
+    }
     let q = PendingQuestion {
         agent_id,
         agent_title,
