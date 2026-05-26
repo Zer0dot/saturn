@@ -166,7 +166,7 @@ impl Default for UiState {
             pending_settle_broadcast: false,
             camera_anim_id: None,
             typewriter_enabled: true,
-            typewriter_rate_cps: 250.0,
+            typewriter_rate_cps: 90.0,
             typewriter_drain_multiplier: 3.0,
             ask_composer_target: None,
             settings_modal_open: false,
