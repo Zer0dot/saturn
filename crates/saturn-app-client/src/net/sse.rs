@@ -496,8 +496,16 @@ fn handle_agent_terminated(ctx: SseSignals, id: String) {
         mut workstreams,
         mut ui,
         mut asked_edges,
+        mut streaming,
         ..
     } = ctx;
+
+    // Defensive cleanup: drop any in-flight streaming preview for this
+    // agent. Termination is a clean cut — there will be no `stream_end`
+    // event to flush this naturally. Without this, an agent that
+    // terminates mid-stream leaves a pulsing "streaming" bubble in chat
+    // until the next session.
+    streaming.write().streams.remove(&id);
 
     // Detect ephemeral + snapshot color BEFORE mutating status. The dust
     // matches the orbit ring the user just saw: workstream color if any,
@@ -908,7 +916,11 @@ fn handle_user_callback_failed(ctx: SseSignals, user_id: String, reason: String)
 }
 
 fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
-    let SseSignals { mut graph, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut streaming,
+        ..
+    } = ctx;
     let new_status = match status.as_str() {
         "executing" => AgentStatus::Executing,
         "idle" => AgentStatus::Idle,
@@ -916,6 +928,12 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
         "terminated" => AgentStatus::Terminated,
         _ => AgentStatus::Idle,
     };
+    // Drop any in-flight streaming preview when the agent leaves Executing.
+    // Same reason as the matching cleanup in `handle_agent_terminated`: a
+    // status transition off Executing means no further chunks will arrive
+    // for the current stream, so any lingering preview is stale.
+    let leaves_executing = new_status != AgentStatus::Executing;
+
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         // Keep `interrupted` set across the post-interruption idle tick so the
@@ -929,6 +947,11 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
             node.error_message = None;
         }
         node.status = new_status;
+    }
+    drop(g);
+
+    if leaves_executing {
+        streaming.write().streams.remove(&id);
     }
 }
 
