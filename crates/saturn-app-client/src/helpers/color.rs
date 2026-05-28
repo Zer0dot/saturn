@@ -38,14 +38,6 @@ pub fn node_fill(status: &AgentStatus) -> &'static str {
     }
 }
 
-/// Stroke color for a node. Saturn removes per-node strokes — workstream
-/// identity is carried by the background hulls, not by stroking each node.
-/// Kept as a function (returning "none") so callers can stay structurally
-/// the same; the workstream-color stroke override in `NodeCircle` is gone.
-pub fn node_stroke(_status: &AgentStatus) -> &'static str {
-    "none"
-}
-
 /// 10 dark-theme-friendly accent colors for human sender identification.
 const USER_PALETTE: [&str; 10] = [
     "#3b82f6", // blue
