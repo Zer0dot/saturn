@@ -21,7 +21,10 @@ pub fn Canvas() -> Element {
     let mut last_position_send = use_signal(|| 0.0f64);
 
     let camera = ui.read().camera.clone();
-    let transform = format!("translate({},{}) scale({})", camera.x, camera.y, camera.zoom);
+    let transform = format!(
+        "translate({},{}) scale({})",
+        camera.x, camera.y, camera.zoom
+    );
     let cur = cursor(&ui.read());
 
     rsx! {

@@ -8,7 +8,6 @@ mod models;
 mod net;
 mod sim;
 
-
 use components::agent_launcher::AgentLauncher;
 use components::agent_panel::AgentPanel;
 use components::canvas::Canvas;
@@ -161,7 +160,9 @@ fn App() -> Element {
         if !settings_loaded() {
             return;
         }
-        let settings = SimSettings { params: sim.read().params.clone() };
+        let settings = SimSettings {
+            params: sim.read().params.clone(),
+        };
         helpers::storage::set_json(SIM_SETTINGS_KEY, &settings);
     });
 
@@ -255,8 +256,12 @@ fn App() -> Element {
     // OAuth callback redirect. Show a toast, then strip the params so
     // refreshing doesn't re-trigger it.
     use_hook(move || {
-        let Some(window) = web_sys::window() else { return };
-        let Ok(search) = window.location().search() else { return };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Ok(search) = window.location().search() else {
+            return;
+        };
         let params = web_sys::UrlSearchParams::new_with_str(&search)
             .ok()
             .and_then(|p| p.get("github_auth").map(|v| (p, v)));
@@ -339,9 +344,28 @@ fn App() -> Element {
         // no-op safely on missing nodes; agent.spawned inserts are idempotent
         // (REST overwrites); edge/particle creation for absent nodes is harmless.
         net::sse::connect_sse(net::sse::SseSignals {
-            graph, positions, sim, conn, dispatcher, workstreams, ui, particles,
-            history_stream, inbox_stream, streaming, ask_user, asked_edges, asked_questions, files,
-            github_auth, toasts, users, current_user, integrations, provider_keys, tier_models,
+            graph,
+            positions,
+            sim,
+            conn,
+            dispatcher,
+            workstreams,
+            ui,
+            particles,
+            history_stream,
+            inbox_stream,
+            streaming,
+            ask_user,
+            asked_edges,
+            asked_questions,
+            files,
+            github_auth,
+            toasts,
+            users,
+            current_user,
+            integrations,
+            provider_keys,
+            tier_models,
             models_registry,
         });
 
@@ -366,11 +390,9 @@ fn App() -> Element {
                 let mut st = provider_keys.write();
                 match pk_res {
                     Ok(summary) => st.summary = summary,
-                    Err(e) => helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Fetch provider keys",
-                        &e,
-                    ),
+                    Err(e) => {
+                        helpers::errors::report_api_error(&mut toasts, "Fetch provider keys", &e)
+                    }
                 }
                 st.loaded = true;
             }
@@ -380,19 +402,15 @@ fn App() -> Element {
                 let mut st = tier_models.write();
                 match tm_res {
                     Ok(tiers) => st.tiers = tiers,
-                    Err(e) => helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Fetch tier models",
-                        &e,
-                    ),
+                    Err(e) => {
+                        helpers::errors::report_api_error(&mut toasts, "Fetch tier models", &e)
+                    }
                 }
                 match dt_res {
                     Ok(tier) => st.default_tier = tier,
-                    Err(e) => helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Fetch default tier",
-                        &e,
-                    ),
+                    Err(e) => {
+                        helpers::errors::report_api_error(&mut toasts, "Fetch default tier", &e)
+                    }
                 }
                 st.loaded = true;
             }
@@ -402,11 +420,7 @@ fn App() -> Element {
                 let mut st = models_registry.write();
                 match models_res {
                     Ok(models) => st.models = models,
-                    Err(e) => helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Fetch models",
-                        &e,
-                    ),
+                    Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch models", &e),
                 }
                 st.loaded = true;
             }
@@ -424,9 +438,13 @@ fn App() -> Element {
                     // Saturn may still include edges sourced at the legacy "user"
                     // sentinel; since we no longer render a user node, those
                     // would orphan-render as phantom lines.
-                    let edges: HashMap<EdgeKey, Edge> = resp.edges.into_iter()
+                    let edges: HashMap<EdgeKey, Edge> = resp
+                        .edges
+                        .into_iter()
                         .map(|e| -> Edge { e.into() })
-                        .filter(|edge| nodes.contains_key(&edge.from) && nodes.contains_key(&edge.to))
+                        .filter(|edge| {
+                            nodes.contains_key(&edge.from) && nodes.contains_key(&edge.to)
+                        })
                         .map(|edge| ((edge.from.clone(), edge.to.clone()), edge))
                         .collect();
                     // Wholesale replace — any SSE mutations (status, inbox counts) applied
@@ -458,11 +476,7 @@ fn App() -> Element {
                                 us.users.insert(u.id.clone(), u);
                             }
                         }
-                        Err(e) => helpers::errors::report_api_error(
-                            &mut toasts,
-                            "Fetch users",
-                            &e,
-                        ),
+                        Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch users", &e),
                     }
 
                     // Fetch GitHub OAuth connection status
@@ -479,7 +493,13 @@ fn App() -> Element {
                     // Must run after fetch_users() so the Welcome handler can
                     // resolve display names from the populated UsersState.
                     net::ws::connect_ws(
-                        net::ws::WsSignals { presence, users, graph, positions, ui },
+                        net::ws::WsSignals {
+                            presence,
+                            users,
+                            graph,
+                            positions,
+                            ui,
+                        },
                         ws_socket,
                     );
 
@@ -505,19 +525,20 @@ fn App() -> Element {
                         Ok(ws_data) => {
                             let mut ws = WorkstreamState::default();
                             for wd in ws_data {
-                                ws.workstreams.insert(wd.id.clone(), WorkstreamInfo {
-                                    color: helpers::color::workstream_color(&wd.id),
-                                    id: wd.id,
-                                    agent_count: wd.agent_count,
-                                });
+                                ws.workstreams.insert(
+                                    wd.id.clone(),
+                                    WorkstreamInfo {
+                                        color: helpers::color::workstream_color(&wd.id),
+                                        id: wd.id,
+                                        agent_count: wd.agent_count,
+                                    },
+                                );
                             }
                             *workstreams.write() = ws;
                         }
-                        Err(e) => helpers::errors::report_api_error(
-                            &mut toasts,
-                            "Fetch workstreams",
-                            &e,
-                        ),
+                        Err(e) => {
+                            helpers::errors::report_api_error(&mut toasts, "Fetch workstreams", &e)
+                        }
                     }
 
                     // Fetch pending ask_user callbacks so questions survive refresh.
@@ -534,9 +555,13 @@ fn App() -> Element {
                                 else {
                                     continue;
                                 };
-                                let agent_title = g.nodes.get(&agent_id)
+                                let agent_title = g
+                                    .nodes
+                                    .get(&agent_id)
                                     .map(|n| n.title.clone())
-                                    .unwrap_or_else(|| agent_id[..8.min(agent_id.len())].to_string());
+                                    .unwrap_or_else(|| {
+                                        agent_id[..8.min(agent_id.len())].to_string()
+                                    });
                                 questions.push(models::PendingQuestion {
                                     agent_id,
                                     agent_title,
@@ -617,10 +642,7 @@ fn App() -> Element {
     // Broadcast focus (selected agent) changes to viz-server WS.
     use_effect(move || {
         let agent_id = ui.read().selected_node.clone();
-        net::ws::send_message(
-            &ws_socket,
-            &net::ws::ClientMessage::Focus { agent_id },
-        );
+        net::ws::send_message(&ws_socket, &net::ws::ClientMessage::Focus { agent_id });
     });
 
     // Auto-fit on first load — same effect as pressing F once nodes have
@@ -733,7 +755,6 @@ fn App() -> Element {
             components::shell::questions_panel::QuestionsPanel {}
             FilesPanel {}
             SimLoop {}
-            components::ask_composer::AskComposer {}
         }
         Toasts {}
         Lightbox {}
@@ -819,41 +840,123 @@ fn mock_graph() -> (GraphState, NodePositions) {
     let mut nodes = HashMap::new();
     let mut pos_map: HashMap<String, Position> = HashMap::new();
 
-    let mut orch = AgentNode::new("a1".into(), "orchestrator".into(), Some("coordinator".into()), None, None);
+    let mut orch = AgentNode::new(
+        "a1".into(),
+        "orchestrator".into(),
+        Some("coordinator".into()),
+        None,
+        None,
+    );
     orch.status = AgentStatus::Executing;
     orch.inbox_count = 3;
     nodes.insert("a1".into(), orch);
     pos_map.insert("a1".into(), Position::at(0.0, 0.0));
 
-    let researcher = AgentNode::new("a2".into(), "researcher".into(), Some("code_review".into()), Some("a1".into()), None);
-    nodes.insert("a2".into(), AgentNode { workstream: Some("ws-auth".into()), ..researcher });
+    let researcher = AgentNode::new(
+        "a2".into(),
+        "researcher".into(),
+        Some("code_review".into()),
+        Some("a1".into()),
+        None,
+    );
+    nodes.insert(
+        "a2".into(),
+        AgentNode {
+            workstream: Some("ws-auth".into()),
+            ..researcher
+        },
+    );
     pos_map.insert("a2".into(), Position::at(150.0, -120.0));
 
-    let mut writer = AgentNode::new("a3".into(), "writer".into(), Some("documentation".into()), Some("a1".into()), None);
+    let mut writer = AgentNode::new(
+        "a3".into(),
+        "writer".into(),
+        Some("documentation".into()),
+        Some("a1".into()),
+        None,
+    );
     writer.workstream = Some("ws-auth".into());
     writer.inbox_count = 1;
     nodes.insert("a3".into(), writer);
     pos_map.insert("a3".into(), Position::at(150.0, 120.0));
 
-    let mut reviewer = AgentNode::new("a4".into(), "reviewer".into(), Some("qa".into()), Some("a2".into()), None);
+    let mut reviewer = AgentNode::new(
+        "a4".into(),
+        "reviewer".into(),
+        Some("qa".into()),
+        Some("a2".into()),
+        None,
+    );
     reviewer.status = AgentStatus::Terminated;
     nodes.insert("a4".into(), reviewer);
     pos_map.insert("a4".into(), Position::at(300.0, -60.0));
 
-    let mut deployer = AgentNode::new("a5".into(), "deployer".into(), Some("ops".into()), Some("a1".into()), None);
+    let mut deployer = AgentNode::new(
+        "a5".into(),
+        "deployer".into(),
+        Some("ops".into()),
+        Some("a1".into()),
+        None,
+    );
     deployer.status = AgentStatus::Executing;
     deployer.workstream = Some("ws-deploy".into());
     nodes.insert("a5".into(), deployer);
     pos_map.insert("a5".into(), Position::at(300.0, 60.0));
 
     let edge_list = vec![
-        Edge { from: "a1".into(), to: "a2".into(), message_count: 12, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: true, unprocessed_count: 0, pending_callback_count: 0 },
-        Edge { from: "a1".into(), to: "a3".into(), message_count: 8, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: true, unprocessed_count: 0, pending_callback_count: 0 },
-        Edge { from: "a2".into(), to: "a4".into(), message_count: 3, last_message_at: None, pending_callbacks: HashSet::from(["mock-cb-1".into()]), is_spawn: false, unprocessed_count: 0, pending_callback_count: 1 },
-        Edge { from: "a1".into(), to: "a5".into(), message_count: 2, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: true, unprocessed_count: 0, pending_callback_count: 0 },
-        Edge { from: "a2".into(), to: "a3".into(), message_count: 1, last_message_at: None, pending_callbacks: HashSet::new(), is_spawn: false, unprocessed_count: 0, pending_callback_count: 0 },
+        Edge {
+            from: "a1".into(),
+            to: "a2".into(),
+            message_count: 12,
+            last_message_at: None,
+            pending_callbacks: HashSet::new(),
+            is_spawn: true,
+            unprocessed_count: 0,
+            pending_callback_count: 0,
+        },
+        Edge {
+            from: "a1".into(),
+            to: "a3".into(),
+            message_count: 8,
+            last_message_at: None,
+            pending_callbacks: HashSet::new(),
+            is_spawn: true,
+            unprocessed_count: 0,
+            pending_callback_count: 0,
+        },
+        Edge {
+            from: "a2".into(),
+            to: "a4".into(),
+            message_count: 3,
+            last_message_at: None,
+            pending_callbacks: HashSet::from(["mock-cb-1".into()]),
+            is_spawn: false,
+            unprocessed_count: 0,
+            pending_callback_count: 1,
+        },
+        Edge {
+            from: "a1".into(),
+            to: "a5".into(),
+            message_count: 2,
+            last_message_at: None,
+            pending_callbacks: HashSet::new(),
+            is_spawn: true,
+            unprocessed_count: 0,
+            pending_callback_count: 0,
+        },
+        Edge {
+            from: "a2".into(),
+            to: "a3".into(),
+            message_count: 1,
+            last_message_at: None,
+            pending_callbacks: HashSet::new(),
+            is_spawn: false,
+            unprocessed_count: 0,
+            pending_callback_count: 0,
+        },
     ];
-    let edges: HashMap<EdgeKey, Edge> = edge_list.into_iter()
+    let edges: HashMap<EdgeKey, Edge> = edge_list
+        .into_iter()
         .map(|e| ((e.from.clone(), e.to.clone()), e))
         .collect();
 

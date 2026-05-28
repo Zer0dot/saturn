@@ -398,9 +398,7 @@ fn ProviderKeysSection() -> Element {
                     // failures — the toast would just say the same thing in
                     // an uglier voice (raw wire status text). Console-log
                     // the unfriendly form for debugging without surfacing it.
-                    web_sys::console::warn_1(
-                        &format!("set_provider_key failed: {e}").into(),
-                    );
+                    web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
                     if let Ok(mut em) = error_msg.try_write() {
                         *em = Some(friendly_byok_error(&e));
                     }
@@ -1179,19 +1177,16 @@ fn DisplayNameSection() -> Element {
                     if let Ok(mut cu) = current_user.try_write() {
                         cu.user = Some(user);
                     }
-                    toasts.write().push(
-                        ToastKind::Success,
-                        format!("Renamed to {new_name}"),
-                    );
+                    toasts
+                        .write()
+                        .push(ToastKind::Success, format!("Renamed to {new_name}"));
                 }
                 Err(e) => {
                     let friendly = friendly_rename_error(&e);
                     if let Ok(mut em) = error_msg.try_write() {
                         *em = Some(friendly);
                     }
-                    web_sys::console::warn_1(
-                        &format!("set_display_name failed: {e}").into(),
-                    );
+                    web_sys::console::warn_1(&format!("set_display_name failed: {e}").into());
                 }
             }
             if let Ok(mut s) = saving.try_write() {
@@ -1246,9 +1241,7 @@ fn DisplayNameSection() -> Element {
 fn friendly_rename_error(err: &crate::net::api::AuthError) -> String {
     use crate::net::api::AuthError;
     match err {
-        AuthError::Unauthorized => {
-            "Session expired — refresh the page and sign in again.".into()
-        }
+        AuthError::Unauthorized => "Session expired — refresh the page and sign in again.".into(),
         AuthError::InvalidDisplayName(msg) => {
             // Saturn returns the structured error body; surface it verbatim
             // (it's already user-readable per docs/api/http.md). Catches

@@ -31,11 +31,19 @@ pub fn relative_future(timestamp: f64) -> String {
     if diff < 86400.0 {
         let h = (diff / 3600.0) as u64;
         let m = ((diff % 3600.0) / 60.0) as u64;
-        if m == 0 { format!("in {h}h") } else { format!("in {h}h {m}m") }
+        if m == 0 {
+            format!("in {h}h")
+        } else {
+            format!("in {h}h {m}m")
+        }
     } else {
         let d = (diff / 86400.0) as u64;
         let h = ((diff % 86400.0) / 3600.0) as u64;
-        if h == 0 { format!("in {d}d") } else { format!("in {d}d {h}h") }
+        if h == 0 {
+            format!("in {d}d")
+        } else {
+            format!("in {d}d {h}h")
+        }
     }
 }
 
@@ -72,7 +80,9 @@ pub fn friendly_callback_reason(reason: &str) -> &str {
         "responder_terminated" => "agent terminated before answering",
         "asker_terminated" => "asker terminated before the answer arrived",
         "message_deleted" => "question was cancelled before the agent picked it up",
-        "Message deleted before processing" => "question was cancelled before the agent picked it up",
+        "Message deleted before processing" => {
+            "question was cancelled before the agent picked it up"
+        }
         "timeout" => "timed out waiting for the agent",
         other => other,
     }

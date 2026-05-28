@@ -86,7 +86,11 @@ fn process_file(
     }
 
     // Duplicate of already-pending file: return existing id for marker, skip upload
-    if let Some(existing) = pending_files.read().iter().find(|f| f.name == name && f.size_bytes == size) {
+    if let Some(existing) = pending_files
+        .read()
+        .iter()
+        .find(|f| f.name == name && f.size_bytes == size)
+    {
         return Some(existing.local_id);
     }
 
@@ -208,8 +212,8 @@ fn insert_text_at_cursor(mut input_text: Signal<String>, aid: &str, text_to_inse
     let mut new_text = current;
     new_text.insert_str(byte_pos, text_to_insert);
 
-    let new_cursor_chars = cursor_char_offset.unwrap_or(original_char_count)
-        + text_to_insert.chars().count();
+    let new_cursor_chars =
+        cursor_char_offset.unwrap_or(original_char_count) + text_to_insert.chars().count();
     input_text.set(new_text);
 
     // Restore cursor position after Dioxus re-renders the textarea
@@ -325,8 +329,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     }
 
     // --- Event listeners (paste + drag-drop) ---
-    let handles: Rc<RefCell<Vec<ListenerHandle>>> =
-        use_hook(|| Rc::new(RefCell::new(Vec::new())));
+    let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
 
     {
         let handles = handles.clone();
@@ -408,7 +411,9 @@ pub fn MessageInput(agent_id: String) -> Element {
             let mut h = resize_handles.borrow_mut();
 
             h.push(add_listener(target, "mousemove", move |evt| {
-                if !resizing() { return; }
+                if !resizing() {
+                    return;
+                }
                 let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
                 let (start_y, start_h) = resize_start();
                 // Top-right handle: dragging up (current_y < start_y) grows the
@@ -427,7 +432,9 @@ pub fn MessageInput(agent_id: String) -> Element {
     }
     {
         let resize_handles = resize_handles.clone();
-        use_drop(move || { resize_handles.borrow_mut().clear(); });
+        use_drop(move || {
+            resize_handles.borrow_mut().clear();
+        });
     }
 
     // --- Auto-grow textarea based on content ---
@@ -482,8 +489,12 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     // --- Send logic ---
     let files_ref = pending_files.read();
-    let can_send = !files_ref.iter().any(|f| f.status == UploadStatus::Uploading)
-        && !files_ref.iter().any(|f| matches!(f.status, UploadStatus::Error(_)));
+    let can_send = !files_ref
+        .iter()
+        .any(|f| f.status == UploadStatus::Uploading)
+        && !files_ref
+            .iter()
+            .any(|f| matches!(f.status, UploadStatus::Error(_)));
     let files_snapshot = files_ref.clone();
     drop(files_ref);
 
@@ -513,7 +524,10 @@ pub fn MessageInput(agent_id: String) -> Element {
         let id = aid.read().clone();
 
         // Show "Sending..." bubble immediately in chat
-        pending_sends.write().messages.push((id.clone(), payload.clone()));
+        pending_sends
+            .write()
+            .messages
+            .push((id.clone(), payload.clone()));
 
         let priority = is_priority();
         wasm_bindgen_futures::spawn_local(async move {

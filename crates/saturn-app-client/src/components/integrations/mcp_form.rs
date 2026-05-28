@@ -53,11 +53,15 @@ pub fn McpDetailModal(integration: Integration, on_close: EventHandler<()>) -> E
                     s.forget(&id);
                     s.invalidate_agent(&aid);
                     drop(s);
-                    toasts.write().push(ToastKind::Success, "MCP integration removed");
+                    toasts
+                        .write()
+                        .push(ToastKind::Success, "MCP integration removed");
                     close.call(());
                 }
                 Err(e) => {
-                    toasts.write().push(ToastKind::Error, format!("Remove failed: {e}"));
+                    toasts
+                        .write()
+                        .push(ToastKind::Error, format!("Remove failed: {e}"));
                 }
             }
         });

@@ -164,9 +164,13 @@ fn register_event(es: &web_sys::EventSource, event_name: &str, ctx: SseSignals) 
 
 fn dispatch(event: SseEvent, ctx: SseSignals) {
     match event {
-        SseEvent::AgentSpawned { id, parent_id, title, role, ephemeral_parent_id } => {
-            handle_agent_spawned(ctx, id, parent_id, title, role, ephemeral_parent_id)
-        }
+        SseEvent::AgentSpawned {
+            id,
+            parent_id,
+            title,
+            role,
+            ephemeral_parent_id,
+        } => handle_agent_spawned(ctx, id, parent_id, title, role, ephemeral_parent_id),
         SseEvent::AgentTerminated { id, .. } => handle_agent_terminated(ctx, id),
         SseEvent::AgentWorkstreamEntered { id, workstream } => {
             handle_workstream_entered(ctx, id, workstream)
@@ -183,23 +187,34 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             created_at,
             workstream: _,
             attachments,
-        } => handle_message_sent(ctx, id, sender, to, msg_type, payload, created_at, attachments),
-        SseEvent::MessageProcessed { id, agent_id } => {
-            handle_message_processed(ctx, id, agent_id)
-        }
-        SseEvent::MessageDeleted { id, agent_id, .. } => {
-            handle_message_deleted(ctx, id, agent_id)
-        }
-        SseEvent::CallbackCreated { id, from, to } => {
-            handle_callback_created(ctx, id, from, to)
-        }
-        SseEvent::CallbackFulfilled { id, response, options } => {
+        } => handle_message_sent(
+            ctx,
+            id,
+            sender,
+            to,
+            msg_type,
+            payload,
+            created_at,
+            attachments,
+        ),
+        SseEvent::MessageProcessed { id, agent_id } => handle_message_processed(ctx, id, agent_id),
+        SseEvent::MessageDeleted { id, agent_id, .. } => handle_message_deleted(ctx, id, agent_id),
+        SseEvent::CallbackCreated { id, from, to } => handle_callback_created(ctx, id, from, to),
+        SseEvent::CallbackFulfilled {
+            id,
+            response,
+            options,
+        } => {
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.remove(&id);
             let now = js_sys::Date::now();
             ctx.asked_questions.clone().write().update_status(
                 &id,
-                AskedQuestionStatus::Resolved { response, options, at: now },
+                AskedQuestionStatus::Resolved {
+                    response,
+                    options,
+                    at: now,
+                },
             );
             handle_callback_cleanup(ctx, id);
         }
@@ -207,18 +222,16 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             let mut asked = ctx.asked_edges;
             asked.write().by_callback.remove(&id);
             let now = js_sys::Date::now();
-            ctx.asked_questions.clone().write().update_status(
-                &id,
-                AskedQuestionStatus::Failed { reason, at: now },
-            );
+            ctx.asked_questions
+                .clone()
+                .write()
+                .update_status(&id, AskedQuestionStatus::Failed { reason, at: now });
             handle_callback_cleanup(ctx, id);
         }
         SseEvent::AgentHistoryUpdated { agent_id, entry } => {
             handle_history_updated(ctx, agent_id, entry)
         }
-        SseEvent::AgentStatusChanged { id, status } => {
-            handle_status_changed(ctx, id, status)
-        }
+        SseEvent::AgentStatusChanged { id, status } => handle_status_changed(ctx, id, status),
         SseEvent::AgentErrored { id, error_message } => {
             handle_agent_errored(ctx, id, error_message)
         }
@@ -310,7 +323,12 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
                 },
             );
         }
-        SseEvent::UserCallbackFulfilled { callback_id, user_id, response, options } => {
+        SseEvent::UserCallbackFulfilled {
+            callback_id,
+            user_id,
+            response,
+            options,
+        } => {
             let now = js_sys::Date::now();
             ctx.asked_questions.clone().write().update_status(
                 &callback_id,
@@ -322,7 +340,11 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             );
             handle_user_callback_fulfilled(ctx, user_id, response);
         }
-        SseEvent::UserCallbackFailed { callback_id, user_id, reason } => {
+        SseEvent::UserCallbackFailed {
+            callback_id,
+            user_id,
+            reason,
+        } => {
             let now = js_sys::Date::now();
             ctx.asked_questions.clone().write().update_status(
                 &callback_id,
@@ -333,15 +355,12 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             );
             handle_user_callback_failed(ctx, user_id, reason);
         }
-        SseEvent::GithubConnected { github_login, by_user_id } => {
-            handle_github_connected(ctx, github_login, by_user_id)
-        }
-        SseEvent::GithubDisconnected { by_user_id } => {
-            handle_github_disconnected(ctx, by_user_id)
-        }
-        SseEvent::IntegrationCreated { agent_id, .. } => {
-            handle_integration_created(ctx, agent_id)
-        }
+        SseEvent::GithubConnected {
+            github_login,
+            by_user_id,
+        } => handle_github_connected(ctx, github_login, by_user_id),
+        SseEvent::GithubDisconnected { by_user_id } => handle_github_disconnected(ctx, by_user_id),
+        SseEvent::IntegrationCreated { agent_id, .. } => handle_integration_created(ctx, agent_id),
         SseEvent::IntegrationUpdated { id, agent_id, .. } => {
             handle_integration_updated(ctx, id, agent_id)
         }
@@ -373,7 +392,13 @@ fn handle_agent_spawned(
     role: Option<String>,
     ephemeral_parent_id: Option<String>,
 ) {
-    let SseSignals { mut graph, mut positions, mut sim, mut ui, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut positions,
+        mut sim,
+        mut ui,
+        ..
+    } = ctx;
     let mut g = graph.write();
 
     let local_match = g
@@ -402,10 +427,17 @@ fn handle_agent_spawned(
             ui_w.cards.insert(id.clone(), card);
         }
     } else {
-        let node =
-            AgentNode::new(id.clone(), title, role, parent_id.clone(), ephemeral_parent_id);
+        let node = AgentNode::new(
+            id.clone(),
+            title,
+            role,
+            parent_id.clone(),
+            ephemeral_parent_id,
+        );
 
-        let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        let hash = id
+            .bytes()
+            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
         let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
         let offset = 30.0 + (hash % 40) as f64;
 
@@ -554,7 +586,11 @@ fn handle_agent_terminated(ctx: SseSignals, id: String) {
 }
 
 fn handle_workstream_entered(ctx: SseSignals, id: String, workstream: String) {
-    let SseSignals { mut graph, mut workstreams, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut workstreams,
+        ..
+    } = ctx;
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         node.workstream = Some(workstream.clone());
@@ -573,7 +609,11 @@ fn handle_workstream_entered(ctx: SseSignals, id: String, workstream: String) {
 }
 
 fn handle_workstream_exited(ctx: SseSignals, id: String, workstream: String) {
-    let SseSignals { mut graph, mut workstreams, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut workstreams,
+        ..
+    } = ctx;
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         node.workstream = None;
@@ -599,7 +639,14 @@ fn handle_message_sent(
     created_at: i64,
     attachments: Vec<String>,
 ) {
-    let SseSignals { mut graph, positions, mut sim, mut particles, mut inbox_stream, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        positions,
+        mut sim,
+        mut particles,
+        mut inbox_stream,
+        ..
+    } = ctx;
     let inbox_msg = InboxMessage {
         id: id.clone(),
         sender: None,
@@ -706,7 +753,11 @@ fn handle_message_sent(
 }
 
 fn handle_message_processed(ctx: SseSignals, id: String, agent_id: String) {
-    let SseSignals { mut graph, mut inbox_stream, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut inbox_stream,
+        ..
+    } = ctx;
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&agent_id) {
         node.inbox_count = node.inbox_count.saturating_sub(1);
@@ -724,7 +775,11 @@ fn handle_message_processed(ctx: SseSignals, id: String, agent_id: String) {
 /// `agent_panel` drain effect retains the row out of view entirely instead of
 /// merely marking it processed.
 fn handle_message_deleted(ctx: SseSignals, id: String, agent_id: String) {
-    let SseSignals { mut graph, mut inbox_stream, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut inbox_stream,
+        ..
+    } = ctx;
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&agent_id) {
         node.inbox_count = node.inbox_count.saturating_sub(1);
@@ -745,7 +800,11 @@ fn handle_callback_created(ctx: SseSignals, id: String, from: String, to: String
 }
 
 fn handle_callback_cleanup(ctx: SseSignals, id: String) {
-    let SseSignals { mut graph, mut ask_user, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut ask_user,
+        ..
+    } = ctx;
     let mut g = graph.write();
     for edge in g.edges.values_mut() {
         edge.pending_callbacks.remove(&id);
@@ -765,7 +824,12 @@ fn handle_ask_user(
     target_user: Option<String>,
     purpose: Option<String>,
 ) {
-    let SseSignals { mut ask_user, mut toasts, current_user, .. } = ctx;
+    let SseSignals {
+        mut ask_user,
+        mut toasts,
+        current_user,
+        ..
+    } = ctx;
     let now = js_sys::Date::now() / 1000.0;
     // Only toast when the ask is for *this* user — questions targeted at
     // someone else still arrive on our SSE stream (multiplayer), but
@@ -804,7 +868,11 @@ fn handle_ask_user(
 fn handle_user_callback_fulfilled(ctx: SseSignals, user_id: String, response: String) {
     // Only toast if the recipient is the *current* user — other users' asks
     // also stream through this event in multiplayer.
-    let SseSignals { current_user, mut toasts, .. } = ctx;
+    let SseSignals {
+        current_user,
+        mut toasts,
+        ..
+    } = ctx;
     let is_me = current_user
         .read()
         .user
@@ -820,7 +888,11 @@ fn handle_user_callback_fulfilled(ctx: SseSignals, user_id: String, response: St
 }
 
 fn handle_user_callback_failed(ctx: SseSignals, user_id: String, reason: String) {
-    let SseSignals { current_user, mut toasts, .. } = ctx;
+    let SseSignals {
+        current_user,
+        mut toasts,
+        ..
+    } = ctx;
     let is_me = current_user
         .read()
         .user
@@ -872,7 +944,11 @@ fn handle_agent_errored(ctx: SseSignals, id: String, error_message: String) {
 }
 
 fn handle_history_updated(ctx: SseSignals, agent_id: String, entry: HistoryEntry) {
-    let SseSignals { mut history_stream, mut files, .. } = ctx;
+    let SseSignals {
+        mut history_stream,
+        mut files,
+        ..
+    } = ctx;
     let file_refs = crate::helpers::files::parse_file_refs(&entry, &agent_id);
     if !file_refs.is_empty() {
         let mut fs = files.write();
@@ -884,7 +960,9 @@ fn handle_history_updated(ctx: SseSignals, agent_id: String, entry: HistoryEntry
 }
 
 fn handle_workstream_dissolved(ctx: SseSignals, workstream: String) {
-    let SseSignals { mut workstreams, .. } = ctx;
+    let SseSignals {
+        mut workstreams, ..
+    } = ctx;
     workstreams.write().workstreams.remove(&workstream);
 }
 
@@ -897,7 +975,11 @@ fn handle_compaction_started(ctx: SseSignals, agent_id: String) {
 }
 
 fn handle_compaction_completed(ctx: SseSignals, agent_id: String) {
-    let SseSignals { mut graph, mut history_stream, .. } = ctx;
+    let SseSignals {
+        mut graph,
+        mut history_stream,
+        ..
+    } = ctx;
     {
         let mut g = graph.write();
         if let Some(node) = g.nodes.get_mut(&agent_id) {
@@ -950,7 +1032,13 @@ fn handle_stream_end(ctx: SseSignals, agent_id: String) {
 }
 
 fn handle_github_connected(ctx: SseSignals, github_login: String, by_user_id: String) {
-    let SseSignals { mut toasts, github_auth, current_user, users, .. } = ctx;
+    let SseSignals {
+        mut toasts,
+        github_auth,
+        current_user,
+        users,
+        ..
+    } = ctx;
     let who = resolve_actor(&by_user_id, &current_user, &users);
     toasts.write().push(
         ToastKind::Success,
@@ -965,7 +1053,13 @@ fn handle_github_connected(ctx: SseSignals, github_login: String, by_user_id: St
 }
 
 fn handle_github_disconnected(ctx: SseSignals, by_user_id: String) {
-    let SseSignals { mut toasts, mut github_auth, current_user, users, .. } = ctx;
+    let SseSignals {
+        mut toasts,
+        mut github_auth,
+        current_user,
+        users,
+        ..
+    } = ctx;
     github_auth.set(GithubAuthState::Disconnected);
     let who = resolve_actor(&by_user_id, &current_user, &users);
     toasts
@@ -974,34 +1068,43 @@ fn handle_github_disconnected(ctx: SseSignals, by_user_id: String) {
 }
 
 fn handle_integration_created(ctx: SseSignals, agent_id: String) {
-    let SseSignals { mut integrations, .. } = ctx;
+    let SseSignals {
+        mut integrations, ..
+    } = ctx;
     integrations.write().invalidate_agent(&agent_id);
 }
 
 fn handle_integration_updated(ctx: SseSignals, id: String, agent_id: String) {
-    let SseSignals { mut integrations, .. } = ctx;
+    let SseSignals {
+        mut integrations, ..
+    } = ctx;
     let mut s = integrations.write();
     s.details.remove(&id);
     s.invalidate_agent(&agent_id);
 }
 
 fn handle_integration_deleted(ctx: SseSignals, id: String, agent_id: String) {
-    let SseSignals { mut integrations, .. } = ctx;
+    let SseSignals {
+        mut integrations, ..
+    } = ctx;
     let mut s = integrations.write();
     s.forget(&id);
     s.invalidate_agent(&agent_id);
 }
 
 fn handle_trigger_fired(ctx: SseSignals, agent_id: String) {
-    let SseSignals { mut integrations, .. } = ctx;
+    let SseSignals {
+        mut integrations, ..
+    } = ctx;
     integrations.write().invalidate_agent(&agent_id);
 }
 
 fn handle_integration_test_failed(ctx: SseSignals, reason: String) {
     let SseSignals { mut toasts, .. } = ctx;
-    toasts
-        .write()
-        .push(ToastKind::Error, format!("Integration test failed: {reason}"));
+    toasts.write().push(
+        ToastKind::Error,
+        format!("Integration test failed: {reason}"),
+    );
 }
 
 fn handle_dispatcher_paused(ctx: SseSignals, paused_since: u64) {
@@ -1019,7 +1122,9 @@ fn handle_dispatcher_resumed(ctx: SseSignals) {
 }
 
 fn handle_provider_key_updated(ctx: SseSignals, provider: String, kind: String) {
-    let SseSignals { mut provider_keys, .. } = ctx;
+    let SseSignals {
+        mut provider_keys, ..
+    } = ctx;
     let value = kind == "set";
     provider_keys.write().summary.set(&provider, value);
 }
@@ -1033,7 +1138,9 @@ fn handle_tier_models_updated(ctx: SseSignals, _tier: String, _model: Option<Str
     // overtake it and write a stale read-path response, silently reverting
     // the user's selection. The re-check after `.await` covers the case
     // where the user starts a new POST between the gate and the fetch.
-    let SseSignals { mut tier_models, .. } = ctx;
+    let SseSignals {
+        mut tier_models, ..
+    } = ctx;
     if tier_models.read().tier_models_pending > 0 {
         return;
     }
@@ -1050,7 +1157,9 @@ fn handle_tier_models_updated(ctx: SseSignals, _tier: String, _model: Option<Str
 
 fn handle_default_tier_updated(ctx: SseSignals, _tier: String) {
     // Same gating as `handle_tier_models_updated`.
-    let SseSignals { mut tier_models, .. } = ctx;
+    let SseSignals {
+        mut tier_models, ..
+    } = ctx;
     if tier_models.read().default_tier_pending > 0 {
         return;
     }
@@ -1071,7 +1180,10 @@ fn handle_default_tier_updated(ctx: SseSignals, _tier: String) {
 /// patching one entry, since the cost is small (one GET, <2KB) and the
 /// invalidation is rare. Could be made surgical if it becomes a hot path.
 fn handle_models_updated(ctx: SseSignals) {
-    let SseSignals { mut models_registry, .. } = ctx;
+    let SseSignals {
+        mut models_registry,
+        ..
+    } = ctx;
     wasm_bindgen_futures::spawn_local(async move {
         if let Ok(models) = crate::net::api::fetch_models().await {
             if let Ok(mut st) = models_registry.try_write() {

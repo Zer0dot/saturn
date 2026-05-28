@@ -178,7 +178,11 @@ pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
             return;
         }
 
-        let rate = if stream_live { base_rate } else { base_rate * drain_mult };
+        let rate = if stream_live {
+            base_rate
+        } else {
+            base_rate * drain_mult
+        };
 
         let now = now_ms();
         let mut last = last_tick.borrow_mut();
@@ -196,7 +200,11 @@ pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
         let new_visible = (current_visible + advance_n).min(total_chars);
 
         if new_visible != current_visible {
-            if visible_len.try_write().map(|mut g| *g = new_visible).is_err() {
+            if visible_len
+                .try_write()
+                .map(|mut g| *g = new_visible)
+                .is_err()
+            {
                 bail();
                 return;
             }

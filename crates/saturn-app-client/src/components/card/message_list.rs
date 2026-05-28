@@ -5,7 +5,9 @@ use crate::helpers::color::message_type_color;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
-use crate::models::{CurrentUserState, InboxMessage, MessageType, ToastKind, ToastState, UsersState};
+use crate::models::{
+    CurrentUserState, InboxMessage, MessageType, ToastKind, ToastState, UsersState,
+};
 use crate::net::api;
 
 #[component]
@@ -242,9 +244,7 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                 .users
                 .get(id)
                 .map(|u| u.display_name.clone())
-                .or_else(|| {
-                    graph.read().nodes.get(id).map(|n| n.title.clone())
-                })
+                .or_else(|| graph.read().nodes.get(id).map(|n| n.title.clone()))
                 .unwrap_or_else(|| id[..8.min(id.len())].to_string())
         }
         None => current_user

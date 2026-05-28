@@ -72,8 +72,7 @@ pub fn HttpFormModal(
             .collect::<Vec<_>>()
     });
     let mut body_schema_text = use_signal(|| {
-        serde_json::to_string_pretty(&init_cfg.body_schema)
-            .unwrap_or_else(|_| "{}".to_string())
+        serde_json::to_string_pretty(&init_cfg.body_schema).unwrap_or_else(|_| "{}".to_string())
     });
     let mut body_schema_err = use_signal(|| Option::<String>::None);
     let mut auth_kind = use_signal(|| init_cfg.auth_kind);
@@ -144,9 +143,22 @@ pub fn HttpFormModal(
                 api::update_integration(&aid, int_id, Some(&n), Some(&patch)).await
             } else {
                 // Add: POST with full body + optional credential.
-                let cred_opt = if cred.is_empty() { None } else { Some(cred.as_str()) };
+                let cred_opt = if cred.is_empty() {
+                    None
+                } else {
+                    Some(cred.as_str())
+                };
                 api::create_http_integration(
-                    &aid, &n, &u, &m, &h_map, &parsed_body, ak, cred_opt, &tn, &td,
+                    &aid,
+                    &n,
+                    &u,
+                    &m,
+                    &h_map,
+                    &parsed_body,
+                    ak,
+                    cred_opt,
+                    &tn,
+                    &td,
                 )
                 .await
             };
@@ -160,7 +172,11 @@ pub fn HttpFormModal(
                     drop(s);
                     toasts.write().push(
                         ToastKind::Success,
-                        if is_edit { "Integration updated" } else { "Integration created" },
+                        if is_edit {
+                            "Integration updated"
+                        } else {
+                            "Integration created"
+                        },
                     );
                     on_close.call(());
                 }

@@ -18,14 +18,38 @@ pub struct ProviderDef {
 /// 8 providers in display order. Moonshot featured first because
 /// onboarding routes through it (cheapest + the documented Baymax-flow target).
 pub const PROVIDERS: &[ProviderDef] = &[
-    ProviderDef { id: "moonshot", label: "Moonshot (Kimi)" },
-    ProviderDef { id: "anthropic", label: "Anthropic" },
-    ProviderDef { id: "openai", label: "OpenAI" },
-    ProviderDef { id: "groq", label: "Groq" },
-    ProviderDef { id: "gemini", label: "Gemini" },
-    ProviderDef { id: "cohere", label: "Cohere" },
-    ProviderDef { id: "xai", label: "xAI" },
-    ProviderDef { id: "deepseek", label: "DeepSeek" },
+    ProviderDef {
+        id: "moonshot",
+        label: "Moonshot (Kimi)",
+    },
+    ProviderDef {
+        id: "anthropic",
+        label: "Anthropic",
+    },
+    ProviderDef {
+        id: "openai",
+        label: "OpenAI",
+    },
+    ProviderDef {
+        id: "groq",
+        label: "Groq",
+    },
+    ProviderDef {
+        id: "gemini",
+        label: "Gemini",
+    },
+    ProviderDef {
+        id: "cohere",
+        label: "Cohere",
+    },
+    ProviderDef {
+        id: "xai",
+        label: "xAI",
+    },
+    ProviderDef {
+        id: "deepseek",
+        label: "DeepSeek",
+    },
 ];
 
 pub fn label_for(provider_id: &str) -> &'static str {
@@ -61,7 +85,11 @@ fn provider_id_static_fallback(id: &str) -> &'static str {
 /// sense for this summary.
 pub fn prefill_tiers(
     summary: &ProviderKeysSummary,
-) -> (Option<&'static str>, Option<&'static str>, Option<&'static str>) {
+) -> (
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
     if summary.anthropic {
         return (Some("haiku"), Some("sonnet"), Some("opus"));
     }
@@ -84,13 +112,19 @@ mod tests {
     #[test]
     fn prefill_anthropic_only() {
         let s = summary_with(|s| s.anthropic = true);
-        assert_eq!(prefill_tiers(&s), (Some("haiku"), Some("sonnet"), Some("opus")));
+        assert_eq!(
+            prefill_tiers(&s),
+            (Some("haiku"), Some("sonnet"), Some("opus"))
+        );
     }
 
     #[test]
     fn prefill_moonshot_only() {
         let s = summary_with(|s| s.moonshot = true);
-        assert_eq!(prefill_tiers(&s), (Some("kimi"), Some("kimi"), Some("kimi")));
+        assert_eq!(
+            prefill_tiers(&s),
+            (Some("kimi"), Some("kimi"), Some("kimi"))
+        );
     }
 
     #[test]
@@ -99,7 +133,10 @@ mod tests {
             s.anthropic = true;
             s.moonshot = true;
         });
-        assert_eq!(prefill_tiers(&s), (Some("haiku"), Some("sonnet"), Some("opus")));
+        assert_eq!(
+            prefill_tiers(&s),
+            (Some("haiku"), Some("sonnet"), Some("opus"))
+        );
     }
 
     #[test]

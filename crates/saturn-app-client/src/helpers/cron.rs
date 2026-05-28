@@ -24,7 +24,8 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
     if parts.len() < 6 || parts.len() > 7 {
         return None;
     }
-    let (sec, min, hour, dom, _mon, dow) = (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
+    let (sec, min, hour, dom, _mon, dow) =
+        (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
     if sec != "0" {
         return None;
     }
@@ -36,7 +37,11 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
     // no tz issue.
     if let Some(n) = step_after_star(min) {
         if hour == "*" && dom_any && dow_any {
-            return Some(if n == 1 { "Every minute".into() } else { format!("Every {n} minutes") });
+            return Some(if n == 1 {
+                "Every minute".into()
+            } else {
+                format!("Every {n} minutes")
+            });
         }
     }
 
@@ -49,7 +54,11 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
     if min == "0" {
         if let Some(n) = step_after_star(hour) {
             if dom_any && dow_any {
-                return Some(if n == 1 { "Every hour".into() } else { format!("Every {n} hours") });
+                return Some(if n == 1 {
+                    "Every hour".into()
+                } else {
+                    format!("Every {n} hours")
+                });
             }
         }
     }
@@ -199,13 +208,34 @@ mod tests {
 
     #[test]
     fn common_patterns() {
-        assert_eq!(human_readable_cron("0 0 9 * * *", None).as_deref(), Some("Every day at 9:00 AM"));
-        assert_eq!(human_readable_cron("0 30 14 * * *", None).as_deref(), Some("Every day at 2:30 PM"));
-        assert_eq!(human_readable_cron("0 0 9 ? * MON", None).as_deref(), Some("Every Monday at 9:00 AM"));
-        assert_eq!(human_readable_cron("0 0 9 ? * MON-FRI", None).as_deref(), Some("Weekdays at 9:00 AM"));
-        assert_eq!(human_readable_cron("0 */15 * ? * *", None).as_deref(), Some("Every 15 minutes"));
-        assert_eq!(human_readable_cron("0 0 * ? * *", None).as_deref(), Some("Every hour"));
-        assert_eq!(human_readable_cron("0 0 0 1 * ?", None).as_deref(), Some("First of every month at 12:00 AM"));
+        assert_eq!(
+            human_readable_cron("0 0 9 * * *", None).as_deref(),
+            Some("Every day at 9:00 AM")
+        );
+        assert_eq!(
+            human_readable_cron("0 30 14 * * *", None).as_deref(),
+            Some("Every day at 2:30 PM")
+        );
+        assert_eq!(
+            human_readable_cron("0 0 9 ? * MON", None).as_deref(),
+            Some("Every Monday at 9:00 AM")
+        );
+        assert_eq!(
+            human_readable_cron("0 0 9 ? * MON-FRI", None).as_deref(),
+            Some("Weekdays at 9:00 AM")
+        );
+        assert_eq!(
+            human_readable_cron("0 */15 * ? * *", None).as_deref(),
+            Some("Every 15 minutes")
+        );
+        assert_eq!(
+            human_readable_cron("0 0 * ? * *", None).as_deref(),
+            Some("Every hour")
+        );
+        assert_eq!(
+            human_readable_cron("0 0 0 1 * ?", None).as_deref(),
+            Some("First of every month at 12:00 AM")
+        );
     }
 
     #[test]

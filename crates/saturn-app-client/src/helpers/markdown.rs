@@ -196,8 +196,17 @@ impl TreeBuilder {
                 }
             }
             TagEnd::Table => {
-                if let Frame::Table { alignments, header, rows } = frame {
-                    self.push_block(MdNode::Table { alignments, header, rows });
+                if let Frame::Table {
+                    alignments,
+                    header,
+                    rows,
+                } = frame
+                {
+                    self.push_block(MdNode::Table {
+                        alignments,
+                        header,
+                        rows,
+                    });
                 }
             }
             TagEnd::TableHead => {
@@ -251,8 +260,7 @@ impl TreeBuilder {
 
     fn push_block(&mut self, node: MdNode) {
         match self.stack.last_mut() {
-            Some(Frame::Blocks(ref mut v))
-            | Some(Frame::BlockQuote(ref mut v)) => v.push(node),
+            Some(Frame::Blocks(ref mut v)) | Some(Frame::BlockQuote(ref mut v)) => v.push(node),
             Some(Frame::Item(ref mut v, _)) => v.push(node),
             // Fallback: drop node if nowhere to put it
             _ => {}
@@ -374,7 +382,11 @@ fn render_block(node: &MdNode, key: usize) -> Element {
         MdNode::ThematicBreak => rsx! {
             hr { key: "{key}", class: "my-3 border-gray-700" }
         },
-        MdNode::Table { alignments, header, rows } => {
+        MdNode::Table {
+            alignments,
+            header,
+            rows,
+        } => {
             let header_cells: Vec<(usize, &'static str, &Vec<MdInline>)> = header
                 .iter()
                 .enumerate()
@@ -385,9 +397,7 @@ fn render_block(node: &MdNode, key: usize) -> Element {
                 .map(|row| {
                     row.iter()
                         .enumerate()
-                        .map(|(i, cell)| {
-                            (i, alignment_class(alignments.get(i).copied()), cell)
-                        })
+                        .map(|(i, cell)| (i, alignment_class(alignments.get(i).copied()), cell))
                         .collect()
                 })
                 .collect();

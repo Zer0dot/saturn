@@ -4,21 +4,27 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::components::card::asked::{AskedComposer, AskedQuestionsView};
+use crate::components::card::config::ConfigView;
+use crate::components::card::header::CardHeader;
+use crate::components::card::history::HistoryView;
+use crate::components::card::integrations::IntegrationsView;
+use crate::components::card::message_input::MessageInput;
+use crate::components::card::message_list::MessageList;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
     AgentStatus, GraphState, InboxMessage, InboxStreamState, PresenceState, ToastState, UiState,
 };
 use crate::net::api;
-use crate::components::card::asked::AskedQuestionsView;
-use crate::components::card::header::CardHeader;
-use crate::components::card::config::ConfigView;
-use crate::components::card::history::HistoryView;
-use crate::components::card::integrations::IntegrationsView;
-use crate::components::card::message_input::MessageInput;
-use crate::components::card::message_list::MessageList;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { Config, History, Inbox, Asked, Integrations }
+enum Tab {
+    Config,
+    History,
+    Inbox,
+    Asked,
+    Integrations,
+}
 
 #[component]
 pub fn AgentPanel(agent_id: String) -> Element {
@@ -104,11 +110,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     inbox_loaded.set(true);
                 }
                 Err(e) => {
-                    crate::helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Load inbox",
-                        e,
-                    );
+                    crate::helpers::errors::report_api_error(&mut toasts, "Load inbox", e);
                 }
             }
         }
@@ -193,9 +195,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
         .and_then(|v| v.as_f64())
         .unwrap_or(1200.0)
         / 3.0;
-    let mut panel_width = use_signal(move || {
-        ui.read().agent_panel_width.unwrap_or(default_w)
-    });
+    let mut panel_width = use_signal(move || ui.read().agent_panel_width.unwrap_or(default_w));
     let mut resizing = use_signal(|| false);
     let mut resize_start_x = use_signal(|| 0.0f64);
     let mut resize_start_w = use_signal(|| 0.0f64);
@@ -211,30 +211,43 @@ pub fn AgentPanel(agent_id: String) -> Element {
             let target: &web_sys::EventTarget = window.unchecked_ref();
             let mut h = handles.borrow_mut();
 
-            h.push(crate::helpers::dom::add_listener(target, "mousemove", move |evt| {
-                if !resizing() { return; }
-                let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
-                let dx = resize_start_x() - mouse_evt.client_x() as f64;
-                let max_w = web_sys::window()
-                    .and_then(|w| w.inner_width().ok())
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1600.0) * 0.8;
-                let new_w = (resize_start_w() + dx).clamp(300.0, max_w);
-                panel_width.set(new_w);
-            }));
+            h.push(crate::helpers::dom::add_listener(
+                target,
+                "mousemove",
+                move |evt| {
+                    if !resizing() {
+                        return;
+                    }
+                    let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
+                    let dx = resize_start_x() - mouse_evt.client_x() as f64;
+                    let max_w = web_sys::window()
+                        .and_then(|w| w.inner_width().ok())
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1600.0)
+                        * 0.8;
+                    let new_w = (resize_start_w() + dx).clamp(300.0, max_w);
+                    panel_width.set(new_w);
+                },
+            ));
 
-            h.push(crate::helpers::dom::add_listener(target, "mouseup", move |_| {
-                if resizing() {
-                    resizing.set(false);
-                    // Persist width
-                    ui.write().agent_panel_width = Some(panel_width());
-                }
-            }));
+            h.push(crate::helpers::dom::add_listener(
+                target,
+                "mouseup",
+                move |_| {
+                    if resizing() {
+                        resizing.set(false);
+                        // Persist width
+                        ui.write().agent_panel_width = Some(panel_width());
+                    }
+                },
+            ));
         });
     }
     {
         let handles = handles.clone();
-        use_drop(move || { handles.borrow_mut().clear(); });
+        use_drop(move || {
+            handles.borrow_mut().clear();
+        });
     }
 
     let w = panel_width();
@@ -354,13 +367,21 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 }
             }
 
-            // Typing indicator + message input — kept mounted across tab
-            // switches so drafts survive. `contents` makes this wrapper
-            // layout-transparent.
+            // Typing indicator + bottom composer. `contents` makes this
+            // wrapper layout-transparent. The Asked tab swaps the chat input
+            // for a dedicated one-off-question composer (the modal it
+            // replaced posted to the same /ask endpoint); switching between
+            // Asked and Chat drops the inactive composer's local draft —
+            // matches the modal-era behavior, which also lost the chat draft
+            // on open.
             div {
                 class: if config_active { "hidden" } else { "contents" },
                 TypingIndicator { agent_id: agent_id.clone() }
-                MessageInput { agent_id: agent_id.clone() }
+                if asked_active {
+                    AskedComposer { agent_id: agent_id.clone() }
+                } else {
+                    MessageInput { agent_id: agent_id.clone() }
+                }
             }
             } // close panel content div
         }

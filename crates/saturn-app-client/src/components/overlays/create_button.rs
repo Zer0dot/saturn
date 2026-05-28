@@ -8,8 +8,8 @@
 
 use dioxus::prelude::*;
 
-use crate::models::{ProviderKeysState, ToastKind, ToastState, UiState};
 use super::nodes_panel::PANEL_WIDTH_PX;
+use crate::models::{ProviderKeysState, ToastKind, ToastState, UiState};
 
 const BTN_SIZE_PX: i32 = 32;
 const GAP_PX: i32 = 8;

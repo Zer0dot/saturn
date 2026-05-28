@@ -34,9 +34,16 @@ const MAX_BACKOFF_MS: u32 = 30_000;
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    Cursor { x: f64, y: f64 },
-    Focus { agent_id: Option<String> },
-    Typing { agent_id: String },
+    Cursor {
+        x: f64,
+        y: f64,
+    },
+    Focus {
+        agent_id: Option<String>,
+    },
+    Typing {
+        agent_id: String,
+    },
     PositionUpdate {
         node_id: String,
         x: f64,
@@ -132,11 +139,7 @@ pub fn send_message(ws: &Signal<Option<web_sys::WebSocket>>, msg: &ClientMessage
 
 // ── Internal ─────────────────────────────────────────────────────────
 
-fn do_connect(
-    ctx: WsSignals,
-    mut ws_signal: Signal<Option<web_sys::WebSocket>>,
-    retry_count: u32,
-) {
+fn do_connect(ctx: WsSignals, mut ws_signal: Signal<Option<web_sys::WebSocket>>, retry_count: u32) {
     let WsSignals {
         mut presence,
         users,
@@ -367,7 +370,13 @@ fn handle_message(
                 );
             cb.forget();
         }
-        ServerMessage::PositionUpdate { node_id, x, y, pinned, .. } => {
+        ServerMessage::PositionUpdate {
+            node_id,
+            x,
+            y,
+            pinned,
+            ..
+        } => {
             // Skip if we're currently dragging this node — our own echoed
             // updates from the server are stale and would fight the live drag.
             if ui.peek().dragging_node.as_deref() == Some(node_id.as_str()) {

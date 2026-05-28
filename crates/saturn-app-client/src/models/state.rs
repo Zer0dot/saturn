@@ -6,13 +6,11 @@ use super::{AgentNode, Camera, Edge, HistoryEntry, InboxMessage, WorkstreamInfo}
 
 pub type EdgeKey = (String, String);
 
-#[derive(Debug, Clone, PartialEq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct GraphState {
     pub nodes: HashMap<String, AgentNode>,
     pub edges: HashMap<EdgeKey, Edge>,
 }
-
 
 impl GraphState {
     pub fn agent_count(&self) -> usize {
@@ -118,11 +116,6 @@ pub struct UiState {
     /// finalized history entry arrives.
     pub typewriter_drain_multiplier: f64,
 
-    /// `Some(target_agent_id)` when the user-as-asker ephemeral question
-    /// composer modal is open. Set by the agent-card header button + the
-    /// node right-click "Ask one-off…" entry. Cleared on submit / cancel.
-    pub ask_composer_target: Option<String>,
-
     /// Toolbar gear icon + the spawn-gate (CreateButton with no provider keys
     /// set) both flip this. Lifted out of Toolbar's local `use_signal` so
     /// CreateButton can open the modal without a separate provider-router.
@@ -145,7 +138,11 @@ impl Default for UiState {
             selected_node: None,
             cards: HashMap::new(),
             // Start with camera centered so (0,0) world is in the middle of a typical viewport
-            camera: Camera { x: 500.0, y: 350.0, zoom: 1.0 },
+            camera: Camera {
+                x: 500.0,
+                y: 350.0,
+                zoom: 1.0,
+            },
             dev_panel_open: false,
             dragging_node: None,
             pinned_node: None,
@@ -168,7 +165,6 @@ impl Default for UiState {
             typewriter_enabled: true,
             typewriter_rate_cps: 90.0,
             typewriter_drain_multiplier: 3.0,
-            ask_composer_target: None,
             settings_modal_open: false,
             parallax_pan: (500.0, 350.0),
         }
@@ -231,8 +227,7 @@ impl Default for SimParams {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SimState {
     pub running: bool,
     pub params: SimParams,
@@ -260,10 +255,14 @@ impl SimState {
         let total = self.agent_ids.len() + self.ephemeral_ids.len();
         let total_in_sync = total == nodes.len()
             && self.agent_ids.iter().all(|id| {
-                nodes.get(id).is_some_and(|n| n.ephemeral_parent_id.is_none())
+                nodes
+                    .get(id)
+                    .is_some_and(|n| n.ephemeral_parent_id.is_none())
             })
             && self.ephemeral_ids.iter().all(|id| {
-                nodes.get(id).is_some_and(|n| n.ephemeral_parent_id.is_some())
+                nodes
+                    .get(id)
+                    .is_some_and(|n| n.ephemeral_parent_id.is_some())
             });
         if total_in_sync {
             return;
@@ -280,9 +279,7 @@ impl SimState {
     }
 }
 
-
-#[derive(Debug, Clone, PartialEq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConnectionState {
     pub sse_connected: bool,
     pub last_event_at: Option<f64>,
@@ -302,13 +299,10 @@ pub struct DispatcherState {
     pub paused_since: Option<u64>,
 }
 
-
-#[derive(Debug, Clone, PartialEq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct WorkstreamState {
     pub workstreams: HashMap<String, WorkstreamInfo>,
 }
-
 
 impl WorkstreamState {
     pub fn count(&self) -> usize {
@@ -362,9 +356,7 @@ impl HistoryStreamState {
 
     /// Non-destructive peek — used to check whether a drain is worth scheduling.
     pub fn has_pending(&self, agent_id: &str) -> bool {
-        self.buffers
-            .get(agent_id)
-            .is_some_and(|v| !v.is_empty())
+        self.buffers.get(agent_id).is_some_and(|v| !v.is_empty())
     }
 
     /// Mark an agent's cached history as stale. Clears any queued SSE entries

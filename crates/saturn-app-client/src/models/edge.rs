@@ -66,10 +66,7 @@ impl Edge {
     /// fade linearly from 1.0 at their last message down to `min_opacity`
     /// over `fade_duration_secs`, then stay at the floor indefinitely.
     pub fn opacity(&self, now: f64, fade_duration_secs: f64, min_opacity: f64) -> f64 {
-        if self.is_spawn
-            || self.unprocessed_count > 0
-            || self.pending_callback_count > 0
-        {
+        if self.is_spawn || self.unprocessed_count > 0 || self.pending_callback_count > 0 {
             return 1.0;
         }
         let Some(ts) = self.last_message_at else {

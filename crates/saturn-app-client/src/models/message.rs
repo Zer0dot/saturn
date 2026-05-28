@@ -77,7 +77,8 @@ pub struct InboxMessage {
 impl InboxMessage {
     /// Resolve the sender ID from either `sender.id` (REST) or `from_agent` (SSE).
     pub fn sender_id(&self) -> Option<&str> {
-        self.from_agent.as_deref()
+        self.from_agent
+            .as_deref()
             .or_else(|| self.sender.as_ref().and_then(|s| s.id.as_deref()))
     }
 }

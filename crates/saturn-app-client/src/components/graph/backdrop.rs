@@ -197,7 +197,13 @@ fn generate_stars() -> Vec<StarDot> {
             let r = 0.4 + next().powi(3) * 1.6;
             // Opacity 0.2..=0.7, biased low.
             let opacity = 0.2 + next() * 0.5;
-            StarDot { idx, x, y, r, opacity }
+            StarDot {
+                idx,
+                x,
+                y,
+                r,
+                opacity,
+            }
         })
         .collect()
 }

@@ -56,7 +56,9 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
                     close.call(());
                 }
                 Err(e) => {
-                    toasts.write().push(ToastKind::Error, format!("Remove failed: {e}"));
+                    toasts
+                        .write()
+                        .push(ToastKind::Error, format!("Remove failed: {e}"));
                 }
             }
         });

@@ -166,8 +166,7 @@ pub fn SimLoop() -> Element {
             if let Some(window) = web_sys::window() {
                 let cb_ref = cb.borrow();
                 if let Some(ref closure) = *cb_ref {
-                    if let Ok(id) =
-                        window.request_animation_frame(closure.as_ref().unchecked_ref())
+                    if let Ok(id) = window.request_animation_frame(closure.as_ref().unchecked_ref())
                     {
                         raf_id.set(id);
                     }

@@ -7,7 +7,9 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
-use crate::models::{AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState, UsersState};
+use crate::models::{
+    AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState, UsersState,
+};
 
 const PANEL_ID: &str = "questions-panel";
 const ANCHOR_ID: &str = "questions-panel-anchor";
@@ -48,11 +50,21 @@ pub fn QuestionsPanel() -> Element {
     // it entirely.
     use_effect(move || {
         let signal_open = ui.read().questions_panel_open;
-        if signal_open { return; }
-        let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-        let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
-        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else { return };
-        if !elem.matches(":popover-open").unwrap_or(false) { return; }
+        if signal_open {
+            return;
+        }
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
+            return;
+        };
+        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else {
+            return;
+        };
+        if !elem.matches(":popover-open").unwrap_or(false) {
+            return;
+        }
         let _ = js_sys::Reflect::get(&html, &"hidePopover".into())
             .and_then(|f| f.dyn_into::<js_sys::Function>())
             .and_then(|f| f.call0(&html));
@@ -70,15 +82,20 @@ pub fn QuestionsPanel() -> Element {
         }
     });
 
-
     // Attach the toggle listener once. Deferred to rAF so the popover
     // element exists by the time we look it up.
     let listeners_for_init = listeners.clone();
     use_hook(move || {
-        let Some(window) = web_sys::window() else { return };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
         let cb = Closure::wrap(Box::new(move || {
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-            let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
+                return;
+            };
             let target: web_sys::EventTarget = elem.into();
             let handle = add_listener(&target, "toggle", move |evt| {
                 // ToggleEvent.newState = "open" | "closed". Sync Signal both
@@ -98,10 +115,18 @@ pub fn QuestionsPanel() -> Element {
                     // the popover is actually painted before we focus.
                     if let Some(window) = web_sys::window() {
                         let cb = Closure::wrap(Box::new(move || {
-                            let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-                            let Some(panel) = doc.get_element_by_id(PANEL_ID) else { return };
-                            let Ok(Some(textarea)) = panel.query_selector("textarea") else { return };
-                            let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else { return };
+                            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                                return;
+                            };
+                            let Some(panel) = doc.get_element_by_id(PANEL_ID) else {
+                                return;
+                            };
+                            let Ok(Some(textarea)) = panel.query_selector("textarea") else {
+                                return;
+                            };
+                            let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else {
+                                return;
+                            };
                             let _ = ta_html.focus();
                         }) as Box<dyn FnMut()>);
                         let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
@@ -251,9 +276,14 @@ fn QuestionCard(
             // The SSE echo of the priority message arrives `from: "user[:uuid]"`
             // and the HistoryView drain branch removes the matching pending
             // entry by agent_id, same path as a chat-tab textarea send.
-            pending_sends.write().messages.push((a_id.clone(), answer.clone()));
+            pending_sends
+                .write()
+                .messages
+                .push((a_id.clone(), answer.clone()));
             wasm_bindgen_futures::spawn_local(async move {
-                match crate::net::api::send_priority_message(&a_id, &answer, &[], Some(&cb_id)).await {
+                match crate::net::api::send_priority_message(&a_id, &answer, &[], Some(&cb_id))
+                    .await
+                {
                     Ok(()) => {
                         ask_user.write().pending.retain(|q| q.callback_id != cb_id);
                     }
@@ -266,11 +296,7 @@ fn QuestionCard(
                                 ps.messages.remove(idx);
                             }
                         }
-                        crate::helpers::errors::report_api_error(
-                            &mut toasts,
-                            "Send reply",
-                            e,
-                        );
+                        crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
                         sending.set(false);
                     }
                 }
@@ -286,9 +312,9 @@ fn QuestionCard(
         }
     };
 
-    // Enter sends, Shift+Enter inserts a newline — matches the AskComposer +
-    // MessageInput convention so muscle memory carries across the three
-    // textareas. Empty / in-flight guards mirror the Send button's gate.
+    // Enter sends, Shift+Enter inserts a newline — matches the MessageInput
+    // convention so muscle memory carries across textareas. Empty / in-flight
+    // guards mirror the Send button's gate.
     let on_keydown = {
         let mut send = send_answer.clone();
         move |evt: KeyboardEvent| {
@@ -304,9 +330,9 @@ fn QuestionCard(
         }
     };
 
-    let target_name = target_user.as_ref().and_then(|tid| {
-        users.read().users.get(tid).map(|u| u.display_name.clone())
-    });
+    let target_name = target_user
+        .as_ref()
+        .and_then(|tid| users.read().users.get(tid).map(|u| u.display_name.clone()));
 
     rsx! {
         div {

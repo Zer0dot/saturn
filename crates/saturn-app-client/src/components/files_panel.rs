@@ -32,9 +32,15 @@ pub fn FilesPanel() -> Element {
     // discipline avoids the canvas-click race that bit questions_panel.
     use_effect(move || {
         let open = ui.read().files_panel_open;
-        let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-        let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
-        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else { return };
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
+            return;
+        };
+        let Ok(html) = elem.clone().dyn_into::<web_sys::HtmlElement>() else {
+            return;
+        };
         let popover_open = elem.matches(":popover-open").unwrap_or(false);
         let fn_name = if open && !popover_open {
             "showPopover"
@@ -54,11 +60,17 @@ pub fn FilesPanel() -> Element {
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
     let listeners_for_drop = listeners.clone();
     use_hook(move || {
-        let Some(window) = web_sys::window() else { return };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
         let listeners_clone = listeners.clone();
         let cb = Closure::wrap(Box::new(move || {
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-            let Some(elem) = doc.get_element_by_id(PANEL_ID) else { return };
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            let Some(elem) = doc.get_element_by_id(PANEL_ID) else {
+                return;
+            };
             let target: web_sys::EventTarget = elem.into();
             let handle = add_listener(&target, "toggle", move |evt| {
                 let new_state = js_sys::Reflect::get(&evt, &"newState".into())
@@ -67,7 +79,9 @@ pub fn FilesPanel() -> Element {
                     .unwrap_or_default();
                 if new_state == "closed" {
                     let mut u = ui.write();
-                    if u.files_panel_open { u.files_panel_open = false; }
+                    if u.files_panel_open {
+                        u.files_panel_open = false;
+                    }
                 }
             });
             listeners_clone.borrow_mut().push(handle);
@@ -75,12 +89,18 @@ pub fn FilesPanel() -> Element {
         let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
         cb.forget();
     });
-    use_drop(move || { listeners_for_drop.borrow_mut().clear(); });
+    use_drop(move || {
+        listeners_for_drop.borrow_mut().clear();
+    });
 
     // Clone to avoid holding the guard across the rsx! block
     let mut files: Vec<FileRef> = files_state.read().files.clone();
     // Newest first
-    files.sort_by(|a, b| b.created_at.partial_cmp(&a.created_at).unwrap_or(std::cmp::Ordering::Equal));
+    files.sort_by(|a, b| {
+        b.created_at
+            .partial_cmp(&a.created_at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     rsx! {
         div {
@@ -155,7 +175,8 @@ fn FileRow(file: FileRef) -> Element {
 
     let url = format!("{}/files/{}", BASE_URL, file.filename);
     let is_image = file.mime_type.starts_with("image/");
-    let ext = file.filename
+    let ext = file
+        .filename
         .rsplit_once('.')
         .map(|(_, e)| e.to_uppercase())
         .unwrap_or_default();
@@ -163,14 +184,19 @@ fn FileRow(file: FileRef) -> Element {
     let time_str = relative_time(file.created_at);
 
     // Resolve agent title for display
-    let agent_title = graph.read().nodes.get(&file.agent_id)
+    let agent_title = graph
+        .read()
+        .nodes
+        .get(&file.agent_id)
         .map(|n| n.title.clone())
         .unwrap_or_else(|| truncate_text(&file.agent_id, 12).to_string());
 
     let jump_agent_id = file.agent_id.clone();
     let jump_created_at = file.created_at;
     let on_jump = move |_| {
-        let Some((nx, ny)) = positions.read().xy(&jump_agent_id) else { return };
+        let Some((nx, ny)) = positions.read().xy(&jump_agent_id) else {
+            return;
+        };
         let vw = web_sys::window()
             .and_then(|w| w.inner_width().ok())
             .and_then(|v| v.as_f64())

@@ -21,7 +21,11 @@ pub fn DevPanel() -> Element {
         .map(|u| u.display_name.clone());
 
     let status_text = if is_running { "running" } else { "sleeping" };
-    let status_class = if is_running { "text-green-400" } else { "text-yellow-400" };
+    let status_class = if is_running {
+        "text-green-400"
+    } else {
+        "text-yellow-400"
+    };
     let btn_text = if is_running { "Pause" } else { "Wake" };
 
     rsx! {

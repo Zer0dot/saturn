@@ -57,8 +57,16 @@ pub fn NodeCircle(
     // Ephemeral forks render at half radius + reduced opacity so the eye
     // reads them as transient probes. They orbit their parent (positioned by
     // `sim::update_orbits`) and skip drag/right-click handlers.
-    let radius = if is_ephemeral { NODE_RADIUS * 0.5 } else { NODE_RADIUS };
-    let hit_radius = if is_ephemeral { HIT_RADIUS * 0.7 } else { HIT_RADIUS };
+    let radius = if is_ephemeral {
+        NODE_RADIUS * 0.5
+    } else {
+        NODE_RADIUS
+    };
+    let hit_radius = if is_ephemeral {
+        HIT_RADIUS * 0.7
+    } else {
+        HIT_RADIUS
+    };
     let opacity = if matches!(status, AgentStatus::Terminated) {
         "0.4"
     } else if is_ephemeral {
@@ -94,7 +102,11 @@ pub fn NodeCircle(
     // Disable CSS transition while this node is being dragged locally —
     // otherwise the 100ms transition makes the node lag behind the cursor.
     let is_dragging = ui.read().dragging_node.as_deref() == Some(id.as_str());
-    let transition = if is_dragging { "transition: none;" } else { "transition: transform 50ms linear;" };
+    let transition = if is_dragging {
+        "transition: none;"
+    } else {
+        "transition: transform 50ms linear;"
+    };
 
     // Fixed-size inbox badge — sized in absolute pixels rather than relative
     // to node radius, since r=3.5 would otherwise produce an illegible 1.4px
@@ -318,7 +330,10 @@ pub fn NodeCircle(
                         if is_ephemeral || is_terminated {
                             return;
                         }
-                        ui.write().ask_composer_target = Some(node_id_ctx.clone());
+                        let mut u = ui.write();
+                        u.selected_node = Some(node_id_ctx.clone());
+                        u.agent_panel_open = true;
+                        u.card_mut(&node_id_ctx).tab = Some("asked".to_string());
                     }
                 },
                 onmousedown: move |evt| {

@@ -46,8 +46,7 @@ pub fn LoginScreen(visible: bool) -> Element {
                     current_user.write().error = Some(msg);
                 }
                 Err(AuthError::Unauthorized) => {
-                    current_user.write().error =
-                        Some("login rejected by server".to_string());
+                    current_user.write().error = Some("login rejected by server".to_string());
                 }
                 Err(AuthError::Network(msg)) => {
                     current_user.write().error = Some(msg);
@@ -63,7 +62,11 @@ pub fn LoginScreen(visible: bool) -> Element {
         }
     };
 
-    let button_label = if submitting() { "Signing in..." } else { "Continue" };
+    let button_label = if submitting() {
+        "Signing in..."
+    } else {
+        "Continue"
+    };
     let button_disabled = submitting() || display_name.read().trim().is_empty();
 
     rsx! {

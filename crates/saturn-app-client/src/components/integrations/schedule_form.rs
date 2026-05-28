@@ -14,7 +14,9 @@ use crate::components::integrations::{DetailField, DetailModal};
 use crate::helpers::cron::human_readable_cron;
 use crate::helpers::format::{format_local_datetime, relative_future, relative_time};
 use crate::helpers::schedule::human_readable_schedule;
-use crate::models::{Integration, IntegrationConfig, IntegrationsState, ScheduleConfig, ToastKind, ToastState};
+use crate::models::{
+    Integration, IntegrationConfig, IntegrationsState, ScheduleConfig, ToastKind, ToastState,
+};
 use crate::net::api;
 
 #[component]
@@ -61,7 +63,9 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
                     close.call(());
                 }
                 Err(e) => {
-                    toasts.write().push(ToastKind::Error, format!("Remove failed: {e}"));
+                    toasts
+                        .write()
+                        .push(ToastKind::Error, format!("Remove failed: {e}"));
                 }
             }
         });

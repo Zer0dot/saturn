@@ -57,9 +57,7 @@ fn LauncherInner() -> Element {
     let mut matches: Vec<(String, String)> = g
         .nodes
         .values()
-        .filter(|n| {
-            q.is_empty() || n.title.to_lowercase().contains(&q)
-        })
+        .filter(|n| q.is_empty() || n.title.to_lowercase().contains(&q))
         .map(|n| (n.id.clone(), n.title.clone()))
         .collect();
     matches.sort_by(|a, b| a.1.cmp(&b.1));

@@ -25,9 +25,7 @@ const SETTLE_EPSILON: f64 = 1.0;
 
 /// Atomic check-and-consume on `pending_settle_broadcast`. Returns the
 /// snapshot to diff against, or `None` if another caller already ran.
-fn take_snapshot(
-    mut ui: Signal<UiState>,
-) -> Option<std::collections::HashMap<String, (f64, f64)>> {
+fn take_snapshot(mut ui: Signal<UiState>) -> Option<std::collections::HashMap<String, (f64, f64)>> {
     let mut ui_w = ui.write();
     if !ui_w.pending_settle_broadcast {
         return None;

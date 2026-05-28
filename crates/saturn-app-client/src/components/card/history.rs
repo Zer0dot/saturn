@@ -3,11 +3,11 @@ use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use crate::helpers::color::user_color;
 use crate::helpers::files::{parse_file_markers, parse_file_refs, FileMarkerToken};
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
 use crate::helpers::markdown::render_markdown;
-use crate::helpers::color::user_color;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
     CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, PendingSendsState,
@@ -108,7 +108,9 @@ fn parse_agent_from(from: &str, graph: &GraphState) -> String {
         return title.to_string();
     }
     // Fallback: look up UUID in graph nodes
-    graph.nodes.get(from)
+    graph
+        .nodes
+        .get(from)
         .map(|n| n.title.clone())
         .unwrap_or_else(|| truncate_text(from, 12).to_string())
 }
@@ -153,7 +155,8 @@ fn extract_call_id(content: &Value) -> Option<String> {
 /// Extract the tool function name from a tool call or tool response entry's content.
 fn extract_tool_name(content: &Value) -> String {
     if let Some(v) = get_tool_call(content) {
-        let name = v.get("fn_name")
+        let name = v
+            .get("fn_name")
             .or(v.get("name"))
             .or(v.get("function"))
             .or(v.get("function_name"))
@@ -170,7 +173,8 @@ fn extract_tool_name(content: &Value) -> String {
         }
     }
     if let Some(v) = get_tool_response(content) {
-        let name = v.get("fn_name")
+        let name = v
+            .get("fn_name")
             .or(v.get("name"))
             .or(v.get("tool_name"))
             .and_then(|n| n.as_str());
@@ -209,7 +213,10 @@ fn resolve_user_sender(from: &Option<String>, sender_info: &SenderInfo) -> (Stri
         }
     }
     // Legacy "user" sentinel or missing from → current user defaults
-    (sender_info.default_name.clone(), sender_info.default_color.clone())
+    (
+        sender_info.default_name.clone(),
+        sender_info.default_color.clone(),
+    )
 }
 
 /// A display-level item that may merge multiple history entries (e.g. ToolCall + ToolResponse).
@@ -262,9 +269,9 @@ struct ToolBatchItem {
 impl DisplayItem {
     fn key(&self) -> String {
         match self {
-            Self::UserMsg { entry: e, .. }
-            | Self::AssistantMsg(e)
-            | Self::SystemMsg(e) => format!("{}", e.created_at as i64),
+            Self::UserMsg { entry: e, .. } | Self::AssistantMsg(e) | Self::SystemMsg(e) => {
+                format!("{}", e.created_at as i64)
+            }
             Self::ToolUse { key, .. }
             | Self::ToolUseBatch { key, .. }
             | Self::ToolUseGroup { key, .. } => key.clone(),
@@ -276,25 +283,26 @@ impl DisplayItem {
     /// Scroll-to-entry looks this up via `getElementById`.
     fn timestamp_id(&self) -> i64 {
         match self {
-            Self::UserMsg { entry: e, .. }
-            | Self::AssistantMsg(e)
-            | Self::SystemMsg(e) => e.created_at as i64,
-            Self::ToolUse { call_entry, result_entry, .. } => {
-                call_entry
-                    .as_ref()
-                    .or(result_entry.as_ref())
-                    .map(|e| e.created_at as i64)
-                    .unwrap_or(0)
+            Self::UserMsg { entry: e, .. } | Self::AssistantMsg(e) | Self::SystemMsg(e) => {
+                e.created_at as i64
             }
+            Self::ToolUse {
+                call_entry,
+                result_entry,
+                ..
+            } => call_entry
+                .as_ref()
+                .or(result_entry.as_ref())
+                .map(|e| e.created_at as i64)
+                .unwrap_or(0),
             Self::ToolUseBatch { items, .. } => items
                 .first()
                 .and_then(|i| i.call_entry.as_ref().or(i.result_entry.as_ref()))
                 .map(|e| e.created_at as i64)
                 .unwrap_or(0),
-            Self::ToolUseGroup { items, .. } => items
-                .first()
-                .map(|i| i.timestamp_id())
-                .unwrap_or(0),
+            Self::ToolUseGroup { items, .. } => {
+                items.first().map(|i| i.timestamp_id()).unwrap_or(0)
+            }
             Self::AgentMsg(e, _) => e.created_at as i64,
         }
     }
@@ -497,7 +505,9 @@ fn build_display_items_raw(
             }
             MessageKind::Assistant => items.push(DisplayItem::AssistantMsg(entry.clone())),
             MessageKind::System => items.push(DisplayItem::SystemMsg(entry.clone())),
-            MessageKind::AgentToAgent(name) => items.push(DisplayItem::AgentMsg(entry.clone(), name)),
+            MessageKind::AgentToAgent(name) => {
+                items.push(DisplayItem::AgentMsg(entry.clone(), name))
+            }
             MessageKind::SelfInternal => {} // dropped — see MessageKind::SelfInternal docs
         }
         i += 1;
@@ -515,7 +525,11 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
     let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
     let mut i = 0;
     while i < items.len() {
-        let DisplayItem::ToolUse { tool_name: run_name, .. } = &items[i] else {
+        let DisplayItem::ToolUse {
+            tool_name: run_name,
+            ..
+        } = &items[i]
+        else {
             out.push(items[i].clone());
             i += 1;
             continue;
@@ -597,8 +611,7 @@ fn coalesce_singleton_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
         }
 
         let mut run_end = i;
-        while run_end + 1 < items.len()
-            && matches!(items[run_end + 1], DisplayItem::ToolUse { .. })
+        while run_end + 1 < items.len() && matches!(items[run_end + 1], DisplayItem::ToolUse { .. })
         {
             run_end += 1;
         }
@@ -749,11 +762,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                     needs_scroll_bottom.set(true);
                 }
                 Err(e) => {
-                    crate::helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Load chat history",
-                        e,
-                    );
+                    crate::helpers::errors::report_api_error(&mut toasts, "Load chat history", e);
                 }
             }
             loading.set(false);
@@ -784,12 +793,17 @@ pub fn HistoryView(agent_id: String) -> Element {
     let aid_scroll_target = agent_id.clone();
     use_effect(move || {
         let target = ui.read().scroll_target.clone();
-        let Some((tgt_agent, tgt_ts)) = target else { return };
+        let Some((tgt_agent, tgt_ts)) = target else {
+            return;
+        };
         if tgt_agent != aid_scroll_target || !initial_loaded() {
             return;
         }
         let tgt_ts_i64 = tgt_ts as i64;
-        let has = entries.read().iter().any(|e| (e.created_at as i64) == tgt_ts_i64);
+        let has = entries
+            .read()
+            .iter()
+            .any(|e| (e.created_at as i64) == tgt_ts_i64);
         if !has {
             // Not in the loaded batch — clear the target and give up for now
             // (deferred: fetch-backward loop until found).
@@ -845,7 +859,9 @@ pub fn HistoryView(agent_id: String) -> Element {
                     if user_msg_count > 0 {
                         let mut ps = pending_sends.write();
                         for _ in 0..user_msg_count {
-                            if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &aid_effect) {
+                            if let Some(idx) =
+                                ps.messages.iter().position(|(id, _)| id == &aid_effect)
+                            {
                                 ps.messages.remove(idx);
                             }
                         }
@@ -912,7 +928,10 @@ pub fn HistoryView(agent_id: String) -> Element {
         // for this agent. Without the tracker, every consolidated re-fire
         // (e.g. each streaming chunk) would re-write `needs_scroll_bottom`,
         // self-triggering against the scroll effect.
-        let pending_count = pending_sends.read().messages.iter()
+        let pending_count = pending_sends
+            .read()
+            .messages
+            .iter()
             .filter(|(id, _)| id == &aid_effect)
             .count();
         let prev_pending = last_pending_count();
@@ -1016,11 +1035,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         let target_read = stream_target.read();
         let n = stream_visible_len();
         target_read.as_ref().map(|t| {
-            let cut = t
-                .char_indices()
-                .nth(n)
-                .map(|(i, _)| i)
-                .unwrap_or(t.len());
+            let cut = t.char_indices().nth(n).map(|(i, _)| i).unwrap_or(t.len());
             t[..cut].to_string()
         })
     };
@@ -1051,8 +1066,8 @@ pub fn HistoryView(agent_id: String) -> Element {
     // Agent title and status for labeling + executing indicator.
     let agent_node = graph_read.nodes.get(&agent_id);
     let agent_title = agent_node.map(|n| n.title.clone()).unwrap_or_default();
-    let agent_executing = agent_node
-        .is_some_and(|n| matches!(n.status, crate::models::AgentStatus::Executing));
+    let agent_executing =
+        agent_node.is_some_and(|n| matches!(n.status, crate::models::AgentStatus::Executing));
     let agent_compacting = agent_node.is_some_and(|n| n.compacting);
 
     // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
@@ -1062,9 +1077,21 @@ pub fn HistoryView(agent_id: String) -> Element {
     // display:none toggle. Conditional `if` blocks that insert/remove elements
     // during the data-arrival render cascade trigger HierarchyRequestError
     // crashes. Remove on Dioxus 0.8+.
-    let initial_loading_display = if loading() && !initial_loaded() { "" } else { "display: none;" };
-    let more_loading_display = if loading() && initial_loaded() { "" } else { "display: none;" };
-    let empty_display = if entry_list.is_empty() && !loading() { "" } else { "display: none;" };
+    let initial_loading_display = if loading() && !initial_loaded() {
+        ""
+    } else {
+        "display: none;"
+    };
+    let more_loading_display = if loading() && initial_loaded() {
+        ""
+    } else {
+        "display: none;"
+    };
+    let empty_display = if entry_list.is_empty() && !loading() {
+        ""
+    } else {
+        "display: none;"
+    };
 
     // Reactivity-bound read (drives the conditional render below).
     let show_jump = !is_at_bottom();
@@ -1316,9 +1343,21 @@ fn ChatBubbleHuman(
 
     // Current user → right-aligned blue bubble; other users → left-aligned gray bubble
     let (justify, bg, border_side, rounded, time_align) = if is_me {
-        ("flex justify-end", "bg-blue-900/40 border border-blue-800/50", "border-right", "rounded-tr-sm", "text-right")
+        (
+            "flex justify-end",
+            "bg-blue-900/40 border border-blue-800/50",
+            "border-right",
+            "rounded-tr-sm",
+            "text-right",
+        )
     } else {
-        ("flex justify-start", "bg-gray-800/50 border border-gray-700/50", "border-left", "rounded-tl-sm", "text-left")
+        (
+            "flex justify-start",
+            "bg-gray-800/50 border border-gray-700/50",
+            "border-left",
+            "rounded-tl-sm",
+            "text-left",
+        )
     };
 
     rsx! {
@@ -1395,7 +1434,14 @@ fn ToolUseRow(
     expanded: bool,
     on_toggle: EventHandler<()>,
 ) -> Element {
-    render_tool_row(tool_name, call_content, result_content, expanded, on_toggle, false)
+    render_tool_row(
+        tool_name,
+        call_content,
+        result_content,
+        expanded,
+        on_toggle,
+        false,
+    )
 }
 
 /// Group of N≥2 same-named tool calls. Collapsed by default into a single
@@ -1414,7 +1460,11 @@ fn ToolUseBatchRow(
     on_toggle_child: EventHandler<String>,
 ) -> Element {
     let count = items.len();
-    let arrow = if batch_expanded { "\u{25BC}" } else { "\u{25B6}" };
+    let arrow = if batch_expanded {
+        "\u{25BC}"
+    } else {
+        "\u{25B6}"
+    };
     rsx! {
         div {
             class: "flex flex-col gap-0.5 border-l-2 border-amber-800/40 pl-2 my-1",
@@ -1515,7 +1565,14 @@ fn ToolBatchChildRow(
     expanded: bool,
     on_toggle: EventHandler<()>,
 ) -> Element {
-    render_tool_row(tool_name, call_content, result_content, expanded, on_toggle, true)
+    render_tool_row(
+        tool_name,
+        call_content,
+        result_content,
+        expanded,
+        on_toggle,
+        true,
+    )
 }
 
 /// True when the user just drag-selected text. Suppresses click-to-toggle on
@@ -1539,9 +1596,9 @@ fn render_tool_row(
 ) -> Element {
     let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" };
     let preview_limit = if compact { 80 } else { 60 };
-    let result_preview = result_content.as_ref().map(|c| {
-        truncate_text(&extract_tool_result_text(c), preview_limit).to_string()
-    });
+    let result_preview = result_content
+        .as_ref()
+        .map(|c| truncate_text(&extract_tool_result_text(c), preview_limit).to_string());
     let header_gap = if compact { "gap-1.5" } else { "gap-2" };
     let name_class = if compact {
         "font-mono text-amber-300/90"
@@ -1698,10 +1755,7 @@ fn AgentMessageChip(
 fn get_text(value: &Value) -> Option<&str> {
     match value {
         Value::String(s) => Some(s.as_str()),
-        Value::Object(map) => map
-            .get("Text")
-            .or(map.get("text"))
-            .and_then(|v| v.as_str()),
+        Value::Object(map) => map.get("Text").or(map.get("text")).and_then(|v| v.as_str()),
         _ => None,
     }
 }
@@ -1920,9 +1974,7 @@ fn FilePlaceholder(filename: String, mime_type: String) -> Element {
 
 fn render_content(value: &Value, role: &str) -> Element {
     match value {
-        Value::String(s) => {
-            render_text_with_files(s, role)
-        }
+        Value::String(s) => render_text_with_files(s, role),
         Value::Object(_) => {
             if let Some(text) = get_text(value) {
                 return render_text_with_files(text, role);
@@ -1980,9 +2032,7 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
         Value::String(s) => {
             rsx! { div { class: "mb-1", {render_text_with_files(s, role)} } }
         }
-        _ => {
-            render_content(item, role)
-        }
+        _ => render_content(item, role),
     }
 }
 
@@ -2032,4 +2082,3 @@ fn extract_tool_result_text(content: &Value) -> String {
         .unwrap_or("")
         .to_string()
 }
-

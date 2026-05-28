@@ -34,7 +34,8 @@ pub fn apply_repulsion(
             // Break symmetry for coincident nodes — deterministic nudge from indices
             let (dx, dy) = if dx.abs() < 0.01 && dy.abs() < 0.01 {
                 let angle = (i.wrapping_mul(7).wrapping_add(j.wrapping_mul(13)) % 360) as f64
-                    * std::f64::consts::PI / 180.0;
+                    * std::f64::consts::PI
+                    / 180.0;
                 (angle.cos() * 0.1, angle.sin() * 0.1)
             } else {
                 (dx, dy)
@@ -129,11 +130,15 @@ pub fn update_orbits(
     // get faded by the Terminated opacity treatment in node.rs).
     let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
     for fork_id in &state.ephemeral_ids {
-        let Some(node) = nodes.get(fork_id) else { continue };
+        let Some(node) = nodes.get(fork_id) else {
+            continue;
+        };
         if matches!(node.status, AgentStatus::Terminated) {
             continue;
         }
-        let Some(parent_id) = node.ephemeral_parent_id.as_deref() else { continue };
+        let Some(parent_id) = node.ephemeral_parent_id.as_deref() else {
+            continue;
+        };
         // Skip when the target has no recorded position. Falling back to
         // (0, 0) caused orphan-fork pile-up at the origin; leaving the fork's
         // last-known position alone is the lesser evil (fork stays put while
@@ -149,7 +154,9 @@ pub fn update_orbits(
 
     let tau = std::f64::consts::TAU;
     for (parent_id, siblings) in &groups {
-        let Some(parent_pos) = positions.get(*parent_id) else { continue };
+        let Some(parent_pos) = positions.get(*parent_id) else {
+            continue;
+        };
         let (px, py) = (parent_pos.x, parent_pos.y);
         let n = siblings.len() as f64;
         for (slot, fork_id) in siblings.iter().enumerate() {
@@ -175,8 +182,14 @@ pub fn apply_workstream_clustering(
     let len = agent_ids.len();
     for i in 0..len {
         for j in (i + 1)..len {
-            let n_i = match nodes.get(&agent_ids[i]) { Some(n) => n, None => continue };
-            let n_j = match nodes.get(&agent_ids[j]) { Some(n) => n, None => continue };
+            let n_i = match nodes.get(&agent_ids[i]) {
+                Some(n) => n,
+                None => continue,
+            };
+            let n_j = match nodes.get(&agent_ids[j]) {
+                Some(n) => n,
+                None => continue,
+            };
             let same_ws = matches!(
                 (&n_i.workstream, &n_j.workstream),
                 (Some(a), Some(b)) if a == b

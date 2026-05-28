@@ -1,6 +1,6 @@
 use gloo_net::http::RequestBuilder;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use web_sys::RequestCredentials;
 
 use crate::models::{
@@ -49,11 +49,12 @@ async fn api_call<T: DeserializeOwned>(
     verbose_error: bool,
 ) -> Result<T, String> {
     let resp = match body {
-        Some(b) => req
-            .json(b)
-            .map_err(|e| format!("{name} serialize failed: {e}"))?
-            .send()
-            .await,
+        Some(b) => {
+            req.json(b)
+                .map_err(|e| format!("{name} serialize failed: {e}"))?
+                .send()
+                .await
+        }
         None => req.send().await,
     }
     .map_err(|e| format!("{name} request failed: {e}"))?;
@@ -79,11 +80,12 @@ async fn api_call_unit(
     verbose_error: bool,
 ) -> Result<(), String> {
     let resp = match body {
-        Some(b) => req
-            .json(b)
-            .map_err(|e| format!("{name} serialize failed: {e}"))?
-            .send()
-            .await,
+        Some(b) => {
+            req.json(b)
+                .map_err(|e| format!("{name} serialize failed: {e}"))?
+                .send()
+                .await
+        }
         None => req.send().await,
     }
     .map_err(|e| format!("{name} request failed: {e}"))?;
@@ -176,7 +178,9 @@ impl From<GraphNodeData> for AgentNode {
 /// seed). Produces a ring around the origin scaled by the id hash so nodes
 /// don't all stack at (0, 0).
 pub fn initial_position_for(id: &str) -> (f64, f64) {
-    let hash = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let hash = id
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     let angle = (hash % 360) as f64 * std::f64::consts::PI / 180.0;
     let radius = 100.0 + (hash % 200) as f64;
     (angle.cos() * radius, angle.sin() * radius)
@@ -184,18 +188,40 @@ pub fn initial_position_for(id: &str) -> (f64, f64) {
 
 /// Fetch a single agent's full details (includes system_prompt).
 pub async fn fetch_agent(id: &str) -> Result<AgentResponse, String> {
-    api_call(get(&format!("{BASE_URL}/agents/{id}")), None, "fetch_agent", false).await
+    api_call(
+        get(&format!("{BASE_URL}/agents/{id}")),
+        None,
+        "fetch_agent",
+        false,
+    )
+    .await
 }
 
 pub async fn fetch_graph() -> Result<GraphResponse, String> {
-    api_call(get(&format!("{BASE_URL}/graph")), None, "fetch_graph", false).await
+    api_call(
+        get(&format!("{BASE_URL}/graph")),
+        None,
+        "fetch_graph",
+        false,
+    )
+    .await
 }
 
 pub async fn fetch_workstreams() -> Result<Vec<WorkstreamData>, String> {
-    api_call(get(&format!("{BASE_URL}/workstreams")), None, "fetch_workstreams", false).await
+    api_call(
+        get(&format!("{BASE_URL}/workstreams")),
+        None,
+        "fetch_workstreams",
+        false,
+    )
+    .await
 }
 
-pub async fn fetch_history(agent_id: &str, limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, String> {
+pub async fn fetch_history(
+    agent_id: &str,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<HistoryEntry>, String> {
     // Always request DESC so `offset` paginates older→older from the most recent entry.
     // Reverse client-side so callers still see ASC (oldest-first) — preserves the
     // chat-rendering contract while fixing the >200-entry truncation bug.
@@ -225,12 +251,11 @@ pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary
 
 /// `GET /agents/{id}/integrations/{int_id}` — full integration detail with
 /// the kind-specific `config` block. Used to populate the Edit modal.
-pub async fn fetch_integration_detail(
-    agent_id: &str,
-    int_id: &str,
-) -> Result<Integration, String> {
+pub async fn fetch_integration_detail(agent_id: &str, int_id: &str) -> Result<Integration, String> {
     api_call(
-        get(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}")),
+        get(&format!(
+            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}"
+        )),
         None,
         "fetch_integration_detail",
         false,
@@ -307,7 +332,9 @@ pub async fn update_integration(
     }
 
     api_call(
-        put(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}")),
+        put(&format!(
+            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}"
+        )),
         Some(&body),
         "update_integration",
         true,
@@ -318,7 +345,9 @@ pub async fn update_integration(
 /// `DELETE /agents/{id}/integrations/{int_id}` — works for all kinds.
 pub async fn delete_integration(agent_id: &str, int_id: &str) -> Result<(), String> {
     api_call_unit(
-        delete(&format!("{BASE_URL}/agents/{agent_id}/integrations/{int_id}")),
+        delete(&format!(
+            "{BASE_URL}/agents/{agent_id}/integrations/{int_id}"
+        )),
         None,
         "delete_integration",
         false,
@@ -382,14 +411,16 @@ pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
         return Err(msg);
     }
 
-    let text = resp.text().await.map_err(|e| format!("fetch_inbox read body failed: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("fetch_inbox read body failed: {e}"))?;
 
-    let msgs = serde_json::from_str::<Vec<InboxMessage>>(&text)
-        .map_err(|e| {
-            let msg = format!("fetch_inbox parse failed: {e}");
-            web_sys::console::warn_1(&msg.clone().into());
-            msg
-        })?;
+    let msgs = serde_json::from_str::<Vec<InboxMessage>>(&text).map_err(|e| {
+        let msg = format!("fetch_inbox parse failed: {e}");
+        web_sys::console::warn_1(&msg.clone().into());
+        msg
+    })?;
 
     web_sys::console::log_1(
         &format!("[fetch_inbox] {} items ({} bytes)", msgs.len(), text.len()).into(),
@@ -398,7 +429,11 @@ pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
     Ok(msgs)
 }
 
-pub async fn send_message(agent_id: &str, payload: &str, attachments: &[String]) -> Result<(), String> {
+pub async fn send_message(
+    agent_id: &str,
+    payload: &str,
+    attachments: &[String],
+) -> Result<(), String> {
     let body = if attachments.is_empty() {
         serde_json::json!({ "payload": payload })
     } else {
@@ -639,8 +674,7 @@ pub async fn fetch_system_prompt() -> Result<Option<String>, String> {
 }
 
 pub async fn upload_file(file: &web_sys::File) -> Result<UploadFileResponse, String> {
-    let form_data = web_sys::FormData::new()
-        .map_err(|e| format!("FormData::new failed: {e:?}"))?;
+    let form_data = web_sys::FormData::new().map_err(|e| format!("FormData::new failed: {e:?}"))?;
 
     form_data
         .append_with_blob("file", file)
@@ -819,7 +853,10 @@ pub async fn fetch_models() -> Result<Vec<ModelEntry>, String> {
 /// side. Pairs with the `tier_models_updated { model: null }` SSE event.
 pub async fn delete_tier_model(tier: TierName) -> Result<(), String> {
     api_call_unit(
-        delete(&format!("{BASE_URL}/settings/tier-models/{}", tier.as_str())),
+        delete(&format!(
+            "{BASE_URL}/settings/tier-models/{}",
+            tier.as_str()
+        )),
         None,
         "delete_tier_model",
         false,
@@ -906,7 +943,9 @@ pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, A
             .unwrap_or_else(|_| "invalid display name".to_string());
         return Err(AuthError::InvalidDisplayName(msg));
     }
-    Err(AuthError::Network(format!("login returned status {status}")))
+    Err(AuthError::Network(format!(
+        "login returned status {status}"
+    )))
 }
 
 /// `PUT /me/display-name {display_name}` — rename the current user. Primary
@@ -970,7 +1009,9 @@ pub async fn set_timezone(timezone: Option<&str>) -> Result<(), AuthError> {
     if status == 401 {
         return Err(AuthError::Unauthorized);
     }
-    Err(AuthError::Network(format!("set_timezone returned status {status}")))
+    Err(AuthError::Network(format!(
+        "set_timezone returned status {status}"
+    )))
 }
 
 /// `POST /logout` — clears the session cookie. Best-effort: callers usually
@@ -1009,7 +1050,9 @@ pub async fn fetch_me() -> Result<User, AuthError> {
     if status == 401 {
         return Err(AuthError::Unauthorized);
     }
-    Err(AuthError::Network(format!("fetch_me returned status {status}")))
+    Err(AuthError::Network(format!(
+        "fetch_me returned status {status}"
+    )))
 }
 
 /// `GET /users` — full list of users who've ever logged in. Used to resolve
@@ -1029,7 +1072,9 @@ pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
     if status == 401 {
         return Err(AuthError::Unauthorized);
     }
-    Err(AuthError::Network(format!("fetch_users returned status {status}")))
+    Err(AuthError::Network(format!(
+        "fetch_users returned status {status}"
+    )))
 }
 
 /// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`
@@ -1153,7 +1198,10 @@ pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
         return Ok(GithubAuthState::NotConfigured);
     }
     if !resp.ok() {
-        return Err(format!("fetch_github_status returned status {}", resp.status()));
+        return Err(format!(
+            "fetch_github_status returned status {}",
+            resp.status()
+        ));
     }
 
     let body: GithubStatusResponse = resp

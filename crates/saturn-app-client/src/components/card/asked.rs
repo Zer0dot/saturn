@@ -4,12 +4,20 @@
 //! `visualizer-claude/specs/asked-questions-tab.md`.
 
 use dioxus::prelude::*;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 
+use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{friendly_callback_reason, relative_time, truncate_text};
+use crate::helpers::markdown::render_markdown;
 use crate::models::{
-    AgentNode, Asker, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, CurrentUserState,
-    GraphState, UsersState,
+    AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, CurrentUserState,
+    GraphState, ToastKind, ToastState, UiState, UsersState,
 };
+use crate::net::api;
+
+const ASKED_COMPOSER_MIN_HEIGHT: f64 = 48.0;
+const ASKED_COMPOSER_MAX_HEIGHT: f64 = 360.0;
 
 #[component]
 pub fn AskedQuestionsView(agent_id: String) -> Element {
@@ -133,10 +141,15 @@ fn AskedQuestionCard(
                 }
             }
 
-            // Question body.
-            div {
-                class: "px-3 py-2 text-sm text-gray-200 whitespace-pre-wrap break-words",
-                "{question.question}"
+            // Question body — markdown rendered (Saturn answers and the
+            // questions that produce them frequently use lists, code, and
+            // emphasis). Same helper used by chat history. Empty-input
+            // guard avoids a zero-height padding block on an empty question.
+            if !question.question.is_empty() {
+                div {
+                    class: "px-3 py-2 text-sm text-gray-200 break-words",
+                    {render_markdown(&question.question)}
+                }
             }
 
             // Options echo, if any.
@@ -164,7 +177,11 @@ fn StatusBlock(status: AskedQuestionStatus) -> Element {
                 "thinking…"
             }
         },
-        AskedQuestionStatus::Resolved { response, options, at } => {
+        AskedQuestionStatus::Resolved {
+            response,
+            options,
+            at,
+        } => {
             let at_seconds = at / 1000.0;
             let at_rel = relative_time(at_seconds);
             rsx! {
@@ -175,9 +192,11 @@ fn StatusBlock(status: AskedQuestionStatus) -> Element {
                         span { class: "uppercase tracking-wide text-green-400/80", "answered" }
                         span { "{at_rel}" }
                     }
-                    div {
-                        class: "text-sm text-gray-100 whitespace-pre-wrap break-words",
-                        "{response}"
+                    if !response.is_empty() {
+                        div {
+                            class: "text-sm text-gray-100 break-words",
+                            {render_markdown(&response)}
+                        }
                     }
                     if !options.is_empty() {
                         div {
@@ -204,6 +223,158 @@ fn StatusBlock(status: AskedQuestionStatus) -> Element {
                         class: "text-sm text-red-200",
                         "{friendly}"
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Bottom-bar composer mounted on the Asked tab in place of `MessageInput`.
+/// Posts to `/agents/{id}/ask`; the answer arrives via SSE and lands in the
+/// list above as a new `AskedQuestionCard`. No attachments / no Priority
+/// toggle / no options field — the ask endpoint doesn't accept attachments,
+/// the priority concept doesn't apply to a forked one-shot, and the
+/// previously-modal options input crowded the bottom bar without earning
+/// its keep.
+#[component]
+pub fn AskedComposer(agent_id: String) -> Element {
+    let graph = use_context::<Signal<GraphState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut ui = use_context::<Signal<UiState>>();
+
+    let mut question = use_signal(String::new);
+    let mut submitting = use_signal(|| false);
+
+    // Stale-hook reset — component is reused across agent switches.
+    let mut aid = use_signal(|| agent_id.clone());
+    if *aid.read() != agent_id {
+        aid.set(agent_id.clone());
+        question.set(String::new());
+        submitting.set(false);
+    }
+
+    // `do_send` is called from both the keydown and click handlers, each of
+    // which `move`s it into a closure. For that to compile twice, do_send
+    // must be Copy — so it can only capture Copy values. All Signals are
+    // Copy; the target title is recomputed from `graph` inside the async
+    // block (also a Signal) rather than captured as an owned String.
+    let mut do_send = move || {
+        let q = question.read().trim().to_string();
+        if q.is_empty() || submitting() {
+            return;
+        }
+        submitting.set(true);
+        let target = aid.read().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = api::ask_agent(&target, &q, &[]).await;
+            if let Ok(mut s) = submitting.try_write() {
+                *s = false;
+            }
+            match result {
+                Ok(_) => {
+                    let title = graph
+                        .read()
+                        .nodes
+                        .get(&target)
+                        .map(|n| n.title.clone())
+                        .unwrap_or_else(|| target.clone());
+                    toasts
+                        .write()
+                        .push(ToastKind::Info, format!("Asked {title}…"));
+                    if let Ok(mut q_sig) = question.try_write() {
+                        q_sig.clear();
+                    }
+                }
+                Err(e) => {
+                    report_api_error(&mut toasts, "Ask agent", e);
+                }
+            }
+        });
+    };
+
+    // Auto-grow effect — mirrors message_input.rs:444-470. Reruns whenever
+    // the draft text changes or the agent switches. Deferred to rAF so the
+    // textarea's new value is in the DOM before we measure scroll_height.
+    let textarea_id_for_effect = format!("asked-composer-{}", aid.read());
+    use_effect(move || {
+        let _ = question.read();
+        let _ = aid.read();
+        let id = textarea_id_for_effect.clone();
+        let cb = Closure::once(move || {
+            if let Some(ta) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(&id))
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let style = ta.style();
+                let _ = style.set_property("height", "auto");
+                let scroll_h = ta.scroll_height() as f64;
+                let clamped =
+                    scroll_h.clamp(ASKED_COMPOSER_MIN_HEIGHT, ASKED_COMPOSER_MAX_HEIGHT);
+                let _ = style.set_property("height", &format!("{clamped}px"));
+            }
+        });
+        if let Some(win) = web_sys::window() {
+            let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+        }
+        cb.forget();
+    });
+
+    let textarea_id = format!("asked-composer-{}", aid.read());
+    // Matches MessageInput: the SEND button stays armed/gold even when the
+    // textarea is empty, and clicking with an empty question is a no-op
+    // (do_send early-returns on `q.is_empty()`). Only gate on in-flight so
+    // we don't fire a second ask while the first is mid-`await`.
+    let can_send = !submitting();
+
+    rsx! {
+        div {
+            class: "p-2 border-t border-gray-700",
+            textarea {
+                id: "{textarea_id}",
+                class: "w-full bg-gray-800 text-gray-200 text-xs p-2 rounded resize-none border border-gray-600 focus:border-blue-500 focus:outline-none overflow-y-auto",
+                style: "min-height: {ASKED_COMPOSER_MIN_HEIGHT}px; max-height: {ASKED_COMPOSER_MAX_HEIGHT}px;",
+                placeholder: "Ask a one-off question (Enter to send, Shift+Enter for newline)",
+                value: "{question}",
+                oninput: move |evt| question.set(evt.value()),
+                onkeydown: move |evt| {
+                    // Esc closes the panel. Mirrors the non-executing branch
+                    // of message_input.rs's Esc handler — the window-level
+                    // handler skips when a textarea is focused, so we have
+                    // to do it here. Asked composer doesn't interact with
+                    // agent execution, so no stop-agent branch needed.
+                    if evt.key() == Key::Escape {
+                        evt.prevent_default();
+                        let mut ui_w = ui.write();
+                        if ui_w.agent_launcher_open {
+                            ui_w.agent_launcher_open = false;
+                        } else if ui_w.creating_node.is_some() {
+                            ui_w.creating_node = None;
+                        } else if ui_w.agent_panel_open || ui_w.sidebar_open {
+                            ui_w.agent_panel_open = false;
+                            ui_w.sidebar_open = false;
+                        }
+                        return;
+                    }
+                    if evt.key() == Key::Enter && !evt.modifiers().shift() {
+                        evt.prevent_default();
+                        do_send();
+                    }
+                },
+            }
+            div {
+                class: "flex items-center justify-end mt-1",
+                button {
+                    class: "font-mono text-[11px] font-bold px-4 py-1.5 border transition-colors",
+                    style: "letter-spacing: 0.18em; border-radius: 2px;",
+                    class: if can_send {
+                        "text-bg bg-gold border-gold hover:bg-amber hover:border-amber"
+                    } else {
+                        "text-mute/60 border-gray-700 bg-transparent cursor-not-allowed"
+                    },
+                    disabled: !can_send,
+                    onclick: move |_| do_send(),
+                    if submitting() { "SENDING…" } else { "SEND" }
                 }
             }
         }

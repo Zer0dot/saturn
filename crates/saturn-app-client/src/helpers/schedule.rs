@@ -30,8 +30,8 @@ pub fn human_readable_schedule(integration: &Integration) -> String {
     let cron_str = cfg.cron.as_deref().unwrap_or("");
     // Pass next_fire_at so the cron renders in the user's local timezone
     // (Saturn evaluates in UTC; the literal cron fields would otherwise lie).
-    let when = human_readable_cron(cron_str, next_fire_at)
-        .unwrap_or_else(|| format!("Cron: {cron_str}"));
+    let when =
+        human_readable_cron(cron_str, next_fire_at).unwrap_or_else(|| format!("Cron: {cron_str}"));
 
     if cfg.enabled == Some(false) {
         return format!("{when} (paused)");

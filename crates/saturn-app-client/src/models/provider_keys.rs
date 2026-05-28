@@ -77,8 +77,14 @@ mod tests {
     fn get_set_round_trip_for_all_eight() {
         let mut s = ProviderKeysSummary::default();
         let providers = [
-            "anthropic", "openai", "groq", "gemini",
-            "cohere", "xai", "deepseek", "moonshot",
+            "anthropic",
+            "openai",
+            "groq",
+            "gemini",
+            "cohere",
+            "xai",
+            "deepseek",
+            "moonshot",
         ];
         for p in providers {
             assert!(!s.get(p), "fresh summary should have {p} unset");

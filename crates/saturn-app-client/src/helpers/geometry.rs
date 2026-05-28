@@ -6,7 +6,11 @@ pub fn convex_hull(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     }
 
     let mut sorted: Vec<(f64, f64)> = points.to_vec();
-    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.partial_cmp(&b.1).unwrap()));
+    sorted.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap()
+            .then(a.1.partial_cmp(&b.1).unwrap())
+    });
 
     let mut lower = Vec::new();
     for &p in &sorted {

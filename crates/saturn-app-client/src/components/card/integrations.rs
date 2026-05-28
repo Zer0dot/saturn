@@ -22,8 +22,8 @@ use crate::helpers::hooks::use_tick;
 use crate::helpers::schedule::human_readable_schedule;
 use crate::helpers::watcher::human_readable_watcher;
 use crate::models::{
-    GraphState, Integration, IntegrationKind, IntegrationScope,
-    IntegrationSummary, IntegrationsState, ToastKind, ToastState, UsersState,
+    GraphState, Integration, IntegrationKind, IntegrationScope, IntegrationSummary,
+    IntegrationsState, ToastKind, ToastState, UsersState,
 };
 use crate::net::api;
 
@@ -96,7 +96,14 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                 Ok(list) => {
                     let detail_ids: Vec<String> = list
                         .iter()
-                        .filter(|s| matches!(s.kind, IntegrationKind::Schedule | IntegrationKind::Mcp | IntegrationKind::Watcher))
+                        .filter(|s| {
+                            matches!(
+                                s.kind,
+                                IntegrationKind::Schedule
+                                    | IntegrationKind::Mcp
+                                    | IntegrationKind::Watcher
+                            )
+                        })
                         .map(|s| s.id.clone())
                         .collect();
                     integrations.write().put_summaries(id.clone(), list);
@@ -124,11 +131,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     }
                 }
                 Err(e) => {
-                    crate::helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Load integrations",
-                        &e,
-                    );
+                    crate::helpers::errors::report_api_error(&mut toasts, "Load integrations", &e);
                     error.set(Some(e));
                     loaded.set(true);
                 }
@@ -428,7 +431,9 @@ fn IntegrationRow(
                     s.forget(&id);
                     s.invalidate_agent(&aid);
                     drop(s);
-                    toasts.write().push(ToastKind::Success, "Integration removed");
+                    toasts
+                        .write()
+                        .push(ToastKind::Success, "Integration removed");
                 }
                 Err(e) => {
                     toasts

@@ -29,16 +29,8 @@ pub fn CardHeader(
             "rgba(237,228,200,0.30)",
             "rgba(237,228,200,0.06)",
         ),
-        AgentStatus::Executing => (
-            "#e89a3c",
-            "rgba(232,154,60,0.40)",
-            "rgba(232,154,60,0.10)",
-        ),
-        AgentStatus::Errored => (
-            "#ff9a3c",
-            "rgba(255,154,60,0.50)",
-            "rgba(255,154,60,0.12)",
-        ),
+        AgentStatus::Executing => ("#e89a3c", "rgba(232,154,60,0.40)", "rgba(232,154,60,0.10)"),
+        AgentStatus::Errored => ("#ff9a3c", "rgba(255,154,60,0.50)", "rgba(255,154,60,0.12)"),
         AgentStatus::Terminated => (
             "#7c8699",
             "rgba(124,134,153,0.30)",
@@ -64,9 +56,7 @@ pub fn CardHeader(
     // would just toast "Already idle" since `was_executing` is false; hide it
     // so the user reaches for Retry instead. Ephemeral forks are one-turn
     // answer-only; Stop on a fork would fail its spawn callback unexpectedly.
-    let stop_visible = !is_terminated
-        && !is_ephemeral
-        && !matches!(status, AgentStatus::Errored);
+    let stop_visible = !is_terminated && !is_ephemeral && !matches!(status, AgentStatus::Errored);
 
     let terminate_id = agent_id.clone();
     let stop_id = agent_id.clone();
@@ -152,9 +142,11 @@ pub fn CardHeader(
                         button {
                             class: "font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute hover:text-gold hover:border-gold/50 transition-colors",
                             style: "letter-spacing: 0.18em; border-radius: 2px;",
-                            title: "Fork this agent to answer one question — target's history isn't touched.",
+                            title: "Switch to the ASKED tab — ask a one-off question; the target's history isn't touched.",
                             onclick: move |_| {
-                                ui.write().ask_composer_target = Some(ask_id.clone());
+                                let mut u = ui.write();
+                                u.card_mut(&ask_id).tab = Some("asked".to_string());
+                                u.agent_panel_open = true;
                             },
                             "ASK"
                         }

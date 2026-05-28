@@ -181,7 +181,9 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
 }
 
 fn pan_to_agent(ui: &mut Signal<UiState>, positions: &Signal<NodePositions>, id: &str) {
-    let Some((nx, ny)) = positions.read().xy(id) else { return };
+    let Some((nx, ny)) = positions.read().xy(id) else {
+        return;
+    };
     let (canvas_w, canvas_h) = web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.get_element_by_id("canvas"))

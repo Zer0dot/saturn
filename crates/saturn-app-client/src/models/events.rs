@@ -30,21 +30,13 @@ pub enum SseEvent {
     },
 
     #[serde(rename = "agent_terminated")]
-    AgentTerminated {
-        id: String,
-    },
+    AgentTerminated { id: String },
 
     #[serde(rename = "agent_workstream_entered")]
-    AgentWorkstreamEntered {
-        id: String,
-        workstream: String,
-    },
+    AgentWorkstreamEntered { id: String, workstream: String },
 
     #[serde(rename = "agent_workstream_exited")]
-    AgentWorkstreamExited {
-        id: String,
-        workstream: String,
-    },
+    AgentWorkstreamExited { id: String, workstream: String },
 
     #[serde(rename = "message_sent")]
     MessageSent {
@@ -62,10 +54,7 @@ pub enum SseEvent {
     },
 
     #[serde(rename = "message_processed")]
-    MessageProcessed {
-        id: String,
-        agent_id: String,
-    },
+    MessageProcessed { id: String, agent_id: String },
 
     /// Inbox row removed before processing — user click on the trash button,
     /// bulk `inbox/clear`, or future cascade reasons (`schedule_deleted` etc.).
@@ -109,49 +98,32 @@ pub enum SseEvent {
     },
 
     #[serde(rename = "agent_status_changed")]
-    AgentStatusChanged {
-        id: String,
-        status: String,
-    },
+    AgentStatusChanged { id: String, status: String },
 
     /// Fires alongside `agent.status_changed { status: "errored" }` when the
     /// dispatcher catches a genai error (rate limit / 5xx / auth / schema-
     /// reject). Carries the raw error text for an inline banner. Agent stays
     /// halted until `POST /agents/{id}/retry`.
     #[serde(rename = "agent_errored")]
-    AgentErrored {
-        id: String,
-        error_message: String,
-    },
+    AgentErrored { id: String, error_message: String },
 
     #[serde(rename = "workstream_dissolved")]
-    WorkstreamDissolved {
-        workstream: String,
-    },
+    WorkstreamDissolved { workstream: String },
 
     // Saturn sends `"type": "compaction_started"` / `"compaction_completed"` —
     // the only events that don't carry the `agent_` prefix per docs/api/sse.md.
     // Easy to mistakenly normalize them here; don't.
     #[serde(rename = "compaction_started")]
-    AgentCompactionStarted {
-        agent_id: String,
-    },
+    AgentCompactionStarted { agent_id: String },
 
     #[serde(rename = "compaction_completed")]
-    AgentCompactionCompleted {
-        agent_id: String,
-    },
+    AgentCompactionCompleted { agent_id: String },
 
     #[serde(rename = "agent_stream_chunk")]
-    AgentStreamChunk {
-        agent_id: String,
-        content: String,
-    },
+    AgentStreamChunk { agent_id: String, content: String },
 
     #[serde(rename = "agent_stream_end")]
-    AgentStreamEnd {
-        agent_id: String,
-    },
+    AgentStreamEnd { agent_id: String },
 
     #[serde(rename = "agent_interrupted")]
     AgentInterrupted {
@@ -232,31 +204,19 @@ pub enum SseEvent {
     },
 
     #[serde(rename = "github_disconnected")]
-    GithubDisconnected {
-        by_user_id: String,
-    },
+    GithubDisconnected { by_user_id: String },
 
     #[serde(rename = "integration_created")]
-    IntegrationCreated {
-        agent_id: String,
-    },
+    IntegrationCreated { agent_id: String },
 
     #[serde(rename = "integration_updated")]
-    IntegrationUpdated {
-        id: String,
-        agent_id: String,
-    },
+    IntegrationUpdated { id: String, agent_id: String },
 
     #[serde(rename = "integration_deleted")]
-    IntegrationDeleted {
-        id: String,
-        agent_id: String,
-    },
+    IntegrationDeleted { id: String, agent_id: String },
 
     #[serde(rename = "integration_test_failed")]
-    IntegrationTestFailed {
-        reason: String,
-    },
+    IntegrationTestFailed { reason: String },
 
     /// A schedule, webhook, or watcher fired and queued a system message
     /// into the agent's inbox. Used to invalidate the integrations summary
@@ -273,9 +233,7 @@ pub enum SseEvent {
     /// on actual state flip — repeated pause calls don't re-emit. `paused_since`
     /// drives the live "paused 4m 12s" counter in the banner.
     #[serde(rename = "dispatcher_paused")]
-    DispatcherPaused {
-        paused_since: u64,
-    },
+    DispatcherPaused { paused_since: u64 },
 
     /// Operator unfroze the dispatcher via `POST /dispatcher/resume`. Fires
     /// only on actual state flip. Schedules that became due during the pause

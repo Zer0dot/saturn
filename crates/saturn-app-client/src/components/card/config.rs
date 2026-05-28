@@ -79,11 +79,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                     prompt_loaded.set(true);
                 }
                 Err(e) => {
-                    crate::helpers::errors::report_api_error(
-                        &mut toasts,
-                        "Load agent config",
-                        e,
-                    );
+                    crate::helpers::errors::report_api_error(&mut toasts, "Load agent config", e);
                 }
             }
         });
@@ -139,7 +135,12 @@ pub fn ConfigView(agent_id: String) -> Element {
                     }
                 }
                 perform_save(
-                    graph, ui, save_status, error_msg, current_config_agent, mounted,
+                    graph,
+                    ui,
+                    save_status,
+                    error_msg,
+                    current_config_agent,
+                    mounted,
                 )
                 .await;
             });
@@ -186,8 +187,7 @@ pub fn ConfigView(agent_id: String) -> Element {
         }
         tiers
     };
-    let stored_in_registry =
-        model.is_empty() || registry.models.iter().any(|m| m.id == model);
+    let stored_in_registry = model.is_empty() || registry.models.iter().any(|m| m.id == model);
     let registry_entries: Vec<(String, String, bool)> = registry
         .models
         .iter()

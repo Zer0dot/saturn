@@ -17,12 +17,7 @@ pub fn RowKebabMenu(
     on_remove: EventHandler<()>,
 ) -> Element {
     // Per-instance popover id so each row's button targets only its own menu.
-    let popover_id = use_hook(|| {
-        format!(
-            "kebab-{}",
-            (js_sys::Math::random() * 1.0e12) as u64
-        )
-    });
+    let popover_id = use_hook(|| format!("kebab-{}", (js_sys::Math::random() * 1.0e12) as u64));
     let is_http = kind == IntegrationKind::Http;
 
     rsx! {

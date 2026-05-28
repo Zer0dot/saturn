@@ -20,7 +20,9 @@ pub fn tick(
     // Integrate velocities + apply damping (agents only)
     let mut max_speed = 0.0_f64;
     for id in agent_ids {
-        let Some(p) = positions.get_mut(id) else { continue };
+        let Some(p) = positions.get_mut(id) else {
+            continue;
+        };
         if p.pinned {
             p.vx = 0.0;
             p.vy = 0.0;

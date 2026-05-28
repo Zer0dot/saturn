@@ -1,6 +1,9 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
+use super::settings_modal::{GithubLogo, SettingsModal};
+use super::ModalBackdrop;
+use super::QUESTIONS_PANEL_ANCHOR_ID;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::hooks::use_tick;
 use crate::models::{
@@ -8,17 +11,20 @@ use crate::models::{
     ToastKind, ToastState, UiState, WorkstreamState,
 };
 use crate::net::api;
-use super::settings_modal::{GithubLogo, SettingsModal};
-use super::ModalBackdrop;
-use super::QUESTIONS_PANEL_ANCHOR_ID;
 
 /// Call `Element.hidePopover()` by id. No-op if the element doesn't exist
 /// or isn't currently an open popover. Used by the toolbar's files-button
 /// onclick to close the questions popover when swapping between the two.
 fn hide_popover_by_id(id: &str) {
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-    let Some(elem) = doc.get_element_by_id(id) else { return };
-    let Ok(f) = js_sys::Reflect::get(&elem, &"hidePopover".into()) else { return };
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Some(elem) = doc.get_element_by_id(id) else {
+        return;
+    };
+    let Ok(f) = js_sys::Reflect::get(&elem, &"hidePopover".into()) else {
+        return;
+    };
     if let Ok(func) = f.dyn_into::<js_sys::Function>() {
         let _ = func.call0(&elem);
     }
