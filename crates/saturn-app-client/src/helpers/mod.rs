@@ -8,6 +8,7 @@ pub mod files;
 pub mod format;
 pub mod geometry;
 pub mod hooks;
+pub mod log;
 pub mod markdown;
 pub mod provider_models;
 pub mod schedule;

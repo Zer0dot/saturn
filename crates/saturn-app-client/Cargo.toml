@@ -51,3 +51,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 [features]
 default = ["web"]
 web = ["dioxus/web"]
+# Verbose dev-time tracing of SSE events + agent state transitions to the
+# browser console. Off by default; enable with `dx serve --features dev-logs`
+# (or `cargo build ... --features dev-logs`) when diagnosing wire/state bugs.
+dev-logs = []

@@ -227,8 +227,14 @@ pub fn CardHeader(
                                             if api::terminate_agent(&id).await.is_ok() {
                                                 let mut g = graph.write();
                                                 if let Some(node) = g.nodes.get_mut(&id) {
+                                                    let prev = node.status.label();
                                                     node.status = AgentStatus::Terminated;
                                                     node.error_message = None;
+                                                    crate::trace!(
+                                                        "[status] header-terminate id={} {} -> terminated (optimistic)",
+                                                        id,
+                                                        prev
+                                                    );
                                                 }
                                                 drop(g);
                                                 let mut ui_w = ui.write();

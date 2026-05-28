@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::helpers::color::{node_stroke, workstream_color};
+use crate::helpers::color::{node_fill, workstream_color};
 use crate::models::*;
 use crate::net::api::BASE_URL;
 
@@ -147,11 +147,32 @@ pub fn connect_sse(ctx: SseSignals) {
 }
 
 fn register_event(es: &web_sys::EventSource, event_name: &str, ctx: SseSignals) {
+    let name_owned = event_name.to_string();
     let closure =
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |evt: web_sys::MessageEvent| {
             if let Some(data) = evt.data().as_string() {
-                if let Ok(parsed) = serde_json::from_str::<SseEvent>(&data) {
-                    dispatch(parsed, ctx);
+                match serde_json::from_str::<SseEvent>(&data) {
+                    Ok(parsed) => {
+                        if matches!(
+                            parsed,
+                            SseEvent::AgentStatusChanged { .. }
+                                | SseEvent::AgentTerminated { .. }
+                                | SseEvent::AgentErrored { .. }
+                                | SseEvent::AgentStopped { .. }
+                                | SseEvent::AgentInterrupted { .. }
+                        ) {
+                            crate::trace!("[SSE rx] {} {}", name_owned, data);
+                        }
+                        dispatch(parsed, ctx);
+                    }
+                    Err(e) => {
+                        crate::trace_warn!(
+                            "[SSE parse error] event={} err={} data={}",
+                            name_owned,
+                            e,
+                            data
+                        );
+                    }
                 }
                 let mut conn = ctx.conn;
                 update_timestamp(&mut conn);
@@ -520,7 +541,7 @@ fn handle_agent_terminated(ctx: SseSignals, id: String) {
                     .workstream
                     .as_deref()
                     .map(workstream_color)
-                    .unwrap_or_else(|| node_stroke(&node.status).to_string());
+                    .unwrap_or_else(|| node_fill(&node.status).to_string());
                 let pos = positions.read().xy(&id);
                 Some((pos, color))
             }
@@ -532,6 +553,11 @@ fn handle_agent_terminated(ctx: SseSignals, id: String) {
         // Ephemeral fork: dissolve, then remove the node so there isn't a
         // static dead dot left behind. `sync_agent_ids` in the orbit step
         // drops the stale id from `ephemeral_ids` on the next tick.
+        crate::trace!(
+            "[status] terminate id={} path=ephemeral pos={:?} (remove node)",
+            id,
+            pos
+        );
         graph.write().nodes.remove(&id);
         positions.write().positions.remove(&id);
 
@@ -547,19 +573,41 @@ fn handle_agent_terminated(ctx: SseSignals, id: String) {
                 spawn_at: js_sys::Date::now(),
                 dust,
             });
+            let burst_count = pw.bursts.len();
             drop(pw);
+            crate::trace!(
+                "[status] burst spawned id={} key={} at=({:.1},{:.1}) bursts_queue={}",
+                id,
+                key,
+                bx,
+                by,
+                burst_count
+            );
 
             // Keep the rAF awake so the expiry sweep runs once the burst
             // ends. The wake condition already covers
             // `!particles.is_empty()`; this is belt-and-suspenders against
             // any edge case where the rAF was already deep-idle.
             sim.write().running = true;
+        } else {
+            crate::trace_warn!(
+                "[status] burst SKIPPED id={} — no position recorded (fork removed without poof)",
+                id
+            );
         }
     } else {
         // Persistent agent: existing behavior. Stay on canvas at the
         // terminated rendering so users can see who died.
         let ws_to_cleanup = {
             let mut g = graph.write();
+            let prev_status = g.nodes.get(&id).map(|n| n.status.label()).unwrap_or("?");
+            let node_present = g.nodes.contains_key(&id);
+            crate::trace!(
+                "[status] terminate id={} path=persistent prev={} node_present={} -> Terminated",
+                id,
+                prev_status,
+                node_present
+            );
             g.nodes.get_mut(&id).and_then(|node| {
                 let ws = node.workstream.take();
                 node.status = AgentStatus::Terminated;
@@ -936,6 +984,7 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
 
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
+        let prev = node.status.label();
         // Keep `interrupted` set across the post-interruption idle tick so the
         // indicator stays visible until the agent resumes work.
         if new_status == AgentStatus::Executing {
@@ -946,7 +995,19 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
         if new_status != AgentStatus::Errored {
             node.error_message = None;
         }
-        node.status = new_status;
+        node.status = new_status.clone();
+        crate::trace!(
+            "[status] status_changed id={} {} -> {}",
+            id,
+            prev,
+            new_status.label()
+        );
+    } else {
+        crate::trace_warn!(
+            "[status] status_changed id={} target=Missing -> {} (node not in graph)",
+            id,
+            new_status.label()
+        );
     }
     drop(g);
 
@@ -959,11 +1020,15 @@ fn handle_agent_errored(ctx: SseSignals, id: String, error_message: String) {
     let SseSignals { mut graph, .. } = ctx;
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
+        let prev = node.status.label();
         // Both fields set here — the paired `agent.status_changed{errored}`
         // event is idempotent on status. Setting both keeps us correct under
         // either arrival order.
         node.status = AgentStatus::Errored;
         node.error_message = Some(error_message);
+        crate::trace!("[status] errored id={} {} -> errored", id, prev);
+    } else {
+        crate::trace_warn!("[status] errored id={} (node not in graph)", id);
     }
 }
 
@@ -1258,9 +1323,7 @@ fn schedule_reconnect(ctx: SseSignals) {
             .saturating_mul(2u32.saturating_pow(attempts.saturating_sub(1)))
             .min(MAX_BACKOFF_MS);
 
-        web_sys::console::log_1(
-            &format!("[SSE] reconnecting in {delay}ms (attempt {attempts})").into(),
-        );
+        crate::trace!("[SSE] reconnecting in {}ms (attempt {})", delay, attempts);
 
         gloo_timers::future::TimeoutFuture::new(delay).await;
 
