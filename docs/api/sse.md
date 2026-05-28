@@ -105,12 +105,16 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 {
   "type": "agent_terminated",
   "id": "uuid",
-  "reason": "expired | forced"
+  "reason": "expired | forced | ephemeral_completed | ephemeral_setup_failed"
 }
 ```
 
 - `"expired"`: auto-terminated by dispatcher (idle, no inbox, no callback obligations)
 - `"forced"`: terminated via API `POST /agents/{id}/terminate`
+- `"ephemeral_completed"`: ephemeral fork auto-terminated after its spawn callback was fulfilled
+- `"ephemeral_setup_failed"`: rollback after a failed ephemeral fork setup (`ask_agent`, user-ask, schedule fork)
+
+Always preceded by `agent.status_changed { status: "terminated" }` so a single event stream carries both the status flip and the lifecycle marker. Persistent clients use the status-change to flip UI off "executing" without waiting for the (more semantically heavy) `agent.terminated` event.
 
 ### agent.status_changed
 
@@ -118,7 +122,7 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 {
   "type": "agent_status_changed",
   "id": "uuid",
-  "status": "idle | executing | errored"
+  "status": "idle | executing | errored | terminated"
 }
 ```
 
@@ -126,8 +130,7 @@ Emitted when the dispatcher transitions the agent's lifecycle status:
 - `"executing"` — dispatcher picked the agent up; about to call LLM.
 - `"idle"` — turn complete (success path) OR retry endpoint cleared an errored state.
 - `"errored"` — genai call failed; paired with an `agent.errored` event carrying the error message (see below). Agent stays halted until `POST /agents/{id}/retry`.
-
-Not emitted for termination — use `agent.terminated` for that.
+- `"terminated"` — emitted by `lifecycle::terminate` immediately before `agent.terminated`. Lets clients flip the status pill without inspecting the heavier termination event.
 
 ### agent.errored
 
@@ -335,7 +338,8 @@ Preceded by `agent.workstream_exited` for each agent in the dissolved workstream
 The agent's current execution was interrupted at one of the four executor check points (pre-LLM, stream-connection, per-chunk, during tool execution). When interrupted mid-tool, the in-flight tool future is dropped (`kill_on_drop` kills any spawned process; `reqwest` connections close) and a synthetic `tool_result` with `{"interrupted": true, "cause": "..."}` is persisted for the in-flight call and every un-started call in the same round — keeping `tool_use ↔ tool_result` balance for the next prompt. Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
 
 - `"priority_message"` — a Priority message landed in the agent's inbox (`POST /agents/{id}/priority` or a schedule fire). The agent will process the priority message next turn.
-- `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`, or the agent was terminated mid-turn. The turn ends; next dispatch resumes only if there's still queued work.
+- `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`, or terminated the agent via `POST /agents/{id}/terminate`. The turn ends.
+- `"auto_terminated"` — the runtime tore the agent down as part of normal lifecycle (ephemeral fork completing its spawn callback, idle-timeout expiry, or rollback after setup failure). Functionally identical to `operator_stop` for control flow, but distinguished so the history framing doesn't lie about who initiated the halt.
 
 Treat as an open-ended enum — future causes may be added.
 

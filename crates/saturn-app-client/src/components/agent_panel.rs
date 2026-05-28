@@ -293,96 +293,96 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 class: "flex-1 flex flex-col min-w-0",
                 style: "zoom: {font_scale};",
 
-            // Header
-            CardHeader {
-                title: node.title.clone(),
-                role: node.role.clone().unwrap_or_default(),
-                status: status.clone(),
-                workstream: node.workstream.clone(),
-                agent_id: agent_id.clone(),
-                compacting: node.compacting,
-                interrupted: node.interrupted,
-                is_ephemeral: node.is_ephemeral(),
-            }
-
-            // Errored banner — sits at panel level (not per-tab) so the error
-            // context is visible regardless of which tab the user is on.
-            // Cleared by `handle_status_changed` when Saturn atomically clears
-            // `error_message` on transition out of errored. Renders even when
-            // `error_message` is None (Saturn race, restart, or a path that
-            // didn't persist the detail) so Retry is always reachable.
-            if matches!(status, AgentStatus::Errored) {
-                ErroredBanner {
+                // Header
+                CardHeader {
+                    title: node.title.clone(),
+                    role: node.role.clone().unwrap_or_default(),
+                    status: status.clone(),
+                    workstream: node.workstream.clone(),
                     agent_id: agent_id.clone(),
-                    error_message: node.error_message.clone(),
+                    compacting: node.compacting,
+                    interrupted: node.interrupted,
+                    is_ephemeral: node.is_ephemeral(),
                 }
-            }
 
-            // Tab bar. `disabled` is set per-tab — Config is always enabled,
-            // the rest are gated on `is_local` (local drafts only have config).
-            div {
-                class: "flex border-b border-gray-700 shrink-0",
-                for (tab, slug, label, disabled) in [
-                    (Tab::Config, "config", "CONFIG", false),
-                    (Tab::History, "chat", "CHAT", is_local),
-                    (Tab::Inbox, "inbox", "INBOX", is_local),
-                    (Tab::Asked, "asked", "ASKED", is_local),
-                    (Tab::Integrations, "integrations", "INTEGRATIONS", is_local),
-                ] {
-                    button {
-                        key: "{slug}",
-                        class: tab_class(current_tab == tab, disabled),
-                        disabled,
-                        style: "letter-spacing: 0.18em;",
-                        onclick: {
-                            let aid = agent_id.clone();
-                            move |_| {
-                                if disabled { return; }
-                                active_tab.set(tab);
-                                ui.write().card_mut(&aid).tab = Some(slug.to_string());
-                            }
-                        },
-                        "{label}"
+                // Errored banner — sits at panel level (not per-tab) so the error
+                // context is visible regardless of which tab the user is on.
+                // Cleared by `handle_status_changed` when Saturn atomically clears
+                // `error_message` on transition out of errored. Renders even when
+                // `error_message` is None (Saturn race, restart, or a path that
+                // didn't persist the detail) so Retry is always reachable.
+                if matches!(status, AgentStatus::Errored) {
+                    ErroredBanner {
+                        agent_id: agent_id.clone(),
+                        error_message: node.error_message.clone(),
                     }
                 }
-            }
 
-            // Tab content
-            div {
-                class: "flex-1 overflow-hidden",
-                if config_active {
-                    ConfigView { agent_id: agent_id.clone() }
+                // Tab bar. `disabled` is set per-tab — Config is always enabled,
+                // the rest are gated on `is_local` (local drafts only have config).
+                div { class: "flex border-b border-gray-700 shrink-0",
+                    for (tab , slug , label , disabled) in [
+                        (Tab::Config, "config", "CONFIG", false),
+                        (Tab::History, "chat", "CHAT", is_local),
+                        (Tab::Inbox, "inbox", "INBOX", is_local),
+                        (Tab::Asked, "asked", "ASKED", is_local),
+                        (Tab::Integrations, "integrations", "INTEGRATIONS", is_local),
+                    ]
+                    {
+                        button {
+                            key: "{slug}",
+                            class: tab_class(current_tab == tab, disabled),
+                            disabled,
+                            style: "letter-spacing: 0.18em;",
+                            onclick: {
+                                let aid = agent_id.clone();
+                                move |_| {
+                                    if disabled {
+                                        return;
+                                    }
+                                    active_tab.set(tab);
+                                    ui.write().card_mut(&aid).tab = Some(slug.to_string());
+                                }
+                            },
+                            "{label}"
+                        }
+                    }
                 }
-                if history_active {
-                    HistoryView { agent_id: agent_id.clone() }
-                }
-                if inbox_active {
-                    MessageList { messages: messages, agent_id: agent_id.clone() }
-                }
-                if asked_active {
-                    AskedQuestionsView { agent_id: agent_id.clone() }
-                }
-                if integrations_active {
-                    IntegrationsView { agent_id: agent_id.clone() }
-                }
-            }
 
-            // Typing indicator + bottom composer. `contents` makes this
-            // wrapper layout-transparent. The Asked tab swaps the chat input
-            // for a dedicated one-off-question composer (the modal it
-            // replaced posted to the same /ask endpoint); switching between
-            // Asked and Chat drops the inactive composer's local draft —
-            // matches the modal-era behavior, which also lost the chat draft
-            // on open.
-            div {
-                class: if config_active { "hidden" } else { "contents" },
-                TypingIndicator { agent_id: agent_id.clone() }
-                if asked_active {
-                    AskedComposer { agent_id: agent_id.clone() }
-                } else {
-                    MessageInput { agent_id: agent_id.clone() }
+                // Tab content
+                div { class: "flex-1 overflow-hidden",
+                    if config_active {
+                        ConfigView { agent_id: agent_id.clone() }
+                    }
+                    if history_active {
+                        HistoryView { agent_id: agent_id.clone() }
+                    }
+                    if inbox_active {
+                        MessageList { messages, agent_id: agent_id.clone() }
+                    }
+                    if asked_active {
+                        AskedQuestionsView { agent_id: agent_id.clone() }
+                    }
+                    if integrations_active {
+                        IntegrationsView { agent_id: agent_id.clone() }
+                    }
                 }
-            }
+
+                // Typing indicator + bottom composer. `contents` makes this
+                // wrapper layout-transparent. The Asked tab swaps the chat input
+                // for a dedicated one-off-question composer (the modal it
+                // replaced posted to the same /ask endpoint); switching between
+                // Asked and Chat drops the inactive composer's local draft —
+                // matches the modal-era behavior, which also lost the chat draft
+                // on open.
+                div { class: if history_active || asked_active { "contents" } else { "hidden" },
+                    TypingIndicator { agent_id: agent_id.clone() }
+                    if asked_active {
+                        AskedComposer { agent_id: agent_id.clone() }
+                    } else {
+                        MessageInput { agent_id: agent_id.clone() }
+                    }
+                }
             } // close panel content div
         }
     }
@@ -401,13 +401,12 @@ fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
     let aid = agent_id.clone();
 
     rsx! {
-        div {
-            class: "bg-red-950/50 border-y border-red-700 px-3 py-2 flex items-start gap-2",
-            div {
-                class: "flex-1 min-w-0",
-                div { class: "text-[10px] font-medium text-red-300 uppercase tracking-wide mb-0.5", "LLM error — agent halted" }
-                div {
-                    class: "text-xs text-red-100 font-mono break-words whitespace-pre-wrap",
+        div { class: "bg-red-950/50 border-y border-red-700 px-3 py-2 flex items-start gap-2",
+            div { class: "flex-1 min-w-0",
+                div { class: "text-[10px] font-medium text-red-300 uppercase tracking-wide mb-0.5",
+                    "LLM error — agent halted"
+                }
+                div { class: "text-xs text-red-100 font-mono break-words whitespace-pre-wrap",
                     if let Some(ref msg) = error_message {
                         "{msg}"
                     } else {
@@ -420,14 +419,13 @@ fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
                 disabled: retrying(),
                 title: if retrying() { "Retrying…" } else { "Retry — re-runs the queued message against the LLM" },
                 onclick: move |_| {
-                    if retrying() { return; }
+                    if retrying() {
+                        return;
+                    }
                     retrying.set(true);
                     let id = aid.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         if let Err(e) = api::retry_agent(&id).await {
-                            // Restore clickable state so user can retry. Success
-                            // path: SSE `agent.status_changed{idle}` arrives →
-                            // banner unmounts → this signal is dropped.
                             retrying.set(false);
                             report_api_error(&mut toasts, "Retry agent", e);
                         }
@@ -477,10 +475,6 @@ fn TypingIndicator(agent_id: String) -> Element {
     let color = typers[0].color.clone();
 
     rsx! {
-        div {
-            class: "px-3 py-1 text-[10px] italic",
-            style: "color: {color};",
-            "{label}…"
-        }
+        div { class: "px-3 py-1 text-[10px] italic", style: "color: {color};", "{label}…" }
     }
 }

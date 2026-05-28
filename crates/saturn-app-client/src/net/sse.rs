@@ -913,6 +913,7 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
         "executing" => AgentStatus::Executing,
         "idle" => AgentStatus::Idle,
         "errored" => AgentStatus::Errored,
+        "terminated" => AgentStatus::Terminated,
         _ => AgentStatus::Idle,
     };
     let mut g = graph.write();
