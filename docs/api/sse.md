@@ -338,10 +338,9 @@ Preceded by `agent.workstream_exited` for each agent in the dissolved workstream
 The agent's current execution was interrupted at one of the four executor check points (pre-LLM, stream-connection, per-chunk, during tool execution). When interrupted mid-tool, the in-flight tool future is dropped (`kill_on_drop` kills any spawned process; `reqwest` connections close) and a synthetic `tool_result` with `{"interrupted": true, "cause": "..."}` is persisted for the in-flight call and every un-started call in the same round — keeping `tool_use ↔ tool_result` balance for the next prompt. Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
 
 - `"priority_message"` — a Priority message landed in the agent's inbox (`POST /agents/{id}/priority` or a schedule fire). The agent will process the priority message next turn.
-- `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`, or terminated the agent via `POST /agents/{id}/terminate`. The turn ends.
-- `"auto_terminated"` — the runtime tore the agent down as part of normal lifecycle (ephemeral fork completing its spawn callback, idle-timeout expiry, or rollback after setup failure). Functionally identical to `operator_stop` for control flow, but distinguished so the history framing doesn't lie about who initiated the halt.
+- `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`. The current turn ends; the agent stays alive and resumes if there's queued work.
 
-Treat as an open-ended enum — future causes may be added.
+**Only fires for interruptions** — when the agent will run again. **Terminations are silent**: `lifecycle::terminate` halts the in-flight turn without emitting `agent.interrupted` or appending a `[Turn ...]` entry to history. Clients should rely on `agent.terminated` (and the preceding `agent.status_changed { status: "terminated" }`) for teardown notification. Treat the cause field as an open-ended enum — future interruption causes may be added.
 
 ### agent.stopped
 
