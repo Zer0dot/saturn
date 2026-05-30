@@ -276,10 +276,16 @@ fn QuestionCard(
             // The SSE echo of the priority message arrives `from: "user[:uuid]"`
             // and the HistoryView drain branch removes the matching pending
             // entry by agent_id, same path as a chat-tab textarea send.
-            pending_sends
-                .write()
-                .messages
-                .push((a_id.clone(), answer.clone()));
+            //
+            // For a credential answer, NEVER put the raw secret in the bubble —
+            // it would render unredacted in the chat for the whole send window.
+            // The drain matches by agent_id, so a masked placeholder is safe.
+            let bubble = if is_credential {
+                format!("\u{1F512} {}", "\u{2022}".repeat(8))
+            } else {
+                answer.clone()
+            };
+            pending_sends.write().messages.push((a_id.clone(), bubble));
             wasm_bindgen_futures::spawn_local(async move {
                 match crate::net::api::send_priority_message(&a_id, &answer, &[], Some(&cb_id))
                     .await
