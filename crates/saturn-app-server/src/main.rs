@@ -14,8 +14,8 @@ mod ws;
 
 use std::sync::Arc;
 
-use saturn_app_auth::SessionSecret;
 use axum::{routing::get, Router};
+use saturn_app_auth::SessionSecret;
 use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;

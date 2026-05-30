@@ -10,9 +10,9 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use saturn_app_auth::{extract_session_cookie, SessionSecret, COOKIE_NAME};
 use crate::db::{self, Db};
 use crate::protocol::{ClientMessage, ConnectedUser, ServerMessage};
+use saturn_app_auth::{extract_session_cookie, SessionSecret, COOKIE_NAME};
 
 const CANVAS_ID: &str = "default";
 
@@ -177,7 +177,12 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
                     agent_id,
                 });
             }
-            ClientMessage::PositionUpdate { node_id, x, y, pinned } => {
+            ClientMessage::PositionUpdate {
+                node_id,
+                x,
+                y,
+                pinned,
+            } => {
                 // Persist to SQLite (position only; pinned is wire-only).
                 let db = inbound_state.db.clone();
                 let nid = node_id.clone();

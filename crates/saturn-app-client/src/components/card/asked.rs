@@ -309,8 +309,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
                 let style = ta.style();
                 let _ = style.set_property("height", "auto");
                 let scroll_h = ta.scroll_height() as f64;
-                let clamped =
-                    scroll_h.clamp(ASKED_COMPOSER_MIN_HEIGHT, ASKED_COMPOSER_MAX_HEIGHT);
+                let clamped = scroll_h.clamp(ASKED_COMPOSER_MIN_HEIGHT, ASKED_COMPOSER_MAX_HEIGHT);
                 let _ = style.set_property("height", &format!("{clamped}px"));
             }
         });

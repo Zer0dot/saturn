@@ -6,9 +6,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    Cursor { x: f64, y: f64 },
-    Focus { agent_id: Option<String> },
-    Typing { agent_id: String },
+    Cursor {
+        x: f64,
+        y: f64,
+    },
+    Focus {
+        agent_id: Option<String>,
+    },
+    Typing {
+        agent_id: String,
+    },
     PositionUpdate {
         node_id: String,
         x: f64,

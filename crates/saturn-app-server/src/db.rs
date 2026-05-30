@@ -22,8 +22,7 @@ const DEFAULT_DB_PATH: &str = "viz-server.db";
 /// instead of inside the container's writable layer (which gets wiped on
 /// every redeploy).
 pub fn init_db() -> Db {
-    let db_path =
-        std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
+    let db_path = std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
 
     let conn = rusqlite::Connection::open(&db_path)
         .unwrap_or_else(|e| panic!("failed to open viz-server SQLite database at {db_path}: {e}"));
