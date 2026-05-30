@@ -109,6 +109,14 @@ const fn act(label: &'static str, style: ActionStyle, kind: ActionKind) -> StepA
     StepAction { label, style, kind }
 }
 
+// ── Goal-picker options ─────────────────────────────────────────────────────
+// The prefill MUST be one of the chips so the user can always get back to it
+// (clicking that chip restores it; it highlights on open). Otherwise the
+// default is unrecoverable once a chip is clicked.
+const GOAL_COUNCIL: &str = "Spawn three agents — Marcus Aurelius, Naval Ravikant, and a zen monk — to debate what makes a life well-lived. Have them argue, then return the truth they all agree on.";
+const GOAL_FOCUS: &str = "Spawn three agents — a stoic, a strategist, and a meditator — to debate what I should focus on today. Return their verdict.";
+const GOAL_STARTUP: &str = "Spawn three agents — a builder, an investor, and a skeptic — to come up with the best AI-era startup idea. Argue it out, return the winning pitch.";
+
 // ── The script ──────────────────────────────────────────────────────────────
 // Placeholder copy is wrapped in ⟨…⟩ — drop real lines in directly.
 pub const STEPS: &[Step] = &[
@@ -128,12 +136,8 @@ pub const STEPS: &[Step] = &[
     // 2 ── Pick a goal ─────────────────────────────────────────────────────────
     Step {
         body: Body::GoalPicker {
-            prompt: "Spawn three agents — Marcus Aurelius, Naval Ravikant, and a zen monk — to debate what makes a life well-lived. Have them argue, then return the truth they all agree on.",
-            chips: &[
-                "Spawn three agents — a stoic, a strategist, and a meditator — to debate what I should focus on today. Return their verdict.",
-                "Spawn three agents — a builder, an investor, and a skeptic — to come up with the best AI-era startup idea. Argue it out, return the winning pitch.",
-                "Spawn three critics — a designer, an engineer, and a marketer — to debate the most beautifully-designed product of the past 5 years. Pick a winner.",
-            ],
+            prompt: GOAL_COUNCIL,
+            chips: &[GOAL_COUNCIL, GOAL_FOCUS, GOAL_STARTUP],
         },
         placement: Placement::Center,
         backdrop: Backdrop::Dim { intensity: 0.85 },

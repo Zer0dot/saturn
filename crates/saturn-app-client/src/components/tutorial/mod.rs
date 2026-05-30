@@ -198,7 +198,19 @@ pub fn TutorialOverlay() -> Element {
                     {
                         Ok(resp) => {
                             let oid = resp.id;
-                            match crate::net::api::send_message(&oid, &prompt_text, &[]).await {
+                            // Priority, not plain inbox: a freshly-spawned agent
+                            // with no active turn won't process an inbox message
+                            // until something dispatches it. Priority signals the
+                            // interrupt channel so it runs the prompt immediately
+                            // (same default as the chat composer).
+                            match crate::net::api::send_priority_message(
+                                &oid,
+                                &prompt_text,
+                                &[],
+                                None,
+                            )
+                            .await
+                            {
                                 Ok(()) => {
                                     {
                                         let mut t = tutorial.write();
