@@ -18,15 +18,19 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::shell::spotlight::{Spotlight, SpotlightAction, SpotlightKind};
-use crate::models::{CurrentUserState, GraphState, TutorialState};
+use crate::models::{CurrentUserState, GraphState, ToastState, TutorialState, UiState};
 use goal_picker::GoalPicker;
-use script::{ActionKind, Advance, Body, Placement, Step, StepAction, STEPS};
+use script::{ActionKind, Advance, Body, Placement, StepAction, STEPS};
 
 #[component]
 pub fn TutorialOverlay() -> Element {
     let current_user = use_context::<Signal<CurrentUserState>>();
     let graph = use_context::<Signal<GraphState>>();
     let mut tutorial = use_context::<Signal<TutorialState>>();
+    let ui = use_context::<Signal<UiState>>();
+    let toasts = use_context::<Signal<ToastState>>();
+    // Guards against a double-spawn during the create_agent round-trip.
+    let spawning = use_signal(|| false);
 
     // Auto-launch once /me has resolved to a logged-in user and the gate is open.
     use_effect(move || {
@@ -46,9 +50,13 @@ pub fn TutorialOverlay() -> Element {
     // Condition watch — re-runs when the graph changes; advances an `Auto` step
     // the moment its condition is met. Reads the step's `when` fresh each time.
     use_effect(move || {
-        let (active, idx) = {
+        let (active, idx, oid) = {
             let t = tutorial.read();
-            (t.launched && !t.completed, t.step_index)
+            (
+                t.launched && !t.completed,
+                t.step_index,
+                t.orchestrator_id.clone(),
+            )
         };
         if !active {
             return;
@@ -58,7 +66,7 @@ pub fn TutorialOverlay() -> Element {
             _ => None,
         };
         if let Some(when) = when {
-            if advance::is_satisfied(when, &graph.read()) {
+            if advance::is_satisfied(when, &graph.read(), oid.as_deref()) {
                 tutorial.write().next();
             }
         }
@@ -138,6 +146,7 @@ pub fn TutorialOverlay() -> Element {
 
     let kind = match &step.placement {
         Placement::Center => SpotlightKind::Modal,
+        Placement::Corner { corner } => SpotlightKind::Corner { corner: *corner },
         Placement::Anchored {
             target,
             anchor,
@@ -159,6 +168,67 @@ pub fn TutorialOverlay() -> Element {
         Advance::Auto { action: None, .. } | Advance::Spawn => vec![],
     };
 
+    let body = match &step.body {
+        Body::Text(copy) => rsx! {
+            div { style: "white-space: pre-line;", "{copy}" }
+        },
+        Body::GoalPicker { prompt, chips } => {
+            let prefill = prompt.to_string();
+            let chip_vec: Vec<String> = chips.iter().map(|c| c.to_string()).collect();
+            // Real spawn: create the orchestrator with the debate directive,
+            // deliver the (possibly-edited) prompt, then advance — selecting the
+            // node + opening its panel so step 5 has something to anchor to.
+            let on_spawn = Callback::new(move |prompt_text: String| {
+                let mut spawning = spawning;
+                if spawning() {
+                    return;
+                }
+                spawning.set(true);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let mut tutorial = tutorial;
+                    let mut ui = ui;
+                    let mut toasts = toasts;
+                    let mut spawning = spawning;
+                    match crate::net::api::create_agent(
+                        "Tutorial orchestrator",
+                        Some(script::ORCHESTRATOR_SYSTEM_PROMPT),
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(resp) => {
+                            let oid = resp.id;
+                            match crate::net::api::send_message(&oid, &prompt_text, &[]).await {
+                                Ok(()) => {
+                                    {
+                                        let mut t = tutorial.write();
+                                        t.orchestrator_id = Some(oid.clone());
+                                        t.next();
+                                    }
+                                    let mut u = ui.write();
+                                    u.selected_node = Some(oid);
+                                    u.agent_panel_open = true;
+                                }
+                                Err(e) => crate::helpers::errors::report_api_error(
+                                    &mut toasts,
+                                    "Send prompt",
+                                    e,
+                                ),
+                            }
+                        }
+                        Err(e) => {
+                            crate::helpers::errors::report_api_error(&mut toasts, "Spawn agent", e)
+                        }
+                    }
+                    let _ = spawning.try_write().map(|mut s| *s = false);
+                });
+            });
+            rsx! {
+                GoalPicker { prompt: prefill, chips: chip_vec, on_spawn }
+            }
+        }
+    };
+
     rsx! {
         Spotlight {
             kind,
@@ -166,31 +236,7 @@ pub fn TutorialOverlay() -> Element {
             dismiss: step.dismiss,
             on_dismiss,
             actions,
-            {step_body(step, tutorial)}
-        }
-    }
-}
-
-/// Build the card body for a step.
-fn step_body(step: &'static Step, mut tutorial: Signal<TutorialState>) -> Element {
-    match &step.body {
-        Body::Text(copy) => rsx! {
-            div { style: "white-space: pre-line;", "{copy}" }
-        },
-        Body::GoalPicker { prompt, chips } => {
-            let on_spawn = Callback::new(move |_prompt: String| {
-                // TODO(day3): POST /agents (title "Tutorial orchestrator") + first
-                // message with `_prompt`, advance only on success. For scaffolding,
-                // just advance.
-                tutorial.write().next();
-            });
-            rsx! {
-                GoalPicker {
-                    prompt: prompt.to_string(),
-                    chips: chips.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
-                    on_spawn,
-                }
-            }
+            {body}
         }
     }
 }

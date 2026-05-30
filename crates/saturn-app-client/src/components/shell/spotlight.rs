@@ -26,6 +26,9 @@ use crate::helpers::dom::{add_listener, ListenerHandle};
 pub enum SpotlightKind {
     /// Centered in the viewport, no DOM target.
     Modal,
+    /// Floating in a viewport corner, no DOM target — for non-blocking "watch"
+    /// steps where the card must stay clear of the action it's narrating.
+    Corner { corner: Corner },
     /// Pinned beside a DOM element, which is cut out of the dim layer.
     Anchored {
         target_dom_id: String,
@@ -42,6 +45,15 @@ pub enum Anchor {
     Below,
     Left,
     Right,
+}
+
+/// Viewport corner for a `Corner` spotlight.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
 /// How the rest of the UI is treated behind the card.
@@ -205,6 +217,29 @@ pub fn Spotlight(
                 SpotlightCard { dismiss, on_dismiss, actions, {children} }
             }
         },
+        SpotlightKind::Corner { corner } => {
+            // Same click-through + dim semantics as Modal; only the flex
+            // alignment changes so the card hugs a corner with a margin.
+            let align = match corner {
+                Corner::TopLeft => "items-start justify-start",
+                Corner::TopRight => "items-start justify-end",
+                Corner::BottomLeft => "items-end justify-start",
+                Corner::BottomRight => "items-end justify-end",
+            };
+            rsx! {
+                div {
+                    class: "fixed inset-0 z-[60] flex {align} p-6",
+                    style: "pointer-events: none;",
+                    if let Backdrop::Dim { intensity } = backdrop {
+                        div {
+                            class: "absolute inset-0",
+                            style: "background-color: rgba(0,0,0,{intensity.clamp(0.0, 1.0)}); pointer-events: auto;",
+                        }
+                    }
+                    SpotlightCard { dismiss, on_dismiss, actions, {children} }
+                }
+            }
+        }
         SpotlightKind::Anchored {
             target_dom_id,
             anchor,

@@ -6,7 +6,23 @@
 //! types (`Anchor`, `Backdrop`, `DismissMode`, `ActionStyle`) are reused
 //! directly, so the script speaks the same vocabulary as the primitive.
 
-use crate::components::shell::spotlight::{ActionStyle, Anchor, Backdrop, DismissMode};
+use crate::components::shell::spotlight::{ActionStyle, Anchor, Backdrop, Corner, DismissMode};
+
+/// System prompt set on the tutorial orchestrator at spawn (`POST /agents`).
+/// Validated live 2026-05-30 — produces a real bounded peer-debate (agents
+/// `send_message` each other, callback their verdicts) with no terminate junk.
+/// Rides on existing Saturn primitives; no runtime change needed. Full rationale
+/// + design-tension note: `visualizer-claude/specs/onboarding-tutorial.md`.
+pub const ORCHESTRATOR_SYSTEM_PROMPT: &str = r#"You convene short debates between AI agents and report the result.
+When asked to gather perspectives or have figures/roles debate a question:
+
+1. Spawn one agent per perspective with `spawn_agent`. Every spawn MUST set `request_callback=true` — this is the only thing that obligates the agent to return its answer to you; without it, results get stranded in the child's own chat and never reach you. Do not set `auto_terminate_after_callback`; set `idle_timeout_secs` ~300 so they survive the debate and self-reap once it's quiet. Give each a memorable title.
+2. In each agent's spawn message, tell it: who it is, the question, the exact titles of the other agents, and the rules below.
+3. Debate happens directly between the agents, not through you: each `send_message`s the others one short opening position, reads the others', then `send_message`s one reply engaging at least one other's point. Two short messages each, max — every message costs the recipient a turn, so be brief.
+4. Reporting back is mandatory and specific: each agent must deliver its final position to you by responding to its spawn callback (a `send_message` carrying the verdict). Writing the answer only in its own notes/chat does not count — state this explicitly in each agent's spawn message.
+5. Once you've collected all the callbacks, synthesize one shared verdict and reply to the user concisely and quotably. Then stop.
+
+Never role-play the perspectives yourself. Agents can't self-terminate — don't tell them to; idle timeout reaps them."#;
 
 /// One tutorial step.
 pub struct Step {
@@ -33,6 +49,9 @@ pub enum Body {
 pub enum Placement {
     /// Centered modal.
     Center,
+    /// Floating in a viewport corner — non-blocking, for "watch" steps that
+    /// must stay clear of the swarm they narrate.
+    Corner { corner: Corner },
     /// Pinned beside a DOM element (cutout hole when the backdrop is `Dim`).
     Anchored {
         target: &'static str,
@@ -122,12 +141,9 @@ pub const STEPS: &[Step] = &[
         advance: Advance::Spawn,
     },
     // 3 ── Watch the team assemble ──────────────────────────────────────────────
-    // TODO(day3): corner-pin (needs a Spotlight Modal `align: Corner`) so the
-    // card doesn't sit over the swarm it's asking you to watch. Center + no dim
-    // is fine for scaffolding/copy-proofing.
     Step {
         body: Body::Text("⟨'Your agent is spawning collaborators. Watch the topology.'⟩"),
-        placement: Placement::Center,
+        placement: Placement::Corner { corner: Corner::BottomRight },
         backdrop: Backdrop::None,
         dismiss: DismissMode::EscOnly,
         advance: Advance::Auto {
@@ -139,7 +155,7 @@ pub const STEPS: &[Step] = &[
     // 4 ── They're debating ─────────────────────────────────────────────────────
     Step {
         body: Body::Text("⟨'Each agent is making a case. They'll debate and converge.'⟩"),
-        placement: Placement::Center,
+        placement: Placement::Corner { corner: Corner::BottomRight },
         backdrop: Backdrop::None,
         dismiss: DismissMode::EscOnly,
         advance: Advance::Auto {
@@ -149,9 +165,8 @@ pub const STEPS: &[Step] = &[
         },
     },
     // 5 ── The verdict ──────────────────────────────────────────────────────────
-    // Day 3: retarget to the orchestrator's chat panel —
-    // `Placement::Anchored { target: "tutorial-agent-panel", anchor: Anchor::Left, pad: 6.0 }`
-    // once the spawn auto-opens it.
+    // Anchored to the orchestrator's chat panel — auto-opened on spawn; the
+    // `tutorial-agent-panel` id lives on the AgentPanel root.
     Step {
         body: Body::Text("⟨'Here's what they agreed on.'⟩"),
         placement: Placement::Anchored {

@@ -5,7 +5,9 @@
 
 use dioxus::prelude::*;
 
-use super::spotlight::{Anchor, Backdrop, DismissMode, Spotlight, SpotlightAction, SpotlightKind};
+use super::spotlight::{
+    Anchor, Backdrop, Corner, DismissMode, Spotlight, SpotlightAction, SpotlightKind,
+};
 
 /// True when `?spotlight_demo=1` is present in the URL.
 pub fn demo_enabled() -> bool {
@@ -28,6 +30,10 @@ enum Variant {
     AnchorAbove,
     AnchorLeft,
     AnchorRight,
+    CornerTL,
+    CornerTR,
+    CornerBL,
+    CornerBR,
 }
 
 #[component]
@@ -55,6 +61,10 @@ pub fn SpotlightDemo() -> Element {
             DemoButton { label: "Anchor · above", on_click: move |_| variant.set(Variant::AnchorAbove) }
             DemoButton { label: "Anchor · left", on_click: move |_| variant.set(Variant::AnchorLeft) }
             DemoButton { label: "Anchor · right", on_click: move |_| variant.set(Variant::AnchorRight) }
+            DemoButton { label: "Corner · TL", on_click: move |_| variant.set(Variant::CornerTL) }
+            DemoButton { label: "Corner · TR", on_click: move |_| variant.set(Variant::CornerTR) }
+            DemoButton { label: "Corner · BL", on_click: move |_| variant.set(Variant::CornerBL) }
+            DemoButton { label: "Corner · BR", on_click: move |_| variant.set(Variant::CornerBR) }
             DemoButton { label: "Clear", on_click: move |_| variant.set(Variant::None) }
         }
 
@@ -122,6 +132,10 @@ pub fn SpotlightDemo() -> Element {
             Variant::AnchorAbove => rsx! { AnchorDemo { anchor: Anchor::Above, on_dismiss: close } },
             Variant::AnchorLeft => rsx! { AnchorDemo { anchor: Anchor::Left, on_dismiss: close } },
             Variant::AnchorRight => rsx! { AnchorDemo { anchor: Anchor::Right, on_dismiss: close } },
+            Variant::CornerTL => rsx! { CornerDemo { corner: Corner::TopLeft, on_dismiss: close } },
+            Variant::CornerTR => rsx! { CornerDemo { corner: Corner::TopRight, on_dismiss: close } },
+            Variant::CornerBL => rsx! { CornerDemo { corner: Corner::BottomLeft, on_dismiss: close } },
+            Variant::CornerBR => rsx! { CornerDemo { corner: Corner::BottomRight, on_dismiss: close } },
         }
 
         // A visible marker the anchored variants target. Sits mid-screen so it
@@ -161,6 +175,30 @@ fn AnchorDemo(anchor: Anchor, on_dismiss: Callback<()>) -> Element {
             }
             // Side echoed so the four anchor variants are distinguishable at a glance.
             p { class: "mt-2 font-mono text-[10px] text-gold", "anchor: {side}" }
+        }
+    }
+}
+
+#[component]
+fn CornerDemo(corner: Corner, on_dismiss: Callback<()>) -> Element {
+    let where_ = match corner {
+        Corner::TopLeft => "top-left",
+        Corner::TopRight => "top-right",
+        Corner::BottomLeft => "bottom-left",
+        Corner::BottomRight => "bottom-right",
+    };
+    rsx! {
+        Spotlight {
+            kind: SpotlightKind::Corner { corner },
+            backdrop: Backdrop::None,
+            dismiss: DismissMode::Both,
+            on_dismiss,
+            actions: vec![SpotlightAction::primary("Next \u{2192}", on_dismiss)],
+            DemoBody {
+                title: "Corner · floating, no backdrop",
+                body: "Card hugs a viewport corner with nothing dimmed — for 'watch' steps that must stay clear of the action.",
+            }
+            p { class: "mt-2 font-mono text-[10px] text-gold", "corner: {where_}" }
         }
     }
 }
