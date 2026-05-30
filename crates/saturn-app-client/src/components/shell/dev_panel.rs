@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
-use crate::models::{CurrentUserState, SimState, UiState};
+use crate::components::tutorial::script::STEPS as TUTORIAL_STEPS;
+use crate::models::{CurrentUserState, SimState, TutorialState, UiState};
 use crate::net::api;
 
 #[component]
@@ -8,6 +9,9 @@ pub fn DevPanel() -> Element {
     let mut sim = use_context::<Signal<SimState>>();
     let mut current_user = use_context::<Signal<CurrentUserState>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let mut tutorial = use_context::<Signal<TutorialState>>();
+    let tut_step = tutorial.read().step_index;
+    let tut_total = TUTORIAL_STEPS.len();
     let params = sim.read().params.clone();
     let is_running = sim.read().running;
     let font_scale = ui.read().agent_panel_font_scale;
@@ -60,6 +64,53 @@ pub fn DevPanel() -> Element {
                         s.running = !s.running;
                     },
                     "{btn_text}"
+                }
+            }
+
+            // Tutorial walk-through — replay from step 0 or step manually
+            // through the flow (works without Saturn; advance conditions are
+            // wired but inert until the swarm exists).
+            div {
+                class: "flex items-center justify-between mb-3 pb-3 border-b border-gray-800",
+                div {
+                    class: "flex items-center gap-2",
+                    span { "Tutorial: " }
+                    span { class: "text-cream font-mono", "{tut_step + 1}/{tut_total}" }
+                }
+                div {
+                    class: "flex items-center gap-1",
+                    button {
+                        class: "px-1.5 py-0.5 rounded border border-gray-700 hover:border-gold text-cream",
+                        onclick: move |_| {
+                            let mut t = tutorial.write();
+                            t.launched = true;
+                            t.completed = false;
+                            if t.step_index > 0 {
+                                let i = t.step_index - 1;
+                                t.go_to(i);
+                            }
+                        },
+                        "\u{25c0}"
+                    }
+                    button {
+                        class: "px-1.5 py-0.5 rounded border border-gray-700 hover:border-gold text-cream",
+                        onclick: move |_| {
+                            let mut t = tutorial.write();
+                            t.launched = true;
+                            t.completed = false;
+                            let max = TUTORIAL_STEPS.len().saturating_sub(1);
+                            if t.step_index < max {
+                                let i = t.step_index + 1;
+                                t.go_to(i);
+                            }
+                        },
+                        "\u{25b6}"
+                    }
+                    button {
+                        class: "px-2 py-0.5 rounded text-bg bg-gold hover:bg-amber font-medium",
+                        onclick: move |_| tutorial.write().replay(),
+                        "Replay"
+                    }
                 }
             }
 

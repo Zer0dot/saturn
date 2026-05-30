@@ -10,6 +10,7 @@ mod position;
 mod provider_keys;
 mod state;
 mod tier_models;
+mod tutorial;
 mod user;
 mod workstream;
 
@@ -25,5 +26,6 @@ pub use position::*;
 pub use provider_keys::*;
 pub use state::*;
 pub use tier_models::*;
+pub use tutorial::*;
 pub use user::*;
 pub use workstream::*;

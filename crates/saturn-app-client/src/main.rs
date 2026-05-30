@@ -23,7 +23,7 @@ use models::{
     HistoryStreamState, InboxStreamState, IntegrationsState, LightboxState, ModelsState,
     NodePositions, ParticleState, PendingSendsState, PointerState, Position, PresenceState,
     ProviderKeysState, SimParams, SimState, StreamingState, TierModelsState, ToastKind, ToastState,
-    UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    TutorialState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 
@@ -98,6 +98,7 @@ fn App() -> Element {
     let tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
     let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
+    let _tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
 
@@ -687,6 +688,9 @@ fn App() -> Element {
     let show_login = bootstrap_complete && !logged_in;
     let show_app = bootstrap_complete && logged_in;
 
+    // Dev gallery for the Spotlight primitive — `?spotlight_demo=1`. Read once.
+    let spotlight_demo_on = use_hook(components::shell::demo_enabled);
+
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: MAIN_CSS }
@@ -705,6 +709,8 @@ fn App() -> Element {
                 // OverlayLayer's `absolute inset-0` anchors to the canvas area
                 // (not the viewport), keeping panels off the toolbar/statusbar.
                 div {
+                    // Anchor target for tutorial "watch the swarm" steps.
+                    id: "tutorial-canvas",
                     class: "relative flex-1 min-h-0 flex",
                     Canvas {}
                     OverlayLayer {}
@@ -758,6 +764,12 @@ fn App() -> Element {
         }
         Toasts {}
         Lightbox {}
+        if show_app {
+            components::tutorial::TutorialOverlay {}
+        }
+        if spotlight_demo_on {
+            components::shell::SpotlightDemo {}
+        }
     }
 }
 

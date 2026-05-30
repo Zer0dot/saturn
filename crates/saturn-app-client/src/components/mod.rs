@@ -10,3 +10,4 @@ pub mod login_screen;
 pub mod overlays;
 pub mod shell;
 pub mod sim_loop;
+pub mod tutorial;
