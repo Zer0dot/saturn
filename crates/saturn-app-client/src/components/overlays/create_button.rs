@@ -55,7 +55,7 @@ pub fn CreateButton() -> Element {
             // Anchor target for the onboarding tutorial's "this + is yours" step.
             id: "tutorial-create-button",
             r#type: "button",
-            class: "absolute pointer-events-auto flex items-center justify-center transition-all",
+            class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center transition-all",
             style: "top: 16px; left: {left_px}px; width: {BTN_SIZE_PX}px; height: {BTN_SIZE_PX}px; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
                     border: 1px solid {border_color}; border-radius: 2px; \

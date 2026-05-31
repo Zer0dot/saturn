@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use super::ModalBackdrop;
 use crate::components::tutorial::script::STEPS as TUTORIAL_STEPS;
 use crate::models::{CurrentUserState, SimState, TutorialState, UiState};
 use crate::net::api;
@@ -33,7 +34,15 @@ pub fn DevPanel() -> Element {
     let btn_text = if is_running { "Pause" } else { "Wake" };
 
     rsx! {
-        div {
+        // Transparent full-screen catcher: click-out + Esc dismiss the panel,
+        // matching the other overlays, without dimming the canvas behind it.
+        ModalBackdrop {
+            backdrop_class: "fixed inset-0 z-50".to_string(),
+            on_close: move |_| {
+                let mut ui = ui;
+                ui.write().dev_panel_open = false;
+            },
+            div {
             class: "fixed top-16 right-4 w-72 p-4 text-xs text-gray-300 z-50 shadow-2xl",
             style: "background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(139,168,200,0.16); border-radius: 2px;",
             span { class: "brk tl" }
@@ -333,6 +342,7 @@ pub fn DevPanel() -> Element {
                     "Logout"
                 }
             }
+        }
         }
     }
 }

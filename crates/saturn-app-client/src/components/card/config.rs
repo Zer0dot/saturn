@@ -467,7 +467,15 @@ async fn perform_save(
             }
         }
         Err(e) => {
-            error_msg.set(Some(e));
+            // Saturn 409s a duplicate name (on both create and rename) with
+            // `code: name_collision`. Surface a human line instead of the raw
+            // wire error; everything else falls through verbatim.
+            let msg = if e.contains("name_collision") {
+                "This name already exists — rename that agent or pick a different name.".to_string()
+            } else {
+                e
+            };
+            error_msg.set(Some(msg));
             save_status.set("");
         }
     }

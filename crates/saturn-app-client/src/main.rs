@@ -106,12 +106,6 @@ fn App() -> Element {
     // `bootstrapped` ensures the main bootstrap (SSE + REST hydration) only
     // runs once per session, even if the user logs out and back in.
     let mut bootstrapped = use_signal(|| false);
-    // Set true when the initial `/graph` fetch has been pending for >3 seconds
-    // without populating the graph. Surfaces a "waking up your tenant" banner
-    // during the Fly Machine cold-start window (~8-15s p95 for auto-stopped
-    // Machines). Resets on bootstrap re-init (logout/re-login) and clears the
-    // moment the graph populates or a mock-graph fallback lands.
-    let mut slow_loading = use_signal(|| false);
 
     // Load persisted UI/dev settings from localStorage. Runs once before the
     // save effects below so defaults don't overwrite stored values. New keys
@@ -613,33 +607,6 @@ fn App() -> Element {
         });
     });
 
-    // Cold-start banner: arm 3s after the bootstrap fetch kicks off, if the
-    // graph hasn't populated yet. The fetch itself is in Effect B above; this
-    // is a sibling effect so the timer logic doesn't crowd the bootstrap body.
-    use_effect(move || {
-        if !bootstrapped() {
-            slow_loading.set(false);
-            return;
-        }
-        if !graph.read().nodes.is_empty() {
-            return;
-        }
-        wasm_bindgen_futures::spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(3000).await;
-            if graph.read().nodes.is_empty() {
-                slow_loading.set(true);
-            }
-        });
-    });
-
-    // Clear the cold-start banner once the graph populates (real fetch or
-    // mock_graph fallback) or, defensively, on logout.
-    use_effect(move || {
-        if !graph.read().nodes.is_empty() && slow_loading() {
-            slow_loading.set(false);
-        }
-    });
-
     // Broadcast focus (selected agent) changes to viz-server WS.
     use_effect(move || {
         let agent_id = ui.read().selected_node.clone();
@@ -680,7 +647,6 @@ fn App() -> Element {
     let logged_in = cu.user.is_some();
     let bootstrap_complete = cu.bootstrap_complete;
     drop(cu);
-    let show_cold_start = logged_in && slow_loading();
     // Hide both LoginScreen and the app shell until the initial /me probe
     // resolves. Without this gate, a logged-in user sees "Sign in with
     // Google" for ~50-200ms before the auth check completes and the app
@@ -714,24 +680,6 @@ fn App() -> Element {
                     class: "relative flex-1 min-h-0 flex",
                     Canvas {}
                     OverlayLayer {}
-                    if show_cold_start {
-                        // Cold-start notice. Mounted inside the canvas wrapper so
-                        // it sits over the empty canvas instead of overlapping the
-                        // toolbar. Auto-hides the moment graph nodes arrive.
-                        div {
-                            class: "absolute top-4 left-1/2 -translate-x-1/2 z-40 \
-                                    flex items-center gap-3 \
-                                    px-4 py-2 rounded-md \
-                                    bg-bg/90 backdrop-blur-sm \
-                                    border border-amber/60 \
-                                    text-amber text-xs font-medium \
-                                    shadow-lg pointer-events-none",
-                            span {
-                                class: "inline-block w-2 h-2 rounded-full bg-amber animate-pulse",
-                            }
-                            "Waking up your Saturn tenant — first request after idle takes ~10s"
-                        }
-                    }
                 }
                 // Right sidebar: agent chat panel (toggle with M key)
                 {

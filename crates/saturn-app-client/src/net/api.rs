@@ -716,7 +716,9 @@ pub async fn create_agent(
         post(&format!("{BASE_URL}/agents")),
         Some(&body),
         "create_agent",
-        false,
+        // Verbose so the 409 body's `code: name_collision` reaches the caller
+        // for an inline "name already exists" message (see config.rs).
+        true,
     )
     .await
 }
@@ -743,7 +745,9 @@ pub async fn update_agent(
         put(&format!("{BASE_URL}/agents/{id}")),
         Some(&body),
         "update_agent",
-        false,
+        // Verbose so a rename's 409 `code: name_collision` reaches the caller
+        // for the inline message (same path as create — see config.rs).
+        true,
     )
     .await
 }

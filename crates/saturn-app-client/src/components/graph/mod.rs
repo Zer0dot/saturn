@@ -41,7 +41,12 @@ pub fn GraphLayer() -> Element {
     // them at their final position with the final camera — no seeded-layout
     // flash, no nodes-then-jump. The chart backdrop sits above this in
     // canvas.rs and keeps rendering throughout.
-    if !positions.read().display_ready {
+    //
+    // Exception: while placing a node, fall through and render — on an empty
+    // canvas `display_ready` is never true (no nodes → no fit), so this guard
+    // would otherwise suppress the placement ghost for the very first agent.
+    // With no nodes there's nothing to flash, so the carve-out is safe.
+    if !positions.read().display_ready && ui.read().creating_node.is_none() {
         return rsx! {};
     }
 
