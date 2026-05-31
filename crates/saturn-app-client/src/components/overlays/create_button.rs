@@ -52,6 +52,8 @@ pub fn CreateButton() -> Element {
 
     rsx! {
         button {
+            // Anchor target for the onboarding tutorial's "this + is yours" step.
+            id: "tutorial-create-button",
             r#type: "button",
             class: "absolute pointer-events-auto flex items-center justify-center transition-all",
             style: "top: 16px; left: {left_px}px; width: {BTN_SIZE_PX}px; height: {BTN_SIZE_PX}px; \

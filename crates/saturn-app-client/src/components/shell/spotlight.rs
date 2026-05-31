@@ -45,6 +45,11 @@ pub enum Anchor {
     Below,
     Left,
     Right,
+    /// Card on the target's right, but **top-aligned** to it (hangs downward)
+    /// rather than vertically centered like `Right`. The target lands at the
+    /// card's top-left corner. Use for targets near the top edge, where the
+    /// centered `Right` would push the card off the top of the viewport.
+    RightTop,
 }
 
 /// Viewport corner for a `Corner` spotlight.
@@ -528,6 +533,10 @@ fn card_position_style(g: &Geom, anchor: Anchor, pad: f64) -> String {
                 g.x - gap
             )
         }
+        // Top-aligned right: card's top edge level with the target's top, so a
+        // top-edge target (e.g. the canvas + button) doesn't push the card off
+        // the top of the viewport. No vertical translate.
+        Anchor::RightTop => format!("left:{}px; top:{}px;", g.x + g.w + gap, g.y),
     }
 }
 

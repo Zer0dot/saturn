@@ -30,6 +30,7 @@ enum Variant {
     AnchorAbove,
     AnchorLeft,
     AnchorRight,
+    AnchorRightTop,
     CornerTL,
     CornerTR,
     CornerBL,
@@ -61,6 +62,7 @@ pub fn SpotlightDemo() -> Element {
             DemoButton { label: "Anchor · above", on_click: move |_| variant.set(Variant::AnchorAbove) }
             DemoButton { label: "Anchor · left", on_click: move |_| variant.set(Variant::AnchorLeft) }
             DemoButton { label: "Anchor · right", on_click: move |_| variant.set(Variant::AnchorRight) }
+            DemoButton { label: "Anchor · right-top", on_click: move |_| variant.set(Variant::AnchorRightTop) }
             DemoButton { label: "Corner · TL", on_click: move |_| variant.set(Variant::CornerTL) }
             DemoButton { label: "Corner · TR", on_click: move |_| variant.set(Variant::CornerTR) }
             DemoButton { label: "Corner · BL", on_click: move |_| variant.set(Variant::CornerBL) }
@@ -132,6 +134,7 @@ pub fn SpotlightDemo() -> Element {
             Variant::AnchorAbove => rsx! { AnchorDemo { anchor: Anchor::Above, on_dismiss: close } },
             Variant::AnchorLeft => rsx! { AnchorDemo { anchor: Anchor::Left, on_dismiss: close } },
             Variant::AnchorRight => rsx! { AnchorDemo { anchor: Anchor::Right, on_dismiss: close } },
+            Variant::AnchorRightTop => rsx! { AnchorDemo { anchor: Anchor::RightTop, on_dismiss: close } },
             Variant::CornerTL => rsx! { CornerDemo { corner: Corner::TopLeft, on_dismiss: close } },
             Variant::CornerTR => rsx! { CornerDemo { corner: Corner::TopRight, on_dismiss: close } },
             Variant::CornerBL => rsx! { CornerDemo { corner: Corner::BottomLeft, on_dismiss: close } },
@@ -157,6 +160,7 @@ fn AnchorDemo(anchor: Anchor, on_dismiss: Callback<()>) -> Element {
         Anchor::Below => "below",
         Anchor::Left => "left",
         Anchor::Right => "right",
+        Anchor::RightTop => "right-top",
     };
     rsx! {
         Spotlight {

@@ -41,7 +41,7 @@ Spotlight {
 | Type | Variants | Notes |
 |---|---|---|
 | `SpotlightKind` | `Modal` / `Anchored { target_dom_id, anchor, pad }` | Modal = centered. Anchored = pinned beside a DOM element, with a click-through hole cut around it. |
-| `Anchor` | `Above` / `Below` / `Left` / `Right` | Side of the target the card floats on. |
+| `Anchor` | `Above` / `Below` / `Left` / `Right` / `RightTop` | Side of the target the card floats on. `Left`/`Right` center the card on the target's vertical middle; `RightTop` floats right but top-aligns (card hangs downward, target lands at its top-left) — use for top-edge targets where a centered card would clip off the top of the viewport. |
 | `Backdrop` | `Dim { intensity }` / `None` | `Dim` darkens everything except the hole; `intensity` is the black alpha, expected 0.0–1.0 and clamped to that range at render. `None` floats over the live UI (clicks pass through to it). |
 | `DismissMode` | `XButton` / `EscOnly` / `Required` / `Both` | `Required` = no dismiss; an action must be taken. |
 | `SpotlightAction` | — | Build with `::primary(label, cb)`, `::secondary(...)`, `::ghost(...)`; chain `.disabled(bool)`. `label: &'static str`. |

@@ -17,9 +17,6 @@ pub struct TutorialState {
     pub launched: bool,
     /// Persisted gate. Once true, the tutorial never auto-launches again.
     pub completed: bool,
-    /// The agent the tutorial spawned in step 2. Lets the advance conditions
-    /// tell the orchestrator from its sub-agents. Runtime only.
-    pub orchestrator_id: Option<String>,
 }
 
 /// Only the gate is persisted; step/launch start fresh each session.
@@ -36,7 +33,6 @@ impl TutorialState {
             step_index: 0,
             launched: false,
             completed: p.completed,
-            orchestrator_id: None,
         }
     }
 
@@ -53,7 +49,6 @@ impl TutorialState {
     pub fn launch(&mut self) {
         self.step_index = 0;
         self.launched = true;
-        self.orchestrator_id = None;
     }
 
     /// Advance to the next step.
@@ -73,7 +68,6 @@ impl TutorialState {
         self.completed = false;
         self.step_index = 0;
         self.launched = true;
-        self.orchestrator_id = None;
         self.persist();
     }
 

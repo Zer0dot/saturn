@@ -64,28 +64,35 @@ pub enum Placement {
 pub enum Advance {
     /// Button(s) drive it; nothing automatic.
     Manual(&'static [StepAction]),
-    /// Step 2: the goal-picker renders its own spawn button; advancing also
-    /// fires `POST /agents` (wired Day 3). No Spotlight action row.
+    /// Step 2: the goal-picker renders its own spawn button (and BYOK/model
+    /// gate); committing fires `POST /agents`. No Spotlight action row.
     Spawn,
     /// Auto-advance when `when` fires, or after `fallback_ms` as a backstop so
     /// the step can never stall. `action` is an optional manual button shown
-    /// alongside (e.g. step 5's "That's wild →").
+    /// alongside.
     Auto {
         when: AdvanceWhen,
         fallback_ms: u32,
         action: Option<StepAction>,
     },
+    /// Graduation: completes the tutorial the moment the user arms agent
+    /// creation (clicks the canvas +), handing them straight to the native
+    /// placement flow. `actions` are the alternative exit for users who'd
+    /// rather just finish without trying it.
+    GraduateOnCreate(&'static [StepAction]),
 }
 
 /// Conditions the engine watches to auto-advance. See `advance.rs`.
+///
+/// Deliberately only "the team has assembled" — we do NOT gate steps on the
+/// debate progressing or a verdict landing. Those are unreliable to time, and a
+/// step whose copy asserts a swarm state we can't confirm reads as a lie. Steps
+/// past assembly are manual (the user reads + clicks) and say things that are
+/// true regardless of where the swarm is.
 #[derive(Clone, Copy, PartialEq)]
 pub enum AdvanceWhen {
-    /// Graph has at least N nodes (orchestrator + sub-agents). Wired now.
+    /// Graph has at least N nodes (orchestrator + sub-agents).
     NodesAtLeast(usize),
-    /// A message edge exists between two non-orchestrator nodes. TODO(day3).
-    SubAgentDebate,
-    /// Orchestrator emitted a synthesis after the sub-agents contributed. TODO(day3).
-    OrchestratorVerdict,
 }
 
 pub struct StepAction {
@@ -113,17 +120,21 @@ const fn act(label: &'static str, style: ActionStyle, kind: ActionKind) -> StepA
 // The prefill MUST be one of the chips so the user can always get back to it
 // (clicking that chip restores it; it highlights on open). Otherwise the
 // default is unrecoverable once a chip is clicked.
-const GOAL_COUNCIL: &str = "Spawn three agents — Marcus Aurelius, Naval Ravikant, and a zen monk — to debate what makes a life well-lived. Have them argue, then return the truth they all agree on.";
+const GOAL_PRODUCT: &str = "Spawn three critics — a designer, an engineer, and a marketer — to debate the most beautifully-designed product of the past 5 years. Argue it out, then pick a winner.";
 const GOAL_FOCUS: &str = "Spawn three agents — a stoic, a strategist, and a meditator — to debate what I should focus on today. Return their verdict.";
 const GOAL_STARTUP: &str = "Spawn three agents — a builder, an investor, and a skeptic — to come up with the best AI-era startup idea. Argue it out, return the winning pitch.";
 
 // ── The script ──────────────────────────────────────────────────────────────
-// Placeholder copy is wrapped in ⟨…⟩ — drop real lines in directly.
+// Past assembly (step 3) the flow is manual: we never gate copy on the debate
+// progressing or a verdict landing — those can't be timed, and a step that
+// asserts an unconfirmed swarm state reads as a lie. The swarm narrates itself
+// (moving particles, talking nodes); the tutorial spends the wait teaching the
+// one affordance friends found unintuitive — the canvas + button.
 pub const STEPS: &[Step] = &[
     // 1 ── Hook ──────────────────────────────────────────────────────────────
     Step {
         body: Body::Text(
-            "⟨HOOK — TBD⟩\n\nSaturn agents work together. They evolve together.\n\nLet's make some. 30 seconds.",
+            "Saturn agents don't work alone. They spawn collaborators when they need them, debate amongst themselves, and only tap you when they need you.\n\nThey work together. They evolve together.\n\nLet's make some — 30 seconds.",
         ),
         placement: Placement::Center,
         backdrop: Backdrop::Dim { intensity: 0.7 },
@@ -133,11 +144,11 @@ pub const STEPS: &[Step] = &[
             act("Show me \u{2192}", ActionStyle::Primary, ActionKind::Next),
         ]),
     },
-    // 2 ── Pick a goal ─────────────────────────────────────────────────────────
+    // 2 ── Pick a goal (+ BYOK/model gate) ───────────────────────────────────────
     Step {
         body: Body::GoalPicker {
-            prompt: GOAL_COUNCIL,
-            chips: &[GOAL_COUNCIL, GOAL_FOCUS, GOAL_STARTUP],
+            prompt: GOAL_PRODUCT,
+            chips: &[GOAL_PRODUCT, GOAL_FOCUS, GOAL_STARTUP],
         },
         placement: Placement::Center,
         backdrop: Backdrop::Dim { intensity: 0.85 },
@@ -145,8 +156,11 @@ pub const STEPS: &[Step] = &[
         advance: Advance::Spawn,
     },
     // 3 ── Watch the team assemble ──────────────────────────────────────────────
+    // The only auto-advance left: fires once the collaborators are on the canvas.
     Step {
-        body: Body::Text("⟨'Your agent is spawning collaborators. Watch the topology.'⟩"),
+        body: Body::Text(
+            "Your agent is building a team to handle this — spinning up collaborators of its own.\n\nWatch them appear and start talking.",
+        ),
         placement: Placement::Corner { corner: Corner::BottomRight },
         backdrop: Backdrop::None,
         dismiss: DismissMode::EscOnly,
@@ -156,40 +170,39 @@ pub const STEPS: &[Step] = &[
             action: None,
         },
     },
-    // 4 ── They're debating ─────────────────────────────────────────────────────
-    Step {
-        body: Body::Text("⟨'Each agent is making a case. They'll debate and converge.'⟩"),
-        placement: Placement::Corner { corner: Corner::BottomRight },
-        backdrop: Backdrop::None,
-        dismiss: DismissMode::EscOnly,
-        advance: Advance::Auto {
-            when: AdvanceWhen::SubAgentDebate,
-            fallback_ms: 25_000,
-            action: None,
-        },
-    },
-    // 5 ── The verdict ──────────────────────────────────────────────────────────
-    // Anchored to the orchestrator's chat panel — auto-opened on spawn; the
-    // `tutorial-agent-panel` id lives on the AgentPanel root.
-    Step {
-        body: Body::Text("⟨'Here's what they agreed on.'⟩"),
-        placement: Placement::Anchored {
-            target: "tutorial-agent-panel",
-            anchor: Anchor::Left,
-            pad: 6.0,
-        },
-        backdrop: Backdrop::Dim { intensity: 0.6 },
-        dismiss: DismissMode::EscOnly,
-        advance: Advance::Auto {
-            when: AdvanceWhen::OrchestratorVerdict,
-            fallback_ms: 45_000,
-            action: Some(act("That's wild \u{2192}", ActionStyle::Primary, ActionKind::Next)),
-        },
-    },
-    // 6 ── Outro ────────────────────────────────────────────────────────────────
+    // 4 ── Your turn: the + (graduation) ──────────────────────────────────────────
+    // Hands-on finale. Point at the canvas +
+    // and invite the click. Clicking it arms creation → `GraduateOnCreate`
+    // completes the tutorial and hands the user to the native placement flow
+    // (canvas tooltip + a one-time naming toast) — graduating users skip the
+    // outro, which is correct: they're creating, not the moment to ask feedback.
+    // `[Not now →]` advances to the outro for users who'd rather just finish.
     Step {
         body: Body::Text(
-            "⟨OUTRO — TBD⟩\n\nYour council is yours. Ask it for anything else — it can spawn more agents, set up schedules, and connect to Telegram, Slack, or your tools.\n\nShortcuts: D · N · M · F · Esc",
+            "Your turn — this + is yours.\n\nClick it to drop an agent of your own on the canvas, anytime.",
+        ),
+        placement: Placement::Anchored {
+            target: "tutorial-create-button",
+            // RightTop, not Right: the + sits at the top-left of the screen, so a
+            // vertically-centered card would clip under the top bar. Top-aligned
+            // puts the + at the card's top-left and hangs the card downward.
+            anchor: Anchor::RightTop,
+            pad: 12.0,
+        },
+        backdrop: Backdrop::Dim { intensity: 0.45 },
+        dismiss: DismissMode::EscOnly,
+        advance: Advance::GraduateOnCreate(&[act(
+            "Not now \u{2192}",
+            ActionStyle::Primary,
+            ActionKind::Next,
+        )]),
+    },
+    // 5 ── Outro ──────────────────────────────────────────────────────────────────
+    // The true end — so the feedback CTA lands after the user has been through
+    // the whole thing, never before the hands-on +.
+    Step {
+        body: Body::Text(
+            "That's the idea — you ask, they assemble. Their verdict lands in the chat when they're done.\n\nYour council can do far more than debate: ask it to spawn more agents, set up schedules, or connect to Telegram, Slack, and your tools.\n\nShortcuts: D · N · M · F · Esc",
         ),
         placement: Placement::Center,
         backdrop: Backdrop::Dim { intensity: 0.7 },

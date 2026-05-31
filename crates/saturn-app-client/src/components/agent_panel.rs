@@ -267,8 +267,6 @@ pub fn AgentPanel(agent_id: String) -> Element {
             // and aren't clipped by the body's `overflow: hidden`. Left
             // stays flush so the hot-gold seam reads as a continuous edge
             // against the canvas.
-            // Anchor target for the tutorial's "verdict" step (step 5).
-            id: "tutorial-agent-panel",
             class: "relative flex-shrink-0 flex flex-row {resize_class}",
             style: "width: {w}px; margin: 1px 1px 1px 0; background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
 

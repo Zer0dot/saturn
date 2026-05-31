@@ -18,8 +18,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::shell::spotlight::{Spotlight, SpotlightAction, SpotlightKind};
-use crate::models::{CurrentUserState, GraphState, ToastState, TutorialState, UiState};
-use goal_picker::GoalPicker;
+use crate::models::{CurrentUserState, GraphState, ToastKind, ToastState, TutorialState, UiState};
+use goal_picker::{GoalPicker, SpawnRequest};
 use script::{ActionKind, Advance, Body, Placement, StepAction, STEPS};
 
 #[component]
@@ -50,13 +50,9 @@ pub fn TutorialOverlay() -> Element {
     // Condition watch — re-runs when the graph changes; advances an `Auto` step
     // the moment its condition is met. Reads the step's `when` fresh each time.
     use_effect(move || {
-        let (active, idx, oid) = {
+        let (active, idx) = {
             let t = tutorial.read();
-            (
-                t.launched && !t.completed,
-                t.step_index,
-                t.orchestrator_id.clone(),
-            )
+            (t.launched && !t.completed, t.step_index)
         };
         if !active {
             return;
@@ -66,9 +62,36 @@ pub fn TutorialOverlay() -> Element {
             _ => None,
         };
         if let Some(when) = when {
-            if advance::is_satisfied(when, &graph.read(), oid.as_deref()) {
+            if advance::is_satisfied(when, &graph.read()) {
                 tutorial.write().next();
             }
+        }
+    });
+
+    // Graduation watch — on a `GraduateOnCreate` step, the moment the user arms
+    // agent creation (clicks the canvas +, flipping `creating_node` to Some) we
+    // finish the tutorial and hand them to the native placement flow, with a
+    // one-time toast for the part the canvas tooltip doesn't cover (name +
+    // Enter). Reliable user-action trigger, not a swarm-timing guess.
+    use_effect(move || {
+        let (active, idx) = {
+            let t = tutorial.read();
+            (t.launched && !t.completed, t.step_index)
+        };
+        if !active {
+            return;
+        }
+        let graduates = matches!(
+            STEPS.get(idx).map(|s| &s.advance),
+            Some(Advance::GraduateOnCreate(_))
+        );
+        if graduates && ui.read().creating_node.is_some() {
+            let mut toasts = toasts;
+            toasts.write().push(
+                ToastKind::Info,
+                "Drop it anywhere, then name it and hit Enter to spawn.".to_string(),
+            );
+            tutorial.write().complete();
         }
     });
 
@@ -161,7 +184,9 @@ pub fn TutorialOverlay() -> Element {
     let on_dismiss = Callback::new(move |_| tutorial.write().complete());
 
     let actions: Vec<SpotlightAction> = match &step.advance {
-        Advance::Manual(acts) => acts.iter().map(|a| make_action(a, tutorial)).collect(),
+        Advance::Manual(acts) | Advance::GraduateOnCreate(acts) => {
+            acts.iter().map(|a| make_action(a, tutorial)).collect()
+        }
         Advance::Auto {
             action: Some(a), ..
         } => vec![make_action(a, tutorial)],
@@ -175,24 +200,50 @@ pub fn TutorialOverlay() -> Element {
         Body::GoalPicker { prompt, chips } => {
             let prefill = prompt.to_string();
             let chip_vec: Vec<String> = chips.iter().map(|c| c.to_string()).collect();
-            // Real spawn: create the orchestrator with the debate directive,
-            // deliver the (possibly-edited) prompt, then advance — selecting the
-            // node + opening its panel so step 5 has something to anchor to.
-            let on_spawn = Callback::new(move |prompt_text: String| {
+            // Real spawn: optionally pin the picked model across all tiers, create
+            // the orchestrator with the debate directive, deliver the
+            // (possibly-edited) prompt, then advance — selecting the node +
+            // opening its panel so step 5 has something to anchor to.
+            //
+            // `model` is Some(alias) when the gate just had the user pick one;
+            // None when a key already existed and we keep the default tier.
+            let on_spawn = Callback::new(move |req: SpawnRequest| {
+                let SpawnRequest {
+                    prompt: prompt_text,
+                    model,
+                } = req;
                 let mut spawning = spawning;
                 if spawning() {
                     return;
                 }
                 spawning.set(true);
+                // Titles are globally unique among active agents, so a replay
+                // (old orchestrator still alive) can't reuse "Tutorial
+                // orchestrator". Pick the first free variant from the live graph.
+                let title = unique_orchestrator_title(&graph.read());
                 wasm_bindgen_futures::spawn_local(async move {
                     let mut tutorial = tutorial;
                     let mut ui = ui;
                     let mut toasts = toasts;
                     let mut spawning = spawning;
+                    // Pin every tier to the picked model FIRST, so by the time
+                    // the orchestrator runs its turn and `spawn_agent`s the
+                    // sub-agents (each at the default tier), they all resolve to
+                    // a model backed by the key the user just entered. Best-effort
+                    // — a hiccup here shouldn't block the spawn (the orchestrator
+                    // still gets `model` directly below).
+                    if let Some(ref m) = model {
+                        let m = m.as_str();
+                        if let Err(e) =
+                            crate::net::api::set_tier_models(Some(m), Some(m), Some(m)).await
+                        {
+                            crate::helpers::errors::report_api_error(&mut toasts, "Set model", e);
+                        }
+                    }
                     match crate::net::api::create_agent(
-                        "Tutorial orchestrator",
+                        &title,
                         Some(script::ORCHESTRATOR_SYSTEM_PROMPT),
-                        None,
+                        model.as_deref(),
                     )
                     .await
                     {
@@ -212,11 +263,7 @@ pub fn TutorialOverlay() -> Element {
                             .await
                             {
                                 Ok(()) => {
-                                    {
-                                        let mut t = tutorial.write();
-                                        t.orchestrator_id = Some(oid.clone());
-                                        t.next();
-                                    }
+                                    tutorial.write().next();
                                     let mut u = ui.write();
                                     u.selected_node = Some(oid);
                                     u.agent_panel_open = true;
@@ -235,8 +282,9 @@ pub fn TutorialOverlay() -> Element {
                     let _ = spawning.try_write().map(|mut s| *s = false);
                 });
             });
+            let on_skip = Callback::new(move |_| tutorial.write().complete());
             rsx! {
-                GoalPicker { prompt: prefill, chips: chip_vec, on_spawn }
+                GoalPicker { prompt: prefill, chips: chip_vec, on_spawn, on_skip }
             }
         }
     };
@@ -250,6 +298,25 @@ pub fn TutorialOverlay() -> Element {
             actions,
             {body}
         }
+    }
+}
+
+/// First "Tutorial orchestrator[ N]" title not currently held by an active
+/// node. Terminated agents free their title (the uniqueness index is on active
+/// agents), so they're correctly ignored — the graph only carries active nodes.
+fn unique_orchestrator_title(graph: &GraphState) -> String {
+    let base = "Tutorial orchestrator";
+    let taken = |t: &str| graph.nodes.values().any(|n| n.title == t);
+    if !taken(base) {
+        return base.to_string();
+    }
+    let mut i = 2;
+    loop {
+        let candidate = format!("{base} {i}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        i += 1;
     }
 }
 
