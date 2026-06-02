@@ -1,6 +1,7 @@
 mod dev_panel;
 pub mod inputs;
 mod modal_backdrop;
+pub mod question_answer;
 pub mod questions_panel;
 pub mod settings_modal;
 pub mod spotlight;

@@ -880,6 +880,12 @@
       border-color: color-mix(in oklab, var(--color-amber-800) 40%, transparent);
     }
   }
+  .border-amber\/40 {
+    border-color: color-mix(in srgb, #e89a3c 40%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      border-color: color-mix(in oklab, var(--color-amber) 40%, transparent);
+    }
+  }
   .border-amber\/60 {
     border-color: color-mix(in srgb, #e89a3c 60%, transparent);
     @supports (color: color-mix(in lab, red, red)) {
@@ -909,6 +915,12 @@
   }
   .border-gold {
     border-color: var(--color-gold);
+  }
+  .border-gold\/40 {
+    border-color: color-mix(in srgb, #d4a857 40%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      border-color: color-mix(in oklab, var(--color-gold) 40%, transparent);
+    }
   }
   .border-gold\/50 {
     border-color: color-mix(in srgb, #d4a857 50%, transparent);
@@ -1791,6 +1803,16 @@
       }
     }
   }
+  .hover\:border-amber\/60 {
+    &:hover {
+      @media (hover: hover) {
+        border-color: color-mix(in srgb, #e89a3c 60%, transparent);
+        @supports (color: color-mix(in lab, red, red)) {
+          border-color: color-mix(in oklab, var(--color-amber) 60%, transparent);
+        }
+      }
+    }
+  }
   .hover\:border-gold {
     &:hover {
       @media (hover: hover) {
@@ -1890,12 +1912,32 @@
       }
     }
   }
+  .hover\:bg-amber\/10 {
+    &:hover {
+      @media (hover: hover) {
+        background-color: color-mix(in srgb, #e89a3c 10%, transparent);
+        @supports (color: color-mix(in lab, red, red)) {
+          background-color: color-mix(in oklab, var(--color-amber) 10%, transparent);
+        }
+      }
+    }
+  }
   .hover\:bg-amber\/20 {
     &:hover {
       @media (hover: hover) {
         background-color: color-mix(in srgb, #e89a3c 20%, transparent);
         @supports (color: color-mix(in lab, red, red)) {
           background-color: color-mix(in oklab, var(--color-amber) 20%, transparent);
+        }
+      }
+    }
+  }
+  .hover\:bg-amber\/25 {
+    &:hover {
+      @media (hover: hover) {
+        background-color: color-mix(in srgb, #e89a3c 25%, transparent);
+        @supports (color: color-mix(in lab, red, red)) {
+          background-color: color-mix(in oklab, var(--color-amber) 25%, transparent);
         }
       }
     }
@@ -2199,6 +2241,18 @@
   .disabled\:opacity-60 {
     &:disabled {
       opacity: 60%;
+    }
+  }
+  .disabled\:hover\:bg-amber\/15 {
+    &:disabled {
+      &:hover {
+        @media (hover: hover) {
+          background-color: color-mix(in srgb, #e89a3c 15%, transparent);
+          @supports (color: color-mix(in lab, red, red)) {
+            background-color: color-mix(in oklab, var(--color-amber) 15%, transparent);
+          }
+        }
+      }
     }
   }
   .disabled\:hover\:bg-transparent {

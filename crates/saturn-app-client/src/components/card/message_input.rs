@@ -6,9 +6,16 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use crate::components::shell::question_answer::{
+    can_answer_question, is_credential_purpose, submit_user_answer, QuestionAnswerControls,
+};
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::format_file_size;
-use crate::models::{AgentStatus, GraphState, PendingSendsState, ToastKind, ToastState, UiState};
+use crate::helpers::markdown::render_markdown;
+use crate::models::{
+    AgentStatus, AskUserState, CurrentUserState, GraphState, PendingQuestion, PendingSendsState,
+    ToastKind, ToastState, UiState,
+};
 use crate::net::{api, ws};
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
@@ -46,6 +53,22 @@ fn is_image_mime(mime: &str) -> bool {
 /// persists it and re-enables the composer.
 fn composer_enabled(agent_id: &str) -> bool {
     !agent_id.starts_with("local-")
+}
+
+/// Index of the oldest pending question not yet deferred — the one the takeover
+/// surfaces (one at a time, oldest first). `None` when every question is
+/// deferred or the list is empty.
+fn active_question_index(pending: &[PendingQuestion], deferred: &HashSet<String>) -> Option<usize> {
+    pending
+        .iter()
+        .position(|q| !deferred.contains(&q.callback_id))
+}
+
+/// The composer morphs into the question UI only with an active question AND
+/// either an empty chat box (auto) or an explicit reopen via the pending banner
+/// (`force_open`) — so a typed draft is never hidden without a deliberate click.
+fn should_take_over(has_active: bool, composer_empty: bool, force_open: bool) -> bool {
+    has_active && (composer_empty || force_open)
 }
 
 fn revoke_all_object_urls(files: &[PendingFile]) {
@@ -326,6 +349,12 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut manual_height = use_signal(|| None::<f64>);
     let mut resizing = use_signal(|| false);
     let mut resize_start = use_signal(|| (0.0_f64, 0.0_f64)); // (mouse_y, height)
+    // Question-takeover state. `force_open` lets the pending-question banner
+    // re-expand the takeover even over a typed draft (the draft is preserved
+    // and restored on defer); `sending_answer` is shared by the takeover's
+    // answer controls, dismiss, and answer-later to block double-submit.
+    let mut force_open = use_signal(|| false);
+    let mut sending_answer = use_signal(|| false);
     if *aid.read() != agent_id {
         aid.set(agent_id.clone());
         input_text.set(String::new());
@@ -334,6 +363,8 @@ pub fn MessageInput(agent_id: String) -> Element {
         pending_files.set(Vec::new());
         next_file_id.set(0);
         manual_height.set(None);
+        force_open.set(false);
+        sending_answer.set(false);
     }
 
     // --- Event listeners (paste + drag-drop) ---
@@ -510,6 +541,8 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let mut ask_user = use_context::<Signal<AskUserState>>();
+    let current_user = use_context::<Signal<CurrentUserState>>();
 
     // Focus the composer after a draft is named: the header editor sets
     // `focus_composer` to the new id once the agent is persisted. Subscribe (not
@@ -616,11 +649,166 @@ pub fn MessageInput(agent_id: String) -> Element {
         };
     }
 
+    // --- Question takeover ---
+    // When the open agent has a pending question for this user, the composer
+    // morphs into the answer UI (options + masked-or-plain field + Send) so the
+    // answer happens in-context and a credential is never typed into normal
+    // chat. Auto-takeover only over an empty composer; a typed draft yields to a
+    // compact banner instead (the draft survives in `input_text`). One question
+    // at a time, oldest first; "answer later" defers stickily via `deferred`.
+    let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
+    let (pending_for_agent, active_idx) = {
+        let st = ask_user.read();
+        let pending: Vec<PendingQuestion> = st
+            .pending
+            .iter()
+            .filter(|q| {
+                q.agent_id == agent_id && can_answer_question(&q.target_user, my_id.as_deref())
+            })
+            .cloned()
+            .collect();
+        let idx = active_question_index(&pending, &st.deferred);
+        (pending, idx)
+    };
+    // Drop a stale force-open once the agent has nothing answerable left (all
+    // resolved or deferred), so the next question still honors the
+    // empty-composer gate instead of barging over a fresh draft. Guarded to
+    // write only when actually set, so it converges (no render loop).
+    if force_open() && active_idx.is_none() {
+        force_open.set(false);
+    }
+    let composer_empty = input_text.read().trim().is_empty();
+    if should_take_over(active_idx.is_some(), composer_empty, force_open()) {
+        let idx = active_idx.expect("should_take_over implies an active question");
+        let q = &pending_for_agent[idx];
+        let n = pending_for_agent.len();
+        let pos = idx + 1;
+        let is_cred = is_credential_purpose(&q.purpose);
+        let q_agent = q.agent_id.clone();
+        let q_cb = q.callback_id.clone();
+        let q_question = q.question.clone();
+        let q_options = q.options.clone();
+        let dismiss_agent = q_agent.clone();
+        let dismiss_cb = q_cb.clone();
+        let defer_cb = q_cb.clone();
+        let minimize_cb = q_cb.clone();
+        return rsx! {
+            div {
+                class: "p-2 border-t border-gold/40",
+                style: "background-color: rgba(232,154,60,0.06);",
+                div {
+                    class: "flex items-center gap-2 mb-2",
+                    span { class: "text-amber text-xs", "?" }
+                    // Click the title to minimize — same as ANSWER LATER (defer
+                    // the question to the pending banner, keep it answerable).
+                    span {
+                        class: "font-mono text-[10px] text-amber font-bold cursor-pointer hover:text-gold transition-colors",
+                        style: "letter-spacing: 0.16em;",
+                        title: "Minimize — answer later",
+                        onclick: move |_| {
+                            ask_user.write().deferred.insert(minimize_cb.clone());
+                            force_open.set(false);
+                        },
+                        if is_cred { "AGENT NEEDS A CREDENTIAL" } else { "AGENT IS ASKING" }
+                    }
+                    if is_cred {
+                        span {
+                            class: "text-amber text-xs",
+                            title: "Credential ask — input is masked",
+                            "\u{1F512}"
+                        }
+                    }
+                    if n > 1 {
+                        span {
+                            class: "font-mono text-[10px] text-mute",
+                            style: "letter-spacing: 0.12em;",
+                            "{pos} OF {n}"
+                        }
+                    }
+                    button {
+                        class: "ml-auto text-mute hover:text-cream text-sm leading-none px-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                        title: "Dismiss (sends \"User declined to answer.\")",
+                        disabled: sending_answer(),
+                        onclick: move |_| submit_user_answer(
+                            ask_user,
+                            pending_sends,
+                            toasts,
+                            sending_answer,
+                            dismiss_agent.clone(),
+                            dismiss_cb.clone(),
+                            is_cred,
+                            "User declined to answer.".into(),
+                        ),
+                        "\u{00D7}"
+                    }
+                }
+                div {
+                    class: "text-gray-200 text-xs mb-2 break-words",
+                    {render_markdown(&q_question)}
+                }
+                QuestionAnswerControls {
+                    agent_id: q_agent,
+                    callback_id: q_cb,
+                    options: q_options,
+                    is_credential: is_cred,
+                    sending: sending_answer,
+                }
+                button {
+                    class: "mt-2 font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute cursor-pointer hover:text-cream hover:border-mute/60 transition-colors",
+                    style: "letter-spacing: 0.18em; border-radius: 2px;",
+                    title: "Keep this question pending and use the normal chat box",
+                    onclick: move |_| {
+                        ask_user.write().deferred.insert(defer_cb.clone());
+                        force_open.set(false);
+                    },
+                    "ANSWER LATER"
+                }
+            }
+        };
+    }
+    // Not taking over but questions remain (deferred, or yielding to a draft):
+    // a compact banner above the composer re-opens the takeover on click.
+    let pending_count = pending_for_agent.len();
+    let banner_cbs: Vec<String> = pending_for_agent
+        .iter()
+        .map(|q| q.callback_id.clone())
+        .collect();
+
     let container_id = format!("message-input-{}", aid.read());
     let file_picker_id = format!("file-picker-{}", aid.read());
     let textarea_id = format!("textarea-{}", aid.read());
 
     rsx! {
+        if pending_count > 0 {
+            div {
+                class: "px-2 pt-2",
+                button {
+                    class: "w-full flex items-center gap-2 px-3 py-1.5 border border-amber/40 cursor-pointer transition-colors hover:bg-amber/10",
+                    style: "border-radius: 2px; background-color: rgba(232,154,60,0.06);",
+                    title: "Answer the agent's pending question",
+                    onclick: move |_| {
+                        // Un-defer this agent's questions + force the takeover
+                        // open even over a draft (preserved, restored on defer).
+                        let mut st = ask_user.write();
+                        for cb in banner_cbs.iter() {
+                            st.deferred.remove(cb);
+                        }
+                        drop(st);
+                        force_open.set(true);
+                    },
+                    span { class: "text-amber text-xs", "?" }
+                    span {
+                        class: "font-mono text-[10px] text-amber font-bold",
+                        style: "letter-spacing: 0.16em;",
+                        if pending_count == 1 {
+                            "1 PENDING — ANSWER"
+                        } else {
+                            "{pending_count} PENDING — ANSWER"
+                        }
+                    }
+                }
+            }
+        }
         div {
             id: "{container_id}",
             class: "p-2 border-t border-gray-700 transition-colors",
@@ -889,5 +1077,43 @@ mod tests {
     #[test]
     fn composer_enabled_for_persisted_agent() {
         assert!(composer_enabled("3f9a1c2e-uuid"));
+    }
+
+    fn q(cb: &str) -> PendingQuestion {
+        PendingQuestion {
+            agent_id: "a".into(),
+            agent_title: "A".into(),
+            callback_id: cb.into(),
+            question: "?".into(),
+            options: vec![],
+            target_user: None,
+            purpose: None,
+            created_at: 0.0,
+        }
+    }
+
+    #[test]
+    fn active_index_picks_oldest_non_deferred() {
+        let pending = vec![q("c1"), q("c2"), q("c3")];
+        let mut deferred = HashSet::new();
+        assert_eq!(active_question_index(&pending, &deferred), Some(0));
+        deferred.insert("c1".to_string());
+        assert_eq!(active_question_index(&pending, &deferred), Some(1));
+        deferred.insert("c2".to_string());
+        deferred.insert("c3".to_string());
+        assert_eq!(active_question_index(&pending, &deferred), None);
+    }
+
+    #[test]
+    fn active_index_none_when_empty() {
+        assert_eq!(active_question_index(&[], &HashSet::new()), None);
+    }
+
+    #[test]
+    fn take_over_only_with_active_and_empty_or_forced() {
+        assert!(should_take_over(true, true, false)); // active + empty box
+        assert!(should_take_over(true, false, true)); // active + forced over a draft
+        assert!(!should_take_over(true, false, false)); // active but draft present, not forced
+        assert!(!should_take_over(false, true, true)); // no active question
     }
 }

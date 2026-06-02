@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -498,6 +498,11 @@ pub struct PendingQuestion {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskUserState {
     pub pending: Vec<PendingQuestion>,
+    /// Callback ids the user pushed to "answer later" in the in-chat takeover.
+    /// Session-scoped (no server concept): a deferred question stays out of the
+    /// auto-takeover until a new question arrives or the user reopens it via the
+    /// pending banner. Cleared when the question resolves or fails.
+    pub deferred: HashSet<String>,
 }
 
 /// Optimistic send feedback — messages the user has sent but SSE hasn't echoed yet.
