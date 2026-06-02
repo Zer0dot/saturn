@@ -43,12 +43,20 @@ pub struct PointerState {
     pub last_mouse_y: f64,
 }
 
-/// Per-agent persistent UI state for the docked agent panel. Today this
-/// only carries the active tab — the floating-card era's pinned/position/
-/// size/z_index fields were retired with the canvas-card UI itself.
+/// Per-agent persistent UI state for the docked agent panel. Carries the
+/// active tab and a transient "just saved" marker used to flash the config
+/// Save button on a local draft's first save — the marker survives the
+/// local-N → UUID card migration that unmounts and re-seeds ConfigView, so
+/// the reused panel can still show "Saved!" once.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CardState {
     pub tab: Option<String>,
+    /// Set true when `perform_save` re-keys a local draft to its server UUID,
+    /// keyed by the new UUID. The re-seeded ConfigView consumes it once to
+    /// show "Saved!", then clears it so re-opening the agent later doesn't
+    /// re-flash. `bool` (not a timestamp) because the auto-clear timer owns
+    /// the revert, not a wall-clock comparison.
+    pub just_saved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +88,16 @@ pub struct UiState {
     // Right sidebar panel
     pub agent_panel_open: bool,
     pub agent_panel_width: Option<f64>,
+    /// Agent id whose card-header name editor should open in edit mode +
+    /// focus on the next render. Set when a draft is placed (canvas drop) so
+    /// it lands on Chat with the cursor in the name; `CardHeader` consumes it
+    /// once and clears it. User-placed agents only — SSE spawns don't focus.
+    pub focus_name_edit: Option<String>,
+    /// Agent id whose chat composer should grab focus on the next render. Set
+    /// when a draft is named + saved (header editor → Enter) so the just-enabled
+    /// composer is focused and the user can type immediately; `MessageInput`
+    /// consumes it once and clears it.
+    pub focus_composer: Option<String>,
     /// Zoom factor applied to the right agent panel (chat/config/inbox).
     /// 1.0 = default, 0.7..=1.6 is the dev-panel slider range.
     pub agent_panel_font_scale: f64,
@@ -157,6 +175,8 @@ impl Default for UiState {
             agent_launcher_open: false,
             agent_panel_open: true,
             agent_panel_width: None,
+            focus_name_edit: None,
+            focus_composer: None,
             agent_panel_font_scale: 1.0,
             scroll_target: None,
             drag_snapshot: None,

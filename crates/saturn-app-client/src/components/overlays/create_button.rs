@@ -55,8 +55,8 @@ pub fn CreateButton() -> Element {
             // Anchor target for the onboarding tutorial's "this + is yours" step.
             id: "tutorial-create-button",
             r#type: "button",
-            class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center transition-all",
-            style: "top: 16px; left: {left_px}px; width: {BTN_SIZE_PX}px; height: {BTN_SIZE_PX}px; \
+            class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center gap-1.5 px-2.5 transition-all",
+            style: "top: 16px; left: {left_px}px; height: {BTN_SIZE_PX}px; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
                     border: 1px solid {border_color}; border-radius: 2px; \
                     color: {text_color}; transition-property: left, color, border-color; \
@@ -104,6 +104,14 @@ pub fn CreateButton() -> Element {
                 class: "text-[18px] leading-none",
                 style: "font-weight: 300;",
                 "+"
+            }
+            // Mono-caps label in the topbar voice so users read the button as an
+            // action, not a bare icon. Inherits the button's color (cream idle,
+            // gold armed) — no per-state text swap.
+            span {
+                class: "font-mono text-[12px] font-bold leading-none",
+                style: "letter-spacing: 0.18em;",
+                "CREATE"
             }
         }
     }

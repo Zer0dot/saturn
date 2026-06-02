@@ -2,12 +2,25 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use wasm_bindgen::JsCast;
 
 use crate::models::{GraphState, ModelsState, TierModelsState, ToastState, UiState};
 use crate::net::api;
 
 const DEBOUNCE_MS: u32 = 1000;
+/// How long the first-save "Saved!" flash stays up before reverting to "Save".
+const JUST_SAVED_FLASH_MS: u32 = 2000;
+
+/// Decide the initial `save_status` for a (re-)seeded ConfigView. Returns
+/// `"Saved"` when this agent carries a fresh `just_saved` marker (the local-N →
+/// UUID re-key path), so the reused panel flashes "Saved!" on first spawn;
+/// otherwise `""`. Pure so it can be unit-tested without a Dioxus runtime.
+fn initial_save_status(agent_id: &str, just_saved: bool) -> &'static str {
+    if just_saved && !agent_id.starts_with("local-") {
+        "Saved"
+    } else {
+        ""
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum SaveMode {
@@ -18,7 +31,7 @@ enum SaveMode {
 #[component]
 pub fn ConfigView(agent_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
-    let ui = use_context::<Signal<UiState>>();
+    let mut ui = use_context::<Signal<UiState>>();
     let models_registry = use_context::<Signal<ModelsState>>();
     let tier_models = use_context::<Signal<TierModelsState>>();
 
@@ -32,7 +45,9 @@ pub fn ConfigView(agent_id: String) -> Element {
     let mut prompt_loaded = use_signal(|| false);
     let mut current_config_agent = use_signal(String::new);
     let mut confirming_delete = use_signal(|| false);
-    let mut focus_requested = use_signal(|| false);
+    // One-shot guard so the first-save "Saved!" flash is seeded once per
+    // matching agent id, not re-seeded on every render of the reused panel.
+    let mut did_seed = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
 
     // Mounted flag: checked after every `.await` before touching any
@@ -49,17 +64,47 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let is_local = agent_id.starts_with("local-");
 
-    // Reset state on agent switch (component reuse)
+    // Reset state on agent switch (component reuse). Saving a local draft
+    // re-keys the card local-N → UUID, which changes this component's prop and
+    // routes through here; if that re-key stashed a `just_saved` marker on the
+    // new UUID's card, seed the Save button to "Saved" so the first-spawn save
+    // flashes "Saved!" like every subsequent save does.
     if *current_config_agent.read() != agent_id {
         current_config_agent.set(agent_id.clone());
         prompt_loaded.set(false);
         save_request.set((SaveMode::Debounced, 0));
-        save_status.set("");
         error_msg.set(None);
         confirming_delete.set(false);
-        // Request focus on the name input for freshly-dropped local agents
-        // (they start with an empty title).
-        focus_requested.set(is_local);
+        did_seed.set(false);
+
+        let marked = ui.read().cards.get(&agent_id).is_some_and(|c| c.just_saved);
+        save_status.set(initial_save_status(&agent_id, marked));
+    }
+
+    // One-shot consume of the just-saved marker: clear it so re-opening the
+    // agent later doesn't re-flash, and arm a timer to revert "Saved!" → "Save".
+    if !did_seed() && save_status() == "Saved" {
+        did_seed.set(true);
+        if let Ok(mut ui_w) = ui.try_write() {
+            if let Some(card) = ui_w.cards.get_mut(&agent_id) {
+                card.just_saved = false;
+            }
+        }
+        let mounted = mounted.clone();
+        let mut save_status = save_status;
+        wasm_bindgen_futures::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(JUST_SAVED_FLASH_MS).await;
+            if !mounted.get() {
+                return;
+            }
+            // Don't clobber a fresh "Saving..."/error the user kicked off
+            // during the flash; only revert if we're still showing "Saved".
+            if let Ok(mut s) = save_status.try_write() {
+                if *s == "Saved" {
+                    *s = "";
+                }
+            }
+        });
     }
 
     // Lazy-fetch system_prompt for server-backed agents
@@ -83,29 +128,6 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
         });
-    });
-
-    // Auto-focus the name input when a freshly-dropped local agent is opened.
-    // Uses a rAF to defer until after layout so the element is in the DOM.
-    let focus_id = agent_id.clone();
-    use_effect(move || {
-        if !focus_requested() {
-            return;
-        }
-        focus_requested.set(false);
-        let input_id = format!("config-name-{focus_id}");
-        let cb = wasm_bindgen::closure::Closure::once(move || {
-            let window = web_sys::window().unwrap();
-            let document = window.document().unwrap();
-            if let Some(el) = document.get_element_by_id(&input_id) {
-                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
-                    let _ = input.focus();
-                }
-            }
-        });
-        let window = web_sys::window().unwrap();
-        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
-        cb.forget();
     });
 
     // Unified save effect. Debounced waits DEBOUNCE_MS then checks for
@@ -149,9 +171,8 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (title, addendum, model) = match node {
+    let (addendum, model) = match node {
         Some(n) => (
-            n.title.clone(),
             n.prompt_addendum.clone().unwrap_or_default(),
             n.model.clone().unwrap_or_default(),
         ),
@@ -226,7 +247,6 @@ pub fn ConfigView(agent_id: String) -> Element {
     drop(tier_state);
     drop(registry);
 
-    let agent_for_title = agent_id.clone();
     let agent_for_addendum = agent_id.clone();
     let agent_for_model = agent_id.clone();
 
@@ -245,39 +265,6 @@ pub fn ConfigView(agent_id: String) -> Element {
                         class: "text-xs text-amber-200/80 leading-relaxed",
                         "Modifying an agent after creation breaks prompt caching and may increase cost depending on context size."
                     }
-                }
-            }
-
-            // Name
-            div {
-                class: "flex flex-col gap-1.5",
-                label {
-                    class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
-                    "Name"
-                }
-                input {
-                    id: "config-name-{agent_id}",
-                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
-                            text-sm text-gray-200 placeholder-gray-500 \
-                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
-                    r#type: "text",
-                    value: "{title}",
-                    placeholder: "Agent name",
-                    oninput: move |evt| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_title) {
-                            node.title = evt.value();
-                        }
-                        let next = save_request().1 + 1;
-                        save_request.set((SaveMode::Debounced, next));
-                        save_status.set("");
-                    },
-                    onkeydown: move |evt| {
-                        if evt.key() == Key::Enter {
-                            evt.prevent_default();
-                            let next = save_request().1 + 1;
-                            save_request.set((SaveMode::Immediate, next));
-                        }
-                    },
                 }
             }
 
@@ -411,59 +398,54 @@ pub fn ConfigView(agent_id: String) -> Element {
     }
 }
 
-/// Save the current agent config. Creates the agent if it's a local draft,
-/// otherwise updates the server-backed agent. Skips the call entirely when the
-/// title is empty (agents must have a name). Called from both the debounced
-/// auto-save effect and the immediate-save effect (Enter key handler).
-async fn perform_save(
+/// Persist the agent's current graph-node state: create it if it's a local
+/// draft (re-keying the node local-N → UUID and stashing the `just_saved`
+/// marker), otherwise update the server-backed agent. Skips empty-title drafts.
+/// Operates only on the app-lifetime GraphState/UiState contexts, so it needs
+/// no mounted guard. Returns `Ok(Some(new_id))` when a draft was created,
+/// `Ok(None)` on a no-op or update, `Err(msg)` on failure (name collisions
+/// mapped to a human line). Shared by the Config-tab save effect and the card
+/// header's inline name editor.
+pub(crate) async fn save_agent(
     mut graph: Signal<GraphState>,
     mut ui: Signal<UiState>,
-    mut save_status: Signal<&'static str>,
-    mut error_msg: Signal<Option<String>>,
-    current_config_agent: Signal<String>,
-    mounted: Rc<Cell<bool>>,
-) {
-    let id = current_config_agent.read().clone();
+    id: String,
+) -> Result<Option<String>, String> {
     let (title, addendum, model) = {
         let g = graph.read();
         match g.nodes.get(&id) {
             Some(n) => (n.title.clone(), n.prompt_addendum.clone(), n.model.clone()),
-            None => return,
+            None => return Ok(None),
         }
     };
 
-    // Skip save when the title is empty — Saturn requires a name, and for local
-    // drafts this is the "unsaved" state waiting for the user to type.
+    // Saturn requires a name; for local drafts the empty title is the "unsaved"
+    // state waiting on the user, so there's nothing to persist yet.
     if title.trim().is_empty() {
-        return;
+        return Ok(None);
     }
 
     let is_local = id.starts_with("local-");
-    save_status.set("Saving...");
-    error_msg.set(None);
-
     let result = if is_local {
         api::create_agent(&title, addendum.as_deref(), model.as_deref()).await
     } else {
         api::update_agent(&id, Some(&title), addendum.as_deref(), model.as_deref()).await
     };
 
-    // Every branch below touches component-local signals (save_status,
-    // error_msg). If the ConfigView unmounted while the request was in
-    // flight — which happens routinely when a local draft is saved and the
-    // parent card is re-keyed from local-N to the server UUID — those
-    // signals are dropped and any read/write panics.
-    if !mounted.get() {
-        return;
-    }
-
     match result {
         Ok(resp) => {
-            // Write status BEFORE replace_node_id, since the replace unmounts
-            // this ConfigView and drops `save_status`.
-            save_status.set("Saved");
             if is_local {
                 replace_node_id(&mut graph, &mut ui, &id, &resp.id);
+                // Stash a transient "just saved" marker on the *new* UUID's
+                // card. `replace_node_id` re-keys the panel, unmounting the
+                // saving ConfigView; the re-seeded one reads this marker (keyed
+                // by `resp.id`, the server id) to flash "Saved!" once.
+                if let Ok(mut ui_w) = ui.try_write() {
+                    ui_w.card_mut(&resp.id).just_saved = true;
+                }
+                Ok(Some(resp.id))
+            } else {
+                Ok(None)
             }
         }
         Err(e) => {
@@ -475,6 +457,49 @@ async fn perform_save(
             } else {
                 e
             };
+            Err(msg)
+        }
+    }
+}
+
+/// Config-tab save: drives the Save button's status label around
+/// [`save_agent`]. Called from both the debounced auto-save effect and the
+/// immediate-save effect (Enter / Save click).
+async fn perform_save(
+    graph: Signal<GraphState>,
+    ui: Signal<UiState>,
+    mut save_status: Signal<&'static str>,
+    mut error_msg: Signal<Option<String>>,
+    current_config_agent: Signal<String>,
+    mounted: Rc<Cell<bool>>,
+) {
+    let id = current_config_agent.read().clone();
+    // Don't flash "Saving..." for an empty-title no-op (an unsaved local draft).
+    let empty = {
+        let g = graph.read();
+        g.nodes
+            .get(&id)
+            .map(|n| n.title.trim().is_empty())
+            .unwrap_or(true)
+    };
+    if empty {
+        return;
+    }
+
+    save_status.set("Saving...");
+    error_msg.set(None);
+
+    let result = save_agent(graph, ui, id).await;
+
+    // `save_agent` may have re-keyed the card (local-N → UUID), unmounting this
+    // ConfigView and dropping `save_status`/`error_msg`. Guard before touching
+    // them; the `just_saved` marker carries "Saved!" to the re-seeded survivor.
+    if !mounted.get() {
+        return;
+    }
+    match result {
+        Ok(_) => save_status.set("Saved"),
+        Err(msg) => {
             error_msg.set(Some(msg));
             save_status.set("");
         }
@@ -501,5 +526,30 @@ fn replace_node_id(
     }
     if let Some(card) = ui_w.cards.remove(old_id) {
         ui_w.cards.insert(new_id.to_string(), card);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_seeds_saved_for_server_agent() {
+        // First-spawn path: the re-keyed UUID card carries the marker → the
+        // re-seeded ConfigView flashes "Saved".
+        assert_eq!(initial_save_status("abc-123-uuid", true), "Saved");
+    }
+
+    #[test]
+    fn no_marker_means_blank() {
+        // No marker (normal open of an existing agent) → plain "Save" state.
+        assert_eq!(initial_save_status("abc-123-uuid", false), "");
+    }
+
+    #[test]
+    fn local_draft_never_seeds_saved() {
+        // A still-local id can never have been re-keyed, so even a stray marker
+        // must not flash "Saved" on the unsaved draft.
+        assert_eq!(initial_save_status("local-3", true), "");
     }
 }

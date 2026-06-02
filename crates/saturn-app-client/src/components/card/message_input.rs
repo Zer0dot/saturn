@@ -40,6 +40,14 @@ fn is_image_mime(mime: &str) -> bool {
     )
 }
 
+/// The chat composer is live only for a persisted agent. A freshly-placed
+/// `local-` draft shows the composer greyed with a "name me first" hint —
+/// sending needs a server-backed agent, and naming it (via the header editor)
+/// persists it and re-enables the composer.
+fn composer_enabled(agent_id: &str) -> bool {
+    !agent_id.starts_with("local-")
+}
+
 fn revoke_all_object_urls(files: &[PendingFile]) {
     for file in files {
         if let Some(ref url) = file.preview_url {
@@ -503,6 +511,39 @@ pub fn MessageInput(agent_id: String) -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
 
+    // Focus the composer after a draft is named: the header editor sets
+    // `focus_composer` to the new id once the agent is persisted. Subscribe (not
+    // peek) so this fires on whichever render the flag lands on — after the
+    // greyed → live composer swap commits — then clear it. rAF defers the focus
+    // until the freshly-mounted textarea is painted.
+    {
+        let mut ui = ui;
+        use_effect(move || {
+            let current = aid.read().clone();
+            let matches = ui.read().focus_composer.as_deref() == Some(current.as_str());
+            if !matches {
+                return;
+            }
+            if let Ok(mut u) = ui.try_write() {
+                u.focus_composer = None;
+            }
+            let ta_id = format!("textarea-{current}");
+            let cb = Closure::once(move || {
+                if let Some(ta) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id(&ta_id))
+                    .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+                {
+                    let _ = ta.focus();
+                }
+            });
+            if let Some(win) = web_sys::window() {
+                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+            }
+            cb.forget();
+        });
+    }
+
     let mut do_send = move || {
         if !can_send {
             return;
@@ -554,6 +595,26 @@ pub fn MessageInput(agent_id: String) -> Element {
         pending_files.set(Vec::new());
         manual_height.set(None);
     };
+
+    // A freshly-placed `local-` draft can reach the Chat tab but isn't a server
+    // agent yet — grey the composer with a "name me first" hint until the
+    // header name editor persists it. All hooks above still run, so the
+    // component stays valid across the draft → persisted remount.
+    if !composer_enabled(&agent_id) {
+        return rsx! {
+            div {
+                class: "p-2 border-t border-gray-700",
+                div {
+                    class: "px-3 py-3 bg-gray-800/40 border border-gray-700 rounded text-center",
+                    p {
+                        class: "font-mono text-[10px] text-mute",
+                        style: "letter-spacing: 0.08em;",
+                        "Name this agent to start chatting"
+                    }
+                }
+            }
+        };
+    }
 
     let container_id = format!("message-input-{}", aid.read());
     let file_picker_id = format!("file-picker-{}", aid.read());
@@ -813,5 +874,20 @@ fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) -> Element 
                 "x"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_disabled_for_local_draft() {
+        assert!(!composer_enabled("local-3"));
+    }
+
+    #[test]
+    fn composer_enabled_for_persisted_agent() {
+        assert!(composer_enabled("3f9a1c2e-uuid"));
     }
 }

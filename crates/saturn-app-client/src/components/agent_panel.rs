@@ -46,10 +46,11 @@ pub fn AgentPanel(agent_id: String) -> Element {
         Some("asked") => Tab::Asked,
         Some("integrations") => Tab::Integrations,
         _ => {
-            let tab = if is_local { Tab::Config } else { Tab::History };
-            let tab_str = if is_local { "config" } else { "chat" };
-            ui.write().card_mut(&agent_id).tab = Some(tab_str.to_string());
-            tab
+            // Drafts and persisted agents both open on Chat now — a draft lands
+            // there with the header name editor focused; its composer is greyed
+            // until it's named + saved.
+            ui.write().card_mut(&agent_id).tab = Some("chat".to_string());
+            Tab::History
         }
     };
     let mut active_tab = use_signal(move || initial_tab);
@@ -318,12 +319,14 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     }
                 }
 
-                // Tab bar. `disabled` is set per-tab — Config is always enabled,
-                // the rest are gated on `is_local` (local drafts only have config).
-                div { class: "flex border-b border-gray-700 shrink-0",
+                // Tab bar. `disabled` is per-tab — Config + Chat are always
+                // enabled (a draft opens on Chat with a greyed composer until
+                // it's named); Inbox/Asked/Integrations stay gated on `is_local`
+                // since a draft has nothing there until it's persisted.
+                div { class: "flex border-b border-gray-700 shrink-0 px-3",
                     for (tab , slug , label , disabled) in [
                         (Tab::Config, "config", "CONFIG", false),
-                        (Tab::History, "chat", "CHAT", is_local),
+                        (Tab::History, "chat", "CHAT", false),
                         (Tab::Inbox, "inbox", "INBOX", is_local),
                         (Tab::Asked, "asked", "ASKED", is_local),
                         (Tab::Integrations, "integrations", "INTEGRATIONS", is_local),

@@ -354,6 +354,15 @@ fn AnchoredSpotlight(
             if let (Backdrop::Dim { intensity }, Some(g)) = (backdrop, g) {
                 {dim_rects(&g, pad, intensity)}
             }
+            if let Some(g) = g {
+                // Gold attention ring on the padded hole. Sibling AFTER the dim
+                // rects so it paints on top of them. pointer-events:none is
+                // load-bearing: the tutorial's GraduateOnCreate needs the click
+                // to reach the real element through the hole — the ring must
+                // not intercept it. Off-screen targets collapse hole_bounds to
+                // zero area, so the ring renders nothing.
+                {ring(&g, pad)}
+            }
             if let Some(style) = card_style {
                 div {
                     class: "absolute",
@@ -469,26 +478,33 @@ fn hole_bounds(g: &Geom) -> HoleBounds {
     }
 }
 
-/// Four absolutely-positioned dim rects forming the inverse-hole around the
-/// padded target. No CSS `clip-path` — the four-rect approach has zero browser
-/// quirks across the WASM target. Each rect swallows clicks; the hole doesn't.
-fn dim_rects(g: &Geom, pad: f64, intensity: f32) -> Element {
-    // Apply pad into the Geom before clamping so the hole keeps its breathing
-    // room but the result still respects the viewport invariant.
-    let padded = Geom {
+/// Grow a `Geom` by `pad` px on every side (viewport dims unchanged). Shared by
+/// `dim_rects` and the attention ring so both derive byte-identical padded-
+/// clamped bounds via `hole_bounds` — no pixel drift between the cutout and the
+/// outline drawn over it.
+fn padded_geom(g: &Geom, pad: f64) -> Geom {
+    Geom {
         x: g.x - pad,
         y: g.y - pad,
         w: g.w + 2.0 * pad,
         h: g.h + 2.0 * pad,
         vw: g.vw,
         vh: g.vh,
-    };
+    }
+}
+
+/// Four absolutely-positioned dim rects forming the inverse-hole around the
+/// padded target. No CSS `clip-path` — the four-rect approach has zero browser
+/// quirks across the WASM target. Each rect swallows clicks; the hole doesn't.
+fn dim_rects(g: &Geom, pad: f64, intensity: f32) -> Element {
+    // Apply pad into the Geom before clamping so the hole keeps its breathing
+    // room but the result still respects the viewport invariant.
     let HoleBounds {
         left,
         top,
         right,
         bottom,
-    } = hole_bounds(&padded);
+    } = hole_bounds(&padded_geom(g, pad));
     let alpha = intensity.clamp(0.0, 1.0);
     let fill = format!("background-color: rgba(0,0,0,{alpha}); pointer-events: auto;");
     rsx! {
@@ -500,6 +516,32 @@ fn dim_rects(g: &Geom, pad: f64, intensity: f32) -> Element {
         div { class: "absolute", style: "left:0; top:{top}px; width:{left}px; height:{bottom - top}px; {fill}" }
         // right
         div { class: "absolute", style: "left:{right}px; top:{top}px; width:{g.vw - right}px; height:{bottom - top}px; {fill}" }
+    }
+}
+
+/// A single bordered rect tracing the padded hole — a positive gold outline so
+/// the anchored target pops against the dark UI instead of being signalled only
+/// by absence of dim. Derives its rect from the SAME `padded_geom`/`hole_bounds`
+/// path as `dim_rects`, so the outline sits flush on the cutout edge.
+/// `pointer-events: none` so clicks pass through to the real element below.
+fn ring(g: &Geom, pad: f64) -> Element {
+    let HoleBounds {
+        left,
+        top,
+        right,
+        bottom,
+    } = hole_bounds(&padded_geom(g, pad));
+    let w = right - left;
+    let h = bottom - top;
+    rsx! {
+        div {
+            class: "absolute",
+            // Gold attention token (`--gold` #d4a857); soft glow for visibility.
+            style: "left:{left}px; top:{top}px; width:{w}px; height:{h}px; \
+                    border: 2px solid rgba(212,168,87,0.9); border-radius: 2px; \
+                    box-shadow: 0 0 8px rgba(212,168,87,0.45); \
+                    box-sizing: border-box; pointer-events: none;",
+        }
     }
 }
 
@@ -643,6 +685,51 @@ mod tests {
                 bottom: 400.0
             }
         );
+        assert_invariant(b, 1000.0, 800.0);
+    }
+
+    /// The ring's positioned rect: pad applied via `padded_geom` BEFORE
+    /// `hole_bounds`, mirroring the real `ring`/`dim_rects` geometry path.
+    fn ring_bounds(g: &Geom, pad: f64) -> HoleBounds {
+        hole_bounds(&padded_geom(g, pad))
+    }
+
+    #[test]
+    fn ring_on_screen_target_matches_padded_bounds() {
+        // pad=8 grows the 50x40 target on every side; the ring rect must equal
+        // the padded-clamped hole, identical to what dim_rects derives.
+        let g = geom(100.0, 200.0, 50.0, 40.0);
+        let b = ring_bounds(&g, 8.0);
+        assert_eq!(
+            b,
+            HoleBounds {
+                left: 92.0,    // 100 - 8
+                top: 192.0,    // 200 - 8
+                right: 158.0,  // 150 + 8
+                bottom: 248.0, // 240 + 8
+            }
+        );
+        // width/height the rsx feeds to the div are non-negative and exact.
+        assert_eq!(b.right - b.left, 66.0);
+        assert_eq!(b.bottom - b.top, 56.0);
+        assert_invariant(b, 1000.0, 800.0);
+    }
+
+    #[test]
+    fn ring_off_screen_target_collapses_to_zero_area() {
+        // Entirely left of the viewport: even with pad the ring collapses to
+        // zero width → a zero-area div renders nothing, which is correct.
+        let b = ring_bounds(&geom(-300.0, 200.0, 50.0, 40.0), 8.0);
+        assert_eq!(b.left, 0.0);
+        assert_eq!(b.right, 0.0);
+        assert_eq!(b.right - b.left, 0.0); // zero area, no stray outline
+        assert_invariant(b, 1000.0, 800.0);
+
+        // Entirely above the viewport: zero height.
+        let b = ring_bounds(&geom(100.0, -300.0, 50.0, 40.0), 8.0);
+        assert_eq!(b.top, 0.0);
+        assert_eq!(b.bottom, 0.0);
+        assert_eq!(b.bottom - b.top, 0.0);
         assert_invariant(b, 1000.0, 800.0);
     }
 }

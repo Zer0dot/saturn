@@ -724,7 +724,9 @@ pub fn HistoryView(agent_id: String) -> Element {
     let _initial = use_resource(move || {
         let id = current_agent.read().clone();
         async move {
-            if id.is_empty() || initial_loaded() {
+            // Local drafts have no server-side history; skip the fetch (a draft
+            // can now reach the Chat tab before it's persisted).
+            if id.is_empty() || id.starts_with("local-") || initial_loaded() {
                 return;
             }
             loading.set(true);
@@ -955,7 +957,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             let scroll_height = el.scroll_height();
             let at_bottom = scroll_top + client_height >= scroll_height - 30;
             is_at_bottom.set(at_bottom);
-            if scroll_top < 40 && !all_loaded() && !loading() {
+            if scroll_top < 40 && !all_loaded() && !loading() && !aid2.starts_with("local-") {
                 let id = aid2.clone();
                 let sid = scroll_id_scroll.clone();
                 loading.set(true);

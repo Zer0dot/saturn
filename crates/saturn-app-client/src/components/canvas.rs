@@ -204,6 +204,10 @@ pub fn Canvas() -> Element {
                     // NodesPanel's selection behavior so the two creation paths
                     // converge on the same end state.
                     let mut ui_w2 = ui.write();
+                    // Land on Chat with the header name editor focused; the
+                    // composer stays greyed until the draft is named + saved.
+                    ui_w2.card_mut(&local_id).tab = Some("chat".to_string());
+                    ui_w2.focus_name_edit = Some(local_id.clone());
                     ui_w2.selected_node = Some(local_id);
                     ui_w2.agent_panel_open = true;
                 } else if ui_w.dragging_node.is_some() {
@@ -273,6 +277,12 @@ pub fn Canvas() -> Element {
 
             // Zoom: scroll wheel toward cursor
             onwheel: move |evt| {
+                // The canvas SVG owns wheel for camera zoom; there is nothing
+                // native to scroll inside it. Without this, a trackpad pinch
+                // (ctrl+wheel) past the zoom cap falls through to the browser's
+                // native ctrl+wheel page-zoom, growing the whole interface.
+                evt.prevent_default();
+
                 let delta = evt.delta();
                 let zoom_factor = if delta.strip_units().y > 0.0 { 0.9 } else { 1.1 };
 
@@ -282,7 +292,7 @@ pub fn Canvas() -> Element {
 
                 let mut ui_w = ui.write();
                 let old_zoom = ui_w.camera.zoom;
-                let new_zoom = (old_zoom * zoom_factor).clamp(0.5, 5.0);
+                let new_zoom = clamp_zoom(old_zoom * zoom_factor);
 
                 ui_w.camera.x = mx - (mx - ui_w.camera.x) * (new_zoom / old_zoom);
                 ui_w.camera.y = my - (my - ui_w.camera.y) * (new_zoom / old_zoom);
@@ -315,5 +325,32 @@ fn cursor(ui: &UiState) -> &'static str {
         "grabbing"
     } else {
         "grab"
+    }
+}
+
+/// Clamp a camera zoom level to the supported range. Floor 0.5× keeps the
+/// graph readable on zoom-out; the 5× ceiling is the in-canvas cap that the
+/// onwheel handler enforces in place of native browser page-zoom.
+fn clamp_zoom(z: f64) -> f64 {
+    z.clamp(0.5, 5.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_zoom_saturates_at_ceiling() {
+        assert_eq!(clamp_zoom(4.9 * 2.0), 5.0);
+    }
+
+    #[test]
+    fn clamp_zoom_saturates_at_floor() {
+        assert_eq!(clamp_zoom(0.6 * 0.5), 0.5);
+    }
+
+    #[test]
+    fn clamp_zoom_passes_mid_range_through() {
+        assert_eq!(clamp_zoom(2.0), 2.0);
     }
 }

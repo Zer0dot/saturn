@@ -81,7 +81,7 @@ pub fn Toolbar() -> Element {
             class: "relative flex items-center justify-between px-4 bg-gray-800/85 backdrop-blur border-b border-gray-700 text-[14px] text-cream font-bold select-none z-[9999]",
             style: "height: 44px;",
             div {
-                class: "flex items-center gap-5 whitespace-nowrap",
+                class: "flex items-center gap-5 whitespace-nowrap min-w-0 overflow-hidden",
                 // Sidebar toggle
                 button {
                     class: "text-mute hover:text-cream p-1 rounded transition-colors",
@@ -125,7 +125,7 @@ pub fn Toolbar() -> Element {
                 }
             }
             div {
-                class: "flex items-center gap-2.5 whitespace-nowrap",
+                class: "flex items-center gap-2.5 whitespace-nowrap shrink-0",
                 KbdHint { combo: "N", label: "nodes" }
                 KbdHint { combo: "M", label: "chat" }
                 KbdHint { combo: "D", label: "dev" }
