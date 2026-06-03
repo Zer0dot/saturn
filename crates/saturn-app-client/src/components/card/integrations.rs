@@ -11,6 +11,7 @@
 
 use dioxus::prelude::*;
 
+use crate::components::card::ephemeral_forks::EphemeralForksSection;
 use crate::components::integrations::http_form::HttpFormModal;
 use crate::components::integrations::mcp_form::McpDetailModal;
 use crate::components::integrations::row_menu::RowKebabMenu;
@@ -251,6 +252,11 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                     on_edit_click: move |detail: Integration| route_open_modal(detail, http_modal, schedule_modal, mcp_modal, watcher_modal),
                 }
             }
+
+            // Ephemeral-forks debug list — outside the integrations-loaded gate
+            // so it shows whenever this agent has live forks, even with no
+            // integrations. Hidden entirely when there are none.
+            EphemeralForksSection { agent_id: agent_id.clone() }
 
             // HTTP form modal (Add or Edit).
             if let Some(state) = http_modal.read().clone() {
