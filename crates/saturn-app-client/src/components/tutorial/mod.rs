@@ -197,9 +197,11 @@ pub fn TutorialOverlay() -> Element {
         Body::Text(copy) => rsx! {
             div { style: "white-space: pre-line;", "{copy}" }
         },
-        Body::GoalPicker { prompt, chips } => {
-            let prefill = prompt.to_string();
-            let chip_vec: Vec<String> = chips.iter().map(|c| c.to_string()).collect();
+        Body::GoalPicker { chips } => {
+            let chip_vec: Vec<(String, String)> = chips
+                .iter()
+                .map(|c| (c.title.to_string(), c.prompt.to_string()))
+                .collect();
             // Real spawn: optionally pin the picked model across all tiers, create
             // the orchestrator with the debate directive, deliver the
             // (possibly-edited) prompt, then advance — selecting the node +
@@ -284,7 +286,7 @@ pub fn TutorialOverlay() -> Element {
             });
             let on_skip = Callback::new(move |_| tutorial.write().complete());
             rsx! {
-                GoalPicker { prompt: prefill, chips: chip_vec, on_spawn, on_skip }
+                GoalPicker { chips: chip_vec, on_spawn, on_skip }
             }
         }
     };

@@ -33,15 +33,23 @@ pub struct Step {
     pub advance: Advance,
 }
 
+/// A preset goal in the onboarding step: a short scannable `title` shown over
+/// the full `prompt` that actually gets sent to the orchestrator.
+pub struct GoalChip {
+    pub title: &'static str,
+    pub prompt: &'static str,
+}
+
 /// What fills the card.
 pub enum Body {
     /// Plain copy. `\n` is honored (rendered `white-space: pre-line`).
     Text(&'static str),
-    /// Step 2: a prefilled, editable prompt + click-to-fill alternative chips +
-    /// a spawn button (the button lives in the body, see `goal_picker.rs`).
+    /// Step 2: preset goals (title + full-prompt preview) the user picks from,
+    /// plus a "Something else" option that reveals a text box, then a spawn
+    /// button (the button lives in the body, see `goal_picker.rs`). The prefill
+    /// is `chips[0]`, pre-selected.
     GoalPicker {
-        prompt: &'static str,
-        chips: &'static [&'static str],
+        chips: &'static [GoalChip],
     },
 }
 
@@ -147,8 +155,11 @@ pub const STEPS: &[Step] = &[
     // 2 ── Pick a goal (+ BYOK/model gate) ───────────────────────────────────────
     Step {
         body: Body::GoalPicker {
-            prompt: GOAL_PRODUCT,
-            chips: &[GOAL_PRODUCT, GOAL_FOCUS, GOAL_STARTUP],
+            chips: &[
+                GoalChip { title: "Best-designed product", prompt: GOAL_PRODUCT },
+                GoalChip { title: "What to focus on today", prompt: GOAL_FOCUS },
+                GoalChip { title: "Best AI-era startup idea", prompt: GOAL_STARTUP },
+            ],
         },
         placement: Placement::Center,
         backdrop: Backdrop::Dim { intensity: 0.85 },

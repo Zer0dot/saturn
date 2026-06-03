@@ -8,15 +8,61 @@
 //! already had a key and keeps its existing default tier).
 
 use dioxus::prelude::*;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 
 use crate::helpers::provider_models::{label_for, PROVIDERS};
 use crate::models::{ModelEntry, ModelsState, ProviderKeysState, TierModelsState};
 use crate::net::api;
 
+const CUSTOM_GOAL_ID: &str = "tutorial-goal-custom";
+
+/// rAF-deferred focus of the "Something else" text box. It mounts on the render
+/// triggered by selecting Other, so focusing must wait a frame for it to exist.
+fn focus_custom_goal() {
+    let cb = Closure::once(move || {
+        if let Some(ta) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(CUSTOM_GOAL_ID))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+        {
+            let _ = ta.focus();
+        }
+    });
+    if let Some(win) = web_sys::window() {
+        let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+    }
+    cb.forget();
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Goal,
     Gate,
+}
+
+/// Which goal the user has chosen: one of the presets by index, or the
+/// free-text "Something else" box.
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Preset(usize),
+    Other,
+}
+
+/// Resolve the staged goal from the current selection. A preset yields its full
+/// prompt; "Something else" yields the trimmed custom text. `None` when nothing
+/// usable is staged (blank custom text, or an out-of-range preset) — this drives
+/// the Spawn button's disabled state.
+fn resolve_goal(pick: Pick, chips: &[(String, String)], custom: &str) -> Option<String> {
+    let goal = match pick {
+        Pick::Preset(i) => chips.get(i).map(|c| c.1.clone()).unwrap_or_default(),
+        Pick::Other => custom.trim().to_string(),
+    };
+    if goal.is_empty() {
+        None
+    } else {
+        Some(goal)
+    }
 }
 
 /// What the goal-picker hands back when the user commits. `model` is `Some(alias)`
@@ -30,14 +76,15 @@ pub struct SpawnRequest {
 
 #[component]
 pub fn GoalPicker(
-    prompt: String,
-    chips: Vec<String>,
+    chips: Vec<(String, String)>,
     on_spawn: Callback<SpawnRequest>,
     on_skip: Callback<()>,
 ) -> Element {
     // Goal text + which phase we're in are owned here so they survive the swap
-    // between the goal UI and the gate UI (the user's prompt is never lost).
-    let text = use_signal(|| prompt.clone());
+    // between the goal UI and the gate UI (the staged goal is never lost). The
+    // initial text is the first preset's prompt — pre-selected in `GoalPhase`.
+    let initial = chips.first().map(|c| c.1.clone()).unwrap_or_default();
+    let text = use_signal(move || initial);
     let phase = use_signal(|| Phase::Goal);
 
     match phase() {
@@ -49,14 +96,22 @@ pub fn GoalPicker(
 #[component]
 fn GoalPhase(
     text: Signal<String>,
-    chips: Vec<String>,
+    chips: Vec<(String, String)>,
     on_spawn: Callback<SpawnRequest>,
     phase: Signal<Phase>,
 ) -> Element {
     let mut text = text;
     let mut phase = phase;
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
-    let empty = text.read().trim().is_empty();
+    // First preset pre-selected so Spawn works in one click; the prefill is
+    // recoverable because it IS a preset (no hidden default text to lose).
+    let mut selected = use_signal(|| Pick::Preset(0));
+    let mut custom = use_signal(String::new);
+
+    let is_other = selected() == Pick::Other;
+    let custom_now = custom.read().clone();
+    let spawn_disabled = resolve_goal(selected(), &chips, &custom_now).is_none();
+    let chips_for_spawn = chips.clone();
 
     rsx! {
         div {
@@ -75,27 +130,55 @@ fn GoalPhase(
                     "Give your agent something interesting. It'll build a team to handle it."
                 }
             }
-            textarea {
-                class: "w-full h-24 p-2 text-sm text-cream resize-none focus:outline-none",
-                style: "background-color: rgba(0,0,0,0.3); border: 1px solid var(--border); border-radius: 2px;",
-                value: "{text}",
-                oninput: move |e| text.set(e.value()),
-            }
-            // Alternatives — click fills the textarea; user confirms with Spawn.
+            // Preset goals + a "Something else" escape into free text. Picking a
+            // row only stages the goal; the user confirms with Spawn.
             div {
                 class: "flex flex-col gap-1.5",
-                for chip in chips.iter() {
-                    ChipButton { key: "{chip}", target: text, chip: chip.clone() }
+                for (i, chip) in chips.iter().enumerate() {
+                    OptionRow {
+                        key: "{i}",
+                        selected: selected() == Pick::Preset(i),
+                        title: chip.0.clone(),
+                        preview: Some(chip.1.clone()),
+                        on_pick: move |_| selected.set(Pick::Preset(i)),
+                    }
+                }
+                OptionRow {
+                    key: "other",
+                    selected: is_other,
+                    title: "Something else\u{2026}".to_string(),
+                    preview: None,
+                    on_pick: move |_| {
+                        selected.set(Pick::Other);
+                        focus_custom_goal();
+                    },
+                }
+            }
+            // Free-text box — only when "Something else" is the active choice.
+            if is_other {
+                textarea {
+                    id: CUSTOM_GOAL_ID,
+                    class: "w-full h-24 p-2 text-sm text-cream resize-none focus:outline-none",
+                    style: "background-color: rgba(0,0,0,0.3); border: 1px solid var(--border); border-radius: 2px;",
+                    placeholder: "Describe your own goal\u{2026}",
+                    value: "{custom}",
+                    oninput: move |e| custom.set(e.value()),
                 }
             }
             div {
                 class: "flex justify-end",
                 button {
                     r#type: "button",
-                    class: "px-3 py-1.5 rounded-sm text-xs font-mono bg-gold text-bg hover:bg-amber font-medium disabled:opacity-40 disabled:pointer-events-none",
-                    disabled: empty,
+                    class: "px-3 py-1.5 rounded-sm text-xs font-mono bg-gold text-bg hover:bg-amber font-medium cursor-pointer disabled:opacity-40 disabled:pointer-events-none",
+                    disabled: spawn_disabled,
                     onclick: move |_| {
-                        let prompt = text.read().clone();
+                        let custom_val = custom.read().clone();
+                        let Some(prompt) = resolve_goal(selected(), &chips_for_spawn, &custom_val)
+                        else {
+                            return;
+                        };
+                        // Stage the goal so the gate phase reads the right text.
+                        text.set(prompt.clone());
                         // Key already set → spawn now on the existing default
                         // tier. No key → drop into the BYOK + model gate so the
                         // swarm has something to dispatch on.
@@ -410,6 +493,42 @@ mod tests {
         assert_eq!(clamp("openai", &[], "anthropic"), "anthropic"); // empty → fallback
     }
 
+    fn sample_chips() -> Vec<(String, String)> {
+        vec![
+            ("Product".into(), "debate the best product".into()),
+            ("Focus".into(), "what to focus on".into()),
+        ]
+    }
+
+    #[test]
+    fn resolve_goal_preset_returns_full_prompt() {
+        let chips = sample_chips();
+        assert_eq!(
+            resolve_goal(Pick::Preset(0), &chips, ""),
+            Some("debate the best product".to_string())
+        );
+        assert_eq!(
+            resolve_goal(Pick::Preset(1), &chips, "ignored"),
+            Some("what to focus on".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_goal_other_uses_trimmed_custom() {
+        let chips = sample_chips();
+        assert_eq!(
+            resolve_goal(Pick::Other, &chips, "  build a thing  "),
+            Some("build a thing".to_string())
+        );
+        // Blank custom text → nothing staged (Spawn stays disabled).
+        assert_eq!(resolve_goal(Pick::Other, &chips, "   "), None);
+    }
+
+    #[test]
+    fn resolve_goal_out_of_range_preset_is_none() {
+        assert_eq!(resolve_goal(Pick::Preset(9), &sample_chips(), ""), None);
+    }
+
     #[test]
     fn pick_model_prefers_stored_then_default_tier_then_first() {
         let opts = vec![
@@ -424,26 +543,39 @@ mod tests {
     }
 }
 
+/// One selectable goal row: a radio glyph + title, with the full prompt as a
+/// clamped muted preview (omitted for the "Something else" row). Border/bg live
+/// in Tailwind classes (not inline `style`) so the unselected hover applies.
 #[component]
-fn ChipButton(target: Signal<String>, chip: String) -> Element {
-    let mut target = target;
-    // Selected = this chip's text is what's currently in the textarea. Reading
-    // `target` subscribes us, so editing the field away from a chip clears its
-    // highlight — the feedback never lies about what's actually staged.
-    let selected = *target.read() == chip;
-    let (text_cls, border, bg) = if selected {
-        ("text-cream", "var(--border-hot)", "rgba(212,168,87,0.10)")
+fn OptionRow(
+    selected: bool,
+    title: String,
+    preview: Option<String>,
+    on_pick: EventHandler<()>,
+) -> Element {
+    let state_cls = if selected {
+        "border-gold/70 bg-gold/10 text-cream"
     } else {
-        ("text-cream/80", "var(--border)", "transparent")
+        "border-gray-700 bg-transparent text-cream/80 hover:border-gold/40 hover:bg-gold/5"
     };
-    let glyph = if selected { "\u{2713}" } else { "\u{2295}" }; // ✓ when staged, ⊕ otherwise
+    let glyph = if selected { "\u{25C9}" } else { "\u{25CB}" }; // ◉ selected, ○ not
     rsx! {
         button {
             r#type: "button",
-            class: "text-left text-xs {text_cls} hover:text-cream px-2 py-1.5 transition-colors",
-            style: "border: 1px solid {border}; border-radius: 2px; background-color: {bg};",
-            onclick: move |_| target.set(chip.clone()),
-            "{glyph} {chip}"
+            class: "text-left w-full px-2 py-1.5 border rounded-sm transition-colors cursor-pointer {state_cls}",
+            onclick: move |_| on_pick.call(()),
+            div {
+                class: "flex items-center gap-1.5",
+                span { class: "text-xs", "{glyph}" }
+                span { class: "text-xs font-medium", "{title}" }
+            }
+            if let Some(p) = preview {
+                p {
+                    class: "text-[11px] text-cream/45 mt-0.5 line-clamp-2",
+                    style: "padding-left: 1.25rem;",
+                    "{p}"
+                }
+            }
         }
     }
 }
