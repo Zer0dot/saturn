@@ -68,9 +68,9 @@ All error responses use this shape:
 | `invalid_callback` | Callback is not user-facing (400) |
 | `callback_already_resolved` | Callback already fulfilled or failed (409) |
 | `wrong_user` | Callback is targeted to a different user (403) |
-| `tool_name_collision` | Effect tool name collides with a built-in tool or an existing effect on the agent (400) |
-| `missing_tool_name` | Effect config missing required `tool_name` field (400) |
-| `invalid_tool_name` | Effect `tool_name` contains invalid characters — must be alphanumeric, underscores, hyphens only, max 64 chars (400) |
+| `tool_name_collision` | HTTP integration tool name collides with a built-in tool or an existing integration on the agent (400) |
+| `missing_tool_name` | HTTP integration config missing required `tool_name` field (400) |
+| `invalid_tool_name` | `tool_name` contains invalid characters — must be alphanumeric, underscores, hyphens only, max 64 chars (400) |
 | `github_not_configured` | Server has no GitHub OAuth credentials (missing `client_id`/`client_secret`/`callback_url`/`post_auth_redirect`) (503) |
 
 **GitHub OAuth callback failures** (`invalid_state`, `missing_code`, `missing_state`, `oauth_denied`, `session_lost`, `oauth_exchange_failed`, `github_user_fetch_failed`, `db_error`) are **not** returned as HTTP error responses. They arrive as `?github_auth=error&code=<code>` query parameters on the redirect back to `post_auth_redirect`. See [http.md → GET /auth/github/callback](http.md#get-authgithubcallback) for the full code list.
@@ -213,51 +213,9 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 - Agents with pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) cannot be auto-terminated.
 - When an ephemeral agent terminates, its pending outgoing asks are failed too — the cascade walks down chained ephemeral forks via `auto_terminate_after_callback`.
 
-## EffectNode
-
-```json
-{
-  "id": "string (UUID)",
-  "node_type": "string",
-  "title": "string",
-  "config": "object",
-  "discoverable": "bool",
-  "created_at": "i64",
-  "updated_at": "i64"
-}
-```
-
-- `node_type`: the effect type — `"http"` is the only kind on the legacy effect-node surface. The newer `Integration` shape below is the supported path for `schedule` / `webhook` / `mcp` / `watcher`.
-- `config`: type-specific JSON configuration. For HTTP effects:
-  ```json
-  {
-    "tool_name": "speak",
-    "tool_description": "Send text to the robot's speech endpoint",
-    "url": "http://localhost:8080/speak",
-    "method": "POST",
-    "headers": { "Content-Type": "application/json" },
-    "payload_template": "{\"text\": \"{{message}}\"}"
-  }
-  ```
-  `tool_name` becomes the LLM-visible tool name when connected to an agent. `{{key}}` placeholders in `payload_template` and `url` become tool parameters.
-- `discoverable`: if `true` (default), the effect is visible to the `search_effects` agent tool. Set to `false` to hide from agent discovery while still allowing manual API connections.
-
-## AgentEffect
-
-```json
-{
-  "id": "string (UUID)",
-  "agent_id": "string",
-  "effect_node_id": "string",
-  "created_at": "i64"
-}
-```
-
-A connection granting an agent access to an effect node's tool. When connected, the effect's tool definition is injected into the agent's tool set at the start of each turn. Disconnecting removes the tool on the next turn.
-
 ## Integration
 
-The successor to `EffectNode`. Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Five kinds, discriminated by the `kind` field on the envelope and on the nested `config`.
+Stored in the `integrations` table; surfaced via `/agents/{id}/integrations`. Five kinds, discriminated by the `kind` field on the envelope and on the nested `config`.
 
 ```json
 {
@@ -303,7 +261,7 @@ The successor to `EffectNode`. Stored in the `integrations` table; surfaced via 
 - `basic` — `Authorization: Basic <base64(user:pass)>` derived from a `user:password` plaintext credential.
 - `url_inline` — substitute the decrypted credential into the URL via the `{{$credential}}` placeholder; no `Authorization` header added. Used by APIs that authenticate via URL path (Telegram bot API: `https://api.telegram.org/bot{{$credential}}/sendMessage`). The URL **must** contain `{{$credential}}` when this auth_kind is set; Saturn rejects at request time if missing.
 
-**`credential_lookup_name`** (catalog β): when set, `http_effect` resolves the credential by name lookup against the `credentials` table instead of via the FK column on the `integrations` row. Used when an HTTP integration shares a credential collected by a sibling integration — e.g., the catalog β Telegram entry's `telegram_send_message` HTTP integration reuses the watcher's `TELEGRAM_BOT_TOKEN` collection at `watcher:<watcher_id>:TELEGRAM_BOT_TOKEN`. **Mutually exclusive with the `credential_id` FK semantically — if both are set, lookup-by-name wins** so catalog-installed integrations can't fall back to a stale FK row.
+**`credential_lookup_name`** (catalog β): when set, `http_integration` resolves the credential by name lookup against the `credentials` table instead of via the FK column on the `integrations` row. Used when an HTTP integration shares a credential collected by a sibling integration — e.g., the catalog β Telegram entry's `telegram_send_message` HTTP integration reuses the watcher's `TELEGRAM_BOT_TOKEN` collection at `watcher:<watcher_id>:TELEGRAM_BOT_TOKEN`. **Mutually exclusive with the `credential_id` FK semantically — if both are set, lookup-by-name wins** so catalog-installed integrations can't fall back to a stale FK row.
 
 Note: no `credential_handling` field — HTTP integrations are always Saturn-substituted (the secret never enters the agent's bash). The plaintext lives only on the request-handler stack frame; never logged, returned, or surfaced to the agent.
 

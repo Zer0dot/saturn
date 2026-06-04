@@ -308,15 +308,24 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
   "system_prompt": "string",       // optional, per-agent system prompt addendum
-  "model": "string"                // optional, raw model string (e.g., "claude-opus-4-6")
+  "model": "string"                // optional, model alias OR namespaced genai string
 }
 ```
 
+The `model` field accepts the same value space as `POST /settings/tier-models`:
+- A built-in alias from `GET /models` (`haiku`, `sonnet`, `opus`, `kimi`).
+- An operator-defined `[models.*]` alias from `saturn.toml`.
+- A raw namespaced genai string (e.g. `openai::gpt-4o`).
+
+Stored verbatim; the dispatcher resolves the alias on each turn so operator
+`[models.*]` edits flow through to existing agents without re-creating them.
+Typos are rejected synchronously on write — see the status table below.
+
 **Response:** `Agent` (201)
 
-**Status:** 201, 500
+**Status:** 201, 400 (`invalid_title`, `unknown_model`), 409 (`name_collision`), 500
 
-**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If `model` is omitted, the agent uses the default tier model. The agent is immediately available for messages and effect connections.
+**Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If `model` is omitted, the agent uses the default tier model. The agent is immediately available for messages and integration attachments.
 
 ---
 
@@ -339,13 +348,17 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
-  "model": "string"                // optional, raw model string
+  "model": "string"                // optional, model alias OR namespaced genai string
 }
 ```
 
+The `model` field accepts the same value space as `POST /agents` — see that
+endpoint for the full alias resolution contract. Typos are rejected with
+400 `unknown_model` (the previous stored value is unchanged on rejection).
+
 **Response:** `Agent`
 
-**Status:** 200, 404 (`not_found`), 409 (`agent_terminated`), 500
+**Status:** 200, 400 (`invalid_title`, `unknown_model`), 404 (`not_found`), 409 (`agent_terminated`, `name_collision`), 500
 
 **Behavior:** Rejects updates to terminated agents. The `system_prompt` field is appended to the agent's system prompt (after the global addendum) at the start of each turn.
 
@@ -927,146 +940,144 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 ---
 
-## Effects
+## Skills
+
+Procedural skills are global on the canvas (every agent can use every skill) and **format-compatible with Anthropic's Claude Skills** — a directory with a `SKILL.md` (YAML frontmatter + markdown body) plus optional supporting files. The filesystem under `config.skills.dir` is the source of truth; this surface is the index + management API for a hosted deployment with no direct filesystem access. A Saturn-only `_saturn.yaml` sidecar carries provenance without polluting the SKILL.md frontmatter, so export round-trips back to a clean Claude Skills package.
+
+When `config.skills.enabled = false`, every endpoint here returns `503 skills_disabled`.
+
+Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools and author them with `create_skill` / `update_skill` / `delete_skill` (all tool-side, not REST). The REST surface is the operator's management channel (create/import/edit/delete) plus the **user-invocation** endpoint below; operator writes bypass the agent-side ownership ACL.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | /effects | Create effect node |
-| GET | /effects | List all effect nodes |
-| GET | /effects/{id} | Get single effect node |
-| PUT | /effects/{id} | Update effect node |
-| DELETE | /effects/{id} | Delete effect node |
-| GET | /effects/{id}/agents | List agents connected to this effect |
+| GET | /skills | List skills (summary form) |
+| GET | /skills/{name} | Full detail: body + frontmatter + supporting-file list |
+| GET | /skills/{name}/files/{path} | Stream a supporting file (path-scoped) |
+| GET | /skills/{name}/export | Download the skill as a `.tar.gz` (Claude-Skills-portable) |
+| POST | /skills | Create from JSON (supporting files inline, base64) |
+| POST | /skills/import | Import a `.tar.gz` package, or multipart file parts incl. `SKILL.md` |
+| PUT | /skills/{name} | Update body + frontmatter |
+| DELETE | /skills/{name} | Soft-delete (moves the directory to `_archived/`) |
+| POST | /skills/{name}/files | Add/overwrite a supporting file (multipart) |
+| DELETE | /skills/{name}/files/{path} | Remove a supporting file |
+| POST | /agents/{id}/use_skill | **User** invokes a skill, hosted on agent `{id}` |
 
-### POST /effects
+**Validation** (shared by all write paths): skill name must match `^[a-z][a-z0-9-]{0,63}$` (kebab-case ≤64); the frontmatter `name` must equal the directory/skill name (enforced, normalized on import with a warning); `description` ≤1024 chars and free of `<`/`>`; combined `description + when_to_use` ≤1536; supporting files restricted to `config.skills.allowed_file_extensions` (default `md,txt,json,yaml,yml` — executables rejected); total skill directory ≤ `config.skills.max_skill_size_bytes` (default 1 MiB). Supporting-file paths are rejected for `..`, absolute roots, or null bytes, and re-checked against the skill root after canonicalization.
+
+### Summary shape (list)
+
+```json
+{
+  "name": "release-notes",
+  "description": "Generate release notes from a diff.",
+  "when_to_use": "When asked to summarize changes for a release.",
+  "argument_hint": "[diff-source]",
+  "disable_model_invocation": false,
+  "user_invocable": true,
+  "model": null,
+  "effort": "low",
+  "created_by_agent_id": null,
+  "created_at": 1714000000,
+  "updated_at": 1714000000
+}
+```
+
+`created_by_agent_id` is `null` for operator-imported skills (REST `POST /skills` / `POST /skills/import`); it carries the authoring agent's id when a skill is created by an agent via `create_skill`. It survives the owner's termination (audit trail) — and once the owner is terminated (or absent), any agent may edit/delete the skill via `update_skill`/`delete_skill`.
+
+### GET /skills
+
+**Response:** array of the summary shape, ordered by name. **Status:** 200, 401, 503 (`skills_disabled`), 500.
+
+### GET /skills/{name}
+
+**Response:** the summary shape plus:
+```json
+{
+  "body": "markdown after the frontmatter…",
+  "frontmatter": { "name": "release-notes", "description": "…", "allowed-tools": ["Bash","Read"] },
+  "files": [ { "path": "examples/sample.md", "size_bytes": 142 } ]
+}
+```
+**Status:** 200, 404 (`not_found`), 503, 500.
+
+### GET /skills/{name}/files/{path}
+
+Stream a supporting file (not `SKILL.md`). Path is scoped under the skill directory — traversal is rejected (`400 invalid_file_path`) or resolves to `404`. **Status:** 200, 400, 404, 503.
+
+### GET /skills/{name}/export
+
+Stream the full skill directory as `application/gzip` (`Content-Disposition: attachment`). Re-importable via `POST /skills/import` — the round-trip is the portability guarantee. **Status:** 200, 404, 503.
+
+### POST /skills
 
 **Request:**
 ```json
 {
-  "node_type": "http",
-  "title": "string",
-  "config": { },
-  "discoverable": true             // optional, default true
+  "name": "release-notes",
+  "description": "Generate release notes from a diff.",
+  "body": "## Steps\n1. Read $ARGUMENTS\n2. Group changes…",
+  "when_to_use": "When asked to summarize a release.",
+  "argument_hint": "[diff]",
+  "allowed_tools": ["Bash", "Read"],
+  "model": null,
+  "effort": "low",
+  "disable_model_invocation": false,
+  "user_invocable": true,
+  "files": [ { "path": "examples/sample.md", "content_base64": "…" } ]
 }
 ```
+Only `name`, `description`, `body` are required. Supporting files are inline + base64. **Response:** 201 with the summary shape. **Status:** 201, 400 (`invalid_name` / `invalid_frontmatter` / `invalid_file_path` / `file_extension_denied` / `invalid_base64`), 409 (`skill_exists` — use PUT), 413 (`skill_too_large`), 401, 503, 500. On a partial failure the half-written directory is rolled back (soft-deleted).
 
-**Response:** `EffectNode` (201)
+### POST /skills/import
 
-**Status:** 201, 400 (`invalid_tool_name`), 500
+Multipart. Either an `archive` field carrying a `.tar.gz` of a single top-level skill directory (the directory name becomes the skill name), **or** one-or-more file parts where one is `SKILL.md` (the skill name is derived from its frontmatter). `.zip` is not yet supported (`415 zip_not_supported`). **Response:** 201 with the summary shape. **Status:** 201, 400 (`archive_parse` / `missing_skill_md` / `invalid_name` / `invalid_frontmatter` / `file_extension_denied`), 409 (`already_exists`), 413, 415, 401, 503, 500.
 
-**Behavior:** Creates an effect node with the given config. If `discoverable` is `false`, the effect is hidden from the `search_effects` agent tool. Emits `effect.created` SSE event. The node is inert until connected to an agent via `POST /agents/{id}/effects`.
+### PUT /skills/{name}
 
----
+Request mirrors `POST /skills` minus `name`; every field optional (only supplied fields change). The frontmatter `name` stays pinned to the path. **Response:** 200 with the summary shape. **Status:** 200, 400, 404, 413, 401, 503, 500.
 
-### GET /effects
+### DELETE /skills/{name}
 
-**Response:** `EffectNode[]`
+Soft-delete: the directory moves to `config.skills.dir/_archived/{name}-{date}-{uuid}/` and the index row is dropped (filesystem move happens **before** the DB delete, preserving the "if it's indexed it exists on disk" invariant). **Status:** 204, 404, 401, 503, 500.
 
-**Status:** 200, 500
+### POST /skills/{name}/files
 
----
+Multipart with a `path` field (relative path inside the skill) and a `content` field (the bytes; a file part's filename is used as `path` if `path` is omitted). **Status:** 201, 400 (`invalid_file_path` / `file_extension_denied`), 404, 413, 401, 503.
 
-### GET /effects/{id}
+### DELETE /skills/{name}/files/{path}
 
-**Response:** `EffectNode`
+Remove a supporting file. `SKILL.md` cannot be deleted this way (use `PUT /skills/{name}` to edit the body). **Status:** 204, 400, 404, 401, 503.
 
-**Status:** 200, 404 (`not_found`), 500
+### POST /agents/{id}/use_skill
 
----
-
-### PUT /effects/{id}
+A **user** invokes a skill, hosted on agent `{id}`. This is the legitimate channel for skills marked `disable-model-invocation: true` (which the agent-side `use_skill` tool refuses — those are meant to be human-triggered). The host agent supplies fork lineage + a model default and, in `contextual` mode, the inherited history; the skill still runs clean (no host persona).
 
 **Request:**
 ```json
 {
-  "title": "string",              // optional
-  "config": { },                   // optional
-  "discoverable": true             // optional
+  "name": "reviewer",
+  "inputs": { "diff": "…" },
+  "mode": "isolated"
 }
 ```
-
-**Response:** `EffectNode`
-
-**Status:** 200, 400 (`invalid_tool_name`), 404 (`not_found`), 500
-
-**Behavior:** Partial update — only provided fields are changed. Emits `effect.updated` SSE event. Config changes take effect on the next agent turn (tool definitions are resolved at turn start).
-
----
-
-### DELETE /effects/{id}
+- `name` (required): the skill to run.
+- `inputs` (optional object): substituted into the skill body — each key `k` fills `$k`, the whole object fills `$ARGUMENTS`.
+- `mode` (optional, default `"isolated"`): `isolated` = clean fork (no inherited history); `contextual` = fork inheriting the host agent's history. `inline` is **rejected** (`400 invalid_mode`) — it only makes sense inside an agent's own turn.
 
 **Response:**
 ```json
-{
-  "deleted": true
-}
+{ "fork_id": "uuid", "callback_id": "uuid" }
 ```
 
-**Status:** 200, 404 (`not_found`), 500
+**Status:** 201, 400 (`invalid_mode` / `host_terminated` / `host_is_ephemeral_fork`), 403 (`user_invocation_disabled` — skill has `user-invocable: false`), 404 (`host_not_found` / `skill_not_found`), 401, 503 (`skills_disabled`), 500 (`fork_create_failed` / `setup_failed`).
 
-**Behavior:** Deletes the effect node and all agent connections to it. Emits `effect.deleted` SSE event.
-
----
-
-### GET /effects/{id}/agents
-
-**Response:** `Agent[]` — agents connected to this effect node.
-
-**Status:** 200, 500
-
----
-
-## Agent Effects (Connections)
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | /agents/{id}/effects | Connect agent to effect node |
-| GET | /agents/{id}/effects | List agent's connected effect nodes |
-| DELETE | /agents/{id}/effects/{effect_id} | Disconnect agent from effect |
-
-### POST /agents/{id}/effects
-
-**Request:**
-```json
-{
-  "effect_id": "string"
-}
-```
-
-**Response:** `AgentEffect` (201)
-
-**Status:** 201, 400 (`missing_tool_name`, `tool_name_collision`), 404 (`not_found`), 409 (`agent_terminated`), 500
-
-**Behavior:** Connects the agent to the effect node. The effect's tool is injected into the agent's tool set on the next turn. Validates that the effect config has a `tool_name` and that it doesn't collide with a built-in tool or an existing effect on the same agent. Emits `agent.effect_connected` SSE event.
-
----
-
-### GET /agents/{id}/effects
-
-**Response:** `EffectNode[]` — effect nodes connected to this agent.
-
-**Status:** 200, 404 (`not_found`), 500
-
----
-
-### DELETE /agents/{id}/effects/{effect_id}
-
-**Response:**
-```json
-{
-  "disconnected": true
-}
-```
-
-**Status:** 200, 404 (`not_found`), 500
-
-**Behavior:** Removes the connection. The tool is removed from the agent's tool set on the next turn. Emits `agent.effect_disconnected` SSE event.
+**Behavior:** Forks the host with `asker = {kind: "user", id: current_user.id}`, seeds the rendered skill procedure as a `from_label='system'` row, pins a user-asker spawn callback, and queues a trigger as a `CallbackRequest`. Emits `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`. The fork answers via `send_message` with the `callback_id`; the result is persisted on the callback's `response_payload` and emitted as `user.callback_fulfilled` (or `user.callback_failed` if the fork dies first). Honors `user_invocable` but NOT `disable_model_invocation`. On setup failure the fork is rolled back via `lifecycle::terminate`.
 
 ---
 
 ## Integrations
 
-The `/agents/{id}/integrations` family is the kind-discriminated successor to the deprecated `/effects` surface. Tracks five kinds:
+The `/agents/{id}/integrations` family is the kind-discriminated home for HTTP, MCP, schedule, webhook, and watcher integrations. Tracks five kinds:
 
 - **`http`**: fully live (REST + agent tool `create_http_integration`). The catalog adds `auth_kind = url_inline` (URL-path credential substitution via `{{$credential}}` placeholder) and `credential_lookup_name` (sibling-credential reuse) — see [models.md](models.md) for the config shape.
 - **`schedule`**: live via the agent tool path (`create_schedule`, plus `list_schedules` / `update_schedule` / `delete_schedule` CRUD tools). REST POST returns 422 — agent tool is the headline path.

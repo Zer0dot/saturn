@@ -59,11 +59,6 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `schedule.fire_forked` | schedule_id, target_id, fork_id, callback_id, message | Ephemeral schedule fired and forked the target |
 | `user.callback_fulfilled` | callback_id, user_id, response, options | A user's outbound ask was answered — `response` carries the fork's reply inline |
 | `user.callback_failed` | callback_id, user_id, reason | A user's outbound ask failed (responder fork terminated or message deleted before processing) |
-| `effect.created` | id, node_type, title, config | Effect node created (deprecated: use `integration.*` instead) |
-| `effect.updated` | id, title?, config? | Effect node config or title changed (deprecated: use `integration.*` instead) |
-| `effect.deleted` | id | Effect node removed (deprecated: use `integration.*` instead) |
-| `agent.effect_connected` | agent_id, effect_node_id | Agent connected to effect (tool injected) |
-| `agent.effect_disconnected` | agent_id, effect_node_id | Agent disconnected from effect (tool removed) |
 | `github.connected` | github_login, by_user_id | A user completed GitHub OAuth; token now available to agents |
 | `github.disconnected` | by_user_id | A user cleared the GitHub connection |
 | `integration.created` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration created via `/agents/{id}/integrations`. `by` carries typed creator provenance. |
@@ -72,9 +67,11 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `integration.detached` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | One agent unhooked from an integration that still exists for other agents. Distinct from `integration.deleted` — the row survives. Emitted by `delete_schedule` when other agents stay attached. |
 | `integration.test_failed` | id, agent_id, kind, reason | `/test` endpoint called and the outbound HTTP call failed (non-2xx or transport error) |
 | `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule, webhook, or watcher fired and queued a message into the agent's inbox. Live for `kind="schedule"`, `kind="webhook"`, and `kind="watcher"` (watcher fires on non-empty stdout from the `poll_command`). When multiple agents are attached, `agent_id` names the first delivered recipient; per-recipient detail is in the accompanying `message.sent` events. |
-| `integration.promotion_requested` | id, agent_id, kind, rationale | Agent called `request_promotion`; reviewer flow started. _Reviewer flow — not yet shipped._ |
-| `integration.promoted` | id, agent_id, kind | Reviewer approved; integration's `scope` flips to `shared`. _Reviewer flow — not yet shipped._ |
-| `integration.promotion_rejected` | id, agent_id, kind, reason | Reviewer declined; integration stays `self_only`. _Reviewer flow — not yet shipped._ |
+| `skill.created` | agent_id, skill_name | Skill created. `agent_id` is null for operator/REST creation (`POST /skills` / `POST /skills/import`); it carries the authoring agent's id when an agent uses the `create_skill` tool. |
+| `skill.updated` | agent_id, skill_name | Skill body/frontmatter updated via `PUT /skills/{name}` (`agent_id` null) or the `update_skill` tool (`agent_id` set). |
+| `skill.deleted` | agent_id, skill_name | Skill soft-deleted (directory archived, index row dropped) via `DELETE /skills/{name}` (`agent_id` null) or the `delete_skill` tool (`agent_id` set). |
+| `skill.invoked` | caller_id, skill_name, ephemeral, fork_id | A skill was invoked. `caller_id` is the agent id (agent tool) or `"user:<id>"` (REST user invocation). `ephemeral=true` + a `fork_id` for fork modes (isolated/contextual); `ephemeral=false` + null `fork_id` for inline. |
+| `skill_scout.ran` | agent_id | A skill scout was dispatched for `agent_id` (a persistent agent) — an ephemeral fork that reviews recent work and may author a skill. Correlate with `skill.created` carrying the same `agent_id` to read the scout's hit rate (a scout that authors nothing emits only this event). |
 | `provider_key.updated` | provider, kind, set_by_user_id | BYOK provider API key set (`kind="set"`) or removed (`kind="removed"`) via `POST/DELETE /provider-keys`. Value NEVER in payload. |
 | `models.updated` | provider | `GET /models` dispatchability may have shifted — fires alongside `provider_key.updated` on every BYOK set/remove. `provider` names the slot that mutated. Visualizer refetches `/models` (or updates client-side entries with matching `provider`). |
 | `settings.tier_models_updated` | tier, model, set_by_user_id | Per-tier model alias was set (`model` = alias string) or reverted to `saturn.toml` default (`model = null`) via `POST/DELETE /settings/tier-models`. Per-key delta — POSTing multiple tiers emits one event per modified key. |
@@ -535,72 +532,6 @@ A user's outbound ask failed before being answered. Reasons:
 - `"responder_terminated"`: the fork (or any agent in its cascade chain) was terminated before fulfilling.
 - `"Message deleted before processing"`: the queued question message was deleted before the fork picked it up.
 
-### effect.created
-
-> **Deprecated.** Use `integration.created` instead. Still emitted today; will be retired once the visualizer migrates off `effect.*`.
-
-```json
-{
-  "type": "effect_node_created",
-  "id": "uuid",
-  "node_type": "http",
-  "title": "Baymax speak",
-  "config": { "tool_name": "speak", "url": "http://localhost:8080/speak", "..." : "..." }
-}
-```
-
-### effect.updated
-
-> **Deprecated.** Use `integration.updated` instead. Still emitted today; will be retired once the visualizer migrates off `effect.*`.
-
-```json
-{
-  "type": "effect_node_updated",
-  "id": "uuid",
-  "title": "New title",
-  "config": null
-}
-```
-
-Only changed fields are present; unchanged fields are `null`.
-
-### effect.deleted
-
-> **Deprecated.** Use `integration.deleted` instead. Still emitted today; will be retired once the visualizer migrates off `effect.*`.
-
-```json
-{
-  "type": "effect_node_deleted",
-  "id": "uuid"
-}
-```
-
-All agent connections to this effect are also removed.
-
-### agent.effect_connected
-
-```json
-{
-  "type": "agent_effect_connected",
-  "agent_id": "uuid",
-  "effect_node_id": "uuid"
-}
-```
-
-The effect's tool will be available to the agent starting on its next turn.
-
-### agent.effect_disconnected
-
-```json
-{
-  "type": "agent_effect_disconnected",
-  "agent_id": "uuid",
-  "effect_node_id": "uuid"
-}
-```
-
-The effect's tool will be removed from the agent's tool set on the next turn.
-
 ### github.connected
 
 ```json
@@ -661,6 +592,43 @@ The event is **not** emitted when zero agents end up receiving the message (orph
 ```
 
 Emitted when a BYOK provider key is set or removed via `POST /provider-keys` / `DELETE /provider-keys/{provider}`. `provider` is one of `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, `deepseek`. `kind` is `"set"` (POST) or `"removed"` (DELETE). The key value is **never** part of the payload — visualizer should re-call `GET /provider-keys` only if it needs the updated boolean summary; the wire shape carries enough state to update inline.
+
+### skill.created / skill.updated / skill.deleted
+
+```json
+{
+  "type": "skill_created",
+  "agent_id": null,
+  "skill_name": "release-notes"
+}
+```
+
+Fired on skill mutations. `agent_id` is `null` for operator/REST-driven changes (`POST /skills`, `POST /skills/import`, `PUT /skills/{name}`, `DELETE /skills/{name}`); it carries the authoring agent's id when an agent drives the change via the `create_skill` / `update_skill` / `delete_skill` tools. The visualizer can refetch `GET /skills` (or the single skill) on any of these — the payload is a lightweight signal, not the full skill.
+
+### skill.invoked
+
+```json
+{
+  "type": "skill_invoked",
+  "caller_id": "user:user-xyz",
+  "skill_name": "reviewer",
+  "ephemeral": true,
+  "fork_id": "uuid"
+}
+```
+
+Emitted when a skill is invoked. `caller_id` is the calling agent's id (agent-side `use_skill` tool) or `"user:<id>"` (the `POST /agents/{id}/use_skill` user-invocation endpoint). For fork modes (`isolated` / `contextual`) `ephemeral` is `true` and `fork_id` names the skill-execution fork — the eventual result arrives on that fork's callback (`callback.fulfilled` for an agent caller, `user.callback_fulfilled` for a user caller). For `inline` mode `ephemeral` is `false` and `fork_id` is `null` (the procedure ran in the caller's own turn — no fork). Accompanied by `agent.spawned` + `callback.created` + `message.sent` for fork modes.
+
+### skill_scout.ran
+
+```json
+{
+  "type": "skill_scout_ran",
+  "agent_id": "agent-abc"
+}
+```
+
+Emitted when a **skill scout** is dispatched for a persistent agent — an ephemeral fork that reviews the agent's recent work and may author a skill on its behalf. The scout is accompanied by the usual fork-spawn events (`agent.spawned` + `callback.created` + `message.sent`). If it authors a skill, a `skill.created` with the **same `agent_id`** follows (the skill is attributed to the parent, not the fork); a scout that finds nothing skill-shaped emits only `skill_scout.ran`. Correlating the two gives the scout's fire rate and hit rate.
 
 ## Event Lifecycles
 
