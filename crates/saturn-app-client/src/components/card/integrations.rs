@@ -477,6 +477,7 @@ fn IntegrationRow(
     };
 
     let summary_for_body = summary.clone();
+    let id_short = short_id(&summary.id);
 
     rsx! {
         div {
@@ -522,6 +523,15 @@ fn IntegrationRow(
                 span { "{provenance.label}" }
                 span { class: "text-gray-700", "·" }
                 span { "{relative_time(summary.created_at as f64)}" }
+                span { class: "text-gray-700", "·" }
+                // Integration id (first 8 chars) — lets a runtime log line
+                // (`integration_id=…`) be matched back to this row. Full id in
+                // the tooltip.
+                span {
+                    class: "font-mono text-gray-400",
+                    title: "{summary.id}",
+                    "{id_short}"
+                }
             }
         }
     }
@@ -709,5 +719,27 @@ fn resolve_provenance(
     ProvenanceLabel {
         label: "shared".to_string(),
         color: None,
+    }
+}
+
+/// First 8 chars of an integration UUID — enough to eyeball-match a runtime
+/// log's `integration_id=…` to its row, with the full id carried in the tooltip.
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_id_takes_first_eight_chars() {
+        assert_eq!(short_id("d1d9ac76-572b-4042-ba8d-234a84c53767"), "d1d9ac76");
+    }
+
+    #[test]
+    fn short_id_handles_shorter_input() {
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id(""), "");
     }
 }
