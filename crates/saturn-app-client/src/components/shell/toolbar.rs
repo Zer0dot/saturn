@@ -8,7 +8,7 @@ use crate::helpers::errors::report_api_error;
 use crate::helpers::hooks::use_tick;
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DispatcherState, GithubAuthState, GraphState,
-    ToastKind, ToastState, UiState, WorkstreamState,
+    ToastKind, ToastState, UiState,
 };
 use crate::net::api;
 
@@ -33,7 +33,6 @@ fn hide_popover_by_id(id: &str) {
 #[component]
 pub fn Toolbar() -> Element {
     let graph = use_context::<Signal<GraphState>>();
-    let workstreams = use_context::<Signal<WorkstreamState>>();
     let mut ui = use_context::<Signal<UiState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
 
@@ -52,7 +51,7 @@ pub fn Toolbar() -> Element {
     // Single read of `graph` so the component subscribes once and we don't
     // risk a transient .write() racing with the other reads as the file
     // grows. Stop-all live/executing counts target non-terminated agents.
-    let (agent_count, message_count, live_count, executing_count) = {
+    let (agent_count, live_count, executing_count) = {
         let g = graph.read();
         let mut live = 0u32;
         let mut executing = 0u32;
@@ -65,9 +64,8 @@ pub fn Toolbar() -> Element {
                 executing += 1;
             }
         }
-        (g.agent_count(), g.message_count(), live, executing)
+        (g.agent_count(), live, executing)
     };
-    let ws_count = workstreams.read().count();
     let display_name = current_user
         .read()
         .user
@@ -111,10 +109,6 @@ pub fn Toolbar() -> Element {
                 }
                 span { class: "w-px h-3.5 bg-gray-700" }
                 Counter { label: "AGENTS", value: agent_count as i64 }
-                span { class: "text-mute opacity-50", "·" }
-                Counter { label: "MESSAGES", value: message_count as i64 }
-                span { class: "text-mute opacity-50", "·" }
-                Counter { label: "WORKSTREAMS", value: ws_count as i64 }
                 if let Some(name) = display_name {
                     span { class: "w-px h-3.5 bg-gray-700" }
                     span {

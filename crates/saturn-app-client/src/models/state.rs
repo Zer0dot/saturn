@@ -17,10 +17,6 @@ impl GraphState {
         self.nodes.len()
     }
 
-    pub fn message_count(&self) -> u32 {
-        self.edges.values().map(|e| e.message_count).sum()
-    }
-
     pub fn find_edge_mut(&mut self, from: &str, to: &str) -> Option<&mut Edge> {
         self.edges.get_mut(&(from.to_string(), to.to_string()))
     }
@@ -322,12 +318,6 @@ pub struct DispatcherState {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WorkstreamState {
     pub workstreams: HashMap<String, WorkstreamInfo>,
-}
-
-impl WorkstreamState {
-    pub fn count(&self) -> usize {
-        self.workstreams.len()
-    }
 }
 
 /// Per-agent history buffer high watermark: drain when exceeded.
