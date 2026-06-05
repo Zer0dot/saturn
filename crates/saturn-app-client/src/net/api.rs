@@ -173,6 +173,17 @@ impl From<GraphNodeData> for AgentNode {
     }
 }
 
+/// Whether a `/graph` edge should survive bootstrap hydration: both endpoints
+/// must exist as nodes AND neither may be an ephemeral fork. Mirrors the live
+/// `handle_message_sent` invariant (net/sse.rs) — a persistent message edge
+/// to/from a fork outlives the fork's ~1s lifetime and, after a refresh, would
+/// render as a stray solid line straight to the orbiting fork. The live path
+/// never creates such edges; the hydration path must drop them to match.
+pub fn keep_bootstrap_edge(nodes: &HashMap<String, AgentNode>, from: &str, to: &str) -> bool {
+    let persistent = |id: &str| nodes.get(id).is_some_and(|n| !n.is_ephemeral());
+    persistent(from) && persistent(to)
+}
+
 /// Deterministic fallback position for a node id. Used when bootstrap or a
 /// spawn event doesn't have a better position (no localStorage, no viz-server
 /// seed). Produces a ring around the origin scaled by the id hash so nodes
@@ -1236,4 +1247,56 @@ pub async fn post_github_disconnect() -> Result<(), String> {
         false,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nodes_for(
+        entries: &[(&str, Option<&str>)],
+    ) -> HashMap<String, AgentNode> {
+        entries
+            .iter()
+            .map(|(id, ephemeral_parent)| {
+                (
+                    id.to_string(),
+                    AgentNode::new(
+                        id.to_string(),
+                        id.to_string(),
+                        None,
+                        None,
+                        ephemeral_parent.map(str::to_string),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keeps_edge_between_two_persistent_nodes() {
+        let nodes = nodes_for(&[("a", None), ("b", None)]);
+        assert!(keep_bootstrap_edge(&nodes, "a", "b"));
+    }
+
+    #[test]
+    fn drops_edge_to_ephemeral_fork() {
+        // A → fork(of B): the live path skips this; bootstrap must too, else it
+        // rehydrates as a stray solid line to the orbiting fork.
+        let nodes = nodes_for(&[("a", None), ("fork", Some("b"))]);
+        assert!(!keep_bootstrap_edge(&nodes, "a", "fork"));
+    }
+
+    #[test]
+    fn drops_edge_from_ephemeral_fork() {
+        let nodes = nodes_for(&[("fork", Some("b")), ("a", None)]);
+        assert!(!keep_bootstrap_edge(&nodes, "fork", "a"));
+    }
+
+    #[test]
+    fn drops_edge_with_missing_endpoint() {
+        let nodes = nodes_for(&[("a", None)]);
+        assert!(!keep_bootstrap_edge(&nodes, "a", "ghost"));
+        assert!(!keep_bootstrap_edge(&nodes, "ghost", "a"));
+    }
 }

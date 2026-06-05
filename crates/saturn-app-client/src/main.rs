@@ -429,16 +429,19 @@ fn App() -> Element {
                         let node: AgentNode = node_data.into();
                         nodes.insert(node.id.clone(), node);
                     }
-                    // Filter out edges whose endpoints don't exist as nodes.
-                    // Saturn may still include edges sourced at the legacy "user"
-                    // sentinel; since we no longer render a user node, those
-                    // would orphan-render as phantom lines.
+                    // Keep only edges whose endpoints both exist as persistent
+                    // nodes. Drops edges sourced at the legacy "user" sentinel
+                    // (no user node → orphan phantom lines) and edges touching
+                    // an ephemeral fork — the latter mirrors the live
+                    // `handle_message_sent` skip so an in-flight `ask_agent`
+                    // doesn't rehydrate as a stray solid line to the orbiting
+                    // fork. See `net::api::keep_bootstrap_edge`.
                     let edges: HashMap<EdgeKey, Edge> = resp
                         .edges
                         .into_iter()
                         .map(|e| -> Edge { e.into() })
                         .filter(|edge| {
-                            nodes.contains_key(&edge.from) && nodes.contains_key(&edge.to)
+                            net::api::keep_bootstrap_edge(&nodes, &edge.from, &edge.to)
                         })
                         .map(|edge| ((edge.from.clone(), edge.to.clone()), edge))
                         .collect();
