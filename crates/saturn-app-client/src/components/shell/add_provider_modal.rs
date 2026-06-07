@@ -191,12 +191,11 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                                 onclick: {
                                     let url = url.to_string();
                                     let label = label.to_string();
+                                    // A preset is a full identity pick (name + URL), so always
+                                    // override the name — clicking Zen then Go must land on "Go".
                                     move |_| {
                                         base_url.set(url.clone());
-                                        // Prefill the name too, but don't clobber a name the user already typed.
-                                        if display_name.read().trim().is_empty() {
-                                            display_name.set(label.clone());
-                                        }
+                                        display_name.set(label.clone());
                                     }
                                 },
                                 "{label}"
