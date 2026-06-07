@@ -1,5 +1,6 @@
 mod agent;
 mod camera;
+mod custom_providers;
 mod edge;
 mod events;
 mod integration;
@@ -16,6 +17,7 @@ mod workstream;
 
 pub use agent::*;
 pub use camera::*;
+pub use custom_providers::*;
 pub use edge::*;
 pub use events::*;
 pub use integration::*;

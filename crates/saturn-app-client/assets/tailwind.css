@@ -399,6 +399,9 @@
   .mr-1 {
     margin-right: calc(var(--spacing) * 1);
   }
+  .-mb-2 {
+    margin-bottom: calc(var(--spacing) * -2);
+  }
   .mb-0\.5 {
     margin-bottom: calc(var(--spacing) * 0.5);
   }
@@ -582,6 +585,9 @@
   .w-\[440px\] {
     width: 440px;
   }
+  .w-\[460px\] {
+    width: 460px;
+  }
   .w-\[480px\] {
     width: 480px;
   }
@@ -605,6 +611,9 @@
   }
   .max-w-\[95vw\] {
     max-width: 95vw;
+  }
+  .max-w-\[140px\] {
+    max-width: 140px;
   }
   .max-w-\[200px\] {
     max-width: 200px;
@@ -1008,6 +1017,9 @@
   }
   .bg-amber {
     background-color: var(--color-amber);
+  }
+  .bg-amber-400 {
+    background-color: var(--color-amber-400);
   }
   .bg-amber-800 {
     background-color: var(--color-amber-800);
@@ -1524,6 +1536,12 @@
       color: color-mix(in oklab, var(--color-amber-400) 80%, transparent);
     }
   }
+  .text-amber-400\/90 {
+    color: color-mix(in srgb, #e89a3c 90%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      color: color-mix(in oklab, var(--color-amber-400) 90%, transparent);
+    }
+  }
   .text-amber\/70 {
     color: color-mix(in srgb, #e89a3c 70%, transparent);
     @supports (color: color-mix(in lab, red, red)) {
@@ -1683,6 +1701,12 @@
   .text-rose-300 {
     color: var(--color-rose-300);
   }
+  .text-rose-300\/80 {
+    color: color-mix(in srgb, #ffb070 80%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      color: color-mix(in oklab, var(--color-rose-300) 80%, transparent);
+    }
+  }
   .text-sky {
     color: var(--color-sky);
   }
@@ -1717,9 +1741,6 @@
   }
   .opacity-40 {
     opacity: 40%;
-  }
-  .opacity-50 {
-    opacity: 50%;
   }
   .opacity-60 {
     opacity: 60%;
@@ -2054,6 +2075,16 @@
     &:hover {
       @media (hover: hover) {
         background-color: var(--color-gray-800);
+      }
+    }
+  }
+  .hover\:bg-gray-800\/40 {
+    &:hover {
+      @media (hover: hover) {
+        background-color: color-mix(in srgb, #141a24 40%, transparent);
+        @supports (color: color-mix(in lab, red, red)) {
+          background-color: color-mix(in oklab, var(--color-gray-800) 40%, transparent);
+        }
       }
     }
   }

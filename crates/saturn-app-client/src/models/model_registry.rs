@@ -20,6 +20,14 @@ pub struct ModelEntry {
     pub provider: String,
     /// Human-readable display label.
     pub label: String,
+    /// Display grouping for the picker — the provider family for built-ins
+    /// (`Anthropic`, `Moonshot (Kimi)`) or the provider's display name for
+    /// custom-provider models (`OpenCode Go`). Drives the `<optgroup>` buckets
+    /// so custom models read as their own provider instead of flat alongside
+    /// built-ins. `#[serde(default)]` tolerates a Saturn build that predates
+    /// the field (empty → a generic bucket).
+    #[serde(default)]
+    pub group: String,
     /// Server-computed snapshot: `true` iff `provider`'s BYOK slot is set.
     pub dispatchable: bool,
 }

@@ -1,3 +1,4 @@
+mod add_provider_modal;
 mod dev_panel;
 pub mod inputs;
 mod modal_backdrop;
@@ -10,6 +11,7 @@ mod status_bar;
 mod toasts;
 mod toolbar;
 
+pub use add_provider_modal::AddProviderModal;
 pub use dev_panel::*;
 pub use inputs::{LabeledInput, LabeledTextarea};
 pub use modal_backdrop::ModalBackdrop;

@@ -10,6 +10,11 @@ const DEBOUNCE_MS: u32 = 1000;
 /// How long the first-save "Saved!" flash stays up before reverting to "Save".
 const JUST_SAVED_FLASH_MS: u32 = 2000;
 
+/// One model-picker `<option>`: `(value /* alias id */, display label, disabled)`.
+type ModelOption = (String, String, bool);
+/// One `<optgroup>`: `(group heading, its options)`.
+type ModelGroup = (String, Vec<ModelOption>);
+
 /// Decide the initial `save_status` for a (re-)seeded ConfigView. Returns
 /// `"Saved"` when this agent carries a fresh `just_saved` marker (the local-N →
 /// UUID re-key path), so the reused panel flashes "Saved!" on first spawn;
@@ -209,24 +214,35 @@ pub fn ConfigView(agent_id: String) -> Element {
         tiers
     };
     let stored_in_registry = model.is_empty() || registry.models.iter().any(|m| m.id == model);
-    let registry_entries: Vec<(String, String, bool)> = registry
-        .models
-        .iter()
-        .map(|m| {
-            let tiers = tiers_for_alias(&m.id);
-            let base = if tiers.is_empty() {
-                m.label.clone()
-            } else {
-                format!("{} ({})", tiers.join("/"), m.label)
-            };
-            let label = if m.dispatchable {
-                base
-            } else {
-                format!("{base} — no key")
-            };
-            (m.id.clone(), label, !m.dispatchable)
-        })
-        .collect();
+    // Bucket entries by their `group` (provider family for built-ins, provider
+    // display name for custom providers) so the picker renders one `<optgroup>`
+    // per provider and custom models read under their own heading instead of
+    // flat alongside the built-ins. First-seen order is preserved, which keeps
+    // built-ins (returned first by `/models`) above the custom groups.
+    let mut grouped_entries: Vec<ModelGroup> = Vec::new();
+    for m in registry.models.iter() {
+        let tiers = tiers_for_alias(&m.id);
+        let base = if tiers.is_empty() {
+            m.label.clone()
+        } else {
+            format!("{} ({})", tiers.join("/"), m.label)
+        };
+        let label = if m.dispatchable {
+            base
+        } else {
+            format!("{base} — no key")
+        };
+        let entry = (m.id.clone(), label, !m.dispatchable);
+        let group_label = if m.group.is_empty() {
+            "Models".to_string()
+        } else {
+            m.group.clone()
+        };
+        match grouped_entries.iter_mut().find(|(g, _)| g == &group_label) {
+            Some((_, v)) => v.push(entry),
+            None => grouped_entries.push((group_label, vec![entry])),
+        }
+    }
 
     // What the agent's null-model path resolves to: the alias the user's
     // currently-selected default tier maps to. "Default (haiku)" is more
@@ -345,12 +361,17 @@ pub fn ConfigView(agent_id: String) -> Element {
                             "{model} (unknown)"
                         }
                     }
-                    for (value, label, is_disabled) in registry_entries.iter() {
-                        option {
-                            value: "{value}",
-                            selected: value == &model,
-                            disabled: *is_disabled,
-                            "{label}"
+                    for (group_label, entries) in grouped_entries.iter() {
+                        optgroup {
+                            label: "{group_label}",
+                            for (value, label, is_disabled) in entries.iter() {
+                                option {
+                                    value: "{value}",
+                                    selected: value == &model,
+                                    disabled: *is_disabled,
+                                    "{label}"
+                                }
+                            }
                         }
                     }
                 }
