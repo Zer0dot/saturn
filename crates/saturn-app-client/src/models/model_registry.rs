@@ -37,6 +37,10 @@ pub struct ModelsResponse {
     pub models: Vec<ModelEntry>,
 }
 
+/// `(group heading, [(model id, display label)])` buckets for a grouped model
+/// `<select>`. Factored out to keep clippy's `type_complexity` lint quiet.
+pub type GroupedModels = Vec<(String, Vec<(String, String)>)>;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelsState {
     pub models: Vec<ModelEntry>,
@@ -55,6 +59,38 @@ impl ModelsState {
             .map(|m| m.id.clone())
             .collect()
     }
+
+    /// Dispatchable entries bucketed by `group` (provider family for built-ins,
+    /// provider display name for custom providers) for the picker's
+    /// `<optgroup>`s. First-seen order is preserved, which keeps built-ins
+    /// (returned first by `/models`) above the custom groups. An empty `group`
+    /// (older Saturn) falls back to a generic "Models" bucket.
+    pub fn dispatchable_grouped(&self) -> GroupedModels {
+        let mut groups: GroupedModels = Vec::new();
+        for m in self.models.iter().filter(|m| m.dispatchable) {
+            let group = if m.group.is_empty() {
+                "Models".to_string()
+            } else {
+                m.group.clone()
+            };
+            let entry = (m.id.clone(), m.label.clone());
+            match groups.iter_mut().find(|(g, _)| g == &group) {
+                Some((_, v)) => v.push(entry),
+                None => groups.push((group, vec![entry])),
+            }
+        }
+        groups
+    }
+
+    /// Display label for a model `id` across the full registry (dispatchable or
+    /// not), so a tier pointing at a now-keyless model still shows its name
+    /// rather than the raw genai id.
+    pub fn label_for(&self, id: &str) -> Option<String> {
+        self.models
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.label.clone())
+    }
 }
 
 #[cfg(test)]
@@ -67,6 +103,9 @@ mod tests {
             genai_name: format!("{provider}::{id}"),
             provider: provider.into(),
             label: id.into(),
+            // Tests treat the `provider` arg as the display group too — it's
+            // the axis `dispatchable_grouped` buckets on.
+            group: provider.into(),
             dispatchable,
         }
     }
@@ -95,6 +134,42 @@ mod tests {
             loaded: true,
         };
         assert!(state.dispatchable_ids().is_empty());
+    }
+
+    #[test]
+    fn dispatchable_grouped_buckets_by_group_and_skips_keyless() {
+        let state = ModelsState {
+            models: vec![
+                entry("haiku", "Anthropic", true),
+                entry("sonnet", "Anthropic", true),
+                entry("glm-5.1", "OpenCode Go", true),
+                entry("kimi", "Moonshot", false), // no key → excluded
+            ],
+            loaded: true,
+        };
+        let groups = state.dispatchable_grouped();
+        // First-seen order: Anthropic before the custom group; kimi dropped.
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "Anthropic");
+        assert_eq!(
+            groups[0].1,
+            vec![
+                ("haiku".to_string(), "haiku".to_string()),
+                ("sonnet".to_string(), "sonnet".to_string()),
+            ]
+        );
+        assert_eq!(groups[1].0, "OpenCode Go");
+        assert_eq!(groups[1].1, vec![("glm-5.1".to_string(), "glm-5.1".to_string())]);
+    }
+
+    #[test]
+    fn label_for_resolves_even_when_not_dispatchable() {
+        let state = ModelsState {
+            models: vec![entry("kimi", "Moonshot", false)],
+            loaded: true,
+        };
+        assert_eq!(state.label_for("kimi"), Some("kimi".to_string()));
+        assert_eq!(state.label_for("nope"), None);
     }
 
     #[test]

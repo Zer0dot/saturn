@@ -453,6 +453,7 @@ mod tests {
             genai_name: format!("{provider}::{id}"),
             provider: provider.into(),
             label: id.into(),
+            group: provider.into(),
             dispatchable: true,
         }
     }

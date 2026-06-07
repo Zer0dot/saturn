@@ -940,6 +940,7 @@ fn TierModelsSection() -> Element {
 #[component]
 fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
     let mut tier_models = use_context::<Signal<TierModelsState>>();
+    let models_registry = use_context::<Signal<ModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
     let mut just_saved = use_signal(|| false);
@@ -963,6 +964,17 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
     // disabled option so the dropdown reflects reality.
     let current_in_list = aliases.iter().any(|a| a == &displayed);
     let displayed_for_handler = displayed.clone();
+    // Grouped dispatchable entries + a label for the currently-stored value so
+    // the dropdown reads as friendly labels under provider headings rather than
+    // raw genai ids (e.g. `openai::minimax-m2.7`). Value stays the id, so the
+    // save/validation path below is unchanged.
+    let (grouped, displayed_label) = {
+        let reg = models_registry.read();
+        (
+            reg.dispatchable_grouped(),
+            reg.label_for(&displayed).unwrap_or_else(|| displayed.clone()),
+        )
+    };
 
     let on_change = move |evt: Event<FormData>| {
         if saving() {
@@ -1143,14 +1155,19 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
                         value: "{displayed}",
                         selected: true,
                         disabled: true,
-                        "{displayed} (no key)"
+                        "{displayed_label} (no key)"
                     }
                 }
-                for alias in aliases.iter() {
-                    option {
-                        value: "{alias}",
-                        selected: alias == &displayed,
-                        "{alias}"
+                for (group_label, entries) in grouped.iter() {
+                    optgroup {
+                        label: "{group_label}",
+                        for (id, label) in entries.iter() {
+                            option {
+                                value: "{id}",
+                                selected: id == &displayed,
+                                "{label}"
+                            }
+                        }
                     }
                 }
             }
