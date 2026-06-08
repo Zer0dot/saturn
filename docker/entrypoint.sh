@@ -29,15 +29,28 @@ case "$ROLE" in
     mkdir -p /data/state
     chown root:root /data/state
     chmod 0700      /data/state
-    # Migrate DBs from the old /data-root location into the protected dir
-    # (one-time; runs before Saturn/viz open them, so the move is clean).
-    # One-directional: reverting SATURN_DATABASE__PATH/VIZ_DB_PATH to /data
-    # without moving the DBs back leaves the live data orphaned in /data/state.
-    for f in saturn.db saturn.db-wal saturn.db-shm viz.db viz.db-wal viz.db-shm; do
-      if [ -f "/data/$f" ] && [ ! -f "/data/state/$f" ]; then
-        mv "/data/$f" "/data/state/$f"
+    # Reconcile each DB's on-disk location with where the app is *configured*
+    # to look (SATURN_DATABASE__PATH / VIZ_DB_PATH). Gated on the config: only
+    # act when it points into /data/state, otherwise we'd orphan data the
+    # running app still reads from /data. Per-DB and WAL-atomic — a DB's
+    # -wal/-shm only ever travel *with* their own DB, never onto a foreign one.
+    #
+    #   target exists  → it's the live DB; delete any stray /data/<db>* the app
+    #                    created when the env was briefly wrong (a fresh empty
+    #                    DB + its WAL). Never moves that WAL onto the real DB.
+    #   target missing → first relocation: move the DB plus its own -wal/-shm.
+    reconcile_db() {
+      base="$1"
+      if [ -f "/data/state/$base" ]; then
+        rm -f "/data/$base" "/data/$base-wal" "/data/$base-shm"
+      elif [ -f "/data/$base" ]; then
+        for ext in "" "-wal" "-shm"; do
+          [ -f "/data/$base$ext" ] && mv "/data/$base$ext" "/data/state/$base$ext"
+        done
       fi
-    done
+    }
+    case "${SATURN_DATABASE__PATH:-}" in /data/state/*) reconcile_db saturn.db ;; esac
+    case "${VIZ_DB_PATH:-}"           in /data/state/*) reconcile_db viz.db ;; esac
 
     mkdir -p /data/uploads /data/workspace
     chown agent:agent /data/uploads /data/workspace

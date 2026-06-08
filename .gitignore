@@ -12,3 +12,6 @@ viz-server.db
 .env
 .env.*
 !.env.example
+
+# Local-only scratch (postmortems, notes) — never committed
+.local/
