@@ -246,6 +246,7 @@ pub fn TutorialOverlay() -> Element {
                         &title,
                         Some(script::ORCHESTRATOR_SYSTEM_PROMPT),
                         model.as_deref(),
+                        None,
                     )
                     .await
                     {

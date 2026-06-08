@@ -372,10 +372,11 @@ fn App() -> Element {
         // concurrently via join4; `loaded = true` is asserted on every
         // outcome so the gate fails CLOSED on network errors.
         wasm_bindgen_futures::spawn_local(async move {
-            let (pk_res, tm_res, dt_res, models_res) = futures_util::future::join4(
+            let (pk_res, tm_res, dt_res, re_res, models_res) = futures_util::future::join5(
                 net::api::fetch_provider_keys(),
                 net::api::fetch_tier_models(),
                 net::api::fetch_default_tier(),
+                net::api::fetch_default_reasoning_effort(),
                 net::api::fetch_models(),
             )
             .await;
@@ -406,6 +407,14 @@ fn App() -> Element {
                     Err(e) => {
                         helpers::errors::report_api_error(&mut toasts, "Fetch default tier", &e)
                     }
+                }
+                match re_res {
+                    Ok(value) => st.default_reasoning_effort = value,
+                    Err(e) => helpers::errors::report_api_error(
+                        &mut toasts,
+                        "Fetch default reasoning effort",
+                        &e,
+                    ),
                 }
                 st.loaded = true;
             }

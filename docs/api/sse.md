@@ -76,6 +76,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `models.updated` | provider | `GET /models` dispatchability may have shifted — fires alongside `provider_key.updated` on every BYOK set/remove. `provider` names the slot that mutated. Visualizer refetches `/models` (or updates client-side entries with matching `provider`). |
 | `settings.tier_models_updated` | tier, model, set_by_user_id | Per-tier model alias was set (`model` = alias string) or reverted to `saturn.toml` default (`model = null`) via `POST/DELETE /settings/tier-models`. Per-key delta — POSTing multiple tiers emits one event per modified key. |
 | `settings.default_tier_updated` | tier, set_by_user_id | Default-tier selector changed via `POST /settings/models/default`. `tier` is one of `cheap`/`normal`/`powerful`. |
+| `settings.reasoning_effort_updated` | value, set_by_user_id | Global default reasoning effort changed via `POST /settings/reasoning-effort`. `value` is one of `off`/`low`/`medium`/`high`. |
 
 ## Event Details
 

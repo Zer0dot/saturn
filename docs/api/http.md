@@ -308,7 +308,8 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
   "system_prompt": "string",       // optional, per-agent system prompt addendum
-  "model": "string"                // optional, model alias OR namespaced genai string
+  "model": "string",               // optional, model alias OR namespaced genai string
+  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high" (null = inherit global default)
 }
 ```
 
@@ -348,13 +349,17 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
-  "model": "string"                // optional, model alias OR namespaced genai string
+  "model": "string",               // optional, model alias OR namespaced genai string
+  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high" (null = inherit global default)
 }
 ```
 
 The `model` field accepts the same value space as `POST /agents` — see that
 endpoint for the full alias resolution contract. Typos are rejected with
 400 `unknown_model` (the previous stored value is unchanged on rejection).
+`reasoning_effort` is validated against `off`/`low`/`medium`/`high`
+(400 `invalid_reasoning_effort` otherwise); `null`/omitted leaves it inheriting
+the global `/settings/reasoning-effort` default.
 
 **Response:** `Agent`
 
@@ -1375,6 +1380,8 @@ Stored values are **alias strings as POSTed** (e.g. `"kimi"`, `"haiku"`, or a ra
 | DELETE | /settings/tier-models/{tier} | Revert a single tier to `saturn.toml`/compile default |
 | GET | /settings/models/default | Read the current default-tier selector |
 | POST | /settings/models/default | Set the default-tier selector |
+| GET | /settings/reasoning-effort | Read the global default reasoning effort |
+| POST | /settings/reasoning-effort | Set the global default reasoning effort |
 
 ### GET /settings/tier-models
 
@@ -1430,6 +1437,26 @@ Emitted on `POST /settings/models/default`. Payload:
 
 ```json
 { "tier": "powerful", "set_by_user_id": "user-xyz" }
+```
+
+### GET /settings/reasoning-effort
+
+**Response:** `{value: "off"|"low"|"medium"|"high"}`. Returns the stored global default reasoning effort, or `tiers.default_reasoning_effort` from `saturn.toml` (default `"medium"`) when unset.
+
+**Status:** 200, 401.
+
+### POST /settings/reasoning-effort
+
+**Body:** `{value: "off"|"low"|"medium"|"high"}`. The global default applied to any agent whose `reasoning_effort` is `null`. Model-agnostic — passed to genai unconditionally, which no-ops it for models that can't reason.
+
+**Status:** 204 (success), 400 (`invalid_reasoning_effort`), 401.
+
+### SSE: `settings.reasoning_effort_updated`
+
+Emitted on `POST /settings/reasoning-effort`. Payload:
+
+```json
+{ "value": "high", "set_by_user_id": "user-xyz" }
 ```
 
 ## Provider keys (BYOK)

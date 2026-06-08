@@ -80,24 +80,51 @@ fn has_tool_calls(content: &Value) -> bool {
 /// parts. Returns None if there's no text content worth rendering.
 ///
 /// This is used to split mixed Assistant+ToolCall entries into two display
-/// items: the text portion becomes a chat bubble, then the tool call follows
-/// as a ToolUseRow. Without this, the "thinking out loud" text that agents
-/// emit before calling a tool would be silently dropped.
+/// items: the text/reasoning portion becomes a chat bubble, then the tool call
+/// follows as a ToolUseRow. Without this, the "thinking out loud" text *and* the
+/// captured `ReasoningContent` an agent emits before calling a tool would be
+/// silently dropped (the bubble renders both — see `ChatBubbleAssistant`).
 fn extract_text_parts(content: &Value) -> Option<Value> {
     let arr = content.as_array()?;
-    let text_parts: Vec<Value> = arr
+    let is_reasoning = |item: &Value| {
+        item.get("ReasoningContent")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let parts: Vec<Value> = arr
         .iter()
-        .filter(|item| get_text(item).is_some())
+        .filter(|item| get_text(item).is_some() || is_reasoning(item))
         .cloned()
         .collect();
-    let has_content = text_parts
+    let has_content = parts
         .iter()
-        .any(|item| get_text(item).is_some_and(|s| !s.trim().is_empty()));
+        .any(|item| get_text(item).is_some_and(|s| !s.trim().is_empty()) || is_reasoning(item));
     if has_content {
-        Some(Value::Array(text_parts))
+        Some(Value::Array(parts))
     } else {
         None
     }
+}
+
+/// Join any `ReasoningContent` parts (genai normalizes extended-thinking /
+/// `reasoning_content` from Anthropic, Kimi, DeepSeek, etc. into this variant)
+/// from an assistant entry's content array. `None` when there's no reasoning.
+fn extract_reasoning(content: &Value) -> Option<String> {
+    let arr = content.as_array()?;
+    let mut out = String::new();
+    for item in arr {
+        if let Some(s) = item
+            .get("ReasoningContent")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(s);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Parse the `from` field which may be `"<agent_id>:<title>"` or just a UUID.
@@ -1041,6 +1068,13 @@ pub fn HistoryView(agent_id: String) -> Element {
             t[..cut].to_string()
         })
     };
+    // Live reasoning (raw, no typewriter) — shown as an auto-expanded "Thinking"
+    // block in the streaming preview until the turn finalizes and the collapsed
+    // history disclosure takes over.
+    let stream_reasoning = streaming.read().reasoning.get(&agent_id).cloned();
+    let has_stream_text = stream_text.as_ref().is_some_and(|t| !t.is_empty());
+    let has_stream_reasoning = stream_reasoning.as_ref().is_some_and(|r| !r.is_empty());
+
     let graph_read = graph.read();
     let t = tick;
     let expanded_snapshot = expanded_set.read().clone();
@@ -1172,7 +1206,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                         "Compacting conversation…"
                     }
                 }
-            } else if agent_executing && stream_text.is_none() {
+            } else if agent_executing && !has_stream_text && !has_stream_reasoning {
                 div {
                     class: "flex justify-start",
                     div {
@@ -1183,9 +1217,10 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            if let Some(ref text) = stream_text {
-                if !text.is_empty() {
-                    StreamingPreview { text: text.clone() }
+            if has_stream_text || has_stream_reasoning {
+                StreamingPreview {
+                    text: stream_text.clone().unwrap_or_default(),
+                    reasoning: stream_reasoning.clone(),
                 }
             }
         }
@@ -1205,9 +1240,14 @@ pub fn HistoryView(agent_id: String) -> Element {
     }
 }
 
-/// Dedicated component for the live LLM streaming preview bubble.
+/// Dedicated component for the live LLM streaming preview bubble. `reasoning`
+/// carries the live thinking stream (separate `agent.reasoning_chunk` channel),
+/// shown auto-expanded above the answer; on finalize the `ChatBubbleAssistant`
+/// collapsed disclosure takes over.
 #[component]
-fn StreamingPreview(text: String) -> Element {
+fn StreamingPreview(text: String, reasoning: Option<String>) -> Element {
+    let has_text = !text.is_empty();
+    let reasoning = reasoning.filter(|r| !r.trim().is_empty());
     rsx! {
         div {
             class: "flex justify-start",
@@ -1217,9 +1257,25 @@ fn StreamingPreview(text: String) -> Element {
                     class: "flex items-center gap-2 mb-1",
                     span { class: "text-good animate-pulse text-xs", "●" }
                 }
-                div {
-                    class: "text-gray-300 break-words",
-                    {render_text_with_files(&text, "Assistant")}
+                if let Some(r) = reasoning {
+                    details {
+                        open: !has_text,
+                        class: "mb-1.5",
+                        summary {
+                            class: "cursor-pointer select-none text-[10px] font-semibold uppercase tracking-wider text-gray-500 hover:text-gray-300",
+                            "Thinking"
+                        }
+                        div {
+                            class: "mt-1 pl-2 border-l-2 border-gray-700 text-[11px] text-gray-400 whitespace-pre-wrap break-words",
+                            "{r}"
+                        }
+                    }
+                }
+                if has_text {
+                    div {
+                        class: "text-gray-300 break-words",
+                        {render_text_with_files(&text, "Assistant")}
+                    }
                 }
             }
         }
@@ -1400,6 +1456,19 @@ fn ChatBubbleAssistant(entry: HistoryEntry, agent_title: String, tick: u64) -> E
                     div {
                         class: "text-[10px] font-semibold text-sky mb-0.5",
                         "{agent_title}"
+                    }
+                }
+                if let Some(reasoning) = extract_reasoning(&entry.content) {
+                    details {
+                        class: "mb-1.5",
+                        summary {
+                            class: "cursor-pointer select-none text-[10px] font-semibold uppercase tracking-wider text-gray-500 hover:text-gray-300",
+                            "Thinking"
+                        }
+                        div {
+                            class: "mt-1 pl-2 border-l-2 border-gray-700 text-[11px] text-gray-400 whitespace-pre-wrap break-words",
+                            "{reasoning}"
+                        }
                     }
                 }
                 div {
@@ -2016,6 +2085,11 @@ fn render_content(value: &Value, role: &str) -> Element {
 fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
     match item {
         Value::Object(_) => {
+            // Reasoning is surfaced by the collapsible "Thinking" disclosure in
+            // ChatBubbleAssistant — skip it here so it doesn't also dump as raw JSON.
+            if item.get("ReasoningContent").is_some() {
+                return rsx! {};
+            }
             if let Some(text) = get_text(item) {
                 return rsx! { div { class: "mb-1", {render_text_with_files(text, role)} } };
             }

@@ -37,10 +37,19 @@ pub struct DefaultTierResponse {
     pub tier: TierName,
 }
 
+/// Matches `GET /settings/reasoning-effort` — `{ "value": "off|low|medium|high" }`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ReasoningEffortResponse {
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TierModelsState {
     pub tiers: TierModels,
     pub default_tier: TierName,
+    /// Global default reasoning effort (`off`/`low`/`medium`/`high`). Empty
+    /// until the bootstrap fetch resolves.
+    pub default_reasoning_effort: String,
     pub loaded: bool,
     /// In-flight POST counter for `set_tier_models` / `delete_tier_model`.
     /// The SSE `tier_models_updated` handler skips its refetch while this is
@@ -50,4 +59,6 @@ pub struct TierModelsState {
     pub tier_models_pending: u32,
     /// Same as `tier_models_pending`, for `set_default_tier`.
     pub default_tier_pending: u32,
+    /// Same gate, for `set_default_reasoning_effort`.
+    pub default_reasoning_effort_pending: u32,
 }

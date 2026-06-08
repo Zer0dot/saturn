@@ -42,6 +42,8 @@ pub struct AgentNode {
     pub prompt_addendum: Option<String>,
     /// Per-agent model override. `None` = use the default tier model from Saturn config.
     pub model: Option<String>,
+    /// Per-agent reasoning effort override. `None` = inherit the global default.
+    pub reasoning_effort: Option<String>,
 
     // UI
     pub inbox_count: u32,
@@ -73,6 +75,7 @@ impl AgentNode {
             ephemeral_parent_id,
             prompt_addendum: None,
             model: None,
+            reasoning_effort: None,
             inbox_count: 0,
             compacting: false,
             interrupted: false,

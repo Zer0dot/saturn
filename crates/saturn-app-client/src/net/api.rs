@@ -6,8 +6,8 @@ use web_sys::RequestCredentials;
 use crate::models::{
     AgentNode, AgentStatus, CustomProvider, DefaultTierResponse, GithubAuthState, GraphEdgeData,
     HistoryEntry, HttpAuthKind, InboxMessage, Integration, IntegrationSummary, ListProvidersResponse,
-    ModelEntry, ModelsResponse, ProviderKeysSummary, TestResult, TierModels, TierName, User,
-    UserRef, WorkstreamData,
+    ModelEntry, ModelsResponse, ProviderKeysSummary, ReasoningEffortResponse, TestResult,
+    TierModels, TierName, User, UserRef, WorkstreamData,
 };
 use std::collections::HashMap;
 
@@ -166,6 +166,7 @@ impl From<GraphNodeData> for AgentNode {
             ephemeral_parent_id: data.ephemeral_parent_id,
             prompt_addendum: None,
             model: None,
+            reasoning_effort: None,
             inbox_count: 0,
             compacting: false,
             interrupted: false,
@@ -716,6 +717,7 @@ pub async fn create_agent(
     title: &str,
     system_prompt: Option<&str>,
     model: Option<&str>,
+    reasoning_effort: Option<&str>,
 ) -> Result<AgentResponse, String> {
     let mut body = serde_json::json!({ "title": title });
     if let Some(sp) = system_prompt {
@@ -723,6 +725,9 @@ pub async fn create_agent(
     }
     if let Some(m) = model {
         body["model"] = serde_json::json!(m);
+    }
+    if let Some(e) = reasoning_effort {
+        body["reasoning_effort"] = serde_json::json!(e);
     }
     api_call(
         post(&format!("{BASE_URL}/agents")),
@@ -743,6 +748,7 @@ pub async fn update_agent(
     title: Option<&str>,
     system_prompt: Option<&str>,
     model: Option<&str>,
+    reasoning_effort: Option<&str>,
 ) -> Result<AgentResponse, String> {
     let mut body = serde_json::json!({});
     if let Some(t) = title {
@@ -753,6 +759,8 @@ pub async fn update_agent(
     }
     // Always include model — `None` serializes to JSON null (Saturn: use default tier).
     body["model"] = serde_json::json!(model);
+    // Same semantics for reasoning effort — `None` → JSON null (inherit global default).
+    body["reasoning_effort"] = serde_json::json!(reasoning_effort);
     api_call(
         put(&format!("{BASE_URL}/agents/{id}")),
         Some(&body),
@@ -772,6 +780,8 @@ pub struct AgentResponse {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 // ============================================================================
@@ -997,6 +1007,28 @@ pub async fn set_default_tier(tier: TierName) -> Result<(), String> {
         post(&format!("{BASE_URL}/settings/models/default")),
         Some(&body),
         "set_default_tier",
+        true,
+    )
+    .await
+}
+
+pub async fn fetch_default_reasoning_effort() -> Result<String, String> {
+    let resp: ReasoningEffortResponse = api_call(
+        get(&format!("{BASE_URL}/settings/reasoning-effort")),
+        None,
+        "fetch_default_reasoning_effort",
+        false,
+    )
+    .await?;
+    Ok(resp.value)
+}
+
+pub async fn set_default_reasoning_effort(value: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "value": value });
+    api_call_unit(
+        post(&format!("{BASE_URL}/settings/reasoning-effort")),
+        Some(&body),
+        "set_default_reasoning_effort",
         true,
     )
     .await

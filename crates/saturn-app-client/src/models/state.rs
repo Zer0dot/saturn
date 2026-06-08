@@ -381,7 +381,8 @@ impl HistoryStreamState {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StreamingState {
-    pub streams: HashMap<String, String>, // agent_id → accumulated text
+    pub streams: HashMap<String, String>, // agent_id → accumulated answer text
+    pub reasoning: HashMap<String, String>, // agent_id → accumulated live reasoning
 }
 
 /// Per-agent SSE inbox buffer. Mirrors `HistoryStreamState`: per-agent

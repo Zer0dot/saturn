@@ -70,6 +70,7 @@ const EVENT_NAMES: &[&str] = &[
     // the HTTP response body directly. Add handlers here if multiplayer wants
     // other viewers to see "operator wiped everything" feedback.
     "agent.stream_chunk",
+    "agent.reasoning_chunk",
     "agent.stream_end",
     "github.connected",
     "github.disconnected",
@@ -83,6 +84,7 @@ const EVENT_NAMES: &[&str] = &[
     "provider_key.updated",
     "settings.tier_models_updated",
     "settings.default_tier_updated",
+    "settings.reasoning_effort_updated",
     "models.updated",
 ];
 
@@ -268,6 +270,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::AgentStreamChunk { agent_id, content } => {
             handle_stream_chunk(ctx, agent_id, content)
         }
+        SseEvent::AgentReasoningChunk { agent_id, content } => {
+            handle_reasoning_chunk(ctx, agent_id, content)
+        }
         SseEvent::AgentStreamEnd { agent_id } => handle_stream_end(ctx, agent_id),
         SseEvent::AgentInterrupted { id } => handle_agent_interrupted(ctx, id),
         SseEvent::AgentStopped { id, was_executing } => {
@@ -401,6 +406,9 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             handle_tier_models_updated(ctx, tier, model)
         }
         SseEvent::DefaultTierUpdated { tier, .. } => handle_default_tier_updated(ctx, tier),
+        SseEvent::ReasoningEffortUpdated { value, .. } => {
+            handle_reasoning_effort_updated(ctx, value)
+        }
         SseEvent::ModelsUpdated { .. } => handle_models_updated(ctx),
     }
 }
@@ -526,7 +534,11 @@ fn handle_agent_terminated(ctx: SseSignals, id: String) {
     // event to flush this naturally. Without this, an agent that
     // terminates mid-stream leaves a pulsing "streaming" bubble in chat
     // until the next session.
-    streaming.write().streams.remove(&id);
+    {
+        let mut st = streaming.write();
+        st.streams.remove(&id);
+        st.reasoning.remove(&id);
+    }
 
     // Detect ephemeral + snapshot color BEFORE mutating status. The dust
     // matches the orbit ring the user just saw: workstream color if any,
@@ -1012,7 +1024,9 @@ fn handle_status_changed(ctx: SseSignals, id: String, status: String) {
     drop(g);
 
     if leaves_executing {
-        streaming.write().streams.remove(&id);
+        let mut st = streaming.write();
+        st.streams.remove(&id);
+        st.reasoning.remove(&id);
     }
 }
 
@@ -1115,9 +1129,21 @@ fn handle_stream_chunk(ctx: SseSignals, agent_id: String, content: String) {
         .push_str(&content);
 }
 
+fn handle_reasoning_chunk(ctx: SseSignals, agent_id: String, content: String) {
+    let SseSignals { mut streaming, .. } = ctx;
+    streaming
+        .write()
+        .reasoning
+        .entry(agent_id)
+        .or_default()
+        .push_str(&content);
+}
+
 fn handle_stream_end(ctx: SseSignals, agent_id: String) {
     let SseSignals { mut streaming, .. } = ctx;
-    streaming.write().streams.remove(&agent_id);
+    let mut st = streaming.write();
+    st.streams.remove(&agent_id);
+    st.reasoning.remove(&agent_id);
 }
 
 fn handle_github_connected(ctx: SseSignals, github_login: String, by_user_id: String) {
@@ -1257,6 +1283,26 @@ fn handle_default_tier_updated(ctx: SseSignals, _tier: String) {
             if let Ok(mut st) = tier_models.try_write() {
                 if st.default_tier_pending == 0 {
                     st.default_tier = fresh;
+                }
+            }
+        }
+    });
+}
+
+fn handle_reasoning_effort_updated(ctx: SseSignals, _value: String) {
+    // Same gating as `handle_default_tier_updated` — refetch is canonical,
+    // suppressed while a local POST is in flight.
+    let SseSignals {
+        mut tier_models, ..
+    } = ctx;
+    if tier_models.read().default_reasoning_effort_pending > 0 {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(fresh) = crate::net::api::fetch_default_reasoning_effort().await {
+            if let Ok(mut st) = tier_models.try_write() {
+                if st.default_reasoning_effort_pending == 0 {
+                    st.default_reasoning_effort = fresh;
                 }
             }
         }

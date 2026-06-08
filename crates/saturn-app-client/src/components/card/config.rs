@@ -125,6 +125,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                     if let Some(node) = graph.write().nodes.get_mut(&id) {
                         node.prompt_addendum = resp.system_prompt;
                         node.model = resp.model;
+                        node.reasoning_effort = resp.reasoning_effort;
                     }
                     prompt_loaded.set(true);
                 }
@@ -176,10 +177,11 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (addendum, model) = match node {
+    let (addendum, model, reasoning_effort) = match node {
         Some(n) => (
             n.prompt_addendum.clone().unwrap_or_default(),
             n.model.clone().unwrap_or_default(),
+            n.reasoning_effort.clone().unwrap_or_default(),
         ),
         None => return rsx! {},
     };
@@ -265,6 +267,7 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let agent_for_addendum = agent_id.clone();
     let agent_for_model = agent_id.clone();
+    let agent_for_effort = agent_id.clone();
 
     let status = save_status();
 
@@ -377,6 +380,42 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
+            // Reasoning effort selector. Model-agnostic: Saturn forwards the
+            // value to genai, which no-ops it for models that can't reason.
+            // Empty value = inherit the global default; explicit "off" forces
+            // thinking off even when the global default is on.
+            div {
+                class: "flex flex-col gap-1.5",
+                label {
+                    class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
+                    "Reasoning effort"
+                }
+                p {
+                    class: "text-xs text-gray-500",
+                    "Override the global default for this agent"
+                }
+                select {
+                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
+                            text-sm text-gray-200 \
+                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                    value: "{reasoning_effort}",
+                    onchange: move |evt| {
+                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_effort) {
+                            let val = evt.value();
+                            node.reasoning_effort = if val.is_empty() { None } else { Some(val) };
+                        }
+                        let next = save_request().1 + 1;
+                        save_request.set((SaveMode::Debounced, next));
+                        save_status.set("");
+                    },
+                    option { value: "", selected: reasoning_effort.is_empty(), "Default" }
+                    option { value: "off", selected: reasoning_effort == "off", "Off" }
+                    option { value: "low", selected: reasoning_effort == "low", "Low" }
+                    option { value: "medium", selected: reasoning_effort == "medium", "Medium" }
+                    option { value: "high", selected: reasoning_effort == "high", "High" }
+                }
+            }
+
             // Error message
             if let Some(ref err) = error_msg() {
                 p {
@@ -432,10 +471,15 @@ pub(crate) async fn save_agent(
     mut ui: Signal<UiState>,
     id: String,
 ) -> Result<Option<String>, String> {
-    let (title, addendum, model) = {
+    let (title, addendum, model, reasoning_effort) = {
         let g = graph.read();
         match g.nodes.get(&id) {
-            Some(n) => (n.title.clone(), n.prompt_addendum.clone(), n.model.clone()),
+            Some(n) => (
+                n.title.clone(),
+                n.prompt_addendum.clone(),
+                n.model.clone(),
+                n.reasoning_effort.clone(),
+            ),
             None => return Ok(None),
         }
     };
@@ -448,9 +492,22 @@ pub(crate) async fn save_agent(
 
     let is_local = id.starts_with("local-");
     let result = if is_local {
-        api::create_agent(&title, addendum.as_deref(), model.as_deref()).await
+        api::create_agent(
+            &title,
+            addendum.as_deref(),
+            model.as_deref(),
+            reasoning_effort.as_deref(),
+        )
+        .await
     } else {
-        api::update_agent(&id, Some(&title), addendum.as_deref(), model.as_deref()).await
+        api::update_agent(
+            &id,
+            Some(&title),
+            addendum.as_deref(),
+            model.as_deref(),
+            reasoning_effort.as_deref(),
+        )
+        .await
     };
 
     match result {

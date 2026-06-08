@@ -122,6 +122,9 @@ pub enum SseEvent {
     #[serde(rename = "agent_stream_chunk")]
     AgentStreamChunk { agent_id: String, content: String },
 
+    #[serde(rename = "agent_reasoning_chunk")]
+    AgentReasoningChunk { agent_id: String, content: String },
+
     #[serde(rename = "agent_stream_end")]
     AgentStreamEnd { agent_id: String },
 
@@ -269,6 +272,15 @@ pub enum SseEvent {
     #[serde(rename = "default_tier_updated")]
     DefaultTierUpdated {
         tier: String,
+        #[serde(default)]
+        set_by_user_id: String,
+    },
+
+    /// Global default reasoning effort changed via `POST /settings/reasoning-effort`.
+    #[serde(rename = "reasoning_effort_updated")]
+    ReasoningEffortUpdated {
+        #[serde(default)]
+        value: String,
         #[serde(default)]
         set_by_user_id: String,
     },
