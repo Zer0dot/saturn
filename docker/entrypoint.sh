@@ -21,8 +21,24 @@ case "$ROLE" in
     echo "[entrypoint] role=tenant — seeding volume layout"
 
     # Idempotent — runs every boot, no-ops if already populated.
-    # The DBs (/data/saturn.db, /data/viz.db) are NOT pre-created; their
-    # owning processes create them on first write with root:root 0600.
+    #
+    # /data/state is root-only (0700): Saturn's saturn.db + viz.db live here
+    # (via SATURN_DATABASE__PATH / VIZ_DB_PATH) so the unprivileged `agent`
+    # user that bash-tool commands drop to cannot read them. uploads +
+    # workspace are agent-owned so agents can use them.
+    mkdir -p /data/state
+    chown root:root /data/state
+    chmod 0700      /data/state
+    # Migrate DBs from the old /data-root location into the protected dir
+    # (one-time; runs before Saturn/viz open them, so the move is clean).
+    # One-directional: reverting SATURN_DATABASE__PATH/VIZ_DB_PATH to /data
+    # without moving the DBs back leaves the live data orphaned in /data/state.
+    for f in saturn.db saturn.db-wal saturn.db-shm viz.db viz.db-wal viz.db-shm; do
+      if [ -f "/data/$f" ] && [ ! -f "/data/state/$f" ]; then
+        mv "/data/$f" "/data/state/$f"
+      fi
+    done
+
     mkdir -p /data/uploads /data/workspace
     chown agent:agent /data/uploads /data/workspace
     chmod 0755         /data/uploads /data/workspace

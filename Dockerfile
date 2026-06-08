@@ -171,15 +171,17 @@ RUN printf 'Cmnd_Alias PKG_INSTALL = /usr/bin/apt-get, /usr/bin/dpkg, /usr/bin/n
 
 # `/data` is the single Fly Machine volume mount. Layout, populated by
 # entrypoint.sh on first boot:
-#   /data/saturn.db       root:root 0600  (Saturn sqlite — sensitive)
-#   /data/viz.db          root:root 0600  (viz-server sqlite — positions table)
+#   /data/state/          root:root 0700  (private state dir — agent-unreadable)
+#   /data/state/saturn.db root:root 0644  (Saturn sqlite — sensitive)
+#   /data/state/viz.db    root:root 0644  (viz-server sqlite — positions table)
 #   /data/uploads/        agent:agent 0755 (user files; agents read via read_upload)
 #   /data/workspace/      agent:agent 0755 (per-agent worktrees + scratch)
 #
-# Permission discipline is what protects the DBs from agent reads — the volume
-# itself is shared but file-level perms keep saturn.db root-only. Mirrors the
-# Saturn runtime image's design, just compacted onto one volume because Fly
-# Machines mount one volume per Machine.
+# The DBs are protected from agent reads by the 0700 /data/state directory: the
+# unprivileged `agent` user the bash tool drops to cannot traverse it, so the
+# 0644 DB files inside are unreachable. SATURN_DATABASE__PATH / VIZ_DB_PATH
+# point into /data/state (see fly.tenant.toml / tenant-env.sh); uploads +
+# workspace stay agent-owned. One volume per Fly Machine.
 VOLUME ["/data"]
 
 EXPOSE 8080

@@ -18,9 +18,10 @@ const DEFAULT_DB_PATH: &str = "viz-server.db";
 ///
 /// Resolves the file path from `VIZ_DB_PATH` env var if set, otherwise falls
 /// back to `viz-server.db` in cwd. Production / Fly tenant Machines set
-/// `VIZ_DB_PATH=/data/viz.db` so the file lives on the per-tenant volume
-/// instead of inside the container's writable layer (which gets wiped on
-/// every redeploy).
+/// `VIZ_DB_PATH=/data/state/viz.db` so the file lives on the per-tenant volume
+/// (in the root-only `/data/state` dir, unreadable by the agent user) instead
+/// of inside the container's writable layer (which gets wiped on every
+/// redeploy).
 pub fn init_db() -> Db {
     let db_path = std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
 
