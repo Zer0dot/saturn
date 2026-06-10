@@ -67,10 +67,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
 
 # --- Visualizer WASM bundle ---
 # Shares the viz-target cache with the cargo build above so dx warm-loads.
+# Because target/ is a cache mount, dx's web/public output accumulates hashed
+# assets across builds; wipe it before building so the image ships exactly one
+# consistent set. The compiled wasm in target/wasm32-* is cached, so the
+# rebundle stays cheap.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/visualizer/target,id=viz-target \
     cd crates/saturn-app-client \
+    && rm -rf /build/visualizer/target/dx/saturn-app-client/release/web/public \
     && dx build --release --platform web \
     && mkdir -p /app/static/web \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
