@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# saturn-selfhost — run the Saturn visualizer as a local microVM (libkrun).
+#
+# Boots the SAME OCI image we deploy to Fly inside a libkrun microVM, with
+# persistent state on the host and the agent-unreadable /data/state DB layout.
+# libkrun stands in for Fly's Firecracker — local dev/prod parity.
+#
+# This shell script is the behavioral spec for the eventual single compiled
+# executable: every step here (toolchain, image, volume, /data/state layout,
+# /etc/hosts seed, secret persistence, port-forward, entrypoint) is what the
+# Rust launcher will do directly via the libkrun C API instead of shelling out.
+#
+# Usage:
+#   ./saturn-selfhost up        # build (if needed) + boot, wait, print URL
+#   ./saturn-selfhost down      # stop the microVM
+#   ./saturn-selfhost status    # running? data dir? image/vm present?
+#   ./saturn-selfhost logs      # follow the guest log
+#   ./saturn-selfhost build     # (re)build + import the image only
+#   ./saturn-selfhost nuke      # stop + delete VM, image, and DATA_DIR (clean slate)
+#
+# Env knobs:
+#   SATURN_PORT      host port (default 8080) — checked free before boot
+#   SATURN_HOME      data dir mounted at /data (default ~/.saturn)
+#   SATURN_CPUS      vCPUs (default 4)        SATURN_MEM_MIB  guest RAM (default 4096)
+#   SATURN_IMAGE     image ref (default localhost/saturn-selfhost:latest)
+#   SATURN_DIR       Saturn runtime source for the image build (default ~/projects/ams)
+#
+# Toolchain (krunvm/libkrun/buildah/skopeo/crun) comes from selfhost/flake.nix,
+# pinned for reproducibility — libkrun >= 1.17.4 (1.15.x panics on kernel >= 6.18).
+
+set -euo pipefail
+trap 'echo "[saturn-selfhost] ERROR at line ${LINENO} (exit $?)" >&2' ERR
+
+# --- config -----------------------------------------------------------------
+PORT="${SATURN_PORT:-8080}"
+DATA_DIR="${SATURN_HOME:-$HOME/.saturn}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/saturn-selfhost"
+SECRETS_FILE="$CONFIG_DIR/secrets.env"          # host-only, OUTSIDE the /data mount
+RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}/saturn-selfhost"
+LOG_FILE="$RUN_DIR/vm.log"
+VM_NAME="saturn"
+IMAGE="${SATURN_IMAGE:-localhost/saturn-selfhost:latest}"
+CPUS="${SATURN_CPUS:-4}"
+MEM="${SATURN_MEM_MIB:-4096}"
+SATURN_DIR="${SATURN_DIR:-$HOME/projects/ams}"
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+REPO_ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+
+# --- toolchain bootstrap: re-exec inside the pinned nix devShell -------------
+# Reproducible, pinned toolchain (selfhost/flake.nix next to this script):
+# krunvm (built with a one-line fix for an upstream packaging bug) + libkrun +
+# libkrunfw + buildah + skopeo + crun. Everything else comes from cache.
+if [ "${SATURN_SELFHOST_NIX:-0}" != "1" ]; then
+  if ! command -v nix >/dev/null 2>&1; then
+    echo "[saturn-selfhost] need 'nix' on PATH (or krunvm/buildah/skopeo yourself)." >&2
+    exit 1
+  fi
+  exec env SATURN_SELFHOST_NIX=1 nix develop "path:$(dirname "$SELF")" --command "$SELF" "$@"
+fi
+
+mkdir -p "$DATA_DIR" "$RUN_DIR"
+mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR"
+log() { echo "[saturn-selfhost] $*"; }
+url() { echo "http://localhost:$PORT"; }
+
+# --- helpers ----------------------------------------------------------------
+ensure_policy() {   # NixOS ships no containers policy.json; skopeo/buildah need one
+  local p="$HOME/.config/containers/policy.json"
+  [ -f "$p" ] || { mkdir -p "$(dirname "$p")"; printf '{"default":[{"type":"insecureAcceptAnything"}]}\n' >"$p"; }
+}
+port_in_use() { ss -tlnH "sport = :$PORT" 2>/dev/null | grep -q .; }
+image_present() { buildah images --format '{{.Name}}:{{.Tag}}' 2>/dev/null | grep -qx "$IMAGE"; }
+vm_present() { buildah unshare krunvm list 2>/dev/null | grep -qE "^[[:space:]]*${VM_NAME}[[:space:]]*$"; }
+# libkrun renames the process comm to "libkrun VM" once the guest boots, so
+# "krunvm" only matches during startup — check both.
+vm_running() { pgrep -x krunvm >/dev/null 2>&1 || pgrep -x 'libkrun VM' >/dev/null 2>&1; }
+ensure_secrets() {
+  [ -f "$SECRETS_FILE" ] && return
+  log "generating persistent secrets → $SECRETS_FILE (0600)"
+  ( umask 077
+    { echo "SATURN_SESSION__SECRET=$(openssl rand -hex 32)"
+      echo "SATURN_CREDENTIALS__KEY=$(openssl rand -hex 32)"; } >"$SECRETS_FILE" )
+}
+
+# --- commands ---------------------------------------------------------------
+cmd_build() {
+  ensure_policy
+  log "building $IMAGE (Saturn src: $SATURN_DIR) — cold build ~5-10 min"
+  NO_PUSH=1 IMAGE_REPO="${IMAGE%:*}" IMAGE_TAG="${IMAGE##*:}" SATURN_DIR="$SATURN_DIR" \
+    "$REPO_ROOT/scripts/build-image.sh"
+  log "importing into containers-storage (krunvm reads that, not docker's store)"
+  skopeo copy "docker-daemon:$IMAGE" "containers-storage:$IMAGE"
+  log "image ready."
+}
+
+cmd_up() {
+  ensure_policy; ensure_secrets
+  image_present || { log "image not found — building first"; cmd_build; }
+  if vm_running; then log "already running → $(url)"; return; fi
+  if port_in_use; then
+    log "ERROR: port $PORT is busy:"; ss -tlnpH "sport = :$PORT" 2>/dev/null | sed 's/^/  /' >&2
+    log "  (e.g. a 'dx serve' dev server). Set SATURN_PORT=<free port> and retry."
+    exit 1
+  fi
+  # Always (re)create so the VM matches the requested port/cpus/mem/volume — the
+  # port mapping is baked at create time; the data volume persists regardless
+  # (it's a host mount, not the VM rootfs), and `buildah from` is cheap.
+  vm_present && buildah unshare krunvm delete "$VM_NAME" >/dev/null 2>&1 || true
+  log "creating microVM '$VM_NAME' (cpus=$CPUS mem=${MEM}MiB port=$PORT:8080 vol=$DATA_DIR → /data)"
+  buildah unshare krunvm create --name "$VM_NAME" \
+    --cpus "$CPUS" --mem "$MEM" --port "$PORT:8080" -v "$DATA_DIR:/data" "$IMAGE" >/dev/null
+  # shellcheck source=/dev/null
+  set -a; . "$SECRETS_FILE"; set +a
+  log "booting…  (DBs → /data/state, agent-unreadable; workspace/uploads → agent-owned)"
+  : >"$LOG_FILE"
+  # NOTE: krunvm only takes env via argv (visible in `ps`); the compiled launcher
+  # will use krun_set_env instead. Guest command stays one line (libkrun rejects
+  # multi-line argv with InvalidAscii).
+  nohup env \
+      VM_NAME="$VM_NAME" \
+      SATURN_SESSION__SECRET="$SATURN_SESSION__SECRET" \
+      SATURN_CREDENTIALS__KEY="$SATURN_CREDENTIALS__KEY" \
+    bash -c '
+      exec buildah unshare krunvm start \
+        --env ROLE=tenant \
+        --env SATURN_SESSION__SECRET="$SATURN_SESSION__SECRET" \
+        --env SATURN_CREDENTIALS__KEY="$SATURN_CREDENTIALS__KEY" \
+        --env SATURN_DATABASE__PATH=/data/state/saturn.db \
+        --env VIZ_DB_PATH=/data/state/viz.db \
+        --env SATURN_UPLOADS__DIR=/data/uploads \
+        --env SATURN_WORKSPACE__ROOT=/data/workspace \
+        --env SATURN_TOOLS__BASH__WORKING_DIR=/data/workspace \
+        "$VM_NAME" -- /bin/sh -c "echo 127.0.0.1 localhost >> /etc/hosts; echo ::1 localhost >> /etc/hosts; exec /usr/local/bin/entrypoint.sh"
+    ' >"$LOG_FILE" 2>&1 &
+  log "waiting for $(url) …"
+  local i seen=0
+  for i in $(seq 1 90); do
+    if curl -sf -o /dev/null "$(url)/health" 2>/dev/null; then
+      log "up → $(url)   (data: $DATA_DIR · logs: $SELF logs · stop: $SELF down)"
+      return 0
+    fi
+    # The VM takes a few seconds to spawn (buildah unshare → rootfs → krunvm),
+    # so only treat a missing krunvm as a crash once we've seen it appear.
+    if vm_running; then seen=1
+    elif [ "$seen" = 1 ]; then
+      log "ERROR: VM exited during boot — last log lines:"; tail -n 25 "$LOG_FILE" >&2; exit 1
+    fi
+    sleep 2
+  done
+  log "ERROR: timed out waiting for $(url) — last log lines:"; tail -n 25 "$LOG_FILE" >&2; exit 1
+}
+
+cmd_down() {
+  pkill -x krunvm 2>/dev/null || true
+  pkill -x 'libkrun VM' 2>/dev/null || true   # comm after the guest boots
+  pkill -x buildah 2>/dev/null || true
+  pkill -x buildah-in-a-user-namespace 2>/dev/null || true
+  log "stopped."
+}
+
+cmd_status() {
+  if vm_running && curl -sf -o /dev/null "$(url)/health" 2>/dev/null; then
+    log "RUNNING → $(url)"
+  else
+    log "not running"
+  fi
+  log "data dir : $DATA_DIR"
+  log "secrets  : $SECRETS_FILE $( [ -f "$SECRETS_FILE" ] && echo '(present)' || echo '(none)')"
+  log "image    : $IMAGE $(image_present && echo '(present)' || echo '(not built)')"
+  log "vm       : $VM_NAME $(vm_present && echo '(created)' || echo '(absent)')"
+}
+
+cmd_logs() { touch "$LOG_FILE"; tail -n 200 -F "$LOG_FILE"; }
+
+cmd_nuke() {
+  cmd_down
+  vm_present && buildah unshare krunvm delete "$VM_NAME" >/dev/null 2>&1 || true
+  buildah rmi "$IMAGE" >/dev/null 2>&1 || true
+  docker rmi "$IMAGE" >/dev/null 2>&1 || true
+  log "removing $DATA_DIR and $SECRETS_FILE"
+  # DATA_DIR holds files owned by mapped subuids (created by the guest `agent`
+  # user), which the host user can't remove directly — do it inside the userns.
+  buildah unshare rm -rf "$DATA_DIR" 2>/dev/null || rm -rf "$DATA_DIR" 2>/dev/null || true
+  rm -f "$SECRETS_FILE"
+  log "clean slate."
+}
+
+case "${1:-up}" in
+  up)            cmd_up ;;
+  down|stop)     cmd_down ;;
+  status)        cmd_status ;;
+  logs)          cmd_logs ;;
+  build)         cmd_build ;;
+  nuke)          cmd_nuke ;;
+  -h|--help|help) sed -n '2,40p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: $(basename "$SELF") {up|down|status|logs|build|nuke}" >&2; exit 2 ;;
+esac
