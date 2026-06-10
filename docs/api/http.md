@@ -544,7 +544,7 @@ Forks the target agent into a one-turn ephemeral responder that inherits the tar
 - `options` (optional): list of constrained answers the fork should pick from. Omit for free-form.
 - `expected_wait_secs` (optional): hint for callback ping cadence. Clamped to at least `callback_ping_interval_secs`.
 
-**Response:**
+**Response:** `202 Accepted` with a `Location: /api/v1/callbacks/{callback_id}` header — the fork is created synchronously but its answer arrives asynchronously (via SSE + the callback's persisted `response_payload`). Poll the `Location` (`GET /callbacks/{id}`) or subscribe to `user.callback_fulfilled` for the result.
 ```json
 {
   "fork_id": "uuid",
@@ -552,7 +552,7 @@ Forks the target agent into a one-turn ephemeral responder that inherits the tar
 }
 ```
 
-**Status:** 201, 400 (`target_terminated` / `target_is_ephemeral_fork` / `setup_failed`), 401 (`unauthorized`), 404 (`target_not_found`), 500
+**Status:** 202 (Accepted), 400 (`target_terminated` / `target_is_ephemeral_fork` / `setup_failed`), 401 (`unauthorized`), 404 (`target_not_found`), 500
 
 **Behavior:** Creates an ephemeral fork (auto-terminate on callback resolve), inserts a fork-specific system marker row in the fork's history, creates a user-asker callback (`asker = {kind: "user", id: current_user.id}`, `to_agent = fork.id`), pins it as the fork's spawn callback, and queues the question as a `CallbackRequest` message with `MessageSender::User(...)` sender. Emits `agent.spawned`, `callback.created`, `message.sent`, and `user.ask_agent` SSE events. The fork answers via the agent-side `send_message` tool with `callback_id` set; the response is persisted on the callback's `response_payload` column and emitted as `user.callback_fulfilled`. If the fork terminates before answering (any path), `user.callback_failed` fires.
 
@@ -695,9 +695,50 @@ Already-processed messages are not affected. A message that completes processing
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /agents/{id}/callbacks | Get agent's callback state |
-| GET | /callbacks/pending | Get pending user-facing callbacks the current user can answer (ask_user inverse) |
-| GET | /callbacks/asked | Get the current user's outbound asks (from POST /agents/{id}/ask) |
+| GET | /callbacks/{id} | Get one callback by id (asker/answerer-scoped) |
+| GET | /callbacks | Unified user-scoped list: `?role=asked\|pending` + optional `agent`/`status` + pagination |
+| GET | /agents/{id}/asked-questions | Every question asked OF an agent (all askers), paginated |
+| GET | /agents/{id}/callbacks | Get an agent's callback state (obligations + awaiting) |
+| GET | /callbacks/pending | Alias of `GET /callbacks?role=pending` |
+| GET | /callbacks/asked | Alias of `GET /callbacks?role=asked` |
+
+### GET /callbacks/{id}
+
+A single callback by id. Agent- and system-asker callbacks are canvas-shared (any authed user, matching `GET /agents/{id}/callbacks`); a user-asker callback is visible only to its asker (`asker.id == current_user.id`) or its targeted answerer (`target_user_id == current_user.id`). Any other case returns 404 — the existence of another user's ask is not leaked.
+
+**Response:** `Callback`
+
+**Status:** 200, 401 (`unauthorized`), 404 (`not_found`), 500
+
+---
+
+### GET /callbacks
+
+Unified user-scoped callback list — supersedes `/callbacks/pending` + `/callbacks/asked`.
+
+**Query params:**
+- `role` (**required**): `asked` (callbacks this user asked, via `POST /agents/{id}/ask`) or `pending` (user-facing callbacks this user can answer). Other values → 400 `invalid_query_param`.
+- `agent` (optional): filter to a persistent target agent — matches the callback's derived `target_id` (the responder fork's `ephemeral_parent_id`), so `role=asked&agent={id}` is "my asks to agent {id}".
+- `status` (optional): `pending` | `fulfilled` | `failed`.
+- `limit` (optional, default 100, max 500) / `offset` (optional, default 0). Invalid → 400 `invalid_query_param`.
+
+**Response:** `Callback[]` (newest-first by `created_at`).
+
+**Status:** 200, 400 (`invalid_query_param`), 401 (`unauthorized`), 500
+
+---
+
+### GET /agents/{id}/asked-questions
+
+Every question asked OF the agent — callbacks whose responder is an ephemeral fork of `{id}` — across all asker kinds (agent / user / system). Canvas-shared (any authed viewer, no per-user scoping), so the visualizer's "Asked" tab can rehydrate on refresh rather than relying on forward-only SSE.
+
+**Query params:** `limit` (optional, default 50, max 500) / `offset` (optional, default 0).
+
+**Response:** `Callback[]` (newest-first by `created_at`). Each carries `status`, `response_payload` (when fulfilled), `resolved_at`, and `fail_reason` (when failed).
+
+**Status:** 200, 400 (`invalid_query_param`), 404 (`not_found`), 500
+
+---
 
 ### GET /agents/{id}/callbacks
 
@@ -718,7 +759,7 @@ Already-processed messages are not affected. A message that completes processing
 
 ### GET /callbacks/pending
 
-Returns all pending user-facing callbacks (`to_agent` is null) that the current user can answer: untargeted callbacks (any user) plus callbacks specifically targeted at this user. Excludes callbacks targeted at other users.
+**Alias of `GET /callbacks?role=pending`** (kept for back-compat). Returns all pending user-facing callbacks (`to_agent` is null) that the current user can answer: untargeted callbacks (any user) plus callbacks specifically targeted at this user. Excludes callbacks targeted at other users.
 
 Used by the visualizer to prepopulate `ask_user` questions on login (since SSE events are ephemeral and missed if the user wasn't connected).
 
@@ -732,7 +773,7 @@ Each callback includes `question` (the question text) and `options` (array of ch
 
 ### GET /callbacks/asked
 
-Returns the current user's outbound asks — callbacks created via `POST /agents/{id}/ask`. Strictly filtered by `asker.kind = "user" AND asker.id = current_user.id`, so multiplayer users only see their own asks.
+**Alias of `GET /callbacks?role=asked`** (the unified endpoint adds `agent`/`status` filters + pagination). Returns the current user's outbound asks — callbacks created via `POST /agents/{id}/ask`. Strictly filtered by `asker.kind = "user" AND asker.id = current_user.id`, so multiplayer users only see their own asks.
 
 Both pending and fulfilled callbacks are returned. Fulfilled callbacks carry `response_payload` (the fork's answer). Used by the visualizer to render "questions I asked" with their answers, and as the reconnect path when a user wasn't connected at the moment `user.callback_fulfilled` fired.
 

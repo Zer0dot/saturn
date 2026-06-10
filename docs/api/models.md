@@ -106,6 +106,7 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
   "idle_timeout_secs": "i64 | null",
   "system_prompt": "string | null",
   "model": "string | null",
+  "reasoning_effort": "string | null",
   "created_at": "i64",
   "auto_terminate_after_callback": "bool",
   "spawn_callback_id": "string | null",
@@ -117,6 +118,7 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
 
 - `role`: optional tag for discovery via `search_agents` (e.g. `"researcher"`)
 - `model`: per-agent model string. `null` = uses the default tier model from config
+- `reasoning_effort`: per-agent effort override (`"off"`/`"low"`/`"medium"`/`"high"`). `null` = inherit the global `/settings/reasoning-effort` default
 - `workstream`: if set, agent only processes messages tagged with this workstream
 - `parent_id`: UUID of the agent that spawned this one; `null` for the root agent or API-created agents
 - `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
@@ -182,7 +184,11 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
   "options": "string[] | null",
   "purpose": "string | null",
   "purpose_ref": "string | null",
-  "response_payload": "string | null"
+  "response_payload": "string | null",
+  "resolved_at": "i64 | null",
+  "fail_reason": "string | null",
+  "target_id": "string | null",
+  "kind": "CallbackKind (ask | spawn | credential | signal)"
 }
 ```
 
@@ -206,6 +212,10 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 - `purpose`: server-side intent that drives special handling on fulfillment. Today's values: `"integration_credential"` (HTTP integration credential collection), `"mcp_credential"` (one per env var the MCP server needs), `"watcher_credential"` (watcher poll-command env credential). `null` for plain `ask_user`. Visualizers should render non-null `_credential` values with masked input + a lock affordance; encryption-at-rest is server-side regardless.
 - `purpose_ref`: referenced entity id when `purpose` is set (integration_id for credential callbacks)
 - `response_payload`: the fork's answer when the asker is a user. `null` until fulfilled. Populated by the `send_message` tool when responding to a user-asker callback.
+- `resolved_at`: unix secs when `status` left `pending` (fulfilled or failed); `null` while pending.
+- `fail_reason`: wire reason string when `status == "failed"` (e.g. `message_deleted`, `responder_terminated`, `responder_stopped`, `asker_terminated`); `null` otherwise.
+- `target_id`: the **persistent** target agent the callback was asked of — the responder fork's `ephemeral_parent_id` (or `to_agent` itself for a non-fork responder; `null` for user-facing callbacks). Lets clients filter "asks of agent X" without joining through forks. Populated on `GET /callbacks/{id}`, `GET /callbacks`, and `GET /agents/{id}/asked-questions`; `null` on the legacy `/callbacks/asked` + `/callbacks/pending` aliases.
+- `kind`: derived discriminant, evaluated in **precedence order** — `"credential"` (a `purpose` is set) → `"signal"` (system asker) → `"ask"` (carries a question) → `"spawn"` (bare request-callback). Lets clients classify a callback without reconstructing it from `asker` × `purpose` × `to_agent`.
 
 **Lifecycle invariants:**
 
