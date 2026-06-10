@@ -106,6 +106,8 @@ pub fn connect_sse(ctx: SseSignals) {
     let es_rc = Rc::new(es);
 
     let mut dispatcher_bootstrap = ctx.dispatcher;
+    let ui_open = ctx.ui;
+    let mut asked_reconnect = ctx.asked_questions;
     let on_open = Closure::<dyn FnMut()>::new(move || {
         let mut c = conn.write();
         c.sse_connected = true;
@@ -124,6 +126,25 @@ pub fn connect_sse(ctx: SseSignals) {
                 }
             }
         });
+        // Re-backfill the open agent's Asked tab: asks created (or resolved)
+        // during the disconnect window never arrived via SSE. Cursor-preserving
+        // (`merge_refresh`) so scroll pagination is undisturbed; the upsert
+        // dedups against rows already shown.
+        if let Some(id) = ui_open.read().selected_node.clone() {
+            if !id.is_empty() && !id.starts_with("local-") {
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(rows) =
+                        crate::net::api::fetch_asked_questions(&id, ASKED_PAGE_SIZE as u32, 0).await
+                    {
+                        let fetched: Vec<AskedQuestion> =
+                            rows.into_iter().map(Into::into).collect();
+                        if let Ok(mut a) = asked_reconnect.try_write() {
+                            a.merge_refresh(id, fetched);
+                        }
+                    }
+                });
+            }
+        }
     });
     es_rc.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     on_open.forget();

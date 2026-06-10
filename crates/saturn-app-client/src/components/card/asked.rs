@@ -12,7 +12,7 @@ use crate::helpers::format::{friendly_callback_reason, relative_time, truncate_t
 use crate::helpers::markdown::render_markdown;
 use crate::models::{
     AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, CurrentUserState,
-    GraphState, ToastKind, ToastState, UiState, UsersState,
+    GraphState, ToastKind, ToastState, UiState, UsersState, ASKED_PAGE_SIZE,
 };
 use crate::net::api;
 
@@ -21,10 +21,63 @@ const ASKED_COMPOSER_MAX_HEIGHT: f64 = 360.0;
 
 #[component]
 pub fn AskedQuestionsView(agent_id: String) -> Element {
-    let asked = use_context::<Signal<AskedQuestionsState>>();
+    let mut asked = use_context::<Signal<AskedQuestionsState>>();
     let graph = use_context::<Signal<GraphState>>();
     let users = use_context::<Signal<UsersState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+
+    // Stale-hook reset — the panel reuses this component across agent switches.
+    let mut current_agent = use_signal(String::new);
+    let mut loading = use_signal(|| false);
+    let mut load_failed = use_signal(|| false);
+    let mut retry_nonce = use_signal(|| 0u64);
+    if *current_agent.read() != agent_id {
+        current_agent.set(agent_id.clone());
+        loading.set(false);
+        load_failed.set(false);
+    }
+
+    // Backfill page 0 once per agent when the tab opens. Reads the tracker +
+    // retry nonce synchronously so the resource re-runs on agent switch
+    // (CLAUDE.md stale-hooks) and on RETRY; `initial_loaded` guards re-fetch on
+    // re-render, and live SSE keeps the slice current afterward.
+    let _backfill = use_resource(move || {
+        let id = current_agent.read().clone();
+        let _retry = retry_nonce();
+        async move {
+            if id.is_empty() || id.starts_with("local-") {
+                return;
+            }
+            let done = asked
+                .read()
+                .pages
+                .get(&id)
+                .map(|p| p.initial_loaded)
+                .unwrap_or(false);
+            if done {
+                return;
+            }
+            match api::fetch_asked_questions(&id, ASKED_PAGE_SIZE as u32, 0).await {
+                Ok(rows) => {
+                    let fetched: Vec<AskedQuestion> = rows.into_iter().map(Into::into).collect();
+                    asked.write().hydrate_page(id, fetched, ASKED_PAGE_SIZE);
+                    if let Ok(mut f) = load_failed.try_write() {
+                        *f = false;
+                    }
+                }
+                Err(e) => {
+                    report_api_error(&mut toasts, "Load asked questions", e);
+                    // Without this flag the empty state would read "Loading…"
+                    // forever — the resource has no changed dependency to re-run
+                    // on, so surface the failure + a RETRY affordance instead.
+                    if let Ok(mut f) = load_failed.try_write() {
+                        *f = true;
+                    }
+                }
+            }
+        }
+    });
 
     // Subscribe to this target's invalidation counter — re-renders only on
     // updates affecting *this* agent, not every callback in the session.
@@ -41,13 +94,41 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
         .get(&agent_id)
         .cloned()
         .unwrap_or_default();
+    let (initial_loaded, has_more) = {
+        let a = asked.read();
+        a.pages
+            .get(&agent_id)
+            .map(|p| (p.initial_loaded, p.has_more))
+            .unwrap_or((false, false))
+    };
 
     if entries.is_empty() {
+        // Three empty states: backfill failed (retryable), still backfilling
+        // the first page, and genuinely none.
+        if load_failed() {
+            return rsx! {
+                div {
+                    class: "p-6 text-center text-xs text-gray-500 italic",
+                    "Couldn't load asked questions."
+                    button {
+                        class: "block mx-auto mt-2 font-mono text-[11px] font-bold px-3 py-1 border border-gray-600 text-gray-300 hover:border-gold hover:text-gold transition-colors not-italic",
+                        style: "letter-spacing: 0.18em; border-radius: 2px;",
+                        onclick: move |_| {
+                            load_failed.set(false);
+                            retry_nonce += 1;
+                        },
+                        "RETRY"
+                    }
+                }
+            };
+        }
+        let msg = if initial_loaded {
+            "No questions have been asked of this agent yet."
+        } else {
+            "Loading…"
+        };
         return rsx! {
-            div {
-                class: "p-6 text-center text-xs text-gray-500 italic",
-                "No questions have been asked of this agent yet."
-            }
+            div { class: "p-6 text-center text-xs text-gray-500 italic", "{msg}" }
         };
     }
 
@@ -61,9 +142,53 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
 
     let me_id = current_user.read().user.as_ref().map(|u| u.id.clone());
 
+    // Fetch-on-scroll: older pages load as the user nears the bottom (the list
+    // is newest-first, so older rows append below). Offset pagination + the
+    // dedup in `hydrate_page` keep overlap from concurrent live inserts safe.
+    let scroll_id = format!("asked-scroll-{agent_id}");
+    let scroll_id_for_handler = scroll_id.clone();
+    let scroll_agent = agent_id.clone();
+    let onscroll = move |_evt: Event<ScrollData>| {
+        if loading() || !has_more || scroll_agent.starts_with("local-") {
+            return;
+        }
+        let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(&scroll_id_for_handler))
+        else {
+            return;
+        };
+        if el.scroll_top() + el.client_height() < el.scroll_height() - 60 {
+            return;
+        }
+        let next_offset = asked
+            .read()
+            .pages
+            .get(&scroll_agent)
+            .map(|p| p.next_offset)
+            .unwrap_or(0);
+        loading.set(true);
+        let id = scroll_agent.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::fetch_asked_questions(&id, ASKED_PAGE_SIZE as u32, next_offset as u32).await
+            {
+                Ok(rows) => {
+                    let fetched: Vec<AskedQuestion> = rows.into_iter().map(Into::into).collect();
+                    asked.write().hydrate_page(id, fetched, ASKED_PAGE_SIZE);
+                }
+                Err(e) => report_api_error(&mut toasts, "Load older asked questions", e),
+            }
+            if let Ok(mut l) = loading.try_write() {
+                *l = false;
+            }
+        });
+    };
+
     rsx! {
         div {
+            id: "{scroll_id}",
             class: "h-full overflow-y-auto p-3 space-y-3",
+            onscroll,
             for q in entries_sorted {
                 AskedQuestionCard {
                     key: "{q.callback_id}",
@@ -71,6 +196,12 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
                     me_id: me_id.clone(),
                     graph_snapshot: graph,
                     users_snapshot: users,
+                }
+            }
+            if loading() {
+                div {
+                    class: "py-3 text-center text-[10px] text-gray-500 italic",
+                    "loading older…"
                 }
             }
         }
@@ -105,12 +236,15 @@ fn AskedQuestionCard(
                 .unwrap_or_else(|| truncate_text(aid, 8));
             (label, "#94a3b8".to_string(), false)
         }
+        // Scheduled ephemeral fork — surfaced only by the backfill, no live SSE.
+        Asker::System => ("system".to_string(), "#7c8699".to_string(), false),
     };
 
     let asker_kind_label = match &question.asker {
         Asker::User(_) if is_me => "you",
         Asker::User(_) => "user",
         Asker::Agent(_) => "agent",
+        Asker::System => "schedule",
     };
 
     let asked_seconds = question.asked_at / 1000.0;
