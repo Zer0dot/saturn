@@ -1725,6 +1725,9 @@
   .italic {
     font-style: italic;
   }
+  .not-italic {
+    font-style: normal;
+  }
   .no-underline {
     text-decoration-line: none;
   }
