@@ -159,7 +159,10 @@ mod tests {
             ]
         );
         assert_eq!(groups[1].0, "OpenCode Go");
-        assert_eq!(groups[1].1, vec![("glm-5.1".to_string(), "glm-5.1".to_string())]);
+        assert_eq!(
+            groups[1].1,
+            vec![("glm-5.1".to_string(), "glm-5.1".to_string())]
+        );
     }
 
     #[test]

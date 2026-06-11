@@ -6,6 +6,10 @@ members = [
     "crates/saturn-app-edge",
     "crates/saturn-app-server",
 ]
+# The Saturn runtime is a self-contained cargo root with its own lockfile and
+# native-only deps — keeping it out of this (wasm-heavy) workspace means
+# `cargo test` at either root builds only that half. Run it from saturn/.
+exclude = ["saturn"]
 
 [workspace.package]
 version = "0.1.0"

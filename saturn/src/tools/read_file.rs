@@ -1,0 +1,273 @@
+//! read_file tool - read file contents with hash tracking for optimistic concurrency.
+//! Supports both text and binary files (images, PDFs).
+
+use super::protected::validate_tool_path;
+use super::{ToolContext, ToolResult};
+use crate::db;
+use genai::chat::{ContentPart, Tool};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use tracing::debug;
+
+pub fn tool() -> Tool {
+    Tool::new("read_file")
+        .with_description(
+            "Read a file's contents. Returns content, SHA256 hash, and metadata. \
+             The hash is used for optimistic concurrency: you must provide it when editing. \
+             Use offset/limit to read large files in windows (hash is always of the full file). \
+             Supports binary files (images: png/jpg/gif/webp, documents: pdf) — returns metadata \
+             and the binary content is automatically made visible to you.",
+        )
+        .with_schema(json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to read (relative or absolute)"
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Start line (1-based, default: 1)"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of lines to return (default: all, capped by config)"
+                }
+            },
+            "required": ["path"]
+        }))
+}
+
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+    let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
+        return ToolResult::Error("Missing 'path'".into());
+    };
+
+    let offset = args
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(1);
+
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+
+    // Resolve to absolute path
+    let path = resolve_path(path_str);
+    let abs_path = path.to_string_lossy().to_string();
+
+    if let Err(e) = validate_tool_path(ctx.sandbox, ctx.protected_paths, &path, "accessed") {
+        return ToolResult::Error(e);
+    }
+
+    debug!(
+        agent_id = %ctx.agent_id,
+        path = %abs_path,
+        offset = %offset,
+        limit = ?limit,
+        "read_file: reading"
+    );
+
+    // Check if this is a known binary file type
+    if is_binary_extension(&path) {
+        return read_binary(ctx, &path, path_str).await;
+    }
+
+    // Try reading as text
+    match tokio::fs::read_to_string(&path).await {
+        Ok(contents) => {
+            let file_hash = sha256_hex(&contents);
+
+            // Track read in DB
+            if let Err(e) =
+                db::upsert_file_read(ctx.pool, ctx.agent_id, &abs_path, &file_hash).await
+            {
+                tracing::warn!(
+                    agent_id = %ctx.agent_id,
+                    path = %abs_path,
+                    error = %e,
+                    "read_file: failed to track read in DB"
+                );
+            }
+
+            read_text(ctx, &path, &file_hash, &contents, offset, limit)
+        }
+        Err(e) => {
+            // read_to_string failed — might be an unknown binary file
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                debug!(
+                    agent_id = %ctx.agent_id,
+                    path = %abs_path,
+                    "read_file: text read failed (invalid UTF-8), falling back to binary"
+                );
+                read_binary(ctx, &path, path_str).await
+            } else {
+                ToolResult::Error(format!("Failed to read '{}': {}", path_str, e))
+            }
+        }
+    }
+}
+
+/// Returns true for file extensions known to be binary (images, PDFs).
+pub fn is_binary_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf"
+    )
+}
+
+/// Read a file and return its content as `ContentPart`(s).
+///
+/// Binary files (by extension or UTF-8 fallback) → `ContentPart::Binary`.
+/// Text files → `ContentPart::Text` with the file content.
+///
+/// Precondition: the caller MUST have already run `validate_tool_path` (or an
+/// equivalent path-validation pass) on `path`; this function performs no
+/// sandbox or protected-paths check, so calling it on an unvalidated path can
+/// read protected files like `/proc/self/environ`.
+pub fn read_as_content_parts(path: &Path) -> Result<Vec<ContentPart>, std::io::Error> {
+    if is_binary_extension(path) {
+        return ContentPart::from_binary_file(path)
+            .map(|p| vec![p])
+            .map_err(|e| std::io::Error::other(e.to_string()));
+    }
+
+    match std::fs::read_to_string(path) {
+        Ok(contents) => {
+            let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            Ok(vec![ContentPart::Text(format!(
+                "\n--- File: {} ---\n{}\n--- End file ---",
+                filename, contents
+            ))])
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            // Not valid UTF-8 — treat as binary
+            ContentPart::from_binary_file(path)
+                .map(|p| vec![p])
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Read a text file, applying offset/limit windowing.
+fn read_text(
+    ctx: &ToolContext<'_>,
+    path: &Path,
+    file_hash: &str,
+    contents: &str,
+    offset: usize,
+    limit: Option<usize>,
+) -> ToolResult {
+    let abs_path = path.to_string_lossy();
+
+    let all_lines: Vec<&str> = contents.lines().collect();
+    let total_lines = all_lines.len();
+
+    let start_idx = (offset - 1).min(total_lines);
+
+    let max_lines = ctx.config.read_file.max_lines;
+    let effective_limit = match limit {
+        Some(l) => l.min(max_lines),
+        None => max_lines,
+    };
+
+    let end_idx = (start_idx + effective_limit).min(total_lines);
+    let truncated = end_idx < total_lines && limit.is_none();
+
+    let window: Vec<String> = all_lines[start_idx..end_idx]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>6}\t{}", start_idx + i + 1, line))
+        .collect();
+    let content = window.join("\n");
+
+    debug!(
+        agent_id = %ctx.agent_id,
+        path = %abs_path,
+        hash = %file_hash,
+        total_lines = %total_lines,
+        "read_file: text read complete"
+    );
+
+    ToolResult::Success(json!({
+        "content": content,
+        "file_hash": file_hash,
+        "total_lines": total_lines,
+        "start_line": start_idx + 1,
+        "end_line": end_idx,
+        "truncated": truncated
+    }))
+}
+
+/// Read a binary file, returning metadata + binary content part.
+async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> ToolResult {
+    let abs_path = path.to_string_lossy();
+
+    // Get file size
+    let metadata = match tokio::fs::metadata(path).await {
+        Ok(m) => m,
+        Err(e) => return ToolResult::Error(format!("Failed to stat '{}': {}", path_str, e)),
+    };
+    let size_bytes = metadata.len();
+
+    // Reject files exceeding the configured limit
+    let max_bytes = ctx.config.read_file.max_binary_read_bytes as u64;
+    if size_bytes > max_bytes {
+        return ToolResult::Error(format!(
+            "Binary file '{}' is {} bytes, exceeds limit of {} bytes",
+            path_str, size_bytes, max_bytes
+        ));
+    }
+
+    // Use genai's Binary::from_file which handles reading, MIME detection, and base64
+    let binary_part = match ContentPart::from_binary_file(path) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::Error(format!("Failed to read binary '{}': {}", path_str, e)),
+    };
+
+    let mime_type = mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .to_string();
+
+    debug!(
+        agent_id = %ctx.agent_id,
+        path = %abs_path,
+        mime = %mime_type,
+        size = size_bytes,
+        "read_file: binary read complete"
+    );
+
+    ToolResult::SuccessWithBinary(
+        json!({
+            "type": "binary",
+            "path": path_str,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+        }),
+        vec![binary_part],
+    )
+}
+
+pub(super) fn resolve_path(path_str: &str) -> std::path::PathBuf {
+    let path = Path::new(path_str);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+pub(super) fn sha256_hex(data: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data.as_bytes());
+    hex::encode(hasher.finalize())
+}

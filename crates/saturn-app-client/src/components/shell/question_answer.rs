@@ -11,7 +11,9 @@ use crate::models::{AskUserState, PendingSendsState, ToastState};
 /// `integration_credential`, `mcp_credential`). Drives the masked input + lock
 /// affordance so the user knows the field holds a secret, not public chat.
 pub(crate) fn is_credential_purpose(purpose: &Option<String>) -> bool {
-    purpose.as_deref().is_some_and(|p| p.ends_with("_credential"))
+    purpose
+        .as_deref()
+        .is_some_and(|p| p.ends_with("_credential"))
 }
 
 /// Whether the current user may answer this ask. A `None` target means anyone
@@ -51,7 +53,10 @@ pub(crate) fn submit_user_answer(
     } else {
         answer.clone()
     };
-    pending_sends.write().messages.push((agent_id.clone(), bubble));
+    pending_sends
+        .write()
+        .messages
+        .push((agent_id.clone(), bubble));
     wasm_bindgen_futures::spawn_local(async move {
         match crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
             .await
@@ -220,7 +225,9 @@ mod tests {
 
     #[test]
     fn credential_purpose_detection() {
-        assert!(is_credential_purpose(&Some("integration_credential".into())));
+        assert!(is_credential_purpose(&Some(
+            "integration_credential".into()
+        )));
         assert!(is_credential_purpose(&Some("mcp_credential".into())));
         assert!(!is_credential_purpose(&Some("clarify".into())));
         assert!(!is_credential_purpose(&None));

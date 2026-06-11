@@ -449,9 +449,7 @@ fn App() -> Element {
                         .edges
                         .into_iter()
                         .map(|e| -> Edge { e.into() })
-                        .filter(|edge| {
-                            net::api::keep_bootstrap_edge(&nodes, &edge.from, &edge.to)
-                        })
+                        .filter(|edge| net::api::keep_bootstrap_edge(&nodes, &edge.from, &edge.to))
                         .map(|edge| ((edge.from.clone(), edge.to.clone()), edge))
                         .collect();
                     // Wholesale replace — any SSE mutations (status, inbox counts) applied

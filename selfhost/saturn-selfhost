@@ -23,7 +23,6 @@
 #   SATURN_HOME      data dir mounted at /data (default ~/.saturn)
 #   SATURN_CPUS      vCPUs (default 4)        SATURN_MEM_MIB  guest RAM (default 4096)
 #   SATURN_IMAGE     image ref (default localhost/saturn-selfhost:latest)
-#   SATURN_DIR       Saturn runtime source for the image build (default ~/projects/ams)
 #
 # Toolchain (krunvm/libkrun/buildah/skopeo/crun) comes from selfhost/flake.nix,
 # pinned for reproducibility — libkrun >= 1.17.4 (1.15.x panics on kernel >= 6.18).
@@ -42,7 +41,6 @@ VM_NAME="saturn"
 IMAGE="${SATURN_IMAGE:-localhost/saturn-selfhost:latest}"
 CPUS="${SATURN_CPUS:-4}"
 MEM="${SATURN_MEM_MIB:-4096}"
-SATURN_DIR="${SATURN_DIR:-$HOME/projects/ams}"
 
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
@@ -86,8 +84,8 @@ ensure_secrets() {
 # --- commands ---------------------------------------------------------------
 cmd_build() {
   ensure_policy
-  log "building $IMAGE (Saturn src: $SATURN_DIR) — cold build ~5-10 min"
-  NO_PUSH=1 IMAGE_REPO="${IMAGE%:*}" IMAGE_TAG="${IMAGE##*:}" SATURN_DIR="$SATURN_DIR" \
+  log "building $IMAGE — cold build ~5-10 min"
+  NO_PUSH=1 IMAGE_REPO="${IMAGE%:*}" IMAGE_TAG="${IMAGE##*:}" \
     "$REPO_ROOT/scripts/build-image.sh"
   log "importing into containers-storage (krunvm reads that, not docker's store)"
   skopeo copy "docker-daemon:$IMAGE" "containers-storage:$IMAGE"

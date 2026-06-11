@@ -1,0 +1,9 @@
+
+# Added by cargo
+.claude-memory/
+data/
+.env
+/target
+
+# Scratch / local-only dev tooling (manual test scripts, etc.)
+temp/

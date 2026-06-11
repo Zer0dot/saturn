@@ -68,9 +68,9 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                     let msg = if res.ok {
                         format!("Connected — {} model(s) found", res.models.len())
                     } else {
-                        res.error
-                            .clone()
-                            .unwrap_or_else(|| "No model list returned — add models manually".into())
+                        res.error.clone().unwrap_or_else(|| {
+                            "No model list returned — add models manually".into()
+                        })
                     };
                     if let Ok(mut d) = discovered.try_write() {
                         *d = res.models.clone();
@@ -132,7 +132,11 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
             } else {
                 toasts.write().push(
                     ToastKind::Error,
-                    format!("Provider added, but {} model(s) failed: {}", failed.len(), failed.join("; ")),
+                    format!(
+                        "Provider added, but {} model(s) failed: {}",
+                        failed.len(),
+                        failed.join("; ")
+                    ),
                 );
             }
             on_saved.call(());

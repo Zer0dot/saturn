@@ -251,7 +251,8 @@ fn KeyModelGate(
                 Err(e) => {
                     web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
                     if let Ok(mut em) = error_msg.try_write() {
-                        *em = Some("Couldn't save that key — double-check it and try again.".into());
+                        *em =
+                            Some("Couldn't save that key — double-check it and try again.".into());
                     }
                 }
             }

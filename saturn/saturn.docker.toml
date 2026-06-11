@@ -1,0 +1,110 @@
+# Saturn Configuration — Docker
+#
+# Container-specific overrides. The container is the security boundary,
+# so the sandbox is disabled and the API binds to all interfaces.
+
+[database]
+path = "data/saturn.db"
+busy_timeout_secs = 30
+max_connections = 10
+
+[api]
+host = "0.0.0.0"
+port = 3000
+
+[dispatcher]
+poll_interval_ms = 500
+max_concurrent = 50
+default_model = "normal"
+idle_timeout_secs = 0
+
+[tools]
+search_default_limit = 10
+callback_ping_interval_secs = 300
+# Saturn's own state lives here — agents' file tools are blocked from
+# touching it. The bash tool is blocked via filesystem permissions
+# (see [tools.bash] user below). "/data/state" is listed because the
+# containerized deploy relocates the DBs there via SATURN_DATABASE__PATH;
+# the absolute path keeps this guard aligned with that relocation.
+protected_paths = ["data", "/data/state"]
+
+[tools.sandbox]
+enabled = false
+
+[tools.web_search]
+provider = "exa"
+
+[tools.bash]
+# Drop privileges to this user before executing shell commands. The
+# `agent` user is created in the Dockerfile and does not have read or
+# write access to /app/data.
+user = "agent"
+# Where agents do their work. Writable by the agent user.
+working_dir = "/workspace"
+
+[uploads]
+enabled = true
+# Lives outside data/ so agents can read and write here (for e.g.
+# scaling an uploaded image and attaching the result to a message).
+# The directory is owned by the unprivileged `agent` user in the
+# container; Saturn (root) can write there too.
+dir = "uploads"
+
+[context]
+max_tokens = 200000
+compact_threshold = 160000
+# Tokens of most-recent history kept verbatim across compaction. Set to 0 to
+# disable tail-preservation (falls back to whole-history summarization).
+compact_tail_tokens = 30000
+
+[tiers]
+cheap = "kimi"
+normal = "kimi"
+powerful = "kimi"
+
+[limits]
+enabled = true
+max_persistent_agents = 50
+
+[skills]
+enabled = true
+dir = "data/skills"
+max_in_system_prompt = 30
+section_refresh_turns = 50          # frozen SKILLS section rebuild cadence (0 = every turn)
+max_skill_size_bytes = 1048576
+allowed_file_extensions = ["md", "txt", "json", "yaml", "yml"]
+sync_timeout_secs = 900             # backstop for a blocking use_skill (long skills should use background:true)
+sync_poll_interval_ms = 500         # blocking use_skill completion poll cadence
+
+[skills.scout]
+enabled = true
+default_model = "cheap"
+interval_turns = 10
+
+[workspace]
+enabled = true
+root = "/workspace"
+
+# MCP integration policy. See saturn.toml for full doc.
+[mcp]
+command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
+
+# Credential encryption — required. Set via env var:
+#   SATURN_CREDENTIALS__KEY=$(openssl rand -hex 32)
+# In Docker compose, pass through environment: section.
+
+# `kimi` is a built-in alias backed by the BYOK store — paste the Moonshot
+# key into the settings UI (POST /api/v1/provider-keys {provider: "moonshot"}).
+# Uncomment below only to override the built-in deployment target.
+#
+# [models.kimi]
+# adapter = "openai"
+# model_name = "kimi-k2.6"
+# endpoint = "https://api.moonshot.ai/v1/"
+# byok_provider = "moonshot"
+
+[github]
+client_id = "your-github-oauth-client-id"
+callback_url = "http://localhost:9000/api/v1/auth/github/callback"
+post_auth_redirect = "http://localhost:9000/"
+scope = "repo read:user user:email workflow"

@@ -24,6 +24,16 @@ claude-memory/
 viz-server.db
 data/
 
+# Saturn runtime (saturn/) — COPY saturn/ needs the sources, but never local
+# runtime state: a dev DB or .env in the image would be a secret/data leak.
+# (saturn/target is already covered by **/target/ above.)
+saturn/data/
+saturn/.env
+saturn/.env.*
+saturn/docs/
+saturn/.claude/
+saturn/temp/
+
 # Docs + spec material — not needed at runtime.
 docs/
 TODO.md

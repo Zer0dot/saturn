@@ -1,0 +1,112 @@
+[package]
+name = "saturn"
+version = "0.1.0"
+edition = "2021"
+
+# Self-contained cargo root: without this, cargo walks up and tries to join
+# the visualizer workspace at the repo root (or any enclosing workspace, e.g.
+# when this dir sits inside a git worktree under another checkout).
+[workspace]
+
+[dependencies]
+# Async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs"] }
+
+# LLM client
+genai = "0.6.5"
+
+# Database
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Utilities
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tiktoken-rs = "0.9"
+sha2 = "0.10"
+hex = "0.4"
+
+# Authenticated symmetric encryption for credential storage.
+chacha20poly1305 = "0.10"
+
+# CSPRNG for webhook URL token generation. `rand` is already pulled in
+# transitively; declared here for direct use in `create_inbound_webhook`.
+rand = "0.8"
+
+# Cron parsing for the persistent scheduler (Stream 4b).
+cron = "0.12"
+
+# IANA timezone database for `get_timezone` tool — DST-aware offset computation.
+chrono-tz = "0.10"
+
+# HTTP client
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# genai (0.6 beta) builds on reqwest 0.13. Declare it directly (aliased as
+# `reqwest013`) so `config::build_client` can inject a redirect-disabled,
+# connect-timeout client into the genai LLM client — defense against
+# redirect-based SSRF on user-supplied custom-provider base URLs. Feature set
+# matches genai's so the 0.13 build unifies (no extra copy).
+reqwest013 = { package = "reqwest", version = "0.13", features = ["json", "stream", "gzip"] }
+url = "2"
+
+# Streaming
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-core = "0.3"
+futures = "0.3"
+
+# HTTP server
+axum = { version = "0.8", features = ["multipart"] }
+axum-extra = { version = "0.10", features = ["cookie", "cookie-signed"] }
+mime_guess = "2"
+tower-http = { version = "0.6", features = ["cors"] }
+
+# Configuration
+config = "0.14"
+
+# Skill system: YAML frontmatter deserialization. `serde_yaml` (dtolnay) is
+# officially deprecated (0.9.34+deprecated, repo archived 2024-03-25);
+# `serde_norway` is the clean hard-fork continuation with drop-in serde-derive
+# API. Re-evaluate against `saphyr-serde` in ~6 months. Verified 2026-05-27.
+serde_norway = "0.9"
+
+# Skill system: archive pack/unpack for `POST /skills/import` and
+# `GET /skills/{name}/export`. flate2 + tar handle .tar.gz; zip handles .zip
+# uploads from browser-side packagers. All actively maintained per crates.io
+# 2026-05-27. Pinning zip to 8.x (9.x is pre-release as of this commit).
+flate2 = "1"
+tar = "0.4"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+# Already in dependency tree via reqwest/genai; declare for direct use in
+# `api/skills.rs` (base64 inputs in `POST /skills` request body).
+base64 = "0.22"
+
+# Model Context Protocol client — Stream 5. `transport-child-process` for the
+# stdio runtime model; `transport-io` covers the in-process duplex transport
+# used by the fake-server tests.
+rmcp = { version = "1.6", features = ["client", "transport-child-process", "transport-io"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# Direct `killpg` syscall: tokio's `kill_on_drop` reaps only the group leader,
+# so reaping a command's whole process tree (a forked `curl` grandchild) on
+# timeout/cancel needs a group-kill. Already in the dependency tree; declared
+# for direct use in `run_oneshot`.
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+wiremock = "0.6"
+# Used by tests/common to mint signed `saturn_session` cookies for arbitrary
+# user ids, exercising the auto-create branch in `require_auth`. Pulled in
+# transitively via axum-extra; declared here for direct use.
+cookie = { version = "0.18", features = ["signed"] }

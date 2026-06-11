@@ -6,18 +6,16 @@
 #
 # Role-dispatch happens at runtime via docker/entrypoint.sh on $ROLE.
 #
-# Build with scripts/build-image.sh (handles the buildx extra-context for the
-# Saturn runtime source). Manual:
+# Build with scripts/build-image.sh. Manual:
 #   docker buildx build \
 #     --tag registry.example.com/app:<sha> \
-#     --build-context saturn=$HOME/projects/ams \
 #     --platform linux/amd64 \
 #     --push .
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust + dx WASM builder.
 # Builds all four artifacts:
-#   /usr/local/bin/saturn               (from the Saturn runtime sibling repo)
+#   /usr/local/bin/saturn               (from saturn/ in this repo)
 #   /usr/local/bin/saturn-app-edge      (this workspace)
 #   /usr/local/bin/saturn-app-server    (this workspace)
 #   /app/static/web/public/             (dx WASM bundle for the client)
@@ -45,9 +43,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     cargo install --locked --version 0.7.9 dioxus-cli
 
-# --- Saturn runtime ---
+# --- Saturn runtime (in-repo at saturn/) ---
 WORKDIR /build/saturn
-COPY --from=saturn . .
+COPY saturn/ .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/saturn/target,id=saturn-target \
@@ -147,7 +145,7 @@ COPY --from=builder /app/static /app/static
 # Saturn baseline config from the runtime repo's extra-context. Fly-specific
 # overrides (paths, GitHub callback URL, etc.) come from env vars in
 # fly.tenant.toml — see SATURN_DATABASE__PATH etc. there.
-COPY --from=saturn saturn.docker.toml /app/saturn.toml
+COPY saturn/saturn.docker.toml /app/saturn.toml
 
 # Caddyfile + entrypoint.
 COPY docker/Caddyfile     /app/Caddyfile

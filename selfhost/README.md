@@ -53,8 +53,8 @@ kernel-6.18 finding doesn't transfer — it needs its own pass). ~15 min.
 
 1. **Install krunvm** (pulls libkrun/libkrunfw): `brew install krunvm`.
 2. **Build the arm64 image natively** (Apple Silicon builds arm64 with no
-   emulation). Needs Docker/Podman + this repo + the Saturn source. From the
-   repo root, with the Saturn runtime at `~/projects/ams`:
+   emulation). Needs Docker/Podman + this repo (the Saturn runtime is in-repo
+   at `saturn/`). From the repo root:
    ```sh
    PLATFORM=linux/arm64 NO_PUSH=1 IMAGE_REPO=localhost/saturn-selfhost IMAGE_TAG=latest \
      ./scripts/build-image.sh

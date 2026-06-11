@@ -162,7 +162,7 @@ mod tests {
         nodes.insert("f1".into(), node("f1", "Zeta", Some("p")));
         nodes.insert("f2".into(), node("f2", "Alpha", Some("p")));
         nodes.insert("other".into(), node("other", "OtherFork", Some("q"))); // different parent
-        // Only this parent's forks, sorted by title (Alpha before Zeta).
+                                                                             // Only this parent's forks, sorted by title (Alpha before Zeta).
         let ids: Vec<String> = forks_of(&nodes, "p").into_iter().map(|f| f.id).collect();
         assert_eq!(ids, vec!["f2".to_string(), "f1".to_string()]);
     }

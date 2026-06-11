@@ -1,0 +1,182 @@
+# Saturn Configuration
+#
+# Override any value here. Environment variables also work. Use `SATURN_`
+# as the prefix and `__` as the section separator:
+#   SATURN_DATABASE__PATH=./custom.db
+#   SATURN_DISPATCHER__DEFAULT_MODEL=claude-haiku-4-5
+#   SATURN_GITHUB__CLIENT_SECRET=...
+#
+# CLI args override everything:
+#   saturn -m haiku "task"
+
+[database]
+path = "data/saturn.db"
+busy_timeout_secs = 30
+max_connections = 10
+
+[dispatcher]
+poll_interval_ms = 500
+max_concurrent = 50
+default_model = "normal"
+
+# Auto-termination settings
+# Agents are terminated by the scheduler (not self-termination) when:
+# 1. No pending callbacks (not waiting for replies)
+# 2. Empty inbox (no unprocessed messages)
+# 3. Idle for longer than idle_timeout_secs
+idle_timeout_secs = 0
+
+# API server binding. Defaults: host = "127.0.0.1", port = 3000.
+# For Docker deployments bind to 0.0.0.0; see saturn.docker.toml.
+# [api]
+# host = "127.0.0.1"
+# port = 3000
+
+# File uploads (image/text ingestion + agent output). Enabled by default.
+# The Docker image routes this to a dedicated volume outside /app/data so
+# agents can read and write there (bash tool respects it automatically).
+# [uploads]
+# enabled = true
+# dir = "data/uploads"
+# max_file_size_bytes = 10485760
+
+[tools]
+search_default_limit = 10
+
+# Callback ping timing (seconds). This is both the minimum value for
+# agent-provided expected_wait_secs and the interval between repeat pings.
+# First ping fires after expected_wait_secs; subsequent pings repeat at this interval.
+callback_ping_interval_secs = 30
+# Additional paths (relative to cwd or absolute) that agent file tools CANNOT
+# read/write. The SQLite DB at `database.path` + its WAL/SHM sidecars are
+# always auto-protected, and `/proc`, `/sys`, `/dev` are unconditionally
+# denied — this knob is for *extra* operator-defined paths on top.
+# protected_paths = ["/etc/my-secrets"]
+
+[tools.sandbox]
+enabled = false
+# allowed_paths = ["/home/user/projects/ams", "/data/shared"]
+
+# Bash tool runtime options. In Docker the agent user is unprivileged; on a
+# local dev machine you usually leave these defaulted (run as the Saturn user,
+# cwd wherever Saturn was launched).
+# [tools.bash]
+# user = "agent"               # drop privileges to this user (via `runuser`)
+# working_dir = "/workspace"   # default cwd for tool-launched shells
+
+[context]
+# Auto-compaction prevents context overflow in long-running agents.
+# Compaction triggers when the *full* prompt sent to the LLM
+# (history + system_prompt + tools_def) exceeds compact_threshold —
+# the executor's mid-turn guard catches inflated tool-result rounds too.
+# Token counting uses tiktoken (cl100k_base).
+# Keep `max_tokens - compact_threshold` ≥ one round of tool-call growth
+# (≈ N_typical_calls × MAX_TOOL_RESPONSE_CHARS / 4). Default headroom is 40K.
+max_tokens = 200000        # Model's context window limit
+compact_threshold = 160000 # Compact when prompt size hits this
+# Tokens of most-recent history kept verbatim across compaction so the agent
+# doesn't lose its active train of thought. Must leave room under
+# `compact_threshold` for the summary + system_prompt + tools_def.
+compact_tail_tokens = 30000
+
+[limits]
+# Canvas-wide safety rails. When `enabled=true` (default), `POST /agents` and
+# the agent-side `spawn_agent` tool refuse to create a new persistent agent
+# beyond `max_persistent_agents`. Ephemeral forks (ask_agent / ask_user /
+# schedule fires) and terminated agents are NOT counted. Set `enabled=false`
+# to disable enforcement entirely.
+enabled = true
+max_persistent_agents = 50
+
+[skills]
+# Procedural skills (Claude-Skills-compatible). See
+# (private notes) for design. `enabled=false` returns 503
+# on the REST surface and (phase 2+) drops the agent-tool surface.
+enabled = true
+dir = "data/skills"                 # server-internal storage root
+max_in_system_prompt = 30           # Level 1 metadata-injection cap
+section_refresh_turns = 50          # turns before the frozen SKILLS section rebuilds (0 = rebuild every turn); keeps the cached prompt prefix stable when skills are authored mid-conversation
+max_skill_size_bytes = 1048576      # 1 MiB per skill directory
+allowed_file_extensions = ["md", "txt", "json", "yaml", "yml"]
+sync_timeout_secs = 900             # backstop for a blocking (synchronous) use_skill: wedged forks are stopped after this; long skills should use background:true
+sync_poll_interval_ms = 500         # how often a blocking use_skill polls its fork for completion
+
+[skills.scout]
+# Skill-scout meta-agent (Phase 4). Periodically forks each agent and asks
+# whether recent work warrants capturing as a skill. Cheap-tier by default
+# because the scout fires often; per-agent override via the
+# agents.skill_scout_model column when populated.
+enabled = true
+default_model = "cheap"
+interval_turns = 10
+
+[workspace]
+enabled = true
+root = "/workspace"
+
+# MCP integration policy. Agent-callable `create_mcp_integration` requires the
+# agent's `command` arg to canonicalize (after realpath resolution) to one of
+# these absolute paths — closes the persistent-RCE vector where a prompt-
+# injected agent registers `command="/bin/bash"`. Catalog installs via
+# `install_common_integration` bypass this check (entries are pre-vetted).
+# Empty list = block all agent-direct MCP creation; catalog still works.
+[mcp]
+command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
+
+# Credential encryption — required for the integrations system. Stores
+# user-supplied secrets (bearer tokens, API keys, webhook shared secrets)
+# encrypted-at-rest in SQLite via ChaCha20-Poly1305 keyed off the SHA-256
+# of this secret. Must be at least 32 chars. Generate one with:
+#   openssl rand -hex 32
+# Set via env var (preferred) or here:
+# [credentials]
+# key = "..."
+# # Or via env: SATURN_CREDENTIALS__KEY=...
+
+# GitHub OAuth App — lets users connect a GitHub account to the canvas so
+# agents can use `gh` CLI and git push/pull. Register an OAuth App at
+# github.com/settings/applications/new, set the Authorization callback URL
+# to match `callback_url` below, then fill in both values (the secret
+# preferably via SATURN_GITHUB__CLIENT_SECRET env var). Leave commented out
+# to disable the feature entirely.
+#
+# [github]
+# client_id = "Iv1.XXXXXXXXXXXX"
+# # client_secret via env: SATURN_GITHUB__CLIENT_SECRET=...
+# callback_url = "http://localhost:3000/api/v1/auth/github/callback"
+# post_auth_redirect = "http://localhost:5173/"
+# scope = "repo read:user user:email workflow"
+
+[tiers]
+cheap = "haiku"
+normal = "kimi"
+powerful = "opus"
+
+# `kimi` is a built-in alias backed by the BYOK store — paste your Moonshot
+# key into the settings UI (POST /api/v1/provider-keys {provider: "moonshot"}).
+# Uncomment + edit below only to OVERRIDE the built-in (custom model
+# version, private Moonshot deployment, or operator-env-managed auth).
+#
+# [models.kimi]
+# adapter = "openai"
+# model_name = "kimi-k2.6"
+# endpoint = "https://api.moonshot.ai/v1/"
+# byok_provider = "moonshot"        # mutually exclusive with api_key_env
+# # api_key_env = "MOONSHOT_API_KEY" # alternative: operator-env auth (skips BYOK)
+
+# Web search — configure multiple providers' keys at once and switch by
+# changing `provider`. Keys are usually set via env vars rather than committed:
+# SATURN_TOOLS__WEB_SEARCH__KEYS__TAVILY=..., SATURN_TOOLS__WEB_SEARCH__KEYS__EXA=...
+#
+# [tools.web_search]
+# provider = "exa"              # "tavily" or "exa"
+# max_results = 5
+# timeout_ms = 30000
+#
+# [tools.web_search.tavily]
+# search_depth = "basic"        # "basic" or "advanced"
+# include_answer = true         # ask Tavily for an AI summary alongside results
+#
+# [tools.web_search.exa]
+# search_type = "auto"          # "auto" | "neural" | "keyword" | "fast" | ...
+# include_text = true           # must opt in for Exa to return snippet text

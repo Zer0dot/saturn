@@ -974,7 +974,8 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
         let reg = models_registry.read();
         (
             reg.dispatchable_grouped(),
-            reg.label_for(&displayed).unwrap_or_else(|| displayed.clone()),
+            reg.label_for(&displayed)
+                .unwrap_or_else(|| displayed.clone()),
         )
     };
 

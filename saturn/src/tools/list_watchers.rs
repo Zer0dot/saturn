@@ -1,0 +1,236 @@
+//! `list_watchers` agent tool.
+//!
+//! Returns the watcher integrations visible to the caller — ones the
+//! caller created plus ones the caller is currently attached to. Useful
+//! for picking the right `integration_id` for `update_watcher` /
+//! `delete_watcher`, and for auditing what watchers will wake the agent.
+
+use super::{ToolContext, ToolResult};
+use crate::api::integrations::WatcherConfig;
+use crate::db;
+use genai::chat::Tool;
+use serde_json::{json, Value};
+
+pub fn tool() -> Tool {
+    Tool::new("list_watchers")
+        .with_description(
+            "List watcher integrations visible to you — both watchers you created and \
+             watchers where you are the target. Use before update_watcher / delete_watcher \
+             to find the right integration_id, or to audit what polling triggers will \
+             wake you. \
+             For diagnosing a watcher that has silently stopped firing, look at \
+             `last_poll_outcome` (fired/no_fire/error/timeout/credential_error/skipped_no_target), \
+             `last_poll_output` (truncated stdout from the most recent poll — shows you \
+             what the API actually returned), `last_poll_duration_ms`, and `last_errors` \
+             (5-entry ring of recent error summaries). \
+             A watcher's `mode` is `shell` (runs `poll_command`) or `http_poll` (Saturn \
+             fetches in-process; an empty `poll_command` is then by design, not a fault). \
+             Read-only.",
+        )
+        .with_schema(json!({
+            "type": "object",
+            "properties": {
+                "creator_only": {
+                    "type": "boolean",
+                    "description": "If true, return only watchers you created. Default false (also includes watchers others created that target you)."
+                }
+            },
+            "additionalProperties": false
+        }))
+}
+
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+    let creator_only = args
+        .get("creator_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let watchers =
+        match db::list_integrations_of_kind_visible_to_agent(ctx.pool, "watcher", ctx.agent_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
+        };
+
+    let mut out = Vec::with_capacity(watchers.len());
+    for w in watchers {
+        let is_creator = w.created_by_kind == "agent" && w.created_by_id == ctx.agent_id;
+        if creator_only && !is_creator {
+            continue;
+        }
+
+        // Parse config; on parse failure, surface a placeholder so the
+        // caller can still see the row exists and call delete_watcher.
+        let cfg: WatcherConfig = match serde_json::from_value(w.config.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                out.push(json!({
+                    "integration_id": w.id,
+                    "name": w.title,
+                    "is_creator": is_creator,
+                    "error": format!("config parse failed: {}", e),
+                }));
+                continue;
+            }
+        };
+
+        out.push(watcher_summary(
+            &w.id,
+            &w.title,
+            w.next_fire_at,
+            w.last_fire_at,
+            &cfg,
+            is_creator,
+        ));
+    }
+
+    let count = out.len();
+    ToolResult::Success(json!({ "watchers": out, "count": count }))
+}
+
+/// Build the per-watcher JSON the tool returns. Pure (no `ToolContext`) so the
+/// mode-specific shaping is directly unit-testable. Branches on `http_poll`:
+/// an http_poll watcher's `poll_command` is empty by design, so surfacing it
+/// reads as "broken" — instead we emit `mode: "http_poll"` and an `http_poll`
+/// summary (the stored request carries the `{{$credential}}` placeholder, never
+/// a resolved token, so it's safe to show).
+fn watcher_summary(
+    id: &str,
+    name: &str,
+    next_fire_at: Option<i64>,
+    last_fire_at: Option<i64>,
+    cfg: &WatcherConfig,
+    is_creator: bool,
+) -> Value {
+    // One-word status mirroring api/integrations::derive_status for
+    // kind=watcher (terminal-state-wins ordering).
+    let status = if !cfg.enabled {
+        "disabled"
+    } else if cfg.consecutive_errors > 0 {
+        "errors"
+    } else if cfg.last_polled_at.is_none() {
+        "idle"
+    } else {
+        "enabled"
+    };
+
+    let mut entry = json!({
+        "integration_id": id,
+        "name": name,
+        "description": cfg.description,
+        "interval_seconds": cfg.interval_seconds,
+        "timeout_seconds": cfg.timeout_seconds,
+        "on_fire_message": cfg.on_fire_message,
+        "enabled": cfg.enabled,
+        "status": status,
+        "next_fire_at": next_fire_at,
+        "last_fire_at": last_fire_at,
+        "last_polled_at": cfg.last_polled_at,
+        "consecutive_errors": cfg.consecutive_errors,
+        "last_errors": cfg.last_errors,
+        "last_poll_outcome": cfg.last_poll_outcome,
+        "last_poll_output": cfg.last_poll_output,
+        "last_poll_duration_ms": cfg.last_poll_duration_ms,
+        "is_creator": is_creator,
+    });
+    let obj = entry.as_object_mut().expect("json object literal");
+    match &cfg.http_poll {
+        Some(hp) => {
+            obj.insert("mode".into(), json!("http_poll"));
+            obj.insert(
+                "http_poll".into(),
+                json!({
+                    "request": format!("{} {}", hp.request.method, hp.request.url),
+                    "cursor": hp.cursor,
+                    "has_ack": hp.ack_request.is_some(),
+                }),
+            );
+        }
+        None => {
+            obj.insert("mode".into(), json!("shell"));
+            obj.insert("poll_command".into(), json!(cfg.poll_command));
+        }
+    }
+    entry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::integrations::{HttpPollConfig, WatcherRequest};
+
+    fn base_cfg() -> WatcherConfig {
+        WatcherConfig {
+            poll_command: String::new(),
+            interval_seconds: 0,
+            on_fire_message: "fired".into(),
+            timeout_seconds: 35,
+            description: None,
+            enabled: true,
+            last_polled_at: None,
+            consecutive_errors: 0,
+            last_errors: vec![],
+            credential_refs: vec![],
+            last_poll_outcome: None,
+            last_poll_output: None,
+            last_poll_duration_ms: None,
+            http_poll: None,
+        }
+    }
+
+    #[test]
+    fn shell_watcher_reports_shell_mode_and_poll_command() {
+        let mut cfg = base_cfg();
+        cfg.poll_command = "curl https://example.com".into();
+        let v = watcher_summary("id1", "w", None, None, &cfg, true);
+        assert_eq!(v["mode"], "shell");
+        assert_eq!(v["poll_command"], "curl https://example.com");
+        assert!(
+            v.get("http_poll").is_none(),
+            "shell watcher must not carry an http_poll summary"
+        );
+    }
+
+    #[test]
+    fn http_poll_watcher_reports_mode_and_request_not_empty_poll_command() {
+        // The regression this locks: an http_poll watcher's poll_command is
+        // empty by design, and surfacing it bare reads as "broken" to the
+        // installing agent. Instead it must report `mode: http_poll` + a
+        // request summary, and NOT a misleading empty poll_command.
+        let mut cfg = base_cfg();
+        cfg.http_poll = Some(Box::new(HttpPollConfig {
+            request: WatcherRequest {
+                url: "https://api.telegram.org/bot{{$credential}}/getUpdates?offset={{cursor}}"
+                    .into(),
+                method: "GET".into(),
+                headers: std::collections::HashMap::new(),
+                body: None,
+            },
+            post_process: "cat".into(),
+            ack_request: Some(WatcherRequest {
+                url: "https://api.telegram.org/bot{{$credential}}/setMessageReaction".into(),
+                method: "POST".into(),
+                headers: std::collections::HashMap::new(),
+                body: None,
+            }),
+            cursor: Some("42".into()),
+        }));
+        let v = watcher_summary("id2", "tg", None, None, &cfg, true);
+
+        assert_eq!(v["mode"], "http_poll");
+        assert!(
+            v.get("poll_command").is_none(),
+            "http_poll watcher must not surface a (misleading) empty poll_command"
+        );
+        let hp = &v["http_poll"];
+        assert_eq!(
+            hp["request"],
+            "GET https://api.telegram.org/bot{{$credential}}/getUpdates?offset={{cursor}}"
+        );
+        assert_eq!(hp["cursor"], "42");
+        assert_eq!(hp["has_ack"], true);
+        // The request shows the placeholder, never a resolved secret.
+        assert!(hp["request"].as_str().unwrap().contains("{{$credential}}"));
+    }
+}

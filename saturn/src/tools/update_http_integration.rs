@@ -1,0 +1,263 @@
+//! `update_http_integration` agent tool.
+//!
+//! Partial mutation of an HTTP integration's mutable config fields plus the
+//! top-level title (`name`). `auth_kind` is intentionally immutable —
+//! changing it would race with in-flight HTTP calls and orphan the credential.
+//! Force the agent through delete + recreate (mirrors `update_schedule`'s
+//! one-shot rejection pattern).
+//!
+//! Auth: caller must be the creator OR currently attached.
+
+use super::{validate_http_integration_tool_name, ToolContext, ToolResult};
+use crate::db;
+use crate::events::{self, IntegrationActor, SystemEvent};
+use crate::tools::integration_auth::{
+    integration_target_for_event, require_integration_owner_or_attached,
+};
+use genai::chat::Tool;
+use serde_json::{json, Value};
+
+pub fn tool() -> Tool {
+    Tool::new("update_http_integration")
+        .with_description(
+            "Update an HTTP integration. Pass `integration_id` plus any subset of `name`, \
+             `url`, `method`, `headers`, `body_schema`, `tool_name`, `tool_description`. \
+             Headers and body_schema replace wholesale (not merged). `tool_name` changes \
+             re-run the per-agent collision check. \
+             \
+             `auth_kind` is NOT mutable — changing auth would race with in-flight calls and \
+             orphan the credential. To switch auth schemes, call delete_http_integration then \
+             create_http_integration. \
+             \
+             You must be the integration's creator OR currently attached (use \
+             list_http_integrations to confirm).",
+        )
+        .with_schema(json!({
+            "type": "object",
+            "properties": {
+                "integration_id": {
+                    "type": "string",
+                    "description": "The HTTP integration's ID (from list_http_integrations or create_http_integration)."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "New display name (also the visualizer title). Optional."
+                },
+                "url": {
+                    "type": "string",
+                    "description": "New request URL. May contain {{placeholder}} substrings for tool parameters. Optional."
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"],
+                    "description": "New HTTP method. Optional."
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Replacement headers map (replaces wholesale, not merged). Optional."
+                },
+                "body_schema": {
+                    "type": "object",
+                    "description": "Replacement JSON Schema for the request body. Optional."
+                },
+                "tool_name": {
+                    "type": "string",
+                    "description": "New tool name (alphanumeric + - + _, ≤64 chars). Re-validated for collision against builtins + your existing integration tool names. Optional."
+                },
+                "tool_description": {
+                    "type": "string",
+                    "description": "New tool description shown to the LLM. Optional."
+                }
+            },
+            "required": ["integration_id"],
+            "additionalProperties": false
+        }))
+}
+
+pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
+    let integration_id = match args.get("integration_id").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => s,
+        _ => return ToolResult::Error("Missing or empty 'integration_id'".into()),
+    };
+
+    // Reject auth_kind early with a delete-and-recreate hint, mirroring
+    // update_schedule's one-shot rejection (clearer than an "unknown field"
+    // additionalProperties error).
+    if args.get("auth_kind").is_some() {
+        return ToolResult::Error(
+            "auth_kind is not mutable. To change auth, call delete_http_integration then \
+             create_http_integration."
+                .into(),
+        );
+    }
+
+    let new_name = args.get("name").and_then(|v| v.as_str());
+    let new_url = args.get("url").and_then(|v| v.as_str());
+    let new_method_raw = args.get("method").and_then(|v| v.as_str());
+    let new_headers = args.get("headers").cloned();
+    let new_body_schema = args.get("body_schema").cloned();
+    let new_tool_name = args.get("tool_name").and_then(|v| v.as_str());
+    let new_tool_description = args.get("tool_description").and_then(|v| v.as_str());
+
+    let nothing_to_change = new_name.is_none()
+        && new_url.is_none()
+        && new_method_raw.is_none()
+        && new_headers.is_none()
+        && new_body_schema.is_none()
+        && new_tool_name.is_none()
+        && new_tool_description.is_none();
+    if nothing_to_change {
+        return ToolResult::Error(
+            "Nothing to update: pass at least one of name, url, method, headers, body_schema, \
+             tool_name, tool_description."
+                .into(),
+        );
+    }
+
+    // SSRF guard: if the URL is being updated, validate the new value before
+    // any DB writes. Mirrors `create_http_integration`'s gate so an agent
+    // can't create-benign-then-edit-malicious to reach 169.254.169.254 etc.
+    if let Some(u) = new_url {
+        if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(u) {
+            return ToolResult::Error(format!("URL rejected: {}", reason));
+        }
+    }
+
+    // Normalize/validate method up front.
+    let new_method = if let Some(m) = new_method_raw {
+        let upper = m.to_uppercase();
+        if !matches!(upper.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return ToolResult::Error(format!(
+                "Invalid 'method': {}. Must be one of GET, POST, PUT, PATCH, DELETE",
+                m
+            ));
+        }
+        Some(upper)
+    } else {
+        None
+    };
+
+    // Look up integration + verify it's an HTTP one.
+    let integration = match db::get_integration(ctx.pool, integration_id).await {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return ToolResult::Error(format!("HTTP integration '{}' not found", integration_id))
+        }
+        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
+    };
+    if integration.kind != "http" {
+        return ToolResult::Error(format!(
+            "Integration '{}' is kind '{}', not 'http'",
+            integration_id, integration.kind
+        ));
+    }
+
+    // Auth: creator OR currently attached.
+    if let Err(msg) =
+        require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
+    {
+        return ToolResult::Error(msg);
+    }
+
+    // Tool-name collision check (only when actually changing).
+    if let Some(tn) = new_tool_name {
+        let current_tn = integration
+            .config
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if tn != current_tn {
+            if let Err(msg) = validate_http_integration_tool_name(ctx.pool, ctx.agent_id, tn).await
+            {
+                return ToolResult::Error(msg);
+            }
+        }
+    }
+
+    // Build the new config JSON, merging the partial update onto existing.
+    let mut config = integration.config.clone();
+    let obj = match config.as_object_mut() {
+        Some(o) => o,
+        None => {
+            return ToolResult::Error(
+                "Existing HTTP integration config is not a JSON object — cannot update".into(),
+            )
+        }
+    };
+    let mut fields_changed: Vec<String> = Vec::new();
+    if let Some(u) = new_url {
+        obj.insert("url".into(), json!(u));
+        fields_changed.push("url".into());
+    }
+    if let Some(m) = new_method {
+        obj.insert("method".into(), json!(m));
+        fields_changed.push("method".into());
+    }
+    if let Some(h) = new_headers {
+        obj.insert("headers".into(), h);
+        fields_changed.push("headers".into());
+    }
+    if let Some(b) = new_body_schema {
+        obj.insert("body_schema".into(), b);
+        fields_changed.push("body_schema".into());
+    }
+    if let Some(tn) = new_tool_name {
+        obj.insert("tool_name".into(), json!(tn));
+        fields_changed.push("tool_name".into());
+    }
+    if let Some(td) = new_tool_description {
+        obj.insert("tool_description".into(), json!(td));
+        fields_changed.push("tool_description".into());
+    }
+
+    // `name` lives in the top-level integrations.title column, NOT the config blob.
+    let title_arg = if let Some(n) = new_name {
+        fields_changed.push("name".into());
+        Some(n)
+    } else {
+        None
+    };
+
+    // Only re-serialize config if any config-blob field changed; passing
+    // Some("") would clobber it with an empty string.
+    let config_changed = fields_changed.iter().any(|f| f != "name");
+    let config_str = if config_changed {
+        match serde_json::to_string(&config) {
+            Ok(s) => Some(s),
+            Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
+        }
+    } else {
+        None
+    };
+
+    if let Err(e) = db::update_integration(
+        ctx.pool,
+        integration_id,
+        title_arg,
+        config_str.as_deref(),
+        None,
+    )
+    .await
+    {
+        return ToolResult::Error(format!("Failed to update HTTP integration: {}", e));
+    }
+
+    let target_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
+    events::emit(
+        ctx.events,
+        SystemEvent::IntegrationUpdated {
+            id: integration_id.to_string(),
+            agent_id: target_agent_id,
+            kind: "http".to_string(),
+            fields_changed: fields_changed.clone(),
+            by: IntegrationActor::Agent(ctx.agent_id.to_string()),
+        },
+    );
+
+    ToolResult::Success(json!({
+        "status": "updated",
+        "integration_id": integration_id,
+        "fields_changed": fields_changed,
+    }))
+}

@@ -349,10 +349,10 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut manual_height = use_signal(|| None::<f64>);
     let mut resizing = use_signal(|| false);
     let mut resize_start = use_signal(|| (0.0_f64, 0.0_f64)); // (mouse_y, height)
-    // Question-takeover state. `force_open` lets the pending-question banner
-    // re-expand the takeover even over a typed draft (the draft is preserved
-    // and restored on defer); `sending_answer` is shared by the takeover's
-    // answer controls, dismiss, and answer-later to block double-submit.
+                                                              // Question-takeover state. `force_open` lets the pending-question banner
+                                                              // re-expand the takeover even over a typed draft (the draft is preserved
+                                                              // and restored on defer); `sending_answer` is shared by the takeover's
+                                                              // answer controls, dismiss, and answer-later to block double-submit.
     let mut force_open = use_signal(|| false);
     let mut sending_answer = use_signal(|| false);
     if *aid.read() != agent_id {

@@ -48,9 +48,7 @@ pub enum Body {
     /// plus a "Something else" option that reveals a text box, then a spawn
     /// button (the button lives in the body, see `goal_picker.rs`). The prefill
     /// is `chips[0]`, pre-selected.
-    GoalPicker {
-        chips: &'static [GoalChip],
-    },
+    GoalPicker { chips: &'static [GoalChip] },
 }
 
 /// Where the card sits.
