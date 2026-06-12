@@ -293,7 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Falls back per-key to saturn.toml `[tiers]` / compile defaults on
     // miss. Wrapped in Arc<RwLock> so settings-API mutations are visible
     // to the dispatcher on the very next turn.
-    let initial_tiers = saturn::db::load_tier_settings(&pool, &config).await?;
+    let initial_tiers = saturn::db::get_tier_settings(&pool, &config).await?;
     tracing::info!(
         "Tiers: cheap={} (={}), normal={} (={}), powerful={} (={}), default={} (={})",
         initial_tiers.cheap_alias,
@@ -438,7 +438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // /api/v1/provider-keys API writes to it on operator POST/DELETE.
     // MUST land before `build_client` — the resolver closure captures the
     // Arc<RwLock> at construction.
-    let provider_keys = saturn::db::load_system_provider_keys(&pool, &credential_key).await?;
+    let provider_keys = saturn::db::get_system_provider_keys(&pool, &credential_key).await?;
     let provider_keys = std::sync::Arc::new(std::sync::RwLock::new(provider_keys));
 
     // Build the per-dispatch overrides map ONCE from the MERGED models map
@@ -454,7 +454,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // operator entries at startup.
     let merged_models = config.merged_models();
     let mut overrides_map = saturn::config::build_models_overrides(&merged_models);
-    for (genai_name, ovr) in saturn::db::load_custom_model_overrides(&pool, &credential_key).await?
+    for (genai_name, ovr) in saturn::db::list_custom_model_overrides(&pool, &credential_key).await?
     {
         overrides_map.insert(genai_name, ovr);
     }

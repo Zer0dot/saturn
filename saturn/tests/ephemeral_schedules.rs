@@ -358,7 +358,7 @@ fn build_tool_artifacts_resolves_integrations_via_ephemeral_parent_id() {
     // `build_tool_artifacts_dedupes_tool_names` source-grep pattern; a
     // future refactor that drops the `ephemeral_parent_id` branch fails
     // here before the behavioral test even runs.
-    let src = include_str!("../src/executor/mod.rs");
+    let src = include_str!("../src/executor/streaming.rs");
     let fn_start = src
         .find("async fn build_tool_artifacts(")
         .expect("build_tool_artifacts must exist");

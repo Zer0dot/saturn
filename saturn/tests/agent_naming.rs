@@ -210,31 +210,31 @@ async fn check_user_name_unblocked_when_agent_namesake_terminated() {
         .expect("terminated agent name should free up the user namespace too");
 }
 
-// ---- find_agent_by_title is deterministic ----
+// ---- get_agent_by_title is deterministic ----
 
 #[tokio::test]
-async fn find_agent_by_title_returns_option_single_match() {
+async fn get_agent_by_title_returns_option_single_match() {
     let pool = common::test_pool().await;
     let agent = common::create_test_agent(&pool, "Eve", None).await;
-    let hit = db::find_agent_by_title(&pool, "Eve").await.unwrap();
+    let hit = db::get_agent_by_title(&pool, "Eve").await.unwrap();
     assert_eq!(hit.expect("should find Eve").id, agent.id);
 }
 
 #[tokio::test]
-async fn find_agent_by_title_returns_none_for_unknown() {
+async fn get_agent_by_title_returns_none_for_unknown() {
     let pool = common::test_pool().await;
-    let hit = db::find_agent_by_title(&pool, "Ghost").await.unwrap();
+    let hit = db::get_agent_by_title(&pool, "Ghost").await.unwrap();
     assert!(hit.is_none());
 }
 
 #[tokio::test]
-async fn find_agent_by_title_skips_terminated() {
+async fn get_agent_by_title_skips_terminated() {
     let pool = common::test_pool().await;
     let agent = common::create_test_agent(&pool, "Frank", None).await;
     db::transition_agent_status(&pool, &agent.id, AgentStatus::Idle, AgentStatus::Terminated)
         .await
         .unwrap();
-    let hit = db::find_agent_by_title(&pool, "Frank").await.unwrap();
+    let hit = db::get_agent_by_title(&pool, "Frank").await.unwrap();
     assert!(
         hit.is_none(),
         "terminated agents must NOT be discoverable by title"

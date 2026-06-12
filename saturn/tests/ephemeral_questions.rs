@@ -18,7 +18,7 @@
 //!   - `ask_agent` tool: registered, schema-validated, description
 //!     distinguishes it from `send_message`, fork inherits target identity
 //!     for prompt-cache stability, target's permanent history is untouched.
-//!   - Discoverability filters: forks are excluded from `find_agent_by_title`
+//!   - Discoverability filters: forks are excluded from `get_agent_by_title`
 //!     and `search_agents` so other agents can't accidentally route to them.
 //!   - Cleanup: a fork can be terminated cleanly at any partial-setup state.
 
@@ -505,9 +505,9 @@ async fn fail_outgoing_asks_writes_callback_failed_message_to_responder_inbox() 
 }
 
 #[tokio::test]
-async fn find_agents_for_termination_excludes_agent_with_pending_outbound_ask() {
+async fn list_agents_for_termination_excludes_agent_with_pending_outbound_ask() {
     // Locks the SQL clause `sender_kind = 'agent' AND sender_id = a.id` in
-    // find_agents_for_termination's NOT EXISTS guard. The clause changed shape
+    // list_agents_for_termination's NOT EXISTS guard. The clause changed shape
     // in the callbacks-table refactor; a typo like `sender_kind = 'user'` would
     // silently let agents with pending outbound asks be auto-terminated,
     // violating the sacred invariant.
@@ -553,7 +553,7 @@ async fn find_agents_for_termination_excludes_agent_with_pending_outbound_ask() 
         .await
         .unwrap();
 
-    let due = db::find_agents_for_termination(&pool, 1).await.unwrap();
+    let due = db::list_agents_for_termination(&pool, 1).await.unwrap();
     let due_ids: std::collections::HashSet<_> = due.iter().map(|a| a.id.clone()).collect();
 
     assert!(
@@ -1408,9 +1408,9 @@ async fn fork_sees_inherited_history_plus_marker_via_get_history() {
 // ============================================================================
 
 #[tokio::test]
-async fn find_agent_by_title_excludes_ephemeral_forks() {
+async fn get_agent_by_title_excludes_ephemeral_forks() {
     // Forks inherit the target's title byte-identically (for prompt-cache).
-    // Without this filter, `find_agent_by_title("Researcher")` returns BOTH
+    // Without this filter, `get_agent_by_title("Researcher")` returns BOTH
     // target and fork; send_message's title-fallback then errors with
     // "Multiple agents named X" intermittently — depending on whether a fork
     // happens to be alive. Lock the contract: title routing only resolves
@@ -1444,11 +1444,11 @@ async fn find_agent_by_title_excludes_ephemeral_forks() {
     .await
     .unwrap();
 
-    let hit = db::find_agent_by_title(&pool, "Researcher").await.unwrap();
-    let hit = hit.expect("find_agent_by_title must return the persistent target");
+    let hit = db::get_agent_by_title(&pool, "Researcher").await.unwrap();
+    let hit = hit.expect("get_agent_by_title must return the persistent target");
     assert_eq!(
         hit.id, target.id,
-        "find_agent_by_title must return the persistent target, not the fork"
+        "get_agent_by_title must return the persistent target, not the fork"
     );
 }
 

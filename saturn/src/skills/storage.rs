@@ -240,28 +240,40 @@ pub fn list_supporting_files(root: &Path, name: &str) -> Result<Vec<(String, u64
     Ok(out)
 }
 
-fn walk_files(
-    base: &Path,
+/// Recursive walk shared by [`walk_files`] and [`walk_total`]: visits every
+/// regular file under `current` (descending into subdirectories), invoking
+/// `visit` with the file's path and metadata.
+fn walk_dir<F: FnMut(&Path, &fs::Metadata)>(
     current: &Path,
-    out: &mut Vec<(String, u64)>,
+    visit: &mut F,
 ) -> Result<(), StorageError> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
         let meta = entry.metadata()?;
         if meta.is_dir() {
-            walk_files(base, &path, out)?;
+            walk_dir(&path, visit)?;
         } else if meta.is_file() {
-            let rel = path.strip_prefix(base).unwrap_or(&path);
-            let rel_str = rel.to_string_lossy().into_owned();
-            // Exclude SKILL.md and the sidecar from the supporting-files list.
-            if rel_str == "SKILL.md" || rel_str == "_saturn.yaml" {
-                continue;
-            }
-            out.push((rel_str, meta.len()));
+            visit(&path, &meta);
         }
     }
     Ok(())
+}
+
+fn walk_files(
+    base: &Path,
+    current: &Path,
+    out: &mut Vec<(String, u64)>,
+) -> Result<(), StorageError> {
+    walk_dir(current, &mut |path, meta| {
+        let rel = path.strip_prefix(base).unwrap_or(path);
+        let rel_str = rel.to_string_lossy().into_owned();
+        // Exclude SKILL.md and the sidecar from the supporting-files list.
+        if rel_str == "SKILL.md" || rel_str == "_saturn.yaml" {
+            return;
+        }
+        out.push((rel_str, meta.len()));
+    })
 }
 
 /// Sum file sizes in a skill's directory; used to enforce
@@ -277,17 +289,9 @@ pub fn skill_total_size(root: &Path, name: &str) -> Result<u64, StorageError> {
 }
 
 fn walk_total(current: &Path, total: &mut u64) -> Result<(), StorageError> {
-    for entry in fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = entry.metadata()?;
-        if meta.is_dir() {
-            walk_total(&path, total)?;
-        } else if meta.is_file() {
-            *total = total.saturating_add(meta.len());
-        }
-    }
-    Ok(())
+    walk_dir(current, &mut |_path, meta| {
+        *total = total.saturating_add(meta.len());
+    })
 }
 
 /// Soft-delete a skill — move its directory under `_archived/` with a

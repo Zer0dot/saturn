@@ -50,7 +50,7 @@ async fn idle_agent_with_unfulfilled_inbound_callback_is_pinged_on_next_tick() {
     let responder = common::create_test_agent(&pool, "responder", None).await;
     insert_pending_callback(&pool, &requester.id, &responder.id, 3600).await;
 
-    let agents = db::find_agents_needing_callback_ping(&pool, 30)
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
         .await
         .unwrap();
     let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
@@ -78,7 +78,7 @@ async fn pinged_callback_throttled_by_ping_interval() {
         .execute(&pool)
         .await
         .unwrap();
-    let agents = db::find_agents_needing_callback_ping(&pool, 30)
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
         .await
         .unwrap();
     assert!(
@@ -94,7 +94,7 @@ async fn pinged_callback_throttled_by_ping_interval() {
         .execute(&pool)
         .await
         .unwrap();
-    let agents = db::find_agents_needing_callback_ping(&pool, 30)
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
         .await
         .unwrap();
     assert!(
@@ -120,7 +120,7 @@ async fn executing_agent_with_pending_callback_is_not_pinged() {
     .await
     .unwrap();
 
-    let agents = db::find_agents_needing_callback_ping(&pool, 30)
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
         .await
         .unwrap();
     assert!(
@@ -139,7 +139,7 @@ async fn idle_agent_with_unprocessed_message_is_not_pinged() {
     insert_pending_callback(&pool, &requester.id, &responder.id, 0).await;
     common::create_test_message(&pool, &responder.id, "pending request").await;
 
-    let agents = db::find_agents_needing_callback_ping(&pool, 30)
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
         .await
         .unwrap();
     assert!(
@@ -150,7 +150,7 @@ async fn idle_agent_with_unprocessed_message_is_not_pinged() {
 
 #[tokio::test]
 async fn get_pending_callback_details_returns_first_ping_immediately() {
-    // Companion to find_agents_needing_callback_ping: the details query
+    // Companion to list_agents_needing_callback_ping: the details query
     // must also surface the callback on the first pass when the responder
     // is a zombie (no outbound pending).
     let pool = common::test_pool().await;
@@ -181,7 +181,7 @@ async fn delegator_with_outbound_pending_is_not_pinged_until_grace_elapses() {
     let inbound_id = insert_pending_callback(&pool, &requester.id, &responder.id, 3600).await;
     insert_pending_callback(&pool, &responder.id, &child.id, 60).await;
 
-    let agents = db::find_agents_needing_callback_ping(&pool, 30)
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
         .await
         .unwrap();
     assert!(
@@ -197,7 +197,7 @@ async fn delegator_with_outbound_pending_is_not_pinged_until_grace_elapses() {
         .execute(&pool)
         .await
         .unwrap();
-    let agents = db::find_agents_needing_callback_ping(&pool, 30)
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
         .await
         .unwrap();
     assert!(

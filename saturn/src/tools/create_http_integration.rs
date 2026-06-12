@@ -136,6 +136,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // headers — accept object, default to empty
     let headers_json = args.get("headers").cloned().unwrap_or_else(|| json!({}));
+    // Forbidden-header gate: Authorization/Cookie/Host/Proxy-* never enter
+    // stored config — auth goes through the credential flow, and the runtime
+    // refuses to send these (see `ssrf_guard::validate_header_names`).
+    if let Some(obj) = headers_json.as_object() {
+        if let Err(msg) = super::ssrf_guard::validate_header_names(obj.keys().map(String::as_str)) {
+            return ToolResult::Error(msg);
+        }
+    }
 
     // -- Build config (matching the API-side HttpIntegrationConfig shape so
     // the visualizer can read from either entry point) --

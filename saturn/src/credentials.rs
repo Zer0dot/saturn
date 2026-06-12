@@ -104,9 +104,7 @@ pub enum AuthKind {
 /// - `None`: returns the builder unchanged.
 /// - `Bearer`: `Authorization: Bearer <value>`.
 /// - `Bot`: `Authorization: Bot <value>`. (Discord and similar bot APIs.)
-/// - `ApiKey`: `Authorization: <value>`. **TODO:** some APIs want a custom
-///   header name (e.g., `X-Api-Key`); add a configurable header_name field
-///   on `HttpIntegrationConfig` if real integrations need it.
+/// - `ApiKey`: `Authorization: <value>`.
 /// - `Basic`: requires `value` formatted as `"user:password"`. Uses
 ///   `reqwest::RequestBuilder::basic_auth`.
 pub fn apply_auth(

@@ -10,7 +10,7 @@
 //! - `POST   /api/v1/custom-providers/{id}/models`      — add a model.
 //! - `DELETE /api/v1/custom-models/{id}`                — delete a model.
 //! - `POST   /api/v1/custom-providers/test`             — validate a base_url + key and
-//!                                                        discover models (`GET {base}models`).
+//!   discover models (`GET {base}models`).
 //!
 //! ## Security
 //!
@@ -110,9 +110,28 @@ struct ProviderResponse {
 
 // --- shared helpers ---------------------------------------------------------
 
+/// 400 for a required field that's blank after trimming. Code and message
+/// derive from the field name: `invalid_<field>` / `<field> must not be empty`.
+#[allow(clippy::result_large_err)]
+fn require_non_empty(field: &str, value: &str) -> Result<(), Response> {
+    if value.trim().is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid_{field}"),
+            &format!("{field} must not be empty"),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a user-supplied base URL: `https` only (relaxed to allow `http`
 /// loopback under the SSRF test-bypass env, matching the guard's own hatch)
 /// and no private/loopback/link-local/6PN target.
+///
+/// `Err` is `Response` (heavy because it carries a `Body`) — boxing it would
+/// cost an alloc per error path without removing the underlying Response
+/// weight; the API-layer pattern is consistent across the module.
+#[allow(clippy::result_large_err)]
 fn validate_base_url(raw: &str) -> Result<(), Response> {
     let allow_insecure = std::env::var_os(ssrf_guard::TEST_BYPASS_ENV).is_some();
     if !allow_insecure && !raw.starts_with("https://") {
@@ -140,7 +159,7 @@ async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
     let merged = state.config.merged_models();
     let mut map = crate::config::build_models_overrides(&merged);
     for (genai_name, ovr) in
-        db::load_custom_model_overrides(&state.pool, &state.credential_key).await?
+        db::list_custom_model_overrides(&state.pool, &state.credential_key).await?
     {
         map.entry(genai_name).or_insert(ovr);
     }
@@ -161,6 +180,10 @@ fn emit_models_updated(state: &AppState) {
     );
 }
 
+/// `Err` is `Response` (heavy because it carries a `Body`) — boxing it would
+/// cost an alloc per error path without removing the underlying Response
+/// weight; the API-layer pattern is consistent across the module.
+#[allow(clippy::result_large_err)]
 fn validate_wire_protocol(p: &str) -> Result<(), Response> {
     if VALID_WIRE_PROTOCOLS.contains(&p) {
         Ok(())
@@ -207,12 +230,8 @@ async fn create_provider(
     CurrentUser(_user): CurrentUser,
     Json(body): Json<CreateProviderRequest>,
 ) -> Response {
-    if body.display_name.trim().is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_display_name",
-            "display_name must not be empty",
-        );
+    if let Err(resp) = require_non_empty("display_name", &body.display_name) {
+        return resp;
     }
     if let Err(resp) = validate_wire_protocol(&body.wire_protocol) {
         return resp;
@@ -220,12 +239,8 @@ async fn create_provider(
     if let Err(resp) = validate_base_url(body.base_url.trim()) {
         return resp;
     }
-    if body.api_key.trim().is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_api_key",
-            "api_key must not be empty",
-        );
+    if let Err(resp) = require_non_empty("api_key", &body.api_key) {
+        return resp;
     }
     let base_url = normalize_base_url(body.base_url.trim());
     let id = match db::insert_custom_provider(
@@ -254,12 +269,8 @@ async fn update_provider(
     Path(id): Path<String>,
     Json(body): Json<UpdateProviderRequest>,
 ) -> Response {
-    if body.display_name.trim().is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_display_name",
-            "display_name must not be empty",
-        );
+    if let Err(resp) = require_non_empty("display_name", &body.display_name) {
+        return resp;
     }
     if let Err(resp) = validate_wire_protocol(&body.wire_protocol) {
         return resp;
@@ -323,12 +334,8 @@ async fn add_model(
     Json(body): Json<AddModelRequest>,
 ) -> Response {
     let model_id = body.model_id.trim();
-    if model_id.is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_model_id",
-            "model_id must not be empty",
-        );
+    if let Err(resp) = require_non_empty("model_id", model_id) {
+        return resp;
     }
     // `::` is the genai namespace separator — a custom model_id carrying it
     // would produce a malformed `<adapter>::<id>` routing key.
@@ -339,12 +346,8 @@ async fn add_model(
             "model_id must not contain '::'",
         );
     }
-    if body.display_label.trim().is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_display_label",
-            "display_label must not be empty",
-        );
+    if let Err(resp) = require_non_empty("display_label", &body.display_label) {
+        return resp;
     }
     // 404 (not FK error) when the provider doesn't exist.
     match db::get_custom_provider(&state.pool, &provider_id).await {

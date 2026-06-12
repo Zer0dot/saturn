@@ -225,7 +225,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
     loop {
         // Operator pause gate: when set, skip every per-tick step — scheduler,
-        // watcher, auto-terminate, pings, find_ready_agents/dispatch. Currently
+        // watcher, auto-terminate, pings, list_ready_agents/dispatch. Currently
         // executing agent tasks continue to their natural end; pause only
         // blocks new spawns + the canvas-level fabric. Flag flips via
         // `POST /dispatcher/pause` + `/resume`; in-memory only (no restart
@@ -257,7 +257,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         }
 
         // Step 1: Auto-terminate idle agents
-        match db::find_agents_for_termination(&pool, config.dispatcher.idle_timeout_secs).await {
+        match db::list_agents_for_termination(&pool, config.dispatcher.idle_timeout_secs).await {
             Ok(agents) if !agents.is_empty() => {
                 for agent in agents {
                     info!(
@@ -288,7 +288,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         }
 
         // Step 2: Auto-dissolve idle workstreams
-        match db::find_idle_workstreams(&pool).await {
+        match db::list_idle_workstreams(&pool).await {
             Ok(workstreams) if !workstreams.is_empty() => {
                 for ws_id in workstreams {
                     match db::dissolve_workstream(&pool, &ws_id).await {
@@ -322,7 +322,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
         // Step 3: Ping idle agents with unfulfilled callbacks (two-phase timing)
         let ping_interval = config.tools.callback_ping_interval_secs;
-        match db::find_agents_needing_callback_ping(&pool, ping_interval).await {
+        match db::list_agents_needing_callback_ping(&pool, ping_interval).await {
             Ok(agents) if !agents.is_empty() => {
                 for agent in agents {
                     debug!(
@@ -391,7 +391,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         }
 
         // Step 4: Find agents ready to execute
-        let ready_agents = match db::find_ready_agents(&pool).await {
+        let ready_agents = match db::list_ready_agents(&pool).await {
             Ok(agents) => agents,
             Err(e) => {
                 warn!("Error finding ready agents: {}", e);

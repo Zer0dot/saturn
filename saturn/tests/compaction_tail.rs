@@ -85,9 +85,6 @@ fn pick_tail_split_returns_some_when_pretail_is_summarizable() {
     let split = pick_tail_split(&history, 1_000).expect("should split");
     assert!(split > 0, "summary needs something to summarize");
     assert!(split < history.len(), "tail can't be empty");
-    // Tail must include the last assistant turn — it's a few-token answer that
-    // alone is well under the 1000-token target.
-    assert!(split <= history.len() - 1);
 }
 
 #[test]

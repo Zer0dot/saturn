@@ -4,7 +4,62 @@
 //! Takes primitives (not `ToolContext`) so the auth rule can be unit-tested
 //! without building the full executor context.
 
+use super::ToolResult;
 use crate::db;
+use serde_json::Value;
+
+/// Extract and validate the `integration_id` string argument shared by the
+/// integration-mutating tools. Returns the ready-to-return `ToolResult` error
+/// when the argument is missing or empty so callers stay a two-arm match.
+pub fn parse_integration_id_arg(args: &Value) -> Result<&str, ToolResult> {
+    match args.get("integration_id").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(ToolResult::Error(
+            "Missing or empty 'integration_id'".into(),
+        )),
+    }
+}
+
+/// Verify a looked-up integration has the kind the tool expects — all kinds
+/// share one id namespace, so a schedule tool handed an http id would
+/// otherwise mutate the wrong row.
+pub fn require_kind(integration: &db::Integration, expected: &str) -> Result<(), ToolResult> {
+    if integration.kind != expected {
+        return Err(ToolResult::Error(format!(
+            "Integration '{}' is kind '{}', not '{}'",
+            integration.id, integration.kind, expected
+        )));
+    }
+    Ok(())
+}
+
+/// Best-effort purge of unprocessed `[trigger:<kind>:<id>]` messages in any
+/// agent's inbox after a trigger integration is deleted. Without this, a
+/// deleted trigger's already-queued fires keep landing on the agent's next
+/// dispatch — contradicting the explicit delete. Already-processed history
+/// rows stay (audit trail). Failures log + continue: the integration row
+/// removal already committed and is the source of truth.
+pub async fn purge_pending_trigger_messages(
+    pool: &sqlx::SqlitePool,
+    trigger_kind: &str,
+    integration_id: &str,
+) {
+    match db::delete_pending_trigger_messages(pool, trigger_kind, integration_id).await {
+        Ok(n) if n > 0 => tracing::info!(
+            integration_id = %integration_id,
+            purged = n,
+            "delete_{}: purged pending inbox messages",
+            trigger_kind
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            integration_id = %integration_id,
+            error = %e,
+            "delete_{}: failed to purge pending inbox messages (best effort)",
+            trigger_kind
+        ),
+    }
+}
 
 /// Authorize an integration mutation: caller must be the creator OR currently
 /// attached. Returns the error message string when denied so callers wrap it

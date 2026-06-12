@@ -472,7 +472,7 @@ Clears the agent's `errored` state and lets the dispatcher pick it up again on i
 
 ### POST /dispatcher/pause
 
-Freezes the dispatcher loop. While paused, the per-tick body (scheduler tick, watcher tick, auto-terminate, callback pings, `find_ready_agents` dispatch) is fully skipped. Currently-executing agent tasks run to natural completion; pause only blocks new spawns + the canvas-level fabric.
+Freezes the dispatcher loop. While paused, the per-tick body (scheduler tick, watcher tick, auto-terminate, callback pings, `list_ready_agents` dispatch) is fully skipped. Currently-executing agent tasks run to natural completion; pause only blocks new spawns + the canvas-level fabric.
 
 **Response:**
 ```json
@@ -1188,7 +1188,9 @@ Same envelope minus `config`, plus a one-word `status` (e.g., `"set"` / `"missin
 
 If `auth_kind != "none"` and `credential_token` is supplied, the request is rejected with `501 credential_persistence_not_wired`. The REST surface refuses inline credentials rather than silently dropping them. Either create the integration without a token (status will be `missing`) and have the user set the credential via a follow-up flow, or use the agent tool `create_http_integration` which does the encrypt-at-rest collection automatically.
 
-**Status:** 201, 400 (validation), 401, 404 (agent not found), 422 (kind not yet implemented), 501 (credential persistence not wired), 500.
+`headers` may not contain `Authorization`, `Cookie`, `Host`, or any `Proxy-*` name (case-insensitive) — rejected with `400 invalid_header`. Auth belongs in `auth_kind` + the credential flow; `Host` would re-route past the SSRF guard's URL-host validation.
+
+**Status:** 201, 400 (validation, incl. `invalid_header`), 401, 404 (agent not found), 422 (kind not yet implemented), 501 (credential persistence not wired), 500.
 
 ### PUT `/agents/{id}/integrations/{int_id}`
 
@@ -1204,9 +1206,9 @@ If `auth_kind != "none"` and `credential_token` is supplied, the request is reje
 
 - `http`: `url`, `method`, `headers`, `body_schema`, `tool_name`, `tool_description`. Server-derived fields (`auth_kind`, `credential_status`, `credential_token`) are not mutable here.
 
-Field absence (`None`) means "leave alone"; unknown fields are rejected hard (`deny_unknown_fields`). Emits `integration.updated` with `fields_changed: ["name"]`/`["config"]`.
+Field absence (`None`) means "leave alone"; unknown fields are rejected hard (`deny_unknown_fields`). A patched `headers` map runs the same forbidden-header gate as create (`Authorization`/`Cookie`/`Host`/`Proxy-*` → `400 invalid_header`). Emits `integration.updated` with `fields_changed: ["name"]`/`["config"]`.
 
-**Status:** 200, 400, 401, 404, 500.
+**Status:** 200, 400 (incl. `invalid_header`, `kind_mismatch`), 401, 404, 500.
 
 ### POST `/agents/{id}/integrations/{int_id}/test`
 

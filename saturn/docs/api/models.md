@@ -125,7 +125,7 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
 - `system_prompt`: per-agent system prompt addendum appended after the global addendum. `null` = none
 - `auto_terminate_after_callback`: when `true`, the agent terminates as soon as its `spawn_callback_id` resolves (fulfilled OR failed). Always `true` for ephemeral forks.
 - `spawn_callback_id`: the callback whose resolution auto-terminates this agent. `null` for persistent agents.
-- `ephemeral_parent_id`: set on ephemeral forks — points at the persistent target agent whose history this fork inherited. `null` for persistent agents. Forks are answer-only: cannot be revived, are excluded from `search_agents` and `find_agent_by_title`, and reject inbound `ask_agent` requests.
+- `ephemeral_parent_id`: set on ephemeral forks — points at the persistent target agent whose history this fork inherited. `null` for persistent agents. Forks are answer-only: cannot be revived, are excluded from `search_agents` and `get_agent_by_title`, and reject inbound `ask_agent` requests.
 - `ephemeral_history_snapshot_rowid`: parent's max `agent_history.rowid` at fork creation time. The fork's executor reads parent's history WHERE `rowid <= this`, plus the fork's own rows. SQLite ROWID is monotonic so this gives correct insertion-order bounds.
 - `error_message`: populated when `status == "errored"`. Holds the `Display` rendering of the genai error that halted the agent. Cleared atomically with the status transition on `POST /agents/{id}/retry`.
 

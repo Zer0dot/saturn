@@ -119,11 +119,18 @@ pub fn pick_tail_split(history: &[ChatMessage], tail_tokens: usize) -> Option<us
         return None;
     }
 
+    // Tokenize each message exactly once; the boundary walk and the pre-tail
+    // budget check both read from this cache.
+    let counts: Vec<usize> = history
+        .iter()
+        .map(|m| count_tokens(&message_to_text(m)))
+        .collect();
+
     let mut acc = 0usize;
     let mut idx = history.len();
     while idx > 0 {
         let i = idx - 1;
-        let t = count_tokens(&message_to_text(&history[i]));
+        let t = counts[i];
         if acc.saturating_add(t) >= tail_tokens {
             idx = i;
             break;
@@ -143,10 +150,7 @@ pub fn pick_tail_split(history: &[ChatMessage], tail_tokens: usize) -> Option<us
         return None;
     }
 
-    let pretail_tokens: usize = history[..idx]
-        .iter()
-        .map(|m| count_tokens(&message_to_text(m)))
-        .sum();
+    let pretail_tokens: usize = counts[..idx].iter().sum();
     if pretail_tokens < MIN_PRETAIL_TOKENS {
         return None;
     }

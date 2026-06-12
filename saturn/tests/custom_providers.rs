@@ -10,7 +10,7 @@
 //! - `base_url` must be `https` and must not resolve to a private / loopback /
 //!   link-local / Fly-6PN address (SSRF).
 //! - `models.updated` fires on registry mutation.
-//! - `load_custom_model_overrides` carries the normalized endpoint + decrypted
+//! - `list_custom_model_overrides` carries the normalized endpoint + decrypted
 //!   key into the resolver path; a custom model's `resolved_key` wins over the
 //!   adapter-derived BYOK slot.
 //!
@@ -294,7 +294,7 @@ async fn creating_provider_emits_models_updated() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn load_custom_model_overrides_carries_normalized_endpoint_and_decrypted_key() {
+async fn list_custom_model_overrides_carries_normalized_endpoint_and_decrypted_key() {
     let pool = common::test_pool().await;
     let ck = common::test_credential_key();
     // base_url stored WITHOUT a trailing slash — load must normalize it.
@@ -312,7 +312,7 @@ async fn load_custom_model_overrides_carries_normalized_endpoint_and_decrypted_k
         .await
         .unwrap();
 
-    let overrides = saturn::db::load_custom_model_overrides(&pool, &ck)
+    let overrides = saturn::db::list_custom_model_overrides(&pool, &ck)
         .await
         .unwrap();
     let (_, ovr) = overrides

@@ -133,7 +133,7 @@ async fn receive_webhook(
 ) -> Response {
     // Look up the integration by token. Always 202 on miss — don't leak
     // which tokens exist.
-    let integration = match db::find_webhook_integration_by_token(&state.pool, &token).await {
+    let integration = match db::get_webhook_integration_by_token(&state.pool, &token).await {
         Ok(Some(i)) => i,
         Ok(None) => {
             debug!(

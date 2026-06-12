@@ -402,17 +402,17 @@ async fn post_priority_success() {
 }
 
 /// Priority messages must bypass workstream filtering — a workstreamed agent
-/// must be discovered by `find_ready_agents` when a Priority message lands
+/// must be discovered by `list_ready_agents` when a Priority message lands
 /// even though the message doesn't carry the agent's workstream tag.
 ///
-/// Regression target: the SQL literal `'priority'` in `find_ready_agents`'s
+/// Regression target: the SQL literal `'priority'` in `list_ready_agents`'s
 /// IN-clause (`src/db/ops.rs:375`). If that string drifts (left as
 /// `'user_priority'` post-rename, or any future typo), the workstreamed
 /// agent silently never wakes up on Priority traffic. The `post_priority`
 /// happy-path test above only asserts the response shape; it doesn't
 /// exercise the dispatch-discovery query.
 #[tokio::test]
-async fn priority_message_bypasses_workstream_filter_in_find_ready_agents() {
+async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
     let pool = common::test_pool().await;
 
     // Workstreamed idle agent. `create_agent` hardcodes workstream=NULL;
@@ -436,7 +436,7 @@ async fn priority_message_bypasses_workstream_filter_in_find_ready_agents() {
     )
     .await
     .unwrap();
-    let ready = saturn::db::find_ready_agents(&pool).await.unwrap();
+    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
     assert!(
         !ready.iter().any(|a| a.id == agent.id),
         "Standard out-of-workstream message must NOT make a workstreamed agent ready"
@@ -456,10 +456,10 @@ async fn priority_message_bypasses_workstream_filter_in_find_ready_agents() {
     )
     .await
     .unwrap();
-    let ready = saturn::db::find_ready_agents(&pool).await.unwrap();
+    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
     assert!(
         ready.iter().any(|a| a.id == agent.id),
-        "Priority message must bypass workstream filter — `find_ready_agents` IN-clause must include 'priority' literal"
+        "Priority message must bypass workstream filter — `list_ready_agents` IN-clause must include 'priority' literal"
     );
 }
 

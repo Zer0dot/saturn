@@ -82,9 +82,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         })
         .unwrap_or_default();
 
-    // Resolve name → agent. `find_agent_by_title` is deterministic now that
+    // Resolve name → agent. `get_agent_by_title` is deterministic now that
     // the partial unique index enforces active-non-fork uniqueness.
-    let target = match db::find_agent_by_title(ctx.pool, target_name).await {
+    let target = match db::get_agent_by_title(ctx.pool, target_name).await {
         Ok(Some(t)) => t,
         Ok(None) => {
             return ToolResult::Error(format!(

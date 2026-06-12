@@ -380,9 +380,19 @@ pub async fn send_guarded_request(
     };
     // Header-based auth — no-op for AuthKind::None / url-inline.
     req = credentials::apply_auth(req, header_auth, credential);
-    // Caller headers after auth so they can intentionally override.
+    // Caller headers after auth so they can intentionally override
+    // (Content-Type etc.). Forbidden headers are rejected at create/update
+    // time; this runtime skip covers rows stored before that gate existed —
+    // loud, so a legacy config relying on one fails visibly.
     let mut caller_set_content_type = false;
     for (key, value) in headers {
+        if super::ssrf_guard::is_forbidden_header(key) {
+            tracing::warn!(
+                header = %key,
+                "skipping forbidden header from stored integration config"
+            );
+            continue;
+        }
         if key.eq_ignore_ascii_case("content-type") {
             caller_set_content_type = true;
         }

@@ -680,6 +680,61 @@ async fn put_partial_config_patch_merges() {
 }
 
 #[tokio::test]
+async fn post_rejects_forbidden_headers() {
+    // Authorization/Cookie/Host/Proxy-* must never enter stored config —
+    // secrets go through the credential flow, and Host would re-route past
+    // the SSRF guard's URL-host validation.
+    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
+
+    let mut body = http_create_body("sneaky", "https://example.com/api");
+    body["headers"] = serde_json::json!({ "Authorization": "Bearer sneaky" });
+    let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err = body_json(resp).await;
+    assert_eq!(err["code"], "invalid_header");
+}
+
+#[tokio::test]
+async fn put_rejects_forbidden_headers() {
+    // Update must not be the create-benign-then-edit-malicious loophole for
+    // headers, same as the existing SSRF gate on URL updates.
+    let (app, _pool, cookie, agent_id) = setup_with_agent().await;
+    let resp = post_http_integration(
+        &app,
+        &cookie,
+        &agent_id,
+        http_create_body("benign", "https://example.com/api"),
+    )
+    .await;
+    let int_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/v1/agents/{}/integrations/{}",
+                    agent_id, int_id
+                ))
+                .header("content-type", "application/json")
+                .header("Cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({
+                        "config_patch": { "kind": "http", "headers": { "Cookie": "session=stolen" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err = body_json(resp).await;
+    assert_eq!(err["code"], "invalid_header");
+}
+
+#[tokio::test]
 async fn put_tool_name_collision_with_sibling_rejected() {
     // PUT must run the same per-agent tool_name uniqueness check the POST path
     // runs via `validate_http_integration_tool_name`. Without it, two HTTP

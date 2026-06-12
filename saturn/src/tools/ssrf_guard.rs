@@ -143,10 +143,73 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Headers a caller is NOT allowed to set on agent-controlled outbound
+/// requests. They're either credential-bearing (`Authorization`, `Cookie`) —
+/// secrets belong in the encrypted credential store, where they get
+/// encryption at rest and transcript redaction, not in cleartext integration
+/// config — or routing-sensitive (`Host`, `Proxy-*`): the SSRF guard
+/// validates the URL's host, and a divergent `Host` header re-routes the
+/// request past that check on name-routed infrastructure. Comparison is
+/// case-insensitive.
+pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["proxy-"];
+pub const FORBIDDEN_HEADERS: &[&str] = &["authorization", "cookie", "host"];
+
+pub fn is_forbidden_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+        return true;
+    }
+    FORBIDDEN_HEADER_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+/// Validate caller-supplied header names at integration create/update time.
+/// Write paths reject (rather than silently strip) so a stored config never
+/// carries a header the runtime would refuse to send.
+pub fn validate_header_names<'a, I>(names: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    for name in names {
+        if is_forbidden_header(name) {
+            return Err(format!(
+                "Header '{}' is not allowed (Authorization/Cookie/Host/Proxy-* are reserved). \
+                 Use auth_kind and the credential flow for authentication.",
+                name
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn forbidden_headers_rejected_case_insensitively() {
+        assert!(is_forbidden_header("Authorization"));
+        assert!(is_forbidden_header("AUTHORIZATION"));
+        assert!(is_forbidden_header("cookie"));
+        assert!(is_forbidden_header("Host"));
+        assert!(is_forbidden_header("Proxy-Authorization"));
+        assert!(is_forbidden_header("proxy-connection"));
+        assert!(!is_forbidden_header("Content-Type"));
+        assert!(!is_forbidden_header("X-Api-Key"));
+        assert!(!is_forbidden_header("Accept"));
+    }
+
+    #[test]
+    fn validate_header_names_names_the_offender() {
+        assert!(validate_header_names(["Content-Type", "Accept"]).is_ok());
+        let err = validate_header_names(["Content-Type", "Cookie"]).unwrap_err();
+        assert!(
+            err.contains("'Cookie'"),
+            "error should name the header: {err}"
+        );
+    }
 
     #[test]
     fn ipv4_private_ranges_rejected() {

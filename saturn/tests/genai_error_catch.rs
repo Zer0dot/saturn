@@ -6,7 +6,7 @@
 //!   catch path transitions the agent to `Errored` with the error message
 //!   persisted in `agents.error_message`, fires `AgentStatusChanged` +
 //!   `AgentErrored` SSE events, and skips the Executing→Idle flip.
-//! - Errored agents are excluded from `find_ready_agents`.
+//! - Errored agents are excluded from `list_ready_agents`.
 //! - `POST /retry` clears the errored state, emits `AgentStatusChanged{idle}`,
 //!   and returns 200. 409 for non-errored; 404 for missing.
 
@@ -93,7 +93,7 @@ async fn clear_agent_error_filters_on_errored_status() {
 }
 
 #[tokio::test]
-async fn errored_agent_excluded_from_find_ready_agents() {
+async fn errored_agent_excluded_from_list_ready_agents() {
     // An errored agent with an unprocessed inbox message must NOT be picked
     // by the dispatcher's selection query — otherwise the bug we just closed
     // (silent re-dispatch loop) returns.
@@ -105,10 +105,10 @@ async fn errored_agent_excluded_from_find_ready_agents() {
         .unwrap();
     common::create_test_message(&pool, &agent.id, "queued work").await;
 
-    let ready = db::find_ready_agents(&pool).await.unwrap();
+    let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
         ready.iter().all(|a| a.id != agent.id),
-        "errored agent must be excluded from find_ready_agents"
+        "errored agent must be excluded from list_ready_agents"
     );
 }
 
@@ -281,7 +281,7 @@ async fn halt_helper_filters_on_executing_and_skips_events_when_status_lost() {
 
 #[tokio::test]
 async fn retried_agent_redispatches_with_same_unprocessed_message() {
-    // Round-trip: error → retry → message still queued → next find_ready_agents
+    // Round-trip: error → retry → message still queued → next list_ready_agents
     // tick picks it up. Locks the "retry re-dispatches with the same context"
     // contract that the user picked at spec-time.
     let pool = common::test_pool().await;
@@ -293,14 +293,14 @@ async fn retried_agent_redispatches_with_same_unprocessed_message() {
         .unwrap();
 
     // Excluded while errored:
-    let ready = db::find_ready_agents(&pool).await.unwrap();
+    let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(ready.iter().all(|a| a.id != agent.id));
 
     // Operator retries:
     db::clear_agent_error(&pool, &agent.id).await.unwrap();
 
     // Now picked up:
-    let ready = db::find_ready_agents(&pool).await.unwrap();
+    let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
         ready.iter().any(|a| a.id == agent.id),
         "after retry, the dispatcher must see the agent + queued message"

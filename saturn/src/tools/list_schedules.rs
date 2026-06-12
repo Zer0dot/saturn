@@ -46,18 +46,21 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
         };
 
+    // Resolve target agent IDs (every agent currently attached) in one
+    // batched query rather than one per schedule.
+    let ids: Vec<String> = schedules.iter().map(|s| s.id.clone()).collect();
+    let mut agents_by_integration = db::list_agents_for_integrations(ctx.pool, &ids)
+        .await
+        .unwrap_or_default();
+
     let mut out = Vec::with_capacity(schedules.len());
-    for s in schedules {
+    for s in &schedules {
         let is_creator = s.created_by_kind == "agent" && s.created_by_id == ctx.agent_id;
         if creator_only && !is_creator {
             continue;
         }
 
-        // Resolve target agent IDs (every agent currently attached).
-        let target_agent_ids = match db::get_agents_for_integration(ctx.pool, &s.id).await {
-            Ok(agents) => agents.into_iter().map(|a| a.id).collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
-        };
+        let target_agent_ids = agents_by_integration.remove(&s.id).unwrap_or_default();
 
         let view = ScheduleView::from_config(&s.config).unwrap_or_else(|_| ScheduleView {
             oneshot: false,

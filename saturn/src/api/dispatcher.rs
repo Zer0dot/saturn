@@ -1,7 +1,7 @@
 //! Operator-controlled dispatcher pause/resume + status.
 //!
 //! When paused, the dispatcher's per-tick body (scheduler tick, watcher tick,
-//! auto-terminate, callback pings, `find_ready_agents` dispatch) is fully
+//! auto-terminate, callback pings, `list_ready_agents` dispatch) is fully
 //! skipped — currently executing agent tasks run to their natural end but no
 //! new work is picked up. The pause flag is shared via
 //! `Arc<Mutex<DispatcherControl>>` between `AppState` (where HTTP handlers

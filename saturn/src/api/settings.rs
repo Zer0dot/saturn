@@ -118,9 +118,10 @@ async fn post_tier_models(
                 StatusCode::BAD_REQUEST,
                 "unknown_model",
                 &format!(
-                    "Tier `{}` value `{}` does not match any known alias or namespaced \
-                     genai model name. Configure it under `[models.*]` first or pick a built-in.",
-                    tier, value
+                    "Tier `{}` value `{}` {}. Configure it under `[models.*]` first or pick a built-in.",
+                    tier,
+                    value,
+                    crate::config::UNKNOWN_MODEL_VALUE_DETAIL,
                 ),
             );
         }
@@ -289,7 +290,7 @@ async fn post_reasoning_effort(
 /// write lock. Called from every tier-mutating handler so the dispatcher
 /// sees the new resolution on the very next turn.
 async fn reload_and_swap_tiers(state: &AppState) -> Result<(), sqlx::Error> {
-    let new_tiers = db::load_tier_settings(&state.pool, &state.config).await?;
+    let new_tiers = db::get_tier_settings(&state.pool, &state.config).await?;
     let mut guard = state.tiers.write().expect("tiers RwLock poisoned");
     *guard = new_tiers;
     Ok(())

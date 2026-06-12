@@ -540,6 +540,11 @@ async fn export_skill(State(state): State<AppState>, Path(name): Path<String>) -
 /// Validate a just-unpacked skill the same way the multipart import + POST
 /// paths do — `unpack_tar_gz` enforces structure only. Returns the error
 /// Response to send; the caller soft-deletes the unpacked dir on `Err`.
+///
+/// `Err` is `Response` (heavy because it carries a `Body`) — boxing it would
+/// cost an alloc per error path without removing the underlying Response
+/// weight; the API-layer pattern is consistent across the module.
+#[allow(clippy::result_large_err)]
 fn validate_unpacked_skill(
     state: &AppState,
     root: &std::path::Path,

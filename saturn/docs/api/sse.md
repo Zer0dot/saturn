@@ -52,6 +52,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `dispatcher.paused` | paused_since | Operator paused the dispatcher |
 | `dispatcher.resumed` | (empty) | Operator resumed the dispatcher |
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
+| `agent.reasoning_chunk` | agent_id, content | Batched reasoning/thinking chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
 | `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user, purpose | Agent is asking the user a question |
 | `agent.ask_agent` | asker_id, target_id, fork_id, callback_id, question, options | Agent forked another agent via `ask_agent` for an ephemeral one-turn answer |
@@ -411,6 +412,18 @@ Emitted when an operator resumes the dispatcher via `POST /dispatcher/resume`. F
 ```
 
 Batched text from a streaming LLM response. Emitted every 4 chunks or 80 bytes (whichever comes first). Multiple `stream_chunk` events fire per LLM call.
+
+### agent.reasoning_chunk
+
+```json
+{
+  "type": "agent_reasoning_chunk",
+  "agent_id": "uuid",
+  "content": "The user is asking about"
+}
+```
+
+Batched reasoning/thinking text from a streaming LLM response. Emitted every 4 chunks or 80 bytes (whichever comes first), same batching as `stream_chunk` but on a separate channel so clients can render live thinking distinctly from the answer. Finalized reasoning lands in history as a `ReasoningContent` part on `agent.history_updated`.
 
 ### agent.stream_end
 

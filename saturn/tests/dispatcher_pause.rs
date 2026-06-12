@@ -266,8 +266,8 @@ async fn dispatcher_control_default_starts_unpaused() {
 #[tokio::test]
 async fn paused_dispatcher_does_not_dispatch_queued_agents() {
     // Behavioral lock for the gate's effect on the dispatcher loop's
-    // dispatch step. Models the loop's own gate-then-find_ready_agents
-    // pattern: when `dispatcher_control.paused` is true, `find_ready_agents`
+    // dispatch step. Models the loop's own gate-then-list_ready_agents
+    // pattern: when `dispatcher_control.paused` is true, `list_ready_agents`
     // is never called and the queued message stays untouched.
     let pool = common::test_pool().await;
     let agent = common::create_test_agent(&pool, "victim", None).await;
@@ -282,7 +282,7 @@ async fn paused_dispatcher_does_not_dispatch_queued_agents() {
     let dispatchable = if ctrl.lock().unwrap().paused {
         Vec::new()
     } else {
-        saturn::db::find_ready_agents(&pool).await.unwrap()
+        saturn::db::list_ready_agents(&pool).await.unwrap()
     };
     assert!(
         dispatchable.is_empty(),
@@ -294,7 +294,7 @@ async fn paused_dispatcher_does_not_dispatch_queued_agents() {
     let dispatchable = if ctrl.lock().unwrap().paused {
         Vec::new()
     } else {
-        saturn::db::find_ready_agents(&pool).await.unwrap()
+        saturn::db::list_ready_agents(&pool).await.unwrap()
     };
     assert_eq!(
         dispatchable.len(),
@@ -308,7 +308,7 @@ async fn paused_dispatcher_does_not_dispatch_queued_agents() {
 async fn paused_dispatcher_skips_scheduler_tick() {
     // Same gate-pattern test for the scheduler step. The dispatcher loop
     // runs scheduler::tick → watcher::tick → auto-terminate → pings →
-    // find_ready_agents all BELOW the gate's `continue`, so a single
+    // list_ready_agents all BELOW the gate's `continue`, so a single
     // `paused` flag skips them all. This test locks the contract for the
     // scheduler specifically.
     use saturn::config::WorkspaceConfig;

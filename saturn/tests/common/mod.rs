@@ -103,9 +103,9 @@ async fn build_app(
     let pool = test_pool().await;
     let (events_tx, _) = broadcast::channel::<SystemEvent>(1024);
     let cfg = Arc::new(cfg);
-    let tiers = saturn::db::load_tier_settings(&pool, &cfg)
+    let tiers = saturn::db::get_tier_settings(&pool, &cfg)
         .await
-        .expect("load_tier_settings must succeed on a fresh test DB");
+        .expect("get_tier_settings must succeed on a fresh test DB");
     let watcher = saturn::watcher::WatcherRuntime::new();
     let state = AppState {
         pool: pool.clone(),

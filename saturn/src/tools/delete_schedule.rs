@@ -9,7 +9,8 @@ use super::{ToolContext, ToolResult};
 use crate::db::{self, DetachOutcome};
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools::integration_auth::{
-    integration_target_for_event, require_integration_owner_or_attached,
+    integration_target_for_event, parse_integration_id_arg, purge_pending_trigger_messages,
+    require_integration_owner_or_attached, require_kind,
 };
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -36,9 +37,9 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let integration_id = match args.get("integration_id").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s,
-        _ => return ToolResult::Error("Missing or empty 'integration_id'".into()),
+    let integration_id = match parse_integration_id_arg(args) {
+        Ok(id) => id,
+        Err(e) => return e,
     };
 
     let integration = match db::get_integration(ctx.pool, integration_id).await {
@@ -46,11 +47,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(None) => return ToolResult::Error(format!("Schedule '{}' not found", integration_id)),
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
-    if integration.kind != "schedule" {
-        return ToolResult::Error(format!(
-            "Integration '{}' is kind '{}', not 'schedule'",
-            integration_id, integration.kind
-        ));
+    if let Err(e) = require_kind(&integration, "schedule") {
+        return e;
     }
 
     if let Err(msg) =
@@ -77,7 +75,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
             match db::delete_integration(ctx.pool, integration_id).await {
                 Ok(true) => {
-                    purge_pending_trigger_messages(ctx.pool, integration_id).await;
+                    purge_pending_trigger_messages(ctx.pool, "schedule", integration_id).await;
                     events::emit(
                         ctx.events,
                         SystemEvent::IntegrationDeleted {
@@ -126,7 +124,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }))
         }
         DetachOutcome::DetachedAndDeleted => {
-            purge_pending_trigger_messages(ctx.pool, integration_id).await;
+            purge_pending_trigger_messages(ctx.pool, "schedule", integration_id).await;
             events::emit(
                 ctx.events,
                 SystemEvent::IntegrationDeleted {
@@ -143,25 +141,5 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }))
         }
         DetachOutcome::NotAttached => unreachable!("handled above"),
-    }
-}
-
-/// Best-effort purge of unprocessed `[trigger:schedule:<id>]` messages
-/// in any agent's inbox. Without this, a deleted schedule's already-
-/// queued fires keep landing on the agent's next dispatch — same class
-/// of bug as `delete_watcher`. Already-processed history rows stay.
-async fn purge_pending_trigger_messages(pool: &sqlx::SqlitePool, integration_id: &str) {
-    match db::delete_pending_trigger_messages(pool, "schedule", integration_id).await {
-        Ok(n) if n > 0 => tracing::info!(
-            integration_id = %integration_id,
-            purged = n,
-            "delete_schedule: purged pending inbox messages"
-        ),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            integration_id = %integration_id,
-            error = %e,
-            "delete_schedule: failed to purge pending inbox messages (best effort)"
-        ),
     }
 }

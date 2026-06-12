@@ -134,44 +134,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         // message via the messages table.
         let asker_agent = match &callback.asker {
             MessageSender::User(asker_user_id) => {
-                if let Err(e) = db::set_callback_response_payload(ctx.pool, cb_id, payload).await {
-                    return ToolResult::Error(format!("Failed to store response: {}", e));
-                }
-                if let Err(e) = db::fulfill_callback(ctx.pool, cb_id).await {
-                    return ToolResult::Error(format!("Failed to fulfill callback: {}", e));
-                }
-                events::emit(
-                    ctx.events,
-                    SystemEvent::CallbackFulfilled {
-                        id: cb_id.to_string(),
-                        response: payload.to_string(),
-                        options: callback.options.clone().unwrap_or_default(),
-                    },
-                );
-                events::emit(
-                    ctx.events,
-                    SystemEvent::UserCallbackFulfilled {
+                if let Err(err) = fulfill_callback_with_payload(
+                    ctx,
+                    cb_id,
+                    payload,
+                    callback.options.clone().unwrap_or_default(),
+                    Some(SystemEvent::UserCallbackFulfilled {
                         callback_id: cb_id.to_string(),
                         user_id: asker_user_id.clone(),
                         response: payload.to_string(),
                         options: callback.options.clone().unwrap_or_default(),
-                    },
-                );
-                if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
-                    ctx.pool,
-                    ctx.events,
-                    ctx.workspace,
-                    ctx.interrupt_map,
-                    ctx.agent_id,
-                    cb_id,
+                    }),
+                    Some("auto-terminate hook failed after user-callback fulfill"),
                 )
                 .await
                 {
-                    tracing::warn!(
-                        callback_id = %cb_id,
-                        error = %e,
-                        "auto-terminate hook failed after user-callback fulfill"
-                    );
+                    return err;
                 }
                 return ToolResult::Success(serde_json::json!({
                     "status": "responded",
@@ -184,35 +162,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 // inbox to deliver to. Fulfilling the callback is the signal —
                 // `auto_terminate_after_callback` reaps the fork. Persist the
                 // summary on the callback row for visualizer backfill.
-                if let Err(e) = db::set_callback_response_payload(ctx.pool, cb_id, payload).await {
-                    return ToolResult::Error(format!("Failed to store response: {}", e));
-                }
-                if let Err(e) = db::fulfill_callback(ctx.pool, cb_id).await {
-                    return ToolResult::Error(format!("Failed to fulfill callback: {}", e));
-                }
-                events::emit(
-                    ctx.events,
-                    SystemEvent::CallbackFulfilled {
-                        id: cb_id.to_string(),
-                        response: payload.to_string(),
-                        options: callback.options.clone().unwrap_or_default(),
-                    },
-                );
-                if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
-                    ctx.pool,
-                    ctx.events,
-                    ctx.workspace,
-                    ctx.interrupt_map,
-                    ctx.agent_id,
+                if let Err(err) = fulfill_callback_with_payload(
+                    ctx,
                     cb_id,
+                    payload,
+                    callback.options.clone().unwrap_or_default(),
+                    None,
+                    Some("auto-terminate hook failed after system-callback fulfill"),
                 )
                 .await
                 {
-                    tracing::warn!(
-                        callback_id = %cb_id,
-                        error = %e,
-                        "auto-terminate hook failed after system-callback fulfill"
-                    );
+                    return err;
                 }
                 return ToolResult::Success(serde_json::json!({
                     "status": "responded",
@@ -240,21 +200,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         // Persist on the callback row so a future backfill endpoint
         // (visualizer's "asked" tab v2) can recover the answer without
         // joining through messages. Mirrors the user-asker + system-asker
-        // paths above.
-        if let Err(e) = db::set_callback_response_payload(ctx.pool, cb_id, payload).await {
-            return ToolResult::Error(format!("Failed to store response: {}", e));
+        // paths above. Auto-terminate is NOT run here: the sync_parked
+        // branch below handles it for parked skill callbacks, and the
+        // ordinary agent-asker path defers it until after the inbox
+        // CallbackResponse message is durable.
+        if let Err(err) = fulfill_callback_with_payload(
+            ctx,
+            cb_id,
+            payload,
+            callback.options.clone().unwrap_or_default(),
+            None,
+            None,
+        )
+        .await
+        {
+            return err;
         }
-        if let Err(e) = db::fulfill_callback(ctx.pool, cb_id).await {
-            return ToolResult::Error(format!("Failed to fulfill callback: {}", e));
-        }
-        events::emit(
-            ctx.events,
-            SystemEvent::CallbackFulfilled {
-                id: cb_id.to_string(),
-                response: payload.to_string(),
-                options: callback.options.clone().unwrap_or_default(),
-            },
-        );
 
         // If a synchronous `use_skill` caller is parked on this exact callback,
         // it reads `response_payload` directly — suppress the redundant inbox
@@ -303,7 +264,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         // Resolve recipient by name. Names are globally unique across active
         // persistent agents (partial index `idx_agents_title_active`), so the
         // lookup is deterministic.
-        let resolved = match db::find_agent_by_title(ctx.pool, to_agent).await {
+        let resolved = match db::get_agent_by_title(ctx.pool, to_agent).await {
             Ok(Some(agent)) => agent,
             Ok(None) => {
                 return ToolResult::Error(format!(
@@ -434,6 +395,62 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
         Err(e) => ToolResult::Error(format!("DB error: {}", e)),
     }
+}
+
+/// Shared callback-fulfillment path: persist the response payload on the
+/// callback row, flip the callback to fulfilled, and emit `CallbackFulfilled`
+/// (followed by `follow_up_event` when given — order matters, SSE consumers
+/// see `CallbackFulfilled` first). When `auto_terminate_warn` is set, the
+/// ephemeral auto-terminate hook runs last; its failure is downgraded to a
+/// warn with that context string because the response is already durable
+/// and must not surface as a tool failure. Returns the error `ToolResult`
+/// on persistence failure so call sites can return it directly.
+async fn fulfill_callback_with_payload(
+    ctx: &ToolContext<'_>,
+    cb_id: &str,
+    payload: &str,
+    options: Vec<String>,
+    follow_up_event: Option<SystemEvent>,
+    auto_terminate_warn: Option<&'static str>,
+) -> Result<(), ToolResult> {
+    if let Err(e) = db::set_callback_response_payload(ctx.pool, cb_id, payload).await {
+        return Err(ToolResult::Error(format!(
+            "Failed to store response: {}",
+            e
+        )));
+    }
+    if let Err(e) = db::fulfill_callback(ctx.pool, cb_id).await {
+        return Err(ToolResult::Error(format!(
+            "Failed to fulfill callback: {}",
+            e
+        )));
+    }
+    events::emit(
+        ctx.events,
+        SystemEvent::CallbackFulfilled {
+            id: cb_id.to_string(),
+            response: payload.to_string(),
+            options,
+        },
+    );
+    if let Some(event) = follow_up_event {
+        events::emit(ctx.events, event);
+    }
+    if let Some(warn_context) = auto_terminate_warn {
+        if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
+            ctx.pool,
+            ctx.events,
+            ctx.workspace,
+            ctx.interrupt_map,
+            ctx.agent_id,
+            cb_id,
+        )
+        .await
+        {
+            warn!(callback_id = %cb_id, error = %e, "{}", warn_context);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

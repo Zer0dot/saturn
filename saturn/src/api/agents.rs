@@ -1,5 +1,7 @@
 use super::auth::CurrentUser;
-use super::{db_error, error_response, require_live_agent, AppState};
+use super::{
+    db_error, error_response, require_live_agent, require_live_persistent_agent, AppState,
+};
 use crate::db::{self, AgentStatus, MessageSender, MessageType};
 use crate::events::{self, SystemEvent};
 use axum::extract::{Path, Query, State};
@@ -35,6 +37,32 @@ pub fn routes() -> axum::Router<AppState> {
 /// regardless of who asked. See `(private notes)`.
 const USER_ASK_FORK_GUIDANCE: &str = "You are an ephemeral fork answering one question via callback. Answer directly from what you know. You will terminate after responding; any agents you spawn cascade-terminate with you. Only spawn or ask helpers if you genuinely can't answer alone.";
 
+/// 400 `unknown_model` rejection shared by agent create + update. The
+/// guidance wording is part of the wire contract; the detail fragment is
+/// shared with the tier-models endpoint via
+/// `config::UNKNOWN_MODEL_VALUE_DETAIL`.
+fn unknown_model_error(model: &str) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "unknown_model",
+        &format!(
+            "Model `{}` {}. Use a built-in (haiku/sonnet/opus/kimi), \
+             a `[models.*]` alias, or an `adapter::model` string.",
+            model,
+            crate::config::UNKNOWN_MODEL_VALUE_DETAIL,
+        ),
+    )
+}
+
+/// 400 `invalid_reasoning_effort` rejection shared by agent create + update.
+fn invalid_reasoning_effort_error() -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "invalid_reasoning_effort",
+        "`reasoning_effort` must be one of: off, low, medium, high.",
+    )
+}
+
 #[derive(serde::Deserialize)]
 struct AskAgentRequest {
     question: String,
@@ -61,31 +89,19 @@ async fn ask_agent_as_user(
     // Validate target: must exist, not be terminated, and not itself be a
     // fork (forks are answer-only; rejecting ephemeral targets at the
     // boundary mirrors the agent-side `ask_agent` tool).
-    let target = match db::get_agent(&state.pool, &target_id).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                "target_not_found",
-                &format!("Target agent '{}' not found", target_id),
-            );
-        }
-        Err(e) => return db_error(e),
+    let target = match require_live_persistent_agent(
+        &state.pool,
+        &target_id,
+        "target",
+        &format!("Target agent '{}' not found", target_id),
+        "Target agent is terminated and cannot be asked",
+        "Cannot ask an ephemeral fork — forks are answer-only. Ask the persistent target instead.",
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(resp) => return resp,
     };
-    if target.status == AgentStatus::Terminated {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "target_terminated",
-            "Target agent is terminated and cannot be asked",
-        );
-    }
-    if target.ephemeral_parent_id.is_some() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "target_is_ephemeral_fork",
-            "Cannot ask an ephemeral fork — forks are answer-only. Ask the persistent target instead.",
-        );
-    }
 
     // Snapshot just before the target's in-flight turn so a fork created while
     // the target is mid-reply starts from its last settled turn, not the
@@ -304,31 +320,19 @@ async fn use_skill_as_user(
     }
 
     // Host agent: must exist, not terminated, not itself a fork.
-    let host = match db::get_agent(&state.pool, &host_id).await {
-        Ok(Some(a)) => a,
-        Ok(None) => {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                "host_not_found",
-                "Host agent not found",
-            )
-        }
-        Err(e) => return db_error(e),
+    let host = match require_live_persistent_agent(
+        &state.pool,
+        &host_id,
+        "host",
+        "Host agent not found",
+        "Host agent is terminated",
+        "Cannot host a skill on an ephemeral fork — pick a persistent agent",
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(resp) => return resp,
     };
-    if host.status == AgentStatus::Terminated {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "host_terminated",
-            "Host agent is terminated",
-        );
-    }
-    if host.ephemeral_parent_id.is_some() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "host_is_ephemeral_fork",
-            "Cannot host a skill on an ephemeral fork — pick a persistent agent",
-        );
-    }
 
     // Resolve the skill. User invocation honors `user_invocable` (the inverse
     // of the agent gate) but NOT `disable_model_invocation` — that's the whole
@@ -504,26 +508,13 @@ async fn create_agent_handler(
     // edits to `[models.*]` flow through to existing agents.
     if let Some(m) = body.model.as_deref() {
         if !state.config.is_valid_model_value(m) {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "unknown_model",
-                &format!(
-                    "Model `{}` does not match any known alias or namespaced \
-                     genai model name. Use a built-in (haiku/sonnet/opus/kimi), \
-                     a `[models.*]` alias, or an `adapter::model` string.",
-                    m
-                ),
-            );
+            return unknown_model_error(m);
         }
     }
 
     if let Some(e) = body.reasoning_effort.as_deref() {
         if !crate::config::is_valid_reasoning_effort(e) {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_reasoning_effort",
-                "`reasoning_effort` must be one of: off, low, medium, high.",
-            );
+            return invalid_reasoning_effort_error();
         }
     }
 
@@ -609,26 +600,13 @@ async fn update_agent_handler(
     // its next dispatch.
     if let Some(m) = body.model.as_deref() {
         if !state.config.is_valid_model_value(m) {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "unknown_model",
-                &format!(
-                    "Model `{}` does not match any known alias or namespaced \
-                     genai model name. Use a built-in (haiku/sonnet/opus/kimi), \
-                     a `[models.*]` alias, or an `adapter::model` string.",
-                    m
-                ),
-            );
+            return unknown_model_error(m);
         }
     }
 
     if let Some(e) = body.reasoning_effort.as_deref() {
         if !crate::config::is_valid_reasoning_effort(e) {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_reasoning_effort",
-                "`reasoning_effort` must be one of: off, low, medium, high.",
-            );
+            return invalid_reasoning_effort_error();
         }
     }
 

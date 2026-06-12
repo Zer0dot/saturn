@@ -974,6 +974,93 @@ async fn watcher_poll_resolves_credential_by_id_over_name() {
 }
 
 #[tokio::test]
+async fn watcher_poll_falls_back_to_name_when_id_is_stale() {
+    use saturn::api::integrations::CredentialRef;
+    // Legacy-backfill parity: a ref whose `source_credential_id` no longer
+    // resolves (credential deleted + recreated, or written before the startup
+    // reconcile) must fall back to `source_credential_name` and still fire —
+    // id-first, name-fallback, regardless of how the lookups are batched.
+    let pool = common::test_pool().await;
+    let agent = common::create_test_agent(&pool, "watcher-target", None).await;
+    let user = saturn::db::create_user(&pool, "alice")
+        .await
+        .expect("create user");
+    let cred_key = common::test_credential_key();
+    let plaintext = "resolved-by-name-fallback";
+    let blob = saturn::credentials::encrypt(&cred_key, plaintext);
+    saturn::db::create_credential(&pool, &user.id, "watcher:w:TOKEN", blob)
+        .await
+        .expect("stash credential");
+
+    let cfg = WatcherConfig {
+        poll_command: "echo \"got=$TOKEN\"".into(),
+        interval_seconds: 30,
+        on_fire_message: "fired body: {stdout}".into(),
+        timeout_seconds: 5,
+        description: None,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 0,
+        last_errors: vec![],
+        credential_refs: vec![CredentialRef {
+            name: "TOKEN".into(),
+            source_credential_id: Some("stale-id-no-longer-exists".into()),
+            source_credential_name: "watcher:w:TOKEN".into(),
+        }],
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: None,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
+
+    let runtime = WatcherRuntime::new();
+    let (events_tx, _events_rx) = broadcast::channel(64);
+    runtime
+        .tick(
+            &pool,
+            &events_tx,
+            &watcher_test_config(),
+            &disabled_sandbox(),
+            &cred_key,
+        )
+        .await
+        .expect("tick");
+
+    let agent_id = agent.id.clone();
+    let pool_clone = pool.clone();
+    wait_for_async(move || {
+        let pool = pool_clone.clone();
+        let aid = agent_id.clone();
+        async move {
+            db::get_agent_inbox(&pool, &aid, true)
+                .await
+                .map(|m| !m.is_empty())
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+    assert_eq!(
+        inbox.len(),
+        1,
+        "stale id must fall back to name resolution and fire (not credential-error)"
+    );
+    assert!(
+        inbox[0].payload.contains(&format!("got={}", plaintext)),
+        "fire payload must surface the credential resolved via name fallback; got: {}",
+        inbox[0].payload
+    );
+    let post = fetch_config(&pool, &watcher_id).await;
+    assert_eq!(
+        post.consecutive_errors, 0,
+        "name fallback is a clean resolution, not an error"
+    );
+}
+
+#[tokio::test]
 async fn missing_referenced_credential_surfaces_clear_error() {
     // A watcher referencing a credential that doesn't exist should NOT
     // crash, NOT fire, and should record a human-readable error in
@@ -1381,16 +1468,19 @@ async fn ring_buffer_appends_oldest_dropped_at_cap() {
             )
             .await
             .expect("tick");
-        // Wait for THIS poll's error to register.
+        // Wait for THIS poll's error to register. `consecutive_errors`
+        // increments once per poll, so it discriminates poll i from poll
+        // i-1 even after `last_errors` saturates at the ring cap —
+        // waiting on `last_errors.len()` would return instantly for
+        // poll 6 and race its state write.
         let pool_clone = pool.clone();
         let id = watcher_id.clone();
-        let expected = i.min(5);
         wait_for_async(move || {
             let pool = pool_clone.clone();
             let id = id.clone();
             async move {
                 let cfg = fetch_config(&pool, &id).await;
-                cfg.last_errors.len() >= expected
+                cfg.consecutive_errors >= i as u32
             }
         })
         .await;

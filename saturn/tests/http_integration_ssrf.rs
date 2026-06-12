@@ -253,6 +253,33 @@ fn update_http_integration_invokes_ssrf_guard() {
     );
 }
 
+/// Source-level regression: the agent-tool create path must reject forbidden
+/// headers (Authorization/Cookie/Host/Proxy-*) before any DB write. The REST
+/// path is covered behaviorally in `tests/integrations.rs`; the tool path
+/// needs a full ToolContext, so it gets the same source-level lock as the
+/// SSRF gates above.
+#[test]
+fn create_http_integration_validates_header_names() {
+    let src = include_str!("../src/tools/create_http_integration.rs");
+    assert!(
+        src.contains("ssrf_guard::validate_header_names(obj"),
+        "create_http_integration.rs no longer calls validate_header_names — \
+         agents can store Authorization/Cookie/Host headers in cleartext config."
+    );
+}
+
+/// Source-level regression: same forbidden-header gate on the agent-tool
+/// update path, so update isn't the loophole around the create gate.
+#[test]
+fn update_http_integration_validates_header_names() {
+    let src = include_str!("../src/tools/update_http_integration.rs");
+    assert!(
+        src.contains("ssrf_guard::validate_header_names(obj"),
+        "update_http_integration.rs no longer calls validate_header_names — \
+         agents can smuggle forbidden headers into stored config via update."
+    );
+}
+
 /// Source-level regression: `http_integration::exec` must use `Policy::none()` on
 /// its reqwest client. The default policy follows up to 10 redirects, which
 /// silently bypasses the validate-before-fire check for public→private 302s.

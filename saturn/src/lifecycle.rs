@@ -34,6 +34,49 @@ pub struct TerminateOutcome {
     pub outgoing_asks_failed: usize,
 }
 
+/// Shared per-callback core of the `fail_*_and_emit` paths: emits
+/// `CallbackFailed`, then — when `cascade` carries a target — fires the
+/// `auto_terminate_after_callback` hook for it, warning (not failing) on
+/// cascade errors so one bad fork can't abort the rest of the teardown.
+/// `cascade` bundles the workspace + interrupt-map context with the target
+/// agent id because the user-callback path has neither a cascade nor access
+/// to that context.
+///
+/// Box::pin breaks the cycle in the async-fn type graph (terminate →
+/// fail_*_and_emit → maybe_auto_terminate_after_callback → terminate).
+async fn emit_callback_failed_and_cascade(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    callback_id: &str,
+    reason: &str,
+    cascade: Option<(&WorkspaceConfig, &InterruptMap, &str)>,
+) {
+    events::emit(
+        events_tx,
+        SystemEvent::CallbackFailed {
+            id: callback_id.to_string(),
+            reason: reason.to_string(),
+        },
+    );
+    if let Some((workspace, interrupt_map, target)) = cascade {
+        if let Err(e) = Box::pin(maybe_auto_terminate_after_callback(
+            pool,
+            events_tx,
+            workspace,
+            interrupt_map,
+            target,
+            callback_id,
+        ))
+        .await
+        {
+            warn!(
+                "Cascade auto-terminate failed for {} on callback {}: {}",
+                target, callback_id, e
+            );
+        }
+    }
+}
+
 async fn fail_obligations_and_emit(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -44,13 +87,23 @@ async fn fail_obligations_and_emit(
 ) -> Result<usize, sqlx::Error> {
     let obligations = db::fail_pending_obligations(pool, agent_id, reason).await?;
     for cb in &obligations {
-        events::emit(
-            events_tx,
-            SystemEvent::CallbackFailed {
-                id: cb.id.clone(),
-                reason: reason.as_str().to_string(),
-            },
-        );
+        // Cascade auto-termination to agent-askers whose spawn_callback is
+        // this just-failed callback. Without this hook, an ephemeral fork
+        // waiting for the responder's answer lingers Idle until its
+        // idle_timeout — fine for persistent agents (they survive the
+        // failure and process the `callback_failed` inbox message normally),
+        // but ephemeral forks have nothing else to do. The hook is a
+        // no-op for agents without `auto_terminate_after_callback` set or
+        // whose spawn_callback doesn't match this id, so it's safe to fire
+        // unconditionally for every agent-asker.
+        let cascade = match &cb.asker {
+            db::MessageSender::Agent(asker_agent) => {
+                Some((workspace, interrupt_map, asker_agent.as_str()))
+            }
+            _ => None,
+        };
+        emit_callback_failed_and_cascade(pool, events_tx, &cb.id, reason.as_str(), cascade).await;
+
         // User-asker callbacks also need a `UserCallbackFailed` SSE so the
         // asking user's UI can clear the pending question. `fail_pending_obligations`
         // skips the inbox-message-insert for these (users have no inbox); SSE
@@ -67,37 +120,6 @@ async fn fail_obligations_and_emit(
                 },
             );
         }
-
-        // Cascade auto-termination to agent-askers whose spawn_callback is
-        // this just-failed callback. Without this hook, an ephemeral fork
-        // waiting for the responder's answer lingers Idle until its
-        // idle_timeout — fine for persistent agents (they survive the
-        // failure and process the `callback_failed` inbox message normally),
-        // but ephemeral forks have nothing else to do. The helper is a
-        // no-op for agents without `auto_terminate_after_callback` set or
-        // whose spawn_callback doesn't match this id, so it's safe to call
-        // unconditionally for every agent-asker.
-        //
-        // Box::pin breaks the cycle in the async-fn type graph
-        // (terminate → fail_obligations_and_emit → maybe_auto_terminate
-        //  → terminate). Mirrors fail_outgoing_asks_and_emit's pattern.
-        if let db::MessageSender::Agent(asker_agent) = &cb.asker {
-            if let Err(e) = Box::pin(maybe_auto_terminate_after_callback(
-                pool,
-                events_tx,
-                workspace,
-                interrupt_map,
-                asker_agent,
-                &cb.id,
-            ))
-            .await
-            {
-                warn!(
-                    "Cascade auto-terminate failed for asker {} on callback {}: {}",
-                    asker_agent, cb.id, e
-                );
-            }
-        }
     }
     Ok(obligations.len())
 }
@@ -110,13 +132,8 @@ pub(crate) async fn fail_user_callbacks_and_emit(
     match db::fail_awaiting_user_callbacks(pool, agent_id).await {
         Ok(failed_ids) => {
             for cb_id in &failed_ids {
-                events::emit(
-                    events_tx,
-                    SystemEvent::CallbackFailed {
-                        id: cb_id.clone(),
-                        reason: "asker_terminated".to_string(),
-                    },
-                );
+                emit_callback_failed_and_cascade(pool, events_tx, cb_id, "asker_terminated", None)
+                    .await;
             }
             failed_ids.len()
         }
@@ -154,32 +171,12 @@ pub(crate) async fn fail_outgoing_asks_and_emit(
 ) -> Result<usize, sqlx::Error> {
     let failed = db::fail_outgoing_asks(pool, agent_id).await?;
     for cb in &failed {
-        events::emit(
-            events_tx,
-            SystemEvent::CallbackFailed {
-                id: cb.id.clone(),
-                reason: "asker_terminated".to_string(),
-            },
-        );
-        if let Some(to) = cb.to_agent.as_deref() {
-            // Box::pin breaks the cycle in the async-fn type graph
-            // (this -> maybe_auto_terminate -> terminate -> this).
-            if let Err(e) = Box::pin(maybe_auto_terminate_after_callback(
-                pool,
-                events_tx,
-                workspace,
-                interrupt_map,
-                to,
-                &cb.id,
-            ))
-            .await
-            {
-                warn!(
-                    "Cascade auto-terminate failed for {} on callback {}: {}",
-                    to, cb.id, e
-                );
-            }
-        }
+        let cascade = cb
+            .to_agent
+            .as_deref()
+            .map(|to| (workspace, interrupt_map, to));
+        emit_callback_failed_and_cascade(pool, events_tx, &cb.id, "asker_terminated", cascade)
+            .await;
     }
     Ok(failed.len())
 }

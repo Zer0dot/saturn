@@ -176,8 +176,8 @@ pub fn Canvas() -> Element {
             onmouseup: move |evt| {
                 let mut ui_w = ui.write();
 
-                // Node creation from sidebar drag (agents only — effect nodes
-                // were retired with Phase 4; the sidebar exposes only agents).
+                // Node creation from sidebar drag (agents only — effect/trigger
+                // node creation is retired; the sidebar exposes only agents).
                 if let Some(_node_type_id) = ui_w.creating_node.take() {
                     let el = evt.element_coordinates();
                     let (wx, wy) = ui_w.camera.screen_to_world(el.x, el.y);

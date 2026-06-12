@@ -12,7 +12,8 @@ use crate::api::integrations::WatcherConfig;
 use crate::db;
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools::integration_auth::{
-    integration_target_for_event, require_integration_owner_or_attached,
+    integration_target_for_event, parse_integration_id_arg, require_integration_owner_or_attached,
+    require_kind,
 };
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -51,9 +52,9 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let integration_id = match args.get("integration_id").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s,
-        _ => return ToolResult::Error("Missing or empty 'integration_id'".into()),
+    let integration_id = match parse_integration_id_arg(args) {
+        Ok(id) => id,
+        Err(e) => return e,
     };
 
     // Pull each editable field as Option so we can detect "not provided"
@@ -107,11 +108,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(None) => return ToolResult::Error(format!("Watcher '{}' not found", integration_id)),
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
-    if integration.kind != "watcher" {
-        return ToolResult::Error(format!(
-            "Integration '{}' is kind '{}', not 'watcher'",
-            integration_id, integration.kind
-        ));
+    if let Err(e) = require_kind(&integration, "watcher") {
+        return e;
     }
 
     // Auth: caller must be creator OR attached (kind-agnostic helper shared

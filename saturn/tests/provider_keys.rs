@@ -46,7 +46,7 @@ async fn ensure_system_user_is_idempotent() {
 }
 
 #[tokio::test]
-async fn upsert_and_load_round_trip() {
+async fn upsert_and_get_round_trip() {
     let pool = common::test_pool().await;
     let credential_key = common::test_credential_key();
     db::upsert_system_provider_key(&pool, &credential_key, ProviderName::Anthropic, "sk-ant-x")
@@ -55,7 +55,7 @@ async fn upsert_and_load_round_trip() {
     db::upsert_system_provider_key(&pool, &credential_key, ProviderName::OpenAI, "sk-oa-y")
         .await
         .unwrap();
-    let keys = db::load_system_provider_keys(&pool, &credential_key)
+    let keys = db::get_system_provider_keys(&pool, &credential_key)
         .await
         .unwrap();
     assert_eq!(keys.get(ProviderName::Anthropic), Some("sk-ant-x"));
@@ -84,7 +84,7 @@ async fn upsert_replaces_existing_row_for_same_provider() {
         row.0, 1,
         "UPSERT must collapse to a single row per provider"
     );
-    let keys = db::load_system_provider_keys(&pool, &credential_key)
+    let keys = db::get_system_provider_keys(&pool, &credential_key)
         .await
         .unwrap();
     assert_eq!(keys.get(ProviderName::Anthropic), Some("v2"));
@@ -111,7 +111,7 @@ async fn delete_removes_row() {
 }
 
 #[tokio::test]
-async fn load_skips_unknown_provider_names_without_crashing() {
+async fn get_system_provider_keys_skips_unknown_names() {
     // Forward-compat: if a stale DB row carries a name we don't recognize
     // (older build added a provider, was rolled back), the loader must
     // skip with a warn and continue, NOT panic.
@@ -130,7 +130,7 @@ async fn load_skips_unknown_provider_names_without_crashing() {
     .execute(&pool)
     .await
     .unwrap();
-    let keys = db::load_system_provider_keys(&pool, &credential_key)
+    let keys = db::get_system_provider_keys(&pool, &credential_key)
         .await
         .unwrap();
     assert_eq!(keys.get(ProviderName::Anthropic), None);

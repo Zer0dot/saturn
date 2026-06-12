@@ -183,6 +183,44 @@ pub(crate) async fn require_live_agent(
     }
 }
 
+/// `require_live_agent` plus an ephemeral-fork rejection, for endpoints that
+/// fork off a *persistent* agent (`POST /agents/{id}/ask`,
+/// `POST /agents/{id}/use_skill`). Codes differ per endpoint
+/// (`target_*` vs `host_*`), so the caller supplies the code prefix and the
+/// human-readable details; the helper owns the code shapes
+/// (`<prefix>_not_found` / `<prefix>_terminated` / `<prefix>_is_ephemeral_fork`)
+/// and the statuses (404 / 400 / 400). Both are part of the public API
+/// contract — preserve them on changes.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn require_live_persistent_agent(
+    pool: &SqlitePool,
+    id: &str,
+    code_prefix: &str,
+    not_found_detail: &str,
+    terminated_detail: &str,
+    fork_detail: &str,
+) -> Result<crate::db::Agent, Response> {
+    match crate::db::get_agent(pool, id).await {
+        Ok(Some(a)) if a.status == crate::db::AgentStatus::Terminated => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("{}_terminated", code_prefix),
+            terminated_detail,
+        )),
+        Ok(Some(a)) if a.ephemeral_parent_id.is_some() => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("{}_is_ephemeral_fork", code_prefix),
+            fork_detail,
+        )),
+        Ok(Some(a)) => Ok(a),
+        Ok(None) => Err(error_response(
+            StatusCode::NOT_FOUND,
+            &format!("{}_not_found", code_prefix),
+            not_found_detail,
+        )),
+        Err(e) => Err(db_error(e)),
+    }
+}
+
 /// Verify each path canonicalizes to a location inside `uploads_dir`.
 /// Plain-string error so callers (HTTP layer + tool layer) can shape it
 /// however they need — HTTP wraps to `(StatusCode, JSON)`, tool returns as-is.

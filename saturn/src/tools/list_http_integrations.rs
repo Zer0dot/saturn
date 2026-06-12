@@ -47,17 +47,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
 
+    let ids: Vec<String> = integrations.iter().map(|i| i.id.clone()).collect();
+    let mut agents_by_integration = db::list_agents_for_integrations(ctx.pool, &ids)
+        .await
+        .unwrap_or_default();
+
     let mut out = Vec::with_capacity(integrations.len());
-    for i in integrations {
+    for i in &integrations {
         let is_creator = i.created_by_kind == "agent" && i.created_by_id == ctx.agent_id;
         if creator_only && !is_creator {
             continue;
         }
 
-        let target_agent_ids = match db::get_agents_for_integration(ctx.pool, &i.id).await {
-            Ok(agents) => agents.into_iter().map(|a| a.id).collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
-        };
+        let target_agent_ids = agents_by_integration.remove(&i.id).unwrap_or_default();
 
         let url = i
             .config

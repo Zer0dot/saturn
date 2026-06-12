@@ -44,12 +44,12 @@ fn delete(url: &str) -> RequestBuilder {
 // the message points at the failing layer. These helpers fold that chain into
 // one call while preserving per-endpoint name prefixes and the two error-body
 // formats Saturn speaks (status-only vs status + response text).
-async fn api_call<T: DeserializeOwned>(
+async fn api_send(
     req: RequestBuilder,
     body: Option<&serde_json::Value>,
     name: &str,
     verbose_error: bool,
-) -> Result<T, String> {
+) -> Result<gloo_net::http::Response, String> {
     let resp = match body {
         Some(b) => {
             req.json(b)
@@ -69,7 +69,16 @@ async fn api_call<T: DeserializeOwned>(
         }
         return Err(format!("{name} returned status {status}"));
     }
+    Ok(resp)
+}
 
+async fn api_call<T: DeserializeOwned>(
+    req: RequestBuilder,
+    body: Option<&serde_json::Value>,
+    name: &str,
+    verbose_error: bool,
+) -> Result<T, String> {
+    let resp = api_send(req, body, name, verbose_error).await?;
     resp.json::<T>()
         .await
         .map_err(|e| format!("{name} parse failed: {e}"))
@@ -81,26 +90,7 @@ async fn api_call_unit(
     name: &str,
     verbose_error: bool,
 ) -> Result<(), String> {
-    let resp = match body {
-        Some(b) => {
-            req.json(b)
-                .map_err(|e| format!("{name} serialize failed: {e}"))?
-                .send()
-                .await
-        }
-        None => req.send().await,
-    }
-    .map_err(|e| format!("{name} request failed: {e}"))?;
-
-    if !resp.ok() {
-        let status = resp.status();
-        if verbose_error {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("{name} returned {status}: {text}"));
-        }
-        return Err(format!("{name} returned status {status}"));
-    }
-    Ok(())
+    api_send(req, body, name, verbose_error).await.map(|_| ())
 }
 
 /// Errors specific to auth-flow endpoints (`/login`, `/logout`, `/me`, `/users`).

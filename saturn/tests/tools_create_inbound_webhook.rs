@@ -133,19 +133,17 @@ async fn webhook_db_round_trip_token_and_last_received() {
         .unwrap();
 
     // Lookup-by-token finds it.
-    let found = db::find_webhook_integration_by_token(&pool, "seed-token-abc")
+    let found = db::get_webhook_integration_by_token(&pool, "seed-token-abc")
         .await
         .unwrap()
         .expect("integration must be findable by token");
     assert_eq!(found.id, int.id);
 
     // Wrong token misses (kind filter doesn't matter here, the token is unique).
-    assert!(
-        db::find_webhook_integration_by_token(&pool, "no-such-token")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(db::get_webhook_integration_by_token(&pool, "no-such-token")
+        .await
+        .unwrap()
+        .is_none());
 
     // last_received_at update via json_set works.
     db::update_webhook_last_received(&pool, &int.id, 1_700_000_000)
@@ -193,7 +191,7 @@ async fn webhook_lookup_kind_filter_excludes_non_webhook_rows() {
         .unwrap();
 
     assert!(
-        db::find_webhook_integration_by_token(&pool, "smuggled-token")
+        db::get_webhook_integration_by_token(&pool, "smuggled-token")
             .await
             .unwrap()
             .is_none(),

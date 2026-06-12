@@ -16,8 +16,9 @@ use super::{ToolContext, ToolResult};
 use crate::db::{self, DetachOutcome};
 use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools::integration_auth::{
-    integration_target_for_event, reap_unreferenced_credentials_for_integration,
-    require_integration_owner_or_attached,
+    integration_target_for_event, parse_integration_id_arg, purge_pending_trigger_messages,
+    reap_unreferenced_credentials_for_integration, require_integration_owner_or_attached,
+    require_kind,
 };
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -44,9 +45,9 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let integration_id = match args.get("integration_id").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s,
-        _ => return ToolResult::Error("Missing or empty 'integration_id'".into()),
+    let integration_id = match parse_integration_id_arg(args) {
+        Ok(id) => id,
+        Err(e) => return e,
     };
 
     let integration = match db::get_integration(ctx.pool, integration_id).await {
@@ -54,11 +55,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(None) => return ToolResult::Error(format!("Watcher '{}' not found", integration_id)),
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
-    if integration.kind != "watcher" {
-        return ToolResult::Error(format!(
-            "Integration '{}' is kind '{}', not 'watcher'",
-            integration_id, integration.kind
-        ));
+    if let Err(e) = require_kind(&integration, "watcher") {
+        return e;
     }
 
     if let Err(msg) =
@@ -156,38 +154,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
-/// Best-effort post-delete cleanup. Two responsibilities:
-///
-/// 1. **Purge unprocessed inbox messages from this watcher.** Without
-///    this, fires already enqueued in the agent's inbox keep draining
-///    after delete — the agent processes old `[trigger:watcher:<id>]`
-///    messages from a watcher they explicitly killed, which contradicts
-///    user intent. Already-processed history rows stay (they're audit
-///    trail; the agent already saw them).
-///
-/// 2. **Remove the overflow file** at
-///    `<workspace_dir>/.watcher/<integration_id>.last_output` if present.
-///
-/// Failures on either step log + continue — the DB row removal already
-/// committed and is the source of truth.
+/// Best-effort post-delete cleanup beyond the shared pending-message purge:
+/// cancel the in-flight poll, then remove the overflow file at
+/// `<workspace_dir>/.watcher/<integration_id>.last_output` if present.
+/// Failures log + continue — the DB row removal already committed and is the
+/// source of truth.
 async fn cleanup_after_delete(ctx: &ToolContext<'_>, integration_id: &str) {
     // Cancel the in-flight poll (if any) so its subprocess tree is reaped now,
     // not after timeout_seconds. No-op when nothing is in flight.
     ctx.watcher_runtime.cancel(integration_id);
 
-    match db::delete_pending_trigger_messages(ctx.pool, "watcher", integration_id).await {
-        Ok(n) if n > 0 => tracing::info!(
-            integration_id = %integration_id,
-            purged = n,
-            "delete_watcher: purged pending inbox messages"
-        ),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            integration_id = %integration_id,
-            error = %e,
-            "delete_watcher: failed to purge pending inbox messages (best effort)"
-        ),
-    }
+    purge_pending_trigger_messages(ctx.pool, "watcher", integration_id).await;
 
     let Some(ws) = ctx.workspace_dir else {
         return; // legacy non-isolated mode — no overflow file existed
