@@ -119,3 +119,26 @@ pub fn parse_reasoning_effort(value: &str) -> Option<genai::chat::ReasoningEffor
 pub fn is_valid_reasoning_effort(value: &str) -> bool {
     matches!(value, "off" | "low" | "medium" | "high")
 }
+
+/// True when the stored effort EXPLICITLY asks for no thinking (`off`/`none`),
+/// as opposed to `""` = never set. The distinction matters for providers whose
+/// models think by default (Moonshot): explicit off must send their disable
+/// dialect, while unset stays a no-op.
+pub fn reasoning_effort_is_off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "none")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_effort_off_is_explicit_not_unset() {
+        assert!(reasoning_effort_is_off("off"));
+        assert!(reasoning_effort_is_off(" OFF "));
+        assert!(reasoning_effort_is_off("none"));
+        assert!(!reasoning_effort_is_off(""));
+        assert!(!reasoning_effort_is_off("   "));
+        assert!(!reasoning_effort_is_off("medium"));
+    }
+}

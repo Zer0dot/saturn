@@ -158,11 +158,8 @@ fn validate_base_url(raw: &str) -> Result<(), Response> {
 async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
     let merged = state.config.merged_models();
     let mut map = crate::config::build_models_overrides(&merged);
-    for (genai_name, ovr) in
-        db::list_custom_model_overrides(&state.pool, &state.credential_key).await?
-    {
-        map.entry(genai_name).or_insert(ovr);
-    }
+    let custom = db::list_custom_model_overrides(&state.pool, &state.credential_key).await?;
+    crate::config::overlay_custom_models(&mut map, custom);
     let mut guard = state
         .models_overrides
         .write()

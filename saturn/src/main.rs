@@ -454,10 +454,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // operator entries at startup.
     let merged_models = config.merged_models();
     let mut overrides_map = saturn::config::build_models_overrides(&merged_models);
-    for (genai_name, ovr) in saturn::db::list_custom_model_overrides(&pool, &credential_key).await?
-    {
-        overrides_map.insert(genai_name, ovr);
-    }
+    // Built-in/operator entries win a genai-name collision — a custom model
+    // must not silently shadow a built-in alias (e.g. `kimi`). Same precedence
+    // as the runtime rebuild via the shared helper.
+    let custom_models = saturn::db::list_custom_model_overrides(&pool, &credential_key).await?;
+    saturn::config::overlay_custom_models(&mut overrides_map, custom_models);
     let models_overrides = std::sync::Arc::new(std::sync::RwLock::new(overrides_map));
 
     // Build shared LLM client with service target resolver. Resolver swaps

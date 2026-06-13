@@ -57,7 +57,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
-use tracing::debug;
+use tracing::trace;
 
 /// Seed `next_fire_at = now()` for the given watcher if (and only if)
 /// every entry in its `credential_refs` resolves to an existing
@@ -257,7 +257,9 @@ impl WatcherRuntime {
                 guard.insert(watcher.id.clone())
             };
             if !inserted {
-                debug!(
+                // Overlap-skip is normal steady-state for slow polls — keep it
+                // at trace so it doesn't flood debug logs every tick.
+                trace!(
                     integration_id = %watcher.id,
                     "watcher tick: skip — previous poll still in flight"
                 );

@@ -320,7 +320,16 @@ impl ExecutorContext {
             // adapter (Anthropic content-part, OpenAI retention, others ignore).
             let chat_req = ChatRequest::new(with_tail_cache_breakpoint(messages.clone()))
                 .with_tools(tools_def.clone());
-            let options = stream_chat_options(&self.reasoning_effort);
+            // Provider hint for effort dialects (Moonshot thinking-disable);
+            // cheap map lookup, re-resolved per round like the auth path is.
+            let dispatch_provider = {
+                let overrides = self
+                    .models_overrides
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
+            };
+            let options = stream_chat_options(&self.reasoning_effort, dispatch_provider);
 
             // Phase A: Establish the stream connection (race against interrupt).
             // `biased;` makes select! poll branches in source order, so a

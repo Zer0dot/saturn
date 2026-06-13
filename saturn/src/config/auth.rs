@@ -49,6 +49,22 @@ pub fn resolve_required_byok_provider(
     ProviderName::from_adapter_kind(adapter_kind)
 }
 
+/// Resolve which provider a model dispatch routes through, for
+/// provider-specific request shaping (e.g. Moonshot's `thinking: disabled`
+/// dialect when reasoning effort is `off`). Same resolution as the auth
+/// path — keyed off `resolve_required_byok_provider` so the dialect decision
+/// can't drift from where the request is actually sent. `None` for
+/// custom-env-routed models and unmapped adapters: those get no
+/// provider-specific shaping (a future per-model `thinking_dialect` field is
+/// the explicit opt-in for that case).
+pub fn resolve_dispatch_provider(
+    overrides: &ModelOverridesMap,
+    model_name: &str,
+) -> Option<ProviderName> {
+    let adapter = AdapterKind::from_model(model_name).ok()?;
+    resolve_required_byok_provider(overrides, model_name, adapter)
+}
+
 /// Auth resolution for a single dispatch — extracted from the resolver
 /// closure so it can be unit-tested without constructing a `ServiceTarget`.
 /// Pure function over the captured state.
@@ -172,4 +188,53 @@ pub fn build_client(
         .with_reqwest(http)
         .with_service_target_resolver(resolver)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ModelOverride, ModelOverridesMap};
+
+    #[test]
+    fn dispatch_provider_honors_alias_byok_override() {
+        let mut overrides = ModelOverridesMap::default();
+        overrides.insert(
+            "openai::kimi-k2.6".to_string(),
+            ModelOverride {
+                byok_provider: Some(ProviderName::Moonshot),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_dispatch_provider(&overrides, "openai::kimi-k2.6"),
+            Some(ProviderName::Moonshot),
+            "kimi-style alias must resolve to its byok_provider, not the OpenAI adapter"
+        );
+    }
+
+    #[test]
+    fn dispatch_provider_falls_back_to_adapter_mapping() {
+        let overrides = ModelOverridesMap::default();
+        assert_eq!(
+            resolve_dispatch_provider(&overrides, "gpt-4o"),
+            Some(ProviderName::OpenAI)
+        );
+    }
+
+    #[test]
+    fn dispatch_provider_none_for_env_routed_models() {
+        let mut overrides = ModelOverridesMap::default();
+        overrides.insert(
+            "openai::custom-model".to_string(),
+            ModelOverride {
+                api_key_env: Some("MY_KEY".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_dispatch_provider(&overrides, "openai::custom-model"),
+            None,
+            "custom-env-routed models get no provider-specific request shaping"
+        );
+    }
 }

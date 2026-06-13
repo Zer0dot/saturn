@@ -13,15 +13,16 @@ mod tiers;
 
 pub use auth::{
     build_client, build_service_target_resolver, normalize_base_url, resolve_byok_auth,
-    resolve_required_byok_provider,
+    resolve_dispatch_provider, resolve_required_byok_provider,
 };
 pub use models::{
-    build_models_overrides, validate_model_config, BuiltinModel, ModelOverride, ModelOverridesMap,
-    BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
+    build_models_overrides, overlay_custom_models, validate_model_config, BuiltinModel,
+    ModelOverride, ModelOverridesMap, BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
 };
 pub use sections::*;
 pub use tiers::{
-    build_resolved_tiers, is_valid_reasoning_effort, parse_reasoning_effort, ResolvedTiers,
+    build_resolved_tiers, is_valid_reasoning_effort, parse_reasoning_effort,
+    reasoning_effort_is_off, ResolvedTiers,
 };
 
 use serde::Deserialize;

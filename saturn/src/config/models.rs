@@ -252,6 +252,19 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
         .collect()
 }
 
+/// Overlay DB-backed custom-model overrides onto a `base` map built from
+/// built-in + operator `[models.*]` entries. Built-in/operator entries WIN on a
+/// `genai_name` collision (`or_insert`), so a custom provider's model can never
+/// silently shadow a built-in alias like `kimi` (which would route the agent
+/// through the custom key/endpoint while the UI still shows the built-in).
+/// Shared by startup (`main.rs`) and the runtime rebuild (`rebuild_and_swap`)
+/// so the two paths can't diverge on collision precedence.
+pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, ModelOverride)>) {
+    for (genai_name, ovr) in custom {
+        base.entry(genai_name).or_insert(ovr);
+    }
+}
+
 /// Shared detail fragment for "unknown model value" API errors. Every
 /// surface that rejects via `Config::is_valid_model_value` (`POST /agents`,
 /// `PUT /agents/{id}`, the tier-models settings endpoint) composes its
@@ -262,6 +275,60 @@ pub const UNKNOWN_MODEL_VALUE_DETAIL: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_keys::ProviderName;
+
+    #[test]
+    fn builtin_kimi_resolves_to_moonshot_through_real_table() {
+        // End-to-end through the real built-in table: BUILTIN_MODELS →
+        // build_models_overrides → resolve_dispatch_provider. Locks the
+        // kimi=Moonshot routing the thinking-disable dialect depends on against
+        // a BUILTIN_MODELS edit (the hand-built override tests don't catch a
+        // table regression).
+        let map = build_models_overrides(&builtin_models());
+        assert_eq!(
+            crate::config::resolve_dispatch_provider(&map, "openai::kimi-k2.6"),
+            Some(ProviderName::Moonshot)
+        );
+    }
+
+    #[test]
+    fn custom_model_cannot_shadow_builtin_on_genai_name_collision() {
+        // A built-in alias (kimi → Moonshot BYOK slot, no carried key).
+        let mut map = ModelOverridesMap::new();
+        map.insert(
+            "openai::kimi-k2.6".to_string(),
+            ModelOverride {
+                byok_provider: Some(ProviderName::Moonshot),
+                ..Default::default()
+            },
+        );
+        // A custom provider (e.g. OpenCode Go) whose model collides on the same
+        // genai_name, carrying its own key and no BYOK slot.
+        let custom = vec![
+            (
+                "openai::kimi-k2.6".to_string(),
+                ModelOverride {
+                    resolved_key: Some("oc-key".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai::glm-5.1".to_string(),
+                ModelOverride {
+                    resolved_key: Some("oc-key".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ];
+        overlay_custom_models(&mut map, custom);
+
+        // Built-in kimi survives the collision — still Moonshot-routed, no key.
+        let kimi = &map["openai::kimi-k2.6"];
+        assert_eq!(kimi.byok_provider, Some(ProviderName::Moonshot));
+        assert!(kimi.resolved_key.is_none());
+        // Non-colliding custom model is added normally.
+        assert!(map["openai::glm-5.1"].resolved_key.is_some());
+    }
 
     #[test]
     fn is_valid_model_value_accepts_all_builtin_aliases() {
