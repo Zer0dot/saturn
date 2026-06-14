@@ -19,9 +19,15 @@ use super::ExecutorContext;
 /// option unset (provider default): genai 0.6.5 sends `reasoning_effort` for
 /// ANY model when the option is set, and OpenAI rejects it on non-reasoning
 /// models, so a blanket `"none"` would 400 gpt-4o-class dispatches.
+///
+/// `supports_disable` gates the Moonshot branch on the model's capability:
+/// `kimi-k2.7-code` forces thinking on and 400s on `disabled`, so `off`
+/// becomes a no-op for it (best-effort — the model cannot honor it) rather
+/// than an error.
 pub(super) fn stream_chat_options(
     effort: &str,
     provider: Option<crate::provider_keys::ProviderName>,
+    supports_disable: bool,
 ) -> ChatOptions {
     let opts = ChatOptions::default()
         .with_capture_content(true)
@@ -30,7 +36,8 @@ pub(super) fn stream_chat_options(
     match crate::config::parse_reasoning_effort(effort) {
         Some(e) => opts.with_reasoning_effort(e),
         None if crate::config::reasoning_effort_is_off(effort)
-            && provider == Some(crate::provider_keys::ProviderName::Moonshot) =>
+            && provider == Some(crate::provider_keys::ProviderName::Moonshot)
+            && supports_disable =>
         {
             opts.with_extra_body(serde_json::json!({"thinking": {"type": "disabled"}}))
         }
@@ -414,12 +421,21 @@ mod tests {
 
     #[test]
     fn off_plus_moonshot_sends_thinking_disabled_body() {
-        let opts = stream_chat_options("off", Some(ProviderName::Moonshot));
+        let opts = stream_chat_options("off", Some(ProviderName::Moonshot), true);
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({"thinking": {"type": "disabled"}})),
             "Moonshot models think by default; explicit off must send the disable dialect"
         );
+        assert!(opts.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn off_plus_moonshot_without_disable_support_sends_nothing() {
+        // kimi-k2.7-code forces thinking on (400s on `disabled`). `off` must
+        // become a best-effort no-op for it, not an error-triggering body.
+        let opts = stream_chat_options("off", Some(ProviderName::Moonshot), false);
+        assert!(opts.extra_body.is_none());
         assert!(opts.reasoning_effort.is_none());
     }
 
@@ -433,7 +449,7 @@ mod tests {
             Some(ProviderName::Anthropic),
             None,
         ] {
-            let opts = stream_chat_options("off", provider);
+            let opts = stream_chat_options("off", provider, true);
             assert!(opts.extra_body.is_none());
             assert!(opts.reasoning_effort.is_none());
         }
@@ -441,7 +457,7 @@ mod tests {
 
     #[test]
     fn effort_keyword_is_provider_agnostic() {
-        let opts = stream_chat_options("high", Some(ProviderName::Moonshot));
+        let opts = stream_chat_options("high", Some(ProviderName::Moonshot), true);
         assert!(matches!(
             opts.reasoning_effort,
             Some(genai::chat::ReasoningEffort::High)
@@ -452,7 +468,7 @@ mod tests {
     #[test]
     fn unset_effort_is_not_off() {
         // "" means never-configured, not "disable" - no dialect fires.
-        let opts = stream_chat_options("", Some(ProviderName::Moonshot));
+        let opts = stream_chat_options("", Some(ProviderName::Moonshot), true);
         assert!(opts.extra_body.is_none());
         assert!(opts.reasoning_effort.is_none());
     }

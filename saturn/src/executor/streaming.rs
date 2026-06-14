@@ -329,7 +329,12 @@ impl ExecutorContext {
                     .unwrap_or_else(|e| e.into_inner());
                 crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
             };
-            let options = stream_chat_options(&self.reasoning_effort, dispatch_provider);
+            // Some Moonshot models (kimi-k2.7-code) reject an explicit
+            // thinking-disable; gate the disable body on the model's capability.
+            let supports_disable =
+                crate::config::model_supports_thinking_disable(self.model.as_str());
+            let options =
+                stream_chat_options(&self.reasoning_effort, dispatch_provider, supports_disable);
 
             // Phase A: Establish the stream connection (race against interrupt).
             // `biased;` makes select! poll branches in source order, so a

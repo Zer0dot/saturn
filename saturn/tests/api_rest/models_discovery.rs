@@ -114,6 +114,13 @@ async fn get_models_lists_builtins_with_dispatchable_false_when_no_keys() {
     let kimi = entry(models, "kimi");
     assert_eq!(kimi["genai_name"], "openai::kimi-k2.6");
     assert_eq!(kimi["provider"], "moonshot");
+
+    // kimi-k2.7-code is surfaced as a pinnable concrete version; the `kimi`
+    // alias above stays on k2.6 (pin-only — the coder doesn't float the alias).
+    let kimi_27 = entry(models, "kimi-k2.7-code");
+    assert_eq!(kimi_27["genai_name"], "openai::kimi-k2.7-code");
+    assert_eq!(kimi_27["provider"], "moonshot");
+    assert_eq!(kimi_27["is_alias"], false);
 }
 
 #[tokio::test]

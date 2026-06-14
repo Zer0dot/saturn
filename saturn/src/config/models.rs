@@ -74,6 +74,20 @@ impl Config {
     }
 }
 
+/// Whether the given resolved model (genai name, e.g. `openai::kimi-k2.6`)
+/// honors an explicit thinking-disable request. Looks the model up in
+/// `BUILTIN_MODELS` by `genai_name`; defaults to `true` for anything not in
+/// the table (operator/custom models — assume disable works unless we know
+/// otherwise). Only meaningful on the Moonshot `reasoning_effort=off` path,
+/// where `stream_chat_options` consults it before sending the disable body.
+pub fn model_supports_thinking_disable(genai_name: &str) -> bool {
+    BUILTIN_MODELS
+        .iter()
+        .find(|m| m.genai_name == genai_name)
+        .map(|m| m.supports_thinking_disable)
+        .unwrap_or(true)
+}
+
 /// One row of the per-dispatch overrides map. `byok_provider` (if set)
 /// takes precedence over `api_key_env`; mutual exclusion is enforced at
 /// config-load via `validate_model_config`. `resolved_key` is set only for
@@ -152,6 +166,12 @@ pub struct BuiltinModel {
     /// (`claude-opus-4-8`). Surfaced by `GET /models` so the picker can split
     /// "latest" shortcuts from explicit version choices.
     pub is_alias: bool,
+    /// Whether the provider honors an explicit "disable thinking" request for
+    /// this model. Consulted ONLY on the Moonshot `reasoning_effort=off` path
+    /// (`stream_chat_options` sends `thinking:{"type":"disabled"}`):
+    /// `kimi-k2.7-code` forces thinking on and 400s on `disabled`, so it is
+    /// `false`. `true` (and unused) for non-Moonshot rows.
+    pub supports_thinking_disable: bool,
 }
 
 /// Compiled-in registry of built-in models. Order is API-stable (the
@@ -174,6 +194,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         is_alias: true,
+        supports_thinking_disable: true,
     },
     BuiltinModel {
         id: "sonnet",
@@ -184,6 +205,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         is_alias: true,
+        supports_thinking_disable: true,
     },
     BuiltinModel {
         id: "opus",
@@ -194,6 +216,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: true,
         is_alias: true,
+        supports_thinking_disable: true,
     },
     // Endpoint matches the international (`.ai`) Moonshot deployment used
     // in saturn.docker.toml — not the China-region (`.cn`) endpoint which
@@ -209,6 +232,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         is_alias: true,
+        supports_thinking_disable: true,
     },
     // --- Pinned concrete versions. Immutable + append-only: each carries its
     // own `genai_name` so an agent can pin a version that never drifts. Old
@@ -222,6 +246,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         is_alias: false,
+        supports_thinking_disable: true,
     },
     BuiltinModel {
         id: "claude-sonnet-4-6",
@@ -232,6 +257,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         is_alias: false,
+        supports_thinking_disable: true,
     },
     BuiltinModel {
         id: "claude-opus-4-7",
@@ -242,6 +268,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: false,
         is_alias: false,
+        supports_thinking_disable: true,
     },
     BuiltinModel {
         id: "claude-opus-4-8",
@@ -252,6 +279,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: false,
         is_alias: false,
+        supports_thinking_disable: true,
     },
     BuiltinModel {
         id: "kimi-k2.6",
@@ -262,6 +290,23 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         is_alias: false,
+        supports_thinking_disable: true,
+    },
+    // Coding-specialized model (released 2026-06-12). Pinnable only — the
+    // `kimi` floating alias intentionally stays on k2.6 (a general model)
+    // rather than floating onto this coder. Forces thinking on: the Moonshot
+    // API rejects `thinking:{"type":"disabled"}` for it, so
+    // `supports_thinking_disable` is false (see `stream_chat_options`).
+    BuiltinModel {
+        id: "kimi-k2.7-code",
+        genai_name: "openai::kimi-k2.7-code",
+        provider: ProviderName::Moonshot,
+        label: "Kimi K2.7 Code (Moonshot)",
+        endpoint: Some("https://api.moonshot.ai/v1/"),
+        tier_hint: Some("normal"),
+        recommended: false,
+        is_alias: false,
+        supports_thinking_disable: false,
     },
 ];
 
@@ -480,6 +525,7 @@ mod tests {
             "claude-haiku-4-5",
             "claude-sonnet-4-6",
             "kimi-k2.6",
+            "kimi-k2.7-code",
         ] {
             assert!(
                 cfg.is_valid_model_value(value),
@@ -487,6 +533,29 @@ mod tests {
                 value
             );
         }
+    }
+
+    #[test]
+    fn kimi_k2_7_code_is_pinnable_but_alias_stays_on_k2_6() {
+        // Pin-only: the coder is selectable by its concrete id, but the `kimi`
+        // floating alias intentionally does NOT drift onto it (it's a
+        // coding-specialized model, not a general normal-tier upgrade).
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.resolve_model("kimi-k2.7-code"),
+            "openai::kimi-k2.7-code"
+        );
+        assert_eq!(cfg.resolve_model("kimi"), "openai::kimi-k2.6");
+    }
+
+    #[test]
+    fn thinking_disable_support_is_per_model() {
+        // kimi-k2.7-code forces thinking on (400s on `disabled`); every other
+        // built-in supports the disable path. Unknown models default to true.
+        assert!(!model_supports_thinking_disable("openai::kimi-k2.7-code"));
+        assert!(model_supports_thinking_disable("openai::kimi-k2.6"));
+        assert!(model_supports_thinking_disable("claude-opus-4-8"));
+        assert!(model_supports_thinking_disable("openai::some-custom-model"));
     }
 
     #[test]

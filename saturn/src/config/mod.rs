@@ -16,8 +16,9 @@ pub use auth::{
     resolve_dispatch_provider, resolve_required_byok_provider,
 };
 pub use models::{
-    build_models_overrides, overlay_custom_models, validate_model_config, BuiltinModel,
-    ModelOverride, ModelOverridesMap, BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
+    build_models_overrides, model_supports_thinking_disable, overlay_custom_models,
+    validate_model_config, BuiltinModel, ModelOverride, ModelOverridesMap, BUILTIN_MODELS,
+    UNKNOWN_MODEL_VALUE_DETAIL,
 };
 pub use sections::*;
 pub use tiers::{
