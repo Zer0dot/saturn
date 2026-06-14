@@ -2,13 +2,16 @@ use serde::Deserialize;
 
 /// One entry in Saturn's `GET /models` response. Server-driven model catalog —
 /// supersedes the hardcoded alias table in `helpers/provider_models.rs` for
-/// dropdown population. Operator `[models.*]` aliases are NOT enumerated in
-/// v0; this is built-in CLI aliases only (`haiku/sonnet/opus/kimi`).
+/// dropdown population. Built-ins cover floating tier aliases
+/// (`haiku`/`sonnet`/`opus`/`kimi`) and pinned concrete versions
+/// (`claude-opus-4-8`); custom-provider models are enumerated too. Operator
+/// `[models.*]` aliases from `saturn.toml` are NOT enumerated.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ModelEntry {
-    /// The CLI alias the user types (`haiku`, `kimi`, ...). What `POST /agents`
-    /// accepts in the `model` field, and what `POST /settings/tier-models`
-    /// accepts as a tier alias.
+    /// The value the user selects — a floating alias (`haiku`, `kimi`), a pinned
+    /// version (`claude-opus-4-8`), or a custom-provider genai name. What
+    /// `POST /agents` accepts in the `model` field, and what
+    /// `POST /settings/tier-models` accepts for a tier.
     pub id: String,
     /// Fully-resolved genai model string. Visualizer doesn't dispatch on this
     /// directly today (server resolves alias → genai string at dispatch time),

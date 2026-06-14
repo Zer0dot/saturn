@@ -48,13 +48,21 @@ impl Config {
         alias.to_string()
     }
 
-    /// True if `value` is a known alias (CLI shortcut, built-in, operator
-    /// `[models.*]` entry) or a raw namespaced genai model name. Used by
-    /// every API surface that accepts a model string (tier-models endpoint,
+    /// True if `value` is a known built-in (a floating alias `id` like `opus`
+    /// or a pinned version `id`/`genai_name` like `claude-opus-4-8`), an
+    /// operator `[models.*]` entry, or a raw namespaced genai model name. Used
+    /// by every API surface that accepts a model string (tier-models endpoint,
     /// `POST /agents`, `PUT /agents/{id}`) to catch typos before they reach
     /// dispatch and surface as a runtime adapter mis-route.
     pub fn is_valid_model_value(&self, value: &str) -> bool {
-        if matches!(value, "haiku" | "sonnet" | "opus") {
+        // Registry-driven — the single source of truth for built-in values.
+        // Matching `genai_name` (not just `id`) is what lets an agent pin a
+        // bare concrete Anthropic version (`claude-opus-4-7`); without it,
+        // bare names fail here even though `resolve_model` passes them through.
+        if BUILTIN_MODELS
+            .iter()
+            .any(|m| m.id == value || m.genai_name == value)
+        {
             return true;
         }
         if self.merged_models().contains_key(value) {
@@ -102,9 +110,18 @@ impl std::fmt::Debug for ModelOverride {
 pub type ModelOverridesMap = HashMap<String, ModelOverride>;
 
 /// One row in the built-in model registry. Source-of-truth for every
-/// CLI-shortcut alias (`haiku`/`sonnet`/`opus`/`kimi`); drives the
-/// `GET /api/v1/models` discovery endpoint, `Config::resolve_model`'s
-/// alias lookup, and `builtin_models()`'s `ModelConfig` construction.
+/// built-in model value an agent can hold; drives the `GET /api/v1/models`
+/// discovery endpoint, `Config::resolve_model`'s lookup, `builtin_models()`'s
+/// `ModelConfig` construction, and `Config::is_valid_model_value`.
+///
+/// Two row roles, distinguished by `is_alias`:
+/// - **Floating alias** (`is_alias = true`) — a tier shortcut (`opus`) whose
+///   `genai_name` is re-pointed to the newest release. These are the only
+///   rows that mutate, and the `[tiers]` defaults reference them by `id`.
+/// - **Pinned version** (`is_alias = false`) — an immutable concrete version
+///   (`claude-opus-4-8`). An agent pinned to one never drifts when an alias
+///   floats. This is how old and new models coexist: keep the old version
+///   row, append the new one.
 ///
 /// `genai_name` is bare (`"claude-haiku-4-5"`) when genai auto-routes by
 /// model name to a built-in adapter, or namespaced (`"openai::kimi-k2.6"`)
@@ -113,9 +130,9 @@ pub type ModelOverridesMap = HashMap<String, ModelOverride>;
 /// `builtin_models()` materializes them into `ModelConfig` rows so the
 /// resolver picks up the override.
 ///
-/// **Bump site:** adding a new built-in alias requires a new row here.
-/// `builtin_label`'s job is handled by the `label` field; no second
-/// static map to keep in sync.
+/// **Adding a model:** append a `is_alias = false` version row (never mutate
+/// an existing one — that retires the old model), then re-point the matching
+/// floating alias's `genai_name`/`label` to it.
 pub struct BuiltinModel {
     pub id: &'static str,
     pub genai_name: &'static str,
@@ -130,39 +147,53 @@ pub struct BuiltinModel {
     pub tier_hint: Option<&'static str>,
     /// Featured in the picker's "Recommended" section.
     pub recommended: bool,
+    /// `true` for a floating tier shortcut (`opus`) that re-points to the
+    /// newest release; `false` for an immutable, pinnable concrete version
+    /// (`claude-opus-4-8`). Surfaced by `GET /models` so the picker can split
+    /// "latest" shortcuts from explicit version choices.
+    pub is_alias: bool,
 }
 
-/// Compiled-in registry of built-in model aliases. Order is API-stable
-/// (the `GET /models` endpoint returns entries in this order). Kimi is the
-/// only entry that requires alias-level BYOK routing today; haiku/sonnet/opus
-/// dispatch via `AdapterKind::Anthropic` and need no endpoint override.
+/// Compiled-in registry of built-in models. Order is API-stable (the
+/// `GET /models` endpoint returns entries in this order): floating tier
+/// aliases first, then pinned concrete versions grouped by family.
+///
+/// The kimi entries are the only ones that require alias-level BYOK routing
+/// (namespaced `genai_name` + endpoint); the Anthropic entries dispatch via
+/// `AdapterKind::Anthropic` by bare model name and need no endpoint override.
 pub const BUILTIN_MODELS: &[BuiltinModel] = &[
+    // --- Floating tier shortcuts. `genai_name`/`label` re-point to the
+    // newest release; the `[tiers]` defaults reference these by `id`. An
+    // agent pinned to one of these auto-upgrades when it floats.
     BuiltinModel {
         id: "haiku",
         genai_name: "claude-haiku-4-5",
         provider: ProviderName::Anthropic,
-        label: "Claude Haiku 4.5",
+        label: "Claude Haiku (latest)",
         endpoint: None,
         tier_hint: Some("cheap"),
         recommended: false,
+        is_alias: true,
     },
     BuiltinModel {
         id: "sonnet",
         genai_name: "claude-sonnet-4-6",
         provider: ProviderName::Anthropic,
-        label: "Claude Sonnet 4.6",
+        label: "Claude Sonnet (latest)",
         endpoint: None,
         tier_hint: Some("normal"),
         recommended: false,
+        is_alias: true,
     },
     BuiltinModel {
         id: "opus",
-        genai_name: "claude-opus-4-7",
+        genai_name: "claude-opus-4-8",
         provider: ProviderName::Anthropic,
-        label: "Claude Opus 4.7",
+        label: "Claude Opus (latest)",
         endpoint: None,
         tier_hint: Some("powerful"),
         recommended: true,
+        is_alias: true,
     },
     // Endpoint matches the international (`.ai`) Moonshot deployment used
     // in saturn.docker.toml — not the China-region (`.cn`) endpoint which
@@ -173,10 +204,64 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         id: "kimi",
         genai_name: "openai::kimi-k2.6",
         provider: ProviderName::Moonshot,
+        label: "Kimi (latest, Moonshot)",
+        endpoint: Some("https://api.moonshot.ai/v1/"),
+        tier_hint: Some("normal"),
+        recommended: false,
+        is_alias: true,
+    },
+    // --- Pinned concrete versions. Immutable + append-only: each carries its
+    // own `genai_name` so an agent can pin a version that never drifts. Old
+    // and new versions of the same family both live here (e.g. opus 4.7 + 4.8).
+    BuiltinModel {
+        id: "claude-haiku-4-5",
+        genai_name: "claude-haiku-4-5",
+        provider: ProviderName::Anthropic,
+        label: "Claude Haiku 4.5",
+        endpoint: None,
+        tier_hint: Some("cheap"),
+        recommended: false,
+        is_alias: false,
+    },
+    BuiltinModel {
+        id: "claude-sonnet-4-6",
+        genai_name: "claude-sonnet-4-6",
+        provider: ProviderName::Anthropic,
+        label: "Claude Sonnet 4.6",
+        endpoint: None,
+        tier_hint: Some("normal"),
+        recommended: false,
+        is_alias: false,
+    },
+    BuiltinModel {
+        id: "claude-opus-4-7",
+        genai_name: "claude-opus-4-7",
+        provider: ProviderName::Anthropic,
+        label: "Claude Opus 4.7",
+        endpoint: None,
+        tier_hint: Some("powerful"),
+        recommended: false,
+        is_alias: false,
+    },
+    BuiltinModel {
+        id: "claude-opus-4-8",
+        genai_name: "claude-opus-4-8",
+        provider: ProviderName::Anthropic,
+        label: "Claude Opus 4.8",
+        endpoint: None,
+        tier_hint: Some("powerful"),
+        recommended: false,
+        is_alias: false,
+    },
+    BuiltinModel {
+        id: "kimi-k2.6",
+        genai_name: "openai::kimi-k2.6",
+        provider: ProviderName::Moonshot,
         label: "Kimi K2.6 (Moonshot)",
         endpoint: Some("https://api.moonshot.ai/v1/"),
         tier_hint: Some("normal"),
         recommended: false,
+        is_alias: false,
     },
 ];
 
@@ -380,5 +465,55 @@ mod tests {
     fn resolve_model_namespaced_passes_through() {
         let cfg = Config::default();
         assert_eq!(cfg.resolve_model("openai::gpt-4o"), "openai::gpt-4o");
+    }
+
+    #[test]
+    fn is_valid_model_value_accepts_pinned_concrete_versions() {
+        // Regression: before the registry-driven validator, a bare concrete
+        // Anthropic id (no `::`) failed here even though `resolve_model`
+        // passed it through — so an agent could not pin a specific version.
+        // Old and new versions of a family must both validate.
+        let cfg = Config::default();
+        for value in [
+            "claude-opus-4-7", // old
+            "claude-opus-4-8", // new
+            "claude-haiku-4-5",
+            "claude-sonnet-4-6",
+            "kimi-k2.6",
+        ] {
+            assert!(
+                cfg.is_valid_model_value(value),
+                "pinned version `{}` should validate",
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_opus_versions_resolve_without_drift() {
+        // The old + new coexistence guarantee: each pinned version resolves to
+        // its own concrete genai string, while the floating `opus` alias points
+        // at the newest. An agent on `claude-opus-4-7` never floats to 4.8.
+        let cfg = Config::default();
+        assert_eq!(cfg.resolve_model("claude-opus-4-7"), "claude-opus-4-7");
+        assert_eq!(cfg.resolve_model("claude-opus-4-8"), "claude-opus-4-8");
+        assert_eq!(cfg.resolve_model("opus"), "claude-opus-4-8");
+    }
+
+    #[test]
+    fn every_floating_alias_points_at_a_pinned_version() {
+        // Invariant for the append-only catalog: a floating alias's target
+        // must exist as a pinned version row, so the picker can always offer
+        // the concrete version the alias currently resolves to.
+        for alias in BUILTIN_MODELS.iter().filter(|m| m.is_alias) {
+            assert!(
+                BUILTIN_MODELS
+                    .iter()
+                    .any(|m| !m.is_alias && m.genai_name == alias.genai_name),
+                "floating alias `{}` -> `{}` has no pinned version row",
+                alias.id,
+                alias.genai_name
+            );
+        }
     }
 }

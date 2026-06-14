@@ -42,6 +42,9 @@ struct ModelEntry {
     tier_hint: Option<String>,
     /// Featured in the picker's "Recommended" section.
     recommended: bool,
+    /// `true` for a floating tier shortcut (`opus`, always-latest); `false`
+    /// for a pinned concrete version (`claude-opus-4-8`) or a custom model.
+    is_alias: bool,
     dispatchable: bool,
 }
 
@@ -79,6 +82,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 source: "builtin",
                 tier_hint: m.tier_hint.map(String::from),
                 recommended: m.recommended,
+                is_alias: m.is_alias,
                 dispatchable: guard.get(m.provider).is_some(),
             })
             .collect()
@@ -97,6 +101,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     source: "custom",
                     tier_hint,
                     recommended: false,
+                    is_alias: false,
                     dispatchable: has_key,
                 });
             }

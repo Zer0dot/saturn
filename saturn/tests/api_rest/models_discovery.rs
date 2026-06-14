@@ -1,9 +1,11 @@
 //! `GET /api/v1/models` — model discovery endpoint behavioral tests.
 //!
 //! Locks the spec at `(private notes)`:
-//! - Built-ins only (haiku/sonnet/opus/kimi); operator `[models.*]` invisible.
+//! - Built-ins only (floating tier aliases + pinned versions); operator
+//!   `[models.*]` invisible. Assertions are containment-based so appending a
+//!   new pinned-version row never breaks them.
 //! - `dispatchable` flips per-entry as BYOK keys are set/removed.
-//! - Response shape: `{id, genai_name, provider, label, dispatchable}`.
+//! - Response shape: `{id, genai_name, provider, label, is_alias, dispatchable}`.
 //! - Stable ordering matches `BUILTIN_MODELS` declaration order.
 //! - `models.updated` SSE fires alongside `provider_key.updated` on BYOK
 //!   mutations; does NOT fire on tier-settings writes.
@@ -68,8 +70,17 @@ async fn delete(app: axum::Router, uri: &str, cookie: &str) -> axum::response::R
 // Response shape + content
 // ---------------------------------------------------------------------------
 
+/// Find a discovery entry by `id`. Containment-based lookup keeps these tests
+/// stable as pinned-version rows are appended to `BUILTIN_MODELS`.
+fn entry<'a>(models: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+    models
+        .iter()
+        .find(|m| m["id"] == id)
+        .unwrap_or_else(|| panic!("no model entry with id `{id}`"))
+}
+
 #[tokio::test]
-async fn get_models_lists_all_four_builtins_with_dispatchable_false_when_no_keys() {
+async fn get_models_lists_builtins_with_dispatchable_false_when_no_keys() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = get(app, GET_MODELS, &cookie).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -77,23 +88,32 @@ async fn get_models_lists_all_four_builtins_with_dispatchable_false_when_no_keys
     let models = body["models"]
         .as_array()
         .expect("response must carry `models` array");
-    assert_eq!(models.len(), 4, "v0 ships exactly 4 built-in aliases");
 
-    assert_eq!(models[0]["id"], "haiku");
-    assert_eq!(models[0]["genai_name"], "claude-haiku-4-5");
-    assert_eq!(models[0]["provider"], "anthropic");
-    assert_eq!(models[0]["label"], "Claude Haiku 4.5");
-    assert_eq!(models[0]["dispatchable"], false);
+    // One entry per BUILTIN_MODELS row (custom models add more, but none here).
+    assert_eq!(models.len(), BUILTIN_MODELS.len());
 
-    assert_eq!(models[1]["id"], "sonnet");
-    assert_eq!(models[1]["provider"], "anthropic");
-    assert_eq!(models[2]["id"], "opus");
-    assert_eq!(models[2]["provider"], "anthropic");
+    // Floating tier alias: present, flagged, dispatchable false without a key.
+    let haiku = entry(models, "haiku");
+    assert_eq!(haiku["genai_name"], "claude-haiku-4-5");
+    assert_eq!(haiku["provider"], "anthropic");
+    assert_eq!(haiku["is_alias"], true);
+    assert_eq!(haiku["dispatchable"], false);
 
-    assert_eq!(models[3]["id"], "kimi");
-    assert_eq!(models[3]["genai_name"], "openai::kimi-k2.6");
-    assert_eq!(models[3]["provider"], "moonshot");
-    assert_eq!(models[3]["label"], "Kimi K2.6 (Moonshot)");
+    // Pinned versions: old and new of the same family both surface, flagged
+    // as non-aliases so the picker can offer explicit version choices.
+    let opus_old = entry(models, "claude-opus-4-7");
+    assert_eq!(opus_old["genai_name"], "claude-opus-4-7");
+    assert_eq!(opus_old["is_alias"], false);
+    let opus_new = entry(models, "claude-opus-4-8");
+    assert_eq!(opus_new["genai_name"], "claude-opus-4-8");
+    assert_eq!(opus_new["is_alias"], false);
+
+    // Floating `opus` points at the newest pinned version.
+    assert_eq!(entry(models, "opus")["genai_name"], "claude-opus-4-8");
+
+    let kimi = entry(models, "kimi");
+    assert_eq!(kimi["genai_name"], "openai::kimi-k2.6");
+    assert_eq!(kimi["provider"], "moonshot");
 }
 
 #[tokio::test]
@@ -110,13 +130,16 @@ async fn get_models_marks_anthropic_built_ins_dispatchable_when_anthropic_key_se
     let body: serde_json::Value =
         crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
     let models = body["models"].as_array().unwrap();
-    assert_eq!(models[0]["id"], "haiku");
-    assert_eq!(models[0]["dispatchable"], true);
-    assert_eq!(models[1]["dispatchable"], true);
-    assert_eq!(models[2]["dispatchable"], true);
-    // kimi still false — Moonshot slot not set.
-    assert_eq!(models[3]["id"], "kimi");
-    assert_eq!(models[3]["dispatchable"], false);
+    // Every Anthropic entry (alias or pinned) is dispatchable; Moonshot stays
+    // false. Provider-keyed rather than index-keyed so appends don't break it.
+    for m in models {
+        let expected = m["provider"] == "anthropic";
+        assert_eq!(
+            m["dispatchable"], expected,
+            "entry {} dispatchable mismatch",
+            m["id"]
+        );
+    }
 }
 
 #[tokio::test]
@@ -133,12 +156,14 @@ async fn get_models_marks_kimi_dispatchable_when_moonshot_key_set() {
     let body: serde_json::Value =
         crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
     let models = body["models"].as_array().unwrap();
-    assert_eq!(models[3]["id"], "kimi");
-    assert_eq!(models[3]["dispatchable"], true);
-    // anthropic-backed entries still false.
-    assert_eq!(models[0]["dispatchable"], false);
-    assert_eq!(models[1]["dispatchable"], false);
-    assert_eq!(models[2]["dispatchable"], false);
+    for m in models {
+        let expected = m["provider"] == "moonshot";
+        assert_eq!(
+            m["dispatchable"], expected,
+            "entry {} dispatchable mismatch",
+            m["id"]
+        );
+    }
 }
 
 #[tokio::test]
@@ -165,7 +190,11 @@ async fn get_models_ignores_operator_alias_in_saturn_toml() {
     let body: serde_json::Value =
         crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
     let models = body["models"].as_array().unwrap();
-    assert_eq!(models.len(), 4, "operator aliases must not extend the list");
+    assert_eq!(
+        models.len(),
+        BUILTIN_MODELS.len(),
+        "operator aliases must not extend the built-in list"
+    );
     let ids: Vec<&str> = models.iter().map(|m| m["id"].as_str().unwrap()).collect();
     assert!(
         !ids.contains(&"togetherllama"),

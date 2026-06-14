@@ -151,6 +151,26 @@ async fn post_tier_models_accepts_namespaced_genai_model() {
     assert_eq!(body["normal"], "openai::gpt-4o");
 }
 
+#[tokio::test]
+async fn post_tier_models_accepts_pinned_concrete_version() {
+    // Regression: a bare concrete Anthropic version (an old model kept in the
+    // catalog) must validate through the real HTTP path. Before the registry-
+    // driven validator this 400'd as `unknown_model` because bare names lacked
+    // a `::` and weren't a tier-alias keyword.
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let resp = post_json(
+        app.clone(),
+        SETTINGS_TIER_MODELS,
+        &cookie,
+        serde_json::json!({"powerful": "claude-opus-4-7"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let body: serde_json::Value =
+        crate::common::body_json(get_uri(app, SETTINGS_TIER_MODELS, &cookie).await).await;
+    assert_eq!(body["powerful"], "claude-opus-4-7");
+}
+
 // ---------------------------------------------------------------------------
 // DELETE /settings/tier-models/{tier} — revert single tier
 // ---------------------------------------------------------------------------

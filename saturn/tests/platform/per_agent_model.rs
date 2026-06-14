@@ -101,6 +101,24 @@ async fn post_agent_accepts_namespaced_genai_name() {
 }
 
 #[tokio::test]
+async fn post_agent_accepts_pinned_concrete_version() {
+    // Headline of the versioned catalog: an agent can pin a bare concrete
+    // version (here the OLD opus) — which previously 400'd as `unknown_model`
+    // because a bare `claude-*` id is neither a tier-alias keyword nor
+    // namespaced. Stored verbatim so it never drifts when `opus` floats.
+    let (app, _pool, cookie) = test_app_authed().await;
+    let resp = post_agent(
+        &app,
+        &cookie,
+        serde_json::json!({"title": "pinned-version-test", "model": "claude-opus-4-7"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = body_json(resp).await;
+    assert_eq!(body["model"], "claude-opus-4-7");
+}
+
+#[tokio::test]
 async fn post_agent_rejects_unknown_alias() {
     let (app, pool, cookie) = test_app_authed().await;
     let resp = post_agent(
@@ -225,4 +243,22 @@ async fn put_agent_accepts_namespaced_genai_name() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
     assert_eq!(body["model"], "openai::gpt-4o");
+}
+
+#[tokio::test]
+async fn put_agent_accepts_pinned_concrete_version() {
+    // Re-pin an existing agent to a bare concrete version (here the NEW opus).
+    // Covers the agent-update half of the versioned-catalog headline.
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "pin-put-target", None).await;
+    let resp = put_agent(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"model": "claude-opus-4-8"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["model"], "claude-opus-4-8");
 }

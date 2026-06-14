@@ -314,7 +314,7 @@ Create a new agent via the API. Agents created this way have no parent and defau
 ```
 
 The `model` field accepts the same value space as `POST /settings/tier-models`:
-- A built-in alias from `GET /models` (`haiku`, `sonnet`, `opus`, `kimi`).
+- A built-in value from `GET /models` — a floating tier alias (`haiku`/`sonnet`/`opus`/`kimi`, always-latest) or a pinned concrete version (`claude-opus-4-8`, never drifts).
 - An operator-defined `[models.*]` alias from `saturn.toml`.
 - A raw namespaced genai string (e.g. `openai::gpt-4o`).
 
@@ -1361,9 +1361,13 @@ Per fire, the full uncapped stdout writes to `<workspace>/.watcher/<integration_
 
 ## Model discovery
 
-Built-in model registry surfaced to the visualizer so it can render the spawn-picker dropdown without hardcoding the alias list, provider mapping, or display labels.
+Built-in model registry surfaced to the visualizer so it can render the spawn-picker dropdown without hardcoding the model list, provider mapping, or display labels.
 
-**Scope (v0):** built-in CLI-shortcut aliases only (`haiku` / `sonnet` / `opus` / `kimi`). Operator `[models.*]` entries in `saturn.toml` are NOT enumerated — that's a self-hoster feature and the env-routed path is being retired. Custom-model support for hosted users belongs in a future runtime model registration endpoint.
+**Catalog shape:** two kinds of built-in entry, distinguished by `is_alias`:
+- **Floating aliases** (`is_alias: true`) — tier shortcuts (`haiku` / `sonnet` / `opus` / `kimi`) whose `genai_name` re-points to the newest release. The `[tiers]` defaults reference these by `id`.
+- **Pinned versions** (`is_alias: false`) — immutable concrete versions (`claude-opus-4-7`, `claude-opus-4-8`, …). An agent pinned to one never drifts when an alias floats; old and new versions of a family both appear.
+
+DB-registered custom-provider models are also enumerated (`source: "custom"`). Operator `[models.*]` entries in `saturn.toml` are NOT enumerated.
 
 ### GET /models
 
@@ -1373,30 +1377,45 @@ Built-in model registry surfaced to the visualizer so it can render the spawn-pi
 {
   "models": [
     {
-      "id": "haiku",
-      "genai_name": "claude-haiku-4-5",
+      "id": "opus",
+      "genai_name": "claude-opus-4-8",
       "provider": "anthropic",
-      "label": "Claude Haiku 4.5",
+      "label": "Claude Opus (latest)",
+      "group": "Anthropic",
+      "source": "builtin",
+      "tier_hint": "powerful",
+      "recommended": true,
+      "is_alias": true,
       "dispatchable": true
     },
     {
-      "id": "kimi",
-      "genai_name": "openai::kimi-k2.6",
-      "provider": "moonshot",
-      "label": "Kimi K2.6 (Moonshot)",
-      "dispatchable": false
+      "id": "claude-opus-4-7",
+      "genai_name": "claude-opus-4-7",
+      "provider": "anthropic",
+      "label": "Claude Opus 4.7",
+      "group": "Anthropic",
+      "source": "builtin",
+      "tier_hint": "powerful",
+      "recommended": false,
+      "is_alias": false,
+      "dispatchable": true
     }
   ]
 }
 ```
 
-- `id` — the CLI alias (`-m kimi`); what `POST /agents` accepts in the `model` field.
-- `genai_name` — fully resolved genai model string. Bare (`"claude-haiku-4-5"`) for native-adapter built-ins; namespaced (`"openai::kimi-k2.6"`) for entries that need alias-level routing (custom endpoint, alias-specific BYOK provider).
-- `provider` — BYOK slot that backs the entry. Matches the `provider` field on `/provider-keys`.
+- `id` — what `POST /agents` / `PUT /agents/{id}` accept in the `model` field: a floating alias (`opus`) or a pinned version (`claude-opus-4-8`).
+- `genai_name` — fully resolved genai model string. Bare (`"claude-opus-4-8"`) for native-adapter entries; namespaced (`"openai::kimi-k2.6"`) for entries that need alias-level routing (custom endpoint, alias-specific BYOK provider). A floating alias shares its `genai_name` with the pinned row it currently points at.
+- `provider` — BYOK slot that backs the entry, or `"custom"` for custom-provider models. For built-ins, matches the `provider` field on `/provider-keys`.
 - `label` — human-readable display name for the dropdown.
+- `group` — display grouping for the picker (provider family, or custom provider name).
+- `source` — `"builtin"` | `"custom"`.
+- `tier_hint` — display grouping hint (`cheap` | `normal` | `powerful`) or `null`. Display-only; not the `[tiers]` system.
+- `recommended` — featured in the picker's "Recommended" section.
+- `is_alias` — `true` for a floating tier shortcut (always-latest), `false` for a pinned concrete version or a custom model. Lets the picker separate "latest" shortcuts from explicit version choices.
 - `dispatchable` — `true` iff the entry's `provider` BYOK slot is populated. Server-computed snapshot at request time; cross-referenced against `GET /provider-keys`.
 
-Order matches the compile-time registry (haiku, sonnet, opus, kimi). Visualizer alphabetizes for display if desired.
+Order matches the compile-time registry: floating aliases first, then pinned versions grouped by family, then custom-provider models. Visualizer regroups for display.
 
 **Status:** 200 on success, 401 without session.
 
