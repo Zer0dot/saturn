@@ -1,0 +1,10 @@
+#[path = "../common/mod.rs"]
+mod common;
+
+mod agent_cap;
+mod agent_naming;
+mod clear_all;
+mod ephemeral_questions;
+mod ephemeral_spawn;
+mod lifecycle;
+mod stop_agent;

@@ -1,0 +1,172 @@
+use std::collections::HashMap;
+
+use crate::models::Camera;
+
+/// Pointer tracking split out from `UiState` so that 60Hz mousemove writes
+/// during drag/pan don't invalidate subscribers of the larger UI signal
+/// (AgentPanel, HistoryView, etc.). Read by canvas (delta math) and graph
+/// layer (ghost-preview + connection-drag position). Writes happen in the
+/// Canvas mouse handlers.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PointerState {
+    pub last_mouse_x: f64,
+    pub last_mouse_y: f64,
+}
+
+/// Per-agent persistent UI state for the docked agent panel. Carries the
+/// active tab and a transient "just saved" marker used to flash the config
+/// Save button on a local draft's first save — the marker survives the
+/// local-N → UUID card migration that unmounts and re-seeds ConfigView, so
+/// the reused panel can still show "Saved!" once.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CardState {
+    pub tab: Option<String>,
+    /// Set true when `perform_save` re-keys a local draft to its server UUID,
+    /// keyed by the new UUID. The re-seeded ConfigView consumes it once to
+    /// show "Saved!", then clears it so re-opening the agent later doesn't
+    /// re-flash. `bool` (not a timestamp) because the auto-clear timer owns
+    /// the revert, not a wall-clock comparison.
+    pub just_saved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiState {
+    pub selected_node: Option<String>,
+    pub cards: HashMap<String, CardState>,
+    pub camera: Camera,
+    pub dev_panel_open: bool,
+    pub dragging_node: Option<String>,
+    pub pinned_node: Option<String>,
+    pub panning: bool,
+    pub mouse_down_x: f64,
+    pub mouse_down_y: f64,
+
+    // Sidebar + node creation
+    pub sidebar_open: bool,
+    pub creating_node: Option<&'static str>,
+    pub next_node_number: u32,
+
+    // Files panel
+    pub files_panel_open: bool,
+
+    // Questions inbox panel
+    pub questions_panel_open: bool,
+
+    // Ctrl+E agent launcher
+    pub agent_launcher_open: bool,
+
+    // Right sidebar panel
+    pub agent_panel_open: bool,
+    pub agent_panel_width: Option<f64>,
+    /// Agent id whose card-header name editor should open in edit mode +
+    /// focus on the next render. Set when a draft is placed (canvas drop) so
+    /// it lands on Chat with the cursor in the name; `CardHeader` consumes it
+    /// once and clears it. User-placed agents only — SSE spawns don't focus.
+    pub focus_name_edit: Option<String>,
+    /// Agent id whose chat composer should grab focus on the next render. Set
+    /// when a draft is named + saved (header editor → Enter) so the just-enabled
+    /// composer is focused and the user can type immediately; `MessageInput`
+    /// consumes it once and clears it.
+    pub focus_composer: Option<String>,
+    /// Zoom factor applied to the right agent panel (chat/config/inbox).
+    /// 1.0 = default, 0.7..=1.6 is the dev-panel slider range.
+    pub agent_panel_font_scale: f64,
+    /// Set by the Files panel (or other sources) to request a scroll-to-entry in
+    /// the specified agent's history view. (agent_id, created_at).
+    /// Cleared by HistoryView after it scrolls.
+    pub scroll_target: Option<(String, f64)>,
+
+    /// Position snapshot captured at the start of a local drag. Used after
+    /// drag-end to diff every node's current position against this snapshot
+    /// and broadcast `PositionUpdate` for tethered neighbors the force sim
+    /// pushed while the user was dragging. `None` outside of an active drag.
+    pub drag_snapshot: Option<HashMap<String, (f64, f64)>>,
+    /// True between drag-end and the first sim-settle (or the 3s safety
+    /// timeout) — whichever fires first runs the diff-and-broadcast.
+    pub pending_settle_broadcast: bool,
+    /// Generation counter for in-flight camera animations. `Some(id)` while a
+    /// `helpers::camera_anim::animate_camera_to` task is running; the task
+    /// re-reads this each rAF and bails if the value no longer matches its
+    /// own id. Any direct camera write must clear this to `None` to cancel
+    /// the animation cleanly (otherwise the next animation tick would
+    /// overwrite the new value).
+    pub camera_anim_id: Option<u64>,
+
+    /// Master toggle for the per-character typewriter rendering of the LLM
+    /// streaming preview bubble. When false, falls back to snap-on-chunk.
+    pub typewriter_enabled: bool,
+    /// Target chars-per-second for the typewriter loop while the stream is
+    /// still live (i.e. `agent.stream_chunk` events are arriving).
+    pub typewriter_rate_cps: f64,
+    /// Multiplier applied to `typewriter_rate_cps` after `agent.stream_end`
+    /// fires but the visible cursor hasn't caught up to the target yet.
+    /// Drains the backlog quickly so the bubble settles before the
+    /// finalized history entry arrives.
+    pub typewriter_drain_multiplier: f64,
+
+    /// Toolbar gear icon + the spawn-gate (CreateButton with no provider keys
+    /// set) both flip this. Lifted out of Toolbar's local `use_signal` so
+    /// CreateButton can open the modal without a separate provider-router.
+    pub settings_modal_open: bool,
+
+    /// Parallax tracker for the viewport-anchored chart backdrop (ring band +
+    /// starfield). Mirrors `camera.{x,y}` for pan operations but is **not
+    /// updated by zoom-around-cursor** — so the rings/stars don't shift when
+    /// the user zooms. Programmatic camera moves (fit-to-viewport, agent
+    /// launcher, animate_camera_to) sync this to the new camera position so
+    /// "pan to L" and "snap to L via F" give the same parallax offset.
+    /// Default matches initial camera so the backdrop is in position before
+    /// auto-fit fires.
+    pub parallax_pan: (f64, f64),
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            selected_node: None,
+            cards: HashMap::new(),
+            // Start with camera centered so (0,0) world is in the middle of a typical viewport
+            camera: Camera {
+                x: 500.0,
+                y: 350.0,
+                zoom: 1.0,
+            },
+            dev_panel_open: false,
+            dragging_node: None,
+            pinned_node: None,
+            panning: false,
+            mouse_down_x: 0.0,
+            mouse_down_y: 0.0,
+            sidebar_open: true,
+            creating_node: None,
+            next_node_number: 1,
+            files_panel_open: false,
+            questions_panel_open: false,
+            agent_launcher_open: false,
+            agent_panel_open: true,
+            agent_panel_width: None,
+            focus_name_edit: None,
+            focus_composer: None,
+            agent_panel_font_scale: 1.0,
+            scroll_target: None,
+            drag_snapshot: None,
+            pending_settle_broadcast: false,
+            camera_anim_id: None,
+            typewriter_enabled: true,
+            typewriter_rate_cps: 90.0,
+            typewriter_drain_multiplier: 3.0,
+            settings_modal_open: false,
+            parallax_pan: (500.0, 350.0),
+        }
+    }
+}
+
+impl UiState {
+    pub fn card_mut(&mut self, id: &str) -> &mut CardState {
+        self.cards.entry(id.to_string()).or_default()
+    }
+
+    pub fn card_tab(&self, id: &str) -> Option<String> {
+        self.cards.get(id).and_then(|c| c.tab.clone())
+    }
+}

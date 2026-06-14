@@ -22,6 +22,32 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
+/// `kill -0 <pid>` exits 0 while the process exists (signalable), nonzero once
+/// it's gone. Portable liveness probe without a `libc` dev-dependency.
+pub fn pid_alive(pid: i32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Standard create-payload for an `http` integration used by the integrations
+/// REST suites.
+pub fn http_create_body(name: &str, url: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "http",
+        "name": name,
+        "url": url,
+        "method": "POST",
+        "headers": {},
+        "body_schema": { "type": "object" },
+        "auth_kind": "none",
+        "tool_name": "post_thing",
+        "tool_description": "Post a thing"
+    })
+}
+
 /// Fake session secret used by test helpers. 64 chars; content is irrelevant
 /// since tests build their own keyed AppState anyway.
 const TEST_SESSION_SECRET: &str =

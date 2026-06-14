@@ -1,0 +1,485 @@
+use super::{
+    db_error, enforce_enabled, enforce_size_cap, skills_root, storage_error, SkillSummary,
+};
+use crate::api::{error_response, AppState};
+use crate::db;
+use crate::events::{self, SystemEvent};
+use crate::skills::{self, models::SaturnSidecar};
+use axum::extract::{Multipart, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::Engine;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub(super) struct CreateSkillRequest {
+    name: String,
+    description: String,
+    body: String,
+    #[serde(default)]
+    when_to_use: Option<String>,
+    #[serde(default)]
+    argument_hint: Option<String>,
+    #[serde(default)]
+    allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    disable_model_invocation: Option<bool>,
+    #[serde(default)]
+    user_invocable: Option<bool>,
+    /// Optional supporting files (path + base64 content). Per-file size +
+    /// extension validated against `config.skills`.
+    #[serde(default)]
+    files: Vec<CreateSkillFile>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateSkillFile {
+    path: String,
+    /// Base64-encoded content. Avoids JSON-escaping issues for binary or
+    /// markdown-with-frontmatter supporting files.
+    content_base64: String,
+}
+
+pub(super) async fn create_skill(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSkillRequest>,
+) -> Response {
+    if let Some(r) = enforce_enabled(&state) {
+        return r;
+    }
+    // Validate name and frontmatter shape up front so we never touch disk
+    // with bad input.
+    if let Err(e) = skills::validate::validate_skill_name(&req.name) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_name", &e.to_string());
+    }
+
+    let mut fm = skills::models::Frontmatter {
+        name: Some(req.name.clone()),
+        description: Some(req.description.clone()),
+        when_to_use: req.when_to_use.clone(),
+        argument_hint: req.argument_hint.clone(),
+        model: req.model.clone(),
+        effort: req.effort.clone(),
+        disable_model_invocation: req.disable_model_invocation,
+        user_invocable: req.user_invocable,
+        ..Default::default()
+    };
+    if let Some(tools) = req.allowed_tools.as_ref() {
+        if !tools.is_empty() {
+            fm.allowed_tools = Some(serde_norway::Value::Sequence(
+                tools
+                    .iter()
+                    .map(|t| serde_norway::Value::String(t.clone()))
+                    .collect(),
+            ));
+        }
+    }
+    if let Err(e) = skills::validate::validate_frontmatter(&fm, Some(&req.name)) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_frontmatter",
+            &e.to_string(),
+        );
+    }
+
+    let root = skills_root(&state);
+    if let Err(e) = skills::storage::ensure_root(&root) {
+        return storage_error(e);
+    }
+
+    // Refuse pre-existing name (use PUT for update).
+    if db::get_skill(&state.pool, &req.name)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "skill_exists",
+            "Skill with this name already exists; use PUT /skills/{name} to update",
+        );
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let sidecar = SaturnSidecar {
+        created_by_agent_id: None, // REST creators are operators, not agents
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(e) = skills::storage::write_skill(&root, &req.name, &fm, &req.body, &sidecar, false)
+    {
+        return storage_error(e);
+    }
+
+    // Write supporting files (each validated for extension + path safety).
+    for f in &req.files {
+        if let Err(e) = skills::validate::validate_file_path(&f.path) {
+            let _ = skills::storage::soft_delete_skill(&root, &req.name);
+            return error_response(StatusCode::BAD_REQUEST, "invalid_file_path", &e.to_string());
+        }
+        if let Err(e) = skills::validate::validate_file_extension(
+            &f.path,
+            &state.config.skills.allowed_file_extensions,
+        ) {
+            let _ = skills::storage::soft_delete_skill(&root, &req.name);
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "file_extension_denied",
+                &e.to_string(),
+            );
+        }
+        let content = match base64::engine::general_purpose::STANDARD.decode(&f.content_base64) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = skills::storage::soft_delete_skill(&root, &req.name);
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_base64",
+                    &format!("file {}: {}", f.path, e),
+                );
+            }
+        };
+        if let Err(e) = skills::storage::write_supporting_file(&root, &req.name, &f.path, &content)
+        {
+            let _ = skills::storage::soft_delete_skill(&root, &req.name);
+            return storage_error(e);
+        }
+    }
+
+    // Size cap.
+    if let Err(resp) = enforce_size_cap(&state, &req.name).await {
+        let _ = skills::storage::soft_delete_skill(&root, &req.name);
+        return resp;
+    }
+
+    let skill_row = skills::index::skill_row_from_parts(&req.name, &fm, &sidecar, &req.name, now);
+    if let Err(e) = db::upsert_skill(&state.pool, &skill_row).await {
+        let _ = skills::storage::soft_delete_skill(&root, &req.name);
+        return db_error(e);
+    }
+
+    events::emit(
+        &state.events,
+        SystemEvent::SkillCreated {
+            agent_id: None,
+            skill_name: req.name.clone(),
+        },
+    );
+
+    let summary = SkillSummary::from(&skill_row);
+    (StatusCode::CREATED, Json(summary)).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdateSkillRequest {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    when_to_use: Option<Option<String>>, // double-Option: `null` clears, missing = keep
+    #[serde(default)]
+    argument_hint: Option<Option<String>>,
+    #[serde(default)]
+    allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    model: Option<Option<String>>,
+    #[serde(default)]
+    effort: Option<Option<String>>,
+    #[serde(default)]
+    disable_model_invocation: Option<bool>,
+    #[serde(default)]
+    user_invocable: Option<bool>,
+}
+
+pub(super) async fn update_skill(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateSkillRequest>,
+) -> Response {
+    if let Some(r) = enforce_enabled(&state) {
+        return r;
+    }
+    let existing_row = match db::get_skill(&state.pool, &name).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found"),
+        Err(e) => return db_error(e),
+    };
+
+    let root = skills_root(&state);
+    let raw = match skills::storage::read_skill_md(&root, &name) {
+        Ok(s) => s,
+        Err(e) => return storage_error(e),
+    };
+    let mut parsed = match skills::parser::parse_skill_md(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "parse_error",
+                &format!("Existing SKILL.md unreadable: {}", e),
+            );
+        }
+    };
+
+    if let Some(desc) = req.description {
+        parsed.frontmatter.description = Some(desc);
+    }
+    if let Some(wtu) = req.when_to_use {
+        parsed.frontmatter.when_to_use = wtu;
+    }
+    if let Some(ah) = req.argument_hint {
+        parsed.frontmatter.argument_hint = ah;
+    }
+    if let Some(model) = req.model {
+        parsed.frontmatter.model = model;
+    }
+    if let Some(effort) = req.effort {
+        parsed.frontmatter.effort = effort;
+    }
+    if let Some(dmi) = req.disable_model_invocation {
+        parsed.frontmatter.disable_model_invocation = Some(dmi);
+    }
+    if let Some(ui) = req.user_invocable {
+        parsed.frontmatter.user_invocable = Some(ui);
+    }
+    if let Some(tools) = req.allowed_tools.as_ref() {
+        parsed.frontmatter.allowed_tools = if tools.is_empty() {
+            None
+        } else {
+            Some(serde_norway::Value::Sequence(
+                tools
+                    .iter()
+                    .map(|t| serde_norway::Value::String(t.clone()))
+                    .collect(),
+            ))
+        };
+    }
+    if let Some(body) = req.body {
+        parsed.body = body;
+    }
+
+    if let Err(e) = skills::validate::validate_frontmatter(&parsed.frontmatter, Some(&name)) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_frontmatter",
+            &e.to_string(),
+        );
+    }
+
+    let mut sidecar = skills::storage::read_sidecar(&root, &name)
+        .ok()
+        .flatten()
+        .unwrap_or(SaturnSidecar {
+            created_by_agent_id: existing_row.created_by_agent_id.clone(),
+            created_at: existing_row.created_at,
+            updated_at: existing_row.updated_at,
+        });
+    sidecar.updated_at = chrono::Utc::now().timestamp();
+
+    if let Err(e) = skills::storage::write_skill(
+        &root,
+        &name,
+        &parsed.frontmatter,
+        &parsed.body,
+        &sidecar,
+        true,
+    ) {
+        return storage_error(e);
+    }
+
+    if let Err(resp) = enforce_size_cap(&state, &name).await {
+        return resp;
+    }
+
+    let updated = skills::index::skill_row_from_parts(
+        &name,
+        &parsed.frontmatter,
+        &sidecar,
+        &name,
+        sidecar.updated_at,
+    );
+    if let Err(e) = db::upsert_skill(&state.pool, &updated).await {
+        return db_error(e);
+    }
+
+    events::emit(
+        &state.events,
+        SystemEvent::SkillUpdated {
+            agent_id: None,
+            skill_name: name.clone(),
+        },
+    );
+
+    (StatusCode::OK, Json(SkillSummary::from(&updated))).into_response()
+}
+
+pub(super) async fn delete_skill(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Some(r) = enforce_enabled(&state) {
+        return r;
+    }
+    if db::get_skill(&state.pool, &name)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found");
+    }
+    let root = skills_root(&state);
+    // Soft-delete moves to _archived/ — directory must move BEFORE the
+    // DB row drops so the "if it's in the DB, it exists on disk" invariant
+    // holds throughout.
+    let archived = match skills::storage::soft_delete_skill(&root, &name) {
+        Ok(p) => p,
+        Err(e) => return storage_error(e),
+    };
+    if let Err(e) = db::delete_skill(&state.pool, &name).await {
+        // DB drop failed; best-effort restore from _archived/ would leave us
+        // in an awkward partial state. Log and surface — operator can
+        // manually move the dir back if needed.
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "delete_index_failed",
+            &format!(
+                "Filesystem moved to {} but DB delete failed: {}",
+                archived.display(),
+                e
+            ),
+        );
+    }
+    events::emit(
+        &state.events,
+        SystemEvent::SkillDeleted {
+            agent_id: None,
+            skill_name: name,
+        },
+    );
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(super) async fn add_supporting_file(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    mut multipart: Multipart,
+) -> Response {
+    if let Some(r) = enforce_enabled(&state) {
+        return r;
+    }
+    if db::get_skill(&state.pool, &name)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found");
+    }
+    let mut rel_path: Option<String> = None;
+    let mut content: Option<Vec<u8>> = None;
+
+    while let Some(field) = match multipart.next_field().await {
+        Ok(f) => f,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "multipart_error",
+                &format!("Failed to parse multipart: {}", e),
+            );
+        }
+    } {
+        let fname = field.name().unwrap_or("").to_string();
+        match fname.as_str() {
+            "path" => {
+                if let Ok(t) = field.text().await {
+                    rel_path = Some(t);
+                }
+            }
+            "content" => {
+                let filename = field.file_name().map(|s| s.to_string());
+                if rel_path.is_none() {
+                    if let Some(f) = filename {
+                        rel_path = Some(f);
+                    }
+                }
+                if let Ok(b) = field.bytes().await {
+                    content = Some(b.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let rel_path = match rel_path {
+        Some(p) => p,
+        None => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing_path",
+                "Multipart requires either a `path` field or a `content` field with a filename",
+            );
+        }
+    };
+    let content = match content {
+        Some(c) => c,
+        None => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "missing_content",
+                "Multipart requires a `content` field",
+            );
+        }
+    };
+
+    if let Err(e) = skills::validate::validate_file_path(&rel_path) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_file_path", &e.to_string());
+    }
+    if let Err(e) = skills::validate::validate_file_extension(
+        &rel_path,
+        &state.config.skills.allowed_file_extensions,
+    ) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "file_extension_denied",
+            &e.to_string(),
+        );
+    }
+
+    let root = skills_root(&state);
+    if let Err(e) = skills::storage::write_supporting_file(&root, &name, &rel_path, &content) {
+        return storage_error(e);
+    }
+
+    if let Err(resp) = enforce_size_cap(&state, &name).await {
+        let _ = skills::storage::delete_supporting_file(&root, &name, &rel_path);
+        return resp;
+    }
+
+    StatusCode::CREATED.into_response()
+}
+
+pub(super) async fn delete_supporting_file(
+    State(state): State<AppState>,
+    Path((name, file_path)): Path<(String, String)>,
+) -> Response {
+    if let Some(r) = enforce_enabled(&state) {
+        return r;
+    }
+    if let Err(e) = skills::validate::validate_file_path(&file_path) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_file_path", &e.to_string());
+    }
+    let root = skills_root(&state);
+    match skills::storage::delete_supporting_file(&root, &name, &file_path) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => storage_error(e),
+    }
+}
