@@ -34,6 +34,9 @@ saturn/docs/
 saturn/.claude/
 saturn/temp/
 
+# Self-host tooling — drives the image from outside, never ships inside it.
+selfhost/
+
 # Docs + spec material — not needed at runtime.
 docs/
 TODO.md

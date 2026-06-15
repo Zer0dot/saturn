@@ -1,0 +1,39 @@
+# Prunes untagged saturn-tenant image versions from ghcr.io.
+#
+# Re-pushing :latest leaves the previous manifest untagged but still stored
+# (and still pullable by digest) — they accumulate one corpse per build. This
+# deletes only untagged versions, keeping a recent buffer so an in-flight pull
+# of a just-superseded digest doesn't 404. Tagged versions (:<sha>, :latest,
+# release aliases) are never touched, so any pinned self-host install stays
+# pullable.
+#
+# delete-only-untagged-versions is container-only; min-versions-to-keep here
+# counts untagged versions retained.
+
+name: ghcr-cleanup
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays 04:00 UTC
+  workflow_dispatch: {}
+
+jobs:
+  prune-untagged:
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Delete untagged versions
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: saturn-tenant
+          package-type: container
+          delete-only-untagged-versions: "true"
+          min-versions-to-keep: "5"
+          # saturn-tenant is a USER-scoped package, where the repo github.token
+          # generally lacks delete rights (GitHub's guidance is to use a PAT).
+          # Set a GHCR_CLEANUP_TOKEN secret (PAT with delete:packages); without
+          # it this falls back to github.token, which may work only if
+          # repo-linked deletion is enabled — otherwise the prune no-ops. Verify
+          # the first scheduled run actually deleted before trusting it.
+          token: ${{ secrets.GHCR_CLEANUP_TOKEN || github.token }}

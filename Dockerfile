@@ -122,8 +122,11 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 
 # Caddy — used only in tenant role for /api → Saturn, /ws → viz-server,
 # /* → static WASM. Pinned to 2.8.4 (Aug 2024 release, stable). Saturn-edge
-# role doesn't use it.
-RUN curl -fsSL https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_linux_amd64.tar.gz \
+# role doesn't use it. Arch comes from `dpkg --print-architecture` (amd64|arm64,
+# matching Caddy's release asset naming) rather than the buildx TARGETARCH arg,
+# so the download is arch-correct under both buildx and a plain `docker build`.
+RUN ARCH="$(dpkg --print-architecture)" \
+    && curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_linux_${ARCH}.tar.gz" \
       -o /tmp/caddy.tgz \
     && tar -xzf /tmp/caddy.tgz -C /usr/local/bin/ caddy \
     && rm /tmp/caddy.tgz \

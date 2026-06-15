@@ -1,0 +1,82 @@
+# Builds the saturn-tenant image and publishes it to ghcr.io.
+#
+# This is the self-host supply line: the self-host tooling pulls
+# ghcr.io/zer0dot/saturn-tenant:<tag> instead of requiring a local Docker
+# build from source. The Fly deploy path (scripts/build-image.sh →
+# registry.fly.io) is unchanged and unaffected — both invoke the same
+# Dockerfile, only the destination registry + tags differ.
+#
+# Manual-dispatch only: image builds are ~15-25 min (the Dockerfile's
+# RUN --mount=type=cache mounts are NOT persisted by the type=gha layer
+# cache, so every run is a cold Rust + dx build), so we publish on demand
+# rather than on every push to main.
+#
+# Caveats:
+#   - linux/amd64 only. Free arm64 runners are public-repo-only; arm64 (for
+#     the Apple Silicon self-host leg) is tracked in the binary-roadmap spec.
+#   - While the repo is private the ghcr package is private too — pulls need a
+#     token. Package visibility is flipped deliberately at release time.
+
+name: tenant-image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Extra image tag (the short SHA is always applied)"
+        required: false
+        default: ""
+
+env:
+  IMAGE: ghcr.io/zer0dot/saturn-tenant
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # SHA tag is the immutable handle a pinned self-host install pulls;
+      # :latest is the moving pointer; the optional dispatch input adds a
+      # human-friendly alias (e.g. a release name) when given.
+      - name: Compute tags
+        id: tags
+        # EXTRA_TAG goes through env, never interpolated into the script body:
+        # a ${{ }} expression spliced into run: is a shell-injection vector
+        # (a dispatcher-supplied tag could execute on the runner).
+        env:
+          EXTRA_TAG: ${{ inputs.tag }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "${IMAGE}:$(git rev-parse --short HEAD)"
+            echo "${IMAGE}:latest"
+            if [ -n "$EXTRA_TAG" ]; then
+              echo "${IMAGE}:${EXTRA_TAG}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.list }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
