@@ -545,6 +545,138 @@ pub(super) fn strip_binary_parts(msg: &ChatMessage, paths: &[String]) -> ChatMes
     }
 }
 
+/// Build the two `ChatMessage`s a binary-bearing user turn needs: the copy
+/// persisted to history (binaries → filename placeholders, never base64) and the
+/// copy sent to the model (binaries kept for adapters that accept them, else
+/// degraded to a path + extraction reference). Centralizing the split keeps the
+/// two live-binary call sites (uploaded attachments, tool-returned binaries) from
+/// drifting — a regression that degraded before stripping, or persisted the
+/// degraded copy, would corrupt history reload. `strip_labels` positionally
+/// labels the history placeholders; `source_paths` positionally gives each
+/// binary's real on-disk path for the outgoing reference (see
+/// `degrade_unsupported_binaries`).
+pub(super) fn split_binary_message(
+    parts: Vec<ContentPart>,
+    model: &str,
+    uploads_dir: &str,
+    strip_labels: &[String],
+    source_paths: &[String],
+) -> (ChatMessage, ChatMessage) {
+    let history = strip_binary_parts(
+        &ChatMessage::user(MessageContent::from_parts(parts.clone())),
+        strip_labels,
+    );
+    let outgoing = ChatMessage::user(MessageContent::from_parts(degrade_unsupported_binaries(
+        parts,
+        model,
+        uploads_dir,
+        source_paths,
+    )));
+    (history, outgoing)
+}
+
+/// Replace document-type binary parts with a bash-extraction reference for
+/// target models that can't ingest them, leaving the message intact for those
+/// that can.
+///
+/// genai's OpenAI-compatible adapters (OpenAI proper, Moonshot/Kimi, Groq, xAI,
+/// DeepSeek, Together, …) serialize a non-image, non-audio `Binary` as an OpenAI
+/// `{"type":"file"}` content block. Most of those providers reject that part type
+/// outright (`invalid part type: file`), which 400s the entire turn. Only the
+/// Anthropic and Gemini adapters inline arbitrary documents natively, so for any
+/// other target we swap document binaries for a text reference that names the
+/// file, gives its absolute on-disk path, and tells the agent to pull the text
+/// out with its shell (`pdftotext` for PDFs). The upload still lands, the turn
+/// completes, and the model can actually read the content. We deliberately do
+/// NOT point at `read_upload`: it hands the bytes back as a `Binary`, which would
+/// re-degrade to this same reference — an infinite loop on a model that can't see
+/// file parts. Images and audio always pass through: they serialize to valid
+/// `image_url` / `input_audio` blocks across adapters.
+///
+/// `source_paths` positionally gives the real on-disk path of each `Binary` part
+/// (in part order, image/audio binaries included). A caller that knows the path
+/// — e.g. the file a `read_file` tool was handed — passes it so the reference
+/// points at the actual file rather than a same-named one reconstructed under
+/// `uploads_dir`. Pass `&[]` to resolve every binary by name under `uploads_dir`
+/// (correct for uploads, whose stored names are unique).
+pub(super) fn degrade_unsupported_binaries(
+    parts: Vec<ContentPart>,
+    model: &str,
+    uploads_dir: &str,
+    source_paths: &[String],
+) -> Vec<ContentPart> {
+    use genai::adapter::AdapterKind;
+    // Unknown/custom models fall through to degradation: a reference is always
+    // safer than a hard 400 when we can't prove the target accepts file parts.
+    if matches!(
+        AdapterKind::from_model(model),
+        Ok(AdapterKind::Anthropic) | Ok(AdapterKind::Gemini)
+    ) {
+        return parts;
+    }
+    // `bin_idx` advances on every Binary part (not just degraded ones) so it
+    // stays aligned with `source_paths`, which carries one entry per binary.
+    let mut bin_idx = 0;
+    parts
+        .into_iter()
+        .map(|part| match part {
+            ContentPart::Binary(binary) => {
+                let source = source_paths.get(bin_idx).map(String::as_str);
+                bin_idx += 1;
+                if binary.is_image() || binary.is_audio() {
+                    ContentPart::Binary(binary)
+                } else {
+                    ContentPart::Text(unsupported_binary_reference(&binary, uploads_dir, source))
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// Build the text stand-in for a document binary the target can't ingest: name,
+/// content type, the file's absolute path (so a shell launched from the agent's
+/// workspace cwd can still reach it), and an extraction hint matched to the type.
+/// Prefers the caller-supplied `source_path` (the file's known location); falls
+/// back to resolving the name under `uploads_dir`, then to the bare name.
+fn unsupported_binary_reference(
+    binary: &genai::chat::Binary,
+    uploads_dir: &str,
+    source_path: Option<&str>,
+) -> String {
+    let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
+    // Resolve to an absolute path so the hint's shell command works from any cwd.
+    // A known source path (e.g. a read_file target outside uploads) wins; else
+    // the upload sits in `uploads_dir` under its stored name. Both can miss disk
+    // (already-deleted file, binary minted from bytes) — fall back to the name so
+    // the reference is still meaningful.
+    let path = source_path
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .or_else(|| std::fs::canonicalize(std::path::Path::new(uploads_dir).join(&name)).ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.clone());
+    let how = if binary.content_type.eq_ignore_ascii_case("application/pdf") {
+        format!(
+            "extract its text in bash, e.g. `pdftotext {} -`",
+            shell_single_quote(&path)
+        )
+    } else {
+        "read it from that path with your shell tools".to_string()
+    };
+    format!(
+        "[File: {name} ({}) at {path} — {how}; this model can't read file parts directly]",
+        binary.content_type
+    )
+}
+
+/// POSIX single-quote a string for safe inclusion in a shell-command hint. A `'`
+/// in the value is emitted as `'\''` (close quote, escaped quote, reopen) so a
+/// filename containing a quote can't break — or inject into — the command the
+/// agent is told to run.
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Build a tool results message containing tool_response blocks.
 pub(super) fn build_tool_results_message(responses: Vec<ToolResponse>) -> ChatMessage {
     let parts: Vec<ContentPart> = responses
@@ -1304,5 +1436,263 @@ mod tests {
         assert!(section.contains("skill-1"));
         assert!(!section.contains("`skill-2`"));
         assert!(section.contains("and 3 more"));
+    }
+
+    fn binary_part(content_type: &str, name: &str) -> ContentPart {
+        use genai::chat::Binary;
+        ContentPart::Binary(Binary::from_base64(
+            content_type.to_string(),
+            "ZmFrZQ==",
+            Some(name.to_string()),
+        ))
+    }
+
+    fn is_binary(part: &ContentPart) -> bool {
+        matches!(part, ContentPart::Binary(_))
+    }
+
+    #[test]
+    fn openai_adapter_degrades_pdf_to_bash_extraction_reference() {
+        // Moonshot/Kimi (genai OpenAI adapter) rejects the `{"type":"file"}` part
+        // a PDF Binary serializes to — so it must become a text reference that
+        // hands the agent the absolute path + a pdftotext hint, not a file part.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("report.pdf"), b"%PDF-1.4 fake").unwrap();
+        let abs = std::fs::canonicalize(dir.path().join("report.pdf")).unwrap();
+        let parts = vec![
+            ContentPart::Text("see attached".into()),
+            binary_part("application/pdf", "report.pdf"),
+        ];
+        let out = degrade_unsupported_binaries(
+            parts,
+            "openai::kimi-k2.6",
+            &dir.path().to_string_lossy(),
+            &[],
+        );
+        assert!(matches!(&out[0], ContentPart::Text(t) if t == "see attached"));
+        let t = match &out[1] {
+            ContentPart::Text(t) => t,
+            other => panic!("expected text reference, got {other:?}"),
+        };
+        assert!(t.contains("report.pdf"), "names the file: {t}");
+        assert!(t.contains("application/pdf"), "names the type: {t}");
+        assert!(t.contains("pdftotext"), "hints PDF text extraction: {t}");
+        assert!(t.contains("can't read file parts"), "explains why: {t}");
+        // Absolute path so a shell launched from the workspace cwd can reach it.
+        assert!(
+            t.contains(&*abs.to_string_lossy()),
+            "carries the absolute path {}: {t}",
+            abs.display()
+        );
+        assert!(
+            !t.contains("read_upload"),
+            "must not loop via read_upload: {t}"
+        );
+    }
+
+    #[test]
+    fn openai_adapter_uses_generic_hint_for_non_pdf_binary() {
+        // Non-PDF documents can't use pdftotext; the hint stays generic.
+        let parts = vec![binary_part("application/octet-stream", "data.bin")];
+        let out = degrade_unsupported_binaries(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
+        let t = match &out[0] {
+            ContentPart::Text(t) => t,
+            other => panic!("expected text reference, got {other:?}"),
+        };
+        assert!(t.contains("data.bin"));
+        assert!(!t.contains("pdftotext"), "no pdftotext for non-PDF: {t}");
+        assert!(t.contains("shell tools"), "generic shell hint: {t}");
+    }
+
+    #[test]
+    fn source_paths_stay_aligned_when_an_image_precedes_a_document() {
+        // `bin_idx` must advance on EVERY binary (image included), so a passed-
+        // through image doesn't shift the document's source-path index. A
+        // regression that only advanced on degraded parts would attribute the
+        // image's path to the PDF. Both candidate files exist on disk so the
+        // wrong one would canonicalize and surface — making this a real trap.
+        let imgdir = tempfile::tempdir().unwrap();
+        std::fs::write(imgdir.path().join("shot.png"), b"PNG").unwrap();
+        let img_abs = std::fs::canonicalize(imgdir.path().join("shot.png")).unwrap();
+        let pdfdir = tempfile::tempdir().unwrap();
+        std::fs::write(pdfdir.path().join("doc.pdf"), b"%PDF").unwrap();
+        let pdf_abs = std::fs::canonicalize(pdfdir.path().join("doc.pdf")).unwrap();
+
+        let parts = vec![
+            binary_part("image/png", "shot.png"),
+            binary_part("application/pdf", "doc.pdf"),
+        ];
+        // source_paths is 1:1 with binary parts: [image, pdf].
+        let out = degrade_unsupported_binaries(
+            parts,
+            "openai::kimi-k2.6",
+            "",
+            &[
+                img_abs.to_string_lossy().into_owned(),
+                pdf_abs.to_string_lossy().into_owned(),
+            ],
+        );
+        assert!(is_binary(&out[0]), "image passes through");
+        let t = match &out[1] {
+            ContentPart::Text(t) => t,
+            other => panic!("expected degraded pdf, got {other:?}"),
+        };
+        assert!(
+            t.contains(&*pdf_abs.to_string_lossy()),
+            "pdf reference uses its own source path: {t}"
+        );
+        assert!(
+            !t.contains(&*img_abs.to_string_lossy()),
+            "pdf must not borrow the image's source slot: {t}"
+        );
+    }
+
+    #[test]
+    fn pdf_extraction_hint_shell_quotes_paths_with_a_single_quote() {
+        // A filename containing `'` (legal on Linux) must not break the hint's
+        // `pdftotext '<path>'` command — POSIX-escape it as `'\''`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("it's.pdf"), b"%PDF-1.4 fake").unwrap();
+        let parts = vec![binary_part("application/pdf", "it's.pdf")];
+        let out = degrade_unsupported_binaries(
+            parts,
+            "openai::kimi-k2.6",
+            &dir.path().to_string_lossy(),
+            &[],
+        );
+        let t = match &out[0] {
+            ContentPart::Text(t) => t,
+            other => panic!("expected text reference, got {other:?}"),
+        };
+        // The escaped quote sequence is present; no bare `'s.pdf'` that would
+        // close the shell quote early.
+        assert!(t.contains(r"'\''"), "single quote POSIX-escaped: {t}");
+    }
+
+    #[test]
+    fn source_path_is_preferred_over_uploads_dir_reconstruction() {
+        // A tool-returned binary whose real file lives outside uploads must
+        // reference THAT file, not a same-named one reconstructed under uploads.
+        let real = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("report.pdf"), b"%PDF real").unwrap();
+        let real_abs = std::fs::canonicalize(real.path().join("report.pdf")).unwrap();
+        // A decoy with the same basename sits in uploads_dir — must NOT win.
+        let uploads = tempfile::tempdir().unwrap();
+        std::fs::write(uploads.path().join("report.pdf"), b"%PDF decoy").unwrap();
+        let decoy_abs = std::fs::canonicalize(uploads.path().join("report.pdf")).unwrap();
+
+        let parts = vec![binary_part("application/pdf", "report.pdf")];
+        let out = degrade_unsupported_binaries(
+            parts,
+            "openai::kimi-k2.6",
+            &uploads.path().to_string_lossy(),
+            &[real_abs.to_string_lossy().into_owned()],
+        );
+        let t = match &out[0] {
+            ContentPart::Text(t) => t,
+            other => panic!("expected text reference, got {other:?}"),
+        };
+        assert!(
+            t.contains(&*real_abs.to_string_lossy()),
+            "uses source path: {t}"
+        );
+        assert!(
+            !t.contains(&*decoy_abs.to_string_lossy()),
+            "must not use the same-named uploads decoy: {t}"
+        );
+    }
+
+    #[test]
+    fn split_binary_message_persists_placeholder_but_degrades_outgoing() {
+        // The invariant both call sites depend on: history stores a base64-free
+        // placeholder while the outgoing copy degrades to an extraction reference.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("report.pdf"), b"%PDF-1.4 fake").unwrap();
+        let parts = vec![binary_part("application/pdf", "report.pdf")];
+        let (history, outgoing) = split_binary_message(
+            parts,
+            "openai::kimi-k2.6",
+            &dir.path().to_string_lossy(),
+            &["report.pdf".to_string()],
+            &[],
+        );
+        // History: a placeholder, no binary, no extraction hint (just the label).
+        let h = match history.content.parts().first() {
+            Some(ContentPart::Text(t)) => t.clone(),
+            other => panic!("history should be a text placeholder, got {other:?}"),
+        };
+        assert!(h.contains("[File: report.pdf"), "history label: {h}");
+        assert!(
+            !h.contains("pdftotext"),
+            "history is not the extraction hint: {h}"
+        );
+        // Outgoing: degraded to the extraction reference, also no binary.
+        let o = match outgoing.content.parts().first() {
+            Some(ContentPart::Text(t)) => t.clone(),
+            other => panic!("outgoing should be degraded text, got {other:?}"),
+        };
+        assert!(
+            o.contains("pdftotext"),
+            "outgoing is the extraction hint: {o}"
+        );
+        assert!(
+            !history.content.parts().iter().any(is_binary)
+                && !outgoing.content.parts().iter().any(is_binary),
+            "neither copy may carry the raw binary"
+        );
+    }
+
+    #[test]
+    fn split_binary_message_keeps_binary_outgoing_for_anthropic() {
+        // Anthropic ingests documents natively — the outgoing copy keeps the
+        // binary, while history still stores the stripped placeholder.
+        let parts = vec![binary_part("application/pdf", "report.pdf")];
+        let (history, outgoing) = split_binary_message(
+            parts,
+            "claude-opus-4-8",
+            "",
+            &["report.pdf".to_string()],
+            &[],
+        );
+        assert!(
+            !history.content.parts().iter().any(is_binary),
+            "history is always stripped"
+        );
+        assert!(
+            outgoing.content.parts().iter().any(is_binary),
+            "Anthropic outgoing keeps the binary"
+        );
+    }
+
+    #[test]
+    fn openai_adapter_keeps_image_and_audio_binaries() {
+        // Images/audio serialize to valid image_url / input_audio blocks even
+        // on the OpenAI-compatible family, so they must pass through untouched.
+        let parts = vec![
+            binary_part("image/png", "shot.png"),
+            binary_part("audio/mpeg", "clip.mp3"),
+        ];
+        let out = degrade_unsupported_binaries(parts, "openai::kimi-k2.6", "", &[]);
+        assert!(is_binary(&out[0]));
+        assert!(is_binary(&out[1]));
+    }
+
+    #[test]
+    fn anthropic_and_gemini_pass_document_binaries_through() {
+        // Both inline arbitrary documents natively — a PDF must survive.
+        for model in ["claude-opus-4-8", "gemini-2.5-pro"] {
+            let parts = vec![binary_part("application/pdf", "report.pdf")];
+            let out = degrade_unsupported_binaries(parts, model, "", &[]);
+            assert!(is_binary(&out[0]), "expected binary preserved for {model}");
+        }
+    }
+
+    #[test]
+    fn unknown_model_degrades_document_binary() {
+        // When the adapter can't be determined, a reference is safer than a
+        // hard 400 from an unknown provider.
+        let parts = vec![binary_part("application/pdf", "report.pdf")];
+        let out = degrade_unsupported_binaries(parts, "::totally-unknown-model", "", &[]);
+        assert!(matches!(&out[0], ContentPart::Text(_)));
     }
 }

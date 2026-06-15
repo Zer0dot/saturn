@@ -3,16 +3,14 @@ use crate::db::{self, Agent, GithubConnection, Integration};
 use crate::events::{self, SystemEvent};
 use crate::tools::{self, ToolContext, ToolResult};
 use futures::StreamExt;
-use genai::chat::{
-    ChatMessage, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, ToolResponse,
-};
+use genai::chat::{ChatMessage, ChatRequest, ChatStreamEvent, ContentPart, ToolResponse};
 use std::collections::HashMap;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::message_builder::{
     build_assistant_message_with_tools_and_reasoning, build_tool_results_message,
-    strip_binary_parts,
+    split_binary_message,
 };
 use super::utilities::{
     cap_tool_response, check_send_message_dup_cap, interrupted_tool_result_payload,
@@ -553,7 +551,10 @@ impl ExecutorContext {
             };
             let mut tool_responses = Vec::new();
             let mut pending_binary_parts: Vec<ContentPart> = Vec::new();
+            // Parallel to `pending_binary_parts`: per-binary basename (history
+            // placeholder label) and real source path (outgoing-reference target).
             let mut pending_binary_paths: Vec<String> = Vec::new();
+            let mut pending_binary_src_paths: Vec<String> = Vec::new();
             // Set if the tool loop is broken by an operator-stop / priority
             // interrupt. The post-loop block writes the framing message and
             // emits AgentInterrupted using this cause.
@@ -657,7 +658,11 @@ impl ExecutorContext {
                         s
                     }
                     ToolResult::SuccessWithBinary(v, parts) => {
-                        // Extract filename from tool result path for history placeholders
+                        // `path` is the tool's real target (read_file's absolute
+                        // path, or read_upload's bare filename); `filename` is its
+                        // basename for the history placeholder. The reference points
+                        // at `path` so it names the actual file, not a same-named one
+                        // reconstructed under uploads_dir.
                         let path = v
                             .get("path")
                             .and_then(|p| p.as_str())
@@ -669,6 +674,7 @@ impl ExecutorContext {
                             .unwrap_or(path);
                         for _ in 0..parts.len() {
                             pending_binary_paths.push(filename.to_string());
+                            pending_binary_src_paths.push(path.to_string());
                         }
                         pending_binary_parts.extend(parts.clone());
                         let s = v.to_string();
@@ -725,8 +731,16 @@ impl ExecutorContext {
             // messages, so we fake a user message. We persist it to DB (for history reload) but
             // do NOT emit an SSE event — the visualizer doesn't need to see this internal plumbing.
             let binary_msg = if !pending_binary_parts.is_empty() {
-                let msg = ChatMessage::user(MessageContent::from_parts(pending_binary_parts));
-                let msg_stripped = strip_binary_parts(&msg, &pending_binary_paths);
+                // History keeps the stripped placeholder copy; the outgoing copy
+                // degrades document binaries the target can't ingest (e.g. a PDF a
+                // tool returned, on Kimi/Moonshot) to a bash-extraction reference.
+                let (msg_stripped, outgoing) = split_binary_message(
+                    pending_binary_parts,
+                    self.model.as_str(),
+                    &self.uploads_dir,
+                    &pending_binary_paths,
+                    &pending_binary_src_paths,
+                );
                 db::append_history_message(
                     &self.pool,
                     &agent.id,
@@ -735,7 +749,7 @@ impl ExecutorContext {
                     Some("self"),
                 )
                 .await?;
-                Some(msg)
+                Some(outgoing)
             } else {
                 None
             };

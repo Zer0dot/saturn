@@ -1,8 +1,8 @@
 use crate::db::{self, Agent, GithubConnection, Message};
-use genai::chat::{ChatMessage, ContentPart, MessageContent};
+use genai::chat::{ChatMessage, ContentPart};
 use tracing::warn;
 
-use super::message_builder::{self, build_system_prompt, strip_binary_parts};
+use super::message_builder::{self, build_system_prompt, split_binary_message};
 use super::utilities::{repair_orphaned_tool_calls, sanitize_tool_call_ids_for_provider};
 use super::{ExecutorContext, ExecutorError};
 
@@ -114,7 +114,6 @@ impl ExecutorContext {
                 "Re-processing message (user message already in history from previous attempt)"
             );
         } else {
-            let user_msg = ChatMessage::user(MessageContent::from_parts(user_parts));
             let filenames: Vec<String> = message
                 .attachments
                 .as_deref()
@@ -128,7 +127,18 @@ impl ExecutorContext {
                         .to_string()
                 })
                 .collect();
-            let user_msg_stripped = strip_binary_parts(&user_msg, &filenames);
+            // History persists a filename-labelled placeholder copy (no base64 in
+            // the DB / over SSE); the outgoing message keeps real binaries only for
+            // adapters that can ingest them, else degrades non-image attachments to
+            // a bash-extraction reference so a document part doesn't 400 the turn.
+            // Uploads resolve by name under uploads_dir (no source_paths needed).
+            let (user_msg_stripped, outgoing) = split_binary_message(
+                user_parts,
+                self.model.as_str(),
+                &self.uploads_dir,
+                &filenames,
+                &[],
+            );
             self.history_append_and_emit(
                 &agent.id,
                 &user_msg_stripped,
@@ -136,7 +146,7 @@ impl ExecutorContext {
                 from_label,
             )
             .await?;
-            messages.push(user_msg);
+            messages.push(outgoing);
         }
 
         Ok(messages)
