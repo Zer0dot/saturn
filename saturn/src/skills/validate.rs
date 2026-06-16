@@ -1,6 +1,5 @@
 //! Validation for skill names, frontmatter, and file paths. Mirrors the
-//! constraints in Anthropic's `quick_validate.py` (described in
-//! `(private notes)`):
+//! constraints in Anthropic's `quick_validate.py`:
 //!
 //! - Skill name: lowercase kebab-case, ≤ 64 chars.
 //! - Description: required, ≤ 1024 chars, no angle brackets (Anthropic

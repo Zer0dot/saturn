@@ -11,8 +11,7 @@ use crate::components::shell::spotlight::{ActionStyle, Anchor, Backdrop, Corner,
 /// System prompt set on the tutorial orchestrator at spawn (`POST /agents`).
 /// Validated live 2026-05-30 — produces a real bounded peer-debate (agents
 /// `send_message` each other, callback their verdicts) with no terminate junk.
-/// Rides on existing Saturn primitives; no runtime change needed. Full rationale
-/// + design-tension note: `visualizer-claude/specs/onboarding-tutorial.md`.
+/// Rides on existing Saturn primitives; no runtime change needed.
 pub const ORCHESTRATOR_SYSTEM_PROMPT: &str = r#"You convene short debates between AI agents and report the result.
 When asked to gather perspectives or have figures/roles debate a question:
 

@@ -10,8 +10,6 @@
 //! keep them aligned with their query-only contract. `spawn_agent` and
 //! recursive `ask_agent` are allowed but anything they spawn is forced
 //! ephemeral and cascade-terminates when this fork does.
-//!
-//! Spec: (private notes)
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, MessageSender, MessageType};

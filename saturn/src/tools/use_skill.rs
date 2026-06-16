@@ -15,8 +15,6 @@
 //! tools, so there's no tool-name collision surface. `use_skill` is on the
 //! ephemeral deny-list: a skill-execution fork can't invoke another skill
 //! (no fork-of-fork), mirroring `ask_agent`'s ephemeral-target rejection.
-//!
-//! Spec: (private notes)
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, MessageSender};

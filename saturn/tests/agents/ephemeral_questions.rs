@@ -1,5 +1,4 @@
-//! Tests for ephemeral-question forks. Spec:
-//! `(private notes)`.
+//! Tests for ephemeral-question forks.
 //!
 //! Coverage groups:
 //!   - Schema + db model: `create_ephemeral_agent` round-trips
@@ -2602,7 +2601,7 @@ async fn get_callbacks_asked_returns_only_current_users_callbacks() {
 // (message still `processed = 0`) and partial assistant/tool rows as the turn
 // runs; a fork created mid-turn must NOT inherit that half-finished turn. These
 // drive the op directly + through `get_history_messages` on a fork built with
-// the returned snapshot. Spec: `(private notes)`.
+// the returned snapshot.
 
 #[tokio::test]
 async fn pre_inflight_snapshot_excludes_in_flight_turn() {

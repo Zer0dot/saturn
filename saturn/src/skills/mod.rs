@@ -1,8 +1,8 @@
 //! Skill system — server-side storage, parsing, validation, indexing.
 //!
-//! See `(private notes)` for the design. Phase 1 ships
-//! storage + REST scaffolding without an agent surface; phase 2 adds the
-//! `use_skill` tool, phase 3 adds authoring, phase 4 adds the meta-scout.
+//! Phase 1 ships storage + REST scaffolding without an agent surface; phase 2
+//! adds the `use_skill` tool, phase 3 adds authoring, phase 4 adds the
+//! meta-scout.
 //!
 //! The on-disk format is **byte-compatible** with Anthropic's Claude Skills:
 //! `{config.skills.dir}/<name>/SKILL.md` carries YAML frontmatter + markdown

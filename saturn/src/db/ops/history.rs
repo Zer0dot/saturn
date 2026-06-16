@@ -140,8 +140,7 @@ fn trim_trailing_non_self(rows: &mut Vec<(String, Option<String>)>) {
 ///    trailing-non-self trim applied.
 /// 2. The fork's own rows.
 ///
-/// This is the "virtual history seeding" mechanism — see spec
-/// `(private notes)`.
+/// This is the "virtual history seeding" mechanism.
 pub async fn get_history_messages(
     pool: &SqlitePool,
     agent_id: &str,

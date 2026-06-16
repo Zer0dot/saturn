@@ -127,7 +127,7 @@ pub struct IntegrationTestResponse {
     pub ok: bool,
     #[serde(default)]
     pub status: Option<u16>,
-    // Wire contract with Saturn (`integrations-contract/claude-AMS reply.md`):
+    // Wire contract with Saturn:
     // Saturn returns a body preview on /test responses. Currently unused — the
     // test pill only flashes pass/fail/status — but the field stays so we
     // can surface it in the form once the integrations UI grows a details view.

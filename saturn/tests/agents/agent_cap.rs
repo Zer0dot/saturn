@@ -1,5 +1,4 @@
-//! Global persistent-agent cap. Spec: safety rail in
-//! `(private notes)`.
+//! Global persistent-agent cap — a safety rail (deferred).
 //!
 //! Coverage groups:
 //!   - DB layer: `count_persistent_agents` excludes ephemeral forks and

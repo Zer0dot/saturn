@@ -1,6 +1,6 @@
 //! Behavioral coverage for `POST /agents/{id}/stop` and `/agents/stop-all`.
 //!
-//! Locks the contract laid out in `(private notes)`:
+//! Locks the contract:
 //! - Stop fails inbound obligations with `responder_stopped`, leaves outbound
 //!   asks and awaiting-user callbacks alone.
 //! - Stop signals the interrupt channel with `InterruptCause::OperatorStop`

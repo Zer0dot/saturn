@@ -2,8 +2,7 @@
 //!
 //! Saturn REST `PUT /agents/{id}/integrations/{int_id}` only accepts
 //! `config_patch` for `kind=http` today. Schedule edits go through the
-//! agent tools (`update_schedule` / `delete_schedule`) — see
-//! `(private notes)`. The modal
+//! agent tools (`update_schedule` / `delete_schedule`). The modal
 //! shows the schedule's pre-filled fields with a hint to ask the agent
 //! for changes. Removal still works (DELETE handles both detach and
 //! hard-delete).

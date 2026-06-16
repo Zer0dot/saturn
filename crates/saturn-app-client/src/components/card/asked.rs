@@ -1,7 +1,6 @@
 //! "Asked" tab on the agent panel — surfaces every question asked of this
 //! agent in the session, from any user or agent. Path E of the
-//! ephemeral-chat-surfacing exploration; see
-//! `visualizer-claude/specs/asked-questions-tab.md`.
+//! ephemeral-chat-surfacing exploration.
 
 use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;

@@ -1,7 +1,5 @@
 //! In-memory freeze for the Level-1 SKILLS system-prompt section.
 //!
-//! Spec: (private notes).
-//!
 //! The SKILLS section is deterministic from the skill set, so rebuilding it
 //! live every turn is correct — but the instant a skill is authored it changes
 //! the system-prompt front, which (with prompt caching on) invalidates the

@@ -728,7 +728,7 @@ pub struct AgentIntegration {
 /// DB-indexed metadata for a Claude-Skills-compatible procedural skill.
 /// The body lives on disk under `{config.skills.dir}/<name>/SKILL.md`; this
 /// row carries only the searchable + system-prompt-injectable fields plus
-/// provenance. See `(private notes)`.
+/// provenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
     pub name: String,

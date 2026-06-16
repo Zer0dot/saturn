@@ -1,7 +1,6 @@
 //! Tests for name-based agent addressing + global name uniqueness.
 //!
-//! Locks the contract laid out in
-//! `(private notes)`:
+//! Locks the contract:
 //! - `agents.title` is globally unique across active non-fork agents
 //!   (partial index `idx_agents_title_active`).
 //! - Agent titles must not collide with `users.display_name` (app-level

@@ -1,6 +1,6 @@
 //! Behavioral tests for the per-agent `model` field's alias-resolver contract.
 //!
-//! Locks the spec at `(private notes)`:
+//! Locks the contract:
 //! - `POST /agents` + `PUT /agents/{id}` accept the same model-value space as
 //!   `POST /settings/tier-models` (built-in aliases, namespaced genai names,
 //!   operator `[models.*]` entries).

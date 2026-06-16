@@ -1,6 +1,6 @@
 //! Behavioral coverage for the operator-controlled dispatcher pause flag.
 //!
-//! Locks the contract laid out in `(private notes)`:
+//! Locks the contract:
 //! - `POST /dispatcher/pause` flips the shared flag + emits `DispatcherPaused` SSE with
 //!   `paused_since`. Idempotent — second call doesn't re-emit.
 //! - `POST /dispatcher/resume` clears the flag + emits `DispatcherResumed` SSE.

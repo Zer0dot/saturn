@@ -434,8 +434,7 @@ impl Default for McpConfig {
     }
 }
 
-/// Skill system configuration. See `(private notes)` for
-/// the design rationale; key constraints:
+/// Skill system configuration. Key constraints:
 /// - `dir` is the server-internal storage root for skill directories. Users
 ///   never see it; all access goes through the REST API.
 /// - `max_in_system_prompt` caps how many skills' metadata get injected at

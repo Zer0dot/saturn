@@ -1,8 +1,6 @@
 //! Skill scout — a Hermes-style ephemeral fork that reviews a parent agent's
 //! recent work and may author a skill on the parent's behalf.
 //!
-//! Spec: (private notes).
-//!
 //! Two pieces live here:
 //!   - [`ScoutTracker`] + [`note_activity`] / [`tick`] — the in-memory,
 //!     activity-gated fire counter (shared from the dispatcher into each

@@ -1,7 +1,6 @@
 //! Behavioral coverage for `POST /agents/clear-all` (canvas-wide drain).
 //!
-//! Locks the contract laid out in
-//! `(private notes)`:
+//! Locks the contract:
 //! - Pass 1: per agent, fail outgoing asks + awaiting-user callbacks.
 //! - Pass 2: per agent, drain unprocessed inbox messages (sweeps Pass 1's
 //!   cascade byproducts + pre-existing queued work via

@@ -7,8 +7,6 @@
 //! fork created with `snapshot = None` inherits ZERO history and runs only on
 //! its seeded procedure — is locked directly at the DB layer here. Pure
 //! helpers (render/effort/seed/section) are unit-tested in their modules.
-//!
-//! Spec: (private notes)
 
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use saturn::db;

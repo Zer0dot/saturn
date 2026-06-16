@@ -1,5 +1,4 @@
-//! BYOK provider-key behavioral tests. Locks the spec laid out in
-//! `(private notes)`:
+//! BYOK provider-key behavioral tests. Locks the contract:
 //!
 //! - DB round-trip via the sentinel `system` user owning rows in the
 //!   existing `credentials` table.
@@ -1023,7 +1022,7 @@ async fn pre_llm_gate_routes_openai_resp_to_openai_slot() {
 }
 
 // ---------------------------------------------------------------------------
-// Moonshot-specific BYOK routing (see (private notes))
+// Moonshot-specific BYOK routing
 //
 // Moonshot is the first BYOK provider that doesn't map 1:1 to a genai
 // `AdapterKind`. It runs through `AdapterKind::OpenAI` with a Moonshot

@@ -89,8 +89,7 @@ enabled = true
 max_persistent_agents = 50
 
 [skills]
-# Procedural skills (Claude-Skills-compatible). See
-# (private notes) for design. `enabled=false` returns 503
+# Procedural skills (Claude-Skills-compatible). `enabled=false` returns 503
 # on the REST surface and (phase 2+) drops the agent-tool surface.
 enabled = true
 dir = "data/skills"                 # server-internal storage root

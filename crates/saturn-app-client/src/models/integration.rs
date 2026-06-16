@@ -1,6 +1,5 @@
 //! Integration types — the post-pivot replacement for the canvas effect-node
-//! data model. Mirrors the Saturn Claude's locked contract per
-//! `(private notes)`, with all three
+//! data model, with all three
 //! pushbacks applied:
 //!
 //! 1. `HttpIntegrationConfig` has no `credential_handling` field — HTTP

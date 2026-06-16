@@ -1,6 +1,6 @@
 //! Auto-create user on first valid `saturn_session` cookie.
 //!
-//! Locks the contract in `(private notes)`:
+//! Locks the contract:
 //! - `require_auth` accepts a verified cookie whose id has no users row by
 //!   provisioning one on the fly (the edge OAuth flow is the trust anchor).
 //! - Returning users pass through untouched (no display_name churn).

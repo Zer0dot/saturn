@@ -1,5 +1,4 @@
-//! Tail-preserving compaction. Spec:
-//! `(private notes)`.
+//! Tail-preserving compaction.
 //!
 //! Coverage groups:
 //!   - `pick_tail_split` returns a usable split index when the history is

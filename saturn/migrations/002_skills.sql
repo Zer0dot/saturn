@@ -1,5 +1,4 @@
 -- Skill system Phase 1 — storage + REST scaffolding.
--- Spec: (private notes).
 --
 -- `skills` table is a DB *index* over the filesystem source-of-truth in
 -- `{config.skills.dir}/<name>/`. SKILL.md bodies live on disk; this table

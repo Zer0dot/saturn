@@ -1,6 +1,6 @@
 //! `GET /api/v1/models` — model discovery endpoint behavioral tests.
 //!
-//! Locks the spec at `(private notes)`:
+//! Locks the contract:
 //! - Built-ins only (floating tier aliases + pinned versions); operator
 //!   `[models.*]` invisible. Assertions are containment-based so appending a
 //!   new pinned-version row never breaks them.

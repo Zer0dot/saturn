@@ -1,7 +1,7 @@
 //! Behavioral coverage for the executor's genai-error halt path and the
 //! `POST /agents/:id/retry` endpoint.
 //!
-//! Locks the contract laid out in `(private notes)`:
+//! Locks the contract:
 //! - When the executor returns `ExecutorError::Llm(_)`, the dispatcher's
 //!   catch path transitions the agent to `Errored` with the error message
 //!   persisted in `agents.error_message`, fires `AgentStatusChanged` +

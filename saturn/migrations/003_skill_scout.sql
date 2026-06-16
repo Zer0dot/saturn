@@ -1,5 +1,4 @@
 -- Skill scout — marks an ephemeral fork as a skill scout.
--- Spec: (private notes).
 --
 -- The scout is a Hermes-style ephemeral fork that reviews its parent's recent
 -- work and may author a skill on the parent's behalf. `create_skill` is

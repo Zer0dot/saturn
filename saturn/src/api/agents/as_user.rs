@@ -11,7 +11,7 @@ use genai::chat::{ChatMessage, ChatRole, MessageContent};
 /// Fork-specific guidance injected into the fork's history at creation time.
 /// Kept in sync with `ask_agent`'s FORK_GUIDANCE — the user-asker path
 /// produces an identical fork shape so the LLM sees the same context
-/// regardless of who asked. See `(private notes)`.
+/// regardless of who asked.
 const USER_ASK_FORK_GUIDANCE: &str = "You are an ephemeral fork answering one question via callback. Answer directly from what you know. You will terminate after responding; any agents you spawn cascade-terminate with you. Only spawn or ask helpers if you genuinely can't answer alone.";
 
 #[derive(serde::Deserialize)]

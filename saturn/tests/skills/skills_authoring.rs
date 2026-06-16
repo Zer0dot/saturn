@@ -8,8 +8,6 @@
 //! round-trip, and `spawn_skill_fork` (the real shared path the tools call) —
 //! rather than by constructing the heavy context. Pure helpers (similarity,
 //! seed/note) are unit-tested in their modules.
-//!
-//! Spec: (private notes)
 
 use saturn::db::{self, AgentStatus, MessageSender, Skill};
 use saturn::skills::run::{spawn_skill_fork, SkillForkParams};

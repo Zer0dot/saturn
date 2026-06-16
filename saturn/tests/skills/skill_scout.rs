@@ -5,8 +5,6 @@
 //! the fire-counter logic are unit-tested in their modules (`tools::mod`,
 //! `skills::scout`); here we exercise the DB-level building blocks of the fork
 //! spawn through the real `spawn_scout_fork` path.
-//!
-//! Spec: (private notes).
 
 use saturn::db::{self, AgentStatus};
 use saturn::events::SystemEvent;

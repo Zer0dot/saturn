@@ -200,8 +200,7 @@ async fn agent_ask_user_purpose_round_trips_through_broadcast_channel() {
 /// carry the fork's `response` + the original `options` list so visualizers
 /// can render the answer inline alongside `UserCallbackFulfilled`. Without
 /// this, the visualizer's "asked" tab on the agent panel can only show
-/// timing, not content. Added 2026-05-21 at the request of the
-/// visualizer-side instance (`(private notes)`).
+/// timing, not content.
 #[tokio::test]
 async fn callback_fulfilled_carries_response_and_options() {
     let (app, pool, events_tx) = test_app_with_events().await;

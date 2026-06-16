@@ -4,7 +4,7 @@
 //! `DELETE /api/v1/settings/tier-models/{tier}`, and
 //! `GET/POST /api/v1/settings/models/default`.
 //!
-//! Locks the spec at `(private notes)`:
+//! Locks the contract:
 //! - Per-key partial updates persist to DB and update in-memory RwLock.
 //! - DELETE reverts to saturn.toml/compile defaults (no DELETE on /default).
 //! - Validation: typo aliases → 400 `unknown_model`; bad default-tier → 400.

@@ -1,6 +1,6 @@
 //! Skill REST surface — Phase 1 integration tests.
 //!
-//! Spec: `(private notes)`. Locks the on-disk
+//! Locks the on-disk
 //! format compatibility with Anthropic's Claude Skills + every endpoint's
 //! happy-path + key rejection cases (path traversal, file-extension allowlist,
 //! size cap, name regex, frontmatter validity).
