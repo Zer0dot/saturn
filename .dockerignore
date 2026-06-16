@@ -41,7 +41,7 @@ selfhost/
 docs/
 TODO.md
 SPEC.md
-AGENTS.md
+DIOXUS.md
 README.md
 
 # Other Fly tomls — only the Dockerfile is needed in the build context.
