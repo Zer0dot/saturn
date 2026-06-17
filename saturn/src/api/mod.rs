@@ -1,6 +1,7 @@
 mod agents;
 pub mod auth;
 mod auth_github;
+mod backup;
 mod callbacks;
 mod custom_providers;
 mod dispatcher;
@@ -258,6 +259,7 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
 /// Build the API router with all route groups.
 pub fn router(state: AppState) -> Router {
     let max_upload_bytes = state.config.uploads.max_file_size_bytes;
+    let import_max_bytes = state.config.database.import_max_bytes;
 
     // CORS with credentials: methods and headers MUST be enumerated (not Any)
     // when `allow_credentials(true)` is set — the browser spec forbids the
@@ -298,6 +300,7 @@ pub fn router(state: AppState) -> Router {
         .merge(events::routes())
         .merge(settings::routes())
         .merge(uploads::routes(max_upload_bytes))
+        .merge(backup::routes(import_max_bytes))
         .merge(skills::routes())
         .merge(files::routes())
         .merge(integrations::routes())

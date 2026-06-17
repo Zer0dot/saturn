@@ -113,6 +113,10 @@ impl Config {
             // outside the pool. Cheap to enumerate; closes a defense-in-
             // depth gap surfaced by the post-ship review.
             out.push(format!("{}-journal", db_path));
+            // Staged canvas-import file: consumed at the next boot (swapped in
+            // before the pool opens). Protect it so an agent can't plant a
+            // malicious DB that would be loaded as the canvas on restart.
+            out.push(format!("{}.import", db_path));
         }
         out.extend(self.tools.protected_paths.iter().cloned());
         out

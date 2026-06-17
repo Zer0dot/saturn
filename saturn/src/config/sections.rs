@@ -46,6 +46,23 @@ pub struct DatabaseConfig {
     /// Maximum number of connections in the pool.
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
+
+    /// Path to the visualizer (saturn-app-server) SQLite file holding node
+    /// positions. When set, canvas export/import bundles it alongside the
+    /// runtime DB so layout survives a restore; when unset, positions are
+    /// omitted and the canvas re-derives layout via auto-fit. The runtime
+    /// treats this as an opaque file (snapshot on export, stage-on-disk on
+    /// import) — it never reads the positions schema. On hosted tenants this
+    /// is the sibling `/data/state/viz.db`; local dev must set it explicitly
+    /// (the visualizer's default `viz-server.db` lives in a different cwd).
+    #[serde(default)]
+    pub viz_path: Option<String>,
+
+    /// Upper bound (bytes) on an uploaded canvas-import archive. Sized for a
+    /// full DB with history — far above the 1MB `/api/v1` ceiling, which the
+    /// import route overrides for itself.
+    #[serde(default = "default_import_max_bytes")]
+    pub import_max_bytes: usize,
 }
 
 /// Dispatcher loop configuration.
@@ -658,6 +675,10 @@ fn default_max_connections() -> u32 {
     10
 }
 
+fn default_import_max_bytes() -> usize {
+    512 * 1024 * 1024 // 512MB
+}
+
 fn default_poll_interval() -> u64 {
     500
 }
@@ -883,6 +904,8 @@ impl Default for DatabaseConfig {
             path: default_db_path(),
             busy_timeout_secs: default_busy_timeout(),
             max_connections: default_max_connections(),
+            viz_path: None,
+            import_max_bytes: default_import_max_bytes(),
         }
     }
 }

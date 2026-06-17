@@ -249,6 +249,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // Apply a staged canvas import (if any) before opening the pool — a clean
+    // boot swap is how import takes effect (no live hot-swap of an open pool).
+    if saturn::backup::apply_staged(&config.database.path)? {
+        tracing::info!("Loaded staged canvas import into the runtime database");
+    }
+
     // Create database pool
     let pool = saturn::create_pool(&config.database).await?;
     saturn::run_migrations(&pool).await?;

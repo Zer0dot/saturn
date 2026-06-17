@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use crate::components::shell::ModalBackdrop;
 
+mod backup;
 mod custom_providers;
 mod default_tier;
 mod display_name;
@@ -11,6 +12,7 @@ mod reasoning_effort;
 mod system_prompt;
 mod tier_models;
 
+use backup::BackupSection;
 use custom_providers::CustomProvidersSection;
 use default_tier::DefaultTierSection;
 use display_name::DisplayNameSection;
@@ -69,6 +71,8 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                     DisplayNameSection {}
                     div { class: "border-t border-gray-800" }
                     GithubSection {}
+                    div { class: "border-t border-gray-800" }
+                    BackupSection {}
                 }
             }
         }

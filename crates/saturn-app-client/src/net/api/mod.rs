@@ -4,6 +4,7 @@ use web_sys::RequestCredentials;
 
 mod agents;
 mod auth;
+mod backup;
 mod callbacks;
 mod dispatcher;
 mod files;
@@ -20,6 +21,7 @@ mod settings;
 // the bin-crate `unused_imports` lint that per-name re-exports would.
 pub use agents::*;
 pub use auth::*;
+pub use backup::*;
 pub use callbacks::*;
 pub use dispatcher::*;
 pub use files::*;

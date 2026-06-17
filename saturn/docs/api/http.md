@@ -986,6 +986,39 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 ---
 
+## Canvas backup
+
+Export the entire canvas as a single portable `.tar.gz`, or import one to replace all state. The archive holds a snapshot of the runtime DB plus (when configured) the visualizer's node positions.
+
+### GET /canvas/export
+
+Download a canvas backup.
+
+**Response (200):** `Content-Type: application/gzip`, `Content-Disposition: attachment; filename="saturn-canvas-<timestamp>.tar.gz"`. Body is a gzipped tar containing `saturn.db` (a `VACUUM INTO` snapshot — consistent under the live pool, no WAL sidecars) and, when `[database] viz_path` is set and the file exists, `viz.db` (node positions).
+
+**Status:** 200, 401, 500 (`export_failed`)
+
+**Behavior — secrets:** The snapshot is scrubbed of the *structural* plaintext secrets: the `github_connection` row is dropped (re-connect via the GitHub OAuth flow after import) and webhook tokens are removed from **both** the `integrations.webhook_token` column and `integrations.config` (the token-bearing `$.url` key is dropped entirely; the integration row survives — `context_prefix` etc. — but is dead until re-minted). *Encrypted* secrets (`credentials` incl. BYOK provider keys, `custom_providers`) ride along unchanged — they only decrypt on the instance whose `SATURN_CREDENTIALS__KEY` produced them, so they're inert on any other instance and restore working on the same one.
+
+**Residual risk:** the scrub cannot reach secrets a user/agent hand-authored into free-form integration config — e.g. a literal `Authorization: Bearer …` value typed directly into an HTTP- or watcher-integration `headers` map instead of using the credential system. Those are indistinguishable from non-secret config and are included in the export. Put secrets in `credentials` (encrypted at rest), not inline in headers, if the export will be shared.
+
+### POST /canvas/import
+
+Replace all canvas state with an uploaded backup, then restart.
+
+**Content-Type:** `multipart/form-data` — form field `file` (the `.tar.gz` from export). Body limit is `[database] import_max_bytes` (default 512MB), overriding the 1MB `/api/v1` ceiling.
+
+**Response (200):**
+```json
+{ "status": "restarting", "staged_positions": true }
+```
+
+**Status:** 200, 400 (`no_file`, `multipart_error`, `read_error`, `invalid_archive`, `corrupt_database`, `schema_too_new`), 401, 413 (`file_too_large`), 500 (`import_failed`)
+
+**Behavior:** Validates the archive (SQLite integrity check + a schema-version ceiling — a newer export is rejected rather than force-loaded into an older binary), stages the files beside their live counterparts as `*.import`, responds, then exits the process. The next boot swaps the staged files in *before* opening the pool (no live hot-swap of an open pool). On hosted Fly tenants the supervised exit triggers an automatic machine restart; locally, restart the runtime (and the visualizer server, for positions). Clients should show a reconnecting state and reload once the server is back.
+
+---
+
 ## Skills
 
 Procedural skills are global on the canvas (every agent can use every skill) and **format-compatible with Anthropic's Claude Skills** — a directory with a `SKILL.md` (YAML frontmatter + markdown body) plus optional supporting files. The filesystem under `config.skills.dir` is the source of truth; this surface is the index + management API for a hosted deployment with no direct filesystem access. A Saturn-only `_saturn.yaml` sidecar carries provenance without polluting the SKILL.md frontmatter, so export round-trips back to a clean Claude Skills package.

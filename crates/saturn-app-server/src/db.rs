@@ -25,6 +25,12 @@ const DEFAULT_DB_PATH: &str = "viz-server.db";
 pub fn init_db() -> Db {
     let db_path = std::env::var("VIZ_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
 
+    // Apply a staged canvas import (positions DB) before opening, mirroring the
+    // runtime's swap-at-boot. The runtime stages `{db_path}.import` during
+    // import; the supervised restart (Fly tenant) brings this process up again
+    // and we swap it in here.
+    apply_staged_import(&db_path);
+
     let conn = rusqlite::Connection::open(&db_path)
         .unwrap_or_else(|e| panic!("failed to open viz-server SQLite database at {db_path}: {e}"));
 
@@ -42,6 +48,30 @@ pub fn init_db() -> Db {
 
     tracing::info!("SQLite database ready at {db_path}");
     Arc::new(Mutex::new(conn))
+}
+
+/// Swap a staged `{db_path}.import` positions DB into place, if present.
+/// Removes the live file and any journal sidecars first so the imported file
+/// loads clean. Best-effort: a failure here is logged and the existing DB is
+/// kept rather than aborting startup.
+fn apply_staged_import(db_path: &str) {
+    let staged = format!("{db_path}.import");
+    if !std::path::Path::new(&staged).exists() {
+        return;
+    }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let p = format!("{db_path}{suffix}");
+        if std::path::Path::new(&p).exists() {
+            if let Err(e) = std::fs::remove_file(&p) {
+                tracing::error!("failed to remove {p} during positions import: {e}");
+                return;
+            }
+        }
+    }
+    match std::fs::rename(&staged, db_path) {
+        Ok(()) => tracing::info!("applied staged positions import at {db_path}"),
+        Err(e) => tracing::error!("failed to apply staged positions import: {e}"),
+    }
 }
 
 /// Fetch all positions for a canvas.

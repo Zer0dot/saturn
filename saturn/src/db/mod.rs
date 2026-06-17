@@ -23,6 +23,13 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
         .await
 }
 
+/// Highest migration id this binary knows how to apply. Canvas-import
+/// validation rejects an uploaded DB whose `schema_migrations` max exceeds
+/// this — a newer export must not be force-loaded into an older binary (we
+/// can run migrations forward on boot, never backward). Keep in lockstep with
+/// the migration list in [`run_migrations`].
+pub const LATEST_MIGRATION_ID: i64 = 8;
+
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Migrations apply once per fresh DB and are tracked by id in
     // `schema_migrations` so re-runs (or partial-fresh DBs) don't re-execute

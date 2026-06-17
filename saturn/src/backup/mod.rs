@@ -1,0 +1,750 @@
+//! Canvas export / import — back up and restore the runtime DB (plus the
+//! visualizer's node positions) as a single portable `.tar.gz`.
+//!
+//! **Export.** `VACUUM INTO` produces a clean single-file snapshot of the
+//! runtime DB — consistent under the live pool, no WAL sidecars. The two
+//! plaintext secrets are then scrubbed (the GitHub OAuth token row is dropped;
+//! webhook tokens are nulled) so the artifact is safe to move or share.
+//! Encrypted-at-rest secrets (`credentials`, `custom_providers`) ride along
+//! untouched — they only decrypt on the instance whose `SATURN_CREDENTIALS__KEY`
+//! produced them, so they're inert anywhere else and restore working on the
+//! same instance. The positions DB (owned by saturn-app-server) is snapshotted
+//! as an opaque file when its path is configured.
+//!
+//! **Import.** Extract, validate each member (SQLite integrity check + a
+//! schema-version ceiling so a newer export can't be force-loaded into an older
+//! binary), then stage the validated files next to their live counterparts as
+//! `*.import`. The caller exits the process; the next boot swaps the staged
+//! files in *before* opening the pool (see [`apply_staged`]) — there is no live
+//! hot-swap of an open SQLite pool. On hosted Fly tenants the supervisor exit
+//! triggers an automatic machine restart; locally the operator restarts.
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::SqlitePool;
+use std::path::{Path, PathBuf};
+
+/// Archive member names (top-level, no directory).
+const RUNTIME_DB_MEMBER: &str = "saturn.db";
+const VIZ_DB_MEMBER: &str = "viz.db";
+
+#[derive(Debug, thiserror::Error)]
+pub enum BackupError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("archive error: {0}")]
+    Archive(String),
+    #[error("archive is missing the required `{RUNTIME_DB_MEMBER}` member")]
+    MissingRuntimeDb,
+    #[error("uploaded database failed its integrity check")]
+    IntegrityFailed,
+    #[error("uploaded database is from a newer Saturn (schema v{found} > supported v{max})")]
+    SchemaTooNew { found: i64, max: i64 },
+    #[error("archive exceeds the maximum size ({cap} bytes)")]
+    TooLarge { cap: u64 },
+}
+
+/// Build a `.tar.gz` containing a scrubbed snapshot of the runtime DB and, when
+/// `viz_path` points at an existing file, the positions DB.
+pub async fn export_bundle(
+    pool: &SqlitePool,
+    db_path: &str,
+    viz_path: Option<&str>,
+) -> Result<Vec<u8>, BackupError> {
+    let work = TempDir::new_beside(db_path)?;
+
+    // Runtime DB: consistent single-file snapshot, then scrub the plaintext
+    // secrets in the copy (never the live DB).
+    let runtime_snapshot = work.path().join(RUNTIME_DB_MEMBER);
+    vacuum_into(pool, &runtime_snapshot).await?;
+    scrub_plaintext_secrets(&runtime_snapshot).await?;
+
+    // Positions DB: opaque snapshot if configured and present. Opened
+    // read-only so we never mutate the visualizer's journal mode or contend
+    // with its writes.
+    let mut viz_snapshot: Option<PathBuf> = None;
+    if let Some(viz) = viz_path {
+        if Path::new(viz).exists() {
+            let dest = work.path().join(VIZ_DB_MEMBER);
+            vacuum_into_readonly(viz, &dest).await?;
+            viz_snapshot = Some(dest);
+        }
+    }
+
+    let mut members: Vec<(&Path, &str)> = vec![(&runtime_snapshot, RUNTIME_DB_MEMBER)];
+    if let Some(ref v) = viz_snapshot {
+        members.push((v, VIZ_DB_MEMBER));
+    }
+    pack_tar_gz(&members)
+}
+
+/// Validate an uploaded archive and stage its members for the next boot.
+///
+/// Returns `true` if a positions DB was staged (false = runtime DB only).
+/// Errors leave nothing staged.
+pub async fn stage_import(
+    archive_bytes: &[u8],
+    db_path: &str,
+    viz_path: Option<&str>,
+    max_total_bytes: u64,
+) -> Result<bool, BackupError> {
+    let work = TempDir::new_beside(db_path)?;
+
+    let (runtime_tmp, viz_tmp) = unpack_members(archive_bytes, work.path(), max_total_bytes)?;
+    let runtime_tmp = runtime_tmp.ok_or(BackupError::MissingRuntimeDb)?;
+
+    validate_runtime_db(&runtime_tmp).await?;
+    if let Some(ref v) = viz_tmp {
+        validate_integrity(v).await?;
+    }
+
+    // Stage atomically (rename within the same directory). The `.import`
+    // sibling is what `apply_staged` consumes at boot.
+    std::fs::rename(&runtime_tmp, import_path(db_path))?;
+    let mut staged_viz = false;
+    if let (Some(v), Some(viz)) = (viz_tmp.as_ref(), viz_path) {
+        std::fs::rename(v, import_path(viz))?;
+        staged_viz = true;
+    }
+    Ok(staged_viz)
+}
+
+/// Swap a staged `{path}.import` into place, if present. Call at boot *before*
+/// opening the file. Removes the live DB and any journal sidecars first so the
+/// imported file is loaded clean. Returns `true` if a swap happened.
+pub fn apply_staged(path: &str) -> std::io::Result<bool> {
+    let staged = import_path(path);
+    if !Path::new(&staged).exists() {
+        return Ok(false);
+    }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let p = format!("{path}{suffix}");
+        if Path::new(&p).exists() {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    std::fs::rename(&staged, path)?;
+    tracing::info!(path = %path, "applied staged canvas import");
+    Ok(true)
+}
+
+fn import_path(path: &str) -> String {
+    format!("{path}.import")
+}
+
+// =============================================================================
+// Snapshot + scrub
+// =============================================================================
+
+/// `VACUUM INTO` from the live pool: a consistent snapshot (WAL included) into
+/// a fresh file with no sidecars. The destination must not already exist.
+async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> Result<(), BackupError> {
+    sqlx::query(&vacuum_into_sql(dest)).execute(pool).await?;
+    Ok(())
+}
+
+/// Snapshot a DB we don't own (the visualizer's positions file) via a
+/// short-lived read-only connection — no journal-mode mutation, no write
+/// contention with the owning process.
+async fn vacuum_into_readonly(src: &str, dest: &Path) -> Result<(), BackupError> {
+    let opts = SqliteConnectOptions::new()
+        .filename(src)
+        .read_only(true)
+        .create_if_missing(false);
+    let conn = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
+    let res = sqlx::query(&vacuum_into_sql(dest)).execute(&conn).await;
+    conn.close().await;
+    res?;
+    Ok(())
+}
+
+/// `VACUUM INTO '<dest>'`. The path is server-controlled (a temp dir), but
+/// single-quotes are doubled defensively — `VACUUM INTO` takes a string
+/// literal, not a bind parameter.
+fn vacuum_into_sql(dest: &Path) -> String {
+    let escaped = dest.to_string_lossy().replace('\'', "''");
+    format!("VACUUM INTO '{escaped}'")
+}
+
+/// Strip the structural plaintext secrets from the snapshot so the exported
+/// file is safe to move/share. Opened in rollback (`DELETE`) journal mode so
+/// writes land in the main file directly — no `-wal` sidecar to fold back
+/// before we pack the single file.
+///
+/// Covers: the GitHub OAuth token row, and webhook tokens — which live in BOTH
+/// `integrations.webhook_token` AND the URL embedded in `integrations.config`
+/// (`$.url = /webhooks/<token>`), so both must be cleared. NOTE: this cannot
+/// reach secrets a user/agent hand-authored into free-form integration config
+/// (e.g. a literal `Authorization` header value) — those aren't distinguishable
+/// from non-secret config and ride along. The encrypted `credentials` table is
+/// the only safe place for secrets; that's documented on the export endpoint.
+async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
+    let opts = SqliteConnectOptions::new()
+        .filename(snapshot)
+        .journal_mode(SqliteJournalMode::Delete)
+        .create_if_missing(false);
+    let conn = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
+    let result = async {
+        // GitHub OAuth bearer token (plaintext, singleton row): drop it so the
+        // canvas restores as "GitHub not connected" — re-OAuth is one click.
+        sqlx::query("DELETE FROM github_connection")
+            .execute(&conn)
+            .await?;
+        // Inbound webhook tokens are URL-as-capability secrets (plaintext).
+        // Null the column AND remove the same token from the config URL
+        // (`$.url`); the integration row survives (context_prefix etc.) and can
+        // be re-minted. Both writes must land or the token leaks via config.
+        sqlx::query("UPDATE integrations SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
+            .execute(&conn)
+            .await?;
+        sqlx::query(
+            "UPDATE integrations SET config = json_remove(config, '$.url') WHERE kind = 'webhook'",
+        )
+        .execute(&conn)
+        .await?;
+        Ok::<_, sqlx::Error>(())
+    }
+    .await;
+    conn.close().await;
+    result?;
+    Ok(())
+}
+
+// =============================================================================
+// Validation
+// =============================================================================
+
+/// Full validation of an uploaded runtime DB: integrity + schema-version
+/// ceiling + presence of the core `agents` table.
+async fn validate_runtime_db(path: &Path) -> Result<(), BackupError> {
+    let conn = open_readonly(path).await?;
+    let result = async {
+        integrity_check(&conn).await?;
+        // Schema-version ceiling. A missing `schema_migrations` (max NULL → 0)
+        // is fine — migrations run forward on boot.
+        let found: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM schema_migrations")
+            .fetch_one(&conn)
+            .await
+            .unwrap_or(0);
+        if found > crate::db::LATEST_MIGRATION_ID {
+            return Err(BackupError::SchemaTooNew {
+                found,
+                max: crate::db::LATEST_MIGRATION_ID,
+            });
+        }
+        // Sanity: a real runtime DB has the agents table.
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agents")
+            .fetch_one(&conn)
+            .await
+            .map_err(|_| BackupError::IntegrityFailed)?;
+        Ok(())
+    }
+    .await;
+    conn.close().await;
+    result
+}
+
+/// Integrity check only (used for the opaque positions DB).
+async fn validate_integrity(path: &Path) -> Result<(), BackupError> {
+    let conn = open_readonly(path).await?;
+    let result = integrity_check(&conn).await;
+    conn.close().await;
+    result
+}
+
+async fn open_readonly(path: &Path) -> Result<SqlitePool, BackupError> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false);
+    Ok(SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?)
+}
+
+async fn integrity_check(conn: &SqlitePool) -> Result<(), BackupError> {
+    let row: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(conn)
+        .await
+        .map_err(|_| BackupError::IntegrityFailed)?;
+    if row != "ok" {
+        return Err(BackupError::IntegrityFailed);
+    }
+    Ok(())
+}
+
+// =============================================================================
+// tar.gz pack / unpack
+// =============================================================================
+
+fn pack_tar_gz(members: &[(&Path, &str)]) -> Result<Vec<u8>, BackupError> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    let mut buf = Vec::new();
+    {
+        let encoder = GzEncoder::new(&mut buf, Compression::default());
+        let mut tarball = tar::Builder::new(encoder);
+        for (path, name) in members {
+            tarball
+                .append_path_with_name(path, name)
+                .map_err(|e| BackupError::Archive(e.to_string()))?;
+        }
+        tarball
+            .into_inner()
+            .and_then(|enc| enc.finish())
+            .map_err(|e| BackupError::Archive(e.to_string()))?;
+    }
+    Ok(buf)
+}
+
+/// Extract only the known members into `dest_dir`, enforcing a streaming
+/// decompressed-size budget. Returns `(runtime_db, viz_db)` paths. Rejects
+/// traversal and non-file entries; ignores unknown members.
+fn unpack_members(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+    max_total_bytes: u64,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), BackupError> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let decoder = GzDecoder::new(archive_bytes);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| BackupError::Archive(e.to_string()))?;
+
+    let mut runtime_db = None;
+    let mut viz_db = None;
+    let mut total: u64 = 0;
+
+    for entry in entries {
+        let mut entry = entry.map_err(|e| BackupError::Archive(e.to_string()))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|e| BackupError::Archive(e.to_string()))?
+            .into_owned();
+        // Match on the exact top-level member name; ignore anything else.
+        let name = match path.to_str() {
+            Some(RUNTIME_DB_MEMBER) => RUNTIME_DB_MEMBER,
+            Some(VIZ_DB_MEMBER) => VIZ_DB_MEMBER,
+            _ => continue,
+        };
+
+        // Streaming budget so a gzip bomb can't OOM before the cap trips.
+        let remaining = max_total_bytes.saturating_sub(total);
+        let mut buf = Vec::new();
+        entry
+            .by_ref()
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        total = total.saturating_add(buf.len() as u64);
+        if total > max_total_bytes {
+            return Err(BackupError::TooLarge {
+                cap: max_total_bytes,
+            });
+        }
+
+        let dest = dest_dir.join(name);
+        std::fs::write(&dest, &buf)?;
+        if name == RUNTIME_DB_MEMBER {
+            runtime_db = Some(dest);
+        } else {
+            viz_db = Some(dest);
+        }
+    }
+
+    Ok((runtime_db, viz_db))
+}
+
+// =============================================================================
+// Temp dir (RAII)
+// =============================================================================
+
+/// A scratch directory created beside the runtime DB (same filesystem, so
+/// the final stage rename is atomic) and removed on drop. Kept beside the DB
+/// rather than `/tmp` to stay on the data volume.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new_beside(db_path: &str) -> std::io::Result<Self> {
+        let parent = Path::new(db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = parent.join(format!(".canvas-backup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DatabaseConfig;
+
+    /// Build a populated runtime DB at `path` (migrations + a github row + a
+    /// webhook integration + an agent), returning its pool.
+    async fn seed_runtime_db(path: &str) -> SqlitePool {
+        let cfg = DatabaseConfig {
+            path: path.to_string(),
+            ..Default::default()
+        };
+        let pool = crate::create_pool(&cfg).await.unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+        crate::db::ensure_system_user(&pool).await.unwrap();
+        crate::db::save_github_connection(
+            &pool,
+            "ghp_secret_token",
+            "repo",
+            "octocat",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        // A webhook integration carrying a plaintext token in BOTH the column
+        // and the config URL (as `create_inbound_webhook` writes it).
+        sqlx::query(
+            "INSERT INTO integrations \
+             (id, kind, node_type, title, config, created_by_kind, created_by_id, webhook_token, created_at, updated_at) \
+             VALUES ('int1', 'webhook', 'webhook', 'hook', \
+             '{\"kind\":\"webhook\",\"context_prefix\":\"hook\",\"url\":\"/webhooks/whsec_plaintext\"}', \
+             'user', 'u1', 'whsec_plaintext', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn export_scrubs_plaintext_secrets_and_keeps_data() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        let pool = seed_runtime_db(db_str).await;
+
+        let bytes = export_bundle(&pool, db_str, None).await.unwrap();
+        assert!(!bytes.is_empty());
+
+        // Unpack the snapshot and open it.
+        let out = tempfile::TempDir::new().unwrap();
+        let (runtime, viz) = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+        assert!(viz.is_none(), "no viz_path configured → no viz member");
+        let snap = open_readonly(&runtime.unwrap()).await.unwrap();
+
+        // Agent survived; integrity holds.
+        integrity_check(&snap).await.unwrap();
+        let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(agents, 1);
+
+        // GitHub token row dropped; webhook token nulled.
+        let gh: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_connection")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(gh, 0, "github_connection must be scrubbed");
+        let live_tokens: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM integrations WHERE webhook_token IS NOT NULL")
+                .fetch_one(&snap)
+                .await
+                .unwrap();
+        assert_eq!(live_tokens, 0, "webhook tokens must be nulled");
+        // The token must NOT survive anywhere in config either — it's embedded
+        // in `config.url` (`/webhooks/<token>`). This is the regression for the
+        // column-only-scrub leak.
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM integrations WHERE config LIKE '%whsec_plaintext%'",
+        )
+        .fetch_one(&snap)
+        .await
+        .unwrap();
+        assert_eq!(
+            leaked, 0,
+            "webhook token must not leak via integrations.config"
+        );
+        // The integration row itself survives (re-mintable); non-secret config
+        // (context_prefix) is preserved.
+        let ints: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM integrations")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(ints, 1);
+        let prefix: Option<String> =
+            sqlx::query_scalar("SELECT json_extract(config, '$.context_prefix') FROM integrations")
+                .fetch_one(&snap)
+                .await
+                .unwrap();
+        assert_eq!(
+            prefix.as_deref(),
+            Some("hook"),
+            "non-secret config preserved"
+        );
+        snap.close().await;
+    }
+
+    #[tokio::test]
+    async fn export_includes_viz_when_configured() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        let pool = seed_runtime_db(db_str).await;
+
+        // A minimal positions DB, as saturn-app-server would create it.
+        let viz = tmp.path().join("viz.db");
+        let viz_str = viz.to_str().unwrap();
+        let viz_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&viz)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE positions (canvas_id TEXT, node_id TEXT, x REAL, y REAL, \
+             PRIMARY KEY (canvas_id, node_id))",
+        )
+        .execute(&viz_pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO positions VALUES ('default', 'n1', 1.0, 2.0)")
+            .execute(&viz_pool)
+            .await
+            .unwrap();
+        viz_pool.close().await;
+
+        let bytes = export_bundle(&pool, db_str, Some(viz_str)).await.unwrap();
+        let out = tempfile::TempDir::new().unwrap();
+        let (_runtime, viz_member) = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
+        let viz_snap = open_readonly(&viz_member.expect("viz member present"))
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM positions")
+            .fetch_one(&viz_snap)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        viz_snap.close().await;
+    }
+
+    #[tokio::test]
+    async fn export_import_round_trip_via_stage_and_apply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        let pool = seed_runtime_db(db_str).await;
+        let bytes = export_bundle(&pool, db_str, None).await.unwrap();
+        pool.close().await;
+
+        // Import into a fresh location.
+        let dest_dir = tempfile::TempDir::new().unwrap();
+        let dest = dest_dir.path().join("saturn.db");
+        let dest_str = dest.to_str().unwrap();
+        let staged_viz = stage_import(&bytes, dest_str, None, 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(!staged_viz);
+        assert!(Path::new(&import_path(dest_str)).exists());
+        assert!(!dest.exists(), "live DB not touched until apply");
+
+        // Boot swap.
+        let applied = apply_staged(dest_str).unwrap();
+        assert!(applied);
+        assert!(dest.exists());
+        assert!(!Path::new(&import_path(dest_str)).exists());
+
+        // Reopened DB has the agent.
+        let cfg = DatabaseConfig {
+            path: dest_str.to_string(),
+            ..Default::default()
+        };
+        let reopened = crate::create_pool(&cfg).await.unwrap();
+        let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+        assert_eq!(agents, 1);
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn stage_import_rejects_garbage() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("saturn.db");
+        let err = stage_import(b"not a tar.gz", dest.to_str().unwrap(), None, 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackupError::Archive(_)));
+        assert!(!Path::new(&import_path(dest.to_str().unwrap())).exists());
+    }
+
+    #[tokio::test]
+    async fn stage_import_rejects_archive_without_runtime_db() {
+        // A tar.gz with only an unrelated member.
+        let mut buf = Vec::new();
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            let enc = GzEncoder::new(&mut buf, Compression::default());
+            let mut tb = tar::Builder::new(enc);
+            let data = b"hi";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            tb.append_data(&mut h, "readme.txt", &data[..]).unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("saturn.db");
+        let err = stage_import(&buf, dest.to_str().unwrap(), None, 1 << 20)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackupError::MissingRuntimeDb));
+    }
+
+    #[tokio::test]
+    async fn stage_import_rejects_schema_too_new() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        let pool = seed_runtime_db(db_str).await;
+        // Mark a migration id beyond what this binary supports.
+        sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
+            .bind(crate::db::LATEST_MIGRATION_ID + 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let bytes = export_bundle(&pool, db_str, None).await.unwrap();
+        pool.close().await;
+
+        let dest = tempfile::TempDir::new().unwrap();
+        let dest_db = dest.path().join("saturn.db");
+        let err = stage_import(&bytes, dest_db.to_str().unwrap(), None, 64 * 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackupError::SchemaTooNew { .. }));
+    }
+
+    #[test]
+    fn apply_staged_noop_without_staged_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        assert!(!apply_staged(db.to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn apply_staged_removes_wal_and_shm_sidecars() {
+        // A stale live DB + its WAL/SHM sidecars must be deleted before the
+        // imported file is renamed in, or SQLite would replay the old WAL over
+        // the new DB on next open.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        std::fs::write(&db, b"OLD").unwrap();
+        std::fs::write(tmp.path().join("saturn.db-wal"), b"stale-wal").unwrap();
+        std::fs::write(tmp.path().join("saturn.db-shm"), b"stale-shm").unwrap();
+        std::fs::write(import_path(db_str), b"NEW").unwrap();
+
+        assert!(apply_staged(db_str).unwrap());
+        assert_eq!(std::fs::read(&db).unwrap(), b"NEW");
+        assert!(!tmp.path().join("saturn.db-wal").exists());
+        assert!(!tmp.path().join("saturn.db-shm").exists());
+        assert!(!Path::new(&import_path(db_str)).exists());
+    }
+
+    #[tokio::test]
+    async fn viz_round_trip_via_stage_and_apply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        let pool = seed_runtime_db(db_str).await;
+
+        let viz = tmp.path().join("viz.db");
+        let viz_str = viz.to_str().unwrap();
+        let viz_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&viz)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE positions (canvas_id TEXT, node_id TEXT, x REAL, y REAL, \
+             PRIMARY KEY (canvas_id, node_id))",
+        )
+        .execute(&viz_pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO positions VALUES ('default', 'n1', 7.0, 8.0)")
+            .execute(&viz_pool)
+            .await
+            .unwrap();
+        viz_pool.close().await;
+
+        let bytes = export_bundle(&pool, db_str, Some(viz_str)).await.unwrap();
+        pool.close().await;
+
+        // Import into fresh runtime + viz locations.
+        let dest = tempfile::TempDir::new().unwrap();
+        let dest_db = dest.path().join("saturn.db");
+        let dest_db_str = dest_db.to_str().unwrap();
+        let dest_viz = dest.path().join("viz.db");
+        let dest_viz_str = dest_viz.to_str().unwrap();
+
+        let staged_viz = stage_import(&bytes, dest_db_str, Some(dest_viz_str), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            staged_viz,
+            "viz member must be staged when viz_path is given"
+        );
+        assert!(Path::new(&import_path(dest_viz_str)).exists());
+
+        assert!(apply_staged(dest_db_str).unwrap());
+        assert!(apply_staged(dest_viz_str).unwrap());
+
+        // Positions survived the full round trip.
+        let viz_reopened = open_readonly(&dest_viz).await.unwrap();
+        let xy: (f64, f64) = sqlx::query_as("SELECT x, y FROM positions WHERE node_id = 'n1'")
+            .fetch_one(&viz_reopened)
+            .await
+            .unwrap();
+        assert_eq!(xy, (7.0, 8.0));
+        viz_reopened.close().await;
+    }
+}
