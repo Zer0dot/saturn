@@ -206,7 +206,11 @@ html, body {
  * background so the selection state remains visually dominant.
  */
 .saturn-row-hover:hover {
-    background-color: rgba(212, 168, 87, 0.05);
+    /* Inset wash rather than `background-color` so the hover shows even on rows
+     * that set an inline `background-color` (live agent rows clear theirs to
+     * transparent for clean diffing; the CREATE button has a glass fill) —
+     * inline backgrounds out-specify a `:hover` background rule but not this. */
+    box-shadow: inset 0 0 0 9999px rgba(212, 168, 87, 0.05);
 }
 
 /* Markdown: tighten spacing inside list items and blockquotes */

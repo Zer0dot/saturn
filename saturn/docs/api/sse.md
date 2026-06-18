@@ -31,6 +31,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 |-------|------------|---------|
 | `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. |
 | `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
+| `agent.restored` | id, title, role | Terminated persistent agent brought back to idle via `POST /agents/{id}/restore` |
 | `agent.status_changed` | id, status | Agent transitions: idle/executing/errored |
 | `agent.errored` | id, error_message | LLM call failed; agent halted into errored state |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
@@ -114,6 +115,26 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 - `"ephemeral_setup_failed"`: rollback after a failed ephemeral fork setup (`ask_agent`, user-ask, schedule fork)
 
 Always preceded by `agent.status_changed { status: "terminated" }` so a single event stream carries both the status flip and the lifecycle marker. Persistent clients use the status-change to flip UI off "executing" without waiting for the (more semantically heavy) `agent.terminated` event.
+
+### agent.restored
+
+```json
+{
+  "type": "agent_restored",
+  "id": "uuid",
+  "title": "Researcher",
+  "role": "researcher | null"
+}
+```
+
+Emitted by `POST /agents/{id}/restore` when a terminated **persistent** agent is
+brought back to `idle`. Mirrors `agent.spawned`'s display fields so the
+visualizer can re-add the node without a `/graph` round-trip. The restored agent
+keeps its id and full conversation history; only its workspace was lost on
+termination (it boots with a fresh empty one). Ephemeral forks are never
+restored, so this event never carries a fork. Unlike `agent.spawned`, there is
+no `parent_id` — a restored agent re-enters standalone and its edges rebuild as
+it communicates.
 
 ### agent.status_changed
 

@@ -277,6 +277,7 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 | GET | /agents/{id} | Get single agent |
 | PUT | /agents/{id} | Update agent fields |
 | POST | /agents/{id}/terminate | Terminate agent |
+| POST | /agents/{id}/restore | Bring a terminated agent back to idle |
 | POST | /agents/{id}/stop | Halt current turn + fail pending obligations |
 | POST | /agents/stop-all | Canvas-wide STOP ALL |
 | POST | /agents/clear-all | Canvas-wide drain: fail all pending callbacks + clear inboxes |
@@ -384,6 +385,36 @@ Terminates the agent and fails any pending callback obligations it holds.
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
 **Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. When the terminated agent is itself an ephemeral fork, its pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) are also failed, cascading auto-termination down any chained ephemeral subtree.
+
+---
+
+### POST /agents/{id}/restore
+
+Brings a terminated **persistent** agent back to `idle`. The agent keeps its id
+and full conversation history, but wakes **clean**: any messages still queued in
+its inbox when it died are drained on restore (each emits `message.deleted
+{ reason: "cleared" }`), so it does not immediately re-dispatch on a stale
+backlog — it idles until fresh input arrives. The per-agent workspace was
+deleted on termination, so a fresh empty one is created — **file state does not
+survive a restore**, only conversation history does.
+
+**Response:**
+```json
+{
+  "restored": true
+}
+```
+
+**Status:** 200, 404 (`not_found`), 409 (`not_revivable`, `not_terminated`, `name_collision`), 429 (`agent_cap_reached`), 500
+
+**Behavior:** Emits `agent.restored` then `agent.status_changed { status: "idle" }` SSE events (the latter mirrors `retry`/`terminate` so liveness-only consumers see the flip). Guards, in order: ephemeral
+forks are rejected with 409 `not_revivable` (they answer one question and die,
+by contract); a non-terminated agent is rejected with 409 `not_terminated`; if a
+live agent now holds this agent's title the restore is rejected with 409
+`name_collision`; and the persistent-agent cap is enforced just like a fresh
+spawn (429 `agent_cap_reached`). Failed callback obligations from the original
+termination are **not** un-failed — the restored agent re-enters without its old
+obligations.
 
 ---
 

@@ -57,6 +57,7 @@ pub struct SseSignals {
 const EVENT_NAMES: &[&str] = &[
     "agent.spawned",
     "agent.terminated",
+    "agent.restored",
     "agent.workstream_entered",
     "agent.workstream_exited",
     "message.sent",
@@ -231,6 +232,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             ephemeral_parent_id,
         } => handle_agent_spawned(ctx, id, parent_id, title, role, ephemeral_parent_id),
         SseEvent::AgentTerminated { id, .. } => handle_agent_terminated(ctx, id),
+        SseEvent::AgentRestored { id, title, role } => handle_agent_restored(ctx, id, title, role),
         SseEvent::AgentWorkstreamEntered { id, workstream } => {
             handle_workstream_entered(ctx, id, workstream)
         }

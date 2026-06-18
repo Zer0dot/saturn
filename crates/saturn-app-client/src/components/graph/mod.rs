@@ -46,7 +46,10 @@ pub fn GraphLayer() -> Element {
     // canvas `display_ready` is never true (no nodes → no fit), so this guard
     // would otherwise suppress the placement ghost for the very first agent.
     // With no nodes there's nothing to flash, so the carve-out is safe.
-    if !positions.read().display_ready && ui.read().creating_node.is_none() {
+    if !positions.read().display_ready
+        && ui.read().creating_node.is_none()
+        && ui.read().restoring_agent.is_none()
+    {
         return rsx! {};
     }
 
@@ -54,7 +57,10 @@ pub fn GraphLayer() -> Element {
     let _positions_read = positions.read();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
-    let creating = ui_read.creating_node;
+    // Placement ghost shows for both a fresh-agent placement (`creating_node`)
+    // and a terminated-agent restore (`restoring_agent`) — both arm the canvas's
+    // next click to drop a node at the cursor.
+    let placing = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
     let camera = ui_read.camera.clone();
     drop(ui_read);
 
@@ -168,7 +174,7 @@ pub fn GraphLayer() -> Element {
         // Ghost preview when dragging a new agent from the sidebar.
         // Always rendered, hidden via opacity — Dioxus 0.7 VDOM workaround.
         {
-            let ghost_visible = creating.is_some();
+            let ghost_visible = placing;
             let ghost_opacity = if ghost_visible { "0.6" } else { "0" };
             let (gx, gy) = if ghost_visible {
                 camera.screen_to_world(ghost_screen_x, ghost_screen_y)

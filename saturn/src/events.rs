@@ -30,6 +30,16 @@ pub enum SystemEvent {
         id: String,
         reason: String,
     },
+    /// A previously-terminated persistent agent was brought back to `idle` via
+    /// `POST /agents/{id}/restore`. Mirrors `AgentSpawned`'s display fields so
+    /// the visualizer can re-add the node without a `/graph` round-trip. The
+    /// restored agent keeps its id + history; only its workspace was lost on
+    /// termination (it boots with a fresh one).
+    AgentRestored {
+        id: String,
+        title: String,
+        role: Option<String>,
+    },
     AgentStatusChanged {
         id: String,
         status: String,
@@ -370,6 +380,7 @@ impl SystemEvent {
         match self {
             Self::AgentSpawned { .. } => "agent.spawned",
             Self::AgentTerminated { .. } => "agent.terminated",
+            Self::AgentRestored { .. } => "agent.restored",
             Self::AgentStatusChanged { .. } => "agent.status_changed",
             Self::AgentWorkstreamEntered { .. } => "agent.workstream_entered",
             Self::AgentWorkstreamExited { .. } => "agent.workstream_exited",

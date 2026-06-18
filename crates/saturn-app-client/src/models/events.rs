@@ -32,6 +32,13 @@ pub enum SseEvent {
     #[serde(rename = "agent_terminated")]
     AgentTerminated { id: String },
 
+    #[serde(rename = "agent_restored")]
+    AgentRestored {
+        id: String,
+        title: String,
+        role: Option<String>,
+    },
+
     #[serde(rename = "agent_workstream_entered")]
     AgentWorkstreamEntered { id: String, workstream: String },
 

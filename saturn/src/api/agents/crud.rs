@@ -460,6 +460,136 @@ pub(super) async fn retry_agent_handler(
     }
 }
 
+/// Bring a terminated persistent agent back to `idle`. Keeps the agent's id +
+/// full history, but wakes it clean: any messages still queued when it died are
+/// drained so it doesn't immediately re-dispatch on a stale backlog — it idles
+/// until fresh input arrives. The workspace was deleted on termination, so a
+/// fresh empty one is recreated — file state does not survive a restore.
+///
+/// Guards: missing → 404; ephemeral fork → 409 (forks answer one question and
+/// die, by contract); not terminated → 409; name now taken by a live agent →
+/// 409 name_collision; persistent-agent cap reached → 429.
+pub(super) async fn restore_agent_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let agent = match db::get_agent(&state.pool, &id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
+        Err(e) => return db_error(e),
+    };
+
+    // Ephemeral forks are never revivable — they exist to answer one question
+    // and die. `is_revivable` encodes that shape contract.
+    match db::is_revivable(&state.pool, &id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "not_revivable",
+                "Agent cannot be restored (ephemeral forks are not revivable)",
+            )
+        }
+        Err(e) => return db_error(e),
+    }
+
+    if agent.status != AgentStatus::Terminated {
+        return error_response(
+            StatusCode::CONFLICT,
+            "not_terminated",
+            "Agent is not terminated; restore only applies to terminated agents",
+        );
+    }
+
+    // The partial unique index on active agent titles would reject the
+    // status flip if a live agent now holds this name. Check first for a clean
+    // 409 the visualizer can surface inline (mirrors create/rename).
+    if let Err(msg) = db::check_agent_name_available(&state.pool, &agent.title).await {
+        return error_response(StatusCode::CONFLICT, "name_collision", &msg);
+    }
+
+    // Restoring re-admits a persistent agent, so it counts against the cap just
+    // like a fresh spawn.
+    if state.config.limits.enabled {
+        match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
+            .await
+        {
+            Ok(()) => {}
+            Err(db::AgentCapError::Database(e)) => return db_error(e),
+            Err(e @ db::AgentCapError::Reached { .. }) => {
+                return error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "agent_cap_reached",
+                    &e.to_string(),
+                );
+            }
+        }
+    }
+
+    // Drain whatever was queued when the agent died, BEFORE flipping it to
+    // idle — otherwise the dispatcher would re-pick it up on a stale backlog
+    // (old standard messages + `callback_failed` cascade notices) the moment it
+    // goes idle. A restored agent wakes clean, waiting for fresh input. Clearing
+    // while still terminated closes the dispatch race. The per-message cascade
+    // is idempotent (terminate already failed this agent's obligations).
+    if let Err(e) = crate::api::messages::clear_inbox_inner(&state, &id).await {
+        return db_error(e);
+    }
+
+    match db::restore_agent(&state.pool, &id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "not_terminated",
+                "Agent left the terminated state before restore could complete",
+            )
+        }
+        Err(e) => return db_error(e),
+    }
+
+    // Workspace was recursively removed on termination; give the restored agent
+    // a fresh empty one so its file tools work on the next dispatch.
+    if state.config.workspace.enabled {
+        let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
+            .join("agents")
+            .join(&agent.id);
+        if let Err(e) = crate::workspace::ensure_agent_owned_dir(
+            &agent_dir,
+            state.config.tools.bash.user.as_deref(),
+        ) {
+            tracing::warn!(
+                "Failed to recreate workspace for restored agent {}: {}",
+                agent.id,
+                e
+            );
+        }
+    }
+
+    events::emit(
+        &state.events,
+        SystemEvent::AgentRestored {
+            id: agent.id.clone(),
+            title: agent.title.clone(),
+            role: agent.role.clone(),
+        },
+    );
+    // Mirror `retry`/`terminate`, which both pair their lifecycle event with an
+    // `AgentStatusChanged` — so a consumer tracking liveness purely via
+    // `status_changed` sees the terminated→idle flip. Emitted after
+    // `AgentRestored` so a client adding the node from that event has it present
+    // before the status update lands.
+    events::emit(
+        &state.events,
+        SystemEvent::AgentStatusChanged {
+            id: agent.id.clone(),
+            status: AgentStatus::Idle.as_str().to_string(),
+        },
+    );
+
+    Json(serde_json::json!({ "restored": true })).into_response()
+}
+
 pub(super) async fn terminate_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,

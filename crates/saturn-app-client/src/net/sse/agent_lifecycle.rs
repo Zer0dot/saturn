@@ -108,6 +108,50 @@ pub(super) fn handle_agent_spawned(
     sim.write().running = true;
 }
 
+/// A terminated persistent agent came back to life via `POST
+/// /agents/{id}/restore`. Idempotent + position-preserving:
+/// - Node still present (a lingering "DEAD" render from an in-session
+///   terminate, or one the restoring client placed optimistically): just flip
+///   it back to idle. Leave its position alone so the user's placement — or its
+///   pre-death spot — survives.
+/// - Node absent (it terminated before this session, or another client did the
+///   restore): add it fresh at a deterministic fallback position. The restoring
+///   client overwrites that with the click position right after this runs, so
+///   placement still wins on the client that initiated the restore.
+pub(super) fn handle_agent_restored(
+    ctx: SseSignals,
+    id: String,
+    title: String,
+    role: Option<String>,
+) {
+    let SseSignals {
+        mut graph,
+        mut positions,
+        mut sim,
+        ..
+    } = ctx;
+
+    let mut g = graph.write();
+    if let Some(node) = g.nodes.get_mut(&id) {
+        node.status = AgentStatus::Idle;
+        node.error_message = None;
+        node.interrupted = false;
+        drop(g);
+    } else {
+        let mut node = AgentNode::new(id.clone(), title, role, None, None);
+        node.status = AgentStatus::Idle;
+        g.nodes.insert(id.clone(), node);
+        drop(g);
+        if !positions.read().positions.contains_key(&id) {
+            let (x, y) = crate::net::api::initial_position_for(&id);
+            positions
+                .write()
+                .insert(id, crate::models::Position::at(x, y));
+        }
+    }
+    sim.write().running = true;
+}
+
 pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
     let SseSignals {
         mut graph,

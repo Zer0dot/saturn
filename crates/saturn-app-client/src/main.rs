@@ -202,6 +202,8 @@ fn App() -> Element {
                         ui_w.agent_launcher_open = false;
                     } else if ui_w.creating_node.is_some() {
                         ui_w.creating_node = None;
+                    } else if ui_w.restoring_agent.is_some() {
+                        ui_w.restoring_agent = None;
                     } else if ui_w.agent_panel_open || ui_w.sidebar_open {
                         // Close both M (right agent panel) and N (left nodes
                         // sidebar) on a single Esc. Modal-stack-clear semantics

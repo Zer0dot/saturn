@@ -120,7 +120,7 @@ pub fn Toolbar() -> Element {
             }
             div {
                 class: "flex items-center gap-2.5 whitespace-nowrap shrink-0",
-                KbdHint { combo: "N", label: "nodes" }
+                KbdHint { combo: "N", label: "agents" }
                 KbdHint { combo: "M", label: "chat" }
                 KbdHint { combo: "D", label: "dev" }
                 KbdHint { combo: "F", label: "fit" }

@@ -4,7 +4,8 @@ use crate::components::graph::{
     BackdropDefs, GraphLayer, ViewportBackdrop, ViewportRingBand, ViewportStarfield,
 };
 use crate::models::{
-    AgentNode, GraphState, NodePositions, PointerState, Position, SimState, UiState,
+    AgentNode, AgentStatus, GraphState, NodePositions, PointerState, Position, RestoreDraft,
+    SimState, ToastKind, ToastState, UiState,
 };
 use crate::net::ws;
 
@@ -16,6 +17,7 @@ pub fn Canvas() -> Element {
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
     let mut sim = use_context::<Signal<SimState>>();
+    let toasts = use_context::<Signal<ToastState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
     let mut last_cursor_send = use_signal(|| 0.0f64);
     let mut last_position_send = use_signal(|| 0.0f64);
@@ -39,7 +41,10 @@ pub fn Canvas() -> Element {
             // inside an SVG, so we close them ourselves.
             onmousedown: move |evt| {
                 let ui_read = ui.read();
-                if ui_read.dragging_node.is_none() && ui_read.creating_node.is_none() {
+                if ui_read.dragging_node.is_none()
+                    && ui_read.creating_node.is_none()
+                    && ui_read.restoring_agent.is_none()
+                {
                     let close_questions = ui_read.questions_panel_open;
                     let close_files = ui_read.files_panel_open;
                     drop(ui_read);
@@ -66,7 +71,9 @@ pub fn Canvas() -> Element {
                 let ui_read = ui.read();
                 let panning = ui_read.panning;
                 let dragging = ui_read.dragging_node.clone();
-                let creating = ui_read.creating_node.is_some();
+                // Both placement modes (new-agent + restore) track the cursor to
+                // drive the ghost preview.
+                let creating = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
                 let zoom = ui_read.camera.zoom;
                 drop(ui_read);
                 let (last_x, last_y) = {
@@ -175,6 +182,68 @@ pub fn Canvas() -> Element {
             // Mouseup: stop pan, drag, or place new node
             onmouseup: move |evt| {
                 let mut ui_w = ui.write();
+
+                // Restore-placement: an armed terminated agent is dropped at the
+                // click coordinate. We place + open the panel optimistically,
+                // then fire the restore call and roll back on failure (e.g. the
+                // name was reclaimed by a live agent). The `agent.restored` SSE
+                // echo is idempotent against this optimistic node.
+                if let Some(draft) = ui_w.restoring_agent.take() {
+                    let el = evt.element_coordinates();
+                    let (wx, wy) = ui_w.camera.screen_to_world(el.x, el.y);
+                    drop(ui_w);
+
+                    let RestoreDraft { id, title, role } = draft;
+                    let mut node = AgentNode::new(id.clone(), title, role, None, None);
+                    node.status = AgentStatus::Idle;
+                    graph.write().nodes.insert(id.clone(), node);
+                    positions.write().insert(
+                        id.clone(),
+                        Position { x: wx, y: wy, pinned: true, ..Default::default() },
+                    );
+                    sim.write().running = true;
+                    {
+                        let mut ui_w2 = ui.write();
+                        ui_w2.card_mut(&id).tab = Some("chat".to_string());
+                        ui_w2.selected_node = Some(id.clone());
+                        ui_w2.agent_panel_open = true;
+                    }
+
+                    let mut graph_c = graph;
+                    let mut positions_c = positions;
+                    let mut ui_c = ui;
+                    let mut toasts_c = toasts;
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Err(e) = crate::net::api::restore_agent(&id).await {
+                            // Roll back the optimistic node — the agent stays
+                            // terminated server-side.
+                            graph_c.write().nodes.remove(&id);
+                            positions_c.write().positions.remove(&id);
+                            {
+                                let mut ui_w = ui_c.write();
+                                // Undo the optimistic panel-open: drop the stale
+                                // per-node card and, if this agent was the
+                                // selection, deselect + close the panel so no
+                                // empty chat lingers for the removed node.
+                                ui_w.cards.remove(&id);
+                                if ui_w.selected_node.as_deref() == Some(id.as_str()) {
+                                    ui_w.selected_node = None;
+                                    ui_w.agent_panel_open = false;
+                                }
+                            }
+                            let msg = if e.contains("name_collision") {
+                                "Can't restore — a live agent now has that name. Rename it first."
+                                    .to_string()
+                            } else if e.contains("agent_cap_reached") {
+                                "Agent cap reached — terminate an agent to make room.".to_string()
+                            } else {
+                                format!("Restore failed: {e}")
+                            };
+                            toasts_c.write().push(ToastKind::Error, msg);
+                        }
+                    });
+                    return;
+                }
 
                 // Node creation from sidebar drag (agents only — effect/trigger
                 // node creation is retired; the sidebar exposes only agents).
@@ -319,7 +388,7 @@ pub fn Canvas() -> Element {
 }
 
 fn cursor(ui: &UiState) -> &'static str {
-    if ui.creating_node.is_some() {
+    if ui.creating_node.is_some() || ui.restoring_agent.is_some() {
         "crosshair"
     } else if ui.dragging_node.is_some() || ui.panning {
         "grabbing"

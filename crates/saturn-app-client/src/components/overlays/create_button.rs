@@ -55,7 +55,7 @@ pub fn CreateButton() -> Element {
             // Anchor target for the onboarding tutorial's "this + is yours" step.
             id: "tutorial-create-button",
             r#type: "button",
-            class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center gap-1.5 px-2.5 transition-all",
+            class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center gap-1.5 px-2.5 transition-all saturn-row-hover",
             style: "top: 16px; left: {left_px}px; height: {BTN_SIZE_PX}px; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
                     border: 1px solid {border_color}; border-radius: 2px; \
@@ -96,6 +96,10 @@ pub fn CreateButton() -> Element {
                 if ui_w.creating_node.is_some() {
                     ui_w.creating_node = None;
                 } else {
+                    // Arming a fresh placement cancels any armed restore — the
+                    // two share the canvas's next-click and are mutually
+                    // exclusive.
+                    ui_w.restoring_agent = None;
                     ui_w.creating_node = Some("agent");
                 }
             },

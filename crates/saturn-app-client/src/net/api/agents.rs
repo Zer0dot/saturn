@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{api_call, api_call_unit, post, put, BASE_URL};
+use super::{api_call, api_call_unit, get, post, put, BASE_URL};
 
 /// Create a new agent via POST /agents. Returns the server-assigned agent.
 /// `model`: `None` → omit from body (Saturn applies default tier); `Some(s)` → send as model override.
@@ -73,6 +73,47 @@ pub struct AgentResponse {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+}
+
+/// A terminated agent as listed by `GET /agents?status=terminated`. Only the
+/// fields the restore UI needs — the full `Agent` shape carries far more.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TerminatedAgent {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Set on ephemeral forks. The panel filters these out — forks are not
+    /// restorable (the restore endpoint also rejects them with `not_revivable`).
+    #[serde(default)]
+    pub ephemeral_parent_id: Option<String>,
+}
+
+/// List every terminated agent (persistent + ephemeral) so the agents panel can
+/// surface restorable ones. The restore endpoint itself rejects ephemeral
+/// forks, but the list is filtered client-side to persistent agents before
+/// rendering restore affordances.
+pub async fn fetch_terminated_agents() -> Result<Vec<TerminatedAgent>, String> {
+    api_call(
+        get(&format!("{BASE_URL}/agents?status=terminated")),
+        None,
+        "fetch_terminated_agents",
+        false,
+    )
+    .await
+}
+
+/// Bring a terminated persistent agent back to idle. Verbose so a 409
+/// `name_collision` (a live agent reclaimed the name) reaches the caller for an
+/// inline message, matching `create_agent`/`update_agent`.
+pub async fn restore_agent(agent_id: &str) -> Result<(), String> {
+    api_call_unit(
+        post(&format!("{BASE_URL}/agents/{agent_id}/restore")),
+        None,
+        "restore_agent",
+        true,
+    )
+    .await
 }
 
 pub async fn terminate_agent(agent_id: &str) -> Result<(), String> {

@@ -29,6 +29,19 @@ pub struct CardState {
     pub just_saved: bool,
 }
 
+/// A terminated agent armed for restore-placement. Set when the user clicks
+/// "Restore" in the agents panel; the canvas's next click places the agent at
+/// that world coordinate and fires `POST /agents/{id}/restore`. Carries the
+/// display fields so the node can render immediately (optimistically) before
+/// the `agent.restored` SSE echo arrives. Mutually exclusive with
+/// `creating_node` — arming either cancels the other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoreDraft {
+    pub id: String,
+    pub title: String,
+    pub role: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub selected_node: Option<String>,
@@ -44,6 +57,9 @@ pub struct UiState {
     // Sidebar + node creation
     pub sidebar_open: bool,
     pub creating_node: Option<&'static str>,
+    /// Set while a terminated agent is armed for restore-placement (see
+    /// [`RestoreDraft`]). `None` outside of an active restore.
+    pub restoring_agent: Option<RestoreDraft>,
     pub next_node_number: u32,
 
     // Files panel
@@ -139,6 +155,7 @@ impl Default for UiState {
             mouse_down_y: 0.0,
             sidebar_open: true,
             creating_node: None,
+            restoring_agent: None,
             next_node_number: 1,
             files_panel_open: false,
             questions_panel_open: false,

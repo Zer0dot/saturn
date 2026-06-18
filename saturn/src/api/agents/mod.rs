@@ -7,8 +7,9 @@ use axum::routing::{get, post};
 
 use as_user::{ask_agent_as_user, use_skill_as_user};
 use crud::{
-    clear_all_handler, create_agent_handler, get_agent, list_agents, retry_agent_handler,
-    stop_agent_handler, stop_all_handler, terminate_agent, update_agent_handler,
+    clear_all_handler, create_agent_handler, get_agent, list_agents, restore_agent_handler,
+    retry_agent_handler, stop_agent_handler, stop_all_handler, terminate_agent,
+    update_agent_handler,
 };
 
 #[derive(serde::Deserialize)]
@@ -23,6 +24,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/agents", get(list_agents).post(create_agent_handler))
         .route("/agents/{id}", get(get_agent).put(update_agent_handler))
         .route("/agents/{id}/terminate", post(terminate_agent))
+        .route("/agents/{id}/restore", post(restore_agent_handler))
         .route("/agents/{id}/stop", post(stop_agent_handler))
         .route("/agents/stop-all", post(stop_all_handler))
         .route("/agents/clear-all", post(clear_all_handler))

@@ -7,4 +7,5 @@ mod clear_all;
 mod ephemeral_questions;
 mod ephemeral_spawn;
 mod lifecycle;
+mod restore;
 mod stop_agent;

@@ -412,6 +412,25 @@ pub async fn force_terminate_agent(pool: &SqlitePool, id: &str) -> Result<bool, 
     Ok(result.rows_affected() > 0)
 }
 
+/// Bring a terminated agent back to life: flip `terminated` → `idle`, clear any
+/// stale error message, and bump `last_activity` so the idle-timeout clock
+/// restarts from now (a long-dead agent shouldn't auto-terminate on its first
+/// dispatcher tick). Only transitions from `terminated`, so it's atomic +
+/// idempotent against a concurrent caller: returns false when the agent was
+/// not terminated. Caller is responsible for the revivable-shape + name-
+/// availability checks before calling.
+pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE agents SET status = 'idle', error_message = NULL, last_activity = ?
+         WHERE id = ? AND status = 'terminated'",
+    )
+    .bind(now())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Halt an agent into the Errored state and persist the error message. Only
 /// transitions from `Executing` — race-safe against a concurrent terminate or
 /// turn-completion. Returns whether the row was updated.
