@@ -1,6 +1,10 @@
 # Cargo build artifacts — built inside Docker, not copied from host.
 target/
 **/target/
+# …except the prebuilt dev runtime binary. The dev image (saturn/Dockerfile,
+# built from this root context by scripts/docker-rebuild.sh) COPYs it from the
+# host; the root tenant Dockerfile builds in-image and ignores it.
+!saturn/target/release/saturn
 
 # Git internals + scripts that don't belong in the image.
 .git/

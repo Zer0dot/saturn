@@ -16,9 +16,12 @@ use axum::routing::{get, post};
 use axum::Router;
 use std::time::Duration;
 
-/// Non-zero exit so the Fly tenant supervisor restarts the machine (a clean
-/// `exit(0)` could be treated as an intentional stop). Locally it's just the
-/// process exit code; the operator restarts.
+/// Exit code that requests a post-import restart. The Docker entrypoint
+/// recognizes it and relaunches the process stack in-place (so the staged
+/// import applies on the next boot) regardless of the container's restart
+/// policy; on Fly the non-zero exit also restarts the Machine. Outside Docker
+/// (bare `cargo run` / binary self-host) there's no supervisor — the operator
+/// restarts. Keep in sync with `IMPORT_RESTART_CODE` in `docker/entrypoint.sh`.
 const IMPORT_RESTART_EXIT_CODE: i32 = 75;
 
 /// Grace window before exiting, so the 200 response flushes to the client

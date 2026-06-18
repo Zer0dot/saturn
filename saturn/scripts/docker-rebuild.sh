@@ -9,8 +9,11 @@
 
 set -euo pipefail
 
-# Project root = parent of this script's directory.
+# Runtime root = parent of this script's directory (the saturn/ dir). The
+# image is built from the REPO root one level up (so docker/entrypoint.sh is in
+# context); the binary build and .env stay rooted here.
 cd "$(dirname "$0")/.."
+REPO_ROOT="$(cd .. && pwd)"
 
 IMAGE=saturn:latest
 CONTAINER=saturn
@@ -33,8 +36,8 @@ docker run --rm \
   rust:1-bookworm \
   cargo build --release
 
-echo "==> Building image $IMAGE"
-docker build -t "$IMAGE" .
+echo "==> Building image $IMAGE (context = repo root, -f saturn/Dockerfile)"
+docker build -f "$PWD/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
 
 if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER}$"; then
   echo "==> Removing existing container $CONTAINER"
@@ -42,6 +45,9 @@ if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER}$"; then
 fi
 
 echo "==> Starting container $CONTAINER"
+# No --restart needed: the image runs docker/entrypoint.sh with ROLE=runtime,
+# whose supervisor relaunches saturn in-place on the canvas-import exit (75).
+# A genuine crash exits the container so the failure is visible (not looped).
 docker run -d \
   -p "${PORT}:3000" \
   -v "${DATA_VOLUME}:/app/data" \

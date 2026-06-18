@@ -8,13 +8,18 @@
 #     -v cargo-cache:/usr/local/cargo/registry \
 #     rust:1-bookworm cargo build --release
 #
-# Then:
-#   docker build -t saturn:latest .
+# Then build from the REPO ROOT so the shared docker/entrypoint.sh is in
+# context (it lives outside saturn/). scripts/docker-rebuild.sh does this:
+#   docker build -f saturn/Dockerfile -t saturn:latest <repo-root>
 #   docker run -d -p 3000:3000 \
 #     -v saturn-data:/app/data \
 #     -v saturn-uploads:/app/uploads \
 #     -v saturn-workspace:/workspace \
 #     --env-file .env --name saturn saturn:latest
+#
+# Launch goes through docker/entrypoint.sh with ROLE=runtime (single saturn
+# process under the import-restart supervisor), NOT a bare `saturn` — so the
+# canvas-import restart works here exactly as in the prod tenant image.
 
 FROM ubuntu:24.04
 
@@ -55,12 +60,17 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 
 WORKDIR /app
 
-# Prebuilt release binary.
-COPY target/release/saturn /usr/local/bin/saturn
+# Prebuilt release binary. Paths are repo-root-relative (build context = root).
+COPY saturn/target/release/saturn /usr/local/bin/saturn
 
 # Docker-specific config: sandbox off, API bound to 0.0.0.0,
 # protected_paths = ["data"], bash drops privileges to the `agent` user.
-COPY saturn.docker.toml /app/saturn.toml
+COPY saturn/saturn.docker.toml /app/saturn.toml
+
+# Shared launcher — same script the prod tenant image uses. ROLE=runtime
+# selects the single-process supervisor branch.
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # Create an unprivileged `agent` user. The bash tool drops to this user
 # via `runuser` so agent-run shell commands physically cannot touch
@@ -123,4 +133,9 @@ EXPOSE 3000
 # Saturn runs as root inside the container. This is fine — the container
 # is the security boundary, and root is required to `runuser` into the
 # `agent` user for bash commands.
-CMD ["saturn"]
+#
+# Launch via the shared entrypoint in single-process mode. The import-restart
+# supervisor (exit 75 → relaunch in-place) lives there, so a canvas import
+# self-recovers without any container restart policy.
+ENV ROLE=runtime
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

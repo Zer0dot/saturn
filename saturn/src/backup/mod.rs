@@ -16,8 +16,10 @@
 //! binary), then stage the validated files next to their live counterparts as
 //! `*.import`. The caller exits the process; the next boot swaps the staged
 //! files in *before* opening the pool (see [`apply_staged`]) — there is no live
-//! hot-swap of an open SQLite pool. On hosted Fly tenants the supervisor exit
-//! triggers an automatic machine restart; locally the operator restarts.
+//! hot-swap of an open SQLite pool. In Docker, the entrypoint supervisor sees
+//! the exit-75 signal and relaunches the stack in-place (so it works even for a
+//! bare `docker run` with no restart policy); on Fly the non-zero exit also
+//! restarts the Machine. Outside Docker the operator restarts.
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;

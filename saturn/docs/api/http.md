@@ -1046,7 +1046,7 @@ Replace all canvas state with an uploaded backup, then restart.
 
 **Status:** 200, 400 (`no_file`, `multipart_error`, `read_error`, `invalid_archive`, `corrupt_database`, `schema_too_new`), 401, 413 (`file_too_large`), 500 (`import_failed`)
 
-**Behavior:** Validates the archive (SQLite integrity check + a schema-version ceiling — a newer export is rejected rather than force-loaded into an older binary), stages the files beside their live counterparts as `*.import`, responds, then exits the process. The next boot swaps the staged files in *before* opening the pool (no live hot-swap of an open pool). On hosted Fly tenants the supervised exit triggers an automatic machine restart; locally, restart the runtime (and the visualizer server, for positions). Clients should show a reconnecting state and reload once the server is back.
+**Behavior:** Validates the archive (SQLite integrity check + a schema-version ceiling — a newer export is rejected rather than force-loaded into an older binary), stages the files beside their live counterparts as `*.import`, responds, then exits the process (code 75). The next boot swaps the staged files in *before* opening the pool (no live hot-swap of an open pool). In Docker the entrypoint recognizes exit 75 and relaunches the process stack in-place — so it works even for a bare `docker run` with no restart policy; on Fly the non-zero exit also restarts the Machine. Outside Docker (bare binary / `cargo run`) there's no supervisor, so restart the runtime (and the visualizer server, for positions) yourself. Clients should show a reconnecting state and reload once the server is back.
 
 ---
 
