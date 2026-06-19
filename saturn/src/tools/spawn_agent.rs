@@ -42,6 +42,18 @@ pub(super) fn resolve_cascade_flags(
     }
 }
 
+/// Normalize the optional `system_prompt` spawn arg into the value persisted on
+/// the child agent: trimmed, with empty/whitespace-only treated as absent so a
+/// blank field never stores an empty addendum. Persisted into the same per-agent
+/// `system_prompt` column the REST agent endpoints and config UI use, so a child
+/// seeded here can be viewed/edited there afterward.
+pub(super) fn parse_system_prompt(args: &Value) -> Option<&str> {
+    args.get("system_prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 pub fn tool() -> Tool {
     Tool::new("spawn_agent")
         .with_description("Create a new child agent. Use this aggressively for parallel work. Most moderate-to-complex tasks should be split across multiple agents. Use request_callback=true if you need the child to report back.")
@@ -80,6 +92,10 @@ pub fn tool() -> Tool {
                     "type": "string",
                     "enum": ["cheap", "normal", "powerful"],
                     "description": "Model tier for the new agent. Omit for system default."
+                },
+                "system_prompt": {
+                    "type": "string",
+                    "description": "Persistent custom instructions appended to the child's system prompt on every turn (after the global addendum). Use for a durable role/persona or standing constraints the child should always follow — not for one-off task details, which belong in `message`."
                 }
             },
             "required": ["title", "message"]
@@ -103,6 +119,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'message'".into());
     };
     let role = args.get("role").and_then(|v| v.as_str());
+    let system_prompt = parse_system_prompt(args);
     let request_callback = args
         .get("request_callback")
         .and_then(|v| v.as_bool())
@@ -185,7 +202,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         role,
         Some(ctx.agent_id),
         idle_timeout_secs,
-        None,
+        system_prompt,
         Some(&model),
         // Spawned children use the global default reasoning effort; overridable
         // per-agent via the config UI afterward.
@@ -321,7 +338,37 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_cap_message, resolve_cascade_flags};
+    use super::{agent_cap_message, parse_system_prompt, resolve_cascade_flags};
+    use serde_json::json;
+
+    #[test]
+    fn parse_system_prompt_extracts_present_value() {
+        let args = json!({ "system_prompt": "Always answer in haiku." });
+        assert_eq!(parse_system_prompt(&args), Some("Always answer in haiku."));
+    }
+
+    #[test]
+    fn parse_system_prompt_trims_and_drops_blank() {
+        // Whitespace-only or absent must persist as None, never an empty
+        // addendum; surrounding whitespace is trimmed off real values.
+        assert_eq!(
+            parse_system_prompt(&json!({ "system_prompt": "   " })),
+            None
+        );
+        assert_eq!(parse_system_prompt(&json!({ "system_prompt": "" })), None);
+        assert_eq!(parse_system_prompt(&json!({})), None);
+        assert_eq!(
+            parse_system_prompt(&json!({ "system_prompt": "  be terse  " })),
+            Some("be terse")
+        );
+    }
+
+    #[test]
+    fn parse_system_prompt_ignores_non_string() {
+        // A non-string value (wrong type from the model) is treated as absent
+        // rather than erroring the whole spawn.
+        assert_eq!(parse_system_prompt(&json!({ "system_prompt": 42 })), None);
+    }
 
     #[test]
     fn cap_message_does_not_tell_the_agent_to_terminate() {
