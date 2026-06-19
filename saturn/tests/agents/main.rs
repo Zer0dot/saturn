@@ -4,6 +4,7 @@ mod common;
 mod agent_cap;
 mod agent_naming;
 mod clear_all;
+mod continue_conversation;
 mod ephemeral_questions;
 mod ephemeral_spawn;
 mod lifecycle;

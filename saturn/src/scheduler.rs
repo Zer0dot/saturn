@@ -31,18 +31,11 @@ use crate::db::{self, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 
-/// System-prompt addendum injected into every ephemeral schedule fork as a
-/// `from_label='system'` history row. Distinct from `ask_agent`'s
-/// `FORK_GUIDANCE` because the dispatch contract differs: schedule forks
-/// process a scheduled trigger (not an asker's question) and the summary
-/// they send back lands on the SSE wire / visualizer rather than as a
-/// callback response to another agent.
-const SCHEDULE_FORK_GUIDANCE: &str = "You are an ephemeral schedule fork. \
-    You will process one scheduled trigger and then terminate. Resolve your \
-    spawn callback via `send_message(callback_id=<id>, message=<summary>)` \
-    when your work is complete — the summary lands on the SSE wire and the \
-    visualizer for operator visibility. Any agents you spawn cascade-terminate \
-    with you.";
+// Schedule forks get a distinct guidance marker from `ask_agent`'s because the
+// dispatch contract differs (a scheduled trigger, not an asker's question, and
+// the summary lands on the SSE wire / visualizer). Canonical text lives in
+// `fork_guidance` so the materialize-fork path can recognize and strip it.
+use crate::fork_guidance::SCHEDULE_FORK_GUIDANCE;
 
 pub struct ScheduleView {
     pub oneshot: bool,

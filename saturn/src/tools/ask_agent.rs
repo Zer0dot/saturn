@@ -24,8 +24,9 @@ use tracing::info;
 /// system prompt stays byte-identical and the Anthropic prefix cache keeps
 /// hitting across the parent's recent turns AND across sibling ephemeral
 /// forks of the same parent. The cost trade-off is one extra row per fork;
-/// the benefit is many cached turns.
-const FORK_GUIDANCE: &str = "You are an ephemeral fork answering one question via callback. Answer directly from what you know. You will terminate after responding; any agents you spawn cascade-terminate with you. Only spawn or ask helpers if you genuinely can't answer alone.";
+/// the benefit is many cached turns. Text is canonical in `fork_guidance` so
+/// the materialize-fork path can recognize and strip it.
+const FORK_GUIDANCE: &str = crate::fork_guidance::ASK_FORK_GUIDANCE;
 
 pub fn tool() -> Tool {
     Tool::new("ask_agent")

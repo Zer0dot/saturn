@@ -214,6 +214,20 @@ fn AskedQuestionCard(
     graph_snapshot: Signal<GraphState>,
     users_snapshot: Signal<UsersState>,
 ) -> Element {
+    let mut ui = use_context::<Signal<UiState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut continuing = use_signal(|| false);
+
+    // A continuation forks the ask into a standalone agent. Only meaningful once
+    // the ask has terminal content to carry over (the answer, or — for a failed
+    // ask — the conversation up to the question). Pending asks have nothing
+    // settled to fork yet.
+    let can_continue = matches!(
+        question.status,
+        AskedQuestionStatus::Resolved { .. } | AskedQuestionStatus::Failed { .. }
+    );
+    let fork_id = question.fork_id.clone();
+
     let (asker_label, asker_color, is_me) = match &question.asker {
         Asker::User(uid) => {
             let label = users_snapshot
@@ -296,6 +310,54 @@ fn AskedQuestionCard(
 
             // Status / answer block.
             StatusBlock { status: question.status }
+
+            // Fork this ask into a standalone agent that inherits the whole
+            // conversation. The new agent arrives via SSE; we focus it on
+            // success so the user lands in its panel.
+            if can_continue {
+                div {
+                    class: "px-3 py-1.5 border-t border-gray-700 bg-gray-800/40 flex justify-end",
+                    button {
+                        class: "font-mono text-[10px] font-bold px-2.5 py-1 border transition-colors",
+                        style: "letter-spacing: 0.14em; border-radius: 2px;",
+                        class: if continuing() {
+                            "text-mute/60 border-gray-700 bg-transparent cursor-not-allowed"
+                        } else {
+                            "text-gray-300 border-gray-600 hover:border-gold hover:text-gold"
+                        },
+                        disabled: continuing(),
+                        onclick: move |_| {
+                            if continuing() {
+                                return;
+                            }
+                            continuing.set(true);
+                            let fork = fork_id.clone();
+                            wasm_bindgen_futures::spawn_local(async move {
+                                let res = api::continue_conversation(&fork, None).await;
+                                if let Ok(mut c) = continuing.try_write() {
+                                    *c = false;
+                                }
+                                match res {
+                                    Ok(agent) => {
+                                        let mut ui_w = ui.write();
+                                        ui_w.selected_node = Some(agent.id.clone());
+                                        ui_w.agent_panel_open = true;
+                                        drop(ui_w);
+                                        toasts.write().push(
+                                            ToastKind::Success,
+                                            "Continued conversation in a new agent".to_string(),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        report_api_error(&mut toasts, "Continue conversation", e)
+                                    }
+                                }
+                            });
+                        },
+                        if continuing() { "FORKING…" } else { "CONTINUE CONVERSATION →" }
+                    }
+                }
+            }
         }
     }
 }

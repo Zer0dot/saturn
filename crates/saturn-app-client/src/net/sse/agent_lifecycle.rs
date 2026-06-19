@@ -93,7 +93,12 @@ pub(super) fn handle_agent_spawned(
         };
         if !is_ephemeral {
             if let Some(ref pid) = parent_id {
-                g.ensure_edge(pid.clone(), id.clone());
+                // Mark it a spawn edge so it renders immediately. Without the
+                // flag `should_render()`/`opacity()` keep a traffic-free edge
+                // invisible until a reload rebuilds the graph from `/graph`
+                // (where `bootstrap` sets it) — the force sim, which ignores the
+                // flag, still applies the spring, so the line is felt but unseen.
+                g.ensure_edge(pid.clone(), id.clone()).is_spawn = true;
             }
         }
         let inserted = !g.nodes.contains_key(&id);

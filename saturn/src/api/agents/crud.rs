@@ -590,6 +590,170 @@ pub(super) async fn restore_agent_handler(
     Json(serde_json::json!({ "restored": true })).into_response()
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct ContinueConversationRequest {
+    /// Optional explicit name for the new agent. Omitted → auto-derived from
+    /// the source agent's title (`"<title> (continued)"`, uniquified).
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// Build a `"<base><suffix>"` title that fits within `MAX_AGENT_TITLE_LEN`,
+/// truncating `base` on a char boundary so a multibyte title can't be sliced
+/// mid-codepoint.
+fn continued_title(base: &str, suffix: &str) -> String {
+    let budget = db::MAX_AGENT_TITLE_LEN.saturating_sub(suffix.len());
+    let mut b = base;
+    if b.len() > budget {
+        let mut end = budget;
+        while end > 0 && !b.is_char_boundary(end) {
+            end -= 1;
+        }
+        b = &b[..end];
+    }
+    format!("{}{}", b.trim_end(), suffix)
+}
+
+/// `POST /agents/{fork_id}/continue` — fork an ephemeral ask into a brand-new
+/// persistent agent that inherits the ask's full conversation (source history
+/// up to the ask snapshot + the question and answer). The new agent is
+/// independent: its own id, its own owned history, a fresh empty workspace, and
+/// no auto-terminate. Lets the user keep a one-off ask going as a real agent.
+///
+/// Works on a terminated fork too (forks auto-terminate after answering — the
+/// soft-deleted row keeps its snapshot + history). Guards: missing fork → 404;
+/// target isn't an ephemeral ask → 400; name collision on an explicit title →
+/// 409; persistent-agent cap reached → 429.
+pub(super) async fn continue_conversation_handler(
+    State(state): State<AppState>,
+    Path(fork_id): Path<String>,
+    Json(body): Json<ContinueConversationRequest>,
+) -> Response {
+    let fork = match db::get_agent(&state.pool, &fork_id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Ask not found"),
+        Err(e) => return db_error(e),
+    };
+
+    // Only an ephemeral fork carries the snapshot to materialize from. A
+    // persistent agent has no ask to continue — the chat tab already continues
+    // it in place.
+    if fork.ephemeral_parent_id.is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "not_a_fork",
+            "Only an ephemeral ask can be continued into a new agent",
+        );
+    }
+
+    // Resolve a unique title: caller-provided (validated) or auto-derived from
+    // the source title with a `(continued [N])` suffix.
+    let title = match body.title {
+        Some(t) => {
+            if let Err(msg) = db::validate_agent_title(&t) {
+                return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
+            }
+            if let Err(msg) = db::check_agent_name_available(&state.pool, &t).await {
+                return error_response(StatusCode::CONFLICT, "name_collision", &msg);
+            }
+            t
+        }
+        None => {
+            let mut chosen: Option<String> = None;
+            for n in 1..=99u32 {
+                let suffix = if n == 1 {
+                    " (continued)".to_string()
+                } else {
+                    format!(" (continued {n})")
+                };
+                let candidate = continued_title(&fork.title, &suffix);
+                // Auto-derived names still go through shape validation — a
+                // degenerate source title (e.g. one that trims to empty under
+                // the suffix budget) must never persist an invalid title.
+                if db::validate_agent_title(&candidate).is_err() {
+                    continue;
+                }
+                // Distinguish "taken" (try next) from a real DB error (bail) —
+                // `is_ok()` on the `Result<(), String>` variant would mask a
+                // 500 as a 409 after looping.
+                match db::is_agent_name_available(&state.pool, &candidate).await {
+                    Ok(true) => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Ok(false) => continue,
+                    Err(e) => return db_error(e),
+                }
+            }
+            match chosen {
+                Some(t) => t,
+                // 99 continuations of one source already taken — absurd in
+                // practice. Surface a clean conflict rather than looping wider.
+                None => {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "name_collision",
+                        "Could not derive a free name; pass an explicit title",
+                    )
+                }
+            }
+        }
+    };
+
+    // A continuation is a fresh persistent agent, so it counts against the cap.
+    if state.config.limits.enabled {
+        match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
+            .await
+        {
+            Ok(()) => {}
+            Err(db::AgentCapError::Database(e)) => return db_error(e),
+            Err(e @ db::AgentCapError::Reached { .. }) => {
+                return error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "agent_cap_reached",
+                    &e.to_string(),
+                );
+            }
+        }
+    }
+
+    let agent = match db::materialize_persistent_fork(&state.pool, &fork, &title).await {
+        Ok(a) => a,
+        Err(e) => return db_error(e),
+    };
+
+    // Fresh empty workspace, same as a normal spawn / restore — inherited
+    // history may reference the source's files, which the new agent won't have.
+    if state.config.workspace.enabled {
+        let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
+            .join("agents")
+            .join(&agent.id);
+        if let Err(e) = crate::workspace::ensure_agent_owned_dir(
+            &agent_dir,
+            state.config.tools.bash.user.as_deref(),
+        ) {
+            tracing::warn!(
+                "Failed to create workspace for continued agent {}: {}",
+                agent.id,
+                e
+            );
+        }
+    }
+
+    events::emit(
+        &state.events,
+        SystemEvent::AgentSpawned {
+            id: agent.id.clone(),
+            parent_id: agent.parent_id.clone(),
+            title: agent.title.clone(),
+            role: agent.role.clone(),
+            ephemeral_parent_id: None,
+        },
+    );
+
+    (StatusCode::CREATED, Json(agent)).into_response()
+}
+
 pub(super) async fn terminate_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,

@@ -8,6 +8,7 @@ pub mod dispatcher;
 pub mod env_scrub;
 pub mod events;
 pub mod executor;
+pub mod fork_guidance;
 pub mod interrupt;
 pub mod lifecycle;
 pub mod mcp;

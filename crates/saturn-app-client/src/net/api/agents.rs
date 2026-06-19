@@ -63,6 +63,28 @@ pub async fn update_agent(
     .await
 }
 
+/// Fork an ephemeral ask into a brand-new persistent agent that inherits the
+/// ask's full conversation (source history up to the ask + the question and
+/// answer). `fork_id` is the ask's `fork_id`. `title` omitted → Saturn
+/// auto-derives `"<source> (continued)"`. Returns the new agent. Verbose so a
+/// 429 `agent_cap_reached` / 409 `name_collision` reaches the caller inline.
+pub async fn continue_conversation(
+    fork_id: &str,
+    title: Option<&str>,
+) -> Result<AgentResponse, String> {
+    let mut body = serde_json::json!({});
+    if let Some(t) = title {
+        body["title"] = serde_json::json!(t);
+    }
+    api_call(
+        post(&format!("{BASE_URL}/agents/{fork_id}/continue")),
+        Some(&body),
+        "continue_conversation",
+        true,
+    )
+    .await
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AgentResponse {
     pub id: String,

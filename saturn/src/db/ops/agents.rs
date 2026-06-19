@@ -1,4 +1,5 @@
 use crate::db::models::*;
+use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use sqlx::SqlitePool;
 use std::str::FromStr;
 use tracing::warn;
@@ -118,6 +119,36 @@ pub async fn check_agent_name_available(pool: &SqlitePool, name: &str) -> Result
         ));
     }
     Ok(())
+}
+
+/// Availability counterpart to `check_agent_name_available` that returns a bool
+/// and reserves `Err` for genuine DB failures. Callers in a retry loop (e.g.
+/// auto-deriving a unique continuation title) need to distinguish "name taken,
+/// try the next candidate" from "the database errored, bail" — which the
+/// `Result<(), String>` shape of `check_agent_name_available` collapses into one
+/// `Err`. Same three namespaces (reserved `system`, active non-fork agents,
+/// user display names).
+pub async fn is_agent_name_available(pool: &SqlitePool, name: &str) -> Result<bool, sqlx::Error> {
+    if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
+        return Ok(false);
+    }
+    let agent_exists: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM agents
+         WHERE title = ? AND status != 'terminated' AND ephemeral_parent_id IS NULL
+         LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    if agent_exists.is_some() {
+        return Ok(false);
+    }
+    let user_exists: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM users WHERE display_name = ? LIMIT 1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(user_exists.is_none())
 }
 
 pub async fn create_agent(
@@ -269,6 +300,168 @@ pub async fn create_ephemeral_agent(
         spawn_callback_id: None,
         ephemeral_parent_id: Some(ephemeral_parent_id.to_string()),
         ephemeral_history_snapshot_rowid,
+        error_message: None,
+        is_skill_scout: false,
+    })
+}
+
+/// Materialize a brand-new *persistent* agent from an ephemeral fork, copying
+/// the fork's effective conversation into the new agent's own history rows. The
+/// result is fully independent of `fork` and its source: a normal canvas
+/// citizen (no `ephemeral_parent_id`, no auto-terminate, owns every history
+/// row) that the user can keep chatting with.
+///
+/// History copied (in order), mirroring the fork's virtual view from
+/// `get_history_messages` but preserving `from_label`:
+/// 1. Source rows where `rowid <= fork.ephemeral_history_snapshot_rowid`, with
+///    the same trailing-non-self trim the fork's read path applies.
+/// 2. The fork's own rows, verbatim — including its creation-time guidance
+///    marker, kept as provenance. A final `from_label='system'` continuation
+///    notice (`fork_guidance::CONTINUATION_NOTICE`) is appended to supersede the
+///    marker's now-false "you will terminate" framing, rather than deleting
+///    history (which would also risk dropping a compaction summary).
+///
+/// Copied rows get fresh ids and `message_id = NULL`: they are settled history,
+/// not references to live inbox messages, so a future fork-of-this-agent's
+/// in-flight snapshot logic must not treat them as anchors.
+///
+/// Config (`role`, `workstream`, `system_prompt` addendum, `model`,
+/// `reasoning_effort`) is taken from the **live source's current state**, not
+/// the fork's ask-time snapshot — the source may have been re-configured after
+/// the ask, and the continuation should match the agent as it is now. Falls back
+/// to the fork's snapshot only when the source row is gone (hard-deleted).
+///
+/// `parent_id` is set to the fork's source (its `ephemeral_parent_id`) for
+/// lineage — the visualizer draws a spawn edge source→new. `idle_timeout_secs`
+/// is `0` (immortal), matching UI-created agents. The caller is responsible for
+/// the revivable-shape check (fork must have `ephemeral_parent_id` set) and
+/// name-availability before calling.
+pub async fn materialize_persistent_fork(
+    pool: &SqlitePool,
+    fork: &Agent,
+    new_title: &str,
+) -> Result<Agent, sqlx::Error> {
+    let new_agent_id = new_id();
+    let ts = now();
+    let source_id = fork.ephemeral_parent_id.as_deref();
+
+    // Config (persona/model/role/workstream) comes from the source's CURRENT
+    // state, not the fork's ask-time snapshot — the user may have edited the
+    // source's system-prompt addendum or model after the ask was taken, and the
+    // continuation should reflect the agent as it is now. The source row
+    // survives termination (soft-delete), so a terminated source still yields
+    // its config; only a hard-deleted source falls back to the fork snapshot.
+    let source = match source_id {
+        Some(sid) => get_agent(pool, sid).await?,
+        None => None,
+    };
+    let cfg = source.as_ref().unwrap_or(fork);
+
+    let mut tx = pool.begin().await?;
+
+    // The new persistent agent. parent_id = the source agent (lineage), NOT the
+    // dead fork. idle_timeout 0 = immortal. auto_terminate_after_callback = 0.
+    sqlx::query(
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback)
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, 0)",
+    )
+    .bind(&new_agent_id)
+    .bind(new_title)
+    .bind(&cfg.role)
+    .bind(&cfg.workstream)
+    .bind(ts)
+    .bind(source_id)
+    .bind(&cfg.system_prompt)
+    .bind(&cfg.model)
+    .bind(&cfg.reasoning_effort)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+
+    // (1) Source rows up to the snapshot, trimmed of any trailing non-self
+    // dangling prompt (same rule as `get_history_messages`).
+    let mut rows: Vec<(String, Option<String>, i64)> = Vec::new();
+    if let (Some(src), Some(snap)) = (source_id, fork.ephemeral_history_snapshot_rowid) {
+        let mut parent_rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT message_json, from_label, created_at FROM agent_history
+             WHERE agent_id = ? AND rowid <= ? ORDER BY rowid ASC",
+        )
+        .bind(src)
+        .bind(snap)
+        .fetch_all(&mut *tx)
+        .await?;
+        while let Some((_, label, _)) = parent_rows.last() {
+            match label.as_deref() {
+                Some("self") | Some("system") => break,
+                _ => {
+                    parent_rows.pop();
+                }
+            }
+        }
+        rows.append(&mut parent_rows);
+    }
+
+    // (2) The fork's own rows, dropping the creation-time ephemeral-guidance
+    // marker (its first row). We drop ONLY that exact marker, never any
+    // `system` row: a fork that compacted mid-turn collapses its whole turn
+    // into a single `from_label='system'` summary row, and dropping that would
+    // lose the question + answer entirely. The marker is matched by text via
+    // `fork_guidance::is_marker`, which a summary never matches.
+    let own_rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT message_json, from_label, created_at FROM agent_history
+         WHERE agent_id = ? ORDER BY rowid ASC",
+    )
+    .bind(&fork.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    rows.extend(own_rows);
+
+    // (3) Append the continuation notice as the final `system` row so it lands
+    // most-recent (highest rowid AND latest created_at, since copied rows all
+    // predate `ts`). It supersedes the inherited "you will terminate" guidance.
+    let notice = ChatMessage {
+        role: ChatRole::System,
+        content: MessageContent::from_text(crate::fork_guidance::CONTINUATION_NOTICE),
+        options: None,
+    };
+    let notice_json = serde_json::to_string(&notice).map_err(|e| {
+        sqlx::Error::Protocol(format!("continuation notice serialization failed: {e}"))
+    })?;
+    rows.push((notice_json, Some("system".to_string()), ts));
+
+    for (json, from_label, created_at) in rows {
+        sqlx::query(
+            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
+             VALUES (?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(&new_agent_id)
+        .bind(&json)
+        .bind(&from_label)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(Agent {
+        id: new_agent_id,
+        title: new_title.to_string(),
+        role: cfg.role.clone(),
+        workstream: cfg.workstream.clone(),
+        status: AgentStatus::Idle,
+        last_activity: ts,
+        parent_id: source_id.map(String::from),
+        idle_timeout_secs: Some(0),
+        system_prompt: cfg.system_prompt.clone(),
+        model: cfg.model.clone(),
+        reasoning_effort: cfg.reasoning_effort.clone(),
+        created_at: ts,
+        auto_terminate_after_callback: false,
+        spawn_callback_id: None,
+        ephemeral_parent_id: None,
+        ephemeral_history_snapshot_rowid: None,
         error_message: None,
         is_skill_scout: false,
     })

@@ -282,6 +282,7 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 | POST | /agents/stop-all | Canvas-wide STOP ALL |
 | POST | /agents/clear-all | Canvas-wide drain: fail all pending callbacks + clear inboxes |
 | POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick |
+| POST | /agents/{id}/continue | Fork an ephemeral ask into a new persistent agent |
 | POST | /dispatcher/pause | Freeze the dispatcher (all per-tick steps) |
 | POST | /dispatcher/resume | Unfreeze the dispatcher |
 | GET | /dispatcher/status | Current pause state + paused_since |
@@ -590,6 +591,31 @@ Forks the target agent into a one-turn ephemeral responder that inherits the tar
 If the target is itself an ephemeral fork (`ephemeral_parent_id IS NOT NULL`), the request is rejected — forks are answer-only; ask the persistent target instead.
 
 If any post-creation setup step fails, the fork is rolled back via the standard `lifecycle::terminate` path so no orphan forks linger.
+
+---
+
+### POST /agents/{id}/continue
+
+Forks an ephemeral ask (the `fork_id` from `POST /agents/{id}/ask` or an agent-side `ask_agent`) into a brand-new **persistent** agent that inherits the ask's full conversation — the source agent's history up to the ask snapshot, plus the question and the fork's answer. Unlike the ephemeral fork it materializes from, the new agent is an independent canvas citizen: its own id, its own owned history rows, a fresh empty workspace, no auto-terminate. Lets a one-off ask become a real agent you keep chatting with.
+
+The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated fork too — forks auto-terminate after answering, and the soft-deleted row keeps its snapshot + history. A terminated or deleted **source** agent also doesn't block the continue: the inherited rows are read from the snapshot, which is self-contained.
+
+**Request:**
+```json
+{
+  "title": "Sky researcher"
+}
+```
+
+- `title` (optional): name for the new agent. Omit → auto-derived from the source's title as `"<title> (continued)"`, uniquified with a `(continued N)` suffix.
+
+**Response:** `201 Created` with the new `Agent` (same shape as `GET /agents/{id}`).
+
+**Status:** 201, 400 (`not_a_fork` — `{id}` is a persistent agent, not an ask; `invalid_title`), 401 (`unauthorized`), 404 (`not_found`), 409 (`name_collision` — an explicit title is taken, or no free auto-name could be derived), 429 (`agent_cap_reached`), 500
+
+**Behavior:** Copies the fork's effective history **verbatim** into the new agent's own `agent_history` rows — including the fork's creation guidance marker, kept as provenance (copied rows get `message_id = NULL`) — then appends a final `system` **continuation notice** that supersedes the marker's now-false "you will terminate" framing (so the model knows it's a full agent now). Inherits the fork's `role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`. Sets `parent_id` to the source agent for lineage (the visualizer draws a spawn edge source→new). Counts against the persistent-agent cap. The source agent is untouched. Emits `agent.spawned` (with `ephemeral_parent_id: null`).
+
+**Workspace:** A fresh **empty** workspace, same as a normal spawn / restore — inherited history may reference the source's files, which the new agent won't have (file state is not copied).
 
 ---
 
