@@ -7,7 +7,8 @@ use super::QUESTIONS_PANEL_ANCHOR_ID;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::hooks::use_tick;
 use crate::models::{
-    AskUserState, CurrentUserState, DispatcherState, GraphState, ToastKind, ToastState, UiState,
+    Action, AskUserState, CurrentUserState, DispatcherState, GraphState, Keymap, ToastKind,
+    ToastState, UiState,
 };
 use crate::net::api;
 
@@ -56,6 +57,20 @@ pub fn Toolbar() -> Element {
         .as_ref()
         .map(|u| u.display_name.clone());
 
+    // Hint chips + the nodes-panel tooltip mirror the user's current bindings,
+    // so rebinding a shortcut in Settings updates the top bar.
+    let keymap = use_context::<Signal<Keymap>>();
+    let (nodes_hint, chat_hint, dev_hint, fit_hint, search_hint) = {
+        let km = keymap.read();
+        (
+            km.binding(Action::ToggleNodesSidebar).display(),
+            km.binding(Action::ToggleAgentPanel).display(),
+            km.binding(Action::ToggleDevPanel).display(),
+            km.binding(Action::FitToViewport).display(),
+            km.binding(Action::ToggleAgentLauncher).display(),
+        )
+    };
+
     rsx! {
         div {
             // 38px topbar per Saturn brief, blurred glass over a dark gradient.
@@ -67,7 +82,7 @@ pub fn Toolbar() -> Element {
                 // Sidebar toggle
                 button {
                     class: "text-mute hover:text-cream p-1 rounded transition-colors",
-                    title: "Toggle nodes panel (N)",
+                    title: "Toggle nodes panel ({nodes_hint})",
                     onclick: move |_| {
                         let current = ui.read().sidebar_open;
                         ui.write().sidebar_open = !current;
@@ -104,11 +119,11 @@ pub fn Toolbar() -> Element {
             }
             div {
                 class: "flex items-center gap-2.5 whitespace-nowrap shrink-0",
-                KbdHint { combo: "N", label: "agents" }
-                KbdHint { combo: "M", label: "chat" }
-                KbdHint { combo: "D", label: "dev" }
-                KbdHint { combo: "F", label: "fit" }
-                KbdHint { combo: "⌘E", label: "search" }
+                KbdHint { combo: nodes_hint.clone(), label: "agents" }
+                KbdHint { combo: chat_hint, label: "chat" }
+                KbdHint { combo: dev_hint, label: "dev" }
+                KbdHint { combo: fit_hint, label: "fit" }
+                KbdHint { combo: search_hint, label: "search" }
                 span { class: "w-px h-3.5 bg-gray-700 mx-1" }
                 // Files panel toggle. Also closes the questions popover so
                 // clicking files-when-questions-is-open swaps in one click
@@ -525,7 +540,7 @@ fn Counter(label: &'static str, value: i64) -> Element {
 /// Faint `<kbd>`-style keyboard hint chip — mono cap key + lowercase label.
 /// `combo` (not `key`) because `key` is a Dioxus-reserved prop name.
 #[component]
-fn KbdHint(combo: &'static str, label: &'static str) -> Element {
+fn KbdHint(combo: String, label: &'static str) -> Element {
     rsx! {
         span {
             class: "flex items-center gap-1.5 text-mute text-[14px] font-bold",

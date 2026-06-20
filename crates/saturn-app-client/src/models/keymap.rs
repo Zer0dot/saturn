@@ -1,0 +1,459 @@
+//! Pure, web-sys-free keymap model: actions, key bindings, and the Escape
+//! cascade. Kept free of browser APIs so the resolution logic is unit-testable
+//! on the host target.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// A user-rebindable keyboard action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Action {
+    ToggleDevPanel,
+    ToggleNodesSidebar,
+    ToggleAgentPanel,
+    FitToViewport,
+    ToggleAgentLauncher,
+    EscapeOrSettings,
+}
+
+impl Action {
+    pub const ALL: [Action; 6] = [
+        Action::ToggleDevPanel,
+        Action::ToggleNodesSidebar,
+        Action::ToggleAgentPanel,
+        Action::FitToViewport,
+        Action::ToggleAgentLauncher,
+        Action::EscapeOrSettings,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Action::ToggleDevPanel => "Toggle dev panel",
+            Action::ToggleNodesSidebar => "Toggle nodes sidebar",
+            Action::ToggleAgentPanel => "Toggle agent panel",
+            Action::FitToViewport => "Fit to viewport",
+            Action::ToggleAgentLauncher => "Open agent launcher",
+            Action::EscapeOrSettings => "Open settings / dismiss",
+        }
+    }
+}
+
+/// A single key chord. `ctrl` means ctrl-OR-meta (Cmd) to match the existing
+/// `kb.ctrl_key() || kb.meta_key()` handling in the window listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyBinding {
+    pub key: String,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl KeyBinding {
+    pub fn new(key: impl Into<String>, ctrl: bool, shift: bool, alt: bool) -> Self {
+        let key = key.into();
+        // Lowercase single alphabetic keys so 'D' and 'd' bind identically;
+        // named keys ("Escape", "Enter", ...) are kept verbatim.
+        let key = if key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic()) {
+            key.to_ascii_lowercase()
+        } else {
+            key
+        };
+        Self {
+            key,
+            ctrl,
+            shift,
+            alt,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        parts.push(self.display_key());
+        parts.join(" + ")
+    }
+
+    fn display_key(&self) -> String {
+        match self.key.as_str() {
+            "Escape" => "Esc".to_string(),
+            k if k.chars().count() == 1 && k.chars().all(|c| c.is_ascii_alphabetic()) => {
+                k.to_ascii_uppercase()
+            }
+            k => k.to_string(),
+        }
+    }
+}
+
+/// The full action -> binding map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keymap {
+    pub bindings: HashMap<Action, KeyBinding>,
+}
+
+impl Keymap {
+    pub fn defaults() -> Self {
+        let mut bindings = HashMap::new();
+        bindings.insert(
+            Action::ToggleDevPanel,
+            KeyBinding::new("d", false, false, false),
+        );
+        bindings.insert(
+            Action::ToggleNodesSidebar,
+            KeyBinding::new("n", false, false, false),
+        );
+        bindings.insert(
+            Action::ToggleAgentPanel,
+            KeyBinding::new("m", false, false, false),
+        );
+        bindings.insert(
+            Action::FitToViewport,
+            KeyBinding::new("f", false, false, false),
+        );
+        bindings.insert(
+            Action::ToggleAgentLauncher,
+            KeyBinding::new("e", true, false, false),
+        );
+        bindings.insert(
+            Action::EscapeOrSettings,
+            KeyBinding::new("Escape", false, false, false),
+        );
+        Self { bindings }
+    }
+
+    pub fn load() -> Self {
+        let mut map = Self::defaults();
+        if let Some(stored) = crate::helpers::storage::get_json::<HashMap<Action, KeyBinding>>(
+            crate::settings::KEYMAP_SETTINGS_KEY,
+        ) {
+            map.merge(stored);
+        }
+        map
+    }
+
+    /// Overlay persisted overrides onto the current map; any action absent from
+    /// `stored` keeps its existing (default) binding — forward-compat with
+    /// actions added after a user's overrides were last written.
+    pub fn merge(&mut self, stored: HashMap<Action, KeyBinding>) {
+        for (action, binding) in stored {
+            self.bindings.insert(action, binding);
+        }
+    }
+
+    pub fn lookup(&self, kb: &KeyBinding) -> Option<Action> {
+        self.bindings
+            .iter()
+            .find(|(_, binding)| *binding == kb)
+            .map(|(action, _)| *action)
+    }
+
+    pub fn binding(&self, action: Action) -> KeyBinding {
+        self.bindings
+            .get(&action)
+            .cloned()
+            .unwrap_or_else(|| Self::defaults().bindings.remove(&action).unwrap())
+    }
+
+    /// Rebind `action` to `kb`. Errors with the conflicting action if `kb` is
+    /// already bound to a different action.
+    pub fn rebind(&mut self, action: Action, kb: KeyBinding) -> Result<(), Action> {
+        if let Some(other) = self.lookup(&kb) {
+            if other != action {
+                return Err(other);
+            }
+        }
+        self.bindings.insert(action, kb);
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::defaults();
+    }
+}
+
+/// The resolved effect of pressing Escape, given the current overlay state.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EscapeOutcome {
+    Ignore,
+    CloseLauncher,
+    ClearCreatingNode,
+    ClearRestoring,
+    CloseQuestions,
+    CloseFiles,
+    CloseDevPanel,
+    ClosePanels,
+    OpenSettings,
+}
+
+/// Snapshot of overlay state the Escape cascade reads.
+pub struct OverlayFlags {
+    pub settings_open: bool,
+    pub lightbox_open: bool,
+    pub tutorial_launched: bool,
+    pub agent_launcher_open: bool,
+    pub creating_node: bool,
+    pub restoring_agent: bool,
+    pub questions_panel_open: bool,
+    pub files_panel_open: bool,
+    pub dev_panel_open: bool,
+    pub agent_panel_open: bool,
+    pub sidebar_open: bool,
+}
+
+pub fn resolve_escape(f: &OverlayFlags) -> EscapeOutcome {
+    // Modal-like overlays own their own Esc handling (ModalBackdrop / Spotlight);
+    // returning anything else here would fight their dismissal.
+    if f.settings_open || f.lightbox_open || f.tutorial_launched {
+        return EscapeOutcome::Ignore;
+    }
+    if f.agent_launcher_open {
+        EscapeOutcome::CloseLauncher
+    } else if f.creating_node {
+        EscapeOutcome::ClearCreatingNode
+    } else if f.restoring_agent {
+        EscapeOutcome::ClearRestoring
+    } else if f.questions_panel_open {
+        EscapeOutcome::CloseQuestions
+    } else if f.files_panel_open {
+        EscapeOutcome::CloseFiles
+    } else if f.dev_panel_open {
+        EscapeOutcome::CloseDevPanel
+    } else if f.agent_panel_open || f.sidebar_open {
+        EscapeOutcome::ClosePanels
+    } else {
+        EscapeOutcome::OpenSettings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_overlays() -> OverlayFlags {
+        OverlayFlags {
+            settings_open: false,
+            lightbox_open: false,
+            tutorial_launched: false,
+            agent_launcher_open: false,
+            creating_node: false,
+            restoring_agent: false,
+            questions_panel_open: false,
+            files_panel_open: false,
+            dev_panel_open: false,
+            agent_panel_open: false,
+            sidebar_open: false,
+        }
+    }
+
+    #[test]
+    fn defaults_has_all_actions_with_expected_bindings() {
+        let km = Keymap::defaults();
+        assert_eq!(km.bindings.len(), Action::ALL.len());
+        for action in Action::ALL {
+            assert!(km.bindings.contains_key(&action));
+        }
+        assert_eq!(
+            km.binding(Action::ToggleDevPanel),
+            KeyBinding::new("d", false, false, false)
+        );
+        assert_eq!(
+            km.binding(Action::ToggleNodesSidebar),
+            KeyBinding::new("n", false, false, false)
+        );
+        assert_eq!(
+            km.binding(Action::ToggleAgentPanel),
+            KeyBinding::new("m", false, false, false)
+        );
+        assert_eq!(
+            km.binding(Action::FitToViewport),
+            KeyBinding::new("f", false, false, false)
+        );
+        assert_eq!(
+            km.binding(Action::ToggleAgentLauncher),
+            KeyBinding::new("e", true, false, false)
+        );
+        assert_eq!(
+            km.binding(Action::EscapeOrSettings),
+            KeyBinding::new("Escape", false, false, false)
+        );
+    }
+
+    #[test]
+    fn new_normalizes_alpha_but_keeps_named_keys() {
+        assert_eq!(KeyBinding::new("D", false, false, false).key, "d");
+        assert_eq!(KeyBinding::new("Escape", false, false, false).key, "Escape");
+        assert_eq!(KeyBinding::new("Enter", false, false, false).key, "Enter");
+        // single non-alpha char untouched
+        assert_eq!(KeyBinding::new("/", false, false, false).key, "/");
+    }
+
+    #[test]
+    fn lookup_round_trips_every_default() {
+        let km = Keymap::defaults();
+        for action in Action::ALL {
+            let kb = km.binding(action);
+            assert_eq!(km.lookup(&kb), Some(action));
+        }
+    }
+
+    #[test]
+    fn display_formats() {
+        assert_eq!(
+            KeyBinding::new("e", true, false, false).display(),
+            "Ctrl + E"
+        );
+        assert_eq!(
+            KeyBinding::new("Escape", false, false, false).display(),
+            "Esc"
+        );
+        assert_eq!(KeyBinding::new("f", false, false, false).display(), "F");
+        assert_eq!(
+            KeyBinding::new("n", false, true, false).display(),
+            "Shift + N"
+        );
+        // modifier order: Ctrl, Alt, Shift, key
+        assert_eq!(
+            KeyBinding::new("x", true, true, true).display(),
+            "Ctrl + Alt + Shift + X"
+        );
+    }
+
+    #[test]
+    fn rebind_rejects_duplicate_accepts_free_and_reset_restores() {
+        let mut km = Keymap::defaults();
+        // 'n' is already ToggleNodesSidebar; rebinding ToggleDevPanel to 'n' conflicts.
+        let conflict = KeyBinding::new("n", false, false, false);
+        assert_eq!(
+            km.rebind(Action::ToggleDevPanel, conflict),
+            Err(Action::ToggleNodesSidebar)
+        );
+        // 'z' is free
+        let free = KeyBinding::new("z", false, false, false);
+        assert_eq!(km.rebind(Action::ToggleDevPanel, free.clone()), Ok(()));
+        assert_eq!(km.binding(Action::ToggleDevPanel), free);
+        // rebinding to its own current key is fine (not a conflict)
+        assert_eq!(
+            km.rebind(Action::ToggleDevPanel, km.binding(Action::ToggleDevPanel)),
+            Ok(())
+        );
+        km.reset();
+        assert_eq!(km, Keymap::defaults());
+    }
+
+    #[test]
+    fn merge_overlays_partial_map_and_keeps_defaults_for_absent_actions() {
+        let mut km = Keymap::defaults();
+        // A persisted map that overrides only one action and omits the rest —
+        // e.g. saved before EscapeOrSettings (or any action) existed.
+        let mut stored = HashMap::new();
+        let rebound = KeyBinding::new("g", false, false, false);
+        stored.insert(Action::ToggleDevPanel, rebound.clone());
+        km.merge(stored);
+        // Overridden action takes the stored binding.
+        assert_eq!(km.binding(Action::ToggleDevPanel), rebound);
+        // Absent actions keep their defaults.
+        assert_eq!(
+            km.binding(Action::EscapeOrSettings),
+            KeyBinding::new("Escape", false, false, false)
+        );
+        assert_eq!(
+            km.binding(Action::ToggleNodesSidebar),
+            KeyBinding::new("n", false, false, false)
+        );
+        // Still covers every action.
+        assert_eq!(km.bindings.len(), Action::ALL.len());
+    }
+
+    #[test]
+    fn serde_round_trip() {
+        let km = Keymap::defaults();
+        let json = serde_json::to_string(&km.bindings).unwrap();
+        let back: HashMap<Action, KeyBinding> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, km.bindings);
+    }
+
+    #[test]
+    fn resolve_escape_ignores_modal_overlays() {
+        let mut f = no_overlays();
+        f.settings_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
+
+        let mut f = no_overlays();
+        f.lightbox_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
+
+        let mut f = no_overlays();
+        f.tutorial_launched = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
+    }
+
+    #[test]
+    fn resolve_escape_cascade_in_isolation() {
+        let mut f = no_overlays();
+        f.agent_launcher_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseLauncher);
+
+        let mut f = no_overlays();
+        f.creating_node = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::ClearCreatingNode);
+
+        let mut f = no_overlays();
+        f.restoring_agent = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::ClearRestoring);
+
+        let mut f = no_overlays();
+        f.questions_panel_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseQuestions);
+
+        let mut f = no_overlays();
+        f.files_panel_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseFiles);
+
+        let mut f = no_overlays();
+        f.dev_panel_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseDevPanel);
+
+        let mut f = no_overlays();
+        f.agent_panel_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::ClosePanels);
+
+        let mut f = no_overlays();
+        f.sidebar_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::ClosePanels);
+    }
+
+    #[test]
+    fn resolve_escape_all_false_opens_settings() {
+        assert_eq!(resolve_escape(&no_overlays()), EscapeOutcome::OpenSettings);
+    }
+
+    #[test]
+    fn resolve_escape_priority() {
+        // launcher beats panels
+        let mut f = no_overlays();
+        f.agent_launcher_open = true;
+        f.agent_panel_open = true;
+        f.sidebar_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::CloseLauncher);
+
+        // creating_node beats questions/files/panels
+        let mut f = no_overlays();
+        f.creating_node = true;
+        f.questions_panel_open = true;
+        f.dev_panel_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::ClearCreatingNode);
+
+        // modal overlay beats everything in the cascade
+        let mut f = no_overlays();
+        f.settings_open = true;
+        f.agent_launcher_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
+    }
+}

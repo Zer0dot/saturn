@@ -40,6 +40,7 @@
     --color-pink-300: oklch(82.3% 0.12 346.018);
     --color-rose-200: #ffc89a;
     --color-rose-300: #ffb070;
+    --color-rose-400: #ff9a3c;
     --color-rose-600: oklch(58.6% 0.253 17.585);
     --color-rose-800: oklch(45.5% 0.188 13.697);
     --color-rose-900: oklch(41% 0.159 10.272);
@@ -77,7 +78,6 @@
     --radius-lg: 3px;
     --radius-2xl: 4px;
     --ease-out: cubic-bezier(0, 0, 0.2, 1);
-    --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
     --animate-spin: spin 1s linear infinite;
     --animate-pulse: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
     --default-transition-duration: 150ms;
@@ -249,6 +249,9 @@
   }
   .collapse {
     visibility: collapse;
+  }
+  .invisible {
+    visibility: hidden;
   }
   .visible {
     visibility: visible;
@@ -648,6 +651,9 @@
   }
   .min-w-0 {
     min-width: calc(var(--spacing) * 0);
+  }
+  .min-w-\[7rem\] {
+    min-width: 7rem;
   }
   .min-w-\[110px\] {
     min-width: 110px;
@@ -1060,6 +1066,9 @@
     @supports (color: color-mix(in lab, red, red)) {
       border-color: color-mix(in oklab, var(--color-rose-800) 60%, transparent);
     }
+  }
+  .border-rose-900 {
+    border-color: var(--color-rose-900);
   }
   .border-transparent {
     border-color: transparent;
@@ -1792,6 +1801,9 @@
       color: color-mix(in oklab, var(--color-rose-300) 80%, transparent);
     }
   }
+  .text-rose-400 {
+    color: var(--color-rose-400);
+  }
   .text-sky {
     color: var(--color-sky);
   }
@@ -1827,11 +1839,17 @@
   .accent-blue-500 {
     accent-color: var(--color-blue-500);
   }
+  .opacity-0 {
+    opacity: 0%;
+  }
   .opacity-40 {
     opacity: 40%;
   }
   .opacity-60 {
     opacity: 60%;
+  }
+  .opacity-100 {
+    opacity: 100%;
   }
   .shadow-2xl {
     --tw-shadow: 0 25px 50px -12px var(--tw-shadow-color, rgb(0 0 0 / 0.25));
@@ -1884,9 +1902,14 @@
     transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
     transition-duration: var(--tw-duration, var(--default-transition-duration));
   }
-  .ease-in-out {
-    --tw-ease: var(--ease-in-out);
-    transition-timing-function: var(--ease-in-out);
+  .transition-opacity {
+    transition-property: opacity;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
+    transition-duration: var(--tw-duration, var(--default-transition-duration));
+  }
+  .duration-300 {
+    --tw-duration: 300ms;
+    transition-duration: 300ms;
   }
   .ease-out {
     --tw-ease: var(--ease-out);
@@ -2128,6 +2151,16 @@
         background-color: color-mix(in srgb, #d4a857 10%, transparent);
         @supports (color: color-mix(in lab, red, red)) {
           background-color: color-mix(in oklab, var(--color-gold) 10%, transparent);
+        }
+      }
+    }
+  }
+  .hover\:bg-gold\/20 {
+    &:hover {
+      @media (hover: hover) {
+        background-color: color-mix(in srgb, #d4a857 20%, transparent);
+        @supports (color: color-mix(in lab, red, red)) {
+          background-color: color-mix(in oklab, var(--color-gold) 20%, transparent);
         }
       }
     }
@@ -2671,6 +2704,10 @@
   syntax: "*";
   inherits: false;
 }
+@property --tw-duration {
+  syntax: "*";
+  inherits: false;
+}
 @property --tw-ease {
   syntax: "*";
   inherits: false;
@@ -2738,6 +2775,7 @@
       --tw-backdrop-opacity: initial;
       --tw-backdrop-saturate: initial;
       --tw-backdrop-sepia: initial;
+      --tw-duration: initial;
       --tw-ease: initial;
     }
   }

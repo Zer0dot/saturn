@@ -6,6 +6,7 @@ use crate::models::SimParams;
 pub const DEV_SETTINGS_KEY: &str = "saturn_dev_settings";
 pub const SIM_SETTINGS_KEY: &str = "saturn_settings_sim";
 pub const UI_SETTINGS_KEY: &str = "saturn_settings_ui";
+pub const KEYMAP_SETTINGS_KEY: &str = "saturn_settings_keymap";
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct DevSettings {

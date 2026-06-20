@@ -8,6 +8,7 @@ mod custom_providers;
 mod default_tier;
 mod display_name;
 mod github;
+mod keyboard;
 mod provider_keys;
 mod reasoning_effort;
 mod system_prompt;
@@ -19,6 +20,7 @@ use custom_providers::CustomProvidersSection;
 use default_tier::DefaultTierSection;
 use display_name::DisplayNameSection;
 use github::GithubSection;
+use keyboard::KeyboardSection;
 use provider_keys::ProviderKeysSection;
 use reasoning_effort::DefaultReasoningEffortSection;
 use system_prompt::SystemPromptSection;
@@ -67,6 +69,8 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                     DefaultTierSection {}
                     div { class: "border-t border-gray-800" }
                     DefaultReasoningEffortSection {}
+                    div { class: "border-t border-gray-800" }
+                    KeyboardSection {}
                     div { class: "border-t border-gray-800" }
                     SystemPromptSection { on_close }
                     div { class: "border-t border-gray-800" }

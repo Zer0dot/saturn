@@ -196,3 +196,56 @@ impl UiState {
         self.cards.get(id).and_then(|c| c.tab.clone())
     }
 }
+
+/// Outcome of a request to toggle the docked agent panel.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentPanelToggle {
+    /// Flip `agent_panel_open`.
+    Toggle,
+    /// Refuse to open — nothing is selected, so the panel would mount empty.
+    NeedsAgent,
+}
+
+/// The agent panel only mounts for a selected agent, so opening it with nothing
+/// selected would render nothing. Closing is always allowed.
+pub fn resolve_agent_panel_toggle(panel_open: bool, has_agent: bool) -> AgentPanelToggle {
+    if !panel_open && !has_agent {
+        AgentPanelToggle::NeedsAgent
+    } else {
+        AgentPanelToggle::Toggle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_panel_toggle_blocks_open_without_agent() {
+        assert_eq!(
+            resolve_agent_panel_toggle(false, false),
+            AgentPanelToggle::NeedsAgent
+        );
+    }
+
+    #[test]
+    fn agent_panel_toggle_opens_when_agent_selected() {
+        assert_eq!(
+            resolve_agent_panel_toggle(false, true),
+            AgentPanelToggle::Toggle
+        );
+    }
+
+    #[test]
+    fn agent_panel_toggle_close_always_allowed() {
+        // Closing works regardless of selection.
+        assert_eq!(
+            resolve_agent_panel_toggle(true, false),
+            AgentPanelToggle::Toggle
+        );
+        assert_eq!(
+            resolve_agent_panel_toggle(true, true),
+            AgentPanelToggle::Toggle
+        );
+    }
+}

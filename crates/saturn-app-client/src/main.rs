@@ -20,13 +20,15 @@ use components::login_screen::LoginScreen;
 use components::overlays::OverlayLayer;
 use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
 use components::sim_loop::SimLoop;
+use models::{resolve_agent_panel_toggle, resolve_escape, AgentPanelToggle};
 use models::{
-    AgentNode, AskUserState, AskedEdgesState, AskedQuestionsState, ConnectionState,
-    CurrentUserState, DispatcherState, Edge, EdgeKey, FilesState, GithubAuthState, GraphState,
-    HistoryStreamState, InboxStreamState, IntegrationsState, LightboxState, ModelsState,
-    NodePositions, ParticleState, PendingSendsState, PointerState, Position, PresenceState,
-    ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind, ToastState,
-    TutorialState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    Action, AgentNode, AskUserState, AskedEdgesState, AskedQuestionsState, ConnectionState,
+    CurrentUserState, DispatcherState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState,
+    GraphState, HistoryStreamState, InboxStreamState, IntegrationsState, KeyBinding, Keymap,
+    LightboxState, ModelsState, NodePositions, OverlayFlags, ParticleState, PendingSendsState,
+    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
+    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WorkstreamInfo,
+    WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -64,13 +66,14 @@ fn App() -> Element {
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
     let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
-    let _lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
+    let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));
     let provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
     let tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
     let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
-    let _tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
+    let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
+    let keymap = use_context_provider(|| Signal::new(Keymap::load()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
 
@@ -150,6 +153,14 @@ fn App() -> Element {
         helpers::storage::set_json(UI_SETTINGS_KEY, &settings);
     });
 
+    use_effect(move || {
+        if !settings_loaded() {
+            return;
+        }
+        let bindings = keymap.read().bindings.clone();
+        helpers::storage::set_json(settings::KEYMAP_SETTINGS_KEY, &bindings);
+    });
+
     // Window-level keyboard shortcuts. Using `window` instead of the app div's
     // onkeydown so shortcuts fire regardless of focus — closing a modal moves
     // focus to document.body, which isn't a descendant of the app div, so
@@ -175,46 +186,86 @@ fn App() -> Element {
             };
             let key = kb.key();
             let ctrl = kb.ctrl_key() || kb.meta_key();
-            match key.as_str() {
-                "d" | "D" if !ctrl => {
+            let binding = KeyBinding::new(key, ctrl, kb.shift_key(), kb.alt_key());
+            // Read+clone the matched action, then drop the keymap guard before
+            // mutating other signals.
+            let action = keymap.read().lookup(&binding);
+            let Some(action) = action else {
+                return;
+            };
+            match action {
+                Action::ToggleDevPanel => {
                     let current = ui.read().dev_panel_open;
                     ui.write().dev_panel_open = !current;
                 }
-                "n" | "N" if !ctrl => {
+                Action::ToggleNodesSidebar => {
                     let current = ui.read().sidebar_open;
                     ui.write().sidebar_open = !current;
                 }
-                "m" | "M" if !ctrl => {
-                    let current = ui.read().agent_panel_open;
-                    ui.write().agent_panel_open = !current;
+                Action::ToggleAgentPanel => {
+                    // The panel only mounts for a selected agent, so opening it
+                    // with nothing selected renders nothing. Tell the user why
+                    // instead of silently no-opping. Closing always works.
+                    let (current, has_agent) = {
+                        let ui_r = ui.read();
+                        let has_agent = ui_r
+                            .selected_node
+                            .as_ref()
+                            .is_some_and(|id| graph.read().nodes.contains_key(id));
+                        (ui_r.agent_panel_open, has_agent)
+                    };
+                    match resolve_agent_panel_toggle(current, has_agent) {
+                        AgentPanelToggle::NeedsAgent => toasts
+                            .write()
+                            .push(ToastKind::Info, "Select an agent to open the agent panel"),
+                        AgentPanelToggle::Toggle => {
+                            ui.write().agent_panel_open = !current;
+                        }
+                    }
                 }
-                "f" | "F" if !ctrl => {
+                Action::FitToViewport => {
                     fit_to_viewport(&positions, &mut ui);
                 }
-                "e" | "E" if ctrl => {
+                Action::ToggleAgentLauncher => {
                     kb.prevent_default();
                     let current = ui.read().agent_launcher_open;
                     ui.write().agent_launcher_open = !current;
                 }
-                "Escape" => {
-                    let mut ui_w = ui.write();
-                    if ui_w.agent_launcher_open {
-                        ui_w.agent_launcher_open = false;
-                    } else if ui_w.creating_node.is_some() {
-                        ui_w.creating_node = None;
-                    } else if ui_w.restoring_agent.is_some() {
-                        ui_w.restoring_agent = None;
-                    } else if ui_w.agent_panel_open || ui_w.sidebar_open {
-                        // Close both M (right agent panel) and N (left nodes
-                        // sidebar) on a single Esc. Modal-stack-clear semantics
-                        // — matches what users expect from Esc-everywhere.
-                        // Modals + popovers handle their own Esc; this branch
-                        // is for the persistent sidebars.
-                        ui_w.agent_panel_open = false;
-                        ui_w.sidebar_open = false;
+                Action::EscapeOrSettings => {
+                    // Build the overlay snapshot from a single ui read plus the
+                    // two sibling context signals, drop all guards, then write.
+                    let flags = {
+                        let ui_r = ui.read();
+                        OverlayFlags {
+                            settings_open: ui_r.settings_modal_open,
+                            lightbox_open: lightbox.read().url.is_some(),
+                            tutorial_launched: tutorial.read().launched,
+                            agent_launcher_open: ui_r.agent_launcher_open,
+                            creating_node: ui_r.creating_node.is_some(),
+                            restoring_agent: ui_r.restoring_agent.is_some(),
+                            questions_panel_open: ui_r.questions_panel_open,
+                            files_panel_open: ui_r.files_panel_open,
+                            dev_panel_open: ui_r.dev_panel_open,
+                            agent_panel_open: ui_r.agent_panel_open,
+                            sidebar_open: ui_r.sidebar_open,
+                        }
+                    };
+                    match resolve_escape(&flags) {
+                        EscapeOutcome::Ignore => {}
+                        EscapeOutcome::CloseLauncher => ui.write().agent_launcher_open = false,
+                        EscapeOutcome::ClearCreatingNode => ui.write().creating_node = None,
+                        EscapeOutcome::ClearRestoring => ui.write().restoring_agent = None,
+                        EscapeOutcome::CloseQuestions => ui.write().questions_panel_open = false,
+                        EscapeOutcome::CloseFiles => ui.write().files_panel_open = false,
+                        EscapeOutcome::CloseDevPanel => ui.write().dev_panel_open = false,
+                        EscapeOutcome::ClosePanels => {
+                            let mut ui_w = ui.write();
+                            ui_w.agent_panel_open = false;
+                            ui_w.sidebar_open = false;
+                        }
+                        EscapeOutcome::OpenSettings => ui.write().settings_modal_open = true,
                     }
                 }
-                _ => {}
             }
         });
         // Leak the handle — listener lives for app lifetime
