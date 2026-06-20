@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{AgentNode, Edge};
+use crate::models::{AgentNode, AgentStatus, Edge};
 
 pub type EdgeKey = (String, String);
 
@@ -15,6 +15,25 @@ pub struct GraphState {
 impl GraphState {
     pub fn agent_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// `(live, executing)` over non-terminated agents. `live` is every agent
+    /// that isn't terminated; `executing` is the subset currently running a
+    /// turn. Drives the canvas-control buttons — `live == 0` disables
+    /// Stop-all / Clear-all, and both counts label the confirm modals.
+    pub fn live_executing_counts(&self) -> (u32, u32) {
+        let mut live = 0u32;
+        let mut executing = 0u32;
+        for node in self.nodes.values() {
+            if matches!(node.status, AgentStatus::Terminated) {
+                continue;
+            }
+            live += 1;
+            if matches!(node.status, AgentStatus::Executing) {
+                executing += 1;
+            }
+        }
+        (live, executing)
     }
 
     pub fn find_edge_mut(&mut self, from: &str, to: &str) -> Option<&mut Edge> {
@@ -90,6 +109,80 @@ pub struct SimState {
     /// frame by `update_orbits`; each fork's render angle adds a per-slot
     /// offset on top.
     pub orbit_angle: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, status: AgentStatus) -> AgentNode {
+        let mut n = AgentNode::new(id.to_string(), id.to_string(), None, None, None);
+        n.status = status;
+        n
+    }
+
+    fn fork(id: &str, parent: &str, status: AgentStatus) -> AgentNode {
+        let mut n = AgentNode::new(
+            id.to_string(),
+            id.to_string(),
+            None,
+            None,
+            Some(parent.to_string()),
+        );
+        n.status = status;
+        n
+    }
+
+    #[test]
+    fn live_executing_counts_excludes_terminated_and_counts_executing() {
+        let mut g = GraphState::default();
+        for n in [
+            node("a", AgentStatus::Idle),
+            node("b", AgentStatus::Executing),
+            node("c", AgentStatus::Executing),
+            node("d", AgentStatus::Errored),
+            node("e", AgentStatus::Terminated),
+        ] {
+            g.nodes.insert(n.id.clone(), n);
+        }
+        // a, b, c, d are live (e is terminated); b, c are executing.
+        assert_eq!(g.live_executing_counts(), (4, 2));
+    }
+
+    #[test]
+    fn live_executing_counts_empty_graph_is_zero() {
+        assert_eq!(GraphState::default().live_executing_counts(), (0, 0));
+    }
+
+    #[test]
+    fn live_executing_counts_all_terminated_is_zero() {
+        let mut g = GraphState::default();
+        for n in [
+            node("a", AgentStatus::Terminated),
+            node("b", AgentStatus::Terminated),
+        ] {
+            g.nodes.insert(n.id.clone(), n);
+        }
+        assert_eq!(g.live_executing_counts(), (0, 0));
+    }
+
+    #[test]
+    fn live_executing_counts_includes_ephemeral_forks() {
+        // Forks are agents too — Stop-all / Clear-all act on them, so they
+        // count toward the live total (unlike the force sim, which excludes
+        // them). A live executing fork bumps both tallies.
+        let mut g = GraphState::default();
+        for n in [
+            node("parent", AgentStatus::Idle),
+            fork("fork", "parent", AgentStatus::Executing),
+            fork("dead-fork", "parent", AgentStatus::Terminated),
+        ] {
+            g.nodes.insert(n.id.clone(), n);
+        }
+        // parent + live fork are live; the executing fork is the 1 executing;
+        // terminated fork is skipped.
+        assert_eq!(g.live_executing_counts(), (2, 1));
+    }
 }
 
 impl SimState {

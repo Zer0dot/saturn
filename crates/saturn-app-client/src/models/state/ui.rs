@@ -125,6 +125,13 @@ pub struct UiState {
     /// CreateButton can open the modal without a separate provider-router.
     pub settings_modal_open: bool,
 
+    /// Confirm-modal gates for the canvas-wide Stop-all / Clear-all actions.
+    /// The trigger buttons live in the Settings modal's Canvas Controls
+    /// section; the confirm modals render at the toolbar root, so these flags
+    /// bridge the two. Transient — not persisted.
+    pub confirm_stop_all: bool,
+    pub confirm_clear_all: bool,
+
     /// Parallax tracker for the viewport-anchored chart backdrop (ring band +
     /// starfield). Mirrors `camera.{x,y}` for pan operations but is **not
     /// updated by zoom-around-cursor** — so the rings/stars don't shift when
@@ -173,6 +180,8 @@ impl Default for UiState {
             typewriter_rate_cps: 90.0,
             typewriter_drain_multiplier: 3.0,
             settings_modal_open: false,
+            confirm_stop_all: false,
+            confirm_clear_all: false,
             parallax_pan: (500.0, 350.0),
         }
     }

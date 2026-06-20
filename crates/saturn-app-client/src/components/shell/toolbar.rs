@@ -1,14 +1,13 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use super::settings_modal::{GithubLogo, SettingsModal};
+use super::settings_modal::SettingsModal;
 use super::ModalBackdrop;
 use super::QUESTIONS_PANEL_ANCHOR_ID;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::hooks::use_tick;
 use crate::models::{
-    AgentStatus, AskUserState, CurrentUserState, DispatcherState, GithubAuthState, GraphState,
-    ToastKind, ToastState, UiState,
+    AskUserState, CurrentUserState, DispatcherState, GraphState, ToastKind, ToastState, UiState,
 };
 use crate::net::api;
 
@@ -37,33 +36,18 @@ pub fn Toolbar() -> Element {
     let current_user = use_context::<Signal<CurrentUserState>>();
 
     let ask_user = use_context::<Signal<AskUserState>>();
-    let github_auth = use_context::<Signal<GithubAuthState>>();
-    let mut dispatcher = use_context::<Signal<DispatcherState>>();
+    let dispatcher = use_context::<Signal<DispatcherState>>();
 
-    let mut show_stop_all = use_signal(|| false);
-    let mut show_clear_all = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
-    // In-flight gate for the dispatcher pause/resume POST. Local to the
-    // toolbar; the spinner replaces the icon while the call is mid-flight.
-    let mut dispatcher_busy = use_signal(|| false);
     let paused = dispatcher.read().paused;
 
     // Single read of `graph` so the component subscribes once and we don't
-    // risk a transient .write() racing with the other reads as the file
-    // grows. Stop-all live/executing counts target non-terminated agents.
+    // risk a transient .write() racing with the other reads. Live/executing
+    // counts (non-terminated) gate + label the Stop-all / Clear-all modals,
+    // whose trigger buttons now live in the Settings modal's Canvas Controls.
     let (agent_count, live_count, executing_count) = {
         let g = graph.read();
-        let mut live = 0u32;
-        let mut executing = 0u32;
-        for node in g.nodes.values() {
-            if matches!(node.status, AgentStatus::Terminated) {
-                continue;
-            }
-            live += 1;
-            if matches!(node.status, AgentStatus::Executing) {
-                executing += 1;
-            }
-        }
+        let (live, executing) = g.live_executing_counts();
         (g.agent_count(), live, executing)
     };
     let display_name = current_user
@@ -146,151 +130,6 @@ pub fn Toolbar() -> Element {
                         }
                     }
                 }
-                // Dispatcher pause / resume — frictionless single click (no
-                // confirm). Pause is reversible and the banner makes the state
-                // obvious. Optimistic local state update on POST response so
-                // the UI doesn't wait for the SSE round-trip; the matching
-                // `dispatcher.paused` / `.resumed` event arrives shortly after
-                // and just re-asserts the same state (idempotent writes).
-                button {
-                    class: if paused {
-                        "text-amber-400 hover:text-amber-300 p-1 rounded transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-                    } else {
-                        "text-gray-400 hover:text-white p-1 rounded transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-                    },
-                    title: if dispatcher_busy() {
-                        if paused { "Resuming…".to_string() } else { "Pausing…".to_string() }
-                    } else if paused {
-                        "Resume dispatcher".to_string()
-                    } else {
-                        "Pause dispatcher (freezes new dispatch ticks, currently-running turns finish)".to_string()
-                    },
-                    disabled: dispatcher_busy(),
-                    onclick: move |_| {
-                        if dispatcher_busy() { return; }
-                        dispatcher_busy.set(true);
-                        let was_paused = dispatcher.read().paused;
-                        wasm_bindgen_futures::spawn_local(async move {
-                            if was_paused {
-                                let result = api::resume_dispatcher().await;
-                                // `try_write` in case the toolbar unmounted
-                                // mid-call (extremely unlikely — toolbar is
-                                // mounted for the app's lifetime once logged
-                                // in — but mirrors the Stop pattern).
-                                if let Ok(mut b) = dispatcher_busy.try_write() {
-                                    *b = false;
-                                }
-                                match result {
-                                    Ok(()) => {
-                                        if let Ok(mut d) = dispatcher.try_write() {
-                                            d.paused = false;
-                                            d.paused_since = None;
-                                        }
-                                    }
-                                    Err(e) => report_api_error(&mut toasts, "Resume dispatcher", e),
-                                }
-                            } else {
-                                let result = api::pause_dispatcher().await;
-                                if let Ok(mut b) = dispatcher_busy.try_write() {
-                                    *b = false;
-                                }
-                                match result {
-                                    Ok(status) => {
-                                        if let Ok(mut d) = dispatcher.try_write() {
-                                            d.paused = status.paused;
-                                            d.paused_since = status.paused_since;
-                                        }
-                                    }
-                                    Err(e) => report_api_error(&mut toasts, "Pause dispatcher", e),
-                                }
-                            }
-                        });
-                    },
-                    if dispatcher_busy() {
-                        span { class: "inline-block animate-spin text-sm leading-none", "⟳" }
-                    } else if paused {
-                        // Play / resume triangle.
-                        svg {
-                            class: "w-4 h-4",
-                            view_box: "0 0 20 20",
-                            fill: "currentColor",
-                            path { d: "M5 4l11 6-11 6V4z" }
-                        }
-                    } else {
-                        // Pause — two vertical bars.
-                        svg {
-                            class: "w-4 h-4",
-                            view_box: "0 0 20 20",
-                            fill: "currentColor",
-                            path { d: "M6 4h3v12H6zM11 4h3v12h-3z" }
-                        }
-                    }
-                }
-                // Stop-all — halts every non-terminated agent in one fan-out.
-                // Disabled when there's nothing to stop. Opens a confirm modal
-                // because canvas-wide halts are easy to misfire.
-                button {
-                    class: if live_count > 0 {
-                        "text-gray-400 hover:text-red-400 p-1 rounded transition-colors"
-                    } else {
-                        "text-gray-700 p-1 rounded cursor-not-allowed"
-                    },
-                    title: if live_count > 0 {
-                        format!("Stop all {live_count} active agents")
-                    } else {
-                        "No active agents to stop".to_string()
-                    },
-                    disabled: live_count == 0,
-                    onclick: move |_| {
-                        if live_count > 0 {
-                            show_stop_all.set(true);
-                        }
-                    },
-                    svg {
-                        class: "w-4 h-4",
-                        view_box: "0 0 20 20",
-                        fill: "currentColor",
-                        // Simple stop square — universal "halt" affordance.
-                        path {
-                            d: "M5 5h10v10H5z",
-                        }
-                    }
-                }
-                // Clear-all — drains every non-terminated agent's inbox in
-                // one two-pass call. Cascade-aware (failed askers' callbacks
-                // get notified, ephemeral forks may auto-terminate). Disabled
-                // when there are no live agents to clear.
-                button {
-                    class: if live_count > 0 {
-                        "text-gray-400 hover:text-red-400 p-1 rounded transition-colors"
-                    } else {
-                        "text-gray-700 p-1 rounded cursor-not-allowed"
-                    },
-                    title: if live_count > 0 {
-                        format!("Clear every inbox on the canvas ({live_count} agents)")
-                    } else {
-                        "No live agents to clear".to_string()
-                    },
-                    disabled: live_count == 0,
-                    onclick: move |_| {
-                        if live_count > 0 {
-                            show_clear_all.set(true);
-                        }
-                    },
-                    svg {
-                        class: "w-4 h-4",
-                        view_box: "0 0 20 20",
-                        fill: "currentColor",
-                        // Trash glyph — reads as "wipe / drain". Distinct
-                        // shape from Stop-all's solid square so they don't
-                        // collide visually when sitting side by side.
-                        path {
-                            fill_rule: "evenodd",
-                            d: "M8 3a1 1 0 00-1 1v1H4a1 1 0 100 2h12a1 1 0 100-2h-3V4a1 1 0 00-1-1H8zM5 8a1 1 0 011 1v7a2 2 0 002 2h4a2 2 0 002-2V9a1 1 0 112 0v7a4 4 0 01-4 4H8a4 4 0 01-4-4V9a1 1 0 011-1z",
-                            clip_rule: "evenodd",
-                        }
-                    }
-                }
                 // Questions inbox badge
                 {
                     let q_count = ask_user.read().pending.len();
@@ -334,41 +173,6 @@ pub fn Toolbar() -> Element {
                         }
                     }
                 }
-                // GitHub connection indicator
-                {
-                    let gh = github_auth.read().clone();
-                    let (visible, connected, tooltip) = match gh {
-                        GithubAuthState::Connected { ref login, .. } => {
-                            (true, true, format!("GitHub: @{login}"))
-                        }
-                        GithubAuthState::Disconnected => (
-                            true,
-                            false,
-                            "GitHub not connected — click to connect".to_string(),
-                        ),
-                        GithubAuthState::NotConfigured | GithubAuthState::Unknown => {
-                            (false, false, String::new())
-                        }
-                    };
-                    rsx! {
-                        if visible {
-                            button {
-                                class: if connected {
-                                    "text-cream hover:text-gold p-1 rounded transition-colors"
-                                } else {
-                                    "text-mute hover:text-cream p-1 rounded transition-colors"
-                                },
-                                title: "{tooltip}",
-                                onclick: move |_| {
-                                    let mut ui_w = ui.write();
-                                    ui_w.questions_panel_open = false;
-                                    ui_w.settings_modal_open = true;
-                                },
-                                GithubLogo { size: 16 }
-                            }
-                        }
-                    }
-                }
                 // Settings gear icon
                 button {
                     class: "text-mute hover:text-cream p-1 rounded transition-colors",
@@ -398,13 +202,13 @@ pub fn Toolbar() -> Element {
                 on_close: move |_| ui.write().settings_modal_open = false,
             }
         }
-        if show_stop_all() {
+        if ui.read().confirm_stop_all {
             StopAllModal {
                 live_count,
                 executing_count,
-                on_close: move |_| show_stop_all.set(false),
+                on_close: move |_| ui.write().confirm_stop_all = false,
                 on_confirmed: move |resp: api::StopAllResponse| {
-                    show_stop_all.set(false);
+                    ui.write().confirm_stop_all = false;
                     // "callback" matches the modal body + per-agent toast
                     // wording; the Saturn wire field is `obligations_failed_total`
                     // but operators think in "callbacks" / "questions."
@@ -426,17 +230,17 @@ pub fn Toolbar() -> Element {
                     toasts.write().push(ToastKind::Info, msg);
                 },
                 on_error: move |e: String| {
-                    show_stop_all.set(false);
+                    ui.write().confirm_stop_all = false;
                     report_api_error(&mut toasts, "Stop all", e);
                 },
             }
         }
-        if show_clear_all() {
+        if ui.read().confirm_clear_all {
             ClearAllModal {
                 live_count,
-                on_close: move |_| show_clear_all.set(false),
+                on_close: move |_| ui.write().confirm_clear_all = false,
                 on_confirmed: move |resp: api::ClearAllResponse| {
-                    show_clear_all.set(false);
+                    ui.write().confirm_clear_all = false;
                     // Authoritative cascade counters come from the response;
                     // we build the toast incrementally so zero-count branches
                     // collapse cleanly (matches the inbox-clear toast pattern).
@@ -467,7 +271,7 @@ pub fn Toolbar() -> Element {
                     toasts.write().push(ToastKind::Info, parts.join(" — "));
                 },
                 on_error: move |e: String| {
-                    show_clear_all.set(false);
+                    ui.write().confirm_clear_all = false;
                     report_api_error(&mut toasts, "Clear all", e);
                 },
             }

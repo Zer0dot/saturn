@@ -209,7 +209,7 @@ fn GithubConnectedView(
 
 /// Inline GitHub octocat logo. Size is in pixels.
 #[component]
-pub fn GithubLogo(size: i32) -> Element {
+fn GithubLogo(size: i32) -> Element {
     rsx! {
         svg {
             width: "{size}",
