@@ -194,11 +194,27 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
         .connect_with(opts)
         .await?;
     let result = async {
-        // GitHub OAuth bearer token (plaintext, singleton row): drop it so the
-        // canvas restores as "GitHub not connected" — re-OAuth is one click.
-        sqlx::query("DELETE FROM github_connection")
+        // GitHub App installation: the installation id ties this canvas to a
+        // specific App on a specific account, meaningless once restored
+        // elsewhere. Drop it so the canvas restores as "GitHub not connected" —
+        // re-installing is one click. No bearer token lives here; installation
+        // tokens are minted on demand. The curated canvas repo pool is scoped
+        // to that installation, so it goes too.
+        sqlx::query("DELETE FROM github_installation")
             .execute(&conn)
             .await?;
+        sqlx::query("DELETE FROM github_repo_pool")
+            .execute(&conn)
+            .await?;
+        // Per-agent repo grants are likewise tied to the dropped installation.
+        sqlx::query("DELETE FROM github_agent_repo")
+            .execute(&conn)
+            .await?;
+        // The GitHub App registration holds the encrypted App private key —
+        // full control of the App. It's instance-specific (tied to this
+        // instance's credential key) and meaningless once restored elsewhere,
+        // so drop it; the instance re-provisions its App on next setup.
+        sqlx::query("DELETE FROM github_app").execute(&conn).await?;
         // Inbound webhook tokens are URL-as-capability secrets (plaintext).
         // Null the column AND remove the same token from the config URL
         // (`$.url`); the integration row survives (context_prefix etc.) and can
@@ -418,13 +434,31 @@ mod tests {
         let pool = crate::create_pool(&cfg).await.unwrap();
         crate::run_migrations(&pool).await.unwrap();
         crate::db::ensure_system_user(&pool).await.unwrap();
-        crate::db::save_github_connection(
+        crate::db::save_github_installation(
             &pool,
-            "ghp_secret_token",
-            "repo",
+            42,
             "octocat",
+            Some("User"),
+            "saturn-app",
+            "saturn-app[bot]",
+            Some(99887766),
+            Some("selected"),
+            None,
+        )
+        .await
+        .unwrap();
+        // A GitHub App registration carrying an (opaque) encrypted private key —
+        // must be scrubbed on export.
+        crate::db::save_github_app(
+            &pool,
+            4082501,
+            "saturn-app",
+            None,
+            b"enc-private-key-blob",
             None,
             None,
+            Some("manifest"),
+            Some("octocat"),
             None,
         )
         .await
@@ -471,12 +505,17 @@ mod tests {
             .unwrap();
         assert_eq!(agents, 1);
 
-        // GitHub token row dropped; webhook token nulled.
-        let gh: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_connection")
+        // GitHub installation row dropped; webhook token nulled.
+        let gh: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_installation")
             .fetch_one(&snap)
             .await
             .unwrap();
-        assert_eq!(gh, 0, "github_connection must be scrubbed");
+        assert_eq!(gh, 0, "github_installation must be scrubbed");
+        let app: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_app")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(app, 0, "github_app registration must be scrubbed");
         let live_tokens: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM integrations WHERE webhook_token IS NOT NULL")
                 .fetch_one(&snap)

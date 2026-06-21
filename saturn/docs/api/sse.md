@@ -61,8 +61,10 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `schedule.fire_forked` | schedule_id, target_id, fork_id, callback_id, message | Ephemeral schedule fired and forked the target |
 | `user.callback_fulfilled` | callback_id, user_id, response, options | A user's outbound ask was answered — `response` carries the fork's reply inline |
 | `user.callback_failed` | callback_id, user_id, reason | A user's outbound ask failed (responder fork terminated or message deleted before processing) |
-| `github.connected` | github_login, by_user_id | A user completed GitHub OAuth; token now available to agents |
-| `github.disconnected` | by_user_id | A user cleared the GitHub connection |
+| `github.connected` | github_login, by_user_id | A user installed the GitHub App (`github_login` carries the installed-on account); tokens now available to agents |
+| `github.disconnected` | by_user_id | A user forgot the GitHub App installation |
+| `github.app_deprovisioned` | by_user_id | The instance forgot its self-provisioned GitHub App (full reset → not provisioned) |
+| `github.app_provisioned` | owner_login, by_user_id | The instance self-provisioned its GitHub App via the manifest flow (`owner_login` = the account it was created under, may be null); refresh the connect panel out of the not-provisioned state |
 | `integration.created` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration created via `/agents/{id}/integrations`. `by` carries typed creator provenance. |
 | `integration.updated` | id, agent_id, kind, fields_changed, by: { kind: "user"\|"agent", id: "..." } | Integration mutated; lightweight signal — visualizer refetches the affected integration |
 | `integration.deleted` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration removed (row gone). |
@@ -572,18 +574,18 @@ A user's outbound ask failed before being answered. Reasons:
 ```json
 {
   "type": "github_connected",
-  "github_login": "octocat",
+  "github_login": "acme-org",
   "by_user_id": "user-uuid"
 }
 ```
 
-Emitted after a successful `GET /auth/github/callback`. Fires once, for all canvas subscribers — any logged-in user watching the SSE stream sees it. The visualizer should:
+`github_login` carries the installed-on account (the wire field name is retained for back-compat). Emitted after a successful `GET /auth/github/callback`. Fires once, for all canvas subscribers — any logged-in user watching the SSE stream sees it. The visualizer should:
 
-1. Refresh GitHub status (`GET /auth/github/status`) to get the full profile info (name, scopes, connected_by)
-2. Show a toast to the connecting user ("GitHub connected as @octocat") and a subtler one to others ("Alice connected GitHub as @octocat")
+1. Refresh GitHub status (`GET /auth/github/status`) for the full installation info (bot_login, repository_selection, connected_by)
+2. Show a toast to the installing user ("GitHub connected as @acme-org") and a subtler one to others ("Alice connected GitHub as @acme-org")
 3. Flip any "Connect GitHub" buttons to "Disconnect" / show the connected account
 
-Agents pick up the new token on their next bash-tool invocation — this event is purely for UI purposes on the visualizer side.
+Agents pick up a freshly minted token on their next bash-tool invocation — this event is purely for UI purposes on the visualizer side.
 
 ### github.disconnected
 
@@ -595,6 +597,29 @@ Agents pick up the new token on their next bash-tool invocation — this event i
 ```
 
 Emitted after a successful `POST /auth/github/disconnect`. Visualizer should flip UI back to disconnected state. Already-running bash commands that captured `GH_TOKEN` complete normally — Saturn does not interrupt them.
+
+### github.app_provisioned
+
+```json
+{
+  "type": "github_app_provisioned",
+  "owner_login": "acme-org",
+  "by_user_id": "user-uuid"
+}
+```
+
+Emitted after the manifest flow stores a self-provisioned GitHub App (`GET /auth/github/app/callback`). `owner_login` is the account the App was created under (null if GitHub didn't return one). The App is provisioned but not yet installed — the visualizer should advance the connect panel from "not provisioned" to "install on repos".
+
+### github.app_deprovisioned
+
+```json
+{
+  "type": "github_app_deprovisioned",
+  "by_user_id": "user-uuid"
+}
+```
+
+Emitted after `POST /auth/github/app/deprovision` forgets a self-provisioned App (full reset — drops the stored key + installation). The visualizer should drop the connect panel back to "not provisioned".
 
 ### trigger.fired
 
@@ -757,13 +782,15 @@ agent.compaction_completed {summary_len: 2400}
 agent.history_updated (compacted summary entry)
 ```
 
-### GitHub OAuth
+### GitHub App
 
 ```
   -- User clicks "Connect GitHub" → full-page navigation to /auth/github/start
-  -- GitHub redirects back to /auth/github/callback, Saturn finishes the flow
-github.connected {github_login: "octocat", by_user_id: "alice-uuid"}
+  -- GitHub redirects back to /auth/github/callback, Saturn finishes the install
+github.connected {github_login: "acme-org", by_user_id: "alice-uuid"}
   -- All subscribers refresh status + update UI --
   -- Later, someone clicks Disconnect
 github.disconnected {by_user_id: "alice-uuid"}
+github.app_provisioned {owner_login: "acme-org", by_user_id: "alice-uuid"}
+github.app_deprovisioned {by_user_id: "alice-uuid"}
 ```

@@ -1,6 +1,7 @@
 use crate::context;
-use crate::db::{self, Agent, GithubConnection, Integration};
+use crate::db::{self, Agent, Integration};
 use crate::events::{self, SystemEvent};
+use crate::github_app::GithubAuth;
 use crate::tools::{self, ToolContext, ToolResult};
 use futures::StreamExt;
 use genai::chat::{ChatMessage, ChatRequest, ChatStreamEvent, ContentPart, ToolResponse};
@@ -122,7 +123,7 @@ impl ExecutorContext {
         agent: &Agent,
         messages: &mut Vec<ChatMessage>,
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
-        github: Option<&GithubConnection>,
+        github: Option<&GithubAuth>,
     ) -> Result<bool, ExecutorError> {
         // Resolve at turn start; refreshed mid-turn after any tool that may
         // have mutated `agent_integrations` (see `INTEGRATION_MUTATING_TOOLS`
@@ -540,6 +541,7 @@ impl ExecutorContext {
                 workspace_dir: self.workspace_dir.as_deref(),
                 shared_dir: self.shared_dir.as_deref(),
                 github,
+                github_config: &self.github_config,
                 credential_key: &self.credential_key,
                 mcp: &self.mcp,
                 mcp_namespace_map: &mcp_namespace_map,

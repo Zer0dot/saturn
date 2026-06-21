@@ -1,4 +1,5 @@
-use crate::db::{self, Agent, GithubConnection, Message};
+use crate::db::{self, Agent, Message};
+use crate::github_app::GithubAuth;
 use genai::chat::{ChatMessage, ContentPart};
 use tracing::warn;
 
@@ -17,7 +18,7 @@ impl ExecutorContext {
         user_parts: Vec<ContentPart>,
         from_label: &str,
         history: Vec<ChatMessage>,
-        github: Option<&GithubConnection>,
+        github: Option<&GithubAuth>,
     ) -> Result<Vec<ChatMessage>, ExecutorError> {
         let mut system_prompt = build_system_prompt(
             agent,

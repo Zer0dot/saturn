@@ -14,9 +14,10 @@ use super::{
     delete_http_integration, delete_schedule, delete_skill, delete_watcher, edit_file,
     get_timezone, http_integration, install_common_integration, list_common_integrations,
     list_http_integrations, list_pending_callbacks, list_schedules, list_watchers, read_file,
-    read_skill, read_upload, search_agents, search_integrations, send_message, spawn_agent,
-    uninstall_common_integration, update_http_integration, update_schedule, update_skill,
-    update_watcher, use_skill, web_search, workstream, write_file, ToolContext, ToolResult,
+    read_skill, read_upload, request_github_repo, search_agents, search_integrations, send_message,
+    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
+    update_skill, update_watcher, use_skill, web_search, workstream, write_file, ToolContext,
+    ToolResult,
 };
 
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
@@ -131,6 +132,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "ask_user" => ask_user::exec(ctx, args).await,
         "ask_agent" => ask_agent::exec(ctx, args).await,
         "list_pending_callbacks" => list_pending_callbacks::exec(ctx, args).await,
+        "request_github_repo" => request_github_repo::exec(ctx, args).await,
         "enter_workstream" => workstream::exec_enter(ctx, args).await,
         "exit_workstream" => workstream::exec_exit(ctx, args).await,
         "invite_to_workstream" => workstream::exec_invite(ctx, args).await,

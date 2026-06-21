@@ -9,16 +9,26 @@ use crate::models::{
     AgentNode, AgentStatus, Edge, EdgeKey, GraphState, NodePositions, Position, ToastKind, UiState,
 };
 
-/// Map a Saturn GitHub OAuth error code (arriving via `?github_auth=error&code=...`)
+/// Map a Saturn GitHub App error code (arriving via `?github_auth=error&code=...`)
 /// to a user-facing toast message. Falls back to showing the raw code.
 pub fn github_error_toast(code: &str) -> (ToastKind, String) {
     match code {
-        "oauth_denied" => (ToastKind::Info, "GitHub connection cancelled".into()),
-        "invalid_state" | "missing_code" | "missing_state" => (
+        "install_denied" => (ToastKind::Info, "GitHub App install cancelled".into()),
+        "provision_denied" => (ToastKind::Info, "GitHub App setup cancelled".into()),
+        "already_provisioned" => (ToastKind::Info, "A GitHub App is already set up".into()),
+        "invalid_state" | "missing_installation" | "bad_installation" | "missing_code" => (
             ToastKind::Error,
             "GitHub authentication failed — please try again".into(),
         ),
-        "oauth_exchange_failed" | "github_user_fetch_failed" => (
+        "session_lost" | "session_mismatch" => (
+            ToastKind::Error,
+            "Your session changed mid-setup — please sign in and try again".into(),
+        ),
+        "conversion_failed" => (
+            ToastKind::Error,
+            "GitHub couldn't create the App — please try again".into(),
+        ),
+        "installation_fetch_failed" => (
             ToastKind::Error,
             "GitHub API unreachable — try again later".into(),
         ),
@@ -218,4 +228,59 @@ pub fn mock_graph() -> (GraphState, NodePositions) {
             display_ready: true,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::github_error_toast;
+    use crate::models::ToastKind;
+
+    #[test]
+    fn github_error_toast_maps_install_and_manifest_labels() {
+        // Cancel / already-done are informational, not errors.
+        for label in ["install_denied", "provision_denied", "already_provisioned"] {
+            assert!(
+                matches!(github_error_toast(label), (ToastKind::Info, _)),
+                "{label} should be Info"
+            );
+        }
+        // Real failures (both flows) surface as errors. Covers every label the
+        // runtime actually emits (saturn/src/api/auth_github.rs) that maps to a
+        // non-fallback arm.
+        for label in [
+            "invalid_state",
+            "missing_installation",
+            "bad_installation",
+            "missing_code",
+            "session_mismatch",
+            "session_lost",
+            "conversion_failed",
+            "installation_fetch_failed",
+            "db_error",
+        ] {
+            assert!(
+                matches!(github_error_toast(label), (ToastKind::Error, _)),
+                "{label} should be Error"
+            );
+            // ...and must use its explicit friendly message, NOT the generic
+            // fallback (which echoes the raw code). The fallback is also `Error`,
+            // so the kind check alone can't catch a label silently dropped from
+            // its arm — this assertion does.
+            let (_, msg) = github_error_toast(label);
+            assert!(
+                !msg.contains(label),
+                "{label} fell through to the code-echoing fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn github_error_toast_unknown_code_falls_back_without_panicking() {
+        let (kind, msg) = github_error_toast("some_unmapped_code");
+        assert!(matches!(kind, ToastKind::Error));
+        assert!(
+            msg.contains("some_unmapped_code"),
+            "fallback echoes the code"
+        );
+    }
 }

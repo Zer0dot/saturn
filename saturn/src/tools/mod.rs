@@ -48,6 +48,7 @@ pub mod read_file;
 mod read_skill;
 mod read_upload;
 mod registry;
+pub mod request_github_repo;
 pub mod sandbox;
 mod search_agents;
 mod search_integrations;
@@ -72,8 +73,9 @@ pub use registry::{
 
 use crate::config::{ResolvedTiers, ToolsConfig};
 use crate::credentials::CredentialKey;
-use crate::db::{GithubConnection, Integration};
+use crate::db::Integration;
 use crate::events::SystemEvent;
+use crate::github_app::GithubAuth;
 use crate::mcp::McpSupervisor;
 use genai::chat::ContentPart;
 use protected::ProtectedPaths;
@@ -122,9 +124,12 @@ pub struct ToolContext<'a> {
     pub workspace_dir: Option<&'a std::path::Path>,
     /// Shared workspace directory (None = legacy).
     pub shared_dir: Option<&'a std::path::Path>,
-    /// Connected GitHub account, if any. When present, bash gains `GH_TOKEN`
-    /// and `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars.
-    pub github: Option<&'a GithubConnection>,
+    /// Resolved GitHub App auth, if connected. When present, bash gains
+    /// `GH_TOKEN` and `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars.
+    pub github: Option<&'a GithubAuth>,
+    /// GitHub App config — `request_github_repo` reads it to validate a
+    /// requested repo against the installation before asking for approval.
+    pub github_config: &'a crate::config::GithubConfig,
     /// Symmetric encryption key for credential storage. Used by
     /// `create_http_integration` (to encrypt user-supplied credentials at
     /// `ask_user` answer time) and `http_integration::exec` (to decrypt and apply

@@ -270,6 +270,17 @@ pub enum SystemEvent {
     GithubDisconnected {
         by_user_id: String,
     },
+    /// The instance self-provisioned its GitHub App via the manifest flow. Lets
+    /// other sessions refresh the connect panel out of the NOT_PROVISIONED state.
+    GithubAppProvisioned {
+        owner_login: Option<String>,
+        by_user_id: String,
+    },
+    /// The instance forgot its self-provisioned GitHub App (full reset). Lets
+    /// other sessions refresh the connect panel back to NOT_PROVISIONED.
+    GithubAppDeprovisioned {
+        by_user_id: String,
+    },
     /// New integration created via `/agents/{id}/integrations`. The `by`
     /// field carries typed creator provenance (User or Agent).
     IntegrationCreated {
@@ -417,6 +428,8 @@ impl SystemEvent {
             Self::UserCallbackFailed { .. } => "user.callback_failed",
             Self::GithubConnected { .. } => "github.connected",
             Self::GithubDisconnected { .. } => "github.disconnected",
+            Self::GithubAppProvisioned { .. } => "github.app_provisioned",
+            Self::GithubAppDeprovisioned { .. } => "github.app_deprovisioned",
             Self::IntegrationCreated { .. } => "integration.created",
             Self::IntegrationUpdated { .. } => "integration.updated",
             Self::IntegrationDeleted { .. } => "integration.deleted",

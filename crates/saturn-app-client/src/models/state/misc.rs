@@ -165,21 +165,44 @@ pub struct LightboxState {
     pub url: Option<String>,
 }
 
-/// GitHub OAuth connection state. Sourced from Saturn via `GET /auth/github/status`
-/// and updated live through `github.connected` / `github.disconnected` SSE events.
+/// GitHub App connection state — the connect-panel state machine. Sourced from
+/// Saturn via `GET /auth/github/status` and updated live through
+/// `github.connected` / `github.disconnected` / `github.app_provisioned` SSE
+/// events. Lifecycle: `NotProvisioned` → (set up) → `Provisioned` → (install) →
+/// `Connected`, with `KeyError` as a stuck-but-provisioned branch.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum GithubAuthState {
     /// Before bootstrap fetch has resolved.
     #[default]
     Unknown,
-    /// Server has no OAuth credentials — Connect/Disconnect won't work.
+    /// The instance's redirect URLs aren't configured, so neither provisioning
+    /// nor install can run — the operator must set them.
     NotConfigured,
-    /// Server is configured but no account is currently linked.
-    Disconnected,
+    /// URLs are configured but no App exists yet (no manifest row, no config
+    /// key). Offer "Set up GitHub".
+    NotProvisioned,
+    /// A stored App registration exists but its private key won't decrypt with
+    /// this instance's credential key — provisioned-but-unusable. Re-provision.
+    KeyError,
+    /// An App is provisioned (manifest or config) but not yet installed on any
+    /// repositories. Offer "Install on repos".
+    Provisioned {
+        /// `"manifest"` | `"config"` — how the App was provisioned.
+        source: Option<String>,
+        /// Account the App was created under (manifest only).
+        owner_login: Option<String>,
+    },
+    /// App installed — agents can act on the installed repos.
     Connected {
-        login: String,
-        name: Option<String>,
-        scopes: String,
+        /// Account (org/user) the App is installed on.
+        account: String,
+        /// Bot identity `{slug}[bot]` agents act as.
+        bot_login: String,
+        /// `"all"` | `"selected"` — how the user scoped the App at install time.
+        repository_selection: String,
         connected_by: Option<crate::models::UserRef>,
+        /// `"manifest"` | `"config"` — provenance of the resolved App. Only a
+        /// `manifest` App can be "forgotten" (deprovisioned) from the UI.
+        source: Option<String>,
     },
 }

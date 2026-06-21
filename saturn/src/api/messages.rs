@@ -13,6 +13,7 @@ use axum::routing::{delete, get, post};
 use axum::Json;
 
 mod credentials;
+mod github_grant;
 
 #[derive(serde::Deserialize)]
 pub struct InboxQuery {
@@ -404,6 +405,17 @@ async fn handle_callback_response(
     };
     if let Err(resp) = credential_outcome {
         return resp;
+    }
+
+    // Non-credential purpose hooks (the answer is NOT redacted): run approval
+    // side effects before framing the agent's answer. request_github_repo
+    // records the per-agent repo grant on "Approve".
+    if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE) {
+        if let Err(resp) =
+            github_grant::handle_github_repo_grant(state, agent_id, &callback, &body.payload).await
+        {
+            return resp;
+        }
     }
 
     let atts = if body.attachments.is_empty() {

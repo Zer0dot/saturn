@@ -92,25 +92,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "bash: executing command"
     );
 
-    // Build extra_env. GitHub auth env is injected when a canvas-wide
-    // connection is active: `gh` CLI picks up `GH_TOKEN`; `git` uses the
-    // credential helper configured by `gh auth setup-git`. Commit identity
-    // is set so `git commit` attributes to the connected account, not to
-    // whatever default the agent user has.
+    // Build extra_env. GitHub auth env is injected when a GitHub App is
+    // connected: `gh` CLI picks up `GH_TOKEN` (a repo-scoped installation
+    // token); `git` uses the credential helper configured by `gh auth
+    // setup-git`. Commit identity is set so `git commit` attributes to the
+    // App's `{slug}[bot]` account, not whatever default the agent user has.
     let mut extra_env: Vec<(&str, &str)> = Vec::new();
-    let commit_email_owned;
     if let Some(gh) = ctx.github {
-        extra_env.push(("GH_TOKEN", gh.access_token.as_str()));
-        extra_env.push(("GITHUB_TOKEN", gh.access_token.as_str()));
-        let commit_name = gh.github_name.as_deref().unwrap_or(&gh.github_login);
-        commit_email_owned = gh
-            .github_email
-            .clone()
-            .unwrap_or_else(|| format!("{}@users.noreply.github.com", gh.github_login));
-        extra_env.push(("GIT_AUTHOR_NAME", commit_name));
-        extra_env.push(("GIT_AUTHOR_EMAIL", commit_email_owned.as_str()));
-        extra_env.push(("GIT_COMMITTER_NAME", commit_name));
-        extra_env.push(("GIT_COMMITTER_EMAIL", commit_email_owned.as_str()));
+        extra_env.push(("GH_TOKEN", gh.token.as_str()));
+        extra_env.push(("GITHUB_TOKEN", gh.token.as_str()));
+        extra_env.push(("GIT_AUTHOR_NAME", gh.bot_login.as_str()));
+        extra_env.push(("GIT_AUTHOR_EMAIL", gh.bot_email.as_str()));
+        extra_env.push(("GIT_COMMITTER_NAME", gh.bot_login.as_str()));
+        extra_env.push(("GIT_COMMITTER_EMAIL", gh.bot_email.as_str()));
     }
 
     let working_dir_path = working_dir.as_deref().map(std::path::Path::new);

@@ -132,19 +132,19 @@ command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 # key = "..."
 # # Or via env: SATURN_CREDENTIALS__KEY=...
 
-# GitHub OAuth App — lets users connect a GitHub account to the canvas so
-# agents can use `gh` CLI and git push/pull. Register an OAuth App at
-# github.com/settings/applications/new, set the Authorization callback URL
-# to match `callback_url` below, then fill in both values (the secret
-# preferably via SATURN_GITHUB__CLIENT_SECRET env var). Leave commented out
-# to disable the feature entirely.
+# GitHub App — lets users install an App on a chosen set of repositories so
+# agents get installation tokens scoped to exactly those repos (not an OAuth
+# App's all-or-nothing token). Register an App at github.com/settings/apps/new,
+# set its Setup URL to match `callback_url` below, then fill in app_id/app_slug
+# and provide the private key (PEM) via SATURN_GITHUB__PRIVATE_KEY. Leave
+# commented out to disable the feature entirely.
 #
 # [github]
-# client_id = "Iv1.XXXXXXXXXXXX"
-# # client_secret via env: SATURN_GITHUB__CLIENT_SECRET=...
+# app_id = "123456"
+# app_slug = "my-saturn-app"
+# # private key (PEM) via env: SATURN_GITHUB__PRIVATE_KEY=...
 # callback_url = "http://localhost:3000/api/v1/auth/github/callback"
 # post_auth_redirect = "http://localhost:5173/"
-# scope = "repo read:user user:email workflow"
 
 [tiers]
 cheap = "haiku"

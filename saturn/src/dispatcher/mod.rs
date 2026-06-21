@@ -212,6 +212,9 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
     // caller — sleeping on its fork, not making LLM calls — doesn't occupy a
     // concurrency slot its own fork needs to be dispatched into.
     let sync_parked = crate::skills::sync_wait::new_parked();
+    // Canvas GitHub-App installation-token cache — process-lifetime, shared
+    // across every agent turn so concurrent agents reuse one minted token.
+    let github_token_cache = crate::github_app::GithubTokenCache::new();
     let poll_interval = Duration::from_millis(config.dispatcher.poll_interval_ms);
     info!(
         "Dispatcher starting: poll={}ms, max_concurrent={}, default_model={}",
@@ -568,6 +571,8 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 skills_prompt_cache: skills_prompt_cache.clone(),
                 sync_parked: sync_parked.clone(),
                 watcher_runtime: watcher.clone(),
+                github_config: config.github.clone(),
+                github_token_cache: github_token_cache.clone(),
             };
             let agent_id_guard = agent.id.clone();
             let pool_guard = pool.clone();

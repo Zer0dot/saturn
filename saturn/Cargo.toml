@@ -32,6 +32,11 @@ tiktoken-rs = "0.9"
 sha2 = "0.10"
 hex = "0.4"
 
+# RS256 JWT signing for GitHub App auth (App JWT -> installation access
+# tokens). Verified on crates.io; default `use_pem` feature decodes the App's
+# PEM private key. Reuses `ring`, already in the tree via rustls.
+jsonwebtoken = "9"
+
 # Authenticated symmetric encryption for credential storage.
 chacha20poly1305 = "0.10"
 

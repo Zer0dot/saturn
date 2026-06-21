@@ -216,6 +216,15 @@ pub enum SseEvent {
     #[serde(rename = "github_disconnected")]
     GithubDisconnected { by_user_id: String },
 
+    #[serde(rename = "github_app_provisioned")]
+    GithubAppProvisioned {
+        owner_login: Option<String>,
+        by_user_id: String,
+    },
+
+    #[serde(rename = "github_app_deprovisioned")]
+    GithubAppDeprovisioned { by_user_id: String },
+
     #[serde(rename = "integration_created")]
     IntegrationCreated { agent_id: String },
 

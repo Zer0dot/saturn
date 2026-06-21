@@ -111,16 +111,25 @@ Returns all users that have ever logged in to this Saturn instance, ordered by `
 
 ---
 
-## GitHub OAuth
+## GitHub App
 
-Connects a single GitHub account to this Saturn canvas. All agents share the connection — their `gh` CLI calls and `git push`/`git clone` operations authenticate as the connected account.
+Connects a single GitHub **App installation** to this Saturn canvas. All agents share it — their `gh` CLI calls and `git push`/`git clone` operations authenticate with an installation access token minted scoped to exactly the repositories the App is installed on (not an OAuth App's all-or-nothing `repo` scope), acting as the App's `{slug}[bot]` account.
+
+**Two provisioning sources.** The App identity + private key come from either (a) the **manifest flow** — the instance self-provisions its own App via GitHub's App-Manifest flow and stores the returned key encrypted-at-rest (`source: "manifest"`); or (b) **operator config** — `app_id`/`app_slug`/`private_key` baked into the deployment (`source: "config"`). Manifest is the primary path (zero key handling; works on self-host/local/tenant); config is the fallback. Lifecycle: **not provisioned → (set up) → provisioned → (install) → connected**.
+
+**GitHub Enterprise (GHES):** every flow is base-URL-driven. Set `github_base` (e.g. `https://ghe.example.com`) and `api_base` (e.g. `https://ghe.example.com/api/v3`) in config; the manifest/install/mint calls all target that host.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /auth/github/start | Initiate OAuth redirect to GitHub |
-| GET | /auth/github/callback | OAuth callback (handled by Saturn; do not call from client code) |
-| GET | /auth/github/status | Current connection state (never returns the token) |
-| POST | /auth/github/disconnect | Clear the connection |
+| GET | /auth/github/app/new | Self-provision an App via the manifest flow (auto-submitting form) |
+| GET | /auth/github/app/callback | Manifest redirect target (handled by Saturn; do not call from client code) |
+| POST | /auth/github/app/deprovision | Forget a self-provisioned App entirely (manifest only) |
+| GET | /auth/github/start | Initiate the App install redirect to GitHub |
+| GET | /auth/github/callback | Setup-URL callback (handled by Saturn; do not call from client code) |
+| GET | /auth/github/status | Current connection state (no token is ever stored or returned) |
+| POST | /auth/github/disconnect | Forget the installation locally (keeps the App) |
+| GET | /auth/github/repositories | List installed repos with canvas-pool flags |
+| PUT | /auth/github/pool | Set the canvas repo pool (subset agents may use) |
 
 ### Client flow
 
@@ -129,13 +138,13 @@ Connects a single GitHub account to this Saturn canvas. All agents share the con
 │ Visualizer  │ ─────────────────────────────────────────────────────▶ Saturn
 └─────────────┘
                                                         2. Set state cookie
-                                                        3. 303 → github.com/login/oauth/authorize?...
+                                                        3. 303 → github.com/apps/<slug>/installations/new?state=...
 
-┌────────────┐      4. User authorizes
+┌────────────┐      4. User picks repos & installs the App
 │ github.com │
-└────────────┘      5. 302 → {callback_url}?code=&state=
+└────────────┘      5. 302 → {callback_url}?installation_id=&setup_action=&state=
 
-                    6. Saturn verifies state, exchanges code, fetches /user, saves connection
+                    6. Saturn verifies state, fetches installation metadata (App JWT), saves the row
                     7. 303 → {post_auth_redirect}?github_auth=success
                        (on failure: ?github_auth=error&code=<code>)
 
@@ -149,7 +158,7 @@ The **callback** endpoint is invoked only by GitHub's redirect. The visualizer m
 
 ### GET /auth/github/start
 
-**This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's authorize page can redirect back to the callback on Saturn's origin with cookies intact.
+**This is a full-page navigation, not a fetch.** The browser must actually navigate to this URL so GitHub's install page can redirect back to the callback on Saturn's origin with cookies intact.
 
 **In the visualizer:**
 ```ts
@@ -163,44 +172,44 @@ fetch('/api/v1/auth/github/start', { credentials: 'include' });
 ```
 
 **Behavior:**
-1. Sets a signed HTTP-only `saturn_github_oauth_state` cookie (short-lived, session-scoped) containing a random CSRF state value.
-2. Returns a 303 redirect to `https://github.com/login/oauth/authorize` with `client_id`, `redirect_uri` (the configured `callback_url`), `scope`, and `state` query params.
+1. Sets a signed HTTP-only `saturn_github_oauth_state` cookie (short-lived, session-scoped) carrying a random CSRF nonce bound to the initiating session's user id.
+2. Returns a 303 redirect to `https://github.com/apps/<app_slug>/installations/new` with a `state` query param (the nonce).
 
-**Response:** `303 See Other` with `Location: https://github.com/login/oauth/authorize?...` and `Set-Cookie: saturn_github_oauth_state=...`
+**Response:** `303 See Other` with `Location: https://github.com/apps/<slug>/installations/new?state=...` and `Set-Cookie: saturn_github_oauth_state=...`
 
-**Status:** 303, 401 (`unauthorized`), 503 (`github_not_configured` — server has no GitHub OAuth credentials), 500
+**Status:** 303, 401 (`unauthorized`), 503 (`github_not_configured` — server has no GitHub App credentials), 500
 
 ---
 
 ### GET /auth/github/callback
 
-**Handled by Saturn; do not call from client code.** GitHub redirects the user here after authorization.
+**Handled by Saturn; do not call from client code.** GitHub redirects the user to the App's Setup URL after install.
 
-Query params: `code` + `state` on success, or `error` + `error_description` on denial.
+Query params: `installation_id` + `setup_action` + `state` on success, or `error` + `error_description` on cancellation.
 
 **Behavior on success:**
-1. Verifies the `state` query param matches the signed cookie value (CSRF protection).
-2. POSTs `code` + `client_secret` to GitHub's token endpoint.
-3. GETs `/user` on GitHub's API with the returned token.
-4. Upserts the singleton `github_connection` row (overwrites any previous connection).
-5. Emits `github.connected` SSE event to all canvas subscribers.
-6. Clears the state cookie (single-use).
-7. Returns a 303 redirect to `{post_auth_redirect}?github_auth=success`.
+1. Verifies the `state` query param matches the signed cookie value, and that the completing session is the same one that started the flow (CSRF + cross-session graft protection).
+2. Mints an App JWT (RS256, from the App id + private key) and GETs `/app/installations/{installation_id}` for the account + slug.
+3. Upserts the singleton `github_installation` row (overwrites any previous installation). No token is stored — installation tokens are minted on demand.
+4. Emits `github.connected` SSE event to all canvas subscribers.
+5. Clears the state cookie (single-use).
+6. Returns a 303 redirect to `{post_auth_redirect}?github_auth=success`.
 
 **Behavior on failure:** always a 303 redirect to `{post_auth_redirect}?github_auth=error&code=<error_code>` (so the user lands on the visualizer and the UI can show a toast — never on a raw JSON error page). The state cookie is cleared. Possible `code` values:
 
 | `code` | Meaning |
 |---|---|
-| `oauth_denied` | User clicked "Cancel" on GitHub's consent screen |
-| `missing_code` | GitHub didn't include `code` in the redirect (malformed request) |
+| `install_denied` | User cancelled on GitHub's install screen |
+| `missing_installation` | GitHub didn't include `installation_id` in the redirect (malformed request) |
+| `bad_installation` | `installation_id` was present but not a valid integer |
 | `missing_state` | GitHub didn't include `state` (malformed request) |
 | `invalid_state` | State cookie missing/expired, OR state cookie doesn't match query param (CSRF signal) |
+| `session_mismatch` | The session completing the flow differs from the one that started it |
 | `session_lost` | No session cookie, or the cookie points to a user row that no longer exists (most commonly: Saturn restarted with a wiped DB while the browser kept its old cookie). The fix is to log out and back in. |
-| `oauth_exchange_failed` | GitHub's token endpoint returned non-2xx or malformed JSON |
-| `github_user_fetch_failed` | `GET /user` on GitHub returned non-2xx or malformed JSON |
-| `db_error` | Failed to save the connection row |
+| `installation_fetch_failed` | `GET /app/installations/{id}` on GitHub returned non-2xx or malformed JSON |
+| `db_error` | Failed to save the installation row |
 
-The only case that returns JSON (not a redirect) is `github_not_configured` — when the server has no OAuth credentials, there is no `post_auth_redirect` URL to redirect to. Properly-configured deployments will never hit that.
+The only case that returns JSON (not a redirect) is `github_not_configured` — when the server has no App credentials, there is no `post_auth_redirect` URL to redirect to. Properly-configured deployments will never hit that.
 
 **Auth note:** `/auth/github/callback` is a **public route** (not gated by the session middleware). It reads the session cookie itself and falls back to the `session_lost` redirect on any session problem, so browsers never see raw 401 JSON on the callback hop — even after a DB reset. The companion endpoints (`/start`, `/status`, `/disconnect`) still require a valid session.
 
@@ -210,14 +219,14 @@ The only case that returns JSON (not a redirect) is `github_not_configured` — 
 
 ### GET /auth/github/status
 
-Returns the current connection state. Safe to poll on bootstrap; the response never carries the access token.
+Returns the current connection state. Safe to poll on bootstrap; no access token is ever stored, so none can be returned.
 
 **Response when not connected (200):**
 ```json
 { "configured": true, "connected": false }
 ```
 
-**Response when the server has no OAuth credentials (200):**
+**Response when the server has no App credentials (200):**
 ```json
 { "configured": false, "connected": false }
 ```
@@ -226,10 +235,15 @@ Returns the current connection state. Safe to poll on bootstrap; the response ne
 ```json
 {
   "configured": true,
+  "provisioned": true,
+  "url_configured": true,
+  "source": "manifest",
+  "owner_login": "acme-org",
+  "key_error": false,
   "connected": true,
-  "github_login": "octocat",
-  "github_name": "Mona Lisa Octocat",
-  "scopes": "repo,read:user,user:email,workflow",
+  "account_login": "acme-org",
+  "bot_login": "saturn-app[bot]",
+  "repository_selection": "selected",
   "connected_by": {
     "id": "user-uuid",
     "display_name": "alice"
@@ -237,14 +251,21 @@ Returns the current connection state. Safe to poll on bootstrap; the response ne
 }
 ```
 
-- `configured`: `true` when the server has `client_id` + `client_secret` + `callback_url` + `post_auth_redirect` all set. When `false`, the Connect/Disconnect actions will not work; the UI should hide them.
-- `github_login`: the GitHub account's login handle (`@octocat`)
-- `github_name`: the GitHub profile's display name. May be absent if the user hasn't set one on GitHub (omitted from the JSON, not `null`).
-- `scopes`: space- or comma-separated scope string as GitHub returned it
-- `connected_by`: the Saturn user who performed the OAuth flow. May be absent if the referenced user was deleted.
-- **Never contains** `access_token` or any credential material
+The fields drive a connect-panel state machine — `key_error` → **provisioned-but-unusable** (re-provision); else `!provisioned` → `url_configured ? not-provisioned (set up) : not-configured`; else `!connected` → **provisioned (install)**; else **connected**.
 
-**Live updates:** the visualizer should also subscribe to `github.connected` and `github.disconnected` SSE events — another user on the same canvas can change the connection state at any time, and the UI needs to reflect that without a refresh.
+- `configured`: `true` when `url_configured` **and** `provisioned` — i.e. Connect/install can run end-to-end. When `false`, the UI shows the appropriate earlier state instead.
+- `provisioned`: `true` when App credentials resolve (a stored manifest registration **or** config/env), independent of whether the redirect URLs are set.
+- `url_configured`: `true` when `callback_url` + `post_auth_redirect` are set. Distinguishes "operator hasn't set the instance URLs" (can't provision) from "URLs set, no App yet" (offer Set up).
+- `source`: `"manifest"` | `"config"` — provenance of the stored/resolved App. Follows the stored row, so it is still present in the `key_error` state. Omitted when nothing is provisioned.
+- `owner_login`: account a manifest App was created under. Omitted for config/unprovisioned Apps.
+- `key_error`: `true` when a stored registration exists but its key won't decrypt (the instance credential key changed) — provisioned-but-unusable; the fix is re-provision (`POST /auth/github/app/deprovision` then set up again).
+- `account_login`: the org/user account the App is installed on. Present iff `connected: true`.
+- `bot_login`: the `{slug}[bot]` identity agents act as. Present iff `connected: true`.
+- `repository_selection`: `"all"` or `"selected"` — how the user scoped the App at install time. Omitted if GitHub didn't report it.
+- `connected_by`: the Saturn user who completed the install. May be absent if the referenced user was deleted.
+- **Never contains** an access token or any credential material
+
+**Live updates:** the visualizer should also subscribe to `github.connected`, `github.disconnected`, `github.app_provisioned`, and `github.app_deprovisioned` SSE events — another user on the same canvas can change the connection state at any time, and the UI needs to reflect that without a refresh.
 
 **Status:** 200, 401 (`unauthorized`), 500
 
@@ -252,12 +273,12 @@ Returns the current connection state. Safe to poll on bootstrap; the response ne
 
 ### POST /auth/github/disconnect
 
-Clears the current GitHub connection. Idempotent — succeeds even if no connection exists.
+Forgets the current GitHub App installation locally. Idempotent — succeeds even if none exists. Note this does **not** uninstall the App on GitHub; the user removes it from their GitHub settings to fully revoke.
 
 **Effect:**
-- Deletes the `github_connection` row.
+- Deletes the `github_installation` row.
 - Emits `github.disconnected` SSE event to all canvas subscribers.
-- Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured the token will complete with it — Saturn does not interrupt running commands.
+- Any agent bash turn that starts *after* this call will not have `GH_TOKEN` injected. In-flight turns that already captured a token will complete with it — Saturn does not interrupt running commands.
 
 **Response (200):**
 ```json
@@ -265,6 +286,89 @@ Clears the current GitHub connection. Idempotent — succeeds even if no connect
 ```
 
 **Status:** 200, 401 (`unauthorized`), 500
+
+---
+
+### GET /auth/github/repositories
+
+Lists the repositories the App is installed on (the "universe"), each flagged with whether it's in the active **canvas pool** — the curated subset agents' tokens are scoped to. Issues a live GitHub call, so only available when connected.
+
+The pool has two states: **no restriction** (empty pool → every installed repo is in scope; `selection_active: false`, all items `in_pool: true`) and **restricted** (`selection_active: true`, only pool members `in_pool: true`).
+
+**Response (200):**
+```json
+{
+  "selection_active": true,
+  "repositories": [
+    { "id": 11, "full_name": "acme/alpha", "in_pool": true },
+    { "id": 22, "full_name": "acme/beta",  "in_pool": false }
+  ]
+}
+```
+
+**Status:** 200, 401 (`unauthorized`), 409 (`github_not_connected` — no installation), 502 (`github_unreachable` — GitHub list call failed)
+
+---
+
+### PUT /auth/github/pool
+
+Sets the canvas repo pool. Agents' next turn mints a token scoped to exactly these repositories (by stable repo id). Selecting **every** installed repo, or sending an empty list, is normalized to the unrestricted "all installed" default.
+
+**Request body:**
+```json
+{ "repo_ids": [22] }
+```
+
+Every id must belong to the App installation; an unknown id is rejected (`repo_not_installed`) and nothing is persisted — preventing a pool that GitHub would refuse to mint a token for.
+
+**Response (200):**
+```json
+{ "ok": true, "selection_active": true }
+```
+
+**Status:** 200, 400 (`repo_not_installed`), 401 (`unauthorized`), 409 (`github_not_connected`), 502 (`github_unreachable`)
+
+---
+
+### GET /auth/github/app/new
+
+Self-provision a GitHub App via GitHub's **App-Manifest flow** (the primary path; no operator key handling). **This is a full-page navigation, not a fetch** — GitHub requires the manifest in a POST body, which a redirect can't carry, so this endpoint returns a tiny **auto-submitting HTML form** that POSTs a server-built manifest (+ a CSRF `state`) to GitHub's App-create page.
+
+**Query:** `owner` (optional) — an organization login to create the App under; absent = the user's personal account. Validated as ASCII alphanumeric + hyphen (rejected otherwise: `bad_owner`).
+
+Only available when **not provisioned** — a deployment that already has an App (manifest row or config key) returns `409 github_already_provisioned`; an unreadable stored key returns `409 github_key_error`. After the user confirms on GitHub, GitHub redirects to `/auth/github/app/callback`.
+
+```html
+<a href="/api/v1/auth/github/app/new">Set up GitHub</a>
+<a href="/api/v1/auth/github/app/new?owner=acme-org">Set up GitHub (org)</a>
+```
+
+**Status:** 200 (the form), 400 (`bad_owner`), 401 (`unauthorized`), 409 (`github_already_provisioned` / `github_key_error`), 503 (`github_not_configured` — instance URLs unset)
+
+---
+
+### GET /auth/github/app/callback
+
+**Handled by Saturn; do not call from client code.** GitHub's manifest redirect target. Verifies the CSRF `state` nonce + the initiating session, exchanges the one-time `code` for the App credentials **server-side**, stores them encrypted-at-rest, emits `github.app_provisioned`, and **continues straight into the install flow** (`/auth/github/start`) — the App is created but not yet installed.
+
+The conversion `code` (a bearer secret) and the conversions response (which carries the private key) are never logged and never reflected into any outbound URL. On failure the user is redirected back with `?github_auth=error&err=<label>` — note the param is **`err`**, distinct from the install callback's `code`, since `code` here is the secret. Labels: `provision_denied`, `invalid_state`, `session_lost`, `session_mismatch`, `missing_code`, `already_provisioned`, `conversion_failed`, `db_error`.
+
+**Status:** 303 (success → install; or error → `post_auth_redirect?github_auth=error&err=...`), 503 (`github_not_configured`)
+
+---
+
+### POST /auth/github/app/deprovision
+
+Forget a **self-provisioned (manifest)** App entirely: drops the encrypted `github_app` registration **and** the installation, returning the instance to *not provisioned*. Used to re-provision after a key-rotation (`key_error`) or to start fresh. Does **not** delete the App on GitHub — it's left orphaned for the user to remove in GitHub's App settings.
+
+Rejects a config/env App (`409 no_manifest_app`) — those are operator-managed and have no DB row. Emits `github.app_deprovisioned`.
+
+**Response (200):**
+```json
+{ "ok": true }
+```
+
+**Status:** 200, 401 (`unauthorized`), 409 (`no_manifest_app`), 500
 
 ---
 

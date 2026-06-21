@@ -90,6 +90,8 @@ const EVENT_NAMES: &[&str] = &[
     "agent.stream_end",
     "github.connected",
     "github.disconnected",
+    "github.app_provisioned",
+    "github.app_deprovisioned",
     "integration.created",
     "integration.updated",
     "integration.deleted",
@@ -424,6 +426,13 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             by_user_id,
         } => handle_github_connected(ctx, github_login, by_user_id),
         SseEvent::GithubDisconnected { by_user_id } => handle_github_disconnected(ctx, by_user_id),
+        SseEvent::GithubAppProvisioned {
+            owner_login,
+            by_user_id,
+        } => handle_github_app_provisioned(ctx, owner_login, by_user_id),
+        SseEvent::GithubAppDeprovisioned { by_user_id } => {
+            handle_github_app_deprovisioned(ctx, by_user_id)
+        }
         SseEvent::IntegrationCreated { agent_id, .. } => handle_integration_created(ctx, agent_id),
         SseEvent::IntegrationUpdated { id, agent_id, .. } => {
             handle_integration_updated(ctx, id, agent_id)

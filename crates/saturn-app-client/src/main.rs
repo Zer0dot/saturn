@@ -275,9 +275,10 @@ fn App() -> Element {
         std::mem::forget(handle);
     });
 
-    // Check URL for ?github_auth=success|error&code=<code> set by Saturn's
-    // OAuth callback redirect. Show a toast, then strip the params so
-    // refreshing doesn't re-trigger it.
+    // Check URL for ?github_auth=success|error set by Saturn's GitHub callback
+    // redirects. The error label rides `code` (install flow) or `err` (manifest
+    // flow); read either. Show a toast, then strip the params so refreshing
+    // doesn't re-trigger it.
     use_hook(move || {
         let Some(window) = web_sys::window() else {
             return;
@@ -293,7 +294,14 @@ fn App() -> Element {
         match status.as_str() {
             "success" => toasts.write().push(ToastKind::Success, "GitHub connected"),
             "error" => {
-                let code = p.get("code").unwrap_or_default();
+                // The install callback labels errors with `code`; the manifest
+                // callback uses `err` (its `code` param is the secret conversions
+                // code, never reflected here). Accept either.
+                let code = p
+                    .get("err")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| p.get("code"))
+                    .unwrap_or_default();
                 let (kind, msg) = github_error_toast(&code);
                 toasts.write().push(kind, msg);
             }
@@ -303,6 +311,7 @@ fn App() -> Element {
         // Strip query params so refresh doesn't re-toast
         p.delete("github_auth");
         p.delete("code");
+        p.delete("err");
         let remaining = p.to_string().as_string().unwrap_or_default();
         let new_search = if remaining.is_empty() {
             String::new()

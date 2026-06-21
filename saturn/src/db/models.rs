@@ -93,63 +93,70 @@ pub struct Agent {
 }
 
 // =============================================================================
-// GitHub connection
+// GitHub App installation
 // =============================================================================
 
-/// A connected GitHub account, shared by all agents on this canvas.
+/// A connected GitHub App installation, shared by all agents on this canvas.
 ///
-/// Singleton (at most one row exists, enforced by `id = 1` DB check).
-/// `access_token` is a bearer credential: redacted in `Debug`, never
-/// serialized, never returned in API responses. Use `GithubConnectionPublic`
-/// for anything that leaves the server.
-#[derive(Clone)]
-pub struct GithubConnection {
-    pub access_token: String,
-    pub scopes: String,
-    pub github_login: String,
-    pub github_name: Option<String>,
-    pub github_email: Option<String>,
+/// Singleton (at most one row exists, enforced by `id = 1` DB check). No access
+/// token is stored: installation tokens are minted on demand and scoped to the
+/// installed repositories (see `github_app`). Only the installation id and bot
+/// identity are persisted — none of it is secret, so the struct serializes and
+/// debug-prints freely.
+#[derive(Debug, Clone)]
+pub struct GithubInstallation {
+    pub installation_id: i64,
+    /// Account (org/user) the App is installed on.
+    pub account_login: String,
+    pub account_type: Option<String>,
+    pub app_slug: String,
+    /// `"{app_slug}[bot]"` — git author/committer identity.
+    pub bot_login: String,
+    /// `{bot_login}` account id, used to build the `noreply` commit email.
+    pub bot_user_id: Option<i64>,
+    /// `"all"` | `"selected"` — how the user scoped the App at install time.
+    pub repository_selection: Option<String>,
+    /// Saturn user who completed the install.
     pub connected_by_user_id: Option<String>,
     pub created_at: i64,
 }
 
-impl std::fmt::Debug for GithubConnection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GithubConnection")
-            .field("access_token", &"[REDACTED]")
-            .field("scopes", &self.scopes)
-            .field("github_login", &self.github_login)
-            .field("github_name", &self.github_name)
-            .field("github_email", &self.github_email)
-            .field("connected_by_user_id", &self.connected_by_user_id)
-            .field("created_at", &self.created_at)
-            .finish()
-    }
-}
-
-/// Public representation of a GitHub connection for API responses.
-/// Never carries the access_token.
-#[derive(Debug, Clone, Serialize)]
-pub struct GithubConnectionPublic {
-    pub github_login: String,
-    pub github_name: Option<String>,
-    pub github_email: Option<String>,
-    pub scopes: String,
+/// GitHub App *registration* — the App identity + encrypted signing key this
+/// Saturn instance authenticates as (singleton, `id = 1`). Distinct from
+/// `GithubInstallation` (where the App is installed): this is *which App we are*.
+/// Populated by the App-Manifest provisioning flow; absent on config/env-only
+/// deployments. The `enc_*` fields are ChaCha20-Poly1305 ciphertext — decrypted
+/// only at resolve time, never held in plaintext on this struct.
+#[derive(Debug, Clone)]
+pub struct GithubApp {
+    /// Numeric GitHub App id (the JWT `iss`).
+    pub app_id: i64,
+    /// App slug — install URL + `{slug}[bot]` commit identity.
+    pub slug: String,
+    /// OAuth client id (public).
+    pub client_id: Option<String>,
+    /// App private key (PEM), encrypted at rest.
+    pub enc_private_key: Vec<u8>,
+    /// OAuth client secret, encrypted at rest (captured but unused in 4a).
+    pub enc_client_secret: Option<Vec<u8>>,
+    /// Webhook signing secret, encrypted at rest (captured but unused in 4a).
+    pub enc_webhook_secret: Option<Vec<u8>>,
+    /// How the App was provisioned: `"manifest"` | `"config"`.
+    pub source: Option<String>,
+    /// Account that owns the App.
+    pub owner_login: Option<String>,
+    /// Saturn user who provisioned it.
     pub connected_by_user_id: Option<String>,
     pub created_at: i64,
 }
 
-impl From<&GithubConnection> for GithubConnectionPublic {
-    fn from(c: &GithubConnection) -> Self {
-        Self {
-            github_login: c.github_login.clone(),
-            github_name: c.github_name.clone(),
-            github_email: c.github_email.clone(),
-            scopes: c.scopes.clone(),
-            connected_by_user_id: c.connected_by_user_id.clone(),
-            created_at: c.created_at,
-        }
-    }
+/// One repository in the canvas repo pool — the curated subset of installed
+/// repos agents' tokens are scoped to. `id` is GitHub's stable numeric repo id;
+/// `full_name` is `owner/repo`, cached for display.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GithubRepo {
+    pub id: i64,
+    pub full_name: String,
 }
 
 // =============================================================================

@@ -364,61 +364,65 @@ impl std::fmt::Debug for CredentialsConfig {
     }
 }
 
-/// GitHub OAuth App configuration.
+/// GitHub App configuration.
 ///
-/// Enabled iff both `client_id` and `client_secret` are set. The callback URL
-/// is configured once per deployment and must match what's registered on the
-/// OAuth App at github.com. In hosted multi-deployment setups, each
-/// deployment gets its own OAuth App + callback URL.
+/// The canvas authenticates as a GitHub App: agents receive installation
+/// access tokens minted scoped to exactly the repositories the App is
+/// installed on (not an OAuth App's all-or-nothing `repo` scope). Enabled iff
+/// `app_id`, `app_slug`, `private_key`, `callback_url`, and `post_auth_redirect`
+/// are all set. In hosted multi-deployment setups, each deployment registers
+/// its own App + setup (callback) URL.
 ///
-/// Secret is redacted in `Debug` output — do not log this struct directly.
+/// `private_key` is redacted in `Debug` output — do not log this struct directly.
 #[derive(Clone, Deserialize)]
 pub struct GithubConfig {
-    /// OAuth App client ID. Public identifier; safe to ship in config.
+    /// Numeric App id, used as the `iss` of the App JWT. Public; safe to ship.
     #[serde(default)]
-    pub client_id: Option<String>,
-    /// OAuth App client secret. Set via `SATURN_GITHUB__CLIENT_SECRET` env var.
+    pub app_id: Option<String>,
+    /// App slug — used to build the install URL (`/apps/<slug>/installations/new`)
+    /// and the `{slug}[bot]` commit identity. Public; safe to ship.
     #[serde(default)]
-    pub client_secret: Option<String>,
-    /// Fully-qualified callback URL registered on the OAuth App.
+    pub app_slug: Option<String>,
+    /// App private key (PEM). Set via `SATURN_GITHUB__PRIVATE_KEY` env var.
+    #[serde(default)]
+    pub private_key: Option<String>,
+    /// Fully-qualified setup (callback) URL registered on the App.
     /// e.g. "https://saturn.example.com/api/v1/auth/github/callback"
     #[serde(default)]
     pub callback_url: Option<String>,
-    /// Where to redirect the user after successful auth. Usually the visualizer root.
+    /// Where to redirect the user after install. Usually the visualizer root.
     #[serde(default)]
     pub post_auth_redirect: Option<String>,
-    /// OAuth scopes to request. Space-separated (GitHub convention).
-    #[serde(default = "default_github_scope")]
-    pub scope: String,
-    /// Base URL for OAuth endpoints. Defaults to GitHub; overridable for tests.
-    #[serde(default = "default_github_oauth_base")]
-    pub oauth_base: String,
+    /// Base URL for github.com (the install-URL host). Overridable for tests.
+    #[serde(default = "default_github_base")]
+    pub github_base: String,
     /// Base URL for REST API endpoints. Defaults to GitHub; overridable for tests.
     #[serde(default = "default_github_api_base")]
     pub api_base: String,
 }
 
 impl GithubConfig {
-    /// Returns true iff enough config is present to initiate OAuth.
-    pub fn is_configured(&self) -> bool {
-        self.client_id.is_some()
-            && self.client_secret.is_some()
-            && self.callback_url.is_some()
-            && self.post_auth_redirect.is_some()
+    /// Returns true iff the redirect URLs needed to run the browser install flow
+    /// are present. This is the *URL* half of "configured"; the App identity +
+    /// key (the other half) is resolved separately via
+    /// `github_app::resolve_app_credentials`, since it may come from the
+    /// encrypted DB registration rather than this config.
+    pub fn url_configured(&self) -> bool {
+        self.callback_url.is_some() && self.post_auth_redirect.is_some()
     }
 }
 
 impl std::fmt::Debug for GithubConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GithubConfig")
-            .field("client_id", &self.client_id)
+            .field("app_id", &self.app_id)
+            .field("app_slug", &self.app_slug)
             .field(
-                "client_secret",
-                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+                "private_key",
+                &self.private_key.as_ref().map(|_| "[REDACTED]"),
             )
             .field("callback_url", &self.callback_url)
             .field("post_auth_redirect", &self.post_auth_redirect)
-            .field("scope", &self.scope)
             .finish()
     }
 }
@@ -767,11 +771,7 @@ fn default_max_same_target_send_messages_per_turn() -> u32 {
     3
 }
 
-fn default_github_scope() -> String {
-    "repo read:user user:email workflow".into()
-}
-
-fn default_github_oauth_base() -> String {
+fn default_github_base() -> String {
     "https://github.com".into()
 }
 
@@ -1048,12 +1048,12 @@ impl Default for SkillsScoutConfig {
 impl Default for GithubConfig {
     fn default() -> Self {
         Self {
-            client_id: None,
-            client_secret: None,
+            app_id: None,
+            app_slug: None,
+            private_key: None,
             callback_url: None,
             post_auth_redirect: None,
-            scope: default_github_scope(),
-            oauth_base: default_github_oauth_base(),
+            github_base: default_github_base(),
             api_base: default_github_api_base(),
         }
     }

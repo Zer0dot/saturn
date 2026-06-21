@@ -9,6 +9,7 @@ pub mod env_scrub;
 pub mod events;
 pub mod executor;
 pub mod fork_guidance;
+pub mod github_app;
 pub mod interrupt;
 pub mod lifecycle;
 pub mod mcp;

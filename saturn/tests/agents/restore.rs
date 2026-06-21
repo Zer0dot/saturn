@@ -32,7 +32,11 @@ async fn restore_revives_terminated_agent_to_idle() {
     let agent = crate::common::create_test_agent(&pool, "phoenix", None).await;
     db::force_terminate_agent(&pool, &agent.id).await.unwrap();
 
-    let resp = app.clone().oneshot(restore_req(&agent.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -58,7 +62,11 @@ async fn restore_preserves_history() {
     .unwrap();
     db::force_terminate_agent(&pool, &agent.id).await.unwrap();
 
-    let resp = app.clone().oneshot(restore_req(&agent.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let history = db::get_history_entries(&pool, &agent.id, 100, 0, HistoryOrder::Asc)
@@ -76,7 +84,11 @@ async fn restore_rejects_non_terminated_agent() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let agent = crate::common::create_test_agent(&pool, "alive", None).await;
 
-    let resp = app.clone().oneshot(restore_req(&agent.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -86,7 +98,11 @@ async fn restore_rejects_non_terminated_agent() {
 #[tokio::test]
 async fn restore_rejects_missing_agent() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    let resp = app.clone().oneshot(restore_req("no-such-id", &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req("no-such-id", &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
@@ -101,7 +117,11 @@ async fn restore_rejects_ephemeral_fork() {
     .unwrap();
     db::force_terminate_agent(&pool, &fork.id).await.unwrap();
 
-    let resp = app.clone().oneshot(restore_req(&fork.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&fork.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -116,7 +136,11 @@ async fn restore_rejects_name_collision_with_live_agent() {
     db::force_terminate_agent(&pool, &dead.id).await.unwrap();
     crate::common::create_test_agent(&pool, "dupe", None).await;
 
-    let resp = app.clone().oneshot(restore_req(&dead.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&dead.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -130,13 +154,19 @@ async fn restore_rejects_name_collision_with_live_agent() {
 #[tokio::test]
 async fn restore_emits_agent_restored_event() {
     let (app, pool, events) = crate::common::test_app_with_events().await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user").await.unwrap();
+    let cookie = crate::common::make_test_cookie(&app, "test_user")
+        .await
+        .unwrap();
     let agent = crate::common::create_test_agent(&pool, "comeback", Some("scout")).await;
     db::force_terminate_agent(&pool, &agent.id).await.unwrap();
 
     let mut rx = events.subscribe();
 
-    let resp = app.clone().oneshot(restore_req(&agent.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let evt = rx.try_recv().expect("an event must be emitted on restore");
@@ -186,7 +216,11 @@ async fn restore_resets_last_activity() {
         .unwrap()
         .as_secs() as i64;
 
-    let resp = app.clone().oneshot(restore_req(&agent.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
@@ -210,12 +244,19 @@ async fn restore_drains_unprocessed_inbox() {
     db::force_terminate_agent(&pool, &agent.id).await.unwrap();
     // Guard against vacuity: the backlog must actually exist before restore.
     assert_eq!(
-        db::get_agent_inbox(&pool, &agent.id, false).await.unwrap().len(),
+        db::get_agent_inbox(&pool, &agent.id, false)
+            .await
+            .unwrap()
+            .len(),
         2,
         "precondition: two messages queued before restore"
     );
 
-    let resp = app.clone().oneshot(restore_req(&agent.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let inbox = db::get_agent_inbox(&pool, &agent.id, false).await.unwrap();
@@ -241,7 +282,9 @@ async fn restore_rejects_when_agent_cap_reached() {
     cfg.limits.enabled = true;
     cfg.limits.max_persistent_agents = 1;
     let (app, pool) = crate::common::test_app_with_config(cfg).await;
-    let cookie = crate::common::make_test_cookie(&app, "test_user").await.unwrap();
+    let cookie = crate::common::make_test_cookie(&app, "test_user")
+        .await
+        .unwrap();
 
     // One live agent fills the cap; a second is created + terminated (terminated
     // agents don't count toward the cap).
@@ -249,7 +292,11 @@ async fn restore_rejects_when_agent_cap_reached() {
     let dead = crate::common::create_test_agent(&pool, "challenger", None).await;
     db::force_terminate_agent(&pool, &dead.id).await.unwrap();
 
-    let resp = app.clone().oneshot(restore_req(&dead.id, &cookie)).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&dead.id, &cookie))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();

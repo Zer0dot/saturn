@@ -167,6 +167,90 @@ pub struct ExecutorContext {
     /// Threaded to `ToolContext` so `delete_watcher` can cancel a deleted
     /// watcher's in-flight poll. Cheap to clone (Arc-backed internals).
     pub watcher_runtime: crate::watcher::WatcherRuntime,
+    /// GitHub App config (app id, slug, private key, base URLs). Read each turn
+    /// to mint an installation token for the bash tool's GitHub env.
+    pub github_config: crate::config::GithubConfig,
+    /// Process-lifetime cache for the canvas installation token, shared with
+    /// every other agent turn so concurrent agents reuse one minted token.
+    pub github_token_cache: crate::github_app::GithubTokenCache,
+}
+
+impl ExecutorContext {
+    /// Resolve GitHub App auth for this turn: read the installation row and mint
+    /// (or reuse a cached) installation access token, plus the bot commit
+    /// identity. Returns `None` when no App is configured/connected, or when
+    /// minting fails — a transient GitHub problem degrades the turn to "no
+    /// GitHub" rather than failing the whole turn.
+    async fn resolve_github_auth(&self, agent_id: &str) -> Option<crate::github_app::GithubAuth> {
+        // Resolve the App identity + signing key (DB registration or config/env).
+        // No App provisioned → feature off; an unreadable stored key degrades the
+        // turn to "no GitHub" rather than minting as the wrong App.
+        let creds = match crate::github_app::resolve_app_credentials(
+            &self.pool,
+            &self.github_config,
+            &self.credential_key,
+        )
+        .await
+        {
+            crate::github_app::Resolve::Resolved(c) => c,
+            crate::github_app::Resolve::Unreadable => {
+                tracing::warn!("GitHub App credentials unreadable; skipping GitHub auth this turn");
+                return None;
+            }
+            crate::github_app::Resolve::NotProvisioned => return None,
+        };
+        let inst = db::get_github_installation(&self.pool)
+            .await
+            .ok()
+            .flatten()?;
+
+        // Effective scope = canvas pool ∪ this agent's extras. An empty canvas
+        // pool means "full installation", so extras are already subsumed and
+        // the token stays unscoped. Read every turn so pool/extra edits take
+        // effect next turn.
+        let pool = db::get_repo_pool(&self.pool).await.unwrap_or_default();
+        let (repo_ids, effective_repos) = if pool.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let extras = db::get_agent_repo_extras(&self.pool, agent_id)
+                .await
+                .unwrap_or_default();
+            // Union by id; collect display names for the prompt disclosure.
+            let mut by_id: std::collections::BTreeMap<i64, String> =
+                std::collections::BTreeMap::new();
+            for r in pool.into_iter().chain(extras) {
+                by_id.entry(r.id).or_insert(r.full_name);
+            }
+            let ids: Vec<i64> = by_id.keys().copied().collect();
+            let names: Vec<String> = by_id.into_values().collect();
+            (ids, Some(names))
+        };
+
+        let token = match self
+            .github_token_cache
+            .get_or_mint(&creds, inst.installation_id, &repo_ids)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to mint GitHub installation token");
+                return None;
+            }
+        };
+        // GitHub App bot commits use a `{id}+{login}@users.noreply.github.com`
+        // address; fall back to a slug-only noreply if the bot id is unknown.
+        let bot_email = match inst.bot_user_id {
+            Some(id) => format!("{}+{}@users.noreply.github.com", id, inst.bot_login),
+            None => format!("{}@users.noreply.github.com", inst.bot_login),
+        };
+        Some(crate::github_app::GithubAuth {
+            token,
+            account_login: inst.account_login,
+            bot_login: inst.bot_login,
+            bot_email,
+            effective_repos,
+        })
+    }
 }
 
 #[derive(Error, Debug)]
@@ -223,10 +307,10 @@ impl ExecutorContext {
             .pre_turn_compaction(&agent.id, history, token_count)
             .await?;
 
-        // Load the canvas-wide GitHub connection, if any. Re-fetched every turn
-        // so connect/disconnect takes effect on the next message without
-        // restarting the agent.
-        let github = db::get_github_connection(&self.pool).await.ok().flatten();
+        // Resolve GitHub App auth, if connected — minting (or reusing a cached)
+        // installation token. Re-resolved every turn so connect/disconnect takes
+        // effect on the next message without restarting the agent.
+        let github = self.resolve_github_auth(&agent.id).await;
 
         let mut messages = self
             .build_message_history(

@@ -28,16 +28,74 @@ pub(super) fn handle_github_connected(ctx: SseSignals, github_login: String, by_
 pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: String) {
     let SseSignals {
         mut toasts,
-        mut github_auth,
+        github_auth,
         current_user,
         users,
         ..
     } = ctx;
-    github_auth.set(GithubAuthState::Disconnected);
     let who = resolve_actor(&by_user_id, &current_user, &users);
     toasts
         .write()
         .push(ToastKind::Info, format!("{who} disconnected GitHub"));
+    // Forgetting the *installation* doesn't forget the *App* — the resulting
+    // state may be Provisioned (re-installable) or NotProvisioned. Refetch the
+    // authoritative status rather than assuming a fixed state.
+    let mut ga = github_auth;
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(state) = crate::net::api::fetch_github_status().await {
+            ga.set(state);
+        }
+    });
+}
+
+pub(super) fn handle_github_app_deprovisioned(ctx: SseSignals, by_user_id: String) {
+    let SseSignals {
+        mut toasts,
+        github_auth,
+        current_user,
+        users,
+        ..
+    } = ctx;
+    let who = resolve_actor(&by_user_id, &current_user, &users);
+    toasts
+        .write()
+        .push(ToastKind::Info, format!("{who} reset the GitHub App"));
+    // Drops to NOT_PROVISIONED (or NotConfigured); refetch the authoritative shape.
+    let mut ga = github_auth;
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(state) = crate::net::api::fetch_github_status().await {
+            ga.set(state);
+        }
+    });
+}
+
+pub(super) fn handle_github_app_provisioned(
+    ctx: SseSignals,
+    owner_login: Option<String>,
+    by_user_id: String,
+) {
+    let SseSignals {
+        mut toasts,
+        github_auth,
+        current_user,
+        users,
+        ..
+    } = ctx;
+    let who = resolve_actor(&by_user_id, &current_user, &users);
+    let where_ = owner_login
+        .map(|o| format!(" under @{o}"))
+        .unwrap_or_default();
+    toasts.write().push(
+        ToastKind::Success,
+        format!("{who} set up the GitHub App{where_}"),
+    );
+    // Advances NOT_PROVISIONED → PROVISIONED; refetch for the authoritative shape.
+    let mut ga = github_auth;
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(state) = crate::net::api::fetch_github_status().await {
+            ga.set(state);
+        }
+    });
 }
 
 /// Resolve a user_id into a toast-friendly actor string: "You" when it matches

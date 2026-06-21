@@ -104,7 +104,9 @@ command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 # byok_provider = "moonshot"
 
 [github]
-client_id = "your-github-oauth-client-id"
+# GitHub App. app_id + app_slug are public identifiers; the private key (PEM)
+# comes from SATURN_GITHUB__PRIVATE_KEY. callback_url is the App's Setup URL.
+app_id = "REPLACE_WITH_APP_ID"
+app_slug = "REPLACE_WITH_APP_SLUG"
 callback_url = "http://localhost:9000/api/v1/auth/github/callback"
 post_auth_redirect = "http://localhost:9000/"
-scope = "repo read:user user:email workflow"

@@ -3,7 +3,8 @@
 //! Builds system prompts, user messages (with attachment resolution),
 //! assistant messages (with tool calls + reasoning), and tool result messages.
 
-use crate::db::{Agent, GithubConnection, Message, MessageSender, MessageType, Skill};
+use crate::db::{Agent, Message, MessageSender, MessageType, Skill};
+use crate::github_app::GithubAuth;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
 use tracing::{debug, warn};
 
@@ -298,7 +299,7 @@ pub(super) fn build_system_prompt(
     agent: &Agent,
     workspace_dir: Option<&std::path::Path>,
     shared_dir: Option<&std::path::Path>,
-    github: Option<&GithubConnection>,
+    github: Option<&GithubAuth>,
     uploads_dir: &str,
 ) -> String {
     let mut prompt = format!(
@@ -336,26 +337,44 @@ pub(super) fn build_system_prompt(
     prompt
 }
 
-fn github_section(github: Option<&GithubConnection>) -> String {
+fn github_section(github: Option<&GithubAuth>) -> String {
     match github {
         Some(c) => {
-            let identity = c.github_name.as_deref().unwrap_or(&c.github_login);
+            // Disclose the agent's effective scope: either the full installation
+            // or the restricted set (canvas pool ∪ this agent's extras), plus how
+            // to request more.
+            let scope_line = match &c.effective_repos {
+                None => "- Access covers every repository the App is installed on.".to_string(),
+                Some(repos) if repos.is_empty() => {
+                    "- You currently have access to no repositories. Use `request_github_repo` \
+                     to ask the user to grant one."
+                        .to_string()
+                }
+                Some(repos) => format!(
+                    "- You can act on these repositories only: {}. For any other repo, call \
+                     `request_github_repo` to ask the user to grant access — operations on \
+                     un-granted repos fail with a permissions error, which is expected.",
+                    repos.join(", ")
+                ),
+            };
             format!(
                 "\n\nGITHUB:\n\
-                 GitHub is authenticated as @{login} ({identity}). \
-                 `gh` CLI and `git push`/`git pull` over HTTPS work directly — no extra setup.\n\
+                 GitHub is authenticated via a GitHub App installed on @{account}, acting as \
+                 {bot}. `gh` CLI and `git push`/`git pull` over HTTPS work directly — no extra \
+                 setup.\n\
+                 {scope_line}\n\
                  - Use `gh repo clone <owner>/<repo>` for fresh clones, or work in the repo \
                    that's already cloned in the shared workspace.\n\
                  - Use `gh pr create` / `gh pr view` / `gh issue list` etc. for anything \
                    GitHub-API-shaped.\n\
-                 - `git commit` uses the connected account's name and email automatically.",
-                login = c.github_login,
-                identity = identity,
+                 - `git commit` is attributed to {bot} automatically.",
+                account = c.account_login,
+                bot = c.bot_login,
             )
         }
         None => String::from(
             "\n\nGITHUB:\n\
-             No GitHub account is connected. `gh` CLI and `git push` to GitHub will fail. \
+             No GitHub App is connected. `gh` CLI and `git push` to GitHub will fail. \
              Ask the human user (via ask_user) to connect GitHub in the visualizer settings \
              before attempting any GitHub-authenticated work.",
         ),
@@ -695,6 +714,43 @@ mod tests {
     use super::*;
     use crate::db::{Agent, AgentStatus};
     use std::path::Path;
+
+    fn auth_with(effective: Option<Vec<String>>) -> GithubAuth {
+        GithubAuth {
+            token: "ghs_x".into(),
+            account_login: "acme".into(),
+            bot_login: "saturn-app[bot]".into(),
+            bot_email: "1+saturn-app[bot]@users.noreply.github.com".into(),
+            effective_repos: effective,
+        }
+    }
+
+    #[test]
+    fn github_section_unrestricted_says_every_repo() {
+        let s = github_section(Some(&auth_with(None)));
+        assert!(s.contains("every repository the App is installed on"));
+        assert!(!s.contains("request_github_repo"));
+    }
+
+    #[test]
+    fn github_section_restricted_lists_repos_and_request_tool() {
+        let s = github_section(Some(&auth_with(Some(vec![
+            "acme/alpha".into(),
+            "acme/beta".into(),
+        ]))));
+        assert!(s.contains("acme/alpha"));
+        assert!(s.contains("acme/beta"));
+        assert!(
+            s.contains("request_github_repo"),
+            "restricted agents must be told how to request more access"
+        );
+    }
+
+    #[test]
+    fn github_section_disconnected_points_at_settings() {
+        let s = github_section(None);
+        assert!(s.contains("No GitHub App is connected"));
+    }
 
     /// Docker-shape uploads dir for prompt-building tests. Short, fixed
     /// length so the token-budget ceilings stay stable regardless of where
@@ -1327,7 +1383,7 @@ mod tests {
 
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_440;
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_315;
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 3_900;
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_050;
 
     fn workspace_prompt() -> String {
         build_system_prompt(
