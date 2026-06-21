@@ -1,10 +1,11 @@
 //! spawn_agent tool - create new agents.
 
 use super::{ToolContext, ToolResult};
-use crate::db::{self, MessageSender, MessageType};
+use crate::db::{self, Callback, Message, MessageSender, MessageType};
 use crate::events::{self, SystemEvent};
 use genai::chat::Tool;
 use serde_json::{json, Value};
+use sqlx::SqlitePool;
 use tracing::debug;
 
 /// Agent-facing message when a spawn is refused at the persistent-agent cap.
@@ -245,18 +246,106 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // Determine message type and create callback if needed
-    let (msg_type, callback_id) = if request_callback {
-        let ping_interval = ctx.config.callback_ping_interval_secs;
-        let expected_wait = args
-            .get("expected_wait_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(ping_interval)
-            .max(ping_interval);
-        let callback = match db::create_callback(
-            ctx.pool,
-            &MessageSender::Agent(ctx.agent_id.to_string()),
-            Some(&agent.id),
+    // Atomically write the callback obligation (if any), the spawn-callback
+    // pin, and the child's task message. See `write_spawn_task` for why this
+    // must be a single transaction.
+    let ping_interval = ctx.config.callback_ping_interval_secs;
+    let expected_wait = args
+        .get("expected_wait_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(ping_interval)
+        .max(ping_interval);
+    let sender = db::MessageSender::Agent(ctx.agent_id.to_string());
+    let (callback, msg) = match write_spawn_task(
+        ctx.pool,
+        ctx.agent_id,
+        &agent.id,
+        message,
+        sender_workstream.as_deref(),
+        request_callback,
+        auto_terminate_after_callback,
+        expected_wait,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return ToolResult::Error(format!("Failed to write spawn task: {}", e)),
+    };
+    let callback_id = callback.map(|c| c.id);
+
+    // Emit events only after the commit, so observers never react to a callback
+    // or task message that could still roll back.
+    if let Some(cb_id) = &callback_id {
+        events::emit(
+            ctx.events,
+            SystemEvent::CallbackCreated {
+                id: cb_id.clone(),
+                from: ctx.agent_id.to_string(),
+                to: agent.id.clone(),
+            },
+        );
+    }
+    events::emit(
+        ctx.events,
+        SystemEvent::MessageSent {
+            id: msg.id,
+            sender: sender.clone(),
+            to: agent.id.clone(),
+            msg_type: if request_callback {
+                "callback_request"
+            } else {
+                "standard"
+            }
+            .to_string(),
+            payload: msg.payload,
+            created_at: msg.created_at,
+            workstream: sender_workstream.clone(),
+            attachments: vec![],
+        },
+    );
+
+    let mut response = json!({
+        "status": "spawned",
+        "agent_id": agent.id,
+        "title": agent.title
+    });
+    if let Some(cb_id) = callback_id {
+        response["callback_id"] = json!(cb_id);
+        response["note"] = json!("Child must respond with this callback_id");
+    }
+    ToolResult::Success(response)
+}
+
+/// Write the spawn obligation (when `request_callback`), the spawn-callback pin
+/// (when `auto_terminate_after_callback`), and the child's task message in ONE
+/// transaction.
+///
+/// Atomicity is load-bearing, not a nicety: the obligation and the task message
+/// must become visible together. A pending callback observed while the child's
+/// inbox is still empty is exactly the state the dispatcher's callback-ping
+/// treats as a zombie obligation — it pings immediately. An auto-terminating
+/// child then answers that ping with an empty payload, fulfills its spawn
+/// callback, and terminates before ever reading its task. Committing both
+/// writes at once means an external reader sees either neither row or both.
+#[allow(clippy::too_many_arguments)]
+async fn write_spawn_task(
+    pool: &SqlitePool,
+    parent_id: &str,
+    child_id: &str,
+    message: &str,
+    workstream: Option<&str>,
+    request_callback: bool,
+    auto_terminate_after_callback: bool,
+    expected_wait: u64,
+) -> Result<(Option<Callback>, Message), sqlx::Error> {
+    let sender = MessageSender::Agent(parent_id.to_string());
+    let mut tx = pool.begin().await?;
+
+    let callback = if request_callback {
+        let cb = db::create_callback(
+            &mut *tx,
+            &sender,
+            Some(child_id),
             expected_wait,
             None,
             None,
@@ -264,82 +353,185 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             None,
             None,
         )
-        .await
-        {
-            Ok(cb) => cb,
-            Err(e) => return ToolResult::Error(format!("Failed to create callback: {}", e)),
-        };
+        .await?;
         if auto_terminate_after_callback {
-            if let Err(e) = db::set_agent_spawn_callback_id(ctx.pool, &agent.id, &callback.id).await
-            {
-                return ToolResult::Error(format!("Failed to pin spawn callback: {}", e));
-            }
+            db::set_agent_spawn_callback_id(&mut *tx, child_id, &cb.id).await?;
         }
-        events::emit(
-            ctx.events,
-            SystemEvent::CallbackCreated {
-                id: callback.id.clone(),
-                from: ctx.agent_id.to_string(),
-                to: agent.id.clone(),
-            },
-        );
-        (MessageType::CallbackRequest, Some(callback.id))
+        Some(cb)
     } else {
-        (MessageType::Standard, None)
+        None
     };
 
-    // Send init message from parent to child (auto-tagged with sender's workstream)
-    let sender = db::MessageSender::Agent(ctx.agent_id.to_string());
-    match db::create_message(
-        ctx.pool,
+    let msg_type = if request_callback {
+        MessageType::CallbackRequest
+    } else {
+        MessageType::Standard
+    };
+    let msg = db::create_message(
+        &mut *tx,
         &sender,
-        &agent.id,
+        child_id,
         msg_type,
-        sender_workstream.as_deref(),
+        workstream,
         message,
-        callback_id.as_deref(),
+        callback.as_ref().map(|c| c.id.as_str()),
         None,
     )
-    .await
-    {
-        Ok(msg) => {
-            events::emit(
-                ctx.events,
-                SystemEvent::MessageSent {
-                    id: msg.id,
-                    sender: sender.clone(),
-                    to: agent.id.clone(),
-                    msg_type: if request_callback {
-                        "callback_request"
-                    } else {
-                        "standard"
-                    }
-                    .to_string(),
-                    payload: msg.payload,
-                    created_at: msg.created_at,
-                    workstream: sender_workstream.clone(),
-                    attachments: vec![],
-                },
-            );
-            let mut response = json!({
-                "status": "spawned",
-                "agent_id": agent.id,
-                "title": agent.title
-            });
-            if let Some(cb_id) = callback_id {
-                response["callback_id"] = json!(cb_id);
-                response["note"] = json!("Child must respond with this callback_id");
-            }
-            ToolResult::Success(response)
-        }
-        Err(e) => ToolResult::Error(format!("DB error: {}", e)),
-    }
+    .await?;
+
+    tx.commit().await?;
+    Ok((callback, msg))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_cap_message, parse_system_prompt, resolve_cascade_flags};
+    use super::{agent_cap_message, parse_system_prompt, resolve_cascade_flags, write_spawn_task};
+    use crate::db::{self, MessageSender, MessageType};
     use serde_json::json;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sqlx::SqlitePool;
+
+    async fn mem_pool() -> SqlitePool {
+        let opts = SqliteConnectOptions::new()
+            .filename(":memory:")
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        db::ensure_system_user(&pool).await.unwrap();
+        pool
+    }
+
+    /// The real production write path (`exec` calls this) commits the obligation
+    /// and the task message atomically, so the child is never pingable with an
+    /// empty inbox — and even if a `system` ping coexists, the child's next
+    /// message is its task, not the reminder, so it never prematurely fulfills
+    /// its spawn callback and terminates.
+    #[tokio::test]
+    async fn write_spawn_task_atomic_obligation_is_not_pingable() {
+        let pool = mem_pool().await;
+        let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let child = db::create_agent(
+            &pool,
+            "child",
+            None,
+            Some(&parent.id),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let (callback, msg) = write_spawn_task(
+            &pool,
+            &parent.id,
+            &child.id,
+            "review this PR",
+            None,
+            true,
+            true,
+            60,
+        )
+        .await
+        .unwrap();
+
+        // Obligation created, pinned, and the task is a callback_request.
+        let cb = callback.expect("callback created");
+        assert_eq!(msg.msg_type, MessageType::CallbackRequest);
+        assert_eq!(msg.callback_id.as_deref(), Some(cb.id.as_str()));
+        let reread = db::get_agent(&pool, &child.id).await.unwrap().unwrap();
+        assert_eq!(reread.spawn_callback_id.as_deref(), Some(cb.id.as_str()));
+
+        // The obligation shipped with an unread task → not a ping target.
+        let needing = db::list_agents_needing_callback_ping(&pool, 1)
+            .await
+            .unwrap();
+        assert!(!needing.iter().any(|a| a.id == child.id));
+
+        // Even if a system ping somehow lands, the task outranks it...
+        db::create_message(
+            &pool,
+            &MessageSender::System,
+            &child.id,
+            MessageType::System,
+            None,
+            "SYSTEM REMINDER: unfulfilled callbacks",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let next = db::get_next_message(&pool, &child.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        // ...so the child works its task instead of answering the ping, and
+        // never reaches the premature-fulfill → auto-terminate path. (The kill
+        // chain itself is reproduced end-to-end in ephemeral_spawn.rs.)
+        assert_eq!(next.msg_type, MessageType::CallbackRequest);
+        assert_eq!(next.payload, "review this PR");
+    }
+
+    /// `request_callback=false` still routes through the transaction: a plain
+    /// Standard task, no obligation, nothing pingable.
+    #[tokio::test]
+    async fn write_spawn_task_without_callback_writes_standard() {
+        let pool = mem_pool().await;
+        let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let child = db::create_agent(
+            &pool,
+            "child",
+            None,
+            Some(&parent.id),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (callback, msg) = write_spawn_task(
+            &pool,
+            &parent.id,
+            &child.id,
+            "do the thing",
+            None,
+            false,
+            false,
+            60,
+        )
+        .await
+        .unwrap();
+
+        assert!(callback.is_none());
+        assert_eq!(msg.msg_type, MessageType::Standard);
+        assert!(msg.callback_id.is_none());
+
+        // No obligation → never pingable.
+        let needing = db::list_agents_needing_callback_ping(&pool, 1)
+            .await
+            .unwrap();
+        assert!(!needing.iter().any(|a| a.id == child.id));
+
+        let next = db::get_next_message(&pool, &child.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.msg_type, MessageType::Standard);
+    }
 
     #[test]
     fn parse_system_prompt_extracts_present_value() {

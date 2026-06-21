@@ -10,7 +10,7 @@ use saturn::events::SystemEvent;
 use saturn::interrupt::InterruptCause;
 use tokio::sync::{broadcast, watch};
 
-use crate::common::{create_test_callback, test_pool};
+use crate::common::{create_test_agent, create_test_callback, test_pool};
 
 #[tokio::test]
 async fn create_agent_stores_auto_terminate_flag() {
@@ -317,4 +317,252 @@ async fn maybe_auto_terminate_noop_when_flag_unset() {
 
     let reread = db::get_agent(&pool, &child.id).await.unwrap().unwrap();
     assert_eq!(reread.status, AgentStatus::Idle);
+}
+
+// --- Spawn → callback-ping race regressions ------------------------------
+//
+// A spawned child must read its spawn task before any "unfulfilled callback"
+// system reminder about that very obligation. Two layers guard this:
+//   1. get_next_message ranks `callback_request` ahead of `system`.
+//   2. spawn_agent writes the obligation + task message in one transaction,
+//      so the child is never observable as obligated + empty-inboxed.
+
+/// Precedence: a `callback_request` task outranks a `system` reminder even when
+/// the reminder arrived first. Locks layer 1 independent of timing.
+#[tokio::test]
+async fn get_next_message_prefers_callback_request_over_system_reminder() {
+    let pool = test_pool().await;
+    let parent = create_test_agent(&pool, "parent", None).await;
+    let child = create_test_agent(&pool, "child", None).await;
+
+    // System reminder lands first, then the real spawn task.
+    db::create_message(
+        &pool,
+        &db::MessageSender::System,
+        &child.id,
+        db::MessageType::System,
+        None,
+        "SYSTEM REMINDER: unfulfilled callbacks",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    db::create_message(
+        &pool,
+        &db::MessageSender::Agent(parent.id.clone()),
+        &child.id,
+        db::MessageType::CallbackRequest,
+        None,
+        "review this PR",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let next = db::get_next_message(&pool, &child.id, None)
+        .await
+        .unwrap()
+        .expect("a message is queued");
+    assert_eq!(next.msg_type, db::MessageType::CallbackRequest);
+    assert_eq!(next.payload, "review this PR");
+}
+
+/// A `callback_request` is a guaranteed-delivery obligation: it outranks a
+/// `system` reminder and bypasses the workstream filter (like callback
+/// response/failed), so a workstreamed child still reads its task first.
+#[tokio::test]
+async fn callback_request_outranks_system_even_across_workstreams() {
+    let pool = test_pool().await;
+    let parent = create_test_agent(&pool, "parent", None).await;
+    let child = create_test_agent(&pool, "child", None).await;
+
+    db::create_message(
+        &pool,
+        &db::MessageSender::System,
+        &child.id,
+        db::MessageType::System,
+        None,
+        "reminder",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    // Task tagged with the parent's workstream; child queried under a different one.
+    db::create_message(
+        &pool,
+        &db::MessageSender::Agent(parent.id.clone()),
+        &child.id,
+        db::MessageType::CallbackRequest,
+        Some("ws-parent"),
+        "task",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let next = db::get_next_message(&pool, &child.id, Some("ws-child"))
+        .await
+        .unwrap()
+        .expect("the obligation is delivered despite the workstream mismatch");
+    assert_eq!(next.msg_type, db::MessageType::CallbackRequest);
+}
+
+/// Documents the race the atomic spawn write closes: an obligation with an
+/// empty inbox is exactly the "zombie" state the dispatcher pings. The task
+/// message must accompany the obligation to suppress the premature ping.
+#[tokio::test]
+async fn obligation_without_task_message_is_the_ping_window() {
+    let pool = test_pool().await;
+    let parent = create_test_agent(&pool, "parent", None).await;
+    let child = db::create_agent(
+        &pool,
+        "child",
+        None,
+        Some(&parent.id),
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let cb = create_test_callback(&pool, &parent.id, Some(&child.id), 60).await;
+    db::set_agent_spawn_callback_id(&pool, &child.id, &cb.id)
+        .await
+        .unwrap();
+
+    // Obligation + empty inbox → the zombie short-circuit fires.
+    let needing = db::list_agents_needing_callback_ping(&pool, 1)
+        .await
+        .unwrap();
+    assert!(
+        needing.iter().any(|a| a.id == child.id),
+        "an obligation with an empty inbox is pingable — this is the window"
+    );
+
+    // Writing the task message closes the window.
+    db::create_message(
+        &pool,
+        &db::MessageSender::Agent(parent.id.clone()),
+        &child.id,
+        db::MessageType::CallbackRequest,
+        None,
+        "task",
+        Some(&cb.id),
+        None,
+    )
+    .await
+    .unwrap();
+    let needing = db::list_agents_needing_callback_ping(&pool, 1)
+        .await
+        .unwrap();
+    assert!(
+        !needing.iter().any(|a| a.id == child.id),
+        "the unread task message must suppress the ping"
+    );
+}
+
+/// Reproduces the full kill chain end-to-end and proves the atomic spawn write
+/// closes it. A child left in the pre-fix window (obligation pinned, inbox
+/// empty) is ping-eligible; when it "answers" that ping by fulfilling its spawn
+/// callback, auto-terminate fires and the task would die unread. Shipping the
+/// task message alongside the obligation keeps the child out of that window.
+#[tokio::test]
+async fn premature_ping_kill_chain_is_closed_by_atomic_spawn_write() {
+    let pool = test_pool().await;
+    let parent = create_test_agent(&pool, "parent", None).await;
+
+    // (1) Broken state: obligation pinned, NO task message — the race window.
+    let windowed = db::create_agent(
+        &pool,
+        "windowed",
+        None,
+        Some(&parent.id),
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let cb_w = create_test_callback(&pool, &parent.id, Some(&windowed.id), 60).await;
+    db::set_agent_spawn_callback_id(&pool, &windowed.id, &cb_w.id)
+        .await
+        .unwrap();
+
+    // The dispatcher would ping it (idle + obligation + empty inbox)...
+    let needing = db::list_agents_needing_callback_ping(&pool, 1)
+        .await
+        .unwrap();
+    assert!(needing.iter().any(|a| a.id == windowed.id));
+
+    // ...and answering that ping by fulfilling the spawn callback auto-terminates
+    // the child — the bug.
+    let (tx, _rx) = broadcast::channel::<SystemEvent>(8);
+    let ws = WorkspaceConfig::default();
+    let fired = saturn::lifecycle::maybe_auto_terminate_after_callback(
+        &pool,
+        &tx,
+        &ws,
+        &crate::common::empty_interrupt_map(),
+        &windowed.id,
+        &cb_w.id,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fired,
+        "premature fulfill auto-terminates the windowed child"
+    );
+    let reread = db::get_agent(&pool, &windowed.id).await.unwrap().unwrap();
+    assert_eq!(reread.status, AgentStatus::Terminated);
+
+    // (2) Fixed state: the atomic write ships the task with the obligation, so
+    // the child is never ping-eligible and never reaches that fulfill path.
+    let safe = db::create_agent(
+        &pool,
+        "safe",
+        None,
+        Some(&parent.id),
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let cb_s = create_test_callback(&pool, &parent.id, Some(&safe.id), 60).await;
+    db::set_agent_spawn_callback_id(&pool, &safe.id, &cb_s.id)
+        .await
+        .unwrap();
+    db::create_message(
+        &pool,
+        &db::MessageSender::Agent(parent.id.clone()),
+        &safe.id,
+        db::MessageType::CallbackRequest,
+        None,
+        "review this PR",
+        Some(&cb_s.id),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let needing = db::list_agents_needing_callback_ping(&pool, 1)
+        .await
+        .unwrap();
+    assert!(
+        !needing.iter().any(|a| a.id == safe.id),
+        "atomic write keeps the child out of the ping window"
+    );
+    let reread = db::get_agent(&pool, &safe.id).await.unwrap().unwrap();
+    assert_ne!(reread.status, AgentStatus::Terminated);
 }

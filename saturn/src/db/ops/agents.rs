@@ -527,15 +527,18 @@ pub async fn is_revivable(pool: &SqlitePool, agent_id: &str) -> Result<bool, sql
 /// Pin the spawn callback that will trigger auto-termination when fulfilled.
 /// Called immediately after `create_callback` when spawning with
 /// `auto_terminate_after_callback=true`.
-pub async fn set_agent_spawn_callback_id(
-    pool: &SqlitePool,
+pub async fn set_agent_spawn_callback_id<'e, E>(
+    executor: E,
     agent_id: &str,
     callback_id: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query("UPDATE agents SET spawn_callback_id = ? WHERE id = ?")
         .bind(callback_id)
         .bind(agent_id)
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(())
 }

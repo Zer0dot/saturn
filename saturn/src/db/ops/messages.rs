@@ -47,8 +47,8 @@ const MESSAGE_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, msg_type, w
 ///
 /// Attachments are stored as a JSON array of file paths — the executor resolves
 /// them to binary/text ContentParts at processing time.
-pub async fn create_message(
-    pool: &SqlitePool,
+pub async fn create_message<'e, E>(
+    executor: E,
     sender: &MessageSender,
     to_agent: &str,
     msg_type: MessageType,
@@ -56,7 +56,10 @@ pub async fn create_message(
     payload: &str,
     callback_id: Option<&str>,
     attachments: Option<&[String]>,
-) -> Result<Message, sqlx::Error> {
+) -> Result<Message, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let id = new_id();
     let ts = now();
     let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
@@ -75,7 +78,7 @@ pub async fn create_message(
     .bind(&attachments_json)
     .bind(sender.kind_str())
     .bind(sender.id())
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(Message {
@@ -98,14 +101,19 @@ pub async fn create_message(
 /// 1. Priority messages (bypass workstream filter, FIFO)
 /// 2. CallbackResponse messages (bypass workstream filter - guaranteed delivery)
 /// 3. CallbackFailed messages (bypass workstream filter - guaranteed delivery)
-/// 4. Regular messages (respects workstream filter, FIFO)
+/// 4. CallbackRequest messages (a delegated task/question — must outrank a
+///    `system` reminder so a freshly spawned agent reads its spawn task before
+///    any "unfulfilled callback" nudge about that very obligation)
+/// 5. System messages (reminders/nudges)
+/// 6. Regular messages (respects workstream filter, FIFO)
 pub async fn get_next_message(
     pool: &SqlitePool,
     agent_id: &str,
     workstream: Option<&str>,
 ) -> Result<Option<Message>, sqlx::Error> {
     // Consolidated single query using UNION ALL with priority ordering
-    // Priority: priority (1) > callback_response (2) > callback_failed (3) > system (4) > regular (5)
+    // Priority: priority (1) > callback_response (2) > callback_failed (3) >
+    //           callback_request (4) > system (5) > regular (6)
     let row = match workstream {
         Some(ws) => {
             sqlx::query_as::<_, MessageRow>(&format!(
@@ -120,12 +128,16 @@ pub async fn get_next_message(
                     WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_failed'
                     UNION ALL
                     SELECT *, 4 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'system'
+                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_request'
                     UNION ALL
                     SELECT *, 5 as priority FROM messages
+                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'system'
+                    UNION ALL
+                    SELECT *, 6 as priority FROM messages
                     WHERE to_agent = ? AND processed = 0 AND workstream = ?
                 ) ORDER BY priority ASC, created_at ASC LIMIT 1"
             ))
+            .bind(agent_id)
             .bind(agent_id)
             .bind(agent_id)
             .bind(agent_id)
@@ -148,12 +160,16 @@ pub async fn get_next_message(
                     WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_failed'
                     UNION ALL
                     SELECT *, 4 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'system'
+                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_request'
                     UNION ALL
                     SELECT *, 5 as priority FROM messages
+                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'system'
+                    UNION ALL
+                    SELECT *, 6 as priority FROM messages
                     WHERE to_agent = ? AND processed = 0
                 ) ORDER BY priority ASC, created_at ASC LIMIT 1"
             ))
+            .bind(agent_id)
             .bind(agent_id)
             .bind(agent_id)
             .bind(agent_id)

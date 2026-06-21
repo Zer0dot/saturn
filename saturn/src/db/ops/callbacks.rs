@@ -188,8 +188,8 @@ pub async fn mark_callbacks_pinged(
 ///   Only meaningful when `to_agent` is `None`. If `None`, any authenticated user can answer.
 ///
 /// Sacred invariant: agents cannot be auto-terminated while they hold pending obligations.
-pub async fn create_callback(
-    pool: &SqlitePool,
+pub async fn create_callback<'e, E>(
+    executor: E,
     asker: &MessageSender,
     to_agent: Option<&str>,
     expected_wait_secs: u64,
@@ -198,7 +198,10 @@ pub async fn create_callback(
     options: Option<&[String]>,
     purpose: Option<&str>,
     purpose_ref: Option<&str>,
-) -> Result<Callback, sqlx::Error> {
+) -> Result<Callback, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let id = new_id();
     let ts = now();
     let options_json = options.map(|o| serde_json::to_string(o).unwrap());
@@ -220,7 +223,7 @@ pub async fn create_callback(
     .bind(&options_json)
     .bind(purpose)
     .bind(purpose_ref)
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(Callback {

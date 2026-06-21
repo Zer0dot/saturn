@@ -42,14 +42,31 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
 }
 
 static CAPTURE: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
-// Serialize tests so each one cleanly owns the [start..end] window of the
-// shared buffer. `tokio::sync::Mutex` (not `std::sync::Mutex`) — held across
-// `.await` points, so the std lock-holding-across-await lint correctly rejects
-// the std variant. tokio's mutex is async-aware and the right tool here.
+// Reduce interleaving on the shared buffer. NOT load-bearing for correctness:
+// the capture buffer is process-global across every test in this binary (they
+// run multithreaded), so a peer test's INFO line can still land inside our
+// [start..end] window even while this lock is held. Per-callback-id filtering
+// (`lines_for_callback`) is what actually isolates each test. `tokio::sync::Mutex`
+// (not `std`) because it's held across `.await` (the std lock-across-await lint
+// correctly rejects the std variant).
 static SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn serial_lock() -> &'static tokio::sync::Mutex<()> {
     SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Keep only the captured log lines tagged with `cb_id`. The capture buffer is
+/// shared across every concurrently-running test in this binary, so a peer
+/// test's callback-response line — e.g. another callback's `[credential
+/// redacted]` — can land inside our window. Each callback-response INFO line
+/// carries `callback_id=<id>`, so filtering on our own id yields exactly the
+/// line(s) we meant to assert on, regardless of cross-test interleaving.
+fn lines_for_callback(captured: &[u8], cb_id: &str) -> String {
+    String::from_utf8_lossy(captured)
+        .lines()
+        .filter(|line| line.contains(cb_id))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn capture() -> Arc<Mutex<Vec<u8>>> {
@@ -153,7 +170,7 @@ async fn callback_response_log_redacts_integration_credential_plaintext() {
     );
     let end = buf.lock().unwrap().len();
     let captured = buf.lock().unwrap()[start..end].to_vec();
-    let log = String::from_utf8_lossy(&captured);
+    let log = lines_for_callback(&captured, &cb.id);
 
     assert!(
         log.contains("[credential redacted]"),
@@ -224,7 +241,7 @@ async fn callback_response_log_preserves_non_credential_preview() {
     );
     let end = buf.lock().unwrap().len();
     let captured = buf.lock().unwrap()[start..end].to_vec();
-    let log = String::from_utf8_lossy(&captured);
+    let log = lines_for_callback(&captured, &cb.id);
 
     assert!(
         log.contains(plaintext),
