@@ -13,7 +13,8 @@ use crate::components::card::message_input::MessageInput;
 use crate::components::card::message_list::MessageList;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
-    AgentStatus, GraphState, InboxMessage, InboxStreamState, PresenceState, ToastState, UiState,
+    AgentPanelWidth, AgentStatus, GraphState, InboxMessage, InboxStreamState, PresenceState,
+    ToastState, UiState,
 };
 use crate::net::api;
 
@@ -26,6 +27,94 @@ enum Tab {
     Integrations,
 }
 
+/// Horizontal offset for the drawer wrapper: flush when open, parked fully off
+/// the right edge when closed. A CSS transition on `transform` (set inline)
+/// animates between the two — reliable on this stack where class/attribute-
+/// triggered keyframes are not (transforms are compositor-driven). Both open
+/// triggers (M key, node click) only flip `agent_panel_open`, so they share
+/// this one declarative path.
+fn drawer_translate_x(open: bool) -> &'static str {
+    if open {
+        "0"
+    } else {
+        "100%"
+    }
+}
+
+/// The drawer is visually open only when it's flagged open AND has an agent to
+/// show. `agent_panel_open` defaults to `true`, so a flag-only check would
+/// leave the drawer parked at `translateX(0)` but empty on first load — then
+/// the first agent click pops content in with no slide, since `open` never
+/// actually changes. Gating on a selected agent parks it off-screen until
+/// there's something to reveal, so the first selection slides. Corollary: if
+/// the shown agent is later terminated (dropped from the graph), `is_agent`
+/// flips false and the drawer slides out on its own — the subject is gone.
+fn drawer_shown(panel_open: bool, is_agent: bool) -> bool {
+    panel_open && is_agent
+}
+
+/// Default drawer width — one third of the viewport. Used until the user
+/// resizes (which sets the `AgentPanelWidth` signal).
+fn default_panel_width() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1200.0)
+        / 3.0
+}
+
+/// Right chat drawer: an always-mounted, right-pinned overlay that slides over
+/// the canvas. `transform` is driven off `agent_panel_open` gated on a selected
+/// agent (see `drawer_shown`) via a CSS transition, so the M-key and node-click
+/// triggers run the exact same path (no insertion-timing dependence). Explicit
+/// width keeps `translateX(100%)` parking it fully off-screen until shown.
+/// The inner `AgentPanel` stays mounted while an agent is selected — it slides
+/// out rather than unmounting, and switching agents only re-keys it.
+///
+/// Uses `transform` deliberately (the lighter left-side overlays animate `left`
+/// to dodge a composited-transform + `backdrop-filter` edge fringe). The chat
+/// content here is heavy, so a layout-driven slide would relayout and repaint
+/// all of it every frame; `transform` keeps it on the compositor. The fringe
+/// isn't exposed on this element — its leading edge enters from the off-screen
+/// viewport edge rather than sitting over canvas content like the panel's does.
+#[component]
+pub fn RightDrawer() -> Element {
+    let ui = use_context::<Signal<UiState>>();
+    let graph = use_context::<Signal<GraphState>>();
+    let panel_width = use_context::<Signal<AgentPanelWidth>>();
+
+    let ui_r = ui.read();
+    let open = ui_r.agent_panel_open;
+    let selected = ui_r.selected_node.clone();
+    drop(ui_r);
+
+    let is_agent = selected
+        .as_ref()
+        .is_some_and(|id| graph.read().nodes.contains_key(id));
+
+    let w = panel_width.read().0.unwrap_or_else(default_panel_width);
+    let shown = drawer_shown(open, is_agent);
+    let tx = drawer_translate_x(shown);
+    let pointer_events = if shown { "auto" } else { "none" };
+
+    rsx! {
+        div {
+            // `z-20` lifts the drawer above the canvas overlay layer (`z-10`,
+            // e.g. the bottom-right minimap) that spans the full-width canvas
+            // underneath it; stays below modals/spotlight (`z-50`+).
+            class: "absolute top-0 right-0 bottom-0 z-20 flex",
+            style: "width: {w}px; transform: translateX({tx}); \
+                    transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1); \
+                    pointer-events: {pointer_events};",
+            if let Some(id) = selected {
+                if is_agent {
+                    AgentPanel { key: "{id}", agent_id: id }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn AgentPanel(agent_id: String) -> Element {
     let graph = use_context::<Signal<GraphState>>();
@@ -36,6 +125,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     };
 
     let mut ui = use_context::<Signal<UiState>>();
+    let mut panel_width = use_context::<Signal<AgentPanelWidth>>();
 
     let is_local = agent_id.starts_with("local-");
     let persisted_tab = ui.read().card_tab(&agent_id);
@@ -190,13 +280,11 @@ pub fn AgentPanel(agent_id: String) -> Element {
         }
     };
 
-    // Panel width — default to 1/3 of viewport, persisted across agent switches
-    let default_w = web_sys::window()
-        .and_then(|w| w.inner_width().ok())
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1200.0)
-        / 3.0;
-    let mut panel_width = use_signal(move || ui.read().agent_panel_width.unwrap_or(default_w));
+    // Panel width — default to 1/3 of viewport. Held in the dedicated
+    // `AgentPanelWidth` signal (not local, not `UiState`) so the RightDrawer
+    // wrapper that owns the slide geometry tracks a resize drag live, without a
+    // 60Hz write re-rendering every UI subscriber.
+    let default_w = default_panel_width();
     let mut resizing = use_signal(|| false);
     let mut resize_start_x = use_signal(|| 0.0f64);
     let mut resize_start_w = use_signal(|| 0.0f64);
@@ -227,7 +315,10 @@ pub fn AgentPanel(agent_id: String) -> Element {
                         .unwrap_or(1600.0)
                         * 0.8;
                     let new_w = (resize_start_w() + dx).clamp(300.0, max_w);
-                    panel_width.set(new_w);
+                    // Live so the slide wrapper resizes with the content. On
+                    // its own signal, not `ui`, so the 60Hz drag doesn't
+                    // re-render every UI subscriber.
+                    panel_width.set(AgentPanelWidth(Some(new_w)));
                 },
             ));
 
@@ -237,8 +328,6 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 move |_| {
                     if resizing() {
                         resizing.set(false);
-                        // Persist width
-                        ui.write().agent_panel_width = Some(panel_width());
                     }
                 },
             ));
@@ -251,7 +340,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
         });
     }
 
-    let w = panel_width();
+    let w = panel_width.read().0.unwrap_or(default_w);
     let resize_class = if resizing() { "select-none" } else { "" };
     let font_scale = ui.read().agent_panel_font_scale;
 
@@ -285,7 +374,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     evt.stop_propagation();
                     resizing.set(true);
                     resize_start_x.set(evt.page_coordinates().x);
-                    resize_start_w.set(panel_width());
+                    resize_start_w.set(panel_width.read().0.unwrap_or(default_w));
                 },
             }
 
@@ -479,5 +568,30 @@ fn TypingIndicator(agent_id: String) -> Element {
 
     rsx! {
         div { class: "px-3 py-1 text-[10px] italic", style: "color: {color};", "{label}…" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drawer_shown, drawer_translate_x};
+
+    #[test]
+    fn open_sits_flush_closed_parks_offscreen() {
+        // The wrapper carries an explicit width, so `translateX(100%)` parks it
+        // exactly one panel-width off the right edge; `0` brings it flush.
+        // Both M-key and node-click just flip the open flag through this fn.
+        assert_eq!(drawer_translate_x(true), "0");
+        assert_eq!(drawer_translate_x(false), "100%");
+    }
+
+    #[test]
+    fn drawer_parked_until_an_agent_is_selected() {
+        // `agent_panel_open` defaults true: on first load the flag is open but
+        // nothing is selected, so the drawer must stay parked (else the first
+        // agent click pops in with no slide). It shows only once both hold.
+        assert!(!drawer_shown(true, false));
+        assert!(drawer_shown(true, true));
+        assert!(!drawer_shown(false, true));
+        assert!(!drawer_shown(false, false));
     }
 }

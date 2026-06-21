@@ -3,16 +3,22 @@
 //! ghost-preview mode — the next mousedown on the SVG places the agent at
 //! that world coordinate (see `canvas.rs::onmouseup`).
 //!
-//! Layout: anchored top-left. When the NodesPanel is open, slides right past
-//! it (panel width + 8px gap) so the two never overlap.
+//! Layout: anchored top-left. Slides between the inset (closed) and just
+//! right of the NodesPanel (open) by animating `left`, over the same distance
+//! and timing as the panel's slide, so the two move as a single unit rather
+//! than the button sliding while the panel pops. Animated via `left` and not
+//! `transform`: a composited transform on this small backdrop-blurred button
+//! renders a bright 1px edge fringe.
 
 use dioxus::prelude::*;
 
-use super::nodes_panel::PANEL_WIDTH_PX;
+use super::nodes_panel::{slide_left_px, PANEL_INSET_PX, PANEL_WIDTH_PX};
 use crate::models::{ProviderKeysState, ToastKind, ToastState, UiState};
 
 const BTN_SIZE_PX: i32 = 32;
-const GAP_PX: i32 = 8;
+// Gap between the open panel and the button. Equal to the top-left inset so
+// the button's open travel matches the panel's, keeping them in lockstep.
+const GAP_PX: i32 = 16;
 
 #[component]
 pub fn CreateButton() -> Element {
@@ -25,11 +31,10 @@ pub fn CreateButton() -> Element {
     let placing = ui_r.creating_node.is_some();
     drop(ui_r);
 
-    let left_px = if panel_open {
-        16 + PANEL_WIDTH_PX + GAP_PX
-    } else {
-        16
-    };
+    // Open: just right of the panel; closed: back at the inset. Shares the
+    // panel's `slide_left_px` so both travel the same distance and slide as one
+    // unit (the closed value lands exactly at the inset).
+    let left_px = slide_left_px(PANEL_INSET_PX + PANEL_WIDTH_PX + GAP_PX, panel_open);
 
     // Highlight gold when in placement mode so the user can tell the click
     // armed the canvas; idle is muted ghost button.
@@ -55,12 +60,12 @@ pub fn CreateButton() -> Element {
             // Anchor target for the onboarding tutorial's "this + is yours" step.
             id: "tutorial-create-button",
             r#type: "button",
-            class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center gap-1.5 px-2.5 transition-all saturn-row-hover",
+            class: "absolute pointer-events-auto cursor-pointer flex items-center justify-center gap-1.5 px-2.5 saturn-row-hover",
             style: "top: 16px; left: {left_px}px; height: {BTN_SIZE_PX}px; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
                     border: 1px solid {border_color}; border-radius: 2px; \
                     color: {text_color}; transition-property: left, color, border-color; \
-                    transition-duration: 180ms; transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);",
+                    transition-duration: 200ms; transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);",
             title: "{tooltip}",
             aria_label: "{label}",
             onclick: move |_| {

@@ -8,7 +8,9 @@ use wasm_bindgen::JsCast;
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::format::{relative_time, truncate_text};
-use crate::models::{Camera, FileRef, FilesState, GraphState, NodePositions, UiState};
+use crate::models::{
+    AgentPanelWidth, Camera, FileRef, FilesState, GraphState, NodePositions, UiState,
+};
 use crate::net::api::BASE_URL;
 
 const PANEL_ID: &str = "files-panel";
@@ -172,6 +174,7 @@ fn FileRow(file: FileRef) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let graph = use_context::<Signal<GraphState>>();
     let positions = use_context::<Signal<NodePositions>>();
+    let panel_width = use_context::<Signal<AgentPanelWidth>>();
 
     let url = format!("{}/files/{}", BASE_URL, file.filename);
     let is_image = file.mime_type.starts_with("image/");
@@ -205,12 +208,12 @@ fn FileRow(file: FileRef) -> Element {
             .and_then(|w| w.inner_height().ok())
             .and_then(|v| v.as_f64())
             .unwrap_or(700.0);
+        // Center on the *visible* canvas area after the right panel opens —
+        // otherwise the node lands behind the panel. Same vw/3 default the
+        // drawer falls back to before any resize.
+        let panel_w = panel_width.read().0.unwrap_or(vw / 3.0);
         let target = {
             let mut ui_w = ui.write();
-            // Center on the *visible* canvas area after the right panel
-            // opens — otherwise the node lands behind the panel. Mirror
-            // the panel-width default in `agent_panel.rs` (vw/3).
-            let panel_w = ui_w.agent_panel_width.unwrap_or(vw / 3.0);
             // Don't zoom out further than the current view.
             let zoom = ui_w.camera.zoom.max(1.0);
             let target = Camera {
@@ -218,10 +221,9 @@ fn FileRow(file: FileRef) -> Element {
                 y: vh / 2.0 - ny * zoom,
                 zoom,
             };
-            // Right panel must be open or AgentPanel doesn't mount and the
-            // scroll-target effect in history.rs never runs. Tab slug is
-            // "chat" (renamed 2026-04-12); writing the wrong slug here was
-            // one of the prior-attempt failure modes.
+            // Open (slide in) the panel and select the agent so the jumped-to
+            // chat is visible; the scroll-target effect in history.rs then runs
+            // in the mounted AgentPanel. Tab slug must be "chat".
             ui_w.agent_panel_open = true;
             ui_w.selected_node = Some(jump_agent_id.clone());
             ui_w.card_mut(&jump_agent_id).tab = Some("chat".to_string());

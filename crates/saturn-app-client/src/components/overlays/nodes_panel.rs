@@ -22,6 +22,23 @@ use crate::models::{
 use crate::net::api::{fetch_terminated_agents, TerminatedAgent};
 
 pub const PANEL_WIDTH_PX: i32 = 240;
+/// Top-left inset shared by the panel and the CreateButton.
+pub const PANEL_INSET_PX: i32 = 16;
+
+/// `left` px for the left-anchored slide unit (NodesPanel + CreateButton):
+/// the element's open position, shifted one inset+width left when closed (which
+/// parks the panel fully off the left edge and the button back at the inset).
+/// Both animate `left` over this shared distance so they move as one unit — and
+/// on the same layout pipeline, so they can't desync. (`left`, not `transform`:
+/// a composited transform on a `backdrop-filter` element renders a bright edge
+/// fringe — visible on the small button and at the panel's leading edge.)
+pub fn slide_left_px(open_left_px: i32, open: bool) -> i32 {
+    if open {
+        open_left_px
+    } else {
+        open_left_px - (PANEL_INSET_PX + PANEL_WIDTH_PX)
+    }
+}
 
 /// Filter + sort the API's terminated-agent list down to the rows the panel
 /// offers a Restore action for: persistent agents (ephemeral forks are not
@@ -61,10 +78,6 @@ pub fn NodesPanel() -> Element {
     let selected_id = ui_r.selected_node.clone();
     drop(ui_r);
 
-    if !open {
-        return rsx! {};
-    }
-
     let g = graph.read();
     // Live section: persistent, non-terminated agents only. Terminated agents
     // live in the collapsible section below (sourced from the API list so
@@ -98,10 +111,21 @@ pub fn NodesPanel() -> Element {
     let terminated_count = terminated.len();
     let show_term = show_terminated();
 
+    // Slide in from the left, parked off-screen when closed. Always-mounted so
+    // the `left` transition fires both ways (a class/keyframe toggle would only
+    // animate on fresh insertion). Same distance + 200ms timing as CreateButton
+    // and on the same layout pipeline, so the two move as a single unit. `left`
+    // (not `transform`) because a composited transform on this `backdrop-filter`
+    // panel renders a bright fringe at its leading edge.
+    let left_px = slide_left_px(PANEL_INSET_PX, open);
+    let pointer_events = if open { "auto" } else { "none" };
+
     rsx! {
         div {
-            class: "absolute pointer-events-auto flex flex-col",
-            style: "top: 16px; left: 16px; width: {PANEL_WIDTH_PX}px; max-height: 60vh; \
+            class: "absolute flex flex-col",
+            style: "top: 16px; left: {left_px}px; width: {PANEL_WIDTH_PX}px; max-height: 60vh; \
+                    transition: left 200ms cubic-bezier(0.4, 0, 0.2, 1); \
+                    pointer-events: {pointer_events}; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
                     border: 1px solid var(--border); border-radius: 2px;",
             span { class: "brk tl" }
@@ -362,6 +386,19 @@ mod tests {
             role: None,
             ephemeral_parent_id: ephemeral_parent.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn slide_travels_one_inset_plus_width_for_any_base() {
+        let dist = PANEL_INSET_PX + PANEL_WIDTH_PX;
+        // Open = base; closed = base - dist. Constant travel for any base is
+        // what keeps the panel and button in lockstep (one unit).
+        for base in [PANEL_INSET_PX, PANEL_INSET_PX + PANEL_WIDTH_PX + 16, 999] {
+            assert_eq!(slide_left_px(base, true), base);
+            assert_eq!(slide_left_px(base, false), base - dist);
+        }
+        // Panel (base = inset) parks fully off-screen: right edge ≤ 0 when closed.
+        assert!(slide_left_px(PANEL_INSET_PX, false) + PANEL_WIDTH_PX <= 0);
     }
 
     #[test]

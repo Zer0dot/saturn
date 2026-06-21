@@ -12,7 +12,7 @@ mod sim;
 
 use bootstrap::{fit_to_viewport, github_error_toast, mock_graph};
 use components::agent_launcher::AgentLauncher;
-use components::agent_panel::AgentPanel;
+use components::agent_panel::RightDrawer;
 use components::canvas::Canvas;
 use components::files_panel::FilesPanel;
 use components::lightbox::Lightbox;
@@ -22,13 +22,13 @@ use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
 use components::sim_loop::SimLoop;
 use models::{resolve_agent_panel_toggle, resolve_escape, AgentPanelToggle};
 use models::{
-    Action, AgentNode, AskUserState, AskedEdgesState, AskedQuestionsState, ConnectionState,
-    CurrentUserState, DispatcherState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState,
-    GraphState, HistoryStreamState, InboxStreamState, IntegrationsState, KeyBinding, Keymap,
-    LightboxState, ModelsState, NodePositions, OverlayFlags, ParticleState, PendingSendsState,
-    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
-    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WorkstreamInfo,
-    WorkstreamState,
+    Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
+    ConnectionState, CurrentUserState, DispatcherState, Edge, EdgeKey, EscapeOutcome, FilesState,
+    GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, IntegrationsState,
+    KeyBinding, Keymap, LightboxState, ModelsState, NodePositions, OverlayFlags, ParticleState,
+    PendingSendsState, PointerState, Position, PresenceState, ProviderKeysState, SimState,
+    StreamingState, TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState,
+    WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -49,6 +49,9 @@ fn App() -> Element {
     let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
     let _pointer = use_context_provider(|| Signal::new(PointerState::default()));
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
+    // Split out of `UiState` so 60Hz resize-drag writes don't re-render every
+    // UI subscriber (mirrors `NodePositions`/`PointerState`).
+    let _panel_width = use_context_provider(|| Signal::new(AgentPanelWidth::default()));
     let mut sim = use_context_provider(|| Signal::new(SimState::default()));
     let conn = use_context_provider(|| Signal::new(ConnectionState::default()));
     let dispatcher = use_context_provider(|| Signal::new(DispatcherState::default()));
@@ -705,7 +708,10 @@ fn App() -> Element {
             class: if show_app { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
             Toolbar {}
             div {
-                class: "flex flex-1 min-h-0",
+                // `relative` anchors the absolute right chat drawer (RightDrawer)
+                // to this row so it overlays the canvas instead of reserving
+                // flex width — the canvas keeps full width underneath.
+                class: "relative flex flex-1 min-h-0",
                 // Canvas + floating HUD overlays. The wrapper is `relative` so
                 // OverlayLayer's `absolute inset-0` anchors to the canvas area
                 // (not the viewport), keeping panels off the toolbar/statusbar.
@@ -716,25 +722,9 @@ fn App() -> Element {
                     Canvas {}
                     OverlayLayer {}
                 }
-                // Right sidebar: agent chat panel (toggle with M key)
-                {
-                    let ui_r = ui.read();
-                    let panel_open = ui_r.agent_panel_open;
-                    let selected = ui_r.selected_node.clone();
-                    drop(ui_r);
-                    let is_agent = selected.as_ref().is_some_and(|id| {
-                        graph.read().nodes.contains_key(id)
-                    });
-                    rsx! {
-                        if panel_open {
-                            if let Some(id) = selected {
-                                if is_agent {
-                                    AgentPanel { key: "{id}", agent_id: id }
-                                }
-                            }
-                        }
-                    }
-                }
+                // Right chat drawer: slides in/out over the canvas (toggle with
+                // M key). Owns its own open/close animation + mount lifecycle.
+                RightDrawer {}
             }
             StatusBar {}
             if dev_panel_open {

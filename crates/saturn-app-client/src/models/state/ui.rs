@@ -13,6 +13,16 @@ pub struct PointerState {
     pub last_mouse_y: f64,
 }
 
+/// Right chat drawer width, split out of `UiState` for the same reason as
+/// `PointerState`: a resize drag writes it every frame, and routing that
+/// through the large UI signal would re-render every `UiState` subscriber
+/// (canvas, all nodes, overlays) each frame. Read by the drawer slide wrapper
+/// (off-screen-park geometry), the agent panel (its own width), and the Files
+/// panel (jump-camera math). `None` until the user first resizes — callers
+/// fall back to a viewport-relative default.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AgentPanelWidth(pub Option<f64>);
+
 /// Per-agent persistent UI state for the docked agent panel. Carries the
 /// active tab and a transient "just saved" marker used to flash the config
 /// Save button on a local draft's first save — the marker survives the
@@ -73,7 +83,6 @@ pub struct UiState {
 
     // Right sidebar panel
     pub agent_panel_open: bool,
-    pub agent_panel_width: Option<f64>,
     /// Agent id whose card-header name editor should open in edit mode +
     /// focus on the next render. Set when a draft is placed (canvas drop) so
     /// it lands on Chat with the cursor in the name; `CardHeader` consumes it
@@ -168,7 +177,6 @@ impl Default for UiState {
             questions_panel_open: false,
             agent_launcher_open: false,
             agent_panel_open: true,
-            agent_panel_width: None,
             focus_name_edit: None,
             focus_composer: None,
             agent_panel_font_scale: 1.0,
