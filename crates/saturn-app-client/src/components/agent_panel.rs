@@ -353,7 +353,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
             // arbitrary-alpha isn't reliable on the gold token.
             //
             // 1px margin on top/right/bottom so the brackets at `inset: -1px`
-            // have breathing room from the toolbar/viewport-right/statusbar
+            // have breathing room from the toolbar/viewport-right/bottom
             // and aren't clipped by the body's `overflow: hidden`. Left
             // stays flush so the hot-gold seam reads as a continuous edge
             // against the canvas.

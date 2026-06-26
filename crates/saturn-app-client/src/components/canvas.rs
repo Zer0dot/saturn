@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::net::ws;
 
-/// SVG canvas with pan/zoom. Full viewport between toolbar and status bar.
+/// SVG canvas with pan/zoom. Fills the viewport below the toolbar.
 #[component]
 pub fn Canvas() -> Element {
     let mut ui = use_context::<Signal<UiState>>();

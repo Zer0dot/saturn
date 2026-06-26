@@ -88,6 +88,40 @@ pub fn friendly_callback_reason(reason: &str) -> &str {
     }
 }
 
+/// Short status label for the SSE connection state shown in Settings.
+/// `connected` wins over `reconnecting`; a disconnected-but-not-yet-retrying
+/// state reads as DISCONNECTED.
+pub fn connection_status_label(connected: bool, reconnecting: bool) -> &'static str {
+    if connected {
+        "SSE OK"
+    } else if reconnecting {
+        "RECONNECTING"
+    } else {
+        "DISCONNECTED"
+    }
+}
+
+/// Saturn semantic dot color for the SSE connection state:
+/// --good (connected), --amber (reconnecting), --hot (disconnected).
+pub fn connection_dot_color(connected: bool, reconnecting: bool) -> &'static str {
+    if connected {
+        "#5ec27a"
+    } else if reconnecting {
+        "#e89a3c"
+    } else {
+        "#ff9a3c"
+    }
+}
+
+/// Label for the SSE "last event" time in Settings: relative time when an
+/// event has been seen, lowercase "never" otherwise.
+pub fn last_event_label(last_event_at: Option<f64>) -> String {
+    match last_event_at {
+        Some(ts) => relative_time(ts),
+        None => "never".to_string(),
+    }
+}
+
 /// Truncate text to max_len characters, appending "..." if truncated.
 pub fn truncate_text(text: &str, max_len: usize) -> String {
     if text.chars().count() <= max_len {
@@ -99,5 +133,34 @@ pub fn truncate_text(text: &str, max_len: usize) -> String {
             .map(|(i, _)| i)
             .unwrap_or(text.len());
         format!("{}...", &text[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connected_label_and_color() {
+        assert_eq!(connection_status_label(true, false), "SSE OK");
+        assert_eq!(connection_status_label(true, true), "SSE OK");
+        assert_eq!(connection_dot_color(true, false), "#5ec27a");
+    }
+
+    #[test]
+    fn reconnecting_label_and_color() {
+        assert_eq!(connection_status_label(false, true), "RECONNECTING");
+        assert_eq!(connection_dot_color(false, true), "#e89a3c");
+    }
+
+    #[test]
+    fn disconnected_label_and_color() {
+        assert_eq!(connection_status_label(false, false), "DISCONNECTED");
+        assert_eq!(connection_dot_color(false, false), "#ff9a3c");
+    }
+
+    #[test]
+    fn last_event_label_never_is_lowercase() {
+        assert_eq!(last_event_label(None), "never");
     }
 }

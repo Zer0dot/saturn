@@ -18,7 +18,7 @@ use components::files_panel::FilesPanel;
 use components::lightbox::Lightbox;
 use components::login_screen::LoginScreen;
 use components::overlays::OverlayLayer;
-use components::shell::{DevPanel, StatusBar, Toasts, Toolbar};
+use components::shell::{DevPanel, Toasts, Toolbar};
 use components::sim_loop::SimLoop;
 use models::{resolve_agent_panel_toggle, resolve_escape, AgentPanelToggle};
 use models::{
@@ -723,7 +723,7 @@ fn App() -> Element {
                 class: "relative flex flex-1 min-h-0",
                 // Canvas + floating HUD overlays. The wrapper is `relative` so
                 // OverlayLayer's `absolute inset-0` anchors to the canvas area
-                // (not the viewport), keeping panels off the toolbar/statusbar.
+                // (not the viewport), keeping panels off the toolbar.
                 div {
                     // Anchor target for tutorial "watch the swarm" steps.
                     id: "tutorial-canvas",
@@ -735,7 +735,6 @@ fn App() -> Element {
                 // M key). Owns its own open/close animation + mount lifecycle.
                 RightDrawer {}
             }
-            StatusBar {}
             if dev_panel_open {
                 DevPanel {}
             }
