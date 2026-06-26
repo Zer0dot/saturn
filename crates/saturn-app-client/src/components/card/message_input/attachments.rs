@@ -8,9 +8,27 @@ pub(super) struct PendingFile {
     pub(super) name: String,
     pub(super) mime_type: String,
     pub(super) size_bytes: u64,
+    /// Browser `File.lastModified` (ms epoch). Part of the dedup key so an
+    /// overwritten file edited to the same size is re-uploaded, not served stale.
+    pub(super) last_modified: f64,
     pub(super) preview_url: Option<String>,
     pub(super) status: UploadStatus,
     pub(super) uploaded_path: Option<String>,
+}
+
+/// Whether an already-pending file is the same one being re-added: name + size +
+/// last-modified must all match. Including `last_modified` distinguishes a file
+/// that was edited in place (same name and size, newer timestamp) so it re-uploads
+/// instead of returning the stale cached `uploaded_path`.
+pub(super) fn is_duplicate_file(
+    existing: &PendingFile,
+    name: &str,
+    size_bytes: u64,
+    last_modified: f64,
+) -> bool {
+    existing.name == name
+        && existing.size_bytes == size_bytes
+        && existing.last_modified == last_modified
 }
 
 #[derive(Clone, PartialEq)]
@@ -87,5 +105,71 @@ pub(super) fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) 
                 "x"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(name: &str, size_bytes: u64, last_modified: f64) -> PendingFile {
+        PendingFile {
+            local_id: 0,
+            name: name.into(),
+            mime_type: "text/plain".into(),
+            size_bytes,
+            last_modified,
+            preview_url: None,
+            status: UploadStatus::Done,
+            uploaded_path: Some("/uploads/x".into()),
+        }
+    }
+
+    #[test]
+    fn dedupes_only_when_last_modified_also_matches() {
+        // name + size identical: old name+size-only logic would dedupe regardless of
+        // timestamp. Assert the match flips solely on last_modified to lock it into the key.
+        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
+        assert!(is_duplicate_file(
+            &existing,
+            "report.csv",
+            1024,
+            1_700_000_000_000.0
+        ));
+        assert!(!is_duplicate_file(
+            &existing,
+            "report.csv",
+            1024,
+            1_700_000_000_001.0
+        ));
+    }
+
+    #[test]
+    fn reuploads_when_last_modified_differs() {
+        // Overwritten file: same name and size, newer timestamp -> not a duplicate.
+        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
+        assert!(!is_duplicate_file(
+            &existing,
+            "report.csv",
+            1024,
+            1_700_000_005_000.0
+        ));
+    }
+
+    #[test]
+    fn not_duplicate_when_name_or_size_differ() {
+        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
+        assert!(!is_duplicate_file(
+            &existing,
+            "other.csv",
+            1024,
+            1_700_000_000_000.0
+        ));
+        assert!(!is_duplicate_file(
+            &existing,
+            "report.csv",
+            2048,
+            1_700_000_000_000.0
+        ));
     }
 }

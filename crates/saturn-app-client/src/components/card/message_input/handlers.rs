@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use super::attachments::{is_image_mime, PendingFile, UploadStatus};
+use super::attachments::{is_duplicate_file, is_image_mime, PendingFile, UploadStatus};
 use super::markers::build_markers_text;
 use crate::net::api;
 
@@ -37,6 +37,7 @@ fn process_file(
     let name = file.name();
     let mime = file.type_();
     let size = file.size() as u64;
+    let last_modified = file.last_modified();
 
     if size > MAX_FILE_SIZE {
         web_sys::console::warn_1(
@@ -49,7 +50,7 @@ fn process_file(
     if let Some(existing) = pending_files
         .read()
         .iter()
-        .find(|f| f.name == name && f.size_bytes == size)
+        .find(|f| is_duplicate_file(f, &name, size, last_modified))
     {
         return Some(existing.local_id);
     }
@@ -68,6 +69,7 @@ fn process_file(
         name,
         mime_type: mime,
         size_bytes: size,
+        last_modified,
         preview_url,
         status: UploadStatus::Uploading,
         uploaded_path: None,
