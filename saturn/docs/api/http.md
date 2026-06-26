@@ -471,7 +471,7 @@ the global `/settings/reasoning-effort` default.
 
 **Status:** 200, 400 (`invalid_title`, `unknown_model`), 404 (`not_found`), 409 (`agent_terminated`, `name_collision`), 500
 
-**Behavior:** Rejects updates to terminated agents. The `system_prompt` field is appended to the agent's system prompt (after the global addendum) at the start of each turn.
+**Behavior:** Rejects updates to terminated agents. The `system_prompt` field is appended to the agent's system prompt (after the global addendum) at the start of each turn. When `system_prompt` is changed to a new value, a passive `system` notice ("Your instructions were updated…") is appended to that agent's history (not its inbox) so it re-reads its prompt on its **next** real turn — this does not make the agent dispatch-ready and never burns a turn. The append emits a display-only `agent.history_updated` SSE (no `message.sent`). An unchanged or omitted `system_prompt` appends nothing.
 
 ---
 
@@ -1097,7 +1097,7 @@ Content can be a plain string or an array of structured parts (text, tool_call, 
 
 **Status:** 200, 500
 
-**Behavior:** The addendum is appended to every agent's system prompt at the start of each turn. Read fresh from DB each time — changes take effect on the next message any agent processes.
+**Behavior:** The addendum is appended to every agent's system prompt at the start of each turn. Read fresh from DB each time — changes take effect on the next message any agent processes. When the value actually changes, a passive `system` notice ("Your instructions were updated…") is appended to every non-terminated, non-fork agent's history (not its inbox; ephemeral forks are skipped) so each re-reads the updated prompt on its **next** real turn — this never makes an agent dispatch-ready and never burns a turn. Each append emits a display-only `agent.history_updated` SSE (no `message.sent`). A no-op PUT (same value) appends nothing.
 
 ---
 

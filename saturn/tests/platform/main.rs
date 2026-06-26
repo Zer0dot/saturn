@@ -6,6 +6,7 @@ mod dispatcher_pause;
 mod genai_error_catch;
 mod mcp_supervisor;
 mod per_agent_model;
+mod system_prompt_notice;
 mod tier_settings;
 mod timezone;
 mod tool_schemas;

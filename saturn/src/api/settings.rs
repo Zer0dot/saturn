@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::Json;
+use genai::chat::ChatMessage;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -60,10 +61,72 @@ async fn put_system_prompt(
     State(state): State<AppState>,
     Json(body): Json<SetSystemPrompt>,
 ) -> Response {
-    match db::set_setting(&state.pool, "system_prompt_addendum", &body.value).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => db_error(e),
+    // Read the current value first so we only notify agents when the addendum
+    // actually changes. A no-op PUT (same value) posts nothing.
+    let previous = match db::get_setting(&state.pool, "system_prompt_addendum").await {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => return db_error(e),
+    };
+
+    if let Err(e) = db::set_setting(&state.pool, "system_prompt_addendum", &body.value).await {
+        return db_error(e);
     }
+
+    if previous != body.value {
+        // The addendum is prepended to every agent's system prompt each turn, so
+        // a change affects the whole canvas — notify every persistent, non-terminated
+        // agent. Ephemeral forks are skipped: they're one-shot, inherit the parent's
+        // prompt, and a notice row would pollute history that's copied verbatim on
+        // promotion (mirrors search_agents excluding forks).
+        let agents = match db::list_agents(&state.pool, None, false).await {
+            Ok(a) => a,
+            Err(e) => return db_error(e),
+        };
+        for agent in &agents {
+            if agent.ephemeral_parent_id.is_some() {
+                continue;
+            }
+            post_system_prompt_changed_notice(&state, &agent.id).await;
+        }
+    }
+
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+/// Append a passive `from_label='system'` notice to `agent_id`'s history telling
+/// it its instructions changed, mirroring the rename notice. This writes straight
+/// to history — no inbox message, so the agent is NOT made dispatch-ready and no
+/// turn is burned; it reads the notice (and its now-updated system prompt) on its
+/// next real turn. A display-only `AgentHistoryUpdated` SSE keeps the visualizer
+/// live without triggering a dispatch.
+///
+/// Errors are logged, not propagated: the settings write already succeeded, so a
+/// failed notice shouldn't fail the request — the agent simply doesn't get the
+/// nudge (its next turn still sees the new prompt regardless).
+pub(crate) async fn post_system_prompt_changed_notice(state: &AppState, agent_id: &str) {
+    let notice = "Your instructions were updated — re-read your system prompt and follow it.";
+    let msg = ChatMessage::user(notice);
+    if let Err(e) =
+        db::append_history_message(&state.pool, agent_id, &msg, None, Some("system")).await
+    {
+        tracing::warn!(agent_id = %agent_id, error = %e, "Failed to append system-prompt-changed notice to history");
+        return;
+    }
+    let mut entry = serde_json::to_value(&msg).unwrap_or_default();
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert(
+            "created_at".to_string(),
+            serde_json::json!(chrono::Utc::now().timestamp()),
+        );
+        obj.insert("from".to_string(), serde_json::json!("system"));
+    }
+    events::emit(
+        &state.events,
+        SystemEvent::AgentHistoryUpdated {
+            agent_id: agent_id.to_string(),
+            entry,
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------

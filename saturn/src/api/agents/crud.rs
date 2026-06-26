@@ -142,6 +142,16 @@ pub(super) async fn update_agent_handler(
         .map(|t| t != &old_title)
         .unwrap_or(false);
 
+    // A per-agent system-prompt edit affects only this agent. `None` means the
+    // field was omitted (no change); `Some` that differs from the stored value
+    // is a real change. The agent's stored prompt is `Option`, so normalize both
+    // sides to `&str` (absent == empty) before comparing.
+    let system_prompt_changing = body
+        .system_prompt
+        .as_deref()
+        .map(|new| new != agent.system_prompt.as_deref().unwrap_or(""))
+        .unwrap_or(false);
+
     // Rename validation: shape + namespace availability. Only fires when the
     // title is actually changing — a no-op PUT with the same title shouldn't
     // collide with itself.
@@ -210,6 +220,13 @@ pub(super) async fn update_agent_handler(
                         entry,
                     },
                 );
+            }
+            // A per-agent system-prompt change appends a passive history notice to
+            // only the edited agent so it re-reads its prompt on its next turn —
+            // no inbox message, so no dispatch is triggered. Skip ephemeral forks
+            // (one-shot, inherited prompt) for parity with the global fan-out.
+            if system_prompt_changing && updated.ephemeral_parent_id.is_none() {
+                crate::api::settings::post_system_prompt_changed_notice(&state, &updated.id).await;
             }
             Json(updated).into_response()
         }
