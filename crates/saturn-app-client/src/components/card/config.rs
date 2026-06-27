@@ -45,6 +45,11 @@ pub fn ConfigView(agent_id: String) -> Element {
     // sleeps in Debounced mode, then re-checks the ticket to see if a newer
     // edit superseded it.
     let mut save_request = use_signal(|| (SaveMode::Debounced, 0u32));
+    // Highest edit ticket that has already been persisted (or whose save is in
+    // flight). Lets the flush-on-hide handler tell whether a debounced edit is
+    // still pending, and lets the debounce timer skip a save the flush already
+    // performed.
+    let mut last_save_ticket = use_signal(|| 0u32);
     let mut save_status = use_signal(|| "");
     let mut error_msg = use_signal(|| None::<String>);
     let mut prompt_loaded = use_signal(|| false);
@@ -67,6 +72,11 @@ pub fn ConfigView(agent_id: String) -> Element {
         use_drop(move || mounted.set(false));
     }
 
+    // Set at most once when a debounce timer wakes to find this ConfigView
+    // already unmounted, so only one of several in-flight timers POSTs the
+    // pending edit on the way out.
+    let flushed_on_unmount: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(false)));
+
     let is_local = agent_id.starts_with("local-");
 
     // Reset state on agent switch (component reuse). Saving a local draft
@@ -78,6 +88,7 @@ pub fn ConfigView(agent_id: String) -> Element {
         current_config_agent.set(agent_id.clone());
         prompt_loaded.set(false);
         save_request.set((SaveMode::Debounced, 0));
+        last_save_ticket.set(0);
         error_msg.set(None);
         confirming_delete.set(false);
         did_seed.set(false);
@@ -143,6 +154,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     {
         let mounted = mounted.clone();
         let aid = agent_id.clone();
+        let flushed_on_unmount = flushed_on_unmount.clone();
         use_effect(move || {
             let (mode, ticket) = save_request();
             if ticket == 0 {
@@ -152,16 +164,80 @@ pub fn ConfigView(agent_id: String) -> Element {
                 return;
             }
             let mounted = mounted.clone();
+            let aid_for_save = aid.clone();
+            let flushed_on_unmount = flushed_on_unmount.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 if mode == SaveMode::Debounced {
                     gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
                     if !mounted.get() {
+                        // Unmounted while the debounce slept — e.g. the card was
+                        // switched from the Config tab to the Chat tab, tearing
+                        // down this ConfigView. The edit still lives in the
+                        // app-lifetime graph node but would otherwise be dropped
+                        // (and clobbered by the refetch on the next mount).
+                        // The component-local signals are gone, so route around
+                        // perform_save: save_agent touches only the
+                        // GraphState/UiState contexts and is safe post-unmount.
+                        // claim_unmount_flush dedups the in-flight timers to one.
+                        if crate::helpers::hooks::claim_unmount_flush(&flushed_on_unmount) {
+                            let _ = save_agent(graph, ui, aid_for_save).await;
+                        }
                         return;
                     }
                     if save_request().1 != ticket {
                         return;
                     }
+                    // A flush-on-hide may have already persisted this edit while
+                    // the timer slept; don't re-POST it.
+                    if last_save_ticket() == ticket {
+                        return;
+                    }
                 }
+                last_save_ticket.set(ticket);
+                perform_save(
+                    graph,
+                    ui,
+                    save_status,
+                    error_msg,
+                    current_config_agent,
+                    mounted,
+                )
+                .await;
+            });
+        });
+    }
+
+    // Flush a pending debounced edit the moment the page is hidden / unloaded,
+    // so a fast tab-switch or click-away still persists instead of dropping the
+    // edit when the debounce timer never elapses. Local drafts never debounce
+    // (they save only on Enter / Create), so there's nothing to flush for them.
+    {
+        let mounted = mounted.clone();
+        crate::helpers::hooks::use_flush_on_hide(move || {
+            let ticket = match save_request.try_read() {
+                Ok(r) => r.1,
+                Err(_) => return,
+            };
+            let persisted = match last_save_ticket.try_read() {
+                Ok(p) => *p,
+                Err(_) => return,
+            };
+            // Derive local-draft status live from the agent signal — not a
+            // captured per-render bool — so the gate is correct even if this
+            // component is ever reused instead of remounted. A draft persists
+            // only on Enter/Create, so there's nothing to flush for it.
+            let is_local_now = match current_config_agent.try_read() {
+                Ok(a) => a.starts_with("local-"),
+                Err(_) => return,
+            };
+            if is_local_now || !crate::helpers::hooks::has_pending_save(ticket, persisted) {
+                return;
+            }
+            if let Ok(mut p) = last_save_ticket.try_write() {
+                *p = ticket;
+            }
+            let mounted = mounted.clone();
+            wasm_bindgen_futures::spawn_local(async move {
                 perform_save(
                     graph,
                     ui,
