@@ -75,6 +75,23 @@ pub async fn get_latest_history_rowid(
     Ok(row.and_then(|(r,)| r))
 }
 
+/// The agent's most recent history row (highest rowid), as
+/// `(message_json, from_label)`. Lets a caller dedup against the last appended
+/// row without loading full history. Returns None when the agent has no rows.
+pub async fn latest_history_entry(
+    pool: &SqlitePool,
+    agent_id: &str,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT message_json, from_label FROM agent_history
+         WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(agent_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
 /// Snapshot rowid for an ephemeral fork that should start from the target's
 /// last settled turn rather than from whatever turn the target happens to be
 /// mid-way through. The executor appends the inbound message's user-row to

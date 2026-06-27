@@ -47,6 +47,23 @@ async fn history_notice_count(pool: &sqlx::SqlitePool, agent_id: &str) -> usize 
         .count()
 }
 
+/// Stable fragment of the sysprompt-changed notice text. The full notice const
+/// is private to the runtime crate, so tests match on this fragment to count
+/// sysprompt notices specifically (distinct from the rename notice, which is
+/// also a `system` row).
+const SYSPROMPT_NOTICE_FRAGMENT: &str = "Your instructions were updated";
+
+/// Count only the sysprompt-changed notices (a subset of `system` rows).
+async fn sysprompt_notice_count(pool: &sqlx::SqlitePool, agent_id: &str) -> usize {
+    db::get_history_entries(pool, agent_id, 1000, 0, HistoryOrder::Asc)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.get("from").and_then(|f| f.as_str()) == Some("system"))
+        .filter(|e| e.to_string().contains(SYSPROMPT_NOTICE_FRAGMENT))
+        .count()
+}
+
 /// Count unprocessed `System` messages in an agent's inbox.
 async fn system_inbox_count(pool: &sqlx::SqlitePool, agent_id: &str) -> usize {
     db::get_agent_inbox(pool, agent_id, false)
@@ -139,6 +156,13 @@ async fn cleared_global_addendum_notifies_active_agents() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(history_notice_count(&pool, &a.id).await, 1);
+
+    // Simulate a turn so the clear isn't deduped against the prior notice (the
+    // dedup only suppresses an immediately-preceding identical notice).
+    let reply = genai::chat::ChatMessage::assistant("Understood.");
+    db::append_history_message(&pool, &a.id, &reply, None, Some("self"))
+        .await
+        .unwrap();
 
     // Clear it back to empty — non-empty → "" is still a change, so a second
     // notice fires.
@@ -355,4 +379,122 @@ async fn per_agent_prompt_change_on_a_fork_notifies_nobody() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(history_notice_count(&pool, &fork.id).await, 0);
+}
+
+#[tokio::test]
+async fn back_to_back_changes_without_turn_dedup_to_one_notice() {
+    // Two real changes in a row, before the agent has had a turn, must append
+    // exactly ONE notice — the second change sees the first (unread) notice as
+    // the latest history row and skips.
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let a = crate::common::create_test_agent(&pool, "alpha", None).await;
+
+    let resp = put_json(
+        app.clone(),
+        SYSTEM_PROMPT_URI,
+        &cookie,
+        serde_json::json!({ "value": "First rule." }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(sysprompt_notice_count(&pool, &a.id).await, 1);
+
+    // A second, genuinely different value — still deduped because no turn ran.
+    let resp = put_json(
+        app.clone(),
+        SYSTEM_PROMPT_URI,
+        &cookie,
+        serde_json::json!({ "value": "Second rule." }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        sysprompt_notice_count(&pool, &a.id).await,
+        1,
+        "back-to-back identical notices must dedup to one"
+    );
+    assert_not_dispatch_ready(&pool, &a.id).await;
+}
+
+#[tokio::test]
+async fn change_after_a_turn_appends_a_second_notice() {
+    // Once the agent takes a turn (a newer `self` row lands on top of the
+    // notice), the next change appends again — the prior notice is no longer
+    // the latest row.
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let a = crate::common::create_test_agent(&pool, "alpha", None).await;
+
+    let resp = put_json(
+        app.clone(),
+        SYSTEM_PROMPT_URI,
+        &cookie,
+        serde_json::json!({ "value": "First rule." }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(sysprompt_notice_count(&pool, &a.id).await, 1);
+
+    // Simulate the agent having a turn: append a `self` (assistant) row.
+    let reply = genai::chat::ChatMessage::assistant("Understood.");
+    db::append_history_message(&pool, &a.id, &reply, None, Some("self"))
+        .await
+        .unwrap();
+
+    let resp = put_json(
+        app.clone(),
+        SYSTEM_PROMPT_URI,
+        &cookie,
+        serde_json::json!({ "value": "Second rule." }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        sysprompt_notice_count(&pool, &a.id).await,
+        2,
+        "a change after a turn must append a fresh notice"
+    );
+}
+
+#[tokio::test]
+async fn change_after_intervening_rename_notice_appends_again() {
+    // A *different* intervening system row (the rename notice) is not the
+    // sysprompt notice, so a sysprompt change after a rename still appends.
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let a = crate::common::create_test_agent(&pool, "alpha", None).await;
+
+    let resp = put_json(
+        app.clone(),
+        SYSTEM_PROMPT_URI,
+        &cookie,
+        serde_json::json!({ "value": "First rule." }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(sysprompt_notice_count(&pool, &a.id).await, 1);
+
+    // Rename the agent — appends a (different) `system` notice on top.
+    let resp = put_json(
+        app.clone(),
+        &format!("/api/v1/agents/{}", a.id),
+        &cookie,
+        serde_json::json!({ "title": "alpha-renamed" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Now change the prompt again — the latest row is the rename notice, not a
+    // sysprompt notice, so a second sysprompt notice appends.
+    let resp = put_json(
+        app.clone(),
+        SYSTEM_PROMPT_URI,
+        &cookie,
+        serde_json::json!({ "value": "Second rule." }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        sysprompt_notice_count(&pool, &a.id).await,
+        2,
+        "dedup must only fire on an immediately-preceding identical notice"
+    );
 }

@@ -41,6 +41,12 @@ pub fn routes() -> axum::Router<AppState> {
         )
 }
 
+/// The passive notice appended to an agent's history when its system prompt
+/// changes. Shared by the append and the dedup check so the match isn't a
+/// copy-pasted literal.
+const SYSTEM_PROMPT_CHANGED_NOTICE: &str =
+    "Your instructions were updated — re-read your system prompt and follow it.";
+
 // ---------------------------------------------------------------------------
 // Legacy system-prompt setting
 // ---------------------------------------------------------------------------
@@ -104,8 +110,25 @@ async fn put_system_prompt(
 /// failed notice shouldn't fail the request — the agent simply doesn't get the
 /// nudge (its next turn still sees the new prompt regardless).
 pub(crate) async fn post_system_prompt_changed_notice(state: &AppState, agent_id: &str) {
-    let notice = "Your instructions were updated — re-read your system prompt and follow it.";
-    let msg = ChatMessage::user(notice);
+    // Dedup: two prompt changes before the agent takes a turn would otherwise
+    // append two identical notices in a row. If the agent's latest history row
+    // is already an unread sysprompt notice (a turn since would have written a
+    // newer self/user/tool row on top of it), skip — no row, no SSE. A
+    // *different* intervening system row (e.g. the rename notice) is not a match,
+    // so a change after a rename still appends.
+    match db::latest_history_entry(&state.pool, agent_id).await {
+        Ok(Some((message_json, from_label))) if from_label.as_deref() == Some("system") => {
+            if history_message_is_sysprompt_notice(&message_json) {
+                return;
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(agent_id = %agent_id, error = %e, "Failed to read latest history for sysprompt-notice dedup; appending anyway");
+        }
+    }
+
+    let msg = ChatMessage::user(SYSTEM_PROMPT_CHANGED_NOTICE);
     if let Err(e) =
         db::append_history_message(&state.pool, agent_id, &msg, None, Some("system")).await
     {
@@ -127,6 +150,24 @@ pub(crate) async fn post_system_prompt_changed_notice(state: &AppState, agent_id
             entry,
         },
     );
+}
+
+/// Whether a stored history row (serialized `ChatMessage` JSON) is the
+/// sysprompt-changed notice. Compares the deserialized text content, not raw
+/// JSON bytes, so serialization quirks don't defeat the dedup.
+fn history_message_is_sysprompt_notice(message_json: &str) -> bool {
+    use genai::chat::ContentPart;
+    let Ok(msg) = serde_json::from_str::<ChatMessage>(message_json) else {
+        return false;
+    };
+    msg.content
+        .parts()
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .any(|t| t == SYSTEM_PROMPT_CHANGED_NOTICE)
 }
 
 // ---------------------------------------------------------------------------
