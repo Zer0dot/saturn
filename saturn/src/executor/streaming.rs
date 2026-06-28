@@ -2,6 +2,7 @@ use crate::context;
 use crate::db::{self, Agent, Integration};
 use crate::events::{self, SystemEvent};
 use crate::github_app::GithubAuth;
+use crate::interrupt::InterruptCause;
 use crate::tools::{self, ToolContext, ToolResult};
 use futures::StreamExt;
 use genai::chat::{ChatMessage, ChatRequest, ChatStreamEvent, ContentPart, ToolResponse};
@@ -15,7 +16,7 @@ use super::message_builder::{
 };
 use super::utilities::{
     cap_tool_response, check_send_message_dup_cap, interrupted_tool_result_payload,
-    redact_tool_args, stream_chat_options, with_tail_cache_breakpoint,
+    partial_turn_to_save, redact_tool_args, stream_chat_options, with_tail_cache_breakpoint,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -116,6 +117,62 @@ impl ExecutorContext {
         (tools_def, injected_integrations, mcp_namespace_map)
     }
 
+    /// History + SSE side effects for an interrupt caught at a non-streaming
+    /// site (pre-LLM check, stream-connect race, post-tool-loop). A
+    /// silent-merge cause (`PriorityMessage`) does nothing — no framing row,
+    /// no INTERRUPTED badge — so the next turn folds the new message in. Other
+    /// causes write their framing entry (if any) and emit `AgentInterrupted`.
+    async fn emit_interrupt_notice(
+        &self,
+        agent_id: &str,
+        cause: InterruptCause,
+    ) -> Result<(), ExecutorError> {
+        if cause.is_silent_merge() {
+            return Ok(());
+        }
+        if let Some(framing) = cause.history_framing() {
+            let interrupt_msg = ChatMessage::assistant(framing);
+            self.history_append_and_emit(agent_id, &interrupt_msg, None, "self")
+                .await?;
+            events::emit(
+                &self.events,
+                SystemEvent::AgentInterrupted {
+                    id: agent_id.to_string(),
+                    cause: cause.as_str().to_string(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Interrupt caught mid-stream. Flushes buffered chunks to the live
+    /// preview, then: for a silent-merge cause, persists the partial answer
+    /// generated so far as a real assistant turn (the work is kept, not
+    /// overwritten by a framing notice — and that assistant turn keeps
+    /// user/assistant alternation for the next, merged turn; when there's no
+    /// partial output, `coalesce_consecutive_user_messages` handles it). For
+    /// other causes, falls back to the framing-notice path.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_stream_interrupt(
+        &self,
+        agent_id: &str,
+        cause: InterruptCause,
+        full_text: &str,
+        full_reasoning: &str,
+        chunk_buffer: &mut String,
+        reasoning_buffer: &mut String,
+    ) -> Result<(), ExecutorError> {
+        self.flush_and_end_stream(agent_id, chunk_buffer, reasoning_buffer);
+        if cause.is_silent_merge() {
+            if let Some(assistant_msg) = partial_turn_to_save(cause, full_text, full_reasoning) {
+                self.history_append_and_emit(agent_id, &assistant_msg, None, "self")
+                    .await?;
+            }
+            return Ok(());
+        }
+        self.emit_interrupt_notice(agent_id, cause).await
+    }
+
     /// Step 4: Stream LLM responses and execute tool calls in a loop.
     /// Returns `(final_text, interrupted)`.
     pub(super) async fn run_tool_loop(
@@ -176,29 +233,16 @@ impl ExecutorContext {
                 break;
             }
 
-            // Check for interrupt before starting LLM call. Cause picks the
-            // framing string + the SSE wire cause. Drop the watch::Ref before
-            // any await — holding it across .await is not Send. Terminations
-            // (`InterruptCause::Terminated`) skip both the history-write and
-            // the `AgentInterrupted` SSE emit: the agent is being torn down,
-            // so a model-facing "[Turn ..." entry would be a misleading
-            // tombstone in chat and the visualizer already knows the agent
-            // is gone via the `agent.terminated` event.
+            // Check for interrupt before starting the LLM call. Drop the
+            // watch::Ref before any await — holding it across .await is not
+            // Send. The notice helper branches on cause: a priority message is
+            // a silent merge (no row, no badge — folded into the next turn);
+            // an operator stop writes its framing entry; a termination is a
+            // clean cut (the visualizer learns of it via `agent.terminated`).
             let cause_opt = *interrupt_rx.borrow();
             if let Some(cause) = cause_opt {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Turn interrupted");
-                if let Some(framing) = cause.history_framing() {
-                    let interrupt_msg = ChatMessage::assistant(framing);
-                    self.history_append_and_emit(&agent.id, &interrupt_msg, None, "self")
-                        .await?;
-                    events::emit(
-                        &self.events,
-                        SystemEvent::AgentInterrupted {
-                            id: agent.id.clone(),
-                            cause: cause.as_str().to_string(),
-                        },
-                    );
-                }
+                self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(true);
             }
 
@@ -352,14 +396,7 @@ impl ExecutorContext {
                     let cause = (*interrupt_rx.borrow())
                         .expect("interrupt::signal must always send Some(cause)");
                     info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
-                    if let Some(framing) = cause.history_framing() {
-                        let interrupt_msg = ChatMessage::assistant(framing);
-                        self.history_append_and_emit(&agent.id, &interrupt_msg, None, "self").await?;
-                        events::emit(&self.events, SystemEvent::AgentInterrupted {
-                            id: agent.id.clone(),
-                            cause: cause.as_str().to_string(),
-                        });
-                    }
+                    self.emit_interrupt_notice(&agent.id, cause).await?;
                     return Ok(true);
                 }
             };
@@ -375,31 +412,63 @@ impl ExecutorContext {
             let mut reasoning_buffer = String::new();
             let mut reasoning_count: u32 = 0;
             let mut interrupted = false;
+            // Full accumulators (the *_buffer strings are drained on each SSE
+            // flush). On a silent priority interrupt these let us persist the
+            // partial answer generated so far as a real assistant turn instead
+            // of discarding it.
+            let mut full_response_text = String::new();
+            let mut full_reasoning = String::new();
 
             loop {
-                // Check interrupt before awaiting next chunk
+                // An interrupt already latched on a prior iteration:
+                // watch::changed only wakes on an UNSEEN transition, so the
+                // select below wouldn't fire for it. Copy the value out before
+                // any await — a held watch::Ref is not Send.
                 let cause_opt = *interrupt_rx.borrow();
                 if let Some(cause) = cause_opt {
                     info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted");
-                    self.flush_and_end_stream(&agent.id, &mut chunk_buffer, &mut reasoning_buffer);
-                    if let Some(framing) = cause.history_framing() {
-                        let interrupt_msg = ChatMessage::assistant(framing);
-                        self.history_append_and_emit(&agent.id, &interrupt_msg, None, "self")
-                            .await?;
-                        events::emit(
-                            &self.events,
-                            SystemEvent::AgentInterrupted {
-                                id: agent.id.clone(),
-                                cause: cause.as_str().to_string(),
-                            },
-                        );
-                    }
+                    self.handle_stream_interrupt(
+                        &agent.id,
+                        cause,
+                        &full_response_text,
+                        &full_reasoning,
+                        &mut chunk_buffer,
+                        &mut reasoning_buffer,
+                    )
+                    .await?;
                     interrupted = true;
                     break;
                 }
 
-                match stream.next().await {
+                // Race the next chunk against a fresh interrupt so a priority
+                // message drops the in-flight chunk the instant it lands rather
+                // than blocking on the model's next token. `biased` lets a
+                // ready chunk win a same-tick race so a delivered token isn't
+                // dropped in favor of the interrupt.
+                let next = tokio::select! {
+                    biased;
+                    chunk = stream.next() => chunk,
+                    _ = interrupt_rx.changed() => {
+                        let cause = (*interrupt_rx.borrow())
+                            .expect("interrupt::signal must always send Some(cause)");
+                        info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted (mid-chunk)");
+                        self.handle_stream_interrupt(
+                            &agent.id,
+                            cause,
+                            &full_response_text,
+                            &full_reasoning,
+                            &mut chunk_buffer,
+                            &mut reasoning_buffer,
+                        )
+                        .await?;
+                        interrupted = true;
+                        break;
+                    }
+                };
+
+                match next {
                     Some(Ok(ChatStreamEvent::Chunk(chunk))) => {
+                        full_response_text.push_str(&chunk.content);
                         chunk_buffer.push_str(&chunk.content);
                         chunk_count += 1;
                         if chunk_count >= CHUNK_BATCH_SIZE
@@ -416,6 +485,7 @@ impl ExecutorContext {
                         }
                     }
                     Some(Ok(ChatStreamEvent::ReasoningChunk(chunk))) => {
+                        full_reasoning.push_str(&chunk.content);
                         reasoning_buffer.push_str(&chunk.content);
                         reasoning_count += 1;
                         if reasoning_count >= CHUNK_BATCH_SIZE
@@ -705,26 +775,16 @@ impl ExecutorContext {
             self.history_append_and_emit(&agent.id, &tool_msg, None, "self")
                 .await?;
 
-            // Tool loop was interrupted mid-execution: persist the
-            // round-end framing message, emit AgentInterrupted, and end the
-            // turn. Mirrors the three existing interrupt-check sites at
-            // pre-LLM (~597) / stream-connect (~742) / per-chunk (~763).
-            // Terminations skip the history-write + SSE emit (see those
-            // sites for the full reasoning).
+            // Tool loop was interrupted mid-execution. The assistant(tool_use)
+            // message and the (real + synthetic) tool_results are already
+            // saved above, so the tool_use ↔ tool_result balance holds for the
+            // next prompt. The notice helper then branches on cause: a priority
+            // message ends the turn silently (folded into the next turn), an
+            // operator stop writes its framing entry, a termination is a clean
+            // cut.
             if let Some(cause) = tool_loop_interrupted {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Tool execution interrupted");
-                if let Some(framing) = cause.history_framing() {
-                    let interrupt_msg = ChatMessage::assistant(framing);
-                    self.history_append_and_emit(&agent.id, &interrupt_msg, None, "self")
-                        .await?;
-                    events::emit(
-                        &self.events,
-                        SystemEvent::AgentInterrupted {
-                            id: agent.id.clone(),
-                            cause: cause.as_str().to_string(),
-                        },
-                    );
-                }
+                self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(true);
             }
 

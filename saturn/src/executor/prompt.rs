@@ -4,7 +4,10 @@ use genai::chat::{ChatMessage, ContentPart};
 use tracing::warn;
 
 use super::message_builder::{self, build_system_prompt, split_binary_message};
-use super::utilities::{repair_orphaned_tool_calls, sanitize_tool_call_ids_for_provider};
+use super::utilities::{
+    coalesce_consecutive_user_messages, repair_orphaned_tool_calls,
+    sanitize_tool_call_ids_for_provider,
+};
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
@@ -148,6 +151,17 @@ impl ExecutorContext {
             )
             .await?;
             messages.push(outgoing);
+        }
+
+        // Collapse adjacent user turns into one before the LLM call. The case
+        // this exists for: a silent priority interrupt ended the prior turn
+        // with no assistant output, so the new message sits directly after the
+        // one the agent was answering — two consecutive user roles the provider
+        // may reject. Content-blind by design (any adjacent user pair merges),
+        // so the log doesn't claim a cause it can't observe here.
+        let merges = coalesce_consecutive_user_messages(&mut messages);
+        if merges > 0 {
+            warn!(agent_id = %agent.id, count = merges, "Coalesced adjacent user turns before LLM call");
         }
 
         Ok(messages)

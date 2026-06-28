@@ -6,8 +6,11 @@ use genai::chat::{
 use std::collections::HashMap;
 use tokio::sync::broadcast;
 
-use super::message_builder::build_tool_results_message;
+use super::message_builder::{
+    build_assistant_message_with_tools_and_reasoning, build_tool_results_message,
+};
 use super::ExecutorContext;
+use crate::interrupt::InterruptCause;
 
 /// ChatOptions for streaming: capture content, tool calls, and reasoning at
 /// StreamEnd, plus the resolved reasoning effort. `effort` is the stored/global
@@ -331,6 +334,59 @@ pub(super) fn repair_orphaned_tool_calls(messages: &mut Vec<ChatMessage>) -> usi
     repairs
 }
 
+/// The assistant turn to persist when a silent-merge interrupt (a priority
+/// message) caught partial output mid-stream. Keeps the work as a real
+/// assistant turn instead of overwriting it with a framing notice — and that
+/// assistant turn preserves user/assistant alternation for the next, merged
+/// turn. Returns `None` when there's nothing to save (no text and no
+/// reasoning) or the cause isn't a silent merge (the caller writes the
+/// framing notice instead). Reasoning-only partials still save: the message
+/// carries the captured thinking with empty text. Pure, so the save decision
+/// is unit-testable without a live LLM stream.
+pub(super) fn partial_turn_to_save(
+    cause: InterruptCause,
+    full_text: &str,
+    full_reasoning: &str,
+) -> Option<ChatMessage> {
+    if !cause.is_silent_merge() || (full_text.is_empty() && full_reasoning.is_empty()) {
+        return None;
+    }
+    let reasoning = (!full_reasoning.is_empty()).then(|| full_reasoning.to_string());
+    Some(build_assistant_message_with_tools_and_reasoning(
+        full_text,
+        Vec::new(),
+        reasoning,
+    ))
+}
+
+/// Merge adjacent user-role messages into one, concatenating their content
+/// parts. A priority message that interrupts a turn before the agent produced
+/// any output (silent merge — see `InterruptCause::is_silent_merge`) lands as a
+/// user turn directly after the previous user turn; left as two consecutive
+/// user roles, some providers 400 and others silently merge. Coalescing here
+/// makes the behavior explicit and provider-agnostic: the new message reads as
+/// appended to the one the agent was mid-answering. Tool-result turns are
+/// `ChatRole::Tool`, so an `assistant(tool_use) → tool(results) → user` chain
+/// is never touched. Returns the number of merges performed.
+pub(super) fn coalesce_consecutive_user_messages(messages: &mut Vec<ChatMessage>) -> usize {
+    use genai::chat::MessageContent;
+    let mut merges = 0;
+    let mut i = 0;
+    while i + 1 < messages.len() {
+        if messages[i].role == ChatRole::User && messages[i + 1].role == ChatRole::User {
+            let next = messages.remove(i + 1);
+            let mut parts: Vec<ContentPart> = messages[i].content.parts().to_vec();
+            parts.extend(next.content.parts().iter().cloned());
+            messages[i].content = MessageContent::from_parts(parts);
+            merges += 1;
+            // Don't advance `i`: a third consecutive user turn folds in too.
+        } else {
+            i += 1;
+        }
+    }
+    merges
+}
+
 /// Substring-match list against the key name (case-insensitive). Any tool-arg
 /// object key containing one of these has its value replaced with `[REDACTED]`
 /// when formatted for `tracing::debug!`. Long but not-sensitive values still
@@ -471,6 +527,117 @@ mod tests {
         let opts = stream_chat_options("", Some(ProviderName::Moonshot), true);
         assert!(opts.extra_body.is_none());
         assert!(opts.reasoning_effort.is_none());
+    }
+
+    fn user_text(msg: &ChatMessage) -> String {
+        msg.content
+            .parts()
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn coalesce_merges_adjacent_user_turns() {
+        // A priority message lands as a user turn right after the previous user
+        // turn (agent produced no output before the interrupt). Merge them.
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("first"),
+            ChatMessage::user("priority"),
+            ChatMessage::assistant("answer"),
+        ];
+        assert_eq!(coalesce_consecutive_user_messages(&mut msgs), 1);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1].role, ChatRole::User);
+        assert_eq!(user_text(&msgs[1]), "first|priority");
+        assert_eq!(msgs[2].role, ChatRole::Assistant);
+    }
+
+    #[test]
+    fn coalesce_folds_three_then_is_noop_when_alternating() {
+        let mut three = vec![
+            ChatMessage::user("a"),
+            ChatMessage::user("b"),
+            ChatMessage::user("c"),
+        ];
+        assert_eq!(coalesce_consecutive_user_messages(&mut three), 2);
+        assert_eq!(three.len(), 1);
+        assert_eq!(user_text(&three[0]), "a|b|c");
+
+        // An assistant turn between users (the common case: partial answer was
+        // saved) leaves the history untouched.
+        let mut alt = vec![
+            ChatMessage::user("u1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("u2"),
+        ];
+        assert_eq!(coalesce_consecutive_user_messages(&mut alt), 0);
+        assert_eq!(alt.len(), 3);
+    }
+
+    #[test]
+    fn coalesce_leaves_tool_result_turns_alone() {
+        // assistant(tool_use) → tool(results) → user must not collapse: the
+        // tool turn is role=Tool, so the trailing user turn stands on its own.
+        let mut msgs = vec![
+            ChatMessage::assistant("calling"),
+            ChatMessage::from(ToolResponse::new("call_1", "result")),
+            ChatMessage::user("next"),
+        ];
+        assert_eq!(coalesce_consecutive_user_messages(&mut msgs), 0);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1].role, ChatRole::Tool);
+    }
+
+    #[test]
+    fn coalesce_matches_db_roundtripped_user_messages() {
+        // History persists each ChatMessage as serialized `message_json` and
+        // reloads it via serde (db::get_history_messages). Coalesce only fires
+        // on ChatRole::User, so a role that didn't survive the round-trip would
+        // make it silently no-op and ship the consecutive-user bug. Lock the
+        // precondition: a user message round-trips as User and still coalesces.
+        let roundtrip = |s: &str| -> ChatMessage {
+            let json = serde_json::to_string(&ChatMessage::user(s)).unwrap();
+            serde_json::from_str(&json).unwrap()
+        };
+        let m = roundtrip("From alice:\nmsg M");
+        let p = roundtrip("From alice:\nmsg P");
+        assert_eq!(m.role, ChatRole::User);
+        assert_eq!(p.role, ChatRole::User);
+        let mut msgs = vec![ChatMessage::system("sys"), m, p];
+        assert_eq!(coalesce_consecutive_user_messages(&mut msgs), 1);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(user_text(&msgs[1]), "From alice:\nmsg M|From alice:\nmsg P");
+    }
+
+    #[test]
+    fn partial_turn_to_save_decision() {
+        use crate::interrupt::InterruptCause::*;
+
+        // Silent merge with streamed text → save it as an assistant turn.
+        let saved = partial_turn_to_save(PriorityMessage, "partial answer", "")
+            .expect("priority + text must save");
+        assert_eq!(saved.role, ChatRole::Assistant);
+        assert!(saved
+            .content
+            .parts()
+            .iter()
+            .any(|p| matches!(p, ContentPart::Text(t) if t == "partial answer")));
+
+        // Reasoning-only partial still saves (thinking attached, empty text).
+        assert!(partial_turn_to_save(PriorityMessage, "", "thinking...").is_some());
+
+        // Nothing streamed yet → nothing to save (coalesce handles alternation).
+        assert!(partial_turn_to_save(PriorityMessage, "", "").is_none());
+
+        // Non-silent causes never save here — the framing-notice path owns them.
+        assert!(partial_turn_to_save(OperatorStop, "partial", "").is_none());
+        assert!(partial_turn_to_save(Terminated, "partial", "").is_none());
     }
 
     #[test]

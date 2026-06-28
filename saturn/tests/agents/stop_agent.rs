@@ -727,17 +727,23 @@ async fn priority_then_operator_stop_signal_lands_operator_stop() {
 
 #[tokio::test]
 async fn interrupt_cause_variants_have_correct_framing_and_wire_strings() {
-    // Interruptions carry framing — the model reads it next turn.
-    let priority = InterruptCause::PriorityMessage.history_framing();
+    // Only an operator stop carries framing — the model reads that notice next
+    // turn, and it shows as an INTERRUPTED badge.
     let stop = InterruptCause::OperatorStop.history_framing();
-    assert!(priority.is_some_and(|s| s.contains("priority message")));
     assert!(stop.is_some_and(|s| s.contains("stopped by operator")));
-    assert_ne!(priority, stop, "interruption framing strings must differ");
+
+    // A priority message is a silent merge: no framing row, no badge. The
+    // executor keeps any partial answer as a real assistant turn and the next
+    // turn folds the new message in.
+    assert_eq!(InterruptCause::PriorityMessage.history_framing(), None);
+    assert!(InterruptCause::PriorityMessage.is_silent_merge());
+    assert!(!InterruptCause::OperatorStop.is_silent_merge());
 
     // Terminations are a clean cut: no framing, since the agent is dying and
     // the model won't read this history again. The executor uses this `None`
     // to skip the history-write + `AgentInterrupted` SSE emit.
     assert_eq!(InterruptCause::Terminated.history_framing(), None);
+    assert!(!InterruptCause::Terminated.is_silent_merge());
 
     assert_eq!(InterruptCause::PriorityMessage.as_str(), "priority_message");
     assert_eq!(InterruptCause::OperatorStop.as_str(), "operator_stop");

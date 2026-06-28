@@ -14,12 +14,19 @@ use crate::InterruptMap;
 
 /// Why an agent's turn was interrupted. Split on the resume-vs-die axis:
 /// `PriorityMessage` and `OperatorStop` are interruptions (the agent will run
-/// again — model needs framing context in history). `Terminated` is a
-/// teardown (the agent is dying — history is final, no framing, clean cut).
+/// again). `Terminated` is a teardown (the agent is dying — history is final,
+/// clean cut). They differ in how the turn ends: `PriorityMessage` is a
+/// *silent merge* (partial work kept, no framing, no badge — the new message
+/// folds into the next turn); `OperatorStop` writes a visible framing entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptCause {
     /// A Priority message landed in the agent's inbox (`post_priority` or a
-    /// schedule fire). Next turn will process it.
+    /// schedule fire). The turn ends silently: any partial answer already
+    /// streamed is saved as a normal assistant turn (not overwritten by a
+    /// framing notice), and the next turn processes the new message — merged
+    /// onto the prior user turn if no assistant output intervened. Models the
+    /// "user fires several messages in a row" case as added context, not a
+    /// jarring interruption.
     PriorityMessage,
     /// An operator hit Stop via `POST /agents/{id}/stop` or `/agents/stop-all`.
     /// The current turn ends but the agent stays alive; next dispatch resumes
@@ -45,16 +52,28 @@ impl InterruptCause {
     }
 
     /// History-entry framing string written by the executor when this cause
-    /// fires mid-turn. Returns `None` for `Terminated` — terminations are a
-    /// clean cut, with no model-facing "interrupted" entry appended to
-    /// history. Interruptions (`PriorityMessage`, `OperatorStop`) return
-    /// `Some(_)` because the agent will read this on its next turn.
+    /// fires mid-turn. Only `OperatorStop` returns `Some(_)`: a deliberate stop
+    /// is surfaced to the model (and as an INTERRUPTED badge) on the next turn.
+    /// `Terminated` is a clean cut (the agent won't read it). `PriorityMessage`
+    /// is a silent merge — see [`is_silent_merge`](Self::is_silent_merge); the
+    /// executor saves any partial work as a real assistant turn instead of an
+    /// "interrupted" tombstone.
     pub fn history_framing(&self) -> Option<&'static str> {
         match self {
-            Self::PriorityMessage => Some("[Turn interrupted: a priority message has arrived. This turn's work is saved to history. You will process the priority message next.]"),
-            Self::OperatorStop => Some("[Turn stopped by operator. This turn's work is saved to history.]"),
-            Self::Terminated => None,
+            Self::OperatorStop => {
+                Some("[Turn stopped by operator. This turn's work is saved to history.]")
+            }
+            Self::PriorityMessage | Self::Terminated => None,
         }
+    }
+
+    /// True when the turn should end *silently* — no framing row, no
+    /// INTERRUPTED badge — because the new work merges into the next turn
+    /// rather than interrupting the conversation. Only `PriorityMessage`
+    /// (a user rapid-firing messages, or a schedule firing) qualifies; the
+    /// executor still persists any partial answer already streamed this turn.
+    pub fn is_silent_merge(&self) -> bool {
+        matches!(self, Self::PriorityMessage)
     }
 
     /// True when this cause means execution must halt without yielding to a
@@ -96,5 +115,36 @@ pub fn signal(map: &InterruptMap, agent_id: &str, cause: InterruptCause) {
             true
         });
         tracing::info!(agent_id = %agent_id, cause = ?cause, "Signaled interrupt");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InterruptCause::*;
+
+    #[test]
+    fn priority_is_silent_merge_others_are_not() {
+        assert!(PriorityMessage.is_silent_merge());
+        assert!(!OperatorStop.is_silent_merge());
+        assert!(!Terminated.is_silent_merge());
+    }
+
+    #[test]
+    fn only_operator_stop_writes_framing() {
+        // Priority no longer overwrites the turn with a notice; teardown is a
+        // clean cut. Operator stop stays visible.
+        assert_eq!(PriorityMessage.history_framing(), None);
+        assert_eq!(Terminated.history_framing(), None);
+        assert!(OperatorStop.history_framing().is_some());
+    }
+
+    #[test]
+    fn silent_merge_implies_no_framing() {
+        // The two must agree: a silent-merge cause never carries a framing row.
+        for cause in [PriorityMessage, OperatorStop, Terminated] {
+            if cause.is_silent_merge() {
+                assert_eq!(cause.history_framing(), None, "{cause:?}");
+            }
+        }
     }
 }
