@@ -1,9 +1,10 @@
-use crate::db::{self, Agent, Message};
+use crate::db::{self, Agent};
 use crate::github_app::GithubAuth;
-use genai::chat::{ChatMessage, ContentPart};
+use genai::chat::ChatMessage;
 use tracing::warn;
 
 use super::message_builder::{self, build_system_prompt, split_binary_message};
+use super::setup::BatchItem;
 use super::utilities::{
     coalesce_consecutive_user_messages, repair_orphaned_tool_calls,
     sanitize_tool_call_ids_for_provider,
@@ -13,13 +14,16 @@ use super::{ExecutorContext, ExecutorError};
 impl ExecutorContext {
     /// Step 3: Assemble the full message history for the LLM call.
     /// Includes system prompt, history (reloaded if compacted), orphan repair,
-    /// and saving the current user message.
+    /// and saving the current user message(s).
+    ///
+    /// Every message in `batch` is appended as its own distinct user turn — both
+    /// to persisted history (one `agent_history` row per message, FIFO) and to
+    /// the outgoing LLM messages — so a batched turn reads as several consecutive
+    /// user messages rather than one merged blob.
     pub(super) async fn build_message_history(
         &self,
         agent: &Agent,
-        message: &Message,
-        user_parts: Vec<ContentPart>,
-        from_label: &str,
+        batch: &[BatchItem],
         history: Vec<ChatMessage>,
         github: Option<&GithubAuth>,
     ) -> Result<Vec<ChatMessage>, ExecutorError> {
@@ -109,15 +113,15 @@ impl ExecutorContext {
             );
         }
 
-        let already_in_history =
-            db::has_history_for_message(&self.pool, &agent.id, &message.id).await?;
-        if already_in_history {
-            warn!(
-                agent_id = %agent.id,
-                message_id = %message.id,
-                "Re-processing message (user message already in history from previous attempt)"
-            );
-        } else {
+        // Append each batched message as its own distinct user turn, FIFO. Each
+        // is idempotency-guarded on its own message_id so a re-dispatch after a
+        // partial failure doesn't double-append already-persisted entries — and
+        // a skipped item is dropped from the outgoing LLM messages too, since
+        // the loaded `history` above already carries it.
+        let to_append = select_batch_items_to_append(&self.pool, &agent.id, batch).await?;
+        for &idx in &to_append {
+            let item = &batch[idx];
+            let message = &item.message;
             let filenames: Vec<String> = message
                 .attachments
                 .as_deref()
@@ -137,7 +141,7 @@ impl ExecutorContext {
             // a bash-extraction reference so a document part doesn't 400 the turn.
             // Uploads resolve by name under uploads_dir (no source_paths needed).
             let (user_msg_stripped, outgoing) = split_binary_message(
-                user_parts,
+                item.user_parts.clone(),
                 self.model.as_str(),
                 &self.uploads_dir,
                 &filenames,
@@ -147,7 +151,7 @@ impl ExecutorContext {
                 &agent.id,
                 &user_msg_stripped,
                 Some(&message.id),
-                from_label,
+                &item.from_label,
             )
             .await?;
             messages.push(outgoing);
@@ -165,5 +169,122 @@ impl ExecutorContext {
         }
 
         Ok(messages)
+    }
+}
+
+/// Idempotency filter for the batched-turn append loop: return the indices of
+/// `batch` (in FIFO order) whose message is not already in the agent's history.
+/// A message already persisted from a prior partial attempt is skipped so a
+/// re-dispatch neither double-appends its history row nor re-pushes it onto the
+/// outgoing LLM messages.
+async fn select_batch_items_to_append(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+    batch: &[BatchItem],
+) -> Result<Vec<usize>, ExecutorError> {
+    let mut out = Vec::with_capacity(batch.len());
+    for (idx, item) in batch.iter().enumerate() {
+        if db::has_history_for_message(pool, agent_id, &item.message.id).await? {
+            warn!(
+                agent_id = %agent_id,
+                message_id = %item.message.id,
+                "Re-processing message (user message already in history from previous attempt)"
+            );
+            continue;
+        }
+        out.push(idx);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{self, MessageSender, MessageType};
+
+    async fn mem_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        pool
+    }
+
+    async fn make_agent(pool: &sqlx::SqlitePool) -> String {
+        db::create_agent(pool, "alpha", None, None, None, None, None, None, false)
+            .await
+            .unwrap()
+            .id
+    }
+
+    fn batch_item(message: db::Message) -> BatchItem {
+        BatchItem {
+            message,
+            user_parts: Vec::new(),
+            from_label: "user:u1:User One".to_string(),
+        }
+    }
+
+    async fn user_msg(pool: &sqlx::SqlitePool, to: &str, payload: &str) -> db::Message {
+        db::create_message(
+            pool,
+            &MessageSender::User("u1".into()),
+            to,
+            MessageType::Standard,
+            None,
+            payload,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn append_filter_keeps_all_fifo_when_none_persisted() {
+        let pool = mem_pool().await;
+        let agent = make_agent(&pool).await;
+        let m0 = user_msg(&pool, &agent, "first").await;
+        let m1 = user_msg(&pool, &agent, "second").await;
+        let batch = vec![batch_item(m0), batch_item(m1)];
+
+        let idxs = select_batch_items_to_append(&pool, &agent, &batch)
+            .await
+            .unwrap();
+        assert_eq!(
+            idxs,
+            vec![0, 1],
+            "every fresh message appends, in FIFO order"
+        );
+    }
+
+    #[tokio::test]
+    async fn append_filter_skips_already_persisted_message() {
+        let pool = mem_pool().await;
+        let agent = make_agent(&pool).await;
+        let m0 = user_msg(&pool, &agent, "first").await;
+        let m1 = user_msg(&pool, &agent, "second").await;
+
+        // Simulate a prior partial attempt that already persisted the head's
+        // history row. The re-dispatch must skip it (no double-append, and it
+        // is also dropped from the outgoing LLM messages by the caller) while
+        // still appending the sibling.
+        db::append_history_message(
+            &pool,
+            &agent,
+            &genai::chat::ChatMessage::user("first"),
+            Some(&m0.id),
+            Some("user:u1:User One"),
+        )
+        .await
+        .unwrap();
+
+        let batch = vec![batch_item(m0), batch_item(m1)];
+        let idxs = select_batch_items_to_append(&pool, &agent, &batch)
+            .await
+            .unwrap();
+        assert_eq!(
+            idxs,
+            vec![1],
+            "persisted head skipped, sibling still appends"
+        );
     }
 }

@@ -1,33 +1,44 @@
 use crate::context;
-use crate::db::{self, Agent, Message};
+use crate::db::{self, Agent};
 use crate::events::{self, SystemEvent};
 use tracing::{debug, info, warn};
 
+use super::setup::BatchItem;
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
-    /// Step 5: Mark message processed, emit events, and run post-turn compaction.
+    /// Step 5: Mark every batched message processed (atomically), emit a
+    /// `MessageProcessed` event per message, and run post-turn compaction.
     pub(super) async fn post_turn_cleanup(
         &self,
         agent: &Agent,
-        message: &Message,
+        batch: &[BatchItem],
         interrupted: bool,
     ) -> Result<(), ExecutorError> {
-        db::mark_message_processed(&self.pool, &message.id).await?;
-        events::emit(
-            &self.events,
-            SystemEvent::MessageProcessed {
-                id: message.id.clone(),
-                agent_id: agent.id.clone(),
-            },
-        );
+        // All-or-nothing: a crash mid-batch must not leave some siblings
+        // re-deliverable while their content already landed in this turn.
+        let ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
+        db::mark_messages_processed(&self.pool, &ids).await?;
+        for id in &ids {
+            events::emit(
+                &self.events,
+                SystemEvent::MessageProcessed {
+                    id: id.clone(),
+                    agent_id: agent.id.clone(),
+                },
+            );
+        }
 
+        let batch_len = ids.len();
         if interrupted {
-            info!(agent_id = %agent.id, message_id = %message.id, "Interrupted message marked processed");
+            info!(agent_id = %agent.id, count = batch_len, "Interrupted batch marked processed");
             return Ok(());
         }
 
-        info!("Agent {} finished message {}", agent.id, message.id);
+        info!(
+            "Agent {} finished {} batched message(s)",
+            agent.id, batch_len
+        );
 
         // Post-turn compaction — compact now so the NEXT message doesn't wait
         let (history, token_count) =

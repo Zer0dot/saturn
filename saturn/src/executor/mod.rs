@@ -299,7 +299,7 @@ impl ExecutorContext {
             return Err(err);
         }
 
-        let (message, user_parts, from_label) = self.fetch_message_and_setup(&agent).await?;
+        let batch = self.fetch_message_and_setup(&agent).await?;
 
         let (history, token_count) =
             context::get_history_with_token_count(&self.pool, &agent.id).await?;
@@ -313,20 +313,13 @@ impl ExecutorContext {
         let github = self.resolve_github_auth(&agent.id).await;
 
         let mut messages = self
-            .build_message_history(
-                &agent,
-                &message,
-                user_parts,
-                &from_label,
-                history,
-                github.as_ref(),
-            )
+            .build_message_history(&agent, &batch, history, github.as_ref())
             .await?;
 
         let interrupted = self
             .run_tool_loop(&agent, &mut messages, &mut interrupt_rx, github.as_ref())
             .await?;
 
-        self.post_turn_cleanup(&agent, &message, interrupted).await
+        self.post_turn_cleanup(&agent, &batch, interrupted).await
     }
 }

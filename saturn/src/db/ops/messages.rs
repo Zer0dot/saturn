@@ -182,11 +182,125 @@ pub async fn get_next_message(
     Ok(row.map(row_to_message))
 }
 
+/// Fetch the next eligible message PLUS the other currently-pending messages of
+/// the same user-origin dispatch class, delivered together as one FIFO batch.
+///
+/// The first element is the message `get_next_message` would have returned (same
+/// priority ordering). When that message is a **batchable** class, the rest of
+/// the vec is every other unprocessed message of the *same* class for the agent,
+/// in FIFO (`created_at ASC, id ASC`) order, so rapid user messages collapse
+/// into one turn instead of one-per-turn.
+///
+/// Batchable = user-origin conversational classes only: `Standard` and
+/// `Priority`. Callback classes (`callback_response` / `callback_failed` /
+/// `callback_request`), `system`, and `workstream_invite` are NEVER batched —
+/// each keeps its own turn so callback/system semantics stay intact (e.g. a
+/// `callback_response` is never folded into an unrelated standard batch).
+///
+/// The workstream filter matches `get_next_message`: `Standard` respects the
+/// agent's workstream (only matching-tag messages batch), while `Priority`
+/// bypasses it (priority is source-agnostic and always delivered).
+///
+/// Returns an empty vec when there is no eligible message.
+pub async fn get_next_message_batch(
+    pool: &SqlitePool,
+    agent_id: &str,
+    workstream: Option<&str>,
+) -> Result<Vec<Message>, sqlx::Error> {
+    let head = match get_next_message(pool, agent_id, workstream).await? {
+        Some(m) => m,
+        None => return Ok(Vec::new()),
+    };
+
+    // Only Standard + Priority batch, and only when the head itself is
+    // user-origin. Agent-to-agent traffic also rides MessageType::Standard, so
+    // gating on msg_type alone would fold an unrelated agent's message into a
+    // user's turn — batching is conversational (rapid user messages collapse),
+    // not a generic same-class merge. Everything else is delivered solo.
+    let batch_type = match (&head.sender, &head.msg_type) {
+        (MessageSender::User(_), MessageType::Standard) => "standard",
+        (MessageSender::User(_), MessageType::Priority) => "priority",
+        _ => return Ok(vec![head]),
+    };
+
+    // Pull the rest of the same-class pending user-origin messages in FIFO
+    // order. Standard respects the workstream filter; Priority bypasses it
+    // (mirrors get_next_message). `id != ?` excludes the head at the SQL level,
+    // so `rest` never contains it; the explicit push below re-prepends the head
+    // to guarantee it leads even when created_at ties with a sibling (the head
+    // already won the priority-ordered selection).
+    let rest: Vec<MessageRow> = match (batch_type, workstream) {
+        ("standard", Some(ws)) => {
+            sqlx::query_as::<_, MessageRow>(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
+                   AND sender_kind = 'user' AND workstream = ? AND id != ?
+                 ORDER BY created_at ASC, id ASC"
+            ))
+            .bind(agent_id)
+            .bind(ws)
+            .bind(&head.id)
+            .fetch_all(pool)
+            .await?
+        }
+        ("standard", None) => {
+            sqlx::query_as::<_, MessageRow>(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
+                   AND sender_kind = 'user' AND id != ?
+                 ORDER BY created_at ASC, id ASC"
+            ))
+            .bind(agent_id)
+            .bind(&head.id)
+            .fetch_all(pool)
+            .await?
+        }
+        // Priority bypasses the workstream filter in both arms.
+        (_, _) => {
+            sqlx::query_as::<_, MessageRow>(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'priority'
+                   AND sender_kind = 'user' AND id != ?
+                 ORDER BY created_at ASC, id ASC"
+            ))
+            .bind(agent_id)
+            .bind(&head.id)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+
+    let mut out = Vec::with_capacity(rest.len() + 1);
+    out.push(head);
+    out.extend(rest.into_iter().map(row_to_message));
+    Ok(out)
+}
+
 pub async fn mark_message_processed(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE messages SET processed = 1 WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// Mark every message in `ids` processed in ONE transaction. Used to settle a
+/// batched turn (the head message + its same-class siblings) atomically — either
+/// all batched messages flip to `processed = 1` or none do, so a crash mid-batch
+/// can't leave some siblings re-deliverable on the next dispatch while their
+/// content already landed in the turn. A no-op on an empty slice.
+pub async fn mark_messages_processed(pool: &SqlitePool, ids: &[String]) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for id in ids {
+        sqlx::query("UPDATE messages SET processed = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

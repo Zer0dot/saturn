@@ -9,6 +9,15 @@ use tracing::{info, warn};
 use super::message_builder::build_user_content;
 use super::{ExecutorContext, ExecutorError};
 
+/// One delivered message in a turn's batch: the message itself, its prepared LLM
+/// content parts, and the history `from_label` for its user entry. Batched
+/// messages each become their own distinct user turn in the same prompt.
+pub(super) struct BatchItem {
+    pub message: Message,
+    pub user_parts: Vec<ContentPart>,
+    pub from_label: String,
+}
+
 /// Pure check used by the pre-LLM BYOK gate. Extracted from `ExecutorContext`
 /// so unit tests can lock the contract without constructing the full context
 /// (which carries a SQLite pool, a genai `Client`, a sandbox policy, …).
@@ -84,52 +93,48 @@ impl ExecutorContext {
         result
     }
 
-    /// Step 1: Fetch the next message and prepare user content parts.
-    /// Returns (message, user_parts, from_label) where from_label identifies the sender
-    /// for history entries: "user", "system", or "<agent_id>:<title>".
+    /// Step 1: Fetch the next message (and any same-class siblings) and prepare
+    /// the user content parts for each.
+    ///
+    /// Returns one [`BatchItem`] per delivered message, in FIFO order. The first
+    /// is the priority-ordered head; the rest are the other pending messages of
+    /// the same user-origin dispatch class (Standard / Priority) — see
+    /// [`db::get_next_message_batch`]. Non-batchable classes yield a single item.
+    /// Errors with [`ExecutorError::NoMessage`] when the inbox has nothing ready.
     pub(super) async fn fetch_message_and_setup(
         &self,
         agent: &Agent,
-    ) -> Result<(Message, Vec<ContentPart>, String), ExecutorError> {
-        let message = db::get_next_message(&self.pool, &agent.id, agent.workstream.as_deref())
-            .await?
-            .ok_or(ExecutorError::NoMessage)?;
+    ) -> Result<Vec<BatchItem>, ExecutorError> {
+        let messages =
+            db::get_next_message_batch(&self.pool, &agent.id, agent.workstream.as_deref()).await?;
+        if messages.is_empty() {
+            return Err(ExecutorError::NoMessage);
+        }
 
-        // Compute sender_title (for LLM "From:" line) and from_label (for history storage).
-        // from_label format: "system", "user:<id>:<name>", or "<agent_id>:<title>".
-        let (sender_title, from_label) = match &message.sender {
-            db::MessageSender::System => ("SYSTEM".to_string(), "system".to_string()),
-            db::MessageSender::User(user_id) => match db::get_user(&self.pool, user_id).await? {
-                Some(u) => (
-                    u.display_name.clone(),
-                    format!("user:{}:{}", user_id, u.display_name),
-                ),
-                None => (
-                    "unknown user".to_string(),
-                    format!("user:{}:unknown", user_id),
-                ),
-            },
-            db::MessageSender::Agent(agent_id) => {
-                match db::get_agent(&self.pool, agent_id).await? {
-                    Some(a) => {
-                        let label = format!("{}:{}", agent_id, a.title);
-                        (a.title, label)
-                    }
-                    None => ("unknown".to_string(), format!("{}:unknown", agent_id)),
-                }
-            }
-        };
-        info!(
-            agent_id = %agent.id,
-            message_id = %message.id,
-            from = %sender_title,
-            msg_type = ?message.msg_type,
-            payload_preview = %truncate(&message.payload, 200),
-            "Processing message"
-        );
-        let user_parts = build_user_content(&message, &sender_title);
+        let mut items = Vec::with_capacity(messages.len());
+        for message in messages {
+            // Compute sender_title (for LLM "From:" line) and from_label (for
+            // history storage) per message, so each batched user turn keeps its
+            // own attribution even when several senders land in one turn.
+            let (sender_title, from_label) =
+                resolve_sender_labels(&self.pool, &message.sender).await?;
+            info!(
+                agent_id = %agent.id,
+                message_id = %message.id,
+                from = %sender_title,
+                msg_type = ?message.msg_type,
+                payload_preview = %truncate(&message.payload, 200),
+                "Processing message"
+            );
+            let user_parts = build_user_content(&message, &sender_title);
+            items.push(BatchItem {
+                message,
+                user_parts,
+                from_label,
+            });
+        }
 
-        Ok((message, user_parts, from_label))
+        Ok(items)
     }
 
     /// Step 2: Compact history if it exceeds the token threshold.
@@ -178,5 +183,87 @@ impl ExecutorContext {
                 Ok(history)
             }
         }
+    }
+}
+
+/// Resolve a message sender to `(sender_title, from_label)`.
+///
+/// `sender_title` is the human name shown on the LLM "From:" line; `from_label`
+/// is the persisted history attribution: `"system"`, `"user:<id>:<name>"`, or
+/// `"<agent_id>:<title>"`. A deleted user/agent degrades to an `unknown`
+/// variant rather than failing the turn.
+async fn resolve_sender_labels(
+    pool: &sqlx::SqlitePool,
+    sender: &db::MessageSender,
+) -> Result<(String, String), ExecutorError> {
+    let labels = match sender {
+        db::MessageSender::System => ("SYSTEM".to_string(), "system".to_string()),
+        db::MessageSender::User(user_id) => match db::get_user(pool, user_id).await? {
+            Some(u) => (
+                u.display_name.clone(),
+                format!("user:{}:{}", user_id, u.display_name),
+            ),
+            None => (
+                "unknown user".to_string(),
+                format!("user:{}:unknown", user_id),
+            ),
+        },
+        db::MessageSender::Agent(agent_id) => match db::get_agent(pool, agent_id).await? {
+            Some(a) => {
+                let label = format!("{}:{}", agent_id, a.title);
+                (a.title, label)
+            }
+            None => ("unknown".to_string(), format!("{}:unknown", agent_id)),
+        },
+    };
+    Ok(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{self, MessageSender};
+
+    async fn mem_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn from_label_is_per_sender() {
+        let pool = mem_pool().await;
+        let user = db::create_user(&pool, "Ada").await.unwrap();
+        let agent = db::create_agent(&pool, "Helper", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+
+        let (title, label) = resolve_sender_labels(&pool, &MessageSender::User(user.id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(title, "Ada");
+        assert_eq!(label, format!("user:{}:Ada", user.id));
+
+        let (title, label) = resolve_sender_labels(&pool, &MessageSender::Agent(agent.id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(title, "Helper");
+        assert_eq!(label, format!("{}:Helper", agent.id));
+
+        let (title, label) = resolve_sender_labels(&pool, &MessageSender::System)
+            .await
+            .unwrap();
+        assert_eq!(title, "SYSTEM");
+        assert_eq!(label, "system");
+    }
+
+    #[tokio::test]
+    async fn from_label_degrades_for_deleted_sender() {
+        let pool = mem_pool().await;
+        let (title, label) = resolve_sender_labels(&pool, &MessageSender::User("gone".into()))
+            .await
+            .unwrap();
+        assert_eq!(title, "unknown user");
+        assert_eq!(label, "user:gone:unknown");
     }
 }
