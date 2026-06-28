@@ -700,6 +700,99 @@ async fn user_can_invoke_disable_model_invocation_skill() {
 }
 
 #[tokio::test]
+async fn user_invocation_defaults_to_contextual_isolated_still_selectable() {
+    // The user-invoke endpoint defaults to contextual (inherit the host's
+    // history) but still accepts isolated (a bare fork with no inherited rows).
+    use genai::chat::{ChatMessage, ChatRole, MessageContent};
+
+    let tmp = TempDir::new().unwrap();
+    let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+
+    create_skill_json(
+        &app,
+        &cookie,
+        serde_json::json!({
+            "name":"summary","description":"d","body":"Summarize the conversation above."
+        }),
+    )
+    .await;
+
+    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    // Give the host two settled turns of history.
+    for t in ["turn-1", "turn-2"] {
+        let msg = ChatMessage {
+            role: ChatRole::Assistant,
+            content: MessageContent::from_text(t),
+            options: None,
+        };
+        db::append_history_message(&pool, &host.id, &msg, None, Some("self"))
+            .await
+            .unwrap();
+    }
+
+    // Default mode (no `mode` field) → contextual: the fork inherits the host's
+    // two turns plus its seeded procedure row.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::POST)
+                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"summary"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let fork_id = body_json(resp).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fork_hist = db::get_history_messages(&pool, &fork_id).await.unwrap();
+    assert_eq!(
+        fork_hist.len(),
+        3,
+        "default (contextual) fork must inherit the host's 2 turns plus its seed row"
+    );
+
+    // mode=isolated is still selectable and produces a bare fork (snapshot=None
+    // → only the seeded procedure row, no inherited history).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::POST)
+                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"summary","mode":"isolated"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "isolated must remain a selectable mode"
+    );
+    let iso_fork_id = body_json(resp).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let iso_hist = db::get_history_messages(&pool, &iso_fork_id).await.unwrap();
+    assert_eq!(
+        iso_hist.len(),
+        1,
+        "isolated fork must see ONLY its seeded procedure row"
+    );
+}
+
+#[tokio::test]
 async fn user_invocation_rejects_user_invocable_false() {
     let tmp = TempDir::new().unwrap();
     let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;

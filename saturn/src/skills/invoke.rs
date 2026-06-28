@@ -173,6 +173,72 @@ pub fn allowed_tools(fm: &Frontmatter) -> Vec<String> {
     super::parser::coerce_string_list(&fm.allowed_tools)
 }
 
+/// Whether a skill body references any `$`-substitution placeholder
+/// (`$ARGUMENTS` or a `$identifier`). Uses the same single-pass identifier
+/// scan as [`render_body`] so detection and substitution agree: a `$` followed
+/// by one or more `[A-Za-z0-9_]` chars is a placeholder; a bare `$` (or `$`
+/// before a non-identifier char) is not.
+pub fn body_references_placeholders(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() {
+                let c = bytes[end];
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > start {
+                return true;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Whether a skill declares/uses arguments. A skill "takes arguments" if it
+/// declares a non-empty `argument_hint` (the preferred, explicit signal) OR its
+/// body references substitution placeholders (`$ARGUMENTS` / `$key`). Argless
+/// skills (neither) must stay invocable with no inputs.
+pub fn skill_takes_args(argument_hint: Option<&str>, body: &str) -> bool {
+    let hint_present = argument_hint.map(|h| !h.trim().is_empty()).unwrap_or(false);
+    hint_present || body_references_placeholders(body)
+}
+
+/// Whether the caller supplied no usable inputs: absent, `null`, or an empty
+/// object. (An empty object carries no substitutions, so it's equivalent to
+/// "no inputs" for the arg-required gate.)
+pub fn inputs_are_empty(inputs: &Value) -> bool {
+    match inputs {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+/// Actionable error for an args-taking skill invoked with no inputs. Surfaces
+/// the `argument_hint` (when present) so the caller knows what to supply.
+pub fn missing_inputs_error(skill_name: &str, argument_hint: Option<&str>) -> String {
+    let hint = argument_hint.map(str::trim).filter(|h| !h.is_empty());
+    let hint_clause = match hint {
+        Some(h) => format!(" Expected arguments: {}.", h),
+        None => String::new(),
+    };
+    format!(
+        "Skill '{}' requires inputs but none were supplied.{} Pass an `inputs` object whose \
+         keys substitute the skill's `$name` / `$ARGUMENTS` placeholders.",
+        skill_name, hint_clause
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +292,23 @@ mod tests {
     }
 
     #[test]
+    fn render_leaves_unknown_idents_literal() {
+        // A `$ident` with no matching input key (and no `$ARGUMENTS` mapping)
+        // is emitted verbatim — there is no escape syntax; unknown stays literal.
+        assert_eq!(
+            render_body("Run `echo $HOME`", &json!({"diff": "x"})),
+            "Run `echo $HOME`"
+        );
+        // A dollar amount / digit token survives untouched when "5" isn't a key.
+        assert_eq!(render_body("costs $5", &Value::Null), "costs $5");
+        // A real placeholder beside an unknown one still substitutes.
+        assert_eq!(
+            render_body("$HOME then $diff", &json!({"diff": "D"})),
+            "$HOME then D"
+        );
+    }
+
+    #[test]
     fn fork_seed_includes_body_and_tools_hint() {
         let seed = build_fork_seed(
             "release-notes",
@@ -250,6 +333,55 @@ mod tests {
         let note = supporting_files_note(2, true).unwrap();
         let seed = build_fork_seed("foo", "body", &[], Some(&note));
         assert!(seed.contains("./skill/"));
+    }
+
+    #[test]
+    fn placeholder_detection_matches_substitution_scanner() {
+        assert!(body_references_placeholders("Read $ARGUMENTS and go"));
+        assert!(body_references_placeholders("Use $diff here"));
+        assert!(body_references_placeholders("trailing $x"));
+        // Bare `$` and `$` before a non-identifier char are not placeholders.
+        assert!(!body_references_placeholders("just $ alone"));
+        assert!(!body_references_placeholders("end with $"));
+        assert!(!body_references_placeholders("no placeholders at all"));
+    }
+
+    #[test]
+    fn skill_takes_args_on_hint_or_placeholder() {
+        // Non-empty argument_hint alone is enough.
+        assert!(skill_takes_args(Some("[diff]"), "argless body"));
+        // Placeholder in the body alone is enough.
+        assert!(skill_takes_args(None, "Read $ARGUMENTS"));
+        assert!(skill_takes_args(Some(""), "Use $key"));
+        // Neither → argless.
+        assert!(!skill_takes_args(None, "argless body"));
+        assert!(!skill_takes_args(Some("   "), "argless body")); // whitespace-only hint
+    }
+
+    #[test]
+    fn inputs_emptiness() {
+        assert!(inputs_are_empty(&Value::Null));
+        assert!(inputs_are_empty(&json!({})));
+        assert!(!inputs_are_empty(&json!({"k": "v"})));
+        // A bare string is a usable $ARGUMENTS payload — not empty.
+        assert!(!inputs_are_empty(&json!("hello")));
+    }
+
+    #[test]
+    fn missing_inputs_error_surfaces_hint_when_present() {
+        let with_hint = missing_inputs_error("release-notes", Some("[diff-source]"));
+        assert!(with_hint.contains("release-notes"));
+        assert!(with_hint.contains("requires inputs"));
+        // The argument_hint must be surfaced so the caller knows what to pass.
+        assert!(with_hint.contains("[diff-source]"));
+        assert!(with_hint.contains("Expected arguments"));
+
+        // No hint (placeholder-only skill): still actionable, no dangling clause.
+        let no_hint = missing_inputs_error("summarize", None);
+        assert!(no_hint.contains("requires inputs"));
+        assert!(!no_hint.contains("Expected arguments"));
+        // Whitespace-only hint is treated as absent.
+        assert!(!missing_inputs_error("x", Some("   ")).contains("Expected arguments"));
     }
 
     #[test]

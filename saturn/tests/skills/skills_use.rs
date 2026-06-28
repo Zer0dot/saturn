@@ -3,10 +3,11 @@
 //! Per the established convention (see `tools_create_schedule.rs`), tools whose
 //! `exec()` needs a full `ToolContext` are exercised via their DB-level
 //! building blocks + pure helpers rather than by constructing the heavy
-//! context. The load-bearing invariant for `use_skill`'s ephemeral mode — a
-//! fork created with `snapshot = None` inherits ZERO history and runs only on
-//! its seeded procedure — is locked directly at the DB layer here. Pure
-//! helpers (render/effort/seed/section) are unit-tested in their modules.
+//! context. The load-bearing snapshot invariant — a fork created with
+//! `snapshot = None` inherits ZERO history and runs only on its seeded
+//! procedure, while a fork created with the caller's latest rowid inherits the
+//! caller's history — is locked directly at the DB layer here. Pure helpers
+//! (render/effort/seed/section) are unit-tested in their modules.
 
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use saturn::db;
@@ -65,12 +66,11 @@ fn use_skill_blocked_for_forks_browse_and_read_allowed() {
 }
 
 #[tokio::test]
-async fn ephemeral_skill_fork_has_no_inherited_history() {
-    // The core use_skill ephemeral-mode invariant. A caller with a rich
-    // history forks for skill execution with snapshot=None; the fork must see
-    // ONLY its seeded procedure row, none of the caller's history. This is
-    // what keeps a skill's execution context clean + the caller's history
-    // uncluttered.
+async fn skill_fork_with_null_snapshot_has_no_inherited_history() {
+    // The snapshot=None DB invariant. A caller with a rich history forks for
+    // skill execution with snapshot=None; the fork must see ONLY its seeded
+    // procedure row, none of the caller's history. (Contextual mode passes
+    // None only when the caller has no history yet.)
     let pool = test_pool().await;
     let caller = db::create_agent(&pool, "caller", None, None, None, None, None, None, false)
         .await
@@ -82,7 +82,7 @@ async fn ephemeral_skill_fork_has_no_inherited_history() {
             .unwrap();
     }
 
-    // use_skill ephemeral path: create_ephemeral_agent with snapshot = None.
+    // snapshot = None path: create_ephemeral_agent with no inherited rows.
     let fork = db::create_ephemeral_agent(
         &pool,
         "release-notes (skill)",
@@ -251,6 +251,12 @@ async fn browse_filter_matches_name_and_description() {
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].name, "bisect-flaky");
 }
+
+// The require-inputs gate's truth table is now observed at exec's actual call
+// site by `require_inputs_gate_rejects_only_args_skill_without_inputs` in
+// `src/tools/use_skill.rs` (which drives the same `require_inputs_conflict`
+// helper exec runs). The underlying `skill_takes_args` / `inputs_are_empty` /
+// `missing_inputs_error` helpers are unit-tested in `skills::invoke`.
 
 #[test]
 fn effort_tier_mapping_reachable_from_public_api() {

@@ -1,15 +1,17 @@
 //! use_skill tool — invoke a procedural skill.
 //!
-//! Two modes:
-//! - **ephemeral (default)**: fork the caller into a clean one-turn agent with
-//!   NO inherited history, seed it with the rendered skill procedure, and have
-//!   it return its result to the caller via a spawn callback. The fork's
-//!   intermediate work never touches the caller's history — only the final
-//!   result arrives, as a CallbackResponse. Mirrors `ask_agent`'s fork +
-//!   callback machinery, differing only in the seed (skill body instead of
-//!   the target's inherited history) and `snapshot = None`.
-//! - **persistent (`ephemeral=false`)**: return the rendered procedure as the
-//!   tool result so the caller executes it inline in its own context this turn.
+//! Three modes:
+//! - **contextual (default)**: fork the caller into a one-turn agent that
+//!   inherits the caller's history up to now, seed it with the rendered skill
+//!   procedure, and have it return its result to the caller via a spawn
+//!   callback. The fork's intermediate work never touches the caller's
+//!   history — only the final result arrives, as a CallbackResponse. Mirrors
+//!   `ask_agent`'s fork + callback machinery, seeded with the skill body.
+//! - **isolated**: same fork + callback machinery, but the fork inherits NONE
+//!   of the caller's history (`snapshot = None`) — a clean room for
+//!   self-contained skills.
+//! - **inline**: return the rendered procedure as the tool result so the
+//!   caller executes it inline in its own context this turn.
 //!
 //! Skills route exclusively through this tool — they are never first-class
 //! tools, so there's no tool-name collision surface. `use_skill` is on the
@@ -31,15 +33,15 @@ pub fn tool() -> Tool {
     Tool::new("use_skill")
         .with_description(
             "Invoke a procedural skill by name. `mode` picks how it runs:\n\
-             - \"isolated\" (default): a clean fork that inherits NONE of your history runs the \
-             skill and hands its result back to you. Best for self-contained skills.\n\
-             - \"contextual\": a fork that DOES inherit your current history runs the skill — use \
-             when it must operate on what you've been doing (summarize my work, review my code). \
-             Its execution doesn't clutter your history; only the result returns. Bills for the \
-             inherited context, like delegating to a copy of yourself.\n\
+             - \"contextual\" (default): a fork that inherits your current history runs the skill \
+             and hands its result back to you. It can operate on what you've been doing (summarize \
+             my work, review my code). Its execution doesn't clutter your history; only the result \
+             returns. Bills for the inherited context, like delegating to a copy of yourself.\n\
+             - \"isolated\": a bare fork that inherits NONE of your history runs the skill — a \
+             clean room for self-contained skills that don't need your context.\n\
              - \"inline\": loads the procedure into your OWN context and you run it this turn (no \
              fork).\n\
-             Fork modes block this turn and return the skill's result directly; set \
+             The fork mode blocks this turn and returns the skill's result directly; set \
              `background: true` to fire-and-forget instead.\n\
              Browse skills with `browse_skills`; inspect one with `read_skill`. Pass inputs as a \
              JSON object — they substitute the skill's `$name` / `$ARGUMENTS` placeholders.",
@@ -53,12 +55,12 @@ pub fn tool() -> Tool {
                 },
                 "inputs": {
                     "type": "object",
-                    "description": "Optional inputs object. Each key `k` substitutes the skill's `$k` placeholder; the whole object substitutes `$ARGUMENTS`."
+                    "description": "Inputs object. Each key `k` substitutes the skill's `$k` placeholder; the whole object substitutes `$ARGUMENTS`. REQUIRED when the skill takes arguments (it declares an argument_hint or its body references `$` placeholders) — invoking such a skill with no inputs is rejected. Optional (and can be omitted) for skills that take no arguments. Check the skill's argument_hint via `read_skill`/`browse_skills`."
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["isolated", "contextual", "inline"],
-                    "description": "Default \"isolated\". isolated = clean fork, no inherited history. contextual = fork that inherits your history + the skill. inline = run the procedure in your own turn."
+                    "description": "Default \"contextual\". contextual = a fork that inherits your history + the skill. isolated = a bare fork with no inherited history. inline = run the procedure in your own turn."
                 },
                 "background": {
                     "type": "boolean",
@@ -69,6 +71,26 @@ pub fn tool() -> Tool {
         }))
 }
 
+/// The require-inputs gate, applied only when the skill actually takes
+/// arguments (non-empty `argument_hint` OR `$`-placeholders in the body): empty
+/// inputs (absent/null/`{}`) → reject, surfacing `argument_hint`; any non-empty
+/// inputs are accepted. Argless skills stay invocable with no inputs. Returns
+/// the actionable error when rejected, `None` when the invocation may proceed.
+fn require_inputs_conflict(
+    skill_name: &str,
+    argument_hint: Option<&str>,
+    body: &str,
+    inputs: &Value,
+) -> Option<String> {
+    if !invoke::skill_takes_args(argument_hint, body) {
+        return None;
+    }
+    if invoke::inputs_are_empty(inputs) {
+        return Some(invoke::missing_inputs_error(skill_name, argument_hint));
+    }
+    None
+}
+
 /// `background: true` only makes sense for fork modes — `inline` runs in the
 /// caller's own turn and has no fork to detach. Returns the rejection message
 /// when the combination is invalid, `None` otherwise.
@@ -76,11 +98,31 @@ fn background_mode_conflict(mode: &str, background: bool) -> Option<String> {
     if background && mode == "inline" {
         Some(
             "`background: true` is not valid with mode \"inline\" — inline runs in your own turn \
-             and has no fork to background. Use \"isolated\" or \"contextual\"."
+             and has no fork to background. Use \"contextual\" or \"isolated\"."
                 .into(),
         )
     } else {
         None
+    }
+}
+
+/// Resolve the requested `mode`, defaulting to "contextual" — a fork that
+/// inherits the caller's history (the same mechanism `ask_agent` uses).
+/// "isolated" is a bare fork that inherits none of it; "inline" runs the
+/// procedure in the caller's own turn (no fork). Unknown values are rejected.
+/// Returns the resolved mode or an actionable error string.
+fn resolve_mode(args: &Value) -> Result<&str, String> {
+    let mode = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("contextual");
+    if matches!(mode, "isolated" | "contextual" | "inline") {
+        Ok(mode)
+    } else {
+        Err(format!(
+            "Invalid mode '{}'. Use \"contextual\" (default), \"isolated\", or \"inline\".",
+            mode
+        ))
     }
 }
 
@@ -93,16 +135,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'name' (the skill to invoke).".into());
     };
     let inputs = args.get("inputs").cloned().unwrap_or(Value::Null);
-    let mode = args
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("isolated");
-    if !matches!(mode, "isolated" | "contextual" | "inline") {
-        return ToolResult::Error(format!(
-            "Invalid mode '{}'. Use \"isolated\" (default), \"contextual\", or \"inline\".",
-            mode
-        ));
-    }
+    let mode = match resolve_mode(args) {
+        Ok(m) => m,
+        Err(e) => return ToolResult::Error(e),
+    };
     let background = args
         .get("background")
         .and_then(|v| v.as_bool())
@@ -140,6 +176,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(p) => p,
         Err(e) => return ToolResult::Error(format!("Skill '{}' is malformed: {}", name, e)),
     };
+
+    // Require inputs when the skill actually takes arguments and the caller
+    // supplied none. Argless skills stay invocable with no inputs.
+    if let Some(err) =
+        require_inputs_conflict(name, skill.argument_hint.as_deref(), &parsed.body, &inputs)
+    {
+        return ToolResult::Error(err);
+    }
 
     let rendered = invoke::render_body(&parsed.body, &inputs);
     let allowed = invoke::allowed_tools(&parsed.frontmatter);
@@ -195,7 +239,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     //                get_history_messages is skipped entirely)
     //   contextual → caller's latest history rowid (fork sees the caller's
     //                history up to now, then its seeded skill body — same
-    //                mechanism ask_agent uses to inherit a target's context)
+    //                mechanism ask_agent uses to inherit a target's context).
+    //                `None` (caller has no history yet) yields zero inherited rows.
     let snapshot = if mode == "contextual" {
         match db::get_latest_history_rowid(ctx.pool, ctx.agent_id).await {
             Ok(r) => r,
@@ -371,18 +416,41 @@ mod tests {
             assert!(desc.contains(m), "description must name the '{m}' mode");
         }
         assert!(
+            desc.contains("inherits your current history"),
+            "description must surface the contextual-mode value prop"
+        );
+        assert!(
             desc.contains("inherits NONE of your history"),
-            "description must surface the isolated-mode isolation value prop"
+            "description must surface the isolated-mode value prop"
         );
         assert!(desc.contains("browse_skills"));
+    }
+
+    #[test]
+    fn resolve_mode_defaults_to_contextual_keeps_isolated_selectable() {
+        // Absent mode → contextual (the fork inherits the caller's history).
+        assert_eq!(resolve_mode(&json!({})).unwrap(), "contextual");
+        assert_eq!(resolve_mode(&json!({"name": "x"})).unwrap(), "contextual");
+        // All three modes are selectable.
+        assert_eq!(
+            resolve_mode(&json!({"mode": "contextual"})).unwrap(),
+            "contextual"
+        );
+        assert_eq!(
+            resolve_mode(&json!({"mode": "isolated"})).unwrap(),
+            "isolated"
+        );
+        assert_eq!(resolve_mode(&json!({"mode": "inline"})).unwrap(), "inline");
+        // Unknown values are rejected.
+        assert!(resolve_mode(&json!({"mode": "bogus"})).is_err());
     }
 
     #[test]
     fn description_surfaces_sync_and_background_behavior() {
         let desc = tool().description.unwrap_or_default();
         assert!(
-            desc.contains("block this turn"),
-            "description must say fork modes block (synchronous default)"
+            desc.contains("blocks this turn"),
+            "description must say the fork mode blocks (synchronous default)"
         );
         assert!(
             desc.contains("background"),
@@ -391,13 +459,55 @@ mod tests {
     }
 
     #[test]
+    fn require_inputs_gate_rejects_only_args_skill_without_inputs() {
+        // This is the exact gate `exec` runs (lines under the skill-load): it
+        // wires `skill_takes_args && inputs_are_empty` and surfaces
+        // `missing_inputs_error`. Flipping the conjunction, dropping a clause,
+        // or not passing `argument_hint` through would change these outcomes.
+
+        // args-taking skill (hint) + no inputs → rejected, hint surfaced.
+        let err = require_inputs_conflict("relnotes", Some("[diff]"), "Process it", &Value::Null)
+            .expect("args skill with null inputs must be rejected");
+        assert!(err.contains("relnotes"));
+        assert!(err.contains("requires inputs"));
+        assert!(err.contains("[diff]"), "argument_hint must be surfaced");
+        // Empty object is also "no inputs".
+        assert!(
+            require_inputs_conflict("relnotes", Some("[diff]"), "Process it", &json!({})).is_some()
+        );
+        // Placeholder-only skill (no hint) + no inputs → rejected, no dangling clause.
+        let ph = require_inputs_conflict("summarize", None, "Read $ARGUMENTS", &Value::Null)
+            .expect("placeholder skill with no inputs must be rejected");
+        assert!(!ph.contains("Expected arguments"));
+
+        // Argless skill (no hint, no placeholders) + no inputs → allowed.
+        assert!(require_inputs_conflict("cleanup", None, "Just tidy up.", &Value::Null).is_none());
+        assert!(require_inputs_conflict("cleanup", Some("  "), "Tidy.", &json!({})).is_none());
+
+        // args-taking skill WITH inputs → allowed.
+        assert!(require_inputs_conflict(
+            "relnotes",
+            Some("[diff]"),
+            "Process $diff",
+            &json!({"diff":"x"})
+        )
+        .is_none());
+        // A bare-string $ARGUMENTS payload satisfies the gate.
+        assert!(
+            require_inputs_conflict("summarize", None, "Read $ARGUMENTS", &json!("the diff"))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn background_rejected_only_with_inline() {
         // Fork modes accept background; inline rejects it (no fork to detach).
-        assert!(background_mode_conflict("isolated", true).is_none());
         assert!(background_mode_conflict("contextual", true).is_none());
+        assert!(background_mode_conflict("isolated", true).is_none());
         assert!(background_mode_conflict("inline", true).is_some());
         // Default (background=false) is always fine, including inline.
         assert!(background_mode_conflict("inline", false).is_none());
+        assert!(background_mode_conflict("contextual", false).is_none());
         assert!(background_mode_conflict("isolated", false).is_none());
     }
 }

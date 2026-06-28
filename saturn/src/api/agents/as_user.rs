@@ -222,7 +222,7 @@ pub(super) struct UseSkillRequest {
     name: String,
     #[serde(default)]
     inputs: serde_json::Value,
-    /// "isolated" (default) | "contextual". "inline" is rejected — there's no
+    /// "contextual" (default) | "isolated". "inline" is rejected — there's no
     /// user turn to run a procedure inline in.
     mode: Option<String>,
 }
@@ -248,14 +248,14 @@ pub(super) async fn use_skill_as_user(
         );
     }
 
-    let mode = body.mode.as_deref().unwrap_or("isolated");
+    let mode = body.mode.as_deref().unwrap_or("contextual");
     match mode {
-        "isolated" | "contextual" => {}
+        "contextual" | "isolated" => {}
         "inline" => {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_mode",
-                "inline mode is agent-only (it runs in the caller's own turn). Use isolated or contextual.",
+                "inline mode is agent-only (it runs in the caller's own turn). Use contextual or isolated.",
             );
         }
         other => {
@@ -263,7 +263,7 @@ pub(super) async fn use_skill_as_user(
                 StatusCode::BAD_REQUEST,
                 "invalid_mode",
                 &format!(
-                    "Invalid mode '{}'. Use \"isolated\" (default) or \"contextual\".",
+                    "Invalid mode '{}'. Use \"contextual\" (default) or \"isolated\".",
                     other
                 ),
             );
