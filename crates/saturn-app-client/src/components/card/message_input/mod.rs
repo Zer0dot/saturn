@@ -320,11 +320,9 @@ pub fn MessageInput(agent_id: String) -> Element {
 
         let id = aid.read().clone();
 
-        // Show "Sending..." bubble immediately in chat
-        pending_sends
-            .write()
-            .messages
-            .push((id.clone(), payload.clone()));
+        // Optimistic bubble — renders immediately as a sent message. The id
+        // ties it to this exact send so a failure flips the right bubble.
+        let send_id = pending_sends.write().push(id.clone(), payload.clone());
 
         let priority = is_priority();
         wasm_bindgen_futures::spawn_local(async move {
@@ -334,14 +332,9 @@ pub fn MessageInput(agent_id: String) -> Element {
                 api::send_message(&id, &payload, &attachments).await
             };
             if let Err(e) = result {
-                // Clear the stuck "Sending..." bubble for this agent so the user
-                // isn't misled into thinking it's still in flight.
-                {
-                    let mut ps = pending_sends.write();
-                    if let Some(idx) = ps.messages.iter().position(|(aid, _)| aid == &id) {
-                        ps.messages.remove(idx);
-                    }
-                }
+                // Keep the bubble, flip it to an inline error so the failure is
+                // visible in place rather than vanishing on a transient toast.
+                pending_sends.write().mark_failed(send_id);
                 crate::helpers::errors::report_api_error(&mut toasts, "Send message", e);
             }
         });

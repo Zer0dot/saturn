@@ -33,13 +33,101 @@ pub struct AskUserState {
     pub deferred: HashSet<String>,
 }
 
-/// Optimistic send feedback — messages the user has sent but SSE hasn't echoed yet.
-/// Rendered as "Sending..." bubbles at the bottom of chat. Cleared when the
-/// matching SSE `message.sent` entry arrives in the drain effect.
+/// One optimistic send — a message the user has sent but whose finalized
+/// `agent_history` entry hasn't arrived yet. Rendered immediately as a normal
+/// "sent" bubble (no "Sending…" wait — the bubble is already on screen the
+/// instant the user hits send; the only thing that used to lag was the label,
+/// which is gone). Reconciled away when the real history entry lands, or
+/// flipped to `failed` (inline error) if the POST errors so the user is never
+/// silently dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingSend {
+    /// Process-unique id assigned by [`PendingSendsState::push`]. Ties a send
+    /// to its bubble so `mark_failed`/`dismiss` hit the exact one even when two
+    /// sends carry identical text and their POSTs resolve out of order.
+    pub id: u64,
+    pub agent_id: String,
+    pub payload: String,
+    pub failed: bool,
+}
+
+/// Optimistic send feedback — sent messages not yet echoed back as history.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PendingSendsState {
-    /// (agent_id, payload_text)
-    pub messages: Vec<(String, String)>,
+    pub messages: Vec<PendingSend>,
+    /// Monotonic id source. Never reused within a session (vec position is not
+    /// stable as bubbles reconcile away, so it can't identify a send).
+    next_id: u64,
+}
+
+impl PendingSendsState {
+    /// Record an optimistic send. Renders as a sent bubble straight away.
+    /// Returns the send's id so the caller can target it on POST failure.
+    pub fn push(&mut self, agent_id: String, payload: String) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.messages.push(PendingSend {
+            id,
+            agent_id,
+            payload,
+            failed: false,
+        });
+        id
+    }
+
+    /// POST failed: flip this exact send's bubble to an inline error instead of
+    /// removing it (so the failure stays visible inline, not just a transient
+    /// toast). Targets by id — not payload — so concurrent identical sends that
+    /// resolve out of order can't mark the wrong bubble. Returns whether the
+    /// bubble was found and flipped.
+    pub fn mark_failed(&mut self, id: u64) -> bool {
+        match self.messages.iter_mut().find(|s| s.id == id && !s.failed) {
+            Some(s) => {
+                s.failed = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drop a (typically failed) bubble by id — the user dismissing an inline
+    /// send error. Returns whether one was removed.
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        let before = self.messages.len();
+        self.messages.retain(|s| s.id != id);
+        self.messages.len() != before
+    }
+
+    /// Reconcile arrived user-history entries: drop up to `count` of the oldest
+    /// non-failed optimistic bubbles for this agent (the finalized rows now
+    /// render in their place). Failed bubbles are left alone — they never get a
+    /// history entry. Returns how many were removed.
+    pub fn reconcile(&mut self, agent_id: &str, count: usize) -> usize {
+        let mut removed = 0;
+        while removed < count {
+            match self
+                .messages
+                .iter()
+                .position(|s| !s.failed && s.agent_id == agent_id)
+            {
+                Some(idx) => {
+                    self.messages.remove(idx);
+                    removed += 1;
+                }
+                None => break,
+            }
+        }
+        removed
+    }
+
+    /// Optimistic bubbles for one agent, in send order, for rendering.
+    pub fn for_agent(&self, agent_id: &str) -> Vec<PendingSend> {
+        self.messages
+            .iter()
+            .filter(|s| s.agent_id == agent_id)
+            .cloned()
+            .collect()
+    }
 }
 
 /// A file reference observed in some agent's history. Used by the global
@@ -205,4 +293,113 @@ pub enum GithubAuthState {
         /// `manifest` App can be "forgotten" (deprovisioned) from the UI.
         source: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod pending_sends_tests {
+    use super::PendingSendsState;
+
+    #[test]
+    fn push_assigns_unique_ids_and_for_agent_filters() {
+        let mut s = PendingSendsState::default();
+        let id0 = s.push("a".into(), "hi".into());
+        let id1 = s.push("a".into(), "hi".into());
+        assert_ne!(id0, id1, "duplicate text still gets distinct ids");
+        s.push("b".into(), "other".into());
+        let a = s.for_agent("a");
+        assert_eq!(a.len(), 2);
+        assert!(a.iter().all(|x| !x.failed));
+        assert_eq!(s.for_agent("b").len(), 1);
+        assert!(s.for_agent("c").is_empty());
+    }
+
+    #[test]
+    fn mark_failed_targets_the_exact_send_even_with_identical_text() {
+        // The regression this guards: two identical sends whose POSTs resolve
+        // out of order must flip the bubble whose POST actually failed, not the
+        // oldest same-text one.
+        let mut s = PendingSendsState::default();
+        let first = s.push("a".into(), "dup".into());
+        let second = s.push("a".into(), "dup".into());
+        assert!(s.mark_failed(second));
+        let b = s.for_agent("a");
+        assert_eq!(b[0].id, first);
+        assert!(!b[0].failed, "the in-flight send stays sent");
+        assert_eq!(b[1].id, second);
+        assert!(b[1].failed, "the actually-failed send shows the error");
+        // Already-failed / unknown id → no-op.
+        assert!(!s.mark_failed(second));
+        assert!(!s.mark_failed(9999));
+    }
+
+    #[test]
+    fn dismiss_removes_only_the_named_bubble() {
+        let mut s = PendingSendsState::default();
+        let a = s.push("x".into(), "one".into());
+        let b = s.push("x".into(), "two".into());
+        s.mark_failed(a);
+        assert!(s.dismiss(a));
+        let left = s.for_agent("x");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, b);
+        assert!(!s.dismiss(a), "dismissing a gone id is a no-op");
+    }
+
+    #[test]
+    fn reconcile_removes_oldest_unfailed_and_skips_failed() {
+        // A failed bubble must survive reconciliation (it never gets a history
+        // entry); only the live optimistic ones are replaced by real rows.
+        let mut s = PendingSendsState::default();
+        let failed = s.push("a".into(), "failed".into());
+        s.mark_failed(failed);
+        s.push("a".into(), "live1".into());
+        s.push("a".into(), "live2".into());
+
+        assert_eq!(s.reconcile("a", 1), 1);
+        let b = s.for_agent("a");
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].id, failed, "failed bubble retained");
+        assert!(b[0].failed);
+        assert_eq!(b[1].payload, "live2", "oldest live one removed first");
+    }
+
+    #[test]
+    fn reconcile_stops_when_no_more_unfailed_and_ignores_other_agents() {
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "a-live".into());
+        let af = s.push("a".into(), "a-failed".into());
+        s.mark_failed(af);
+        s.push("b".into(), "b-live".into());
+
+        // Asked to remove 5 for agent a, but only 1 non-failed exists there;
+        // agent b is untouched.
+        assert_eq!(s.reconcile("a", 5), 1);
+        assert_eq!(s.for_agent("a").len(), 1);
+        assert!(s.for_agent("a")[0].failed);
+        assert_eq!(s.for_agent("b").len(), 1, "other agent's queue untouched");
+    }
+
+    #[test]
+    fn reconcile_zero_is_a_noop() {
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "x".into());
+        assert_eq!(s.reconcile("a", 0), 0);
+        assert_eq!(s.for_agent("a").len(), 1);
+    }
+
+    #[test]
+    fn mark_failed_after_reconcile_still_targets_surviving_send() {
+        let mut s = PendingSendsState::default();
+        let one = s.push("a".into(), "one".into());
+        let two = s.push("a".into(), "two".into());
+        // `one`'s history row arrives → reconcile drops the oldest live (one).
+        assert_eq!(s.reconcile("a", 1), 1);
+        // `two`'s POST now errors → only `two` remains to flip.
+        assert!(s.mark_failed(two));
+        assert!(!s.mark_failed(one), "reconciled-away send can't be flipped");
+        let b = s.for_agent("a");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].id, two);
+        assert!(b[0].failed);
+    }
 }

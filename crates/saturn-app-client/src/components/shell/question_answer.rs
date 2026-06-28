@@ -53,10 +53,7 @@ pub(crate) fn submit_user_answer(
     } else {
         answer.clone()
     };
-    pending_sends
-        .write()
-        .messages
-        .push((agent_id.clone(), bubble));
+    let send_id = pending_sends.write().push(agent_id.clone(), bubble);
     wasm_bindgen_futures::spawn_local(async move {
         match crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
             .await
@@ -67,12 +64,9 @@ pub(crate) fn submit_user_answer(
                 st.deferred.remove(&callback_id);
             }
             Err(e) => {
-                {
-                    let mut ps = pending_sends.write();
-                    if let Some(idx) = ps.messages.iter().position(|(id, _)| id == &agent_id) {
-                        ps.messages.remove(idx);
-                    }
-                }
+                // Keep the bubble, flip it to an inline error rather than
+                // dropping it on a transient toast alone.
+                pending_sends.write().mark_failed(send_id);
                 crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
                 sending.set(false);
             }

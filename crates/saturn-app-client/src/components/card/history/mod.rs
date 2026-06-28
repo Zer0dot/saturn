@@ -2,15 +2,16 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use self::items::{build_display_items, SenderInfo};
+use self::items::{build_display_items, optimistic_sender, SenderInfo};
 use self::render::{HistoryItemRow, StreamingPreview};
 use crate::helpers::color::user_color;
 use crate::helpers::files::parse_file_refs;
+use crate::helpers::format::relative_time;
 use crate::helpers::hooks::use_tick;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
-    CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, PendingSendsState,
-    SimState, StreamingState, ToastState, UiState,
+    CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, PendingSend,
+    PendingSendsState, SimState, StreamingState, ToastState, UiState,
 };
 use crate::net::api;
 
@@ -238,14 +239,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                         .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
                         .count();
                     if user_msg_count > 0 {
-                        let mut ps = pending_sends.write();
-                        for _ in 0..user_msg_count {
-                            if let Some(idx) =
-                                ps.messages.iter().position(|(id, _)| id == &aid_effect)
-                            {
-                                ps.messages.remove(idx);
-                            }
-                        }
+                        pending_sends.write().reconcile(&aid_effect, user_msg_count);
                     }
 
                     let new_count = fresh.len() as u32;
@@ -313,7 +307,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             .read()
             .messages
             .iter()
-            .filter(|(id, _)| id == &aid_effect)
+            .filter(|s| s.agent_id == aid_effect)
             .count();
         let prev_pending = last_pending_count();
         if pending_count != prev_pending {
@@ -402,13 +396,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     // rsx in the body silently fails to track (see MEMORY.md: block-wrapped
     // rsx kills reactivity) — the optimistic "Sending…" bubble would only
     // appear when something *else* re-rendered the component.
-    let pending_for_agent: Vec<String> = pending_sends
-        .read()
-        .messages
-        .iter()
-        .filter(|(id, _)| id == &agent_id)
-        .map(|(_, text)| text.clone())
-        .collect();
+    let pending_for_agent: Vec<PendingSend> = pending_sends.read().for_agent(&agent_id);
     // Char-cursor slice of the target. `char_indices().nth(n)` gives the byte
     // boundary at the start of char `n`, keeping the slice safe across
     // multi-byte UTF-8 (emoji, accents). `None` here = no active stream.
@@ -460,6 +448,10 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
     let display_items = build_display_items(&entry_list, &graph_read, &sender_info);
+
+    // Optimistic sends are always the current user — resolve the same
+    // name+color the finalized self-sent entry will, so the SSE swap is seamless.
+    let (optimistic_name, optimistic_color) = optimistic_sender(&sender_info);
 
     // Dioxus 0.7 VDOM workaround: always-render these status banners with
     // display:none toggle. Conditional `if` blocks that insert/remove elements
@@ -524,25 +516,18 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Pending sends — optimistic "Sending..." bubbles for messages
-            // the user has sent but SSE hasn't echoed yet. The filtered list
-            // is computed at the top level (above this rsx) so reactivity
-            // tracking works; rendering inline here as a flat `for` loop.
-            for (idx, text) in pending_for_agent.iter().enumerate() {
-                div {
-                    key: "pending-{idx}",
-                    class: "flex justify-end",
-                    div {
-                        class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/20 border border-blue-800/30 text-xs opacity-60",
-                        div {
-                            class: "text-gray-300 break-words",
-                            "{text}"
-                        }
-                        div {
-                            class: "text-right mt-1",
-                            span { class: "text-gray-500 text-[10px] italic", "Sending..." }
-                        }
-                    }
+            // Optimistic sends — rendered immediately as normal "sent" bubbles
+            // (no "Sending…" wait; they're reconciled away when the finalized
+            // history row arrives). A send whose POST failed flips to an inline
+            // error so the failure stays visible in place. The filtered list is
+            // computed at the top level (above this rsx) so reactivity tracking
+            // works; rendering inline here as a flat `for` loop.
+            for send in pending_for_agent.iter() {
+                PendingSendBubble {
+                    key: "pending-{send.id}",
+                    send: send.clone(),
+                    sender_name: optimistic_name.clone(),
+                    sender_color: optimistic_color.clone(),
                 }
             }
 
@@ -598,5 +583,63 @@ fn scroll_to_bottom(id: &str) {
     if let Some(el) = document.get_element_by_id(id) {
         let html_el: web_sys::HtmlElement = el.unchecked_into();
         html_el.set_scroll_top(html_el.scroll_height());
+    }
+}
+
+/// One optimistic-send bubble. A live send renders immediately as a normal
+/// self-sent "sent" bubble — same chrome as `ChatBubbleHuman` (is_me): the
+/// sender's presence-color outline + username header + right-aligned blue
+/// bubble — so it stays visually identical when the finalized history row
+/// swaps in. A send whose POST failed instead shows an inline error with a
+/// Dismiss control — failed bubbles have no reconcile path (no history entry
+/// ever arrives for them), so Dismiss is the only way to clear one short of a
+/// page reload.
+#[component]
+fn PendingSendBubble(send: PendingSend, sender_name: String, sender_color: String) -> Element {
+    let mut pending_sends = use_context::<Signal<PendingSendsState>>();
+    let id = send.id;
+    rsx! {
+        div {
+            class: "flex justify-end",
+            if send.failed {
+                div {
+                    class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-red-900/20 border border-red-900/40 text-xs",
+                    div { class: "text-gray-200 break-words", "{send.payload}" }
+                    div {
+                        class: "flex items-center justify-end gap-2 mt-1",
+                        span { class: "text-red-400 text-[10px]", "Failed to send" }
+                        button {
+                            class: "text-red-400/80 hover:text-red-400 text-[10px] underline",
+                            onclick: move |_| {
+                                pending_sends.write().dismiss(id);
+                            },
+                            "Dismiss"
+                        }
+                    }
+                }
+            } else {
+                // Matches ChatBubbleHuman (is_me) exactly so the SSE swap is seamless.
+                div {
+                    class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/40 border border-blue-800/50 text-xs",
+                    style: "border-right: 3px solid {sender_color};",
+                    div {
+                        class: "text-[10px] font-medium mb-0.5",
+                        style: "color: {sender_color};",
+                        "{sender_name}"
+                    }
+                    div { class: "text-gray-200 break-words", "{send.payload}" }
+                    // Send time ("0s ago"); matches the finalized entry's footer
+                    // so the bottom edge doesn't shift on swap. Short-lived (the
+                    // bubble reconciles away on SSE), so it never goes stale.
+                    div {
+                        class: "text-right mt-1",
+                        span {
+                            class: "text-gray-500 text-[10px]",
+                            "{relative_time(js_sys::Date::now() / 1000.0)}"
+                        }
+                    }
+                }
+            }
+        }
     }
 }

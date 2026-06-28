@@ -241,6 +241,17 @@ fn resolve_user_sender(from: &Option<String>, sender_info: &SenderInfo) -> (Stri
     )
 }
 
+/// Display name + accent color for an optimistic ("just sent") bubble. The
+/// sender is always the current user, so this mirrors the attribution the
+/// finalized self-sent history entry resolves to (`resolve_user_sender`'s
+/// default path) — keeping the pre-/post-SSE render visually identical.
+pub(super) fn optimistic_sender(sender_info: &SenderInfo) -> (String, String) {
+    (
+        sender_info.default_name.clone(),
+        sender_info.default_color.clone(),
+    )
+}
+
 /// A display-level item that may merge multiple history entries (e.g. ToolCall + ToolResponse).
 #[derive(Clone, PartialEq)]
 pub(super) enum DisplayItem {
@@ -726,4 +737,41 @@ fn wrap_single_part(key: &str, part: &Value) -> Value {
     let mut m = serde_json::Map::new();
     m.insert(key.to_string(), part.clone());
     Value::Array(vec![Value::Object(m)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Locks the seamless-swap invariant: an optimistic "just sent" bubble must
+    /// derive the same (name, color) as the same user's finalized self-sent
+    /// history entry, so replacing one with the other on SSE arrival doesn't
+    /// restyle. Covers the multi-user `user:<id>:<name>` format and the legacy
+    /// `user` / missing-`from` fallbacks. (The bubble's class-string parity with
+    /// `ChatBubbleHuman` is enforced by the rendering code, not this test.)
+    #[test]
+    fn optimistic_sender_matches_finalized_self_sent_attribution() {
+        let info = SenderInfo {
+            default_name: "Ada".to_string(),
+            default_color: user_color("u-1").to_string(),
+            current_user_id: Some("u-1".to_string()),
+        };
+        let optimistic = optimistic_sender(&info);
+
+        // Finalized self-sent entry returns as "user:<id>:<name>".
+        let finalized = resolve_user_sender(&Some("user:u-1:Ada".to_string()), &info);
+        assert_eq!(optimistic, finalized);
+
+        // Legacy "user" sentinel and missing `from` resolve identically too.
+        assert_eq!(
+            optimistic,
+            resolve_user_sender(&Some("user".to_string()), &info)
+        );
+        assert_eq!(optimistic, resolve_user_sender(&None, &info));
+
+        assert_eq!(
+            optimistic,
+            ("Ada".to_string(), user_color("u-1").to_string())
+        );
+    }
 }
