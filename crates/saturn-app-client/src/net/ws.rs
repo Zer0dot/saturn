@@ -4,6 +4,9 @@
 //! remote users' presence data. The browser sends the `saturn_session` cookie
 //! automatically (same-origin).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -56,9 +59,7 @@ pub enum ClientMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServerMessage {
     Welcome {
-        #[allow(dead_code)]
         user_id: String,
-        #[allow(dead_code)]
         positions: Vec<Position>,
         users: Vec<ConnectedUser>,
     },
@@ -82,7 +83,6 @@ enum ServerMessage {
         agent_id: String,
     },
     PositionUpdate {
-        #[allow(dead_code)]
         user_id: String,
         node_id: String,
         x: f64,
@@ -123,7 +123,15 @@ pub struct WsSignals {
 /// exponential backoff. Writes the live socket into `ws_signal` so other
 /// components can send messages.
 pub fn connect_ws(ctx: WsSignals, ws_signal: Signal<Option<web_sys::WebSocket>>) {
-    do_connect(ctx, ws_signal, 0);
+    do_connect(ctx, ws_signal, Rc::new(Cell::new(0)));
+}
+
+/// Exponential backoff delay for the Nth reconnect attempt (0-indexed),
+/// matching the SSE path: 1s, 2s, 4s, … capped at `MAX_BACKOFF_MS`.
+fn backoff_delay(retry_count: u32) -> u32 {
+    BASE_DELAY_MS
+        .saturating_mul(2u32.saturating_pow(retry_count))
+        .min(MAX_BACKOFF_MS)
 }
 
 /// Send a `ClientMessage` over the WebSocket. No-op if not connected.
@@ -139,7 +147,11 @@ pub fn send_message(ws: &Signal<Option<web_sys::WebSocket>>, msg: &ClientMessage
 
 // ── Internal ─────────────────────────────────────────────────────────
 
-fn do_connect(ctx: WsSignals, mut ws_signal: Signal<Option<web_sys::WebSocket>>, retry_count: u32) {
+fn do_connect(
+    ctx: WsSignals,
+    mut ws_signal: Signal<Option<web_sys::WebSocket>>,
+    retry: Rc<Cell<u32>>,
+) {
     let WsSignals {
         mut presence,
         users,
@@ -153,15 +165,19 @@ fn do_connect(ctx: WsSignals, mut ws_signal: Signal<Option<web_sys::WebSocket>>,
         Ok(ws) => ws,
         Err(_) => {
             web_sys::console::warn_1(&"[ws] failed to create WebSocket".into());
-            schedule_reconnect(ctx, ws_signal, retry_count);
+            schedule_reconnect(ctx, ws_signal, retry);
             return;
         }
     };
 
     // onopen
     {
+        let retry = retry.clone();
         let onopen = Closure::<dyn FnMut()>::new(move || {
             web_sys::console::log_1(&"[ws] connected".into());
+            // Connection established — reset backoff so a later single drop
+            // retries fast; only sustained flapping grows the delay.
+            retry.set(0);
             presence.write().connected = true;
         });
         ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
@@ -186,11 +202,12 @@ fn do_connect(ctx: WsSignals, mut ws_signal: Signal<Option<web_sys::WebSocket>>,
 
     // onclose
     {
+        let retry = retry.clone();
         let onclose = Closure::<dyn FnMut()>::new(move || {
             web_sys::console::log_1(&"[ws] disconnected".into());
             presence.write().connected = false;
             ws_signal.set(None);
-            schedule_reconnect(ctx, ws_signal, 0);
+            schedule_reconnect(ctx, ws_signal, retry.clone());
         });
         ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
         onclose.forget();
@@ -218,24 +235,44 @@ fn handle_message(
 ) {
     match msg {
         ServerMessage::Welcome {
+            user_id,
             users: connected,
             positions: server_positions,
-            ..
         } => {
-            // Apply server-persisted positions. Only write entries whose node
-            // exists in the graph (skip stale positions for since-deleted nodes).
-            // Flip `authoritative` so GraphLayer starts rendering and auto-fit
-            // can fire against the real layout (first-time users with no saved
-            // positions still flip the flag — seeded ring positions become
-            // canonical in that case).
+            // Remember our own id so the PositionUpdate arm can drop the
+            // server's rebroadcast of our own moves.
+            presence.write().local_user_id = Some(user_id);
+            // Apply server-persisted positions only on the FIRST Welcome.
+            // The WS flaps periodically; on each reconnect a fresh Welcome
+            // re-arrives, but by then the sim has drifted unpinned nodes —
+            // re-applying would snap them back to their stored drop points
+            // (the reconnect rubber-band). `seeded` gates this to once.
+            // Flip `authoritative` every time so GraphLayer renders and
+            // auto-fit can fire (first-time users with no saved positions
+            // still flip the flag — seeded ring positions become canonical).
             {
                 let g = graph.read();
+                let dragging = ui.peek().dragging_node.clone();
                 let mut pos_w = positions.write();
+                let seeded = pos_w.seeded;
+                // The WS Welcome and the SSE agent.spawned burst race; a first
+                // Welcome can land before any node exists, so every saved
+                // position is skipped (node_in_graph=false). Only mark `seeded`
+                // once we've actually applied a position — otherwise the gate
+                // would burn on an empty graph and, since reconnect Welcomes no
+                // longer re-apply, the user's saved layout would never restore.
+                // An empty `server_positions` (no saved layout) leaves `seeded`
+                // false harmlessly; there is nothing to rubber-band.
+                let mut applied_any = false;
                 for pos in server_positions {
-                    if g.nodes.contains_key(&pos.node_id) {
+                    let in_graph = g.nodes.contains_key(&pos.node_id);
+                    let is_dragging = dragging.as_deref() == Some(pos.node_id.as_str());
+                    if should_apply_welcome_position(seeded, in_graph, is_dragging) {
                         pos_w.upsert_xy(pos.node_id, pos.x, pos.y);
+                        applied_any = true;
                     }
                 }
+                pos_w.seeded = seeded || applied_any;
                 pos_w.authoritative = true;
             }
             let has_unknown = connected
@@ -371,12 +408,18 @@ fn handle_message(
             cb.forget();
         }
         ServerMessage::PositionUpdate {
+            user_id,
             node_id,
             x,
             y,
             pinned,
-            ..
         } => {
+            // Drop the server's rebroadcast of our own move. After drag-release
+            // the sim advances the node; a late self-echo round-trip would
+            // overwrite that with the stale release coordinates.
+            if is_self_echo(presence.peek().local_user_id.as_deref(), &user_id) {
+                return;
+            }
             // Skip if we're currently dragging this node — our own echoed
             // updates from the server are stale and would fight the live drag.
             if ui.peek().dragging_node.as_deref() == Some(node_id.as_str()) {
@@ -401,6 +444,36 @@ fn handle_message(
     }
 }
 
+/// First-Welcome seed decision: apply a server position only when we haven't
+/// seeded yet, the node still exists in the graph, and the user isn't actively
+/// dragging it. Reconnect Welcomes (seeded already true) apply nothing.
+fn should_apply_welcome_position(seeded: bool, node_in_graph: bool, is_dragging: bool) -> bool {
+    !seeded && node_in_graph && !is_dragging
+}
+
+/// Replays the first-Welcome seed loop over `positions` (each entry is
+/// `(node_in_graph, is_dragging)`) and returns `(applied_count, new_seeded)`.
+/// `seeded` only flips once at least one position applied, so a Welcome that
+/// races ahead of the SSE graph build (every node still absent) doesn't burn
+/// the gate and lose the user's saved layout. Mirrors the arm in
+/// `handle_message`'s Welcome branch.
+#[cfg(test)]
+fn welcome_seed_outcome(seeded: bool, positions: &[(bool, bool)]) -> (usize, bool) {
+    let applied = positions
+        .iter()
+        .filter(|&&(in_graph, is_dragging)| {
+            should_apply_welcome_position(seeded, in_graph, is_dragging)
+        })
+        .count();
+    (applied, seeded || applied > 0)
+}
+
+/// True when an inbound `PositionUpdate` is the server rebroadcasting our own
+/// move back to us (sender id equals our local id).
+fn is_self_echo(local_user_id: Option<&str>, sender_id: &str) -> bool {
+    local_user_id == Some(sender_id)
+}
+
 fn resolve_user(user_id: &str, users: &Signal<UsersState>) -> (String, String) {
     let name = users
         .peek()
@@ -415,11 +488,14 @@ fn resolve_user(user_id: &str, users: &Signal<UsersState>) -> (String, String) {
 fn schedule_reconnect(
     ctx: WsSignals,
     ws_signal: Signal<Option<web_sys::WebSocket>>,
-    retry_count: u32,
+    retry: Rc<Cell<u32>>,
 ) {
-    let delay = (BASE_DELAY_MS * 2u32.saturating_pow(retry_count)).min(MAX_BACKOFF_MS);
+    // Backoff grows across consecutive close cycles (reset on a successful
+    // open); a flap therefore can't become a tight reconnect storm.
+    let delay = backoff_delay(retry.get());
+    retry.set(retry.get() + 1);
     let cb = Closure::once(move || {
-        do_connect(ctx, ws_signal, retry_count + 1);
+        do_connect(ctx, ws_signal, retry);
     });
     let _ = web_sys::window()
         .unwrap()
@@ -428,4 +504,92 @@ fn schedule_reconnect(
             delay as i32,
         );
     cb.forget();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The WS plumbing (closures, set_timeout, signal writes) is integration-
+    // only; these cover the extracted pure decisions.
+
+    #[test]
+    fn welcome_seeds_only_on_first_connect() {
+        // First Welcome: node present, not dragged → apply.
+        assert!(should_apply_welcome_position(false, true, false));
+        // Reconnect Welcome (already seeded) → never re-apply, even for a
+        // live node. This is the rubber-band fix.
+        assert!(!should_apply_welcome_position(true, true, false));
+    }
+
+    #[test]
+    fn welcome_race_does_not_burn_seed_gate_on_empty_graph() {
+        // First Welcome wins the race vs the SSE graph build: saved positions
+        // exist but no node is in the graph yet → nothing applies, `seeded`
+        // must stay false so the next (reconnect) Welcome can still restore.
+        let (applied, seeded) = welcome_seed_outcome(false, &[(false, false), (false, false)]);
+        assert_eq!(applied, 0);
+        assert!(!seeded);
+
+        // The reconnect Welcome now finds the nodes present → applies and seeds.
+        let (applied, seeded) = welcome_seed_outcome(false, &[(true, false), (true, false)]);
+        assert_eq!(applied, 2);
+        assert!(seeded);
+
+        // Once seeded, a later Welcome applies nothing and stays seeded.
+        let (applied, seeded) = welcome_seed_outcome(true, &[(true, false)]);
+        assert_eq!(applied, 0);
+        assert!(seeded);
+
+        // No saved layout at all → empty positions leave `seeded` false (nothing
+        // to rubber-band), and the authoritative flip happens regardless.
+        let (applied, seeded) = welcome_seed_outcome(false, &[]);
+        assert_eq!(applied, 0);
+        assert!(!seeded);
+    }
+
+    #[test]
+    fn welcome_skips_missing_and_dragged_nodes() {
+        // Node no longer in graph → skip.
+        assert!(!should_apply_welcome_position(false, false, false));
+        // Node currently being dragged → skip so the live drag wins.
+        assert!(!should_apply_welcome_position(false, true, true));
+    }
+
+    #[test]
+    fn self_echo_predicate_matches_only_our_own_id() {
+        assert!(is_self_echo(Some("me"), "me"));
+        assert!(!is_self_echo(Some("me"), "other"));
+        // No id learned yet (pre-Welcome) → never treat as self.
+        assert!(!is_self_echo(None, "me"));
+    }
+
+    #[test]
+    fn backoff_is_exponential_and_capped() {
+        assert_eq!(backoff_delay(0), 1_000);
+        assert_eq!(backoff_delay(1), 2_000);
+        assert_eq!(backoff_delay(2), 4_000);
+        assert_eq!(backoff_delay(3), 8_000);
+        // Caps at MAX_BACKOFF_MS and never overflows for large counts.
+        assert_eq!(backoff_delay(5), 30_000);
+        assert_eq!(backoff_delay(100), 30_000);
+    }
+
+    #[test]
+    fn schedule_increments_retry_across_close_cycles() {
+        // Mirrors what schedule_reconnect does to the shared cell: each close
+        // reads the current count for its delay, then bumps it. Successive
+        // reconnects therefore back off further (1s, 2s, 4s …) instead of
+        // pinning at the base delay.
+        let retry = Rc::new(Cell::new(0u32));
+        let mut delays = Vec::new();
+        for _ in 0..4 {
+            delays.push(backoff_delay(retry.get()));
+            retry.set(retry.get() + 1);
+        }
+        assert_eq!(delays, vec![1_000, 2_000, 4_000, 8_000]);
+        // A successful open resets the cell, so the next drop retries fast.
+        retry.set(0);
+        assert_eq!(backoff_delay(retry.get()), 1_000);
+    }
 }

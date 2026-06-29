@@ -48,6 +48,13 @@ pub struct NodePositions {
     /// `positions` are seeded ring fallbacks from `initial_position_for()`,
     /// not the user's saved layout. The auto-fit effect gates on this.
     pub authoritative: bool,
+    /// True once the first WS `Welcome` has applied server-persisted
+    /// positions. Distinct from `authoritative`, which the bootstrap fallback
+    /// timeout flips on its own even when no Welcome ever arrives — so it
+    /// can't gate the seed. Reconnect Welcomes check this to avoid snapping
+    /// sim-drifted nodes back to their stored drop points (the reconnect
+    /// rubber-band).
+    pub seeded: bool,
     /// True after the auto-fit effect has written its initial camera. Until
     /// then GraphLayer must stay empty — otherwise nodes paint once at the
     /// default camera transform and then snap again when fit lands, which

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -15,6 +16,65 @@ use crate::protocol::{ClientMessage, ConnectedUser, ServerMessage};
 use saturn_app_auth::{extract_session_cookie, SessionSecret, COOKIE_NAME};
 
 const CANVAS_ID: &str = "default";
+
+/// Keepalive cadence for the collab socket. Chosen well under typical proxy
+/// idle caps (~100-125s) so an idle but healthy socket is never culled.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
+
+/// Drains broadcast traffic to one client's sink, emitting a `Ping` on every
+/// idle interval tick. Generic over the sink so the keepalive behavior is
+/// unit-testable without a live socket. Returns when the sink errors or the
+/// broadcast channel closes.
+async fn outbound_loop<S, E>(
+    mut sink: S,
+    mut rx: broadcast::Receiver<ServerMessage>,
+    outbound_user_id: Arc<str>,
+    ping_interval: Duration,
+) where
+    S: futures::Sink<ws::Message, Error = E> + Unpin,
+{
+    let mut ping = tokio::time::interval(ping_interval);
+    // The first tick is immediate; consume it so the first ping waits a full
+    // interval rather than firing the instant the socket connects.
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            recv = rx.recv() => {
+                let msg = match recv {
+                    Ok(msg) => msg,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    // Cursors/typing/positions are eventually consistent — the next
+                    // frame supersedes the dropped ones — so a lagged client is
+                    // better off skipping ahead than getting disconnected.
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(skipped = n, "WS broadcast receiver lagged");
+                        continue;
+                    }
+                };
+                let skip = match &msg {
+                    ServerMessage::Cursor { user_id, .. }
+                    | ServerMessage::Focus { user_id, .. }
+                    | ServerMessage::Typing { user_id, .. } => *user_id == outbound_user_id,
+                    ServerMessage::UserJoined { user_id } => *user_id == outbound_user_id,
+                    _ => false,
+                };
+                if skip {
+                    continue;
+                }
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if sink.send(ws::Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = ping.tick() => {
+                if sink.send(ws::Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 /// Shared server state accessible from all handlers.
 pub struct AppState {
@@ -111,37 +171,9 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
     let mut rx = state.tx.subscribe();
     let outbound_user_id = user_id.clone();
 
-    // Outbound task: forward broadcast messages to this socket
-    let outbound = tokio::spawn(async move {
-        loop {
-            let msg = match rx.recv().await {
-                Ok(msg) => msg,
-                Err(broadcast::error::RecvError::Closed) => break,
-                // Cursors/typing/positions are eventually consistent — the next
-                // frame supersedes the dropped ones — so a lagged client is
-                // better off skipping ahead than getting disconnected.
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(skipped = n, "WS broadcast receiver lagged");
-                    continue;
-                }
-            };
-            let skip = match &msg {
-                ServerMessage::Cursor { user_id, .. }
-                | ServerMessage::Focus { user_id, .. }
-                | ServerMessage::Typing { user_id, .. } => *user_id == outbound_user_id,
-                ServerMessage::UserJoined { user_id } => *user_id == outbound_user_id,
-                _ => false,
-            };
-            if skip {
-                continue;
-            }
-            if let Ok(json) = serde_json::to_string(&msg) {
-                if ws_tx.send(ws::Message::Text(json.into())).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
+    // Outbound task: forward broadcast messages to this socket, plus periodic
+    // pings so an idle upstream proxy doesn't cull an otherwise-healthy socket.
+    let outbound = tokio::spawn(outbound_loop(ws_tx, rx, outbound_user_id, WS_PING_INTERVAL));
 
     // Inbound: read client messages
     let inbound_state = state.clone();
@@ -213,4 +245,71 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
         user_id: user_id.clone(),
     });
     tracing::info!(user_id = %user_id, "WS disconnected");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::channel::mpsc;
+
+    // An idle broadcast channel must still produce a Ping within one interval,
+    // otherwise an upstream proxy culls the socket on its idle timeout.
+    #[tokio::test]
+    async fn outbound_emits_ping_when_idle() {
+        // Keep `tx` alive for the test so the receiver never sees Closed.
+        let (tx, _) = broadcast::channel::<ServerMessage>(16);
+        let rx = tx.subscribe();
+        let (sink, mut out) = mpsc::unbounded::<ws::Message>();
+        let uid: Arc<str> = Arc::from("user-1");
+
+        let handle = tokio::spawn(outbound_loop(sink, rx, uid, Duration::from_millis(20)));
+
+        let msg = tokio::time::timeout(Duration::from_secs(1), out.next())
+            .await
+            .expect("a ping should arrive within the timeout")
+            .expect("outbound channel should stay open");
+        assert!(
+            matches!(msg, ws::Message::Ping(_)),
+            "idle socket should receive a keepalive Ping, got {msg:?}"
+        );
+
+        handle.abort();
+        drop(tx);
+    }
+
+    // A real broadcast message still flows through (and pings don't clobber it).
+    #[tokio::test]
+    async fn outbound_forwards_broadcast_messages() {
+        let (tx, _) = broadcast::channel::<ServerMessage>(16);
+        let rx = tx.subscribe();
+        let (sink, mut out) = mpsc::unbounded::<ws::Message>();
+        let uid: Arc<str> = Arc::from("receiver");
+
+        let handle = tokio::spawn(outbound_loop(
+            sink,
+            rx,
+            uid,
+            // Long interval so the test only observes the forwarded broadcast.
+            Duration::from_secs(60),
+        ));
+
+        tx.send(ServerMessage::Cursor {
+            user_id: Arc::from("other"),
+            x: 1.0,
+            y: 2.0,
+        })
+        .expect("broadcast send");
+
+        let msg = tokio::time::timeout(Duration::from_secs(1), out.next())
+            .await
+            .expect("a message should arrive within the timeout")
+            .expect("outbound channel should stay open");
+        assert!(
+            matches!(msg, ws::Message::Text(_)),
+            "broadcast should be forwarded as Text, got {msg:?}"
+        );
+
+        handle.abort();
+        drop(tx);
+    }
 }

@@ -225,6 +225,8 @@ pub fn mock_graph() -> (GraphState, NodePositions) {
             // Mock graph is offline-only fallback (no Saturn, no viz-server),
             // so these positions ARE the canonical layout — render immediately.
             authoritative: true,
+            // No viz-server means no Welcome ever lands; value is moot offline.
+            seeded: false,
             display_ready: true,
         },
     )
