@@ -28,6 +28,7 @@ async fn pending_grant_callback(
             "Grant write access to {full_name} for this agent?"
         )),
         Some(&["Approve".to_string(), "Deny".to_string()]),
+        None,
         Some("github_repo_grant"),
         Some(&purpose_ref),
     )

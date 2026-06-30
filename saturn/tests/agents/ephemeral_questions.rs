@@ -67,6 +67,7 @@ async fn build_pinned_fork(
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -460,6 +461,7 @@ async fn fail_outgoing_asks_writes_callback_failed_message_to_responder_inbox() 
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -535,6 +537,7 @@ async fn list_agents_for_termination_excludes_agent_with_pending_outbound_ask() 
         &db::MessageSender::Agent(asker.id.clone()),
         Some(&responder.id),
         30,
+        None,
         None,
         None,
         None,
@@ -1302,6 +1305,7 @@ async fn target_history_unchanged_after_fork_creation_flow() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1576,6 +1580,7 @@ async fn fork_with_partial_setup_terminates_and_fails_callback() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1835,6 +1840,7 @@ async fn user_asker_callback_round_trips_shape() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1908,6 +1914,7 @@ async fn callbacks_accept_system_asker_round_trip() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1935,6 +1942,7 @@ async fn store_user_callback_response_persists_payload() {
         30,
         None,
         Some("q"),
+        None,
         None,
         None,
         None,
@@ -1976,6 +1984,7 @@ async fn get_user_asked_callbacks_isolates_users() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1986,6 +1995,7 @@ async fn get_user_asked_callbacks_isolates_users() {
         30,
         None,
         Some("bob's question"),
+        None,
         None,
         None,
         None,
@@ -2038,6 +2048,7 @@ async fn fail_pending_obligations_writes_callback_failed_message_with_typed_send
         30,
         None,
         Some("Q?"),
+        None,
         None,
         None,
         None,
@@ -2106,6 +2117,7 @@ async fn fail_pending_obligations_skips_message_insert_for_user_asker() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -2155,6 +2167,7 @@ async fn lifecycle_terminate_emits_user_callback_failed_for_user_asker() {
         30,
         None,
         Some("q"),
+        None,
         None,
         None,
         None,
@@ -2223,6 +2236,7 @@ async fn graph_asked_edge_for_user_asker_uses_user_prefix() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -2270,6 +2284,7 @@ async fn get_graph_data_survives_pending_user_callback_with_agent_message_edges(
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -2311,6 +2326,7 @@ async fn get_graph_data_survives_pending_user_callback_with_agent_message_edges(
         &db::MessageSender::Agent(a.id.clone()),
         Some(&b.id),
         30,
+        None,
         None,
         None,
         None,

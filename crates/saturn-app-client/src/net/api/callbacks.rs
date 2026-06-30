@@ -26,6 +26,11 @@ pub struct PendingCallback {
     pub question: Option<String>,
     #[serde(default)]
     pub options: Option<Vec<String>>,
+    /// Batched ask: 2+ questions answered as one unit. Absent/empty for a
+    /// single-question ask. Lets the pending-callback prepopulate restore a
+    /// batched ask intact after reload/reconnect.
+    #[serde(default)]
+    pub sub_questions: Option<Vec<crate::models::SubQuestion>>,
     #[serde(default)]
     pub purpose: Option<String>,
 }

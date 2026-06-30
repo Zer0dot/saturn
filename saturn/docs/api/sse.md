@@ -55,7 +55,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.stream_chunk` | agent_id, content | Batched text chunk from streaming LLM response |
 | `agent.reasoning_chunk` | agent_id, content | Batched reasoning/thinking chunk from streaming LLM response |
 | `agent.stream_end` | agent_id | LLM streaming finished for this turn |
-| `agent.ask_user` | agent_id, agent_title, callback_id, question, options, target_user, purpose | Agent is asking the user a question |
+| `agent.ask_user` | agent_id, agent_title, callback_id, question, options, sub_questions, target_user, purpose | Agent is asking the user one or more questions (batched into one callback) |
 | `agent.ask_agent` | asker_id, target_id, fork_id, callback_id, question, options | Agent forked another agent via `ask_agent` for an ephemeral one-turn answer |
 | `user.ask_agent` | user_id, target_id, fork_id, callback_id, question, options | User forked an agent via `POST /agents/{id}/ask` |
 | `schedule.fire_forked` | schedule_id, target_id, fork_id, callback_id, message | Ephemeral schedule fired and forked the target |
@@ -469,12 +469,18 @@ Signals the LLM stream has finished. An `agent.history_updated` event with the c
   "callback_id": "uuid",
   "question": "Which database should we use?",
   "options": ["PostgreSQL", "SQLite", "MongoDB"],
+  "sub_questions": [],
   "target_user": "user-uuid | null",
   "purpose": "string | null"
 }
 ```
 
-An agent is asking the human user a question via the `ask_user` tool. Each question creates its own callback and emits its own event. The `options` array may be empty for free-form questions.
+An agent is asking the human user one or more questions via the `ask_user` tool. **One `ask_user` call emits exactly ONE event and creates ONE callback**, regardless of how many questions it carries — the user answers them all at once and the agent receives a single combined `callback_response`.
+
+- **Single question** (the common case): `question`/`options` carry it and `sub_questions` is empty (or absent). The `options` array may be empty for free-form questions.
+- **Batched** (2+ questions in one call): `sub_questions` is a non-empty array of `{"question", "options"}` objects (one per question, in order); `question` is `""` and top-level `options` is empty. Render all sub-questions as ONE grouped form and submit a single combined answer (see below). Each sub-question carries its own `options` (empty for free-form). Batched asks never carry a credential `purpose`.
+
+To answer a **batch**, send the combined answer as a JSON array of `{"question", "answer"}` objects (one per sub-question, in order) in the message `payload`, with `callback_id` set — the server frames it into one `callback_response` pairing each question to its answer. To answer a **single** ask, send the plain answer text as before.
 
 - `target_user`: if set, only this user (by ID) can answer (the visualizer should render the question as "being asked" for other users and show the input only to the target). If `null`, any user can answer. Note: agents pass a display name to the `ask_user` tool's `target_user` param; the server resolves it to a user ID before storing and emitting.
 - `purpose`: server-side intent hint. `null` for plain `ask_user` (the common case). For credential-collection callbacks one of `"integration_credential"`, `"mcp_credential"`, `"watcher_credential"`. Visualizers should treat any non-null value ending in `_credential` as a credential ask (masked input + lock affordance); fall back to plain text input for `null` or unknown values. The wire shape is a free-form string so future credential subtypes appear as new string values without a protocol bump.
@@ -766,9 +772,10 @@ workstream.dissolved {workstream: ws}
 
 ```
 callback.created {from: agent-uuid, to: "user"}
-agent.ask_user {agent_id, callback_id, question, options, target_user, purpose}
+agent.ask_user {agent_id, callback_id, question, options, sub_questions, target_user, purpose}
   -- Agent continues working on other tasks --
   -- User responds via POST /agents/{id}/inbox with callback_id --
+  --   (batched ask: payload is a JSON [{question, answer}, …] array) --
 callback.fulfilled {id: callback-uuid}
 message.sent {sender: {kind: "user", id: "..."}, msg_type: "callback_response"}
   -- Agent processes callback_response when next dispatched --

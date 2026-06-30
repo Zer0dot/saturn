@@ -50,6 +50,13 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
             } else {
                 "waiting"
             };
+            // A batched ask_user stores its questions in `sub_questions` (scalar
+            // `question` is NULL); surface them so the asker sees its own batch
+            // instead of `question: null`.
+            let sub_questions = c
+                .sub_questions
+                .as_ref()
+                .map(|subs| serde_json::to_value(subs).unwrap_or(Value::Null));
             json!({
                 "callback_id": c.id,
                 "to_agent": to_agent,
@@ -57,6 +64,7 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
                 "expected_wait_secs": c.expected_wait_secs,
                 "last_pinged_at": c.last_pinged_at,
                 "question": c.question,
+                "sub_questions": sub_questions,
                 "response_status": response_status,
             })
         })

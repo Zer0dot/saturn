@@ -430,6 +430,7 @@ pub(crate) async fn spawn_watcher_credential_callback(
         None,
         Some(&question),
         None,
+        None,
         Some(db::CredentialPurpose::Watcher.as_str()),
         Some(integration_id),
     )
@@ -454,6 +455,7 @@ pub(crate) async fn spawn_watcher_credential_callback(
             callback_id: cb.id.clone(),
             question,
             options: vec![],
+            sub_questions: Vec::new(),
             target_user: None,
             purpose: Some(db::CredentialPurpose::Watcher.as_str().to_string()),
         },

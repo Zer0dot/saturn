@@ -241,9 +241,10 @@ async fn setup_scout_fork(
         &MessageSender::System,
         Some(&fork.id),
         callback_ping_interval,
-        None,                // target_user
-        None,                // question
-        None,                // options
+        None, // target_user
+        None, // question
+        None, // options
+        None,
         Some("skill_scout"), // purpose — surfaces in list_pending_callbacks
         None,                // purpose_ref
     )

@@ -757,7 +757,7 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 ```
 
 - `attachments` (optional): ordered array of file paths. All paths must exist and be within the uploads directory. Use `[attachment:N]` markers in `payload` to control where attachments are interleaved with text (1-indexed). If no markers, attachments are appended after text.
-- `callback_id` (optional): if provided, fulfills the specified `ask_user` callback. The callback must be user-facing (`to_agent: null`), pending, and belong to this agent. The message is created as `callback_response` type instead of `standard`.
+- `callback_id` (optional): if provided, fulfills the specified `ask_user` callback. The callback must be user-facing (`to_agent: null`), pending, and belong to this agent. The message is created as `callback_response` type instead of `standard`. For a **batched** callback (its `sub_questions` is non-empty), set `payload` to a JSON `[{"question", "answer"}, …]` array covering every sub-question; the server frames it into one `callback_response` pairing each question to its answer.
 
 **Response:** `Message` (201)
 
@@ -926,7 +926,7 @@ Used by the visualizer to prepopulate `ask_user` questions on login (since SSE e
 
 **Response:** `Callback[]`
 
-Each callback includes `question` (the question text) and `options` (array of choices, or `null` for free-form). The `asker` object identifies who asked (typically `{kind: "agent", id: ...}` for `ask_user`-shaped callbacks).
+Each callback includes `question` (the question text) and `options` (array of choices, or `null` for free-form). A **batched** `ask_user` callback instead carries its questions in `sub_questions` (an array of `{"question", "options"}` objects) with `question`/`options` null — render it as one grouped form and answer with a JSON `[{"question", "answer"}, …]` payload. The `asker` object identifies who asked (typically `{kind: "agent", id: ...}` for `ask_user`-shaped callbacks).
 
 **Status:** 200, 401 (`unauthorized`), 500
 

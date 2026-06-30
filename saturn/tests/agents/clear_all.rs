@@ -148,6 +148,7 @@ async fn clear_all_fails_awaiting_user_callbacks() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -182,6 +183,7 @@ async fn clear_all_dedup_guard_prevents_double_cascade() {
         30,
         None,
         Some("status?"),
+        None,
         None,
         None,
         None,

@@ -6,7 +6,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use super::question_answer::{
-    can_answer_question, is_credential_purpose, submit_user_answer, QuestionAnswerControls,
+    can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
+    QuestionAnswerControls, DECLINE_ANSWER,
 };
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
@@ -216,6 +217,7 @@ pub fn QuestionsPanel() -> Element {
                         callback_id: question.callback_id.clone(),
                         question: question.question.clone(),
                         options: question.options.clone(),
+                        sub_questions: question.sub_questions.clone(),
                         target_user: question.target_user.clone(),
                         purpose: question.purpose.clone(),
                     }
@@ -233,6 +235,7 @@ fn QuestionCard(
     callback_id: String,
     question: String,
     options: Vec<String>,
+    sub_questions: Vec<crate::models::SubQuestion>,
     target_user: Option<String>,
     purpose: Option<String>,
 ) -> Element {
@@ -247,6 +250,7 @@ fn QuestionCard(
     let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     let can_answer = can_answer_question(&target_user, my_id.as_deref());
     let is_credential = is_credential_purpose(&purpose);
+    let is_batch = sub_questions.len() > 1;
 
     let aid_focus = agent_id.clone();
     let on_focus = move |_| {
@@ -274,7 +278,13 @@ fn QuestionCard(
                     "{agent_title}"
                 }
                 span { class: "text-gray-500 text-[10px]",
-                    if is_credential { "asks for a credential" } else { "asks" }
+                    if is_credential {
+                        "asks for a credential"
+                    } else if is_batch {
+                        "asks {sub_questions.len()} questions"
+                    } else {
+                        "asks"
+                    }
                 }
                 if is_credential {
                     // Visual reinforcement of the masked-input affordance —
@@ -302,7 +312,7 @@ fn QuestionCard(
                                 agent_id.clone(),
                                 callback_id.clone(),
                                 is_credential,
-                                "User declined to answer.".into(),
+                                DECLINE_ANSWER.into(),
                             )
                         },
                         "\u{00D7}"
@@ -310,19 +320,31 @@ fn QuestionCard(
                 }
             }
 
-            // Question body
-            div {
-                class: "text-gray-200 text-xs mb-3 break-words",
-                {render_markdown(&question)}
+            // Single-question body. A batch renders its questions inside the
+            // grouped form below, so skip this for batches.
+            if !is_batch {
+                div {
+                    class: "text-gray-200 text-xs mb-3 break-words",
+                    {render_markdown(&question)}
+                }
             }
 
             if can_answer {
-                QuestionAnswerControls {
-                    agent_id: agent_id.clone(),
-                    callback_id: callback_id.clone(),
-                    options: options.clone(),
-                    is_credential,
-                    sending,
+                if is_batch {
+                    BatchedQuestionForm {
+                        agent_id: agent_id.clone(),
+                        callback_id: callback_id.clone(),
+                        sub_questions: sub_questions.clone(),
+                        sending,
+                    }
+                } else {
+                    QuestionAnswerControls {
+                        agent_id: agent_id.clone(),
+                        callback_id: callback_id.clone(),
+                        options: options.clone(),
+                        is_credential,
+                        sending,
+                    }
                 }
             } else {
                 div {

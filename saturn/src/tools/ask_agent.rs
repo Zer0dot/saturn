@@ -244,6 +244,7 @@ async fn setup_fork(
         opts_ref,
         None,
         None,
+        None,
     )
     .await
     .map_err(|e| format!("Failed to create callback: {}", e))?;

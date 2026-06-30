@@ -37,6 +37,7 @@ async fn resolution_metadata_populated() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap()
@@ -103,6 +104,7 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -113,6 +115,7 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
         60,
         None,
         Some("qu"),
+        None,
         None,
         None,
         None,
@@ -129,6 +132,7 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -140,6 +144,7 @@ async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
         60,
         None,
         Some("qo"),
+        None,
         None,
         None,
         None,
@@ -182,6 +187,7 @@ async fn asked_questions_endpoint() {
         &MessageSender::System,
         Some(&fork.id),
         60,
+        None,
         None,
         None,
         None,
@@ -285,6 +291,7 @@ async fn asked_questions_surfaces_resolution_fields() {
         &MessageSender::System,
         Some(&fork.id),
         60,
+        None,
         None,
         None,
         None,

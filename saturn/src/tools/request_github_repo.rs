@@ -157,6 +157,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None,
         Some(&question),
         Some(&options),
+        None,
         Some(PURPOSE),
         Some(&purpose_ref),
     )
@@ -182,6 +183,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             callback_id: callback.id.clone(),
             question: question.clone(),
             options: options.clone(),
+            sub_questions: Vec::new(),
             target_user: None,
             // Rendered as a normal Approve/Deny prompt — not a credential ask.
             purpose: None,

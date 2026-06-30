@@ -324,6 +324,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             callback_id,
             question,
             options,
+            sub_questions,
             target_user,
             purpose,
         } => handle_ask_user(
@@ -333,6 +334,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             callback_id,
             question,
             options,
+            sub_questions,
             target_user,
             purpose,
         ),

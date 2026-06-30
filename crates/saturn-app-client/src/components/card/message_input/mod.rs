@@ -15,7 +15,8 @@ use handlers::{get_file_input, ingest_files};
 use markers::{resolve_markers, strip_marker};
 
 use crate::components::shell::question_answer::{
-    can_answer_question, is_credential_purpose, submit_user_answer, QuestionAnswerControls,
+    can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
+    QuestionAnswerControls, DECLINE_ANSWER,
 };
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
@@ -400,10 +401,12 @@ pub fn MessageInput(agent_id: String) -> Element {
         let n = pending_for_agent.len();
         let pos = idx + 1;
         let is_cred = is_credential_purpose(&q.purpose);
+        let is_batch = q.sub_questions.len() > 1;
         let q_agent = q.agent_id.clone();
         let q_cb = q.callback_id.clone();
         let q_question = q.question.clone();
         let q_options = q.options.clone();
+        let q_subs = q.sub_questions.clone();
         let dismiss_agent = q_agent.clone();
         let dismiss_cb = q_cb.clone();
         let defer_cb = q_cb.clone();
@@ -425,7 +428,13 @@ pub fn MessageInput(agent_id: String) -> Element {
                             ask_user.write().deferred.insert(minimize_cb.clone());
                             force_open.set(false);
                         },
-                        if is_cred { "AGENT NEEDS A CREDENTIAL" } else { "AGENT IS ASKING" }
+                        if is_cred {
+                            "AGENT NEEDS A CREDENTIAL"
+                        } else if is_batch {
+                            "AGENT IS ASKING ({q_subs.len()})"
+                        } else {
+                            "AGENT IS ASKING"
+                        }
                     }
                     if is_cred {
                         span {
@@ -453,21 +462,30 @@ pub fn MessageInput(agent_id: String) -> Element {
                             dismiss_agent.clone(),
                             dismiss_cb.clone(),
                             is_cred,
-                            "User declined to answer.".into(),
+                            DECLINE_ANSWER.into(),
                         ),
                         "\u{00D7}"
                     }
                 }
-                div {
-                    class: "text-gray-200 text-xs mb-2 break-words",
-                    {render_markdown(&q_question)}
-                }
-                QuestionAnswerControls {
-                    agent_id: q_agent,
-                    callback_id: q_cb,
-                    options: q_options,
-                    is_credential: is_cred,
-                    sending: sending_answer,
+                if is_batch {
+                    BatchedQuestionForm {
+                        agent_id: q_agent,
+                        callback_id: q_cb,
+                        sub_questions: q_subs,
+                        sending: sending_answer,
+                    }
+                } else {
+                    div {
+                        class: "text-gray-200 text-xs mb-2 break-words",
+                        {render_markdown(&q_question)}
+                    }
+                    QuestionAnswerControls {
+                        agent_id: q_agent,
+                        callback_id: q_cb,
+                        options: q_options,
+                        is_credential: is_cred,
+                        sending: sending_answer,
+                    }
                 }
                 button {
                     class: "mt-2 font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute cursor-pointer hover:text-cream hover:border-mute/60 transition-colors",
@@ -751,6 +769,7 @@ mod tests {
             callback_id: cb.into(),
             question: "?".into(),
             options: vec![],
+            sub_questions: vec![],
             target_user: None,
             purpose: None,
             created_at: 0.0,

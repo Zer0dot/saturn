@@ -189,8 +189,18 @@ pub enum SystemEvent {
         agent_id: String,
         agent_title: String,
         callback_id: String,
+        /// The single question for a one-question ask. Empty string when the ask
+        /// is a batch (2+ questions) — read `sub_questions` instead.
         question: String,
+        /// Options for the single-question case. Empty for free-form or for a
+        /// batch (per-question options live on each `sub_questions` entry).
         options: Vec<String>,
+        /// Batched ask: 2+ questions answered as ONE unit. Empty for a
+        /// single-question ask (use `question`/`options`). Each entry carries
+        /// its own `question` + per-question `options`. The user answers the
+        /// whole batch at once and the agent receives ONE combined response.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sub_questions: Vec<crate::db::SubQuestion>,
         /// If set, only this user_id can answer. None = any user (broadcast).
         target_user: Option<String>,
         /// Server-side intent that drives special handling on fulfillment.
@@ -496,6 +506,7 @@ mod tests {
             callback_id: "cb-1".into(),
             question: "Provide a value".into(),
             options: vec![],
+            sub_questions: vec![],
             target_user: None,
             purpose,
         })
@@ -514,6 +525,49 @@ mod tests {
             payload.as_object().unwrap().contains_key("purpose"),
             "purpose key must be present even when null"
         );
+    }
+
+    /// A single-question ask omits `sub_questions` from the wire (skip-empty),
+    /// so existing clients see the unchanged shape.
+    #[test]
+    fn agent_ask_user_omits_sub_questions_when_empty() {
+        let payload = ask_user_payload(None);
+        assert!(
+            !payload.as_object().unwrap().contains_key("sub_questions"),
+            "single-question ask must not emit a sub_questions key"
+        );
+    }
+
+    /// A batched ask serializes `sub_questions` as an array of {question,
+    /// options} objects — the wire contract the visualizer renders as one form.
+    #[test]
+    fn agent_ask_user_serializes_sub_questions_for_batch() {
+        let payload = serde_json::to_value(SystemEvent::AgentAskUser {
+            agent_id: "agt-1".into(),
+            agent_title: "Test Agent".into(),
+            callback_id: "cb-1".into(),
+            question: String::new(),
+            options: vec![],
+            sub_questions: vec![
+                crate::db::SubQuestion {
+                    question: "Color?".into(),
+                    options: vec!["red".into(), "blue".into()],
+                },
+                crate::db::SubQuestion {
+                    question: "Size?".into(),
+                    options: vec![],
+                },
+            ],
+            target_user: None,
+            purpose: None,
+        })
+        .unwrap();
+        let subs = payload["sub_questions"].as_array().unwrap();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["question"], "Color?");
+        assert_eq!(subs[0]["options"][1], "blue");
+        assert_eq!(subs[1]["question"], "Size?");
+        assert!(subs[1]["options"].as_array().unwrap().is_empty());
     }
 
     #[test]

@@ -55,6 +55,7 @@ async fn watcher_credential_callback_persists_source_credential_id() {
         Some(&user_id),
         Some("Provide the value for `TELEGRAM_BOT_TOKEN`"),
         None,
+        None,
         Some("watcher_credential"),
         Some(&watcher.id),
     )

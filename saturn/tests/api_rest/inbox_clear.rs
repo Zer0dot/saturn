@@ -94,6 +94,7 @@ async fn clear_cascades_callback_failed_for_callback_requests() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -180,6 +181,7 @@ async fn clear_cascades_user_callback_failed_sse_for_user_asker() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -262,6 +264,7 @@ async fn clear_cascades_auto_terminate_for_ephemeral_fork() {
         60,
         None,
         Some("answer"),
+        None,
         None,
         None,
         None,

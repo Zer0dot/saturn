@@ -96,6 +96,7 @@ mod tests {
             expected_wait_secs: 60,
             last_pinged_at: None,
             question: None,
+            sub_questions: None,
             response_queued: false,
         }
     }

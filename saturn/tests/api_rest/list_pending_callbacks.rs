@@ -69,6 +69,7 @@ async fn list_outbound_handles_user_facing_callback() {
         Some(&["red".to_string(), "blue".to_string()]),
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -82,6 +83,53 @@ async fn list_outbound_handles_user_facing_callback() {
     assert!(row.to_agent_title.is_none());
     assert!(row.to_agent_status.is_none());
     assert_eq!(row.question.as_deref(), Some("What color?"));
+}
+
+#[tokio::test]
+async fn list_outbound_surfaces_batched_sub_questions() {
+    // A batched ask_user stores its questions in `sub_questions` with the scalar
+    // `question` NULL. The asker's outbound view must carry the sub_questions so
+    // it sees its own batch instead of `question: null`.
+    let pool = test_pool().await;
+    let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    let subs = vec![
+        saturn::db::SubQuestion {
+            question: "What color?".to_string(),
+            options: vec!["red".to_string(), "blue".to_string()],
+        },
+        saturn::db::SubQuestion {
+            question: "What size?".to_string(),
+            options: vec![],
+        },
+    ];
+    db::create_callback(
+        &pool,
+        &saturn::db::MessageSender::Agent(a.id.clone()),
+        None, // user-facing (ask_user)
+        120,
+        None,
+        None, // batch leaves scalar question NULL
+        None,
+        Some(&subs),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let rows = db::list_outbound_pending_callbacks(&pool, &a.id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(row.question.is_none(), "batched ask has no scalar question");
+    let got = row
+        .sub_questions
+        .as_ref()
+        .expect("batched ask must surface sub_questions to the asker");
+    assert_eq!(got, &subs);
 }
 
 #[tokio::test]

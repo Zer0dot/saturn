@@ -352,6 +352,7 @@ async fn write_spawn_task(
             None,
             None,
             None,
+            None,
         )
         .await?;
         if auto_terminate_after_callback {

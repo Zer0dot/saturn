@@ -298,6 +298,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             {
@@ -413,15 +414,30 @@ async fn fulfill_callback_with_payload(
     follow_up_event: Option<SystemEvent>,
     auto_terminate_warn: Option<&'static str>,
 ) -> Result<(), ToolResult> {
+    // Atomically claim the callback first (compare-and-swap on `pending`). The
+    // status guard at the call sites rejects the sequential re-fulfill; this CAS
+    // is the race backstop, so a lost claim means another path already resolved
+    // this callback and owns delivery — bail without persisting or emitting.
+    match db::fulfill_callback(ctx.pool, cb_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ToolResult::Error("Callback already resolved".to_string()));
+        }
+        Err(e) => {
+            return Err(ToolResult::Error(format!(
+                "Failed to fulfill callback: {}",
+                e
+            )));
+        }
+    }
     if let Err(e) = db::set_callback_response_payload(ctx.pool, cb_id, payload).await {
+        // This write runs immediately after the CAS claim, before any event emit
+        // or inbox delivery. Revert the claim to pending so the lost response is
+        // retryable — a retry re-claims cleanly instead of hitting the CAS reject.
+        // Single-delivery still holds: nothing was delivered before this revert.
+        let _ = db::reopen_callback(ctx.pool, cb_id).await;
         return Err(ToolResult::Error(format!(
             "Failed to store response: {}",
-            e
-        )));
-    }
-    if let Err(e) = db::fulfill_callback(ctx.pool, cb_id).await {
-        return Err(ToolResult::Error(format!(
-            "Failed to fulfill callback: {}",
             e
         )));
     }

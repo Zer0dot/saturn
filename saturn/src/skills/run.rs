@@ -145,6 +145,7 @@ pub async fn spawn_skill_fork(
             None,
             None,
             None,
+            None,
         )
         .await
         .map_err(|e| format!("Failed to create callback: {}", e))?;

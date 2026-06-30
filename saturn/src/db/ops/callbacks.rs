@@ -15,12 +15,13 @@ fn classify_callback_kind(
     asker: &MessageSender,
     purpose: Option<&str>,
     question: Option<&str>,
+    has_sub_questions: bool,
 ) -> CallbackKind {
     if purpose.is_some() {
         CallbackKind::Credential
     } else if matches!(asker, MessageSender::System) {
         CallbackKind::Signal
-    } else if question.is_some() {
+    } else if question.is_some() || has_sub_questions {
         CallbackKind::Ask
     } else {
         CallbackKind::Spawn
@@ -41,7 +42,16 @@ fn row_to_callback(r: CallbackRow) -> Callback {
             MessageSender::System
         }
     };
-    let kind = classify_callback_kind(&asker, r.purpose.as_deref(), r.question.as_deref());
+    let sub_questions: Option<Vec<SubQuestion>> = r
+        .sub_questions
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let kind = classify_callback_kind(
+        &asker,
+        r.purpose.as_deref(),
+        r.question.as_deref(),
+        sub_questions.is_some(),
+    );
     Callback {
         id: r.id,
         asker,
@@ -56,6 +66,7 @@ fn row_to_callback(r: CallbackRow) -> Callback {
             .options
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok()),
+        sub_questions,
         purpose: r.purpose,
         purpose_ref: r.purpose_ref,
         response_payload: r.response_payload,
@@ -66,7 +77,7 @@ fn row_to_callback(r: CallbackRow) -> Callback {
     }
 }
 
-const CALLBACK_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, last_pinged_at, target_user_id, question, options, purpose, purpose_ref, response_payload, resolved_at, fail_reason";
+const CALLBACK_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, last_pinged_at, target_user_id, question, options, sub_questions, purpose, purpose_ref, response_payload, resolved_at, fail_reason";
 
 /// `fail_reason` wire string set when a callback fails because its asker (not
 /// its responder) went away — matches the `CallbackFailed.reason` the lifecycle
@@ -77,7 +88,7 @@ const ASKER_TERMINATED_REASON: &str = "asker_terminated";
 /// target behind a responder fork). Columns are `c.`-qualified because the
 /// `agents` join shares names (`id`/`status`/`created_at`); `target_id` is the
 /// `COALESCE` of the fork's parent and the raw `to_agent`. Append a `WHERE`.
-const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
+const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
 
 /// Find idle agents with pending callbacks that are due for a ping.
 ///
@@ -188,6 +199,7 @@ pub async fn mark_callbacks_pinged(
 ///   Only meaningful when `to_agent` is `None`. If `None`, any authenticated user can answer.
 ///
 /// Sacred invariant: agents cannot be auto-terminated while they hold pending obligations.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_callback<'e, E>(
     executor: E,
     asker: &MessageSender,
@@ -196,6 +208,7 @@ pub async fn create_callback<'e, E>(
     target_user: Option<&str>,
     question: Option<&str>,
     options: Option<&[String]>,
+    sub_questions: Option<&[SubQuestion]>,
     purpose: Option<&str>,
     purpose_ref: Option<&str>,
 ) -> Result<Callback, sqlx::Error>
@@ -205,12 +218,13 @@ where
     let id = new_id();
     let ts = now();
     let options_json = options.map(|o| serde_json::to_string(o).unwrap());
+    let sub_questions_json = sub_questions.map(|s| serde_json::to_string(s).unwrap());
     let sender_kind = asker.kind_str();
     let sender_id = asker.id();
 
     sqlx::query(
-        "INSERT INTO callbacks (id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, target_user_id, question, options, purpose, purpose_ref)
-         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO callbacks (id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, target_user_id, question, options, sub_questions, purpose, purpose_ref)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(sender_kind)
@@ -221,6 +235,7 @@ where
     .bind(target_user)
     .bind(question)
     .bind(&options_json)
+    .bind(&sub_questions_json)
     .bind(purpose)
     .bind(purpose_ref)
     .execute(executor)
@@ -237,6 +252,7 @@ where
         target_user_id: target_user.map(String::from),
         question: question.map(String::from),
         options: options.map(|o| o.to_vec()),
+        sub_questions: sub_questions.map(|s| s.to_vec()),
         purpose: purpose.map(String::from),
         purpose_ref: purpose_ref.map(String::from),
         response_payload: None,
@@ -244,7 +260,7 @@ where
         fail_reason: None,
         // Freshly created; the persistent target is re-derived on read surfaces.
         target_id: None,
-        kind: classify_callback_kind(asker, purpose, question),
+        kind: classify_callback_kind(asker, purpose, question, sub_questions.is_some()),
     })
 }
 
@@ -286,13 +302,37 @@ pub async fn get_user_asked_callbacks(
     .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
-pub async fn fulfill_callback(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE callbacks SET status = 'fulfilled', resolved_at = ? WHERE id = ?")
-        .bind(now())
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
+/// Atomically claim a pending callback as fulfilled. The `status = 'pending'`
+/// guard makes this a compare-and-swap: when two fulfillment paths race on the
+/// same callback, exactly one UPDATE touches a row. Returns `true` to the caller
+/// that won the claim (it alone owns response-payload persistence and the inbox
+/// `CallbackResponse` message), `false` to a loser whose row was already
+/// resolved — that caller must NOT enqueue a duplicate response.
+pub async fn fulfill_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let res =
+        sqlx::query("UPDATE callbacks SET status = 'fulfilled', resolved_at = ? WHERE id = ? AND status = 'pending'")
+            .bind(now())
+            .bind(id)
+            .execute(pool)
+            .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Compensating revert for a CAS claim whose immediate follow-up write failed
+/// before any response was delivered. Flips `fulfilled` back to `pending` so the
+/// caller can retry and the response is not lost. Guarded on `status =
+/// 'fulfilled'` so it only ever undoes a claim this request still owns — it can
+/// never resurrect a `failed` callback or a claim a concurrent path has since
+/// resolved. Only sound to call before the inbox `CallbackResponse` message
+/// exists (no delivery to roll back). Returns `true` if a row was reverted.
+pub async fn reopen_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE callbacks SET status = 'pending', resolved_at = NULL WHERE id = ? AND status = 'fulfilled'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
 }
 
 /// Shared core of every fail path: flip one callback row to `failed`,
@@ -382,6 +422,9 @@ pub struct OutboundPendingCallback {
     pub expected_wait_secs: i64,
     pub last_pinged_at: Option<i64>,
     pub question: Option<String>,
+    /// Batched ask: the per-question list when this callback carried 2+ questions
+    /// (scalar `question` is NULL in that case). `None` for single-question/agent asks.
+    pub sub_questions: Option<Vec<SubQuestion>>,
     pub response_queued: bool,
 }
 
@@ -395,14 +438,14 @@ pub async fn list_outbound_pending_callbacks(
     //      still unprocessed in the caller's inbox (response_queued = 1).
     // Both are "open from the caller's perspective" — the caller hasn't seen
     // the answer in history yet, so listing them prevents duplicate respawns.
-    let rows: Vec<(String, Option<String>, Option<String>, Option<String>, i64, i64, Option<i64>, Option<String>, i64)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>, i64, i64, Option<i64>, Option<String>, Option<String>, i64)> = sqlx::query_as(
         "SELECT * FROM (
-           SELECT c.id, c.to_agent, a.title, a.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, 0 as response_queued
+           SELECT c.id, c.to_agent, a.title, a.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, c.sub_questions, 0 as response_queued
            FROM callbacks c
            LEFT JOIN agents a ON a.id = c.to_agent
            WHERE c.sender_kind = 'agent' AND c.sender_id = ? AND c.status = 'pending'
            UNION ALL
-           SELECT c.id, c.to_agent, a.title, a.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, 1 as response_queued
+           SELECT c.id, c.to_agent, a.title, a.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, c.sub_questions, 1 as response_queued
            FROM callbacks c
            LEFT JOIN agents a ON a.id = c.to_agent
            WHERE c.sender_kind = 'agent' AND c.sender_id = ? AND c.status = 'fulfilled'
@@ -431,8 +474,9 @@ pub async fn list_outbound_pending_callbacks(
                 expected_wait_secs,
                 last_pinged_at,
                 question,
+                sub_questions,
                 response_queued,
-            )| {
+            ): (_, _, _, _, _, _, _, _, Option<String>, i64)| {
                 OutboundPendingCallback {
                     id,
                     to_agent_id,
@@ -442,6 +486,9 @@ pub async fn list_outbound_pending_callbacks(
                     expected_wait_secs,
                     last_pinged_at,
                     question,
+                    sub_questions: sub_questions
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
                     response_queued: response_queued != 0,
                 }
             },

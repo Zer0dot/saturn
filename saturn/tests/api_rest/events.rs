@@ -174,6 +174,7 @@ async fn agent_ask_user_purpose_round_trips_through_broadcast_channel() {
             callback_id: "cb-1".to_string(),
             question: "Provide the credential".to_string(),
             options: vec![],
+            sub_questions: vec![],
             target_user: None,
             purpose: Some(
                 saturn::db::CredentialPurpose::Integration
@@ -245,6 +246,7 @@ async fn callback_fulfilled_carries_response_and_options() {
         None,
         Some("pick one"),
         Some(&["alpha".to_string(), "bravo".to_string()]),
+        None,
         None,
         None,
     )
@@ -485,6 +487,7 @@ async fn terminate_emits_callback_failed_sse_for_user_callbacks() {
         60,
         None,
         Some("?"),
+        None,
         None,
         None,
         None,

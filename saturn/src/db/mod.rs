@@ -28,7 +28,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// this — a newer export must not be force-loaded into an older binary (we
 /// can run migrations forward on boot, never backward). Keep in lockstep with
 /// the migration list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 12;
+pub const LATEST_MIGRATION_ID: i64 = 13;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Migrations apply once per fresh DB and are tracked by id in
@@ -69,6 +69,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         (
             12,
             include_str!("../../migrations/012_github_app_registration.sql"),
+        ),
+        (
+            13,
+            include_str!("../../migrations/013_batched_ask_user.sql"),
         ),
     ];
 

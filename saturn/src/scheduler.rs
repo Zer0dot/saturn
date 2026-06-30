@@ -475,6 +475,7 @@ async fn setup_schedule_fork(
         None,
         None,
         None,
+        None,
     )
     .await
     .map_err(|e| format!("create_callback failed: {}", e))?;

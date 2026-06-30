@@ -34,6 +34,7 @@ pub(super) fn handle_ask_user(
     callback_id: String,
     question: String,
     options: Vec<String>,
+    sub_questions: Vec<crate::models::SubQuestion>,
     target_user: Option<String>,
     purpose: Option<String>,
 ) {
@@ -55,14 +56,7 @@ pub(super) fn handle_ask_user(
         (Some(_), None) => false,
     };
     if for_me {
-        let is_credential = purpose
-            .as_deref()
-            .is_some_and(|p| p.ends_with("_credential"));
-        let msg = if is_credential {
-            format!("{agent_title} is requesting a credential \u{1F512}")
-        } else {
-            format!("{agent_title} is asking you a question")
-        };
+        let msg = ask_user_toast_message(&agent_title, purpose.as_deref(), sub_questions.len());
         toasts.write().push(ToastKind::Info, msg);
     }
     let q = PendingQuestion {
@@ -71,11 +65,30 @@ pub(super) fn handle_ask_user(
         callback_id,
         question,
         options,
+        sub_questions,
         target_user,
         purpose,
         created_at: now,
     };
     ask_user.write().pending.push(q);
+}
+
+/// Toast copy for an incoming `ask_user`. A `*_credential` purpose takes
+/// precedence (masked-input request); otherwise a batched ask (2+ sub-questions)
+/// reads "N questions" and a single ask reads "a question".
+fn ask_user_toast_message(
+    agent_title: &str,
+    purpose: Option<&str>,
+    sub_question_count: usize,
+) -> String {
+    let is_credential = purpose.is_some_and(|p| p.ends_with("_credential"));
+    if is_credential {
+        format!("{agent_title} is requesting a credential \u{1F512}")
+    } else if sub_question_count > 1 {
+        format!("{agent_title} is asking you {sub_question_count} questions")
+    } else {
+        format!("{agent_title} is asking you a question")
+    }
 }
 
 pub(super) fn handle_user_callback_fulfilled(ctx: SseSignals, user_id: String, response: String) {
@@ -118,4 +131,40 @@ pub(super) fn handle_user_callback_failed(ctx: SseSignals, user_id: String, reas
     toasts
         .write()
         .push(ToastKind::Error, format!("Ask failed: {friendly}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_question_toast() {
+        // 0 or 1 sub-questions both render the singular copy.
+        assert_eq!(
+            ask_user_toast_message("Atlas", None, 0),
+            "Atlas is asking you a question"
+        );
+        assert_eq!(
+            ask_user_toast_message("Atlas", None, 1),
+            "Atlas is asking you a question"
+        );
+    }
+
+    #[test]
+    fn batched_question_toast_uses_count() {
+        assert_eq!(
+            ask_user_toast_message("Atlas", None, 3),
+            "Atlas is asking you 3 questions"
+        );
+    }
+
+    #[test]
+    fn credential_purpose_overrides_batch_count() {
+        // A credential purpose wins even when sub-questions would otherwise
+        // trigger the batched copy.
+        assert_eq!(
+            ask_user_toast_message("Atlas", Some("integration_credential"), 4),
+            "Atlas is requesting a credential \u{1F512}"
+        );
+    }
 }

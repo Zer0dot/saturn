@@ -230,6 +230,7 @@ async fn count_pending_mcp_credential_callbacks_decrements_on_fulfill() {
         None,
         Some("Provide the value for environment variable `TOK_A`: stuff"),
         None,
+        None,
         Some("mcp_credential"),
         Some(int_id),
     )
@@ -242,6 +243,7 @@ async fn count_pending_mcp_credential_callbacks_decrements_on_fulfill() {
         3600,
         None,
         Some("Provide the value for environment variable `TOK_B`: stuff"),
+        None,
         None,
         Some("mcp_credential"),
         Some(int_id),
@@ -256,6 +258,7 @@ async fn count_pending_mcp_credential_callbacks_decrements_on_fulfill() {
         3600,
         None,
         Some("regular"),
+        None,
         None,
         Some("integration_credential"),
         Some(int_id),
@@ -337,6 +340,7 @@ async fn first_credential_answer_stores_and_emits_but_does_not_register() {
              for environment variable `TOK_A`: from secret manager",
         ),
         None,
+        None,
         Some("mcp_credential"),
         Some(&int.id),
     )
@@ -352,6 +356,7 @@ async fn first_credential_answer_stores_and_emits_but_does_not_register() {
             "Agent 'owner' wants to register MCP integration 'slacky'. Provide the value \
              for environment variable `TOK_B`: also from secret manager",
         ),
+        None,
         None,
         Some("mcp_credential"),
         Some(&int.id),
@@ -476,6 +481,7 @@ async fn last_credential_answer_triggers_register_and_status_flips() {
              for environment variable `TOK_A`: get it",
         ),
         None,
+        None,
         Some("mcp_credential"),
         Some(&int.id),
     )
@@ -572,6 +578,7 @@ async fn malformed_mcp_credential_question_returns_500() {
         None,
         // No backticks → extract_mcp_env_var_name returns None.
         Some("Please provide the credential, no markers in this question."),
+        None,
         None,
         Some("mcp_credential"),
         Some(&int.id),

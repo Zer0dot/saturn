@@ -363,6 +363,19 @@ impl ObligationFailReason {
     }
 }
 
+/// One question within a batched `ask_user`. A single `ask_user` tool call may
+/// carry N of these; they're stored together on ONE callback (the
+/// `sub_questions` column) so the user answers the whole batch at once and the
+/// agent receives ONE combined response pairing each question to its answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubQuestion {
+    pub question: String,
+    /// Per-question choices; empty for free-form. Mirrors the scalar `options`
+    /// shape so multiple-choice keeps working per question within a batch.
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 /// A callback obligation: someone owes a response. `asker` carries the
 /// originator identity, mirroring `MessageSender` on the messages table:
 /// `Agent(id)` for `spawn_agent + request_callback`, `ask_agent`, `ask_user`;
@@ -380,6 +393,11 @@ pub struct Callback {
     pub target_user_id: Option<String>, // If set, only this user can answer (ask_user targeting)
     pub question: Option<String>,       // Question text from ask_user/ask_agent
     pub options: Option<Vec<String>>,   // Choices; None if free-form
+    /// Batched `ask_user`: 2+ questions answered as one unit. `Some` only when a
+    /// single `ask_user` call carried multiple questions; in that case the scalar
+    /// `question`/`options` are `None` (a batch can't be represented by them).
+    /// `None` for single-question asks and all agent-to-agent callbacks.
+    pub sub_questions: Option<Vec<SubQuestion>>,
     pub purpose: Option<String>, // CredentialPurpose::as_str() | None for plain ask_user/ask_agent
     pub purpose_ref: Option<String>, // referenced entity id (integration_id when purpose is a credential kind)
     /// Fork's response payload when the asker is a user. NULL until the fork
@@ -638,7 +656,8 @@ pub struct CallbackRow {
     pub last_pinged_at: Option<i64>,
     pub target_user_id: Option<String>,
     pub question: Option<String>,
-    pub options: Option<String>, // JSON array from DB
+    pub options: Option<String>,       // JSON array from DB
+    pub sub_questions: Option<String>, // JSON array of {question, options} from DB; NULL unless batched
     pub purpose: Option<String>,
     pub purpose_ref: Option<String>,
     pub response_payload: Option<String>,

@@ -207,8 +207,9 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 
 - `expected_wait_secs`: expected response timeout in seconds; used by the dispatcher to delay the first callback ping
 - `last_pinged_at`: timestamp of the last dispatcher callback ping; `null` if never pinged
-- `question`: question text from `ask_user` / `ask_agent` / `POST /agents/{id}/ask`; `null` for plain agent-to-agent callbacks (spawn callback without a question)
-- `options`: array of choices; `null` for free-form questions or callbacks without options
+- `question`: question text from `ask_user` / `ask_agent` / `POST /agents/{id}/ask`; `null` for plain agent-to-agent callbacks (spawn callback without a question) and for **batched** `ask_user` callbacks (use `sub_questions`)
+- `options`: array of choices; `null` for free-form questions, batched callbacks, or callbacks without options
+- `sub_questions`: a **batched** `ask_user` (2+ questions in one call) carries the full set here as an array of `{"question", "options"}` objects, in order; `null` for single-question and agent-to-agent callbacks. When set, `question`/`options` are `null`. The user answers the whole batch at once (one combined `callback_response` pairing each question to its answer); the answer payload is a JSON `[{"question", "answer"}, …]` array. Each entry's `options` is empty for a free-form sub-question.
 - `purpose`: server-side intent that drives special handling on fulfillment. Today's values: `"integration_credential"` (HTTP integration credential collection), `"mcp_credential"` (one per env var the MCP server needs), `"watcher_credential"` (watcher poll-command env credential). `null` for plain `ask_user`. Visualizers should render non-null `_credential` values with masked input + a lock affordance; encryption-at-rest is server-side regardless.
 - `purpose_ref`: referenced entity id when `purpose` is set (integration_id for credential callbacks)
 - `response_payload`: the fork's answer when the asker is a user. `null` until fulfilled. Populated by the `send_message` tool when responding to a user-asker callback.

@@ -246,6 +246,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None, // any user can answer
         Some(&question),
         None, // free-form input (no options)
+        None,
         Some(db::CredentialPurpose::Integration.as_str()),
         Some(&integration.id),
     )
@@ -271,6 +272,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             callback_id: callback.id.clone(),
             question: question.clone(),
             options: vec![],
+            sub_questions: Vec::new(),
             target_user: None,
             purpose: Some(db::CredentialPurpose::Integration.as_str().to_string()),
         },

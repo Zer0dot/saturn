@@ -223,6 +223,7 @@ async fn kind_discriminant_classifies_callbacks() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -231,6 +232,7 @@ async fn kind_discriminant_classifies_callbacks() {
         &a,
         Some(&responder.id),
         60,
+        None,
         None,
         None,
         None,
@@ -247,6 +249,7 @@ async fn kind_discriminant_classifies_callbacks() {
         None,
         None,
         None,
+        None,
         Some("integration_credential"),
         Some("int-1"),
     )
@@ -257,6 +260,7 @@ async fn kind_discriminant_classifies_callbacks() {
         &MessageSender::System,
         Some(&responder.id),
         60,
+        None,
         None,
         None,
         None,
@@ -283,6 +287,45 @@ async fn kind_discriminant_classifies_callbacks() {
         kind(db::get_callback(&pool, &signal.id).await.unwrap().unwrap()),
         CallbackKind::Signal
     );
+}
+
+/// A batched ask_user callback (sub_questions set, scalar question NULL)
+/// round-trips through the DB and classifies as `Ask`.
+#[tokio::test]
+async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
+    let pool = crate::common::test_pool().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let subs = vec![
+        db::SubQuestion {
+            question: "Color?".to_string(),
+            options: vec!["red".to_string(), "blue".to_string()],
+        },
+        db::SubQuestion {
+            question: "Size?".to_string(),
+            options: vec![],
+        },
+    ];
+    let cb = db::create_callback(
+        &pool,
+        &MessageSender::Agent(asker.id.clone()),
+        None,
+        60,
+        None,
+        None,
+        None,
+        Some(&subs),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let reread = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    assert_eq!(reread.sub_questions.as_deref(), Some(subs.as_slice()));
+    // Scalar question/options stay NULL for a batch.
+    assert!(reread.question.is_none());
+    assert!(reread.options.is_none());
+    assert_eq!(reread.kind, CallbackKind::Ask);
 }
 
 /// The legacy `/callbacks/asked` alias still works and now carries `kind`
@@ -411,6 +454,7 @@ async fn get_callback_by_id_agent_asker_is_canvas_shared() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -452,4 +496,136 @@ async fn legacy_asked_surfaces_resolution_fields() {
     );
     assert_eq!(item["fail_reason"], "message_deleted");
     assert_eq!(item["status"], "failed");
+}
+
+/// Regression: the duplicate-batched-answer bug. Two fulfillments of the SAME
+/// pending callback used to both pass the status guard and both enqueue a
+/// `CallbackResponse` inbox row. `fulfill_callback` is now a compare-and-swap,
+/// so exactly one fulfillment wins the claim — only the winner persists the
+/// response and creates the inbox message; the loser is told the callback is
+/// already resolved and delivers nothing.
+#[tokio::test]
+async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
+    let (_app, pool) = crate::common::test_app().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    // user-facing ask_user callback (to_agent = None, agent asker).
+    let cb = db::create_callback(
+        &pool,
+        &MessageSender::Agent(asker.id.clone()),
+        None,
+        60,
+        None,
+        Some("pick one"),
+        Some(&["a".to_string(), "b".to_string()]),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Two fulfillment paths race past the pending guard; each delivers (persist
+    // + inbox message) only when it wins the CAS.
+    let mut delivered = 0;
+    for answer in ["a", "b"] {
+        if db::fulfill_callback(&pool, &cb.id).await.unwrap() {
+            db::set_callback_response_payload(&pool, &cb.id, answer)
+                .await
+                .unwrap();
+            db::create_message(
+                &pool,
+                &MessageSender::User("user-a".into()),
+                &asker.id,
+                db::MessageType::CallbackResponse,
+                None,
+                answer,
+                Some(&cb.id),
+                None,
+            )
+            .await
+            .unwrap();
+            delivered += 1;
+        }
+    }
+    assert_eq!(delivered, 1, "only the CAS winner delivers a response");
+
+    // Exactly one CallbackResponse landed in the agent's inbox.
+    let inbox = db::get_agent_inbox(&pool, &asker.id, true).await.unwrap();
+    let responses = inbox
+        .iter()
+        .filter(|m| m.msg_type == db::MessageType::CallbackResponse)
+        .count();
+    assert_eq!(
+        responses, 1,
+        "duplicate fulfillment must not double the inbox"
+    );
+
+    let resolved = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    assert_eq!(resolved.status, db::CallbackStatus::Fulfilled);
+}
+
+/// Regression: if the write that follows a winning CAS claim fails before any
+/// response is delivered, `reopen_callback` reverts the claim to `pending` so
+/// the response is retryable rather than lost behind `callback_already_resolved`.
+/// A second claim must then succeed (single-delivery preserved — the first claim
+/// delivered nothing). The guard must only ever undo a `fulfilled` row.
+#[tokio::test]
+async fn reopen_callback_makes_a_failed_post_claim_write_retryable() {
+    let (_app, pool) = crate::common::test_app().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let cb = db::create_callback(
+        &pool,
+        &MessageSender::Agent(asker.id.clone()),
+        None,
+        60,
+        None,
+        Some("pick one"),
+        Some(&["a".to_string(), "b".to_string()]),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // First claim wins, but imagine the follow-up payload write faulted: revert.
+    assert!(db::fulfill_callback(&pool, &cb.id).await.unwrap());
+    assert!(
+        db::reopen_callback(&pool, &cb.id).await.unwrap(),
+        "a fulfilled claim reverts to pending"
+    );
+    assert_eq!(
+        db::get_callback(&pool, &cb.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        db::CallbackStatus::Pending
+    );
+
+    // The retry re-claims cleanly and delivers.
+    assert!(
+        db::fulfill_callback(&pool, &cb.id).await.unwrap(),
+        "reopened callback is claimable again"
+    );
+    db::set_callback_response_payload(&pool, &cb.id, "a")
+        .await
+        .unwrap();
+
+    // Guard: reopen never resurrects a row that isn't currently fulfilled.
+    db::fail_callback(&pool, &cb.id, "agent terminated")
+        .await
+        .unwrap();
+    assert!(
+        !db::reopen_callback(&pool, &cb.id).await.unwrap(),
+        "reopen is a no-op on a non-fulfilled (failed) callback"
+    );
+    assert_eq!(
+        db::get_callback(&pool, &cb.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        db::CallbackStatus::Failed
+    );
 }

@@ -11,6 +11,16 @@ pub struct MessageSender {
     pub id: Option<String>,
 }
 
+/// One question within a batched `ask_user`. A single ask may carry N of these
+/// on the `sub_questions` field; the user answers the whole batch at once and
+/// the agent receives one combined response. Mirrors the runtime `SubQuestion`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SubQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 /// Wire events from Saturn. Many variants carry hint fields the visualizer
 /// doesn't act on yet (`fork_id`, `callback_id` on user-asker events, etc.);
 /// `#[allow(dead_code)]` suppresses the rustc-dead-code chatter without
@@ -163,6 +173,10 @@ pub enum SseEvent {
         question: String,
         #[serde(default)]
         options: Vec<String>,
+        /// Batched ask: 2+ questions answered as one unit. Empty for a
+        /// single-question ask (use `question`/`options`).
+        #[serde(default)]
+        sub_questions: Vec<SubQuestion>,
         #[serde(default)]
         target_user: Option<String>,
         #[serde(default)]

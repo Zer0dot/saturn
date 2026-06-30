@@ -182,6 +182,7 @@ async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -292,6 +293,7 @@ async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -376,6 +378,7 @@ async fn terminate_cascade_auto_terminates_ephemeral_fork_asker() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -437,6 +440,7 @@ async fn terminate_cascade_isolates_cause_per_agent() {
         &MessageSender::Agent(fork.id.clone()),
         Some(&responder.id),
         30,
+        None,
         None,
         None,
         None,
@@ -513,6 +517,7 @@ async fn stop_user_asker_emits_user_callback_failed_sse() {
         30,
         None,
         Some("status?"),
+        None,
         None,
         None,
         None,

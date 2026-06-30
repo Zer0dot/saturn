@@ -78,15 +78,29 @@ fn callback_payload_log_preview(purpose: Option<&str>, payload: &str) -> String 
     }
 }
 
-/// Frame a user's ask_user answer with the original question + options so the
-/// agent sees the full Q&A unit on wake. Pass-through when the callback has no
-/// question (agent-to-agent callbacks).
+/// Frame a user's ask_user answer with the original question(s) + options so the
+/// agent sees the full Q&A unit on wake.
+///
+/// Three shapes, in precedence order:
+/// 1. **Batched** (`sub_questions` non-empty): the answer payload is a JSON
+///    array of `{"question","answer"}` objects (one per sub-question, in order).
+///    Render each pair as one labeled Q&A block so the agent gets the whole
+///    batch in a single message. Batched asks never carry a credential purpose.
+/// 2. **Single question** (`question` set): one `Question/Options/Answer` block,
+///    credential answers redacted.
+/// 3. **Pass-through** (no question — agent-to-agent callbacks): the raw answer.
 fn frame_ask_user_answer(
     question: Option<&str>,
     options: Option<&[String]>,
+    sub_questions: Option<&[crate::db::SubQuestion]>,
     answer: &str,
     purpose: Option<&str>,
 ) -> String {
+    if let Some(subs) = sub_questions {
+        if !subs.is_empty() {
+            return frame_batched_answer(subs, answer);
+        }
+    }
     let Some(q) = question else {
         return answer.to_string();
     };
@@ -106,6 +120,63 @@ fn frame_ask_user_answer(
         None => answer.to_string(),
     };
     out.push_str(&format!("\nAnswer: {}", displayed_answer));
+    out
+}
+
+/// Pair each sub-question with the user's answer. The payload is normally the
+/// JSON array the client submits: `[{"question","answer"}, …]`; we pair by the
+/// callback's stored `sub_questions` order, matching each answer positionally
+/// (the client always submits in batch order) and falling back to a
+/// question-text lookup only when the positional entry is absent or its text
+/// disagrees — so a reordered/partial payload still frames sensibly, and two
+/// sub-questions sharing identical text each keep their own answer.
+///
+/// When the payload is NOT that array (e.g. the toolbar/composer "Dismiss"
+/// button sends a plain "User declined to answer." string), the whole raw
+/// payload is applied as the answer to every sub-question — so a decline reads
+/// as a decline on each question rather than vanishing into "(no answer)".
+/// A genuinely empty/garbage array still renders "(no answer)" per question.
+fn frame_batched_answer(subs: &[crate::db::SubQuestion], answer_payload: &str) -> String {
+    let parsed = serde_json::from_str::<Vec<serde_json::Value>>(answer_payload).ok();
+    // A non-array payload (plain text) becomes a blanket answer for every Q.
+    let blanket: Option<&str> = if parsed.is_none() {
+        Some(answer_payload)
+    } else {
+        None
+    };
+    let parsed = parsed.unwrap_or_default();
+    let mut out = String::new();
+    for (i, sub) in subs.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        // Match the answer entry positionally first (the client submits in
+        // batch order), falling back to a question-text lookup only when the
+        // positional entry is absent or its text disagrees. Index-first keeps
+        // two sub-questions with identical text from collapsing onto the first
+        // matching entry.
+        let positional = parsed.get(i).filter(|e| {
+            let q = e.get("question").and_then(|v| v.as_str());
+            q.is_none() || q == Some(sub.question.as_str())
+        });
+        let ans = blanket
+            .or_else(|| {
+                positional
+                    .or_else(|| {
+                        parsed.iter().find(|e| {
+                            e.get("question").and_then(|v| v.as_str())
+                                == Some(sub.question.as_str())
+                        })
+                    })
+                    .and_then(|e| e.get("answer").and_then(|v| v.as_str()))
+            })
+            .unwrap_or("(no answer)");
+        out.push_str(&format!("Question: {}\n", sub.question));
+        if !sub.options.is_empty() {
+            out.push_str(&format!("Options: {}\n", sub.options.join(", ")));
+        }
+        out.push_str(&format!("Answer: {}\n", ans));
+    }
     out
 }
 
@@ -354,15 +425,40 @@ async fn handle_callback_response(
         }
     }
 
+    // Atomically claim the callback BEFORE any side effects. The CAS is the
+    // race-safe backstop behind the fast-path Pending check above: two POSTs
+    // for the same callback that both read `pending` (overlapping in time) both
+    // clear that check, but only one wins this UPDATE. The loser stops here with
+    // a 409 and creates no message, so a single answer can never enqueue two
+    // inbox `CallbackResponse` rows.
+    match db::fulfill_callback(&state.pool, callback_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "callback_already_resolved",
+                "Callback is already resolved",
+            )
+        }
+        Err(e) => return db_error(e),
+    }
     // Persist the response on the callback row so future
     // GET /agents/{id}/asked-questions can backfill SSE-missed answers.
     // Mirrors the agent-asker + system-asker paths in send_message::exec.
     if let Err(e) = db::set_callback_response_payload(&state.pool, callback_id, &body.payload).await
     {
-        return db_error(e);
-    }
-    // Fulfill the callback
-    if let Err(e) = db::fulfill_callback(&state.pool, callback_id).await {
+        // This write runs immediately after the CAS claim, before any inbox
+        // message exists or any side effect fires. Revert the claim to pending
+        // so the lost response is retryable — a retry re-claims cleanly instead
+        // of hitting `callback_already_resolved`. Single-delivery still holds:
+        // the row only returns to pending because nothing was delivered.
+        //
+        // Best-effort: a crash between the claim and this revert leaves the
+        // callback fulfilled-but-empty (a rare local-disk-write-failure window).
+        // A transaction would close it but can't span the post-claim non-DB side
+        // effects (the interrupt signal must precede message creation), so this
+        // window is an accepted limitation.
+        let _ = db::reopen_callback(&state.pool, callback_id).await;
         return db_error(e);
     }
     events::emit(
@@ -431,6 +527,7 @@ async fn handle_callback_response(
     let framed_payload = frame_ask_user_answer(
         callback.question.as_deref(),
         callback.options.as_deref(),
+        callback.sub_questions.as_deref(),
         &body.payload,
         callback.purpose.as_deref(),
     );
@@ -740,6 +837,124 @@ mod tests {
             preview.len(),
             long.len()
         );
+    }
+
+    fn subs() -> Vec<crate::db::SubQuestion> {
+        vec![
+            crate::db::SubQuestion {
+                question: "Which database?".into(),
+                options: vec!["postgres".into(), "sqlite".into()],
+            },
+            crate::db::SubQuestion {
+                question: "Deploy now?".into(),
+                options: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn frame_batched_answer_pairs_each_question_to_its_answer() {
+        let payload = serde_json::json!([
+            { "question": "Which database?", "answer": "postgres" },
+            { "question": "Deploy now?", "answer": "yes" },
+        ])
+        .to_string();
+        let out = frame_batched_answer(&subs(), &payload);
+        assert!(out.contains("Question: Which database?"));
+        assert!(out.contains("Options: postgres, sqlite"));
+        assert!(out.contains("Answer: postgres"));
+        assert!(out.contains("Question: Deploy now?"));
+        assert!(out.contains("Answer: yes"));
+        // A free-form sub-question shows no Options line.
+        let deploy_block = out.split("Question: Deploy now?").nth(1).unwrap();
+        assert!(!deploy_block.contains("Options:"));
+    }
+
+    #[test]
+    fn frame_batched_answer_matches_by_question_text_when_reordered() {
+        // Answers in reverse order still pair correctly via question-text match.
+        let payload = serde_json::json!([
+            { "question": "Deploy now?", "answer": "no" },
+            { "question": "Which database?", "answer": "sqlite" },
+        ])
+        .to_string();
+        let out = frame_batched_answer(&subs(), &payload);
+        let db_block = out.split("Question: Which database?").nth(1).unwrap();
+        assert!(
+            db_block.starts_with("\nOptions: postgres, sqlite\nAnswer: sqlite"),
+            "Q1 must pair with sqlite regardless of payload order, got: {out}"
+        );
+    }
+
+    #[test]
+    fn frame_batched_answer_marks_missing_array_entry_as_no_answer() {
+        // Well-formed array but missing the Q2 entry → Q2 shows "(no answer)".
+        let payload = serde_json::json!([
+            { "question": "Which database?", "answer": "postgres" },
+        ])
+        .to_string();
+        let out = frame_batched_answer(&subs(), &payload);
+        assert!(out.contains("Answer: postgres"));
+        assert!(
+            out.contains("Answer: (no answer)"),
+            "unanswered sub-question must render a placeholder, got: {out}"
+        );
+    }
+
+    #[test]
+    fn frame_batched_answer_keeps_distinct_answers_for_duplicate_question_text() {
+        // Two sub-questions with byte-identical text must each render their own
+        // answer — positional pairing prevents both collapsing onto the first
+        // payload entry's answer.
+        let dup_subs = vec![
+            crate::db::SubQuestion {
+                question: "Pick one".into(),
+                options: vec![],
+            },
+            crate::db::SubQuestion {
+                question: "Pick one".into(),
+                options: vec![],
+            },
+        ];
+        let payload = serde_json::json!([
+            { "question": "Pick one", "answer": "first" },
+            { "question": "Pick one", "answer": "second" },
+        ])
+        .to_string();
+        let out = frame_batched_answer(&dup_subs, &payload);
+        assert!(out.contains("Answer: first"), "got: {out}");
+        assert!(out.contains("Answer: second"), "got: {out}");
+        assert_eq!(out.matches("Answer: first").count(), 1, "got: {out}");
+    }
+
+    #[test]
+    fn frame_batched_answer_applies_plain_text_payload_to_every_question() {
+        // The Dismiss button sends a plain string, not the JSON array. It must
+        // read as a decline on EVERY sub-question, not vanish into "(no answer)".
+        let out = frame_batched_answer(&subs(), "User declined to answer.");
+        assert_eq!(out.matches("Answer: User declined to answer.").count(), 2);
+        assert_eq!(out.matches("Answer: (no answer)").count(), 0);
+    }
+
+    #[test]
+    fn frame_ask_user_answer_routes_batches_to_batched_framing() {
+        let s = subs();
+        let payload = serde_json::json!([
+            { "question": "Which database?", "answer": "postgres" },
+            { "question": "Deploy now?", "answer": "yes" },
+        ])
+        .to_string();
+        // sub_questions present (non-empty) → batched path, ignoring scalar args.
+        let out = frame_ask_user_answer(None, None, Some(&s), &payload, None);
+        assert!(out.contains("Question: Which database?"));
+        assert!(out.contains("Question: Deploy now?"));
+    }
+
+    #[test]
+    fn frame_ask_user_answer_empty_sub_questions_uses_scalar_path() {
+        // An empty sub_questions slice must not hijack the single-question path.
+        let out = frame_ask_user_answer(Some("Q?"), None, Some(&[]), "A", None);
+        assert_eq!(out, "Question: Q?\n\nAnswer: A");
     }
 
     #[test]

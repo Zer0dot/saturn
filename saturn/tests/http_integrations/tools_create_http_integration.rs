@@ -89,6 +89,7 @@ async fn callback_response_persists_credential_and_links_integration() {
         None,
         Some("Provide the Slack token"),
         None,
+        None,
         Some("integration_credential"),
         Some(&int.id),
     )
@@ -215,6 +216,7 @@ async fn callback_response_passes_through_when_purpose_unset() {
         3600,
         None,
         Some("What's your favorite color?"),
+        None,
         None,
         None, // no purpose
         None,

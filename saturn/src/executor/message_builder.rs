@@ -1383,7 +1383,7 @@ mod tests {
 
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_440;
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_315;
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_050;
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_100;
 
     fn workspace_prompt() -> String {
         build_system_prompt(

@@ -138,6 +138,7 @@ async fn callback_response_log_redacts_integration_credential_plaintext() {
         Some(&user_id),
         Some("Please provide the credential value"),
         None,
+        None,
         Some("integration_credential"),
         Some(&integration_id),
     )
@@ -208,6 +209,7 @@ async fn callback_response_log_preserves_non_credential_preview() {
         300,
         Some(&user_id),
         Some("Do you want to proceed?"),
+        None,
         None,
         None,
         None,

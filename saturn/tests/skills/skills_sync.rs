@@ -128,6 +128,7 @@ async fn make_skill_fork(
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -161,6 +162,7 @@ async fn pending_skill_fork_ids_returns_only_pending_skill_forks() {
         60,
         None,
         Some("skill: which one should I learn next?"),
+        None,
         None,
         None,
         None,

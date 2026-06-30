@@ -666,6 +666,7 @@ async fn get_callbacks_endpoint_carries_purpose_for_credential_callbacks() {
         None,
         Some("Paste the credential"),
         None,
+        None,
         Some(saturn::db::CredentialPurpose::Integration.as_str()),
         Some("int-id-here"),
     )
@@ -1007,6 +1008,7 @@ async fn graph_ignores_user_facing_callbacks() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1194,6 +1196,7 @@ async fn ask_user_response_is_framed_with_question_and_options() {
         Some(&["postgres".to_string(), "sqlite".to_string()]),
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1226,6 +1229,93 @@ async fn ask_user_response_is_framed_with_question_and_options() {
         payload.contains("Answer: postgres"),
         "stored payload must include the user's answer, got: {payload}"
     );
+}
+
+/// A batched `ask_user` (2+ questions on ONE callback) is answered all at once:
+/// the user's single JSON payload `[{question,answer}, …]` is framed into ONE
+/// CallbackResponse message pairing every question to its answer, with
+/// per-question options preserved.
+#[tokio::test]
+async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Asker", None).await;
+
+    let subs = vec![
+        saturn::db::SubQuestion {
+            question: "Which database?".to_string(),
+            options: vec!["postgres".to_string(), "sqlite".to_string()],
+        },
+        saturn::db::SubQuestion {
+            question: "Deploy now?".to_string(),
+            options: vec![],
+        },
+    ];
+    let callback = saturn::db::create_callback(
+        &pool,
+        &saturn::db::MessageSender::Agent(agent.id.clone()),
+        None,
+        3600,
+        None,
+        // Batched: scalar question/options are NULL; sub_questions carries the set.
+        None,
+        None,
+        Some(&subs),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // One callback for two questions.
+    let reread = saturn::db::get_callback(&pool, &callback.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reread.sub_questions.as_ref().map(|s| s.len()), Some(2));
+    assert_eq!(reread.kind, saturn::db::CallbackKind::Ask);
+
+    let answer_payload = serde_json::json!([
+        { "question": "Which database?", "answer": "postgres" },
+        { "question": "Deploy now?", "answer": "Yes, ship it" },
+    ])
+    .to_string();
+    let body = serde_json::json!({ "payload": answer_payload, "callback_id": callback.id });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::POST)
+                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let msg = body_json(resp).await;
+    // ONE combined response message carries every Q→A pair.
+    assert_eq!(msg["msg_type"], "callback_response");
+    let payload = msg["payload"].as_str().unwrap();
+    assert!(
+        payload.contains("Question: Which database?") && payload.contains("Answer: postgres"),
+        "combined response must pair Q1 to its answer, got: {payload}"
+    );
+    assert!(
+        payload.contains("Options: postgres, sqlite"),
+        "per-question options must survive into the combined response, got: {payload}"
+    );
+    assert!(
+        payload.contains("Question: Deploy now?") && payload.contains("Answer: Yes, ship it"),
+        "combined response must pair Q2 to its answer, got: {payload}"
+    );
+
+    // The callback is now fulfilled (answered as one unit, not per-question).
+    let after = saturn::db::get_callback(&pool, &callback.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.status, saturn::db::CallbackStatus::Fulfilled);
 }
 
 /// No question stored on the callback (agent-to-agent, or legacy ask_user
@@ -1748,6 +1838,7 @@ async fn ask_user_callback_targeted_user_can_answer() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1798,6 +1889,7 @@ async fn ask_user_callback_wrong_user_rejected() {
         None,
         3600,
         Some(&alice_id),
+        None,
         None,
         None,
         None,
@@ -1886,6 +1978,7 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1930,6 +2023,7 @@ async fn get_pending_callbacks_returns_untargeted() {
         3600,
         None,
         Some("What color?"),
+        None,
         None,
         None,
         None,
@@ -1984,6 +2078,7 @@ async fn get_pending_callbacks_targeted_for_current_user() {
         Some(&alice_id),
         Some("Alice only?"),
         Some(&["yes".into(), "no".into()]),
+        None,
         None,
         None,
     )
@@ -2042,6 +2137,7 @@ async fn get_pending_callbacks_includes_question_and_options() {
         Some(&opts),
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -2066,6 +2162,65 @@ async fn get_pending_callbacks_includes_question_and_options() {
     );
 }
 
+/// A batched ask (scalar `question`/`options` NULL, `sub_questions` set) must
+/// reach the visualizer intact over `/callbacks/pending` so the grouped form
+/// restores on reload/reconnect — not just round-trip through the DB.
+#[tokio::test]
+async fn get_pending_callbacks_includes_sub_questions() {
+    let (app, pool) = test_app().await;
+    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+    let agent = create_test_agent(&pool, "Asker", None).await;
+
+    let subs = vec![
+        saturn::db::SubQuestion {
+            question: "Which database?".into(),
+            options: vec!["PostgreSQL".into(), "SQLite".into()],
+        },
+        saturn::db::SubQuestion {
+            question: "Hosted or self-managed?".into(),
+            options: vec![],
+        },
+    ];
+    saturn::db::create_callback(
+        &pool,
+        &saturn::db::MessageSender::Agent(agent.id.clone()),
+        None,
+        3600,
+        None,
+        None,
+        None,
+        Some(&subs),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/callbacks/pending")
+                .header("Cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let cbs = body.as_array().unwrap();
+    // Scalar fields stay null for a batch; sub_questions carries the set.
+    assert!(cbs[0]["question"].is_null());
+    assert!(cbs[0]["options"].is_null());
+    assert_eq!(
+        cbs[0]["sub_questions"],
+        serde_json::json!([
+            {"question": "Which database?", "options": ["PostgreSQL", "SQLite"]},
+            {"question": "Hosted or self-managed?", "options": []},
+        ])
+    );
+}
+
 /// `/callbacks/pending` must surface the callback's `purpose` so a visualizer
 /// bootstrapping mid-flow knows whether an ask is credential-collection
 /// (masked input + lock affordance) without needing the live SSE event. The
@@ -2086,6 +2241,7 @@ async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
         None,
         Some("Paste the Slack bot token"),
         None,
+        None,
         Some(saturn::db::CredentialPurpose::Integration.as_str()),
         Some("dummy-integration-id"),
     )
@@ -2101,6 +2257,7 @@ async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
         3600,
         None,
         Some("What color?"),
+        None,
         None,
         None,
         None,

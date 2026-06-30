@@ -113,6 +113,7 @@ pub(super) async fn ask_agent_as_user(
             opts_ref,
             None,
             None,
+            None,
         )
         .await
         .map_err(|e| format!("Failed to create callback: {}", e))?;

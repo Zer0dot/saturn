@@ -15,6 +15,10 @@ pub struct PendingQuestion {
     pub callback_id: String,
     pub question: String,
     pub options: Vec<String>,
+    /// Batched ask: 2+ questions answered as one unit. Empty for a
+    /// single-question ask (use `question`/`options`). When non-empty the panel
+    /// renders one grouped form and submits a single combined answer.
+    pub sub_questions: Vec<crate::models::SubQuestion>,
     pub target_user: Option<String>,
     /// Server-side intent hint. `None` for plain `ask_user`. Non-null values
     /// ending in `_credential` (e.g. `integration_credential`, `mcp_credential`,
@@ -31,6 +35,30 @@ pub struct AskUserState {
     /// auto-takeover until a new question arrives or the user reopens it via the
     /// pending banner. Cleared when the question resolves or fails.
     pub deferred: HashSet<String>,
+    /// Callback ids with an answer POST currently in flight. The toolbar
+    /// `QuestionsPanel` and the in-chat composer takeover can both mount answer
+    /// controls for the SAME callback, each with its own `sending` flag and its
+    /// own window keydown listener — so a single Enter can fire two submit
+    /// paths. This shared set collapses them to one network send. Cleared when
+    /// the send completes or fails.
+    pub submitting: HashSet<String>,
+}
+
+impl AskUserState {
+    /// Claim a callback for submission. Returns `true` if THIS caller won the
+    /// claim (it should POST); `false` if a sibling answer-control instance is
+    /// already submitting this callback (the caller must no-op). Synchronous so
+    /// two listeners firing on one keypress can't both pass before either marks
+    /// the callback in flight.
+    pub fn claim_submit(&mut self, callback_id: &str) -> bool {
+        self.submitting.insert(callback_id.to_string())
+    }
+
+    /// Release a callback's submit claim once its send completes or fails, so a
+    /// retry after an error can submit again.
+    pub fn release_submit(&mut self, callback_id: &str) {
+        self.submitting.remove(callback_id);
+    }
 }
 
 /// One optimistic send — a message the user has sent but whose finalized

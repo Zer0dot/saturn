@@ -610,6 +610,7 @@ fn App() -> Element {
                                     callback_id: cb.id,
                                     question: cb.question.unwrap_or_default(),
                                     options: cb.options.unwrap_or_default(),
+                                    sub_questions: cb.sub_questions.unwrap_or_default(),
                                     target_user: cb.target_user_id,
                                     purpose: cb.purpose,
                                     created_at: cb.created_at as f64,
