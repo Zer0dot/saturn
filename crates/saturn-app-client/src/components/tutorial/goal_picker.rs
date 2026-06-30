@@ -408,13 +408,12 @@ fn available_providers(registry: &[ModelEntry]) -> Vec<&'static str> {
         .collect()
 }
 
-/// Default provider for the gate: Anthropic when available (best debate quality,
-/// on-brand for a Claude-forward product), else the first available, else a bare
-/// "anthropic" so the dropdown is never empty.
+/// Default provider for the gate: Moonshot (Kimi) when available, else the first
+/// available, else a bare "anthropic" so the dropdown is never empty.
 fn default_provider(models: &ModelsState) -> String {
     let avail = available_providers(&models.models);
-    if avail.contains(&"anthropic") {
-        "anthropic".to_string()
+    if avail.contains(&"moonshot") {
+        "moonshot".to_string()
     } else {
         avail.first().copied().unwrap_or("anthropic").to_string()
     }
@@ -469,22 +468,44 @@ mod tests {
     }
 
     #[test]
-    fn default_provider_prefers_anthropic_else_first_else_fallback() {
+    fn default_provider_prefers_moonshot_else_first_else_fallback() {
         let both = ModelsState {
-            models: vec![entry("kimi", "moonshot"), entry("sonnet", "anthropic")],
+            models: vec![entry("sonnet", "anthropic"), entry("kimi", "moonshot")],
             loaded: true,
         };
-        assert_eq!(default_provider(&both), "anthropic");
-        let moonshot_only = ModelsState {
-            models: vec![entry("kimi", "moonshot")],
+        assert_eq!(default_provider(&both), "moonshot");
+        let anthropic_only = ModelsState {
+            models: vec![entry("sonnet", "anthropic")],
             loaded: true,
         };
-        assert_eq!(default_provider(&moonshot_only), "moonshot");
+        // Moonshot absent → first available (anthropic).
+        assert_eq!(default_provider(&anthropic_only), "anthropic");
         let empty = ModelsState {
             models: vec![],
             loaded: true,
         };
         assert_eq!(default_provider(&empty), "anthropic");
+    }
+
+    #[test]
+    fn moonshot_default_gate_preselects_kimi() {
+        // Moonshot-default gate with an unset initial selection resolves the
+        // model dropdown to kimi (moonshot's registry model), so the spawn
+        // follows the moonshot key rather than an anthropic alias.
+        let registry = vec![entry("sonnet", "anthropic"), entry("kimi", "moonshot")];
+        let models = ModelsState {
+            models: registry.clone(),
+            loaded: true,
+        };
+        let provider = default_provider(&models);
+        assert_eq!(provider, "moonshot");
+        let opts: Vec<ModelEntry> = registry
+            .iter()
+            .filter(|m| m.provider == provider)
+            .cloned()
+            .collect();
+        // Empty initial selection + an anthropic-tier default still lands on kimi.
+        assert_eq!(pick_model("", &opts, "sonnet"), "kimi");
     }
 
     #[test]
