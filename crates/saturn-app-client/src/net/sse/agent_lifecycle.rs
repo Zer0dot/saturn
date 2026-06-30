@@ -137,10 +137,8 @@ pub(super) fn handle_agent_restored(
     } = ctx;
 
     let mut g = graph.write();
-    if let Some(node) = g.nodes.get_mut(&id) {
-        node.status = AgentStatus::Idle;
-        node.error_message = None;
-        node.interrupted = false;
+    if g.nodes.contains_key(&id) {
+        g.restore_node(&id);
         drop(g);
     } else {
         let mut node = AgentNode::new(id.clone(), title, role, None, None);

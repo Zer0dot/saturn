@@ -52,6 +52,7 @@ pub fn CardHeader(
 
     let mut confirming_delete = use_signal(|| false);
     let mut stopping = use_signal(|| false);
+    let restoring = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
 
     // Inline name-editor state — the header is the canonical name editor; the
@@ -91,6 +92,7 @@ pub fn CardHeader(
     let stop_visible = !is_terminated && !is_ephemeral && !matches!(status, AgentStatus::Errored);
 
     let delete_id = agent_id.clone();
+    let restore_id = agent_id.clone();
     let is_local = is_local_draft(&agent_id);
     let stop_id = agent_id.clone();
     let ask_id = agent_id.clone();
@@ -374,6 +376,24 @@ pub fn CardHeader(
                                 "DELETE"
                             }
                         }
+                    } else {
+                        // In-session terminated agent (still in the graph): the
+                        // destructive Delete is replaced by an in-place Restore
+                        // that un-terminates back to idle without re-placement.
+                        button {
+                            class: "font-mono text-[10px] font-bold px-2 py-1 border border-gold/50 text-gold hover:bg-gold/10 transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
+                            style: "letter-spacing: 0.18em; border-radius: 2px;",
+                            disabled: restoring(),
+                            title: "Bring this agent back to idle",
+                            onclick: move |_| {
+                                restore_agent_in_place(restore_id.clone(), toasts, restoring);
+                            },
+                            if restoring() {
+                                span { class: "inline-block animate-spin", "⟳" }
+                            } else {
+                                "RESTORE"
+                            }
+                        }
                     }
                 }
             }
@@ -422,6 +442,35 @@ fn commit_name(
                 // toast context is app-lifetime, so this is safe regardless.
                 toasts.write().push(ToastKind::Error, msg);
             }
+        }
+    });
+}
+
+/// Un-terminate an in-session agent in place. Posts the restore and lets the
+/// resulting `agent.restored` / `status_changed{idle}` SSE drive the node back
+/// to idle — no optimistic local flip. Mirrors the errored-Retry path: an
+/// optimistic-then-rollback flow could clobber a server-side success when the
+/// response is lost after the server already restored (the SSE still arrives,
+/// sets the node idle, then the error branch would roll it back to terminated —
+/// a non-self-correcting divergence). The node keeps its canvas position, so no
+/// re-placement is needed. `restoring` guards a double-click and is cleared via
+/// `try_write` (and only on error) since the control may unmount mid-request;
+/// on success the SSE-driven idle flip unmounts the restore control itself.
+pub(crate) fn restore_agent_in_place(
+    agent_id: String,
+    mut toasts: Signal<ToastState>,
+    mut restoring: Signal<bool>,
+) {
+    if restoring() {
+        return;
+    }
+    restoring.set(true);
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(e) = api::restore_agent(&agent_id).await {
+            if let Ok(mut r) = restoring.try_write() {
+                *r = false;
+            }
+            report_api_error(&mut toasts, "Restore agent", e);
         }
     });
 }

@@ -36,6 +36,19 @@ impl GraphState {
         (live, executing)
     }
 
+    /// Bring a terminated agent's node back to idle in place, clearing the
+    /// errored/interrupted residue. Idempotent; a no-op for an unknown id. This
+    /// is the sole local restore mutation — the restore controls don't flip the
+    /// node optimistically, they post and let the `agent.restored` SSE land
+    /// here, so a lost response after a server-side success can't diverge.
+    pub fn restore_node(&mut self, id: &str) {
+        if let Some(node) = self.nodes.get_mut(id) {
+            node.status = AgentStatus::Idle;
+            node.error_message = None;
+            node.interrupted = false;
+        }
+    }
+
     pub fn find_edge_mut(&mut self, from: &str, to: &str) -> Option<&mut Edge> {
         self.edges.get_mut(&(from.to_string(), to.to_string()))
     }
@@ -182,6 +195,30 @@ mod tests {
         // parent + live fork are live; the executing fork is the 1 executing;
         // terminated fork is skipped.
         assert_eq!(g.live_executing_counts(), (2, 1));
+    }
+
+    #[test]
+    fn restore_node_flips_terminated_to_idle_and_clears_residue() {
+        let mut g = GraphState::default();
+        let mut n = node("a", AgentStatus::Terminated);
+        n.error_message = Some("boom".to_string());
+        n.interrupted = true;
+        g.nodes.insert(n.id.clone(), n);
+
+        g.restore_node("a");
+
+        let restored = &g.nodes["a"];
+        assert_eq!(restored.status, AgentStatus::Idle);
+        assert_eq!(restored.error_message, None);
+        assert!(!restored.interrupted);
+    }
+
+    #[test]
+    fn restore_node_unknown_id_is_noop() {
+        let mut g = GraphState::default();
+        // No node added; restoring a missing id must not panic or insert one.
+        g.restore_node("ghost");
+        assert!(!g.nodes.contains_key("ghost"));
     }
 }
 

@@ -260,6 +260,9 @@ pub fn AgentPanel(agent_id: String) -> Element {
 
     let messages: Vec<InboxMessage> = inbox_messages.read().clone();
     let status = node.status.clone();
+    // In-session terminated agent (still present in the graph): the Chat tab
+    // drops history + composer for a restore-only body.
+    let is_terminated = matches!(status, AgentStatus::Terminated);
 
     let current_tab = active_tab();
     let config_active = current_tab == Tab::Config;
@@ -267,6 +270,10 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let inbox_active = current_tab == Tab::Inbox;
     let asked_active = current_tab == Tab::Asked;
     let integrations_active = current_tab == Tab::Integrations;
+    let restore_body = show_restore_body(history_active, is_terminated);
+    // Composer is only shown on the Chat tab (when not terminated) or the
+    // Asked tab. A terminated agent's Chat tab shows the restore body instead.
+    let show_composer = (history_active && !is_terminated) || asked_active;
 
     // Saturn voice: mono caps with amber underline on active. Tracking
     // 0.18em matches the rest of the HUD chrome (counters, kbd hints).
@@ -447,7 +454,11 @@ pub fn AgentPanel(agent_id: String) -> Element {
                         ConfigView { agent_id: agent_id.clone() }
                     }
                     if history_active {
-                        HistoryView { agent_id: agent_id.clone() }
+                        if restore_body {
+                            TerminatedRestoreBody { agent_id: agent_id.clone() }
+                        } else {
+                            HistoryView { agent_id: agent_id.clone() }
+                        }
                     }
                     if inbox_active {
                         MessageList { messages, agent_id: agent_id.clone() }
@@ -467,7 +478,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 // Asked and Chat drops the inactive composer's local draft —
                 // matches the modal-era behavior, which also lost the chat draft
                 // on open.
-                div { class: if history_active || asked_active { "contents" } else { "hidden" },
+                div { class: if show_composer { "contents" } else { "hidden" },
                     TypingIndicator { agent_id: agent_id.clone() }
                     if asked_active {
                         AskedComposer { agent_id: agent_id.clone() }
@@ -571,9 +582,45 @@ fn TypingIndicator(agent_id: String) -> Element {
     }
 }
 
+/// On the Chat tab, an in-session terminated agent drops its history + composer
+/// for a restore-only body. Returns true when the Chat tab should render that
+/// restore body instead of `HistoryView` (and suppress the composer).
+fn show_restore_body(history_active: bool, is_terminated: bool) -> bool {
+    history_active && is_terminated
+}
+
+/// Restore-only Chat-tab body for an in-session terminated agent: a muted line
+/// plus a single Restore action. The node keeps its canvas position, so restore
+/// un-terminates in place (no re-placement). Shares the SSE-driven restore path
+/// with the header's Restore button.
+#[component]
+fn TerminatedRestoreBody(agent_id: String) -> Element {
+    let toasts = use_context::<Signal<ToastState>>();
+    let restoring = use_signal(|| false);
+    let id = agent_id.clone();
+
+    rsx! {
+        div { class: "h-full flex flex-col items-center justify-center gap-4 px-6 text-center",
+            p { class: "text-[13px] text-mute", "This agent is terminated." }
+            button {
+                class: "px-4 py-2 bg-gold hover:bg-amber text-bg font-semibold rounded transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
+                disabled: restoring(),
+                onclick: move |_| {
+                    crate::components::card::header::restore_agent_in_place(
+                        id.clone(),
+                        toasts,
+                        restoring,
+                    );
+                },
+                if restoring() { "Restoring…" } else { "Restore" }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{drawer_shown, drawer_translate_x};
+    use super::{drawer_shown, drawer_translate_x, show_restore_body};
 
     #[test]
     fn open_sits_flush_closed_parks_offscreen() {
@@ -593,5 +640,17 @@ mod tests {
         assert!(drawer_shown(true, true));
         assert!(!drawer_shown(false, true));
         assert!(!drawer_shown(false, false));
+    }
+
+    #[test]
+    fn chat_tab_swaps_history_for_restore_only_when_terminated() {
+        // The restore-only body replaces HistoryView (and suppresses the
+        // composer) only on the Chat tab AND only for a terminated agent.
+        // Class-string parity of the restore controls is integration-only and
+        // not asserted here.
+        assert!(show_restore_body(true, true));
+        assert!(!show_restore_body(true, false));
+        assert!(!show_restore_body(false, true));
+        assert!(!show_restore_body(false, false));
     }
 }
