@@ -55,7 +55,7 @@ fn drawer_shown(panel_open: bool, is_agent: bool) -> bool {
 
 /// Default drawer width — one third of the viewport. Used until the user
 /// resizes (which sets the `AgentPanelWidth` signal).
-fn default_panel_width() -> f64 {
+pub(crate) fn default_panel_width() -> f64 {
     web_sys::window()
         .and_then(|w| w.inner_width().ok())
         .and_then(|v| v.as_f64())

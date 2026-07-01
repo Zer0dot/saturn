@@ -9,19 +9,33 @@
 
 use dioxus::prelude::*;
 
+use crate::components::agent_panel::default_panel_width;
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
-use crate::models::{AgentStatus, Camera, GraphState, NodePositions, UiState};
+use crate::models::{AgentPanelWidth, AgentStatus, Camera, GraphState, NodePositions, UiState};
 
 const THUMB_W: f64 = 160.0;
 const THUMB_H: f64 = 120.0;
 const PADDING: f64 = 12.0;
+const THUMB_MARGIN: f64 = 16.0;
+
+/// Extra right-inset (px) so the open agent drawer doesn't cover the minimap:
+/// push it left by the drawer's width while the drawer is showing, flush
+/// otherwise. Pure seam over the drawer's open state + measured width.
+fn minimap_right_offset(drawer_shown: bool, panel_width: f64) -> f64 {
+    if drawer_shown {
+        panel_width
+    } else {
+        0.0
+    }
+}
 
 #[component]
 pub fn Thumbnail() -> Element {
     let ui = use_context::<Signal<UiState>>();
     let graph = use_context::<Signal<GraphState>>();
     let positions = use_context::<Signal<NodePositions>>();
+    let panel_width = use_context::<Signal<AgentPanelWidth>>();
 
     // Hidden unless the user opts in from Settings. Guard sits after the
     // context hooks so the hook order stays stable across the toggle.
@@ -29,10 +43,17 @@ pub fn Thumbnail() -> Element {
         return rsx! {};
     }
 
-    let cam = ui.read().camera.clone();
+    let ui_r = ui.read();
+    let cam = ui_r.camera.clone();
+    let panel_open = ui_r.agent_panel_open;
+    let selected = ui_r.selected_node.clone();
+    drop(ui_r);
 
-    // Snapshot every persistent agent's (id, x, y, status).
+    // Snapshot every persistent agent's (id, x, y, status). The same borrow
+    // resolves whether the right drawer is actually showing (open flag AND a
+    // selected agent that still exists in the graph) — mirrors `RightDrawer`.
     let g = graph.read();
+    let drawer_shown = panel_open && selected.as_ref().is_some_and(|id| g.nodes.contains_key(id));
     let pos_r = positions.read();
     let mut nodes: Vec<(String, f64, f64, AgentStatus)> = Vec::new();
     for n in g.nodes.values() {
@@ -45,6 +66,11 @@ pub fn Thumbnail() -> Element {
     }
     drop(pos_r);
     drop(g);
+
+    // Slide the minimap left by the drawer width while it's showing so the
+    // drawer never covers it; the `right` transition matches the drawer slide.
+    let panel_w = panel_width.read().0.unwrap_or_else(default_panel_width);
+    let right_px = THUMB_MARGIN + minimap_right_offset(drawer_shown, panel_w);
 
     // Viewport in world coords. canvas size taken from the actual element so
     // resize works; falls back to 1000x700 before first layout.
@@ -136,9 +162,10 @@ pub fn Thumbnail() -> Element {
             class: "absolute pointer-events-auto",
             role: "img",
             aria_label: "Minimap of agents and current viewport",
-            style: "bottom: 16px; right: 16px; width: {THUMB_W}px; height: {THUMB_H}px; \
+            style: "bottom: 16px; right: {right_px}px; width: {THUMB_W}px; height: {THUMB_H}px; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \
-                    border: 1px solid var(--border); border-radius: 2px;",
+                    border: 1px solid var(--border); border-radius: 2px; \
+                    transition: right 200ms cubic-bezier(0.4, 0, 0.2, 1);",
             span { class: "brk tl" }
             span { class: "brk tr" }
             span { class: "brk bl" }
@@ -180,6 +207,21 @@ pub fn Thumbnail() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::minimap_right_offset;
+
+    #[test]
+    fn no_offset_when_drawer_closed() {
+        assert_eq!(minimap_right_offset(false, 420.0), 0.0);
+    }
+
+    #[test]
+    fn offset_is_drawer_width_when_open() {
+        assert_eq!(minimap_right_offset(true, 420.0), 420.0);
     }
 }
 
