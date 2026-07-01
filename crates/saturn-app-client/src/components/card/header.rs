@@ -467,6 +467,12 @@ fn is_local_draft(agent_id: &str) -> bool {
 
 /// rAF-deferred focus + select-all of an `<input>` by id. Render runs before
 /// browser paint, so focusing must wait a frame for the element to mount.
+///
+/// Focus with `preventScroll` so the browser doesn't scroll-into-view: on a
+/// fresh-drop placement the name input lives in the drawer while it's still
+/// mid-slide (parked off the right edge), and a default `focus()` would scroll
+/// the overflow-hidden root to reveal it — shifting the whole screen left, then
+/// snapping back as the slide completes and the overflow clears.
 fn focus_and_select(input_id: String) {
     let cb = wasm_bindgen::closure::Closure::once(move || {
         if let Some(el) = web_sys::window()
@@ -474,7 +480,9 @@ fn focus_and_select(input_id: String) {
             .and_then(|d| d.get_element_by_id(&input_id))
         {
             if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
-                let _ = input.focus();
+                let opts = web_sys::FocusOptions::new();
+                opts.set_prevent_scroll(true);
+                let _ = input.focus_with_options(&opts);
                 input.select();
             }
         }

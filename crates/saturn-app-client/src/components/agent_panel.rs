@@ -264,7 +264,22 @@ pub fn AgentPanel(agent_id: String) -> Element {
     // drops history + composer for a restore-only body.
     let is_terminated = matches!(status, AgentStatus::Terminated);
 
-    let current_tab = active_tab();
+    // A freshly-placed draft (empty title) can't use Config yet — the tab is
+    // gated until the agent is named (naming happens in the Chat-tab header).
+    let config_enabled = config_tab_enabled(&node.title);
+    let config_disabled = !config_enabled;
+
+    // Fall back to Chat if the card is somehow sitting on Config for an
+    // unnamed draft (e.g. a persisted "config" slug), so the gated tab never
+    // renders its body. The onclick guard keeps it un-selectable going forward.
+    let current_tab = {
+        let t = active_tab();
+        if config_disabled && t == Tab::Config {
+            Tab::History
+        } else {
+            t
+        }
+    };
     let config_active = current_tab == Tab::Config;
     let history_active = current_tab == Tab::History;
     let inbox_active = current_tab == Tab::Inbox;
@@ -413,13 +428,14 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     }
                 }
 
-                // Tab bar. `disabled` is per-tab — Config + Chat are always
-                // enabled (a draft opens on Chat with a greyed composer until
-                // it's named); Inbox/Asked/Integrations stay gated on `is_local`
-                // since a draft has nothing there until it's persisted.
+                // Tab bar. `disabled` is per-tab — Chat is always enabled (a
+                // draft opens on Chat with a greyed composer until it's named);
+                // Config is gated until the agent is named; Inbox/Asked/
+                // Integrations stay gated on `is_local` since a draft has
+                // nothing there until it's persisted.
                 div { class: "flex border-b border-gray-700 shrink-0 px-3",
                     for (tab , slug , label , disabled) in [
-                        (Tab::Config, "config", "CONFIG", false),
+                        (Tab::Config, "config", "CONFIG", config_disabled),
                         (Tab::History, "chat", "CHAT", false),
                         (Tab::Inbox, "inbox", "INBOX", is_local),
                         (Tab::Asked, "asked", "ASKED", is_local),
@@ -580,6 +596,13 @@ fn TypingIndicator(agent_id: String) -> Element {
     }
 }
 
+/// The Config tab is usable only once the agent has a name. A freshly-placed
+/// draft carries an empty (or whitespace-only) title until the user names it,
+/// during which Config stays disabled. Returns true when Config is clickable.
+fn config_tab_enabled(title: &str) -> bool {
+    !title.trim().is_empty()
+}
+
 /// On the Chat tab, an in-session terminated agent drops its history + composer
 /// for a restore-only body. Returns true when the Chat tab should render that
 /// restore body instead of `HistoryView` (and suppress the composer).
@@ -618,7 +641,19 @@ fn TerminatedRestoreBody(agent_id: String) -> Element {
 
 #[cfg(test)]
 mod tests {
-    use super::{drawer_shown, drawer_translate_x, show_restore_body};
+    use super::{config_tab_enabled, drawer_shown, drawer_translate_x, show_restore_body};
+
+    #[test]
+    fn config_tab_gated_until_agent_is_named() {
+        // Unnamed drafts (empty / whitespace-only title) can't use Config; any
+        // real name enables it. The tab-bar DOM wiring (disabled attr, dimmed
+        // class, fallback-to-Chat) is integration-only and not asserted here.
+        assert!(!config_tab_enabled(""));
+        assert!(!config_tab_enabled("   "));
+        assert!(!config_tab_enabled("\t\n"));
+        assert!(config_tab_enabled("Alice"));
+        assert!(config_tab_enabled("  Alice  "));
+    }
 
     #[test]
     fn open_sits_flush_closed_parks_offscreen() {
