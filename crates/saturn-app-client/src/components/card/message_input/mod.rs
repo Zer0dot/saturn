@@ -61,6 +61,9 @@ pub fn MessageInput(agent_id: String) -> Element {
     // now, don't queue" UX. Saturn-side: routes through POST /agents/{id}/priority
     // and signals the interrupt channel; non-priority sits in the inbox queue.
     let mut is_priority = use_signal(|| true);
+    // Draft-naming affordance: a `local-` draft's composer shows a click-to-name
+    // button that opens into a text entry. `false` = button, `true` = entry.
+    let mut naming = use_signal(|| false);
     let mut pending_files: Signal<Vec<PendingFile>> = use_signal(Vec::new);
     let mut next_file_id = use_signal(|| 0usize);
     let mut is_dragging = use_signal(|| false);
@@ -89,6 +92,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         manual_height.set(None);
         force_open.set(false);
         sending_answer.set(false);
+        naming.set(false);
     }
 
     // --- Event listeners (paste + drag-drop) ---
@@ -263,7 +267,7 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
-    let graph = use_context::<Signal<GraphState>>();
+    let mut graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
     let mut ask_user = use_context::<Signal<AskUserState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
@@ -347,18 +351,65 @@ pub fn MessageInput(agent_id: String) -> Element {
     };
 
     // A freshly-placed `local-` draft can reach the Chat tab but isn't a server
-    // agent yet — grey the composer with a "name me first" hint until the
-    // header name editor persists it. All hooks above still run, so the
-    // component stays valid across the draft → persisted remount.
+    // agent yet — instead of a chat box it shows an inline name step: a
+    // click-to-name button that opens a text entry. The entry writes the shared
+    // graph title on each keystroke, so the card header's name mirrors it live
+    // (and vice-versa — both read/write the same title). Committing (Enter/blur)
+    // persists the draft, which re-keys it to a UUID and re-enables the normal
+    // composer. All hooks above still run, so the component stays valid across
+    // the draft → persisted remount.
     if !composer_enabled(&agent_id) {
+        let draft_title = graph
+            .read()
+            .nodes
+            .get(&agent_id)
+            .map(|n| n.title.clone())
+            .unwrap_or_default();
+        let name_entry_id = format!("draft-name-{agent_id}");
+        let focus_agent_id = agent_id.clone();
+        let input_agent_id = agent_id.clone();
+        let commit_id_key = agent_id.clone();
+        let commit_id_blur = agent_id.clone();
         return rsx! {
             div {
                 class: "p-2 border-t border-gray-700",
-                div {
-                    class: "px-3 py-3 bg-gray-800/40 border border-gray-700 rounded text-center",
-                    p {
-                        class: "font-mono text-[10px] text-mute",
+                if draft_name_prompt(naming()) == DraftNamePrompt::Entry {
+                    input {
+                        id: "{name_entry_id}",
+                        class: "w-full bg-gray-800 text-cream text-xs p-2 rounded border border-gold/60 focus:outline-none",
+                        r#type: "text",
+                        value: "{draft_title}",
+                        placeholder: "Name this agent…",
+                        oninput: move |evt| {
+                            let value = evt.value();
+                            let mut g = graph.write();
+                            set_node_title(&mut g, &input_agent_id, &value);
+                        },
+                        onkeydown: move |evt| {
+                            match evt.key() {
+                                Key::Enter => {
+                                    evt.prevent_default();
+                                    commit_draft_name(naming, graph, ui, toasts, commit_id_key.clone());
+                                }
+                                Key::Escape => {
+                                    evt.prevent_default();
+                                    naming.set(false);
+                                }
+                                _ => {}
+                            }
+                        },
+                        onblur: move |_| {
+                            commit_draft_name(naming, graph, ui, toasts, commit_id_blur.clone());
+                        },
+                    }
+                } else {
+                    button {
+                        class: "w-full px-3 py-3 bg-gray-800/40 border border-gray-700 rounded text-center font-mono text-[10px] text-mute cursor-pointer hover:bg-gold/10 hover:border-gold/50 hover:text-cream transition-colors",
                         style: "letter-spacing: 0.08em;",
+                        onclick: move |_| {
+                            naming.set(true);
+                            focus_draft_name(format!("draft-name-{focus_agent_id}"));
+                        },
                         "Name this agent to start chatting"
                     }
                 }
@@ -748,9 +799,96 @@ pub fn MessageInput(agent_id: String) -> Element {
     }
 }
 
+/// The naming affordance the draft composer renders: the click-to-name button
+/// until the user opens it, then the text entry.
+#[derive(Debug, PartialEq, Eq)]
+enum DraftNamePrompt {
+    Button,
+    Entry,
+}
+
+fn draft_name_prompt(naming_active: bool) -> DraftNamePrompt {
+    if naming_active {
+        DraftNamePrompt::Entry
+    } else {
+        DraftNamePrompt::Button
+    }
+}
+
+/// Write a node's title into the shared graph state. The card header reads the
+/// same title, so an inline composer edit surfaces there live. No-op for an
+/// unknown id.
+fn set_node_title(state: &mut GraphState, id: &str, name: &str) {
+    if let Some(node) = state.nodes.get_mut(id) {
+        node.title = name.to_string();
+    }
+}
+
+/// Persist a draft named inline in the composer. The name is already live in the
+/// shared graph title (written on each keystroke, mirrored to the header), so
+/// this just routes through `save_agent` — create for a `local-` draft, which
+/// re-keys it to a UUID and re-enables the normal composer. A blank title is a
+/// no-op (nothing to persist yet). `naming` gates the button↔entry swap and is
+/// closed here so a blur firing right after Enter doesn't double-fire.
+fn commit_draft_name(
+    mut naming: Signal<bool>,
+    graph: Signal<GraphState>,
+    mut ui: Signal<UiState>,
+    mut toasts: Signal<ToastState>,
+    id: String,
+) {
+    if !naming() {
+        return;
+    }
+    naming.set(false);
+    let is_empty = graph
+        .read()
+        .nodes
+        .get(&id)
+        .map(|n| n.title.trim().is_empty())
+        .unwrap_or(true);
+    if is_empty {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        match crate::components::card::config::save_agent(graph, ui, id).await {
+            // Draft just created — focus the now-enabled chat composer so the
+            // user can type immediately after naming it.
+            Ok(Some(new_id)) => {
+                if let Ok(mut u) = ui.try_write() {
+                    u.focus_composer = Some(new_id);
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                toasts.write().push(ToastKind::Error, msg);
+            }
+        }
+    });
+}
+
+/// rAF-deferred focus of the draft-name entry once it mounts (render precedes
+/// paint, so the element isn't in the DOM until the next frame).
+fn focus_draft_name(input_id: String) {
+    let cb = Closure::once(move || {
+        if let Some(input) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(&input_id))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+        {
+            let _ = input.focus();
+        }
+    });
+    if let Some(win) = web_sys::window() {
+        let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+    }
+    cb.forget();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::AgentNode;
 
     #[test]
     fn composer_disabled_for_local_draft() {
@@ -760,6 +898,39 @@ mod tests {
     #[test]
     fn composer_enabled_for_persisted_agent() {
         assert!(composer_enabled("3f9a1c2e-uuid"));
+    }
+
+    #[test]
+    fn draft_prompt_is_button_until_opened() {
+        // A draft's composer shows the click-to-name button; clicking it (flips
+        // the naming signal) swaps to the text entry.
+        assert_eq!(draft_name_prompt(false), DraftNamePrompt::Button);
+        assert_eq!(draft_name_prompt(true), DraftNamePrompt::Entry);
+    }
+
+    #[test]
+    fn set_node_title_writes_shared_title() {
+        // Typing in the composer entry writes the same graph title the header
+        // reads — the live mirror.
+        let mut graph = GraphState::default();
+        graph.nodes.insert(
+            "local-1".to_string(),
+            AgentNode::new("local-1".to_string(), String::new(), None, None, None),
+        );
+        set_node_title(&mut graph, "local-1", "Scout");
+        assert_eq!(graph.nodes.get("local-1").unwrap().title, "Scout");
+    }
+
+    #[test]
+    fn set_node_title_noop_for_unknown_id() {
+        let mut graph = GraphState::default();
+        graph.nodes.insert(
+            "local-1".to_string(),
+            AgentNode::new("local-1".to_string(), "Keep".to_string(), None, None, None),
+        );
+        set_node_title(&mut graph, "local-99", "Nope");
+        assert_eq!(graph.nodes.get("local-1").unwrap().title, "Keep");
+        assert!(!graph.nodes.contains_key("local-99"));
     }
 
     fn q(cb: &str) -> PendingQuestion {
