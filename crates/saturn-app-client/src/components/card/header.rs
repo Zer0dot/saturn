@@ -1,7 +1,6 @@
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::helpers::color::workstream_color;
 use crate::helpers::errors::report_api_error;
 use crate::models::{AgentStatus, GraphState, NodePositions, ToastKind, ToastState, UiState};
 use crate::net::api;
@@ -9,9 +8,7 @@ use crate::net::api;
 #[component]
 pub fn CardHeader(
     title: String,
-    role: String,
     status: AgentStatus,
-    workstream: Option<String>,
     agent_id: String,
     compacting: bool,
     interrupted: bool,
@@ -43,12 +40,6 @@ pub fn CardHeader(
     let status_style = format!(
         "color: {status_text_col}; border-color: {status_border_col}; background-color: {status_bg_col};"
     );
-
-    let ws_display = workstream
-        .clone()
-        .unwrap_or_else(|| "none".to_string())
-        .to_uppercase();
-    let ws_color = workstream.as_ref().map(|ws| workstream_color(ws));
 
     let mut confirming_delete = use_signal(|| false);
     let mut stopping = use_signal(|| false);
@@ -188,6 +179,19 @@ pub fn CardHeader(
                         style: "letter-spacing: 0.18em; border-radius: 2px; {status_style}",
                         "{status_label}"
                     }
+                    // Visible close affordance — non-technical users can't be
+                    // expected to know the M/Esc hotkey. Mirrors the hotkey
+                    // close: just drops the agent-panel flag, no deselect.
+                    button {
+                        class: "text-lg font-bold leading-none px-2.5 py-1.5 border border-gray-700 text-mute hover:text-cream transition-colors",
+                        style: "border-radius: 2px;",
+                        title: "Close (Esc)",
+                        "aria-label": "Close agent panel",
+                        onclick: move |_| {
+                            ui.write().agent_panel_open = false;
+                        },
+                        "×"
+                    }
                     // Interrupted / compacting badges — Saturn pills, always
                     // rendered with display:none toggling (Dioxus 0.7 VDOM
                     // workaround per existing comments).
@@ -208,30 +212,9 @@ pub fn CardHeader(
                 }
             }
 
-            // Row 2 — optional role line (mute mono caps).
-            if !role.is_empty() {
-                p {
-                    class: "font-mono text-[10px] text-mute mb-1.5",
-                    style: "letter-spacing: 0.12em;",
-                    "ROLE · "
-                    span { class: "text-cream/80", "{role.to_uppercase()}" }
-                }
-            }
-
-            // Row 3 — workstream tag + ask/delete actions.
+            // Row 2 — ask/delete actions.
             div {
-                class: "flex items-center justify-between gap-2",
-                div {
-                    class: "font-mono text-[10px] text-mute min-w-0",
-                    style: "letter-spacing: 0.12em;",
-                    "WS · "
-                    if let Some(ref color) = ws_color {
-                        span { style: "color: {color};", "{ws_display}" }
-                    } else {
-                        span { class: "text-mute/70", "{ws_display}" }
-                    }
-                }
-
+                class: "flex items-center justify-end gap-2",
                 div {
                     class: "flex items-center gap-1.5 shrink-0",
                     // Ephemeral forks are answer-only — POST /agents/{id}/ask

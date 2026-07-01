@@ -393,9 +393,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 // Header
                 CardHeader {
                     title: node.title.clone(),
-                    role: node.role.clone().unwrap_or_default(),
                     status: status.clone(),
-                    workstream: node.workstream.clone(),
                     agent_id: agent_id.clone(),
                     compacting: node.compacting,
                     interrupted: node.interrupted,
