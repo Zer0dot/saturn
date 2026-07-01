@@ -13,7 +13,9 @@
 use dioxus::prelude::*;
 
 use super::nodes_panel::{slide_left_px, PANEL_INSET_PX, PANEL_WIDTH_PX};
-use crate::models::{ProviderKeysState, ToastKind, ToastState, UiState};
+use crate::models::{
+    resolve_create_agent, CreateAgentOutcome, ProviderKeysState, ToastKind, ToastState, UiState,
+};
 
 const BTN_SIZE_PX: i32 = 32;
 // Gap between the open panel and the button. Equal to the top-left inset so
@@ -70,42 +72,38 @@ pub fn CreateButton() -> Element {
             aria_label: "{label}",
             onclick: move |_| {
                 let pk = provider_keys.read();
-                // Gate spawn on BYOK — if no keys are configured the agent
-                // would error on first dispatch. Funnel users into the
-                // settings modal instead so they BYOK first. The `loaded`
-                // flag is set to true on every bootstrap outcome (success
-                // OR error), so `!loaded` only blocks the gate during the
-                // in-flight initial fetch window — after that we fail
-                // closed on missing keys.
+                // The `loaded` flag is set on every bootstrap outcome (success
+                // OR error), so `!loaded` only opens the gate during the
+                // in-flight initial fetch; after that we fail closed.
                 let has_keys = !pk.loaded || pk.summary.any_set();
                 drop(pk);
-                if !has_keys {
-                    let modal_already_open = ui.read().settings_modal_open;
-                    let mut ui_w = ui.write();
-                    // Cancel an armed placement — the user can't actually
-                    // place anything until they BYOK, and leaving
-                    // `creating_node = Some` set means the canvas stays in
-                    // ghost-preview mode behind the modal.
-                    ui_w.creating_node = None;
-                    ui_w.settings_modal_open = true;
-                    drop(ui_w);
-                    if !modal_already_open {
-                        toasts.write().push(
-                            ToastKind::Info,
-                            "Add an LLM API key to spawn agents".to_string(),
-                        );
+                let ui_r = ui.read();
+                let modal_already_open = ui_r.settings_modal_open;
+                let placing = ui_r.creating_node.is_some();
+                drop(ui_r);
+                match resolve_create_agent(has_keys, modal_already_open, placing) {
+                    CreateAgentOutcome::OpenByokGate { toast } => {
+                        let mut ui_w = ui.write();
+                        // Cancel any armed placement — the user can't place
+                        // anything until they BYOK, and a lingering
+                        // `creating_node = Some` keeps the canvas in
+                        // ghost-preview mode behind the modal.
+                        ui_w.creating_node = None;
+                        ui_w.settings_modal_open = true;
+                        drop(ui_w);
+                        if toast {
+                            toasts.write().push(
+                                ToastKind::Info,
+                                "Add an LLM API key to spawn agents".to_string(),
+                            );
+                        }
                     }
-                    return;
-                }
-                let mut ui_w = ui.write();
-                if ui_w.creating_node.is_some() {
-                    ui_w.creating_node = None;
-                } else {
-                    // Arming a fresh placement cancels any armed restore — the
-                    // two share the canvas's next-click and are mutually
-                    // exclusive.
-                    ui_w.restoring_agent = None;
-                    ui_w.creating_node = Some("agent");
+                    CreateAgentOutcome::CancelPlacement => ui.write().creating_node = None,
+                    CreateAgentOutcome::ArmPlacement => {
+                        let mut ui_w = ui.write();
+                        ui_w.restoring_agent = None;
+                        ui_w.creating_node = Some("agent");
+                    }
                 }
             },
             // Inline plus glyph — keeps a single tight visual unit, no SVG icon weight.

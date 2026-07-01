@@ -13,16 +13,18 @@ pub enum Action {
     ToggleAgentPanel,
     FitToViewport,
     ToggleAgentLauncher,
+    CreateAgent,
     EscapeOrSettings,
 }
 
 impl Action {
-    pub const ALL: [Action; 6] = [
+    pub const ALL: [Action; 7] = [
         Action::ToggleDevPanel,
         Action::ToggleNodesSidebar,
         Action::ToggleAgentPanel,
         Action::FitToViewport,
         Action::ToggleAgentLauncher,
+        Action::CreateAgent,
         Action::EscapeOrSettings,
     ];
 
@@ -33,6 +35,7 @@ impl Action {
             Action::ToggleAgentPanel => "Toggle agent panel",
             Action::FitToViewport => "Fit to viewport",
             Action::ToggleAgentLauncher => "Open agent launcher",
+            Action::CreateAgent => "Create agent",
             Action::EscapeOrSettings => "Open settings / dismiss",
         }
     }
@@ -120,6 +123,10 @@ impl Keymap {
         bindings.insert(
             Action::ToggleAgentLauncher,
             KeyBinding::new("e", true, false, false),
+        );
+        bindings.insert(
+            Action::CreateAgent,
+            KeyBinding::new("c", false, false, false),
         );
         bindings.insert(
             Action::EscapeOrSettings,
@@ -280,9 +287,31 @@ mod tests {
             KeyBinding::new("e", true, false, false)
         );
         assert_eq!(
+            km.binding(Action::CreateAgent),
+            KeyBinding::new("c", false, false, false)
+        );
+        assert_eq!(
             km.binding(Action::EscapeOrSettings),
             KeyBinding::new("Escape", false, false, false)
         );
+    }
+
+    #[test]
+    fn create_agent_default_chord_is_plain_c() {
+        let km = Keymap::defaults();
+        let kb = km.binding(Action::CreateAgent);
+        assert_eq!(kb, KeyBinding::new("c", false, false, false));
+        assert!(!kb.ctrl && !kb.shift && !kb.alt);
+        // A bare 'c' keypress resolves back to CreateAgent.
+        assert_eq!(
+            km.lookup(&KeyBinding::new("c", false, false, false)),
+            Some(Action::CreateAgent)
+        );
+    }
+
+    #[test]
+    fn all_includes_create_agent_for_settings_render() {
+        assert!(Action::ALL.contains(&Action::CreateAgent));
     }
 
     #[test]

@@ -356,9 +356,19 @@ pub fn NodeCircle(
                     ui_w.mouse_down_x = coords.x;
                     ui_w.mouse_down_y = coords.y;
                     drop(ui_w);
-                    let mut p = pointer.write();
-                    p.last_mouse_x = coords.x;
-                    p.last_mouse_y = coords.y;
+                    // Seed the ghost pointer in canvas-element frame (the event
+                    // target here is the node, not the canvas, so derive it from
+                    // the client point) — keeps it consistent with the canvas
+                    // drag handler so a placement armed right after a drag paints
+                    // at the cursor.
+                    let client = evt.client_coordinates();
+                    if let Some((ex, ey)) =
+                        crate::helpers::dom::client_to_canvas(client.x, client.y)
+                    {
+                        let mut p = pointer.write();
+                        p.last_mouse_x = ex;
+                        p.last_mouse_y = ey;
+                    }
                 },
                 title { "{tooltip}" }
             }

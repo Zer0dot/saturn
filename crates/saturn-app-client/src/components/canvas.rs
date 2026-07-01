@@ -48,7 +48,11 @@ pub fn Canvas() -> Element {
                     let close_questions = ui_read.questions_panel_open;
                     let close_files = ui_read.files_panel_open;
                     drop(ui_read);
+                    // Page coords seed the click-vs-drag threshold (compared
+                    // against page coords in the node click handler); the ghost
+                    // pointer tracks canvas-element coords.
                     let coords = evt.page_coordinates();
+                    let el = evt.element_coordinates();
                     let mut ui_w = ui.write();
                     ui_w.panning = true;
                     ui_w.mouse_down_x = coords.x;
@@ -57,16 +61,20 @@ pub fn Canvas() -> Element {
                     if close_files { ui_w.files_panel_open = false; }
                     drop(ui_w);
                     let mut p = pointer.write();
-                    p.last_mouse_x = coords.x;
-                    p.last_mouse_y = coords.y;
+                    p.last_mouse_x = el.x;
+                    p.last_mouse_y = el.y;
                 }
             },
 
-            // Mousemove: handle pan, node drag, or creation preview
+            // Mousemove: handle pan, node drag, or creation preview.
+            // Coordinates are canvas-element-relative (the SVG is the event
+            // target and doesn't move under pan/zoom), so gesture deltas stay
+            // correct and `last_mouse_*` always lands in the frame the placement
+            // ghost reads — no page/element frame mismatch after a pan or drag.
             onmousemove: move |evt| {
-                let coords = evt.page_coordinates();
-                let mx = coords.x;
-                let my = coords.y;
+                let el = evt.element_coordinates();
+                let mx = el.x;
+                let my = el.y;
 
                 let ui_read = ui.read();
                 let panning = ui_read.panning;
@@ -82,12 +90,10 @@ pub fn Canvas() -> Element {
                 };
 
                 if creating {
-                    // Track cursor for ghost preview (element-relative coords
-                    // so screen_to_world works correctly with the camera transform)
-                    let el = evt.element_coordinates();
+                    // Track cursor for the ghost preview.
                     let mut p = pointer.write();
-                    p.last_mouse_x = el.x;
-                    p.last_mouse_y = el.y;
+                    p.last_mouse_x = mx;
+                    p.last_mouse_y = my;
                 } else if panning {
                     let dx = mx - last_x;
                     let dy = my - last_y;
@@ -167,9 +173,8 @@ pub fn Canvas() -> Element {
                 if !panning && !creating {
                     let now = js_sys::Date::now();
                     if now - last_cursor_send() >= 33.0 {
-                        let el = evt.element_coordinates();
                         let cam = ui.read().camera.clone();
-                        let (wx, wy) = cam.screen_to_world(el.x, el.y);
+                        let (wx, wy) = cam.screen_to_world(mx, my);
                         ws::send_message(
                             &ws_socket,
                             &ws::ClientMessage::Cursor { x: wx, y: wy },

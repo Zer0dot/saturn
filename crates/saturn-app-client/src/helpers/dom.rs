@@ -22,6 +22,22 @@ impl Drop for ListenerHandle {
     }
 }
 
+/// Canvas-element-relative position of a client-space pointer point — the frame
+/// the placement ghost reads, so pointer writes from any gesture compose with
+/// `Camera::screen_to_world`. `None` when the canvas isn't mounted.
+pub fn client_to_canvas(client_x: f64, client_y: f64) -> Option<(f64, f64)> {
+    let rect = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("canvas"))
+        .map(|el| el.get_bounding_client_rect())?;
+    Some(canvas_relative(client_x, client_y, rect.left(), rect.top()))
+}
+
+/// Pure client→canvas offset: subtract the canvas's client-space top-left.
+pub fn canvas_relative(client_x: f64, client_y: f64, rect_left: f64, rect_top: f64) -> (f64, f64) {
+    (client_x - rect_left, client_y - rect_top)
+}
+
 /// Register a bubble-phase event listener, returning a handle that removes it on drop.
 pub fn add_listener(
     target: &web_sys::EventTarget,
@@ -51,5 +67,23 @@ pub fn add_listener_with_capture(
         event_name,
         js_fn,
         capture,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canvas_relative_subtracts_rect_origin() {
+        // A client point lands at the same canvas-relative coords the ghost
+        // reads — the toolbar inset (rect.top) is removed, so a placement armed
+        // right after a pan/drag paints at the cursor, not offset by the inset.
+        assert_eq!(canvas_relative(120.0, 80.0, 0.0, 48.0), (120.0, 32.0));
+    }
+
+    #[test]
+    fn canvas_relative_zero_rect_is_identity() {
+        assert_eq!(canvas_relative(300.0, 250.0, 0.0, 0.0), (300.0, 250.0));
     }
 }

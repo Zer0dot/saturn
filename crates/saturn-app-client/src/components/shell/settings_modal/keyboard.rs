@@ -5,13 +5,17 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener_with_capture, ListenerHandle};
-use crate::models::{Action, KeyBinding, Keymap};
+use crate::models::{Action, KeyBinding, Keymap, UiState};
 
 /// Rebind UI for the window-level keyboard shortcuts. Clicking a row captures
 /// the next key chord; Esc cancels capture without rebinding.
 #[component]
 pub fn KeyboardSection() -> Element {
     let mut keymap = use_context::<Signal<Keymap>>();
+    let mut ui = use_context::<Signal<UiState>>();
+    let show_hotkey_hints = ui.read().show_hotkey_hints;
+    let show_xyzoom = ui.read().show_xyzoom;
+    let show_minimap = ui.read().show_minimap;
     let mut capturing = use_signal(|| None::<Action>);
     let mut conflict = use_signal(|| None::<String>);
 
@@ -96,6 +100,39 @@ pub fn KeyboardSection() -> Element {
             p {
                 class: "text-xs text-gray-500",
                 "Click a shortcut to rebind. Press the new key; Esc cancels."
+            }
+            label {
+                class: "flex items-center justify-between gap-3 cursor-pointer select-none",
+                span { class: "text-xs text-cream", "Show hotkey hints" }
+                input {
+                    r#type: "checkbox",
+                    checked: show_hotkey_hints,
+                    onchange: move |evt| {
+                        ui.write().show_hotkey_hints = evt.value() == "true";
+                    },
+                }
+            }
+            label {
+                class: "flex items-center justify-between gap-3 cursor-pointer select-none",
+                span { class: "text-xs text-cream", "Show coordinates & zoom" }
+                input {
+                    r#type: "checkbox",
+                    checked: show_xyzoom,
+                    onchange: move |evt| {
+                        ui.write().show_xyzoom = evt.value() == "true";
+                    },
+                }
+            }
+            label {
+                class: "flex items-center justify-between gap-3 cursor-pointer select-none",
+                span { class: "text-xs text-cream", "Show minimap" }
+                input {
+                    r#type: "checkbox",
+                    checked: show_minimap,
+                    onchange: move |evt| {
+                        ui.write().show_minimap = evt.value() == "true";
+                    },
+                }
             }
             for action in Action::ALL {
                 div {

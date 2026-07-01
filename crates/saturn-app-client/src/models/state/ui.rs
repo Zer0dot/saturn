@@ -129,6 +129,19 @@ pub struct UiState {
     /// finalized history entry arrives.
     pub typewriter_drain_multiplier: f64,
 
+    /// When true, the toolbar renders the keyboard-shortcut hint chips
+    /// (D/N/M/F-style). Off by default so the top bar stays uncluttered;
+    /// users opt in from the Settings modal. Persisted.
+    pub show_hotkey_hints: bool,
+
+    /// When true, the bottom-left coordinate/zoom readout overlay renders. Off
+    /// by default to keep the canvas clean; users opt in from Settings. Persisted.
+    pub show_xyzoom: bool,
+
+    /// When true, the bottom-right minimap overlay renders. Off by default to
+    /// keep the canvas clean; users opt in from Settings. Persisted.
+    pub show_minimap: bool,
+
     /// Toolbar gear icon + the spawn-gate (CreateButton with no provider keys
     /// set) both flip this. Lifted out of Toolbar's local `use_signal` so
     /// CreateButton can open the modal without a separate provider-router.
@@ -187,6 +200,9 @@ impl Default for UiState {
             typewriter_enabled: true,
             typewriter_rate_cps: 90.0,
             typewriter_drain_multiplier: 3.0,
+            show_hotkey_hints: false,
+            show_xyzoom: false,
+            show_minimap: false,
             settings_modal_open: false,
             confirm_stop_all: false,
             confirm_clear_all: false,
@@ -224,9 +240,96 @@ pub fn resolve_agent_panel_toggle(panel_open: bool, has_agent: bool) -> AgentPan
     }
 }
 
+/// Outcome of a request to create/place an agent (the CREATE button onclick and
+/// the keyboard shortcut share this).
+#[derive(Debug, PartialEq, Eq)]
+pub enum CreateAgentOutcome {
+    /// No LLM key configured: cancel any armed placement and open the settings
+    /// modal. `toast` is true unless the modal was already open (avoid stacking
+    /// the same nudge on a re-press).
+    OpenByokGate { toast: bool },
+    /// Keys present and placement already armed: cancel it.
+    CancelPlacement,
+    /// Keys present, nothing armed: arm a fresh placement (also clears any armed
+    /// restore — they share the canvas's next click and are mutually exclusive).
+    ArmPlacement,
+}
+
+/// Spawning an agent with no LLM key would error on first dispatch, so gate on
+/// BYOK and funnel into settings instead. With keys present this toggles
+/// placement mode.
+pub fn resolve_create_agent(
+    has_keys: bool,
+    modal_already_open: bool,
+    placing: bool,
+) -> CreateAgentOutcome {
+    if !has_keys {
+        return CreateAgentOutcome::OpenByokGate {
+            toast: !modal_already_open,
+        };
+    }
+    if placing {
+        CreateAgentOutcome::CancelPlacement
+    } else {
+        CreateAgentOutcome::ArmPlacement
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_agent_byok_gate_toasts_when_modal_closed() {
+        assert_eq!(
+            resolve_create_agent(false, false, false),
+            CreateAgentOutcome::OpenByokGate { toast: true }
+        );
+        // Armed placement is irrelevant once the gate fires — it gets cancelled.
+        assert_eq!(
+            resolve_create_agent(false, false, true),
+            CreateAgentOutcome::OpenByokGate { toast: true }
+        );
+    }
+
+    #[test]
+    fn create_agent_byok_gate_suppresses_toast_when_modal_open() {
+        assert_eq!(
+            resolve_create_agent(false, true, false),
+            CreateAgentOutcome::OpenByokGate { toast: false }
+        );
+    }
+
+    #[test]
+    fn create_agent_with_keys_arms_when_idle() {
+        assert_eq!(
+            resolve_create_agent(true, false, false),
+            CreateAgentOutcome::ArmPlacement
+        );
+    }
+
+    #[test]
+    fn create_agent_with_keys_cancels_when_already_placing() {
+        assert_eq!(
+            resolve_create_agent(true, false, true),
+            CreateAgentOutcome::CancelPlacement
+        );
+    }
+
+    #[test]
+    fn default_hides_hotkey_hints() {
+        // Off by default so the toolbar's hint chips are hidden until the user
+        // opts in from Settings.
+        assert!(!UiState::default().show_hotkey_hints);
+    }
+
+    #[test]
+    fn default_hides_xyzoom_and_minimap() {
+        // Both canvas readouts start hidden; users opt in from Settings.
+        let ui = UiState::default();
+        assert!(!ui.show_xyzoom);
+        assert!(!ui.show_minimap);
+    }
 
     #[test]
     fn agent_panel_toggle_blocks_open_without_agent() {

@@ -8,6 +8,10 @@ use crate::models::UiState;
 #[component]
 pub fn CameraHud() -> Element {
     let ui = use_context::<Signal<UiState>>();
+    // Hidden unless the user opts in from Settings.
+    if !ui.read().show_xyzoom {
+        return rsx! {};
+    }
     let cam = ui.read().camera.clone();
 
     // World-space coordinates of the viewport center. The naive `-cam.x` /

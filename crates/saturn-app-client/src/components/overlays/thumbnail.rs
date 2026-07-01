@@ -23,6 +23,12 @@ pub fn Thumbnail() -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let positions = use_context::<Signal<NodePositions>>();
 
+    // Hidden unless the user opts in from Settings. Guard sits after the
+    // context hooks so the hook order stays stable across the toggle.
+    if !ui.read().show_minimap {
+        return rsx! {};
+    }
+
     let cam = ui.read().camera.clone();
 
     // Snapshot every persistent agent's (id, x, y, status).

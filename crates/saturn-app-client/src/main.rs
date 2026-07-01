@@ -20,7 +20,10 @@ use components::login_screen::LoginScreen;
 use components::overlays::OverlayLayer;
 use components::shell::{DevPanel, Toasts, Toolbar};
 use components::sim_loop::SimLoop;
-use models::{resolve_agent_panel_toggle, resolve_escape, AgentPanelToggle};
+use models::{
+    resolve_agent_panel_toggle, resolve_create_agent, resolve_escape, AgentPanelToggle,
+    CreateAgentOutcome,
+};
 use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
     ConnectionState, CurrentUserState, DispatcherState, Edge, EdgeKey, EscapeOutcome, FilesState,
@@ -47,7 +50,7 @@ fn main() {
 fn App() -> Element {
     let mut graph = use_context_provider(|| Signal::new(GraphState::default()));
     let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
-    let _pointer = use_context_provider(|| Signal::new(PointerState::default()));
+    let pointer = use_context_provider(|| Signal::new(PointerState::default()));
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
     // Split out of `UiState` so 60Hz resize-drag writes don't re-render every
     // UI subscriber (mirrors `NodePositions`/`PointerState`).
@@ -113,6 +116,15 @@ fn App() -> Element {
             if let Some(v) = stored.typewriter_drain_multiplier {
                 ui_w.typewriter_drain_multiplier = v.clamp(1.0, 10.0);
             }
+            if let Some(v) = stored.show_hotkey_hints {
+                ui_w.show_hotkey_hints = v;
+            }
+            if let Some(v) = stored.show_xyzoom {
+                ui_w.show_xyzoom = v;
+            }
+            if let Some(v) = stored.show_minimap {
+                ui_w.show_minimap = v;
+            }
         } else if let Some(stored) = legacy {
             let mut ui_w = ui.write();
             if let Some(scale) = stored.font_scale {
@@ -151,6 +163,9 @@ fn App() -> Element {
             typewriter_enabled: Some(ui_r.typewriter_enabled),
             typewriter_rate_cps: Some(ui_r.typewriter_rate_cps),
             typewriter_drain_multiplier: Some(ui_r.typewriter_drain_multiplier),
+            show_hotkey_hints: Some(ui_r.show_hotkey_hints),
+            show_xyzoom: Some(ui_r.show_xyzoom),
+            show_minimap: Some(ui_r.show_minimap),
         };
         drop(ui_r);
         helpers::storage::set_json(UI_SETTINGS_KEY, &settings);
@@ -234,6 +249,43 @@ fn App() -> Element {
                     let current = ui.read().agent_launcher_open;
                     ui.write().agent_launcher_open = !current;
                 }
+                Action::CreateAgent => {
+                    // Mirror the create button's onclick via the shared decision
+                    // fn. The `loaded` flag is set on every bootstrap outcome
+                    // (success OR error), so `!loaded` only opens the gate during
+                    // the in-flight initial fetch; after that we fail closed.
+                    let pk = provider_keys.read();
+                    let has_keys = !pk.loaded || pk.summary.any_set();
+                    drop(pk);
+                    let ui_r = ui.read();
+                    let modal_already_open = ui_r.settings_modal_open;
+                    let placing = ui_r.creating_node.is_some();
+                    drop(ui_r);
+                    match resolve_create_agent(has_keys, modal_already_open, placing) {
+                        CreateAgentOutcome::OpenByokGate { toast } => {
+                            let mut ui_w = ui.write();
+                            // Cancel any armed placement — the user can't place
+                            // anything until they BYOK, and a lingering
+                            // `creating_node = Some` keeps the canvas in
+                            // ghost-preview mode behind the modal.
+                            ui_w.creating_node = None;
+                            ui_w.settings_modal_open = true;
+                            drop(ui_w);
+                            if toast {
+                                toasts.write().push(
+                                    ToastKind::Info,
+                                    "Add an LLM API key to spawn agents".to_string(),
+                                );
+                            }
+                        }
+                        CreateAgentOutcome::CancelPlacement => ui.write().creating_node = None,
+                        CreateAgentOutcome::ArmPlacement => {
+                            let mut ui_w = ui.write();
+                            ui_w.restoring_agent = None;
+                            ui_w.creating_node = Some("agent");
+                        }
+                    }
+                }
                 Action::EscapeOrSettings => {
                     // Build the overlay snapshot from a single ui read plus the
                     // two sibling context signals, drop all guards, then write.
@@ -269,6 +321,44 @@ fn App() -> Element {
                         EscapeOutcome::OpenSettings => ui.write().settings_modal_open = true,
                     }
                 }
+            }
+        });
+        // Leak the handle — listener lives for app lifetime
+        std::mem::forget(handle);
+    });
+
+    // Global pointer tracking. The placement ghost (graph layer) paints at
+    // `PointerState.last_mouse_*` the instant placement is armed (C hotkey,
+    // Create button, restore). The canvas only refreshes that position on its
+    // own mouse events, so without a window-level tracker the ghost would paint
+    // at a stale position until the first move over the canvas. Stored
+    // canvas-element-relative (clientX/Y minus the canvas rect) so it composes
+    // with `Camera::screen_to_world`. Skipped while panning or dragging a node,
+    // where the canvas's own handlers keep `last_mouse_*` current in the same
+    // canvas-element frame.
+    use_hook(|| {
+        let window = web_sys::window().unwrap();
+        let target: &web_sys::EventTarget = window.unchecked_ref();
+        let mut pointer = pointer;
+        let handle = helpers::dom::add_listener(target, "mousemove", move |evt| {
+            let skip = ui
+                .try_read()
+                .map(|u| u.panning || u.dragging_node.is_some())
+                .unwrap_or(true);
+            if skip {
+                return;
+            }
+            let Ok(me) = evt.dyn_into::<web_sys::MouseEvent>() else {
+                return;
+            };
+            let Some((x, y)) =
+                helpers::dom::client_to_canvas(me.client_x() as f64, me.client_y() as f64)
+            else {
+                return;
+            };
+            if let Ok(mut p) = pointer.try_write() {
+                p.last_mouse_x = x;
+                p.last_mouse_y = y;
             }
         });
         // Leak the handle — listener lives for app lifetime

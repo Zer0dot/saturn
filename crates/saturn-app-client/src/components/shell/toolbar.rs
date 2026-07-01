@@ -46,11 +46,7 @@ pub fn Toolbar() -> Element {
     // risk a transient .write() racing with the other reads. Live/executing
     // counts (non-terminated) gate + label the Stop-all / Clear-all modals,
     // whose trigger buttons now live in the Settings modal's Canvas Controls.
-    let (agent_count, live_count, executing_count) = {
-        let g = graph.read();
-        let (live, executing) = g.live_executing_counts();
-        (g.agent_count(), live, executing)
-    };
+    let (live_count, executing_count) = graph.read().live_executing_counts();
     let display_name = current_user
         .read()
         .user
@@ -60,7 +56,7 @@ pub fn Toolbar() -> Element {
     // Hint chips + the nodes-panel tooltip mirror the user's current bindings,
     // so rebinding a shortcut in Settings updates the top bar.
     let keymap = use_context::<Signal<Keymap>>();
-    let (nodes_hint, chat_hint, dev_hint, fit_hint, search_hint) = {
+    let (nodes_hint, chat_hint, dev_hint, fit_hint, search_hint, create_hint) = {
         let km = keymap.read();
         (
             km.binding(Action::ToggleNodesSidebar).display(),
@@ -68,8 +64,12 @@ pub fn Toolbar() -> Element {
             km.binding(Action::ToggleDevPanel).display(),
             km.binding(Action::FitToViewport).display(),
             km.binding(Action::ToggleAgentLauncher).display(),
+            km.binding(Action::CreateAgent).display(),
         )
     };
+
+    // Gate the hotkey-hint chip group; opt-in via Settings, off by default.
+    let show_hotkey_hints = ui.read().show_hotkey_hints;
 
     rsx! {
         div {
@@ -79,23 +79,6 @@ pub fn Toolbar() -> Element {
             style: "height: 44px;",
             div {
                 class: "flex items-center gap-5 whitespace-nowrap min-w-0 overflow-hidden",
-                // Sidebar toggle
-                button {
-                    class: "text-mute hover:text-cream p-1 rounded transition-colors",
-                    title: "Toggle nodes panel ({nodes_hint})",
-                    onclick: move |_| {
-                        let current = ui.read().sidebar_open;
-                        ui.write().sidebar_open = !current;
-                    },
-                    svg {
-                        class: "w-4 h-4",
-                        view_box: "0 0 20 20",
-                        fill: "currentColor",
-                        path {
-                            d: "M3 5a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM3 10a1 1 0 011-1h6a1 1 0 110 2H4a1 1 0 01-1-1zM3 15a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1z",
-                        }
-                    }
-                }
                 // Brand: planet glyph + Saturn wordmark.
                 div {
                     class: "flex items-center gap-2",
@@ -106,8 +89,6 @@ pub fn Toolbar() -> Element {
                         "Saturn"
                     }
                 }
-                span { class: "w-px h-3.5 bg-gray-700" }
-                Counter { label: "AGENTS", value: agent_count as i64 }
                 if let Some(name) = display_name {
                     span { class: "w-px h-3.5 bg-gray-700" }
                     span {
@@ -119,12 +100,15 @@ pub fn Toolbar() -> Element {
             }
             div {
                 class: "flex items-center gap-2.5 whitespace-nowrap shrink-0",
-                KbdHint { combo: nodes_hint.clone(), label: "agents" }
-                KbdHint { combo: chat_hint, label: "chat" }
-                KbdHint { combo: dev_hint, label: "dev" }
-                KbdHint { combo: fit_hint, label: "fit" }
-                KbdHint { combo: search_hint, label: "search" }
-                span { class: "w-px h-3.5 bg-gray-700 mx-1" }
+                if show_hotkey_hints {
+                    KbdHint { combo: nodes_hint.clone(), label: "agents" }
+                    KbdHint { combo: chat_hint, label: "chat" }
+                    KbdHint { combo: dev_hint, label: "dev" }
+                    KbdHint { combo: fit_hint, label: "fit" }
+                    KbdHint { combo: search_hint, label: "search" }
+                    KbdHint { combo: create_hint, label: "create" }
+                    span { class: "w-px h-3.5 bg-gray-700 mx-1" }
+                }
                 // Files panel toggle. Also closes the questions popover so
                 // clicking files-when-questions-is-open swaps in one click
                 // instead of requiring two (close, then open).
@@ -520,19 +504,6 @@ fn PausedBanner() -> Element {
                     "Resume"
                 }
             }
-        }
-    }
-}
-
-/// Mono-caps `LABEL · value` counter used in the topbar.
-#[component]
-fn Counter(label: &'static str, value: i64) -> Element {
-    rsx! {
-        span {
-            class: "flex items-center gap-1.5 font-mono text-[14px] font-bold",
-            style: "letter-spacing: 0.18em;",
-            span { class: "text-mute", "{label}" }
-            span { class: "text-cream", "{value}" }
         }
     }
 }

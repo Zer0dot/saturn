@@ -87,9 +87,20 @@ pub fn GraphLayer() -> Element {
         .user
         .as_ref()
         .map(|u| user_color(&u.id).to_string());
-    let (ghost_screen_x, ghost_screen_y) = {
-        let p = pointer.read();
-        (p.last_mouse_x, p.last_mouse_y)
+    // Resolve the placement ghost's world position only while a placement is
+    // armed. Reading `pointer` solely under `placing` keeps the graph layer from
+    // subscribing to the 60Hz global pointer tracker when nothing is being
+    // placed — otherwise every idle mouse move would re-render the whole graph.
+    let (ghost_gx, ghost_gy) = if placing {
+        let (lx, ly) = {
+            let p = pointer.read();
+            (p.last_mouse_x, p.last_mouse_y)
+        };
+        let (vw, vh) = viewport_size();
+        let (ax, ay) = ghost_screen_anchor(lx, ly, vw, vh);
+        camera.screen_to_world(ax, ay)
+    } else {
+        (0.0, 0.0)
     };
 
     let (fade_duration, min_opacity) = {
@@ -174,13 +185,8 @@ pub fn GraphLayer() -> Element {
         // Ghost preview when dragging a new agent from the sidebar.
         // Always rendered, hidden via opacity — Dioxus 0.7 VDOM workaround.
         {
-            let ghost_visible = placing;
-            let ghost_opacity = if ghost_visible { "0.6" } else { "0" };
-            let (gx, gy) = if ghost_visible {
-                camera.screen_to_world(ghost_screen_x, ghost_screen_y)
-            } else {
-                (0.0, 0.0)
-            };
+            let ghost_opacity = if placing { "0.6" } else { "0" };
+            let (gx, gy) = (ghost_gx, ghost_gy);
             // Ghost: a slightly larger amber dashed ring telegraphs placement
             // before commit. Sized bigger than NODE_RADIUS so it reads as an
             // affordance, not a real node about to render in place.
@@ -220,5 +226,73 @@ pub fn GraphLayer() -> Element {
                 }
             }
         }
+    }
+}
+
+/// Screen-space anchor for the placement ghost: the live pointer position,
+/// falling back to the viewport center when the pointer has never moved (its
+/// origin `(0, 0)`). Arming placement before the first mouse move then centers
+/// the ghost rather than pinning it to the canvas's top-left corner.
+fn ghost_screen_anchor(last_x: f64, last_y: f64, viewport_w: f64, viewport_h: f64) -> (f64, f64) {
+    if last_x == 0.0 && last_y == 0.0 {
+        (viewport_w / 2.0, viewport_h / 2.0)
+    } else {
+        (last_x, last_y)
+    }
+}
+
+/// Inner viewport size, used only as the never-moved fallback for the ghost.
+fn viewport_size() -> (f64, f64) {
+    web_sys::window()
+        .map(|w| {
+            let vw = w
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1000.0);
+            let vh = w
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(700.0);
+            (vw, vh)
+        })
+        .unwrap_or((1000.0, 700.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Camera;
+
+    #[test]
+    fn ghost_anchor_uses_live_pointer_position() {
+        // A real pointer position passes through untouched — no stale or hidden
+        // state between the tracked cursor and the ghost.
+        assert_eq!(
+            ghost_screen_anchor(120.0, 80.0, 1000.0, 700.0),
+            (120.0, 80.0)
+        );
+    }
+
+    #[test]
+    fn ghost_anchor_falls_back_to_viewport_center_before_first_move() {
+        // Origin (0,0) means the pointer tracker has never fired; center the
+        // ghost instead of pinning it to the canvas corner.
+        assert_eq!(ghost_screen_anchor(0.0, 0.0, 1000.0, 700.0), (500.0, 350.0));
+    }
+
+    #[test]
+    fn ghost_world_position_derives_from_anchor_through_camera() {
+        // Arming with a known pointer position places the ghost at exactly that
+        // point transformed into world space — the property the global tracker
+        // guarantees on arm (no first-move wait).
+        let camera = Camera {
+            x: 100.0,
+            y: 50.0,
+            zoom: 2.0,
+        };
+        let (ax, ay) = ghost_screen_anchor(300.0, 250.0, 1000.0, 700.0);
+        assert_eq!(camera.screen_to_world(ax, ay), (100.0, 100.0));
     }
 }
