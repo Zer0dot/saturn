@@ -73,10 +73,10 @@ pub fn Toolbar() -> Element {
 
     rsx! {
         div {
-            // 38px topbar per Saturn brief, blurred glass over a dark gradient.
-            // `relative` so the corner brackets anchor here.
+            // Blurred-glass topbar over a dark gradient; `relative` so the
+            // corner brackets anchor here. Contents stay vertically centered.
             class: "relative flex items-center justify-between px-4 bg-gray-800/85 backdrop-blur border-b border-gray-700 text-[14px] text-cream font-bold select-none z-[9999]",
-            style: "height: 44px;",
+            style: "height: 40px;",
             div {
                 class: "flex items-center gap-5 whitespace-nowrap min-w-0 overflow-hidden",
                 // Brand: planet glyph + Saturn wordmark.

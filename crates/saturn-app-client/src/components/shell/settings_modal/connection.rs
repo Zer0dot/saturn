@@ -29,7 +29,6 @@ pub fn ConnectionSection() -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
     let agent_count = graph.read().agent_count();
-    let panel_open = ui.read().sidebar_open;
 
     let keymap = use_context::<Signal<Keymap>>();
     let nodes_hint = keymap.read().binding(Action::ToggleNodesSidebar).display();
@@ -52,14 +51,6 @@ pub fn ConnectionSection() -> Element {
                     class: "flex items-center gap-2",
                     span { class: "text-mute", "AGENTS" }
                     span { class: "text-cream", "{agent_count}" }
-                }
-                div {
-                    class: "flex items-center gap-2",
-                    span { class: "text-mute opacity-60", if panel_open { "hide" } else { "show" } }
-                    kbd {
-                        class: "font-mono text-[10px] text-cream bg-gray-700/40 border border-gray-700 rounded px-1 py-0.5",
-                        "{nodes_hint}"
-                    }
                 }
             }
             div {

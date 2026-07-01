@@ -31,7 +31,7 @@ impl Action {
     pub fn label(&self) -> &'static str {
         match self {
             Action::ToggleDevPanel => "Toggle dev panel",
-            Action::ToggleNodesSidebar => "Toggle nodes sidebar",
+            Action::ToggleNodesSidebar => "Toggle agent list",
             Action::ToggleAgentPanel => "Toggle agent panel",
             Action::FitToViewport => "Fit to viewport",
             Action::ToggleAgentLauncher => "Open agent launcher",

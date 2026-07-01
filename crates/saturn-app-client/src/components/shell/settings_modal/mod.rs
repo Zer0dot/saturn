@@ -7,6 +7,7 @@ mod canvas_controls;
 mod connection;
 mod custom_providers;
 mod default_tier;
+mod display;
 mod display_name;
 mod github;
 mod keyboard;
@@ -20,6 +21,7 @@ use canvas_controls::CanvasControlsSection;
 use connection::ConnectionSection;
 use custom_providers::CustomProvidersSection;
 use default_tier::DefaultTierSection;
+use display::DisplaySection;
 use display_name::DisplayNameSection;
 use github::GithubSection;
 use keyboard::KeyboardSection;
@@ -60,7 +62,7 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                 }
                 div {
                     class: "flex-1 overflow-y-auto",
-                    CanvasControlsSection {}
+                    SystemPromptSection { on_close }
                     div { class: "border-t border-gray-800" }
                     ProviderKeysSection {}
                     div { class: "border-t border-gray-800" }
@@ -72,15 +74,17 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                     div { class: "border-t border-gray-800" }
                     DefaultReasoningEffortSection {}
                     div { class: "border-t border-gray-800" }
-                    KeyboardSection {}
+                    DisplaySection {}
                     div { class: "border-t border-gray-800" }
-                    SystemPromptSection { on_close }
+                    KeyboardSection {}
                     div { class: "border-t border-gray-800" }
                     DisplayNameSection {}
                     div { class: "border-t border-gray-800" }
                     GithubSection {}
                     div { class: "border-t border-gray-800" }
                     BackupSection {}
+                    div { class: "border-t border-gray-800" }
+                    CanvasControlsSection {}
                     div { class: "border-t border-gray-800" }
                     ConnectionSection {}
                 }
