@@ -1,16 +1,14 @@
 //! Saturn chart-bg layers, from back to front:
 //!   1. Page gradient composite (3 stacked viewport rects) — linear base +
 //!      sky glow top-right + gold glow bottom-center.
-//!   2. 22px radial dot grid — SVG `<pattern>` fill, viewport-anchored,
-//!      reads as display chrome (does not pan with the camera).
-//!   3. Starfield — ~110 deterministic cream dots, viewport-anchored, with
+//!   2. Starfield — ~110 deterministic cream dots, viewport-anchored, with
 //!      a *very slow* pan parallax derived from camera state. Rendered
 //!      behind the ring band so they read as the most distant layer.
-//!   4. Ring band — 3 nested gold ellipses, centre off the upper-left
+//!   3. Ring band — 3 nested gold ellipses, centre off the upper-left
 //!      corner so the bottom-right arcs cut diagonally across the viewport.
 //!      Pan parallax slightly faster than the stars; no zoom response.
 //!
-//! All four layers mount as direct children of the SVG (viewport-anchored);
+//! All layers mount as direct children of the SVG (viewport-anchored);
 //! the camera transform `<g>` only contains the network itself.
 //!
 //! Parallax tracks `UiState.parallax_pan`, a separate tracker mirroring the
@@ -33,7 +31,6 @@ const STAR_FIELD_MAX_X: f64 = 1900.0;
 const STAR_FIELD_MIN_Y: f64 = -300.0;
 const STAR_FIELD_MAX_Y: f64 = 1200.0;
 const STAR_SEED: u64 = 0x5A7_07ED_1973_0411; // arbitrary; just freezes the layout
-const DOT_GRID_TILE: i32 = 22;
 
 /// Parallax factors — fractions of world-space camera position the layer
 /// shifts by. Smaller = more distant (less perceived motion when panning).
@@ -48,7 +45,7 @@ const RING_PARALLAX: f64 = 0.0375;
 const RING_OFFSET_X: f64 = 80.0;
 const RING_OFFSET_Y: f64 = 60.0;
 
-/// SVG `<defs>` block for backdrop assets — gradients + dot-grid pattern.
+/// SVG `<defs>` block for backdrop assets — the backdrop gradients.
 /// Mounts once near the top of the canvas SVG.
 #[component]
 pub fn BackdropDefs() -> Element {
@@ -76,33 +73,18 @@ pub fn BackdropDefs() -> Element {
                 stop { offset: "0%",  stop_color: "rgba(212,168,87,0.06)" }
                 stop { offset: "60%", stop_color: "rgba(212,168,87,0)" }
             }
-            // 22px radial-dot grid pattern. One cream-tinted dot per tile;
-            // `patternUnits=userSpaceOnUse` so the spacing is exact pixels.
-            pattern {
-                id: "saturn-dot-grid",
-                width: "{DOT_GRID_TILE}",
-                height: "{DOT_GRID_TILE}",
-                pattern_units: "userSpaceOnUse",
-                circle {
-                    cx: "{DOT_GRID_TILE / 2}",
-                    cy: "{DOT_GRID_TILE / 2}",
-                    r: "0.6",
-                    fill: "rgba(232,223,200,0.08)",
-                }
-            }
         }
     }
 }
 
-/// Viewport-anchored gradient + dot-grid stack. Rendered first → behind
-/// every other backdrop layer and behind the network.
+/// Viewport-anchored gradient stack. Rendered first → behind every other
+/// backdrop layer and behind the network.
 #[component]
 pub fn ViewportBackdrop() -> Element {
     rsx! {
         rect { width: "100%", height: "100%", fill: "url(#saturn-bg-base)" }
         rect { width: "100%", height: "100%", fill: "url(#saturn-bg-sky)" }
         rect { width: "100%", height: "100%", fill: "url(#saturn-bg-gold)" }
-        rect { width: "100%", height: "100%", fill: "url(#saturn-dot-grid)" }
     }
 }
 
