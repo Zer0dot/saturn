@@ -124,6 +124,40 @@ pub struct SimState {
     pub orbit_angle: f64,
 }
 
+impl SimState {
+    /// Refresh `agent_ids` + `ephemeral_ids` to match `nodes`. Cheap path
+    /// (same membership): no allocation. Otherwise rebuilds both caches.
+    /// Ephemerals are recognized by `ephemeral_parent_id.is_some()`.
+    pub fn sync_agent_ids(&mut self, nodes: &HashMap<String, AgentNode>) {
+        // Cheap-path check: total membership unchanged AND each cached id
+        // still has the same ephemeral classification.
+        let total = self.agent_ids.len() + self.ephemeral_ids.len();
+        let total_in_sync = total == nodes.len()
+            && self.agent_ids.iter().all(|id| {
+                nodes
+                    .get(id)
+                    .is_some_and(|n| n.ephemeral_parent_id.is_none())
+            })
+            && self.ephemeral_ids.iter().all(|id| {
+                nodes
+                    .get(id)
+                    .is_some_and(|n| n.ephemeral_parent_id.is_some())
+            });
+        if total_in_sync {
+            return;
+        }
+        self.agent_ids.clear();
+        self.ephemeral_ids.clear();
+        for (id, node) in nodes {
+            if node.ephemeral_parent_id.is_some() {
+                self.ephemeral_ids.push(id.clone());
+            } else {
+                self.agent_ids.push(id.clone());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,39 +253,5 @@ mod tests {
         // No node added; restoring a missing id must not panic or insert one.
         g.restore_node("ghost");
         assert!(!g.nodes.contains_key("ghost"));
-    }
-}
-
-impl SimState {
-    /// Refresh `agent_ids` + `ephemeral_ids` to match `nodes`. Cheap path
-    /// (same membership): no allocation. Otherwise rebuilds both caches.
-    /// Ephemerals are recognized by `ephemeral_parent_id.is_some()`.
-    pub fn sync_agent_ids(&mut self, nodes: &HashMap<String, AgentNode>) {
-        // Cheap-path check: total membership unchanged AND each cached id
-        // still has the same ephemeral classification.
-        let total = self.agent_ids.len() + self.ephemeral_ids.len();
-        let total_in_sync = total == nodes.len()
-            && self.agent_ids.iter().all(|id| {
-                nodes
-                    .get(id)
-                    .is_some_and(|n| n.ephemeral_parent_id.is_none())
-            })
-            && self.ephemeral_ids.iter().all(|id| {
-                nodes
-                    .get(id)
-                    .is_some_and(|n| n.ephemeral_parent_id.is_some())
-            });
-        if total_in_sync {
-            return;
-        }
-        self.agent_ids.clear();
-        self.ephemeral_ids.clear();
-        for (id, node) in nodes {
-            if node.ephemeral_parent_id.is_some() {
-                self.ephemeral_ids.push(id.clone());
-            } else {
-                self.agent_ids.push(id.clone());
-            }
-        }
     }
 }

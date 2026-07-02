@@ -168,7 +168,7 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
     }
 
     // Subscribe to broadcast channel for outbound messages
-    let mut rx = state.tx.subscribe();
+    let rx = state.tx.subscribe();
     let outbound_user_id = user_id.clone();
 
     // Outbound task: forward broadcast messages to this socket, plus periodic

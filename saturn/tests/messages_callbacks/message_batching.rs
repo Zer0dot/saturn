@@ -374,8 +374,7 @@ async fn batch_marks_roll_back_atomically_on_failure() {
 
     let err = db::mark_messages_processed(&pool, &[first.clone(), second.clone()])
         .await
-        .err()
-        .expect("mid-batch UPDATE must surface the abort");
+        .expect_err("mid-batch UPDATE must surface the abort");
     let _ = err;
 
     sqlx::query("DROP TRIGGER fail_second")

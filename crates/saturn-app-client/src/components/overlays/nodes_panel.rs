@@ -53,7 +53,7 @@ fn restorable_terminated(
         .into_iter()
         .filter(|t| t.ephemeral_parent_id.is_none() && !live_ids.contains(&t.id))
         .collect();
-    v.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    v.sort_by_key(|t| t.title.to_lowercase());
     v
 }
 
@@ -374,6 +374,27 @@ fn TerminatedRow(agent: TerminatedAgent) -> Element {
     }
 }
 
+fn pan_to_agent(ui: &mut Signal<UiState>, positions: &Signal<NodePositions>, id: &str) {
+    let Some((nx, ny)) = positions.read().xy(id) else {
+        return;
+    };
+    let (canvas_w, canvas_h) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("canvas"))
+        .map(|el| {
+            let rect = el.get_bounding_client_rect();
+            (rect.width(), rect.height())
+        })
+        .unwrap_or((1000.0, 700.0));
+    let zoom = ui.read().camera.zoom;
+    let target = Camera {
+        x: canvas_w / 2.0 - nx * zoom,
+        y: canvas_h / 2.0 - ny * zoom,
+        zoom,
+    };
+    animate_camera_to(*ui, target, 350.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,25 +448,4 @@ mod tests {
         assert_eq!(out[0].title, "Apple");
         assert_eq!(out[1].title, "zebra");
     }
-}
-
-fn pan_to_agent(ui: &mut Signal<UiState>, positions: &Signal<NodePositions>, id: &str) {
-    let Some((nx, ny)) = positions.read().xy(id) else {
-        return;
-    };
-    let (canvas_w, canvas_h) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("canvas"))
-        .map(|el| {
-            let rect = el.get_bounding_client_rect();
-            (rect.width(), rect.height())
-        })
-        .unwrap_or((1000.0, 700.0));
-    let zoom = ui.read().camera.zoom;
-    let target = Camera {
-        x: canvas_w / 2.0 - nx * zoom,
-        y: canvas_h / 2.0 - ny * zoom,
-        zoom,
-    };
-    animate_camera_to(*ui, target, 350.0);
 }

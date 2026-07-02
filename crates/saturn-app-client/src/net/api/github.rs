@@ -101,6 +101,54 @@ pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
     Ok(map_github_status(body))
 }
 
+/// `POST /auth/github/disconnect` — clears the GitHub connection. Idempotent.
+pub async fn post_github_disconnect() -> Result<(), String> {
+    api_call_unit(
+        post(&format!("{BASE_URL}/auth/github/disconnect")),
+        None,
+        "post_github_disconnect",
+        false,
+    )
+    .await
+}
+
+/// `POST /auth/github/app/deprovision` — forget the self-provisioned App
+/// entirely (drops the stored key + installation → NOT_PROVISIONED). Rejected
+/// (409) for config/env Apps, which have no DB row.
+pub async fn post_github_app_deprovision() -> Result<(), String> {
+    api_call_unit(
+        post(&format!("{BASE_URL}/auth/github/app/deprovision")),
+        None,
+        "post_github_app_deprovision",
+        true,
+    )
+    .await
+}
+
+/// `GET /auth/github/repositories` — the installed-repo universe with pool flags.
+pub async fn fetch_github_repositories() -> Result<GithubRepoList, String> {
+    api_call(
+        get(&format!("{BASE_URL}/auth/github/repositories")),
+        None,
+        "fetch_github_repositories",
+        true,
+    )
+    .await
+}
+
+/// `PUT /auth/github/pool` — set the canvas repo pool to `repo_ids`. An empty
+/// list (or selecting every installed repo) clears the restriction.
+pub async fn put_github_pool(repo_ids: Vec<i64>) -> Result<(), String> {
+    let body = serde_json::json!({ "repo_ids": repo_ids });
+    api_call_unit(
+        put(&format!("{BASE_URL}/auth/github/pool")),
+        Some(&body),
+        "put_github_pool",
+        true,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod status_tests {
     use super::*;
@@ -188,52 +236,4 @@ mod status_tests {
             }
         );
     }
-}
-
-/// `POST /auth/github/disconnect` — clears the GitHub connection. Idempotent.
-pub async fn post_github_disconnect() -> Result<(), String> {
-    api_call_unit(
-        post(&format!("{BASE_URL}/auth/github/disconnect")),
-        None,
-        "post_github_disconnect",
-        false,
-    )
-    .await
-}
-
-/// `POST /auth/github/app/deprovision` — forget the self-provisioned App
-/// entirely (drops the stored key + installation → NOT_PROVISIONED). Rejected
-/// (409) for config/env Apps, which have no DB row.
-pub async fn post_github_app_deprovision() -> Result<(), String> {
-    api_call_unit(
-        post(&format!("{BASE_URL}/auth/github/app/deprovision")),
-        None,
-        "post_github_app_deprovision",
-        true,
-    )
-    .await
-}
-
-/// `GET /auth/github/repositories` — the installed-repo universe with pool flags.
-pub async fn fetch_github_repositories() -> Result<GithubRepoList, String> {
-    api_call(
-        get(&format!("{BASE_URL}/auth/github/repositories")),
-        None,
-        "fetch_github_repositories",
-        true,
-    )
-    .await
-}
-
-/// `PUT /auth/github/pool` — set the canvas repo pool to `repo_ids`. An empty
-/// list (or selecting every installed repo) clears the restriction.
-pub async fn put_github_pool(repo_ids: Vec<i64>) -> Result<(), String> {
-    let body = serde_json::json!({ "repo_ids": repo_ids });
-    api_call_unit(
-        put(&format!("{BASE_URL}/auth/github/pool")),
-        Some(&body),
-        "put_github_pool",
-        true,
-    )
-    .await
 }
