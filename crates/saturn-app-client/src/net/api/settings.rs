@@ -31,10 +31,8 @@ pub async fn fetch_tier_models() -> Result<TierModels, String> {
     .await
 }
 
-/// Sparse update: each of `cheap` / `normal` / `powerful` is sent only when
-/// `Some`. All-`None` is short-circuited locally — Saturn would 400 with
-/// `empty_body`; surfacing that as a wire error rather than a no-op invites
-/// caller bugs ("why didn't my POST work? oh, I forgot to pass anything").
+/// Sparse update: each tier sent only when `Some`. All-`None` errors locally
+/// (Saturn would 400 `empty_body`).
 pub async fn set_tier_models(
     cheap: Option<&str>,
     normal: Option<&str>,
@@ -62,9 +60,8 @@ pub async fn set_tier_models(
     .await
 }
 
-/// Built-in model catalog. Returns `[{id, genai_name, provider, label,
-/// dispatchable}]`. `dispatchable` is a server-computed snapshot against the
-/// current BYOK state — refresh on `models.updated` SSE events.
+/// Built-in model catalog. `dispatchable` is a snapshot against current BYOK
+/// state — refresh on `models.updated` SSE events.
 pub async fn fetch_models() -> Result<Vec<ModelEntry>, String> {
     let resp: ModelsResponse = api_call(
         get(&format!("{BASE_URL}/models")),
@@ -76,8 +73,8 @@ pub async fn fetch_models() -> Result<Vec<ModelEntry>, String> {
     Ok(resp.models)
 }
 
-/// Revert a single tier's alias to the compile default. Idempotent on Saturn
-/// side. Pairs with the `tier_models_updated { model: null }` SSE event.
+/// Revert a tier's alias to the compile default. Idempotent; pairs with the
+/// `tier_models_updated { model: null }` SSE event.
 pub async fn delete_tier_model(tier: TierName) -> Result<(), String> {
     api_call_unit(
         delete(&format!(

@@ -1,16 +1,9 @@
-//! `create_inbound_webhook` agent tool.
 //!
-//! Lets an agent register an inbound webhook for itself. Saturn allocates a
-//! `/webhooks/<token>` URL where `<token>` is 32 bytes of CSPRNG randomness
-//! (URL-as-capability — Slack incoming-webhook pattern). The agent hands the
-//! absolute URL to the user; the user pastes it into Stripe / Zapier / etc.
-//! Inbound POSTs are translated into System-sent inbox messages on every
-//! attached agent, prefixed with `[trigger:webhook:<id>]` and (optionally)
-//! `context_prefix`.
-//!
-//! There is no separate shared-secret flow. The token IS the secret; URL
-//! leak = revoke + regenerate. Stored plaintext at rest, mirroring
-//! `github_connection.access_token` (filesystem-protected `data/`).
+//! Allocates a `/webhooks/<token>` URL; the 32-byte CSPRNG token is the secret
+//! (URL-as-capability, no separate shared-secret; leak → revoke + regenerate).
+//! Inbound POSTs become System inbox messages on attached agents, prefixed
+//! `[trigger:webhook:<id>]` + optional `context_prefix`. Token stored plaintext
+//! at rest (filesystem-protected `data/`, same as `github_connection.access_token`).
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -20,9 +13,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
-/// Number of random bytes in a webhook URL token. 32 bytes → 64 hex chars,
-/// 256 bits of entropy. Way past brute-force territory; rotate via
-/// regenerating the integration if the URL leaks.
+/// Random bytes in a webhook URL token (32 → 64 hex chars, 256-bit entropy).
 const TOKEN_BYTES: usize = 32;
 
 pub fn tool() -> Tool {
@@ -66,9 +57,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    // Resolve the public-facing base URL up front. If the operator hasn't set
-    // `external_base_url` and Saturn is bound to a non-loopback host, refuse —
-    // a webhook URL the external sender can't reach is a footgun.
+    // Refuse if external_base_url unset + host is non-loopback (unreachable URL).
     let base = match ctx.api.webhook_base() {
         Ok(b) => b,
         Err(msg) => return ToolResult::Error(msg.to_string()),
@@ -82,17 +71,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         );
     }
 
-    // Generate the URL-as-capability token. 32 bytes = 256 bits, hex-encoded
-    // for URL safety (`/webhooks/<64-hex-chars>`).
+    // Hex-encoded for URL safety (`/webhooks/<64-hex-chars>`).
     let mut token_bytes = [0u8; TOKEN_BYTES];
     rand::thread_rng().fill_bytes(&mut token_bytes);
     let token = hex::encode(token_bytes);
     let url_path = format!("/webhooks/{}", token);
     let absolute_url = format!("{}{}", base, url_path);
 
-    // Build config. URL stored as path only — operator can rebrand
-    // external_base_url without recreating webhooks; visualizer composes the
-    // absolute URL with `window.location.origin`.
+    // Path-only storage lets external_base_url rebrand without recreating webhooks;
+    // visualizer prepends window.location.origin.
     let config = json!({
         "kind": "webhook",
         "context_prefix": context_prefix,

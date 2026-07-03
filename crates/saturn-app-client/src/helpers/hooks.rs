@@ -6,8 +6,8 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
 
-/// Returns a counter that increments every `interval_ms` milliseconds,
-/// forcing a re-render so time-dependent values (e.g. `relative_time`) recompute.
+/// Returns a counter that increments every `interval_ms` ms, forcing a
+/// re-render so time-dependent values (e.g. `relative_time`) recompute.
 pub fn use_tick(interval_ms: u32) -> u64 {
     let mut tick = use_signal(|| 0u64);
     use_future(move || async move {
@@ -21,50 +21,25 @@ pub fn use_tick(interval_ms: u32) -> u64 {
     tick()
 }
 
-/// Whether a pending debounced autosave still needs to be flushed.
-///
-/// `latest` is the edit ticket of the most recent change; `persisted` is the
-/// ticket whose save has already fired (or is in flight). A non-zero `latest`
-/// that differs from `persisted` means an edit is still sitting behind the
-/// debounce timer and would be lost if the page went away before the timer
-/// elapsed. Pure so it can be unit-tested without a Dioxus/DOM runtime.
+/// Whether a debounced autosave is still unflushed: non-zero `latest` edit
+/// ticket differing from the `persisted` (saved/in-flight) ticket.
 pub fn has_pending_save(latest: u32, persisted: u32) -> bool {
     latest != 0 && latest != persisted
 }
 
-/// Claim the one-time unmount flush for a component instance: returns `true`
-/// for the first caller, `false` thereafter. Several debounce timers can still
-/// be in flight when a component unmounts; each would otherwise POST the same
-/// final graph state, so this collapses them to a single save. Pure so it can
-/// be unit-tested without a Dioxus/DOM runtime.
+/// Claim the one-time unmount flush: `true` for the first caller only —
+/// collapses multiple in-flight debounce timers to a single save POST.
 pub fn claim_unmount_flush(flushed: &std::cell::Cell<bool>) -> bool {
     !flushed.replace(true)
 }
 
-/// Register `visibilitychange` (→ `document.hidden`) and `pagehide` listeners
-/// that invoke `flush`, so a debounced autosave is persisted the instant the
-/// page is backgrounded, tab-switched, or torn down instead of waiting out the
-/// debounce timer — which never elapses once the tab is hidden, silently
-/// dropping the pending edit.
-///
-/// `visibilitychange → hidden` is the reliable path: it fires on tab switch,
-/// window minimize, and app switch while the page stays alive, so the flush's
-/// async POST runs to completion. `pagehide` covers the unload / bfcache
-/// transition (and unlike `beforeunload` it doesn't disable the back/forward
-/// cache); a hard window-close mid-request still can't be guaranteed for an
-/// async authenticated POST — that case is inherently best-effort.
-///
-/// `flush` is registered once (on first render), so it must read its decision
-/// inputs from live signal handles at fire time — do NOT capture per-render
-/// values into it; a stale capture would flush with outdated state if the
-/// component is ever reused rather than remounted.
-///
-/// Listeners are removed when the calling component unmounts.
+/// Flushes a debounced autosave on `visibilitychange → hidden` / `pagehide`
+/// (best-effort on hard close). `flush` is registered once, so it MUST read
+/// live signal state at fire time — per-render captures go stale on
+/// component reuse. Listeners removed on unmount.
 pub fn use_flush_on_hide(flush: impl FnMut() + 'static) {
     let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
 
-    // Register exactly once. `flush` reads live signal state at fire time
-    // (see the doc above), so keeping the first render's closure is correct.
     {
         let handles = handles.clone();
         use_hook(move || {
@@ -75,8 +50,7 @@ pub fn use_flush_on_hide(flush: impl FnMut() + 'static) {
             let doc_target: &web_sys::EventTarget = document.unchecked_ref();
             let mut h = handles.borrow_mut();
 
-            // Tab switch / minimize / app switch / (most platforms) pre-close.
-            // Only flush on the hidden transition, not when becoming visible.
+            // Flush only on the hidden transition, not when becoming visible.
             {
                 let flush = flush.clone();
                 let document = document.clone();
@@ -88,10 +62,8 @@ pub fn use_flush_on_hide(flush: impl FnMut() + 'static) {
                     }
                 }));
             }
-            // Page being unloaded or entering the bfcache. (No `beforeunload`:
-            // it can't reliably complete an async POST on a hard close anyway,
-            // and registering it disables the back/forward cache in some
-            // browsers — pagehide covers the same transition without that cost.)
+            // Unload/bfcache path, not beforeunload: that disables bfcache in
+            // some browsers and can't complete an async POST on hard close.
             {
                 let flush = flush.clone();
                 h.push(add_listener(win_target, "pagehide", move |_| {
@@ -121,26 +93,22 @@ mod tests {
 
     #[test]
     fn fresh_edit_is_pending() {
-        // Edited (ticket 3) but nothing persisted yet (0).
         assert!(has_pending_save(3, 0));
     }
 
     #[test]
     fn edit_past_last_save_is_pending() {
-        // Saved up to ticket 2, then typed again (ticket 3) — flush needed.
         assert!(has_pending_save(3, 2));
     }
 
     #[test]
     fn already_persisted_is_not_pending() {
-        // Latest edit already saved (or its save is in flight) — no flush.
         assert!(!has_pending_save(3, 3));
     }
 
     #[test]
     fn unmount_flush_claimed_exactly_once() {
-        // First surviving debounce timer flushes; the rest are no-ops, so the
-        // unmount produces a single POST regardless of how many were in flight.
+        // First timer flushes; the rest no-op — one POST per unmount.
         let flushed = std::cell::Cell::new(false);
         assert!(claim_unmount_flush(&flushed));
         assert!(!claim_unmount_flush(&flushed));

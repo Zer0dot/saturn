@@ -1,9 +1,8 @@
-//! Credential-collection arms of the callback-response flow. Every
-//! `CredentialPurpose` kind shares the persist step (validate `purpose_ref`,
-//! encrypt the plaintext, store under a deterministic name) but diverges in
-//! post-persist behavior: HTTP flips the integration's credential FK, MCP
-//! registers with the supervisor once the last env var lands, watcher appends
-//! to `credential_refs` and seeds its first poll.
+//! Credential-collection arms of the callback-response flow. All kinds share
+//! the persist step (validate `purpose_ref`, encrypt, deterministic name);
+//! post-persist diverges: HTTP flips the credential FK, MCP registers with the
+//! supervisor on the last env var, watcher appends to `credential_refs` and
+//! seeds its first poll.
 
 use super::super::{db_error, error_response, AppState};
 use crate::db::{self, User};
@@ -11,12 +10,8 @@ use crate::events::{self, SystemEvent};
 use axum::http::StatusCode;
 use axum::response::Response;
 
-/// Recover the env var name from a `create_mcp_integration`-issued callback
-/// question. The question is shaped as:
-///   "Agent '<title>' wants to register MCP integration '<name>'. Provide the
-///    value for environment variable `<ENV_VAR>`: <user-supplied prompt>"
-/// We pluck out the value between the first pair of backticks. Returns None
-/// if the question doesn't match the expected shape — caller logs and 500s.
+/// Recovers the env-var name from a callback question (text between the
+/// first pair of backticks). `None` if the shape doesn't match — caller 500s.
 fn extract_mcp_env_var_name(question: &str) -> Option<String> {
     let start = question.find('`')? + 1;
     let rest = question.get(start..)?;
@@ -24,13 +19,9 @@ fn extract_mcp_env_var_name(question: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Steps 1-5 of every credential-callback arm: validate `purpose_ref`, optionally
-/// parse the env-var marker out of the question text (`name_prefix == "integration"`
-/// skips parsing — HTTP integrations are single-credential), encrypt the user's
-/// plaintext, build the deterministic credential name (`<prefix>:<id>` for HTTP,
-/// `<prefix>:<id>:<var>` for MCP/watcher), and persist. Returns
-/// `(integration_id, env_var_opt, credential)`; error codes preserved exactly
-/// (`callback_missing_purpose_ref`, `callback_question_unparseable`).
+/// Shared persist step: validate `purpose_ref`, parse the env-var marker
+/// (skipped when `name_prefix == "integration"` — HTTP is single-credential),
+/// encrypt, persist as `<prefix>:<id>` or `<prefix>:<id>:<var>` (MCP/watcher).
 async fn persist_credential_from_callback(
     state: &AppState,
     user: &User,
@@ -46,8 +37,7 @@ async fn persist_credential_from_callback(
         )
     })?;
 
-    // HTTP integrations are single-credential and don't encode an env var in
-    // the question; MCP/watcher do. Drive the divergence off the prefix.
+    // HTTP is single-credential; MCP/watcher encode an env var in the question.
     let needs_env_var = name_prefix != "integration";
     let env_var_opt = if needs_env_var {
         Some(
@@ -80,13 +70,9 @@ async fn persist_credential_from_callback(
     Ok((integration_id.to_string(), env_var_opt, credential))
 }
 
-/// Upgrade any HTTP integrations that reference this credential by
-/// `credential_lookup_name` (catalog-install pattern). Per integration,
-/// flip `config.credential_status` from `"missing"` to `"set"` and emit
-/// `IntegrationUpdated` so the visualizer's "credential missing" badge
-/// clears without a refetch. Best-effort: DB errors logged but not fatal —
-/// the credential is persisted regardless, so the runtime request path
-/// resolves successfully. Only the cosmetic status field is at stake.
+/// Flips `credential_status` "missing"→"set" on HTTP integrations referencing
+/// this credential by lookup name, emitting `IntegrationUpdated`. Best-effort
+/// — the credential is already persisted, so requests resolve regardless.
 async fn upgrade_companion_http_integrations(
     state: &AppState,
     agent_id: &str,
@@ -119,10 +105,8 @@ async fn upgrade_companion_http_integrations(
     }
 }
 
-/// Register an MCP integration with the supervisor after every required
-/// credential has been collected. Pulls all stored credentials for the
-/// integration, decrypts them, builds the env, and calls
-/// `supervisor.register(spec)`. Status mirroring is the supervisor's job.
+/// Registers with the supervisor once all credentials are collected
+/// (decrypt, build env, `supervisor.register`); status mirroring is its job.
 async fn register_mcp_after_last_credential(
     state: &AppState,
     user: &User,
@@ -161,9 +145,7 @@ async fn register_mcp_after_last_credential(
         })
         .unwrap_or_default();
 
-    // Helper assembles the env map; we map its variants back to the
-    // distinct error responses this endpoint has always returned (db_error
-    // for list failures, `credential_decrypt_failed` for decrypt failures).
+    // Map variants to distinct errors: db_error (list) vs credential_decrypt_failed.
     let env = match crate::mcp::build_mcp_env_from_credentials(
         &state.pool,
         &state.credential_key,
@@ -196,8 +178,7 @@ async fn register_mcp_after_last_credential(
         env,
     };
 
-    // Best-effort emit of IntegrationUpdated regardless of register outcome —
-    // the visualizer learns the status changed and refetches.
+    // Emit IntegrationUpdated regardless of outcome so the visualizer refetches.
     let emit_updated = || {
         events::emit(
             &state.events,
@@ -217,11 +198,7 @@ async fn register_mcp_after_last_credential(
             Ok(())
         }
         Err(e) => {
-            // Status row already says `error` (set inside supervisor.register).
-            // We don't 500 the HTTP response — the user's credential was
-            // accepted; the failure is between Saturn and the MCP server.
-            // Surface in tracing; the agent will see the integration's
-            // status next turn.
+            // Don't 500 — credential accepted, MCP failed; row already `error`.
             tracing::warn!(
                 integration_id,
                 error = %e,
@@ -233,11 +210,8 @@ async fn register_mcp_after_last_credential(
     }
 }
 
-/// `create_http_integration` credential collection: encrypt + persist the
-/// user's answer against the integration row before the agent-facing message
-/// is framed (which redacts the plaintext). The integration's `credential_id`
-/// FK and its embedded `credential_status` flip atomically inside
-/// `set_integration_credential`.
+/// HTTP-integration credential collection: encrypt + persist before the
+/// agent-facing message is framed (which redacts the plaintext).
 pub(super) async fn handle_http_integration_credential(
     state: &AppState,
     user: &User,
@@ -247,18 +221,13 @@ pub(super) async fn handle_http_integration_credential(
 ) -> Result<(), Response> {
     let (integration_id, _env_var, credential) =
         persist_credential_from_callback(state, user, callback, payload, "integration").await?;
-    // HTTP-only: flip the integration's credential FK + embedded
-    // `credential_status` atomically. MCP/watcher don't have this column;
-    // their status is derived (supervisor-driven for MCP, per-poll for
-    // watcher) so this step lives here rather than in the shared persist
-    // helper.
+    // HTTP-only: flip credential FK + status atomically (MCP/watcher derive theirs).
     if let Err(e) =
         db::set_integration_credential(&state.pool, &integration_id, &credential.id).await
     {
         return Err(db_error(e));
     }
-    // Visualizer reactivity: emit IntegrationUpdated so the credential
-    // status flip is observable without a refetch.
+    // Emit so the status flip is observable without a refetch.
     events::emit(
         &state.events,
         SystemEvent::IntegrationUpdated {
@@ -272,21 +241,9 @@ pub(super) async fn handle_http_integration_credential(
     Ok(())
 }
 
-/// MCP credential collection. Each `mcp_credential` callback's `purpose_ref`
-/// is the integration_id; the question text encodes the env var name (set in
-/// `create_mcp_integration`). Per-integration there are N callbacks, one per
-/// env var. We encrypt + store this one's answer, then count remaining
-/// pending callbacks for the same integration. When the count hits zero
-/// (this is the last) we decrypt every stored credential, build the env, and
-/// call `supervisor.register()`. The supervisor's status mirroring
-/// (`connecting` → `connected` | `error`) takes care of the integration row.
-///
-/// The env var name is recovered from the question text (`...environment
-/// variable \`<name>\`...`). This is fragile-feeling but the question text is
-/// itself written by `create_mcp_integration`, so the format is controlled.
-/// Future hardening: store the env var name in `callbacks.purpose_ref_aux`
-/// or extend the schema. For now, `extract_mcp_env_var_name` parses the
-/// marker.
+/// MCP credential collection: one callback per env var, name encoded in the
+/// question text (written by `create_mcp_integration`, so the format is
+/// controlled). Last pending callback triggers env build + `supervisor.register()`.
 pub(super) async fn handle_mcp_credential(
     state: &AppState,
     user: &User,
@@ -298,14 +255,10 @@ pub(super) async fn handle_mcp_credential(
         persist_credential_from_callback(state, user, callback, payload, "mcp").await?;
     let integration_id = integration_id_owned.as_str();
 
-    // Catalog-install case: a companion HTTP integration may reference
-    // this credential by `credential_lookup_name` and still carry
-    // `credential_status: "missing"`. Flip it now that the credential
-    // exists so the visualizer's "credential missing" badge clears.
+    // Catalog-install: flip any companion HTTP integration still marked missing.
     upgrade_companion_http_integrations(state, agent_id, user, &credential.name).await;
 
-    // Count remaining pending mcp_credential callbacks for this
-    // integration. Zero = this was the last credential; trigger register.
+    // Zero remaining callbacks = last credential; register.
     let remaining =
         match db::count_pending_mcp_credential_callbacks(&state.pool, integration_id).await {
             Ok(n) => n,
@@ -313,18 +266,9 @@ pub(super) async fn handle_mcp_credential(
         };
 
     if remaining == 0 {
-        // Last credential collected. Build the env, register against
-        // the supervisor. Status mirroring (connecting/connected/error)
-        // is handled inside `supervisor.register()`.
-        // Note: `register_mcp_after_last_credential` emits its own
-        // IntegrationUpdated, so we deliberately skip a duplicate emit
-        // in this branch.
+        // Emits its own IntegrationUpdated — no duplicate emit in this branch.
         register_mcp_after_last_credential(state, user, agent_id, integration_id).await?;
-        // Catalog hook: any watcher with credential_refs pointing
-        // at this MCP integration's credentials may have been
-        // waiting on this exact credential to land. Scan + seed
-        // every dependent watcher whose refs all now resolve.
-        // Watchers without all their refs ready stay parked.
+        // Seed watchers whose credential_refs now resolve; pending ones stay parked.
         match crate::watcher::watchers_dependent_on_mcp(&state.pool, integration_id).await {
             Ok(deps) => {
                 for w_id in deps {
@@ -342,8 +286,7 @@ pub(super) async fn handle_mcp_credential(
             Err(e) => tracing::warn!(error = %e, "watchers_dependent_on_mcp lookup failed"),
         }
     } else {
-        // Not the last — emit IntegrationUpdated so the visualizer can
-        // tick down the pending count without a refetch.
+        // Not the last — emit so the visualizer ticks down the pending count.
         events::emit(
             &state.events,
             SystemEvent::IntegrationUpdated {
@@ -358,12 +301,9 @@ pub(super) async fn handle_mcp_credential(
     Ok(())
 }
 
-/// Watcher credential collection. Same pattern as the MCP flow — encrypt the
-/// answer, store under the deterministic `watcher:<integration_id>:<env_var>`
-/// key, append to the watcher's `credential_refs`, count remaining pending
-/// watcher_credential callbacks. Last answer seeds the watcher's
-/// `next_fire_at = now()` so the runtime starts polling. Skipping the seed
-/// for non-last callbacks keeps the runtime out of a half-credentialed state.
+/// Watcher credential collection: stored under `watcher:<id>:<env_var>`,
+/// appended to `credential_refs`. Only the last answer seeds `next_fire_at`,
+/// so polling never starts half-credentialed.
 pub(super) async fn handle_watcher_credential(
     state: &AppState,
     user: &User,
@@ -375,20 +315,14 @@ pub(super) async fn handle_watcher_credential(
         persist_credential_from_callback(state, user, callback, payload, "watcher").await?;
     let integration_id = integration_id_owned.as_str();
 
-    // Catalog-install case (e.g. telegram): the companion HTTP integration
-    // was set up with `credential_lookup_name = "watcher:<id>:<var>"` and
-    // `credential_status: "missing"`. Flip it to "set" now.
+    // Catalog-install: flip any companion HTTP integration still marked missing.
     upgrade_companion_http_integrations(state, agent_id, user, &credential.name).await;
     // Helper guarantees Some(env_var) for non-"integration" prefixes.
     let env_var_name = env_var.as_deref().unwrap_or("");
     let cred_name = credential.name.as_str();
 
-    // Append the new credential to the watcher's `credential_refs`
-    // so `run_watcher_poll` knows to decrypt and inject it. Single
-    // SQL UPDATE via json_set(json_array_append) so the partial
-    // update is atomic. Carry the stable id so resolution and refcount
-    // follow the credential by id, not by its integration-id-embedding
-    // name (the name stays as the fallback).
+    // Atomic json_set UPDATE appends to `credential_refs`, carrying the
+    // stable id so resolution/refcount follow by id, not name (name is fallback).
     let new_ref = serde_json::json!({
         "name": env_var_name,
         "source_credential_id": credential.id,
@@ -418,12 +352,7 @@ pub(super) async fn handle_watcher_credential(
         };
 
     if remaining == 0 {
-        // Last own-credential collected — but don't blindly seed.
-        // The watcher may also have reuse-from-MCP refs pointing at
-        // credentials still in collection. `seed_if_credentials_ready`
-        // checks every credential_ref before seeding so a watcher
-        // that depends on BOTH to_collect (now done) AND
-        // reuse-from-pending-MCP doesn't fire-and-fail prematurely.
+        // Don't seed blindly: reused refs may be pending; helper checks all.
         if let Err(e) = crate::watcher::seed_if_credentials_ready(&state.pool, integration_id).await
         {
             return Err(db_error(e));

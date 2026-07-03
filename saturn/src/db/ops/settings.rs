@@ -1,9 +1,5 @@
 use sqlx::SqlitePool;
 
-// =============================================================================
-// Settings Operations
-// =============================================================================
-
 pub async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)
@@ -28,12 +24,7 @@ pub async fn delete_setting(pool: &SqlitePool, key: &str) -> Result<(), sqlx::Er
     Ok(())
 }
 
-// =============================================================================
-// Tier-model settings (DB-overlaid view of `saturn.toml [tiers]`)
-// =============================================================================
-
-/// DB setting keys for the tier-model + default-tier surface. Kept centralized
-/// so handler/loader/test sites can't drift from each other.
+/// Setting keys for the tier-model surface; centralized to prevent drift.
 pub const TIER_KEY_CHEAP: &str = "tier_cheap";
 
 pub const TIER_KEY_NORMAL: &str = "tier_normal";
@@ -44,13 +35,8 @@ pub const TIER_KEY_DEFAULT: &str = "default_tier";
 
 pub const REASONING_EFFORT_KEY: &str = "default_reasoning_effort";
 
-/// Read tier-model overrides from the `settings` table, fall back to
-/// `saturn.toml [tiers]` / compile-time defaults per-key on miss. Any
-/// stored alias that no longer resolves (operator removed the `[models.*]`
-/// entry, alias was a typo, etc.) emits a `WARN` and falls back to config.
-///
-/// This is the runtime helper called both at startup (initial load) and on
-/// every settings POST/DELETE (re-resolve after a write).
+/// Tier overrides from `settings`, per-key fallback to `saturn.toml [tiers]`
+/// on miss or when a stored alias no longer resolves (WARN + fallback).
 pub async fn get_tier_settings(
     pool: &SqlitePool,
     config: &crate::config::Config,
@@ -94,16 +80,13 @@ pub async fn get_tier_settings(
         &reasoning_effort,
     )
     .map_err(|msg| {
-        // build_resolved_tiers only fails on invalid default_tier — and we
-        // just validated it above. Treat as a logic error.
+        // Only fails on invalid default_tier, validated above → logic error.
         sqlx::Error::Protocol(format!("tier resolution: {}", msg))
     })
 }
 
-/// Per-key validate-and-fallback used by `get_tier_settings`. Reads the
-/// stored alias for `key`; if absent OR doesn't resolve via the merged
-/// models map, returns `config_default`. Logs at WARN on unresolvable
-/// stored values so operators can spot stale overrides.
+/// Stored alias for `key`, or `config_default` when absent/unresolvable
+/// (WARN on stale stored values so operators can spot them).
 async fn resolve_or_fallback(
     pool: &SqlitePool,
     key: &str,

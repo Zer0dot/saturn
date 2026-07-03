@@ -1,120 +1,67 @@
-//! Curated catalog of common MCP-integration setups, including their
-//! paired watcher (where applicable). Solves the failure mode where
-//! agents guess npm package names that don't exist (`@modelcontextprotocol/server-telegram`
-//! etc.) and burn turns hitting handshake-failure on the wrong package.
-//!
-//! ## Why entries pair MCP + watcher
-//!
-//! Most chat-style services (Telegram, Slack-without-MCP, Discord) are
-//! genuinely two halves: MCP for outbound (sending messages) and watcher
-//! for inbound (long-polling for new messages). Setting up only the MCP
-//! leaves a half-feature; setting up only the watcher means the agent
-//! can't reply. The catalog ships both as a unit so
-//! `install_common_integration("telegram")` produces a working
-//! send+receive loop.
-//!
-//! ## Storage shape (v1)
-//!
-//! Hardcoded `Vec<CatalogEntry>` returned by [`catalog`]. v2 may extend
-//! this with operator-supplied entries via `[mcp_catalog]` in saturn.toml,
-//! but v1 keeps it in-process so deployments don't need extra config.
-//!
-//! ## Maintenance concern
-//!
-//! npm packages get renamed/abandoned. Each entry's `mcp.npm_package`
-//! is the verified-working name as of the entry's `verified_at` date;
-//! when an agent reports a handshake-failure on a catalog entry, the
-//! response is to bump the package name in the catalog, not to fall
-//! back to manual `create_mcp_integration` (which has the same guessing
-//! problem).
-//!
-//! Future hardening idea: a `cargo test` that smoke-tests each entry's
-//! `npm view <package>` returns 200, gated behind
-//! `MCP_CATALOG_LIVE_TEST=1` so CI default skips network.
+//! Curated catalog of integration setups (MCP + paired watcher) so agents
+//! don't guess npm package names and burn turns on handshake failures.
+//! Entries ship outbound + inbound as a unit for a working send+receive loop.
+//! `npm_package` is verified as of `verified_at`; on failure, fix the entry —
+//! don't fall back to manual `create_mcp_integration` (same guessing problem).
 
 use crate::api::integrations::{HttpPollConfig, WatcherRequest};
 use serde::{Deserialize, Serialize};
 
-/// A single catalog entry. Either or both of `mcp` and `watcher` may be
-/// present; absent fields mean the integration doesn't have that half.
+/// A catalog entry; each half (`mcp`/`http_integration`/`watcher`) is optional.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogEntry {
-    /// URL-safe identifier the agent passes to `install_common_integration`.
-    /// Lowercase, no spaces. Becomes the default integration name(s) when
-    /// installed.
+    /// URL-safe id for `install_common_integration`; default integration name.
     pub slug: String,
     /// Display name for `list_common_integrations` output.
     pub name: String,
-    /// Short human-readable description ("Send and receive messages with
-    /// a Telegram bot").
+    /// Short human-readable description.
     pub description: String,
-    /// Filter tags (`chat`, `dev`, `productivity`). Used by the
-    /// `list_common_integrations` tool's optional tag filter.
+    /// Filter tags for `list_common_integrations` (e.g. `chat`, `dev`).
     pub tags: Vec<String>,
-    /// Free-form ISO date string ("2026-05-03") naming when the entry's
-    /// package was last verified to handshake-OK. Surfaced in
-    /// `list_common_integrations` so agents can flag stale entries.
+    /// ISO date the entry was last verified to handshake-OK.
     pub verified_at: String,
-    /// Outbound half via MCP: register an MCP server and expose its
-    /// tools to the agent. Use when the service has a verified-working
-    /// MCP package (added per-service after handshake-OK validation).
+    /// Outbound half via a verified-working MCP server package.
     pub mcp: Option<McpCatalogPart>,
-    /// Outbound half via plain HTTP integration. Used when the service
-    /// authenticates simply enough that an MCP layer adds nothing
-    /// (Telegram bot API authenticates via URL path; the auth boundary
-    /// doesn't need an MCP intermediary). The HTTP integration's
-    /// credentials can `ReuseFromCompanionWatcher` so the inbound and
-    /// outbound halves share a single ask_user.
+    /// Outbound half via plain HTTP when an MCP layer adds nothing;
+    /// credentials may reuse the companion watcher's (one ask_user total).
     pub http_integration: Option<HttpCatalogPart>,
-    /// Inbound half: a watcher that polls for events and fires the agent
-    /// on signal. Absent for services where push-via-MCP-notifications
-    /// covers it.
+    /// Inbound half: watcher that polls for events and fires the agent.
     pub watcher: Option<WatcherCatalogPart>,
-    /// Optional instruction appended to the `install_common_integration`
-    /// success note, relayed by the agent to the user. Use for a post-setup
-    /// step the user must perform that the install can't do automatically —
-    /// e.g. Telegram's "message the bot to claim it as the authorized user."
+    /// Instruction appended to the install success note for a post-setup
+    /// step the user must perform (e.g. Telegram's owner-claim message).
     #[serde(default)]
     pub post_install_note: Option<String>,
 }
 
-/// MCP-server portion of a catalog entry. Mirrors the shape
-/// `create_mcp_integration` consumes.
+/// MCP-server portion; mirrors the shape `create_mcp_integration` consumes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpCatalogPart {
-    /// npm package name (e.g. `@modelcontextprotocol/server-telegram`).
-    /// Stored separately from `args` so future verification hooks can
-    /// run `npm view <package>` without parsing the args list.
+    /// npm package name; kept separate from `args` for verification hooks.
     pub npm_package: String,
     /// Spawn command (typically `npx`).
     pub command: String,
     /// Spawn args (typically `["-y", "<npm_package>"]`).
     pub args: Vec<String>,
-    /// Env vars the MCP server requires. The `name` becomes a
-    /// credential record at `mcp:<integration_id>:<name>`; the `prompt`
-    /// is shown to the user via redacted ask_user.
+    /// Required env vars; `name` becomes a credential at
+    /// `mcp:<integration_id>:<name>`, `prompt` shown via redacted ask_user.
     pub env_credentials: Vec<EnvCredentialSpec>,
 }
 
 /// Watcher portion of a catalog entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherCatalogPart {
-    /// `poll_command` template. Reference env vars by name (e.g.
-    /// `$BOT_TOKEN`); they're populated at poll time per
-    /// `credential_strategy`.
+    /// Poll command template; env vars populated per `credential_strategy`.
     pub poll_command: String,
     pub interval_seconds: u32,
     pub on_fire_message: String,
     pub timeout_seconds: u32,
     /// Human-readable description for `list_watchers` output.
     pub description: String,
-    /// How the watcher's credentials get into the spawn env at poll
-    /// time. See enum docs.
+    /// How credentials get into the spawn env at poll time.
     pub credential_strategy: WatcherCredentialStrategy,
-    /// When set, the installed watcher runs in http_poll mode: Saturn performs
-    /// the credentialed request in-process and the credential never reaches a
-    /// subprocess argv/environ. `poll_command` is then ignored. See
-    /// [`crate::api::integrations::HttpPollConfig`].
+    /// http_poll mode: Saturn makes the credentialed request in-process so
+    /// the credential never reaches subprocess argv/environ; `poll_command`
+    /// is ignored.
     #[serde(default)]
     pub http_poll: Option<HttpPollConfig>,
 }
@@ -122,35 +69,28 @@ pub struct WatcherCatalogPart {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WatcherCredentialStrategy {
-    /// Reuse credentials from the catalog entry's *companion* MCP
-    /// (must be present in the same `CatalogEntry`). Each pair is
-    /// `(watcher_env_var, mcp_env_var)` — the names can differ since
-    /// the watcher's `poll_command` may use a shorter env var name
-    /// than the MCP's canonical one.
+    /// Reuse the companion MCP's credentials; pairs are
+    /// `(watcher_env_var, mcp_env_var)` (names may differ).
     ReuseFromCompanionMcp { pairs: Vec<(String, String)> },
-    /// Watcher independently collects its own credentials via ask_user
-    /// at install time.
+    /// Watcher collects its own credentials via ask_user at install time.
     Collect { specs: Vec<EnvCredentialSpec> },
 }
 
-/// Plain HTTP-integration portion of a catalog entry. Mirrors the
-/// shape `create_http_integration` consumes, plus a credential-strategy
-/// enum for sibling-credential reuse.
+/// Plain HTTP-integration portion; mirrors `create_http_integration` plus a
+/// credential-reuse strategy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpCatalogPart {
     /// Tool name the agent will see (e.g., `telegram_send_message`).
     pub tool_name: String,
     pub tool_description: String,
-    /// Request URL. May contain `{{$credential}}` (substituted with the
-    /// resolved credential at request time when auth_kind = url_inline)
-    /// and `{{placeholder}}` for tool-arg substitution.
+    /// Request URL; may contain `{{$credential}}` (url_inline auth) and
+    /// `{{placeholder}}` tool-arg substitutions.
     pub url: String,
     pub method: String,
     #[serde(default)]
     pub headers: std::collections::HashMap<String, String>,
     pub body_schema: serde_json::Value,
-    /// Auth kind — typically `Bearer` or `UrlInline`. Catalog-installed
-    /// integrations always have credential_lookup_name resolved at
+    /// Auth kind; catalog installs resolve `credential_lookup_name` at
     /// install time, never the credential_id FK.
     pub auth_kind: crate::api::integrations::HttpAuthKind,
     pub credential_strategy: HttpCredentialStrategy,
@@ -161,13 +101,9 @@ pub struct HttpCatalogPart {
 pub enum HttpCredentialStrategy {
     /// Unauthenticated — nothing to substitute.
     None,
-    /// Reuse the credential collected by the catalog entry's companion
-    /// MCP. Resolved at install time to `mcp:<mcp_id>:<env_var>`.
+    /// Reuse the companion MCP's credential: `mcp:<mcp_id>:<env_var>`.
     ReuseFromCompanionMcp { mcp_env_var: String },
-    /// Reuse the credential collected by the catalog entry's companion
-    /// watcher. Resolved at install time to `watcher:<watcher_id>:<env_var>`.
-    /// Used for services like Telegram where the watcher is the
-    /// credential-collecting half.
+    /// Reuse the companion watcher's credential: `watcher:<watcher_id>:<env_var>`.
     ReuseFromCompanionWatcher { watcher_env_var: String },
     /// Independently collect via ask_user at install time.
     Collect { spec: EnvCredentialSpec },
@@ -184,30 +120,21 @@ pub struct EnvCredentialSpec {
     pub where_to_get: Option<String>,
 }
 
-/// The catalog. Hardcoded v1; operator extension via saturn.toml is v2.
-///
-/// Initial set is deliberately small — Telegram is the verified entry
-/// (we tested the loop end-to-end). New entries should be added one at a
-/// time with a verified handshake; bulk-adding unverified packages
-/// reintroduces the failure mode the catalog exists to prevent.
+/// The catalog. Add entries one at a time with a verified handshake —
+/// bulk-adding unverified packages defeats the catalog's purpose.
 pub fn catalog() -> Vec<CatalogEntry> {
     vec![telegram_entry()]
 }
 
-/// Look up an entry by slug. None if not found.
+/// Look up an entry by slug.
 pub fn find_by_slug(slug: &str) -> Option<CatalogEntry> {
     catalog().into_iter().find(|e| e.slug == slug)
 }
 
 fn telegram_entry() -> CatalogEntry {
-    // Telegram is implemented as watcher (long-poll inbound) + plain HTTP
-    // integration (sendMessage outbound). No MCP layer. Telegram's bot API
-    // is direct enough that an MCP server would be gratuitous indirection —
-    // same call as Hermes / OpenClaw, who both implement Telegram natively
-    // rather than via MCP. Both halves share one TELEGRAM_BOT_TOKEN
-    // credential, collected exactly
-    // once via the watcher's ask_user; the HTTP integration reuses by
-    // name (`watcher:<watcher_id>:TELEGRAM_BOT_TOKEN`) at request time.
+    // Watcher (long-poll inbound) + HTTP integration (sendMessage outbound);
+    // no MCP layer needed. Both halves share one TELEGRAM_BOT_TOKEN,
+    // collected once via the watcher's ask_user and reused by name.
     CatalogEntry {
         slug: "telegram".into(),
         name: "Telegram".into(),
@@ -222,27 +149,17 @@ fn telegram_entry() -> CatalogEntry {
         verified_at: "2026-05-03".into(),
         mcp: None,
         watcher: Some(WatcherCatalogPart {
-            // http_poll mode (see the `http_poll` field below): Saturn fetches
-            // getUpdates in-process so the bot token never lands in a
-            // subprocess argv (`ps`/`/proc/cmdline`) or environ. `poll_command`
-            // is unused in this mode. The offset/owner-claim/filter logic lives
-            // in `http_poll.post_process` — a non-credentialed shell fed the
-            // response on stdin — and Saturn issues the typing-indicator ack itself.
+            // http_poll mode: Saturn fetches getUpdates in-process so the bot
+            // token never reaches subprocess argv/environ; poll_command is
+            // unused. post_process (non-credentialed, fed via stdin) handles
+            // offset/owner-claim/filtering; Saturn sends the typing ack itself.
             poll_command: String::new(),
             interval_seconds: 0,
-            // The on_fire_message IS the entire prompt the agent sees on
-            // each fire — same convention as create_schedule's `message`.
-            // Without explicit instructions, the agent's default behavior
-            // is to reply via assistant text, which lands in the Saturn log
-            // rather than back on Telegram. Be loud about the right path:
-            // call `telegram_send_message`, do NOT narrate.
-            // The runtime auto-prepends `[trigger:watcher:<id>]\n`
-            // — don't double-prefix here. Template substitutions:
-            //   {stdout}        → inline-truncated payload (4KB)
-            //   {timestamp}     → ISO 8601 UTC of fire
-            //   {watcher_name}  → watcher.title
-            //   {watcher_id}    → integration.id
-            //   {overflow_path} → absolute path to full payload file
+            // on_fire_message is the whole prompt per fire; must direct it to
+            // telegram_send_message, not assistant text (lands in the Saturn
+            // log, not Telegram). Runtime auto-prepends
+            // `[trigger:watcher:<id>]\n` — don't double-prefix. Substitutions:
+            // {stdout} {timestamp} {watcher_name} {watcher_id} {overflow_path}.
             on_fire_message: concat!(
                 "You received a new Telegram message (or a batch) at {timestamp}. ",
                 "**Respond by calling `telegram_send_message(chat_id, text)`** — the chat_id ",
@@ -276,16 +193,11 @@ fn telegram_entry() -> CatalogEntry {
                     headers: std::collections::HashMap::new(),
                     body: None,
                 },
-                // Non-credentialed shell: the getUpdates response arrives on
-                // stdin, no token in its env or argv. Advances the offset over
-                // the UNFILTERED result (strangers consumed once), trust-on-
-                // first-use owner-claim into `.telegram.allowed_chat_id`,
-                // filters to the owner chat, and emits `{fire, cursor, ack}` for
-                // Saturn. `printf '%s\n'` (not `echo`) everywhere so JSON `\n`
-                // escapes in message bodies survive jq; `ok != true` exits
-                // non-zero so a revoked token surfaces in last_errors instead of
-                // going silently dark. Saturn issues the `sendChatAction(typing)`
-                // ack itself (credentialed) from the emitted `ack` chat ids.
+                // Non-credentialed shell (stdin-fed, no token in env/argv):
+                // advances cursor over the unfiltered result, trust-on-first-use
+                // claims `.telegram.allowed_chat_id`, filters to owner, emits
+                // `{fire, cursor, ack}`. printf not echo (echo mangles `\n`
+                // escapes); non-true `ok` exits 1 so API failures surface.
                 post_process: r#"RESP=$(cat); \
 ALLOWED=$(cat .telegram.allowed_chat_id 2>/dev/null || echo ""); \
 OK=$(printf '%s\n' "$RESP" | jq -r '.ok // false' 2>/dev/null); \
@@ -318,10 +230,8 @@ if [ -n "$ALLOWED" ]; then \
 fi; \
 jq -cn --arg fire "$FIRE" --arg cursor "$CURSOR" --argjson ack "$ACK" '{fire: $fire, cursor: (if $cursor == "" then null else $cursor end), ack: $ack}'"#
                     .into(),
-                // A single `sendChatAction(typing)` ack at poll time: Telegram
-                // shows "typing…" for ~5s, so a quiet gap before the agent's
-                // reply lands is by design, not a fault — this is one ephemeral
-                // ping, not a keepalive loop. Needs only `chat_id` (no message_id).
+                // One ephemeral `sendChatAction(typing)` ack per poll (not a
+                // keepalive loop); needs only `chat_id`, no `message_id`.
                 ack_request: Some(WatcherRequest {
                     url: "https://api.telegram.org/bot{{$credential}}/sendChatAction".into(),
                     method: "POST".into(),
@@ -331,8 +241,7 @@ jq -cn --arg fire "$FIRE" --arg cursor "$CURSOR" --argjson ack "$ACK" '{fire: $f
                     )]),
                     body: Some(r#"{"chat_id":{{chat_id}},"action":"typing"}"#.into()),
                 }),
-                // Seed offset=0 so the first poll drains any pending updates,
-                // matching the legacy `.telegram.offset || echo 0` behavior.
+                // Seed offset=0 so the first poll drains any pending updates.
                 cursor: Some("0".into()),
             }),
         }),
@@ -418,10 +327,6 @@ mod tests {
 
     #[test]
     fn telegram_entry_uses_watcher_plus_http_no_mcp() {
-        // Telegram is implemented as watcher (inbound long-poll) + HTTP
-        // integration (outbound sendMessage). MCP would be gratuitous
-        // indirection — same architectural call as Hermes / OpenClaw,
-        // who both go native rather than via MCP for Telegram.
         let entry = find_by_slug("telegram").unwrap();
         assert!(entry.mcp.is_none(), "telegram must NOT include an MCP half");
         assert!(
@@ -450,14 +355,9 @@ mod tests {
 
     #[test]
     fn telegram_on_fire_message_directs_agent_to_outbound_tool() {
-        // Regression guard: the on_fire_message IS the entire prompt the
-        // agent sees on each fire (same convention as create_schedule's
-        // `message`). Without explicit instructions naming the outbound
-        // tool + forbidding in-Saturn narration, the agent's default reply
-        // path is assistant text, which lands in Saturn rather than back on
-        // Telegram. Observed regression 2026-05-03: first fire's reply
-        // landed in Saturn chat instead of Telegram. Lock the corrected
-        // template's load-bearing phrases.
+        // Regression guard: on_fire_message must name the outbound tool and
+        // forbid assistant-text replies (which land in Saturn, not
+        // Telegram) — the default reply path without these instructions.
         let entry = find_by_slug("telegram").unwrap();
         let template = entry.watcher.unwrap().on_fire_message;
         for phrase in [
@@ -512,15 +412,9 @@ mod tests {
         );
     }
 
-    /// Defense-in-depth: every catalog watcher shell script must parse as
-    /// valid bash. Covers both the legacy `poll_command` (shell mode) and the
-    /// `http_poll.post_process` (http_poll mode) — catches a future entry that
-    /// ships bash-invalid syntax (stray `${VAR:N:M}` typos, unbalanced quotes
-    /// inside `r#"..."#`, missing `fi` / `done`). Behavioral: shells out to
-    /// `bash -n` (no-execute syntax check). Requires `bash` on PATH (always
-    /// true in CI + Saturn Docker; the runtime needs it after the bash-not-sh
-    /// switch). Skips on hosts without bash so it isn't fragile on minimal
-    /// containers.
+    /// Every catalog watcher script (legacy `poll_command` or
+    /// `http_poll.post_process`) must parse as valid bash (`bash -n`).
+    /// Skips if `bash` isn't on PATH.
     #[test]
     fn all_catalog_watcher_scripts_parse_as_valid_bash() {
         use std::process::Command;
@@ -560,39 +454,16 @@ mod tests {
 
     #[test]
     fn telegram_post_process_surfaces_api_failures_as_errors() {
-        // Regression guard for the silent-stall failure mode observed
-        // 2026-05-04: a previously-working telegram watcher stopped
-        // firing for hours with `last_poll_outcome="no_fire"` and
-        // `consecutive_errors=0`, even though the bot was receiving
-        // messages. Root cause: Telegram was returning
-        // `{"ok":false,...}` (likely 401/409) and the original poll
-        // script's `.result // []` fallback masked it as "no new
-        // messages" — exit 0, empty stdout, no fire, no error counter
-        // increment, no auto-disable, no signal in `last_poll_output`.
-        //
-        // Each of the phrases below corresponds to one failure mode the
-        // script must surface as exit 1 so the watcher's error path
-        // captures the response in `last_errors` / `last_poll_output`:
-        //   - `2>&1` after curl: capture curl's connection errors into
-        //     RESP instead of dropping them on the no-fire path's
-        //     discarded stderr.
-        //   - `exit 1` on `||` after curl: surface non-zero curl exit
-        //     (network / DNS / TLS failures).
-        //   - `.ok // false`: detect Telegram's `ok:false` envelope so
-        //     auth (401), conflict (409), and rate-limit (429) responses
-        //     stop looking like "no updates."
-        //   - `.description // "unknown error"`: include Telegram's
-        //     human-readable error in the diag so agents reading
-        //     `list_watchers` can self-diagnose without container logs.
-        //   - `exit 1` inside the `ok != true` branch: route API errors
-        //     into the watcher's error counter and `consecutive_errors`
-        //     auto-disable instead of silent no-fire.
+        // Regression guard: Telegram `{"ok":false,...}` responses (401/409/
+        // etc.) must surface as exit 1 with the error captured, not get
+        // masked as "no new messages" (a silent-stall bug where errors went
+        // undetected for hours).
         let entry = find_by_slug("telegram").unwrap();
         let cmd = entry.watcher.unwrap().http_poll.unwrap().post_process;
         for phrase in [
             ".ok // false",                      // canary check on Telegram envelope
             ".description // \"unknown error\"", // human-readable failure surface
-            "exit 1",                            // route into error path (counter / auto-disable)
+            "exit 1",                            // routes to error path
         ] {
             assert!(
                 cmd.contains(phrase),
@@ -602,10 +473,8 @@ mod tests {
                 cmd
             );
         }
-        // The credentialed fetch is in-process now; post_process reads the
-        // response from stdin (`$(cat)`) and contains no `curl`. Asserting that
-        // shape catches a future revert to an in-shell credentialed curl (which
-        // is exactly the token-in-argv leak this mode exists to close).
+        // post_process reads stdin only, no curl — a revert to in-shell curl
+        // would reopen the token-in-argv leak this mode closes.
         assert!(
             cmd.contains("RESP=$(cat)") && !cmd.contains("curl"),
             "telegram post_process should read the response from stdin and contain no curl \
@@ -616,13 +485,9 @@ mod tests {
 
     #[test]
     fn telegram_post_process_emits_response_via_printf_not_echo() {
-        // Regression guard for the silent-stall bug (2026-05-04): the response
-        // body contains `\n` JSON escapes (`"text":"line1\nline2"`); `echo`
-        // (bash's, and dash's via `/bin/sh`) re-interprets those into literal
-        // newlines, so the bytes stop being valid JSON, jq exits non-zero, and
-        // the surrounding `$(...)` swallows it → silent no-fire for any
-        // multi-line message. `printf '%s\n'` emits its argument literally.
-        // Lock the printf convention so a future refactor can't revert it.
+        // Regression guard: `echo` re-interprets `\n` JSON escapes in
+        // multi-line message bodies into literal newlines, breaking jq and
+        // silently swallowing the fire. `printf '%s\n'` emits literally.
         let entry = find_by_slug("telegram").unwrap();
         let cmd = entry.watcher.unwrap().http_poll.unwrap().post_process;
 
@@ -635,9 +500,8 @@ mod tests {
             cmd
         );
 
-        // Negative: no `echo "$RESP"` survives — it would resurrect the
-        // multi-line silent-stall bug. (`echo ""` for the ALLOWED fallback is
-        // safe: the empty string has no escapes.)
+        // Negative: no `echo "$RESP"` (would resurrect the bug); `echo ""`
+        // for the ALLOWED fallback is safe (no escapes in an empty string).
         assert!(
             !cmd.contains(r#"echo "$RESP""#),
             "telegram post_process must not contain `echo \"$RESP\"` — `echo` of \
@@ -649,17 +513,14 @@ mod tests {
 
     #[test]
     fn telegram_uses_http_poll_with_token_out_of_shell() {
-        // Locks the leak fix at the catalog level: the bot token reaches only
-        // the in-process request (`{{$credential}}` in the request / ack_request
-        // URLs), never the post_process shell — so it can't land in a
-        // subprocess argv (`ps` / `/proc/cmdline`) or environ. A future edit
-        // that moves a credentialed curl back into the shell trips this.
+        // Locks the leak fix: the token reaches only in-process requests
+        // (request/ack_request URLs), never the post_process shell — so it
+        // can't land in subprocess argv/environ.
         let watcher = find_by_slug("telegram").unwrap().watcher.unwrap();
         let hp = watcher
             .http_poll
             .expect("telegram watcher must run in http_poll mode");
 
-        // The legacy shell path is unused.
         assert!(
             watcher.poll_command.is_empty(),
             "http_poll watcher must not carry a legacy poll_command; got:\n{}",
@@ -700,20 +561,15 @@ mod tests {
 
     #[test]
     fn telegram_acks_owner_messages_with_typing_indicator() {
-        // In http_poll mode the credentialed `sendChatAction(typing)` call is
-        // `ack_request` (Saturn issues it in-process, fail-closed in Rust);
-        // `post_process` decides WHETHER to ack — owner-only
-        // (telegram-owner-pairing): even a chat action reveals the bot exists, so
-        // it must never reach an unauthorized chat. Lock both halves: the ack is a
-        // typing action (no 👀 reaction, no message_id), and the ack ids are
-        // owner-scoped.
+        // `ack_request` (Saturn issues it in-process) is the credentialed
+        // typing call; `post_process` decides WHETHER to ack — owner-only,
+        // since even a chat action reveals the bot exists.
         let watcher = find_by_slug("telegram").unwrap().watcher.unwrap();
         let hp = watcher
             .http_poll
             .expect("telegram must run in http_poll mode");
 
-        // The credentialed ack request: sendChatAction with a typing body, keyed
-        // by chat_id alone (a chat action is per-chat, not per-message).
+        // sendChatAction ack is keyed by chat_id alone (per-chat, not per-message).
         let ack = hp.ack_request.expect("telegram must define an ack_request");
         assert!(
             ack.url.contains("sendChatAction"),
@@ -729,8 +585,7 @@ mod tests {
                 body
             );
         }
-        // The reaction-era shape must be gone: no 👀/setMessageReaction, and no
-        // message_id (a chat action is per-chat, so it isn't needed or sent).
+        // No 👀/setMessageReaction or message_id — a chat action is per-chat only.
         for stale in [
             r#""type":"emoji""#,
             "👀",
@@ -763,20 +618,10 @@ mod tests {
 
     #[test]
     fn telegram_post_process_gates_inbound_to_single_owner() {
-        // Regression guard for telegram-owner-pairing: the watcher must relay
-        // only the authorized chat, claimed trust-on-first-use. A pre-gate
-        // script fired for ANY inbound chat — a stranger who found the bot's
-        // @username got relayed to (and replied to by) the agent.
-        //
-        // Load-bearing phrases (now in post_process):
-        //   - `.telegram.allowed_chat_id`: the workspace state file holding the
-        //     claimed owner across polls.
-        //   - `first(.result[]? | .message.chat.id // empty)`: trust-on-first-
-        //     use claim — the earliest inbound *message* chat id wins.
-        //   - `select(.message.chat.id == $allowed)`: the fire filter.
-        //   - `--argjson allowed`: pass the id as a JSON number so negative
-        //     group chat ids compare correctly (a string compare never matches
-        //     the numeric `.chat.id`).
+        // Regression guard: the watcher must relay only the trust-on-first-use
+        // claimed owner chat, not any inbound sender. `--argjson allowed`
+        // passes the id as a JSON number so negative group chat ids compare
+        // correctly (a string compare never matches the numeric `.chat.id`).
         let hp = find_by_slug("telegram")
             .unwrap()
             .watcher
@@ -799,11 +644,9 @@ mod tests {
             );
         }
 
-        // The cursor MUST advance over the unfiltered result, BEFORE the owner
-        // filter runs. If the advance were gated behind the owner filter,
-        // strangers' updates would never be consumed and would re-poll forever,
-        // wedging the getUpdates cursor. Lock the ordering: the cursor
-        // computation precedes the owner-filtered fire payload.
+        // Cursor MUST advance over the unfiltered result BEFORE the owner
+        // filter runs, or strangers' updates never get consumed and re-poll
+        // forever, wedging the cursor.
         let cursor_advance = cmd
             .find("CURSOR=\"$((LAST + 1))\"")
             .expect("post_process must advance the cursor");
@@ -820,10 +663,8 @@ mod tests {
 
     #[test]
     fn telegram_entry_carries_post_install_claim_note() {
-        // The owner gate is trust-on-first-use, so the user must be told to
-        // message the bot promptly to claim it before a stranger can. That
-        // instruction rides `post_install_note`, relayed by the agent at
-        // install time. Lock its load-bearing intent.
+        // Trust-on-first-use gate: post_install_note must tell the user to
+        // claim the bot promptly before a stranger can.
         let entry = find_by_slug("telegram").unwrap();
         let note = entry
             .post_install_note
@@ -839,10 +680,8 @@ mod tests {
 
     #[test]
     fn watcher_reuse_strategy_validates_against_companion_mcp() {
-        // For ReuseFromCompanionMcp on the watcher half, every mcp_env_var
-        // named in pairs must actually be declared by the companion mcp's
-        // env_credentials. Otherwise install would fail at runtime
-        // referring to a non-existent credential.
+        // ReuseFromCompanionMcp pairs must name only env vars the companion
+        // MCP actually declares, or install fails referencing a nonexistent credential.
         for entry in catalog() {
             let Some(watcher) = entry.watcher.as_ref() else {
                 continue;
@@ -876,12 +715,9 @@ mod tests {
 
     #[test]
     fn http_reuse_strategy_validates_against_companion_halves() {
-        // For ReuseFromCompanionWatcher, the named env_var must be
-        // declared in the companion watcher's Collect specs (or via
-        // ReuseFromCompanionMcp pairs if that watcher itself reuses
-        // from MCP). For ReuseFromCompanionMcp, same check as the
-        // watcher version. Catches mistyped env var names at the data
-        // level.
+        // ReuseFromCompanionWatcher/Mcp env vars must be declared by the
+        // companion's Collect specs (or its own reuse pairs) — catches
+        // mistyped env var names at the data level.
         for entry in catalog() {
             let Some(http) = entry.http_integration.as_ref() else {
                 continue;
@@ -910,8 +746,7 @@ mod tests {
                     let watcher = entry.watcher.as_ref().expect(
                         "ReuseFromCompanionWatcher on http requires entry.watcher to be Some",
                     );
-                    // Watcher's Collect strategy declares env_vars; a
-                    // ReuseFromCompanionMcp watcher carries them in pairs.
+                    // Collect declares env vars directly; ReuseFromCompanionMcp via pairs.
                     let declared: Vec<&str> = match &watcher.credential_strategy {
                         WatcherCredentialStrategy::Collect { specs } => {
                             specs.iter().map(|s| s.name.as_str()).collect()
@@ -936,9 +771,8 @@ mod tests {
 
     #[test]
     fn http_url_inline_entries_have_credential_placeholder() {
-        // UrlInline auth_kind requires `{{$credential}}` somewhere in
-        // the URL; otherwise http_integration bails at request time. Catch
-        // at the data level.
+        // UrlInline auth_kind requires {{$credential}} in the URL, or
+        // http_integration bails at request time.
         for entry in catalog() {
             let Some(http) = entry.http_integration.as_ref() else {
                 continue;
@@ -958,9 +792,8 @@ mod tests {
         }
     }
 
-    /// Outcome of running the telegram `poll_command` end-to-end in a
-    /// throwaway workspace: what it emitted to stdout (the fire payload),
-    /// the claimed-owner state file, the advanced offset cursor, and exit.
+    /// Outcome of running telegram `post_process` end-to-end in a throwaway
+    /// workspace: stdout (fire payload), claimed-owner file, cursor, exit.
     #[cfg(unix)]
     struct TelegramPollOutcome {
         /// The `fire` field post_process emitted (owner-filtered payload, or
@@ -976,17 +809,11 @@ mod tests {
         exit_ok: bool,
     }
 
-    /// Drive the ACTUAL catalog telegram `post_process` against a fixture
-    /// `getUpdates` response fed on stdin — exactly how the http_poll runtime
-    /// feeds it — in a throwaway workspace. Returns `None` (skip) if `bash`/`jq`
-    /// aren't available, matching the `bash -n` parse test's convention.
-    ///
-    /// Behavioral coverage of the security gate (claim + owner-filter + offset
-    /// advance + ack selection) through the real script — and with NO
-    /// credential env and NO network, since the leak fix means the shell does
-    /// neither. A refactor that breaks the gate while keeping the asserted
-    /// phrases (filtering before advancing the cursor, string-comparing the
-    /// chat id) fails here.
+    /// Drives the real catalog telegram `post_process` against a fixture
+    /// `getUpdates` response fed on stdin (as http_poll does), in a
+    /// throwaway workspace. Returns `None` if `bash`/`jq` are unavailable.
+    /// Covers the security gate (claim + owner-filter + cursor advance + ack
+    /// selection) with no credential env and no network.
     #[cfg(unix)]
     fn run_telegram_post_process(
         getupdates_json: &str,
@@ -1025,8 +852,8 @@ mod tests {
             .expect("spawn post_process");
         {
             use std::io::Write;
-            // Drop the handle after writing so `$(cat)` sees EOF. The fixture is
-            // far smaller than the pipe buffer, so this can't deadlock.
+            // Drop stdin after writing so `$(cat)` sees EOF; fixture is much
+            // smaller than the pipe buffer, so this can't deadlock.
             child
                 .stdin
                 .take()
@@ -1056,17 +883,15 @@ mod tests {
         })
     }
 
-    /// Behavioral end-to-end coverage of the owner gate (telegram-owner-pairing)
-    /// driven through the real `post_process`. Closes the gap where every gate
-    /// assertion was string-presence only: claim, owner-filter, stranger-drop,
-    /// negative-id numeric compare, the unpaired no-claim exit, and cursor-
-    /// advance-over-the-full-result are all exercised against the real script.
+    /// End-to-end coverage of the owner gate through the real
+    /// `post_process`: claim, owner-filter, stranger-drop, negative-id
+    /// compare, unpaired no-claim exit, and cursor-advance, all exercised
+    /// behaviorally (not just string-presence assertions).
     #[cfg(unix)]
     #[test]
     fn telegram_post_process_owner_gate_behavioral() {
-        // Case 1 — unpaired: the first message (owner 12345) claims ownership;
-        // a stranger (999) in the SAME batch is dropped from the fire payload,
-        // but the cursor still advances past it.
+        // Case 1 — unpaired: first message (owner 12345) claims ownership; a
+        // stranger (999) in the same batch is dropped from fire, but cursor advances.
         let Some(o) = run_telegram_post_process(
             r#"{"ok":true,"result":[{"update_id":100,"message":{"message_id":1,"chat":{"id":12345},"text":"hi owner"}},{"update_id":101,"message":{"message_id":2,"chat":{"id":999},"text":"hi stranger"}}]}"#,
             None,
@@ -1093,9 +918,8 @@ mod tests {
             Some("102"),
             "cursor must advance past ALL updates"
         );
-        // The typing-indicator ack (Saturn issues it from these ids) is the same
-        // gate as the fire: the owner's chat gets a typing… ping, the stranger
-        // must NOT — even a chat action confirms the bot exists.
+        // Ack uses the same gate as fire: owner gets the typing ping, stranger
+        // must not — even a chat action confirms the bot exists.
         let ack = o.ack.to_string();
         assert!(
             ack.contains(r#""chat_id":12345"#),
@@ -1155,9 +979,8 @@ mod tests {
             o3.fire
         );
 
-        // Case 4 — unpaired, non-message-only batch (channel_post): claims
-        // nothing, fires nothing, exits 0 cleanly, yet still advances the
-        // cursor. Locks the unpaired no-claim exit path.
+        // Case 4 — unpaired, non-message batch (channel_post): claims/fires
+        // nothing, exits 0, but cursor still advances.
         let o4 = run_telegram_post_process(
             r#"{"ok":true,"result":[{"update_id":400,"channel_post":{"message_id":5,"chat":{"id":42}}}]}"#,
             None,

@@ -124,24 +124,22 @@ async fn exa_sends_api_key_header_and_translates_response() {
         .await
         .expect("exa search");
 
-    // Exa doesn't echo the query in its response; we carry it through from the
-    // request.
+    // Exa's response omits the query; we carry it through from the request.
     assert_eq!(resp.query, "rust async");
     assert_eq!(resp.results.len(), 2);
 
-    // First result: all fields populated.
     assert_eq!(resp.results[0].title, "Tokio");
     assert_eq!(resp.results[0].url, "https://tokio.rs");
     assert_eq!(resp.results[0].content, "async runtime");
     assert_eq!(resp.results[0].score, Some(0.88));
 
-    // Second result: null title and text coerce to empty strings, null score drops.
+    // Null title/text coerce to empty strings; null score drops to None.
     assert_eq!(resp.results[1].title, "");
     assert_eq!(resp.results[1].url, "https://example.com/no-title");
     assert_eq!(resp.results[1].content, "");
     assert_eq!(resp.results[1].score, None);
 
-    // Exa doesn't hit its /answer endpoint in this backend — answer is always None.
+    // Exa backend never hits /answer; response.answer is always None.
     assert!(resp.answer.is_none());
 }
 

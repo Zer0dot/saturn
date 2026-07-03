@@ -10,13 +10,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-/// Validate a just-unpacked skill the same way the multipart import + POST
-/// paths do — `unpack_tar_gz` enforces structure only. Returns the error
-/// Response to send; the caller soft-deletes the unpacked dir on `Err`.
-///
-/// `Err` is `Response` (heavy because it carries a `Body`) — boxing it would
-/// cost an alloc per error path without removing the underlying Response
-/// weight; the API-layer pattern is consistent across the module.
+/// Validates a just-unpacked skill (`unpack_tar_gz` only enforces structure);
+/// caller soft-deletes the dir on `Err`. `Response` is heavy regardless, so
+/// `Err` stays unboxed here, consistent with the rest of api/.
 #[allow(clippy::result_large_err)]
 fn validate_unpacked_skill(
     state: &AppState,
@@ -73,9 +69,8 @@ pub(super) async fn import_skill(
         return storage_error(e);
     }
 
-    // Read all parts. Caller can send either a single `archive` field
-    // containing .tar.gz / .zip, OR multiple file fields (SKILL.md + others)
-    // where one is named SKILL.md / SKILL.MD case-insensitively.
+    // Caller sends either a single `archive` field (.tar.gz/.zip) or multiple
+    // file fields (SKILL.md + others), SKILL.md matched case-insensitively.
     let mut archive: Option<(String, Vec<u8>)> = None;
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
 
@@ -117,22 +112,16 @@ pub(super) async fn import_skill(
 
     let skill_name = if let Some((fname, bytes)) = archive {
         if fname.ends_with(".zip") {
-            // v1: zip imports out of scope — only .tar.gz today
-            // (Anthropic ships skills as directories; tarballing is the
-            // natural shape). Wire up zip in a follow-up phase if browser
-            // packagers actually produce .zip in the wild.
+            // Only .tar.gz is supported; skills ship as directories, so tarballing fits.
             return error_response(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "zip_not_supported",
                 ".zip imports not supported yet; package as .tar.gz instead",
             );
         }
-        // `unpack_tar_gz` checks STRUCTURE only (single top dir, SKILL.md
-        // present, no traversal, size budget, file/dir entries). Run the same
-        // name / frontmatter / extension gauntlet the multipart path enforces —
-        // otherwise a crafted tarball lands a skill with an invalid name, a
-        // name≠dir mismatch, an oversized/angle-bracket description, or a
-        // disallowed file type. Roll the unpacked dir back on any failure.
+        // unpack_tar_gz only validates structure; also run name/frontmatter/
+        // extension checks or a crafted tarball can land an invalid name, a
+        // name≠dir mismatch, or a disallowed file type. Roll back on failure.
         match skills::storage::unpack_tar_gz(
             &root,
             &bytes,
@@ -186,7 +175,6 @@ pub(super) async fn import_skill(
             );
         }
 
-        // Write SKILL.md + sidecar.
         let now = chrono::Utc::now().timestamp();
         let sidecar = SaturnSidecar {
             created_by_agent_id: None,
@@ -203,7 +191,6 @@ pub(super) async fn import_skill(
         ) {
             return storage_error(e);
         }
-        // Write supporting files.
         for (idx, (fname, bytes)) in parts.iter().enumerate() {
             if idx == skill_md_idx {
                 continue;
@@ -246,7 +233,6 @@ pub(super) async fn import_skill(
         return resp;
     }
 
-    // Index the new skill.
     let raw = match skills::storage::read_skill_md(&root, &skill_name) {
         Ok(s) => s,
         Err(e) => return storage_error(e),

@@ -35,10 +35,8 @@ pub fn Canvas() -> Element {
             class: "flex-1 w-full bg-gray-950",
             style: "min-height: 0; cursor: {cur};",
 
-            // Pan: mousedown on empty space (skip if dragging or creating).
-            // Also explicitly dismisses any open floating panels — native
-            // popover light-dismiss is unreliable when the click target is
-            // inside an SVG, so we close them ourselves.
+            // Pan on empty space; also closes floating panels here since native
+            // popover light-dismiss is unreliable for SVG click targets.
             onmousedown: move |evt| {
                 let ui_read = ui.read();
                 if ui_read.dragging_node.is_none()
@@ -48,9 +46,8 @@ pub fn Canvas() -> Element {
                     let close_questions = ui_read.questions_panel_open;
                     let close_files = ui_read.files_panel_open;
                     drop(ui_read);
-                    // Page coords seed the click-vs-drag threshold (compared
-                    // against page coords in the node click handler); the ghost
-                    // pointer tracks canvas-element coords.
+                    // Page coords seed the click-vs-drag threshold (node click
+                    // handler compares page coords); ghost uses element coords.
                     let coords = evt.page_coordinates();
                     let el = evt.element_coordinates();
                     let mut ui_w = ui.write();
@@ -66,11 +63,8 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Mousemove: handle pan, node drag, or creation preview.
-            // Coordinates are canvas-element-relative (the SVG is the event
-            // target and doesn't move under pan/zoom), so gesture deltas stay
-            // correct and `last_mouse_*` always lands in the frame the placement
-            // ghost reads — no page/element frame mismatch after a pan or drag.
+            // Pan/drag/creation preview use element-relative coords (SVG doesn't
+            // move under pan/zoom) so deltas stay correct and match the ghost's frame.
             onmousemove: move |evt| {
                 let el = evt.element_coordinates();
                 let mx = el.x;
@@ -79,8 +73,7 @@ pub fn Canvas() -> Element {
                 let ui_read = ui.read();
                 let panning = ui_read.panning;
                 let dragging = ui_read.dragging_node.clone();
-                // Both placement modes (new-agent + restore) track the cursor to
-                // drive the ghost preview.
+                // Both placement modes (new-agent + restore) drive the ghost preview.
                 let creating = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
                 let zoom = ui_read.camera.zoom;
                 drop(ui_read);
@@ -90,7 +83,6 @@ pub fn Canvas() -> Element {
                 };
 
                 if creating {
-                    // Track cursor for the ghost preview.
                     let mut p = pointer.write();
                     p.last_mouse_x = mx;
                     p.last_mouse_y = my;
@@ -100,10 +92,7 @@ pub fn Canvas() -> Element {
                     let mut ui_w = ui.write();
                     ui_w.camera.x += dx;
                     ui_w.camera.y += dy;
-                    // Mirror onto the parallax tracker so the backdrop ring
-                    // band + starfield follow the pan. Zoom intentionally
-                    // doesn't touch this — that's how the backdrop stays
-                    // still when the user scrolls to zoom.
+                    // Mirror pan onto parallax tracker so backdrop follows; zoom doesn't.
                     ui_w.parallax_pan.0 += dx;
                     ui_w.parallax_pan.1 += dy;
                     ui_w.camera_anim_id = None;
@@ -112,9 +101,7 @@ pub fn Canvas() -> Element {
                     p.last_mouse_x = mx;
                     p.last_mouse_y = my;
                 } else if let Some(node_id) = dragging {
-                    // Capture a position snapshot on the first frame of this
-                    // drag so `broadcast_settle_diff` can later send updates
-                    // for tethered neighbors the sim pushes while we drag.
+                    // Snapshot once; broadcast_settle_diff needs neighbor positions too.
                     if ui.peek().drag_snapshot.is_none() {
                         let snap: std::collections::HashMap<String, (f64, f64)> = positions
                             .read()
@@ -159,17 +146,13 @@ pub fn Canvas() -> Element {
                     p.last_mouse_x = mx;
                     p.last_mouse_y = my;
                     drop(p);
-                    // Only flip the sim on once per drag — writing every frame
-                    // would re-render every `sim.read()` subscriber (HistoryView
-                    // reads `sim.params.history_batch_size`) at 60Hz.
+                    // Flip sim once per drag; per-frame writes re-render at 60Hz.
                     if !sim.peek().running {
                         sim.write().running = true;
                     }
                 }
 
-                // Broadcast cursor position to other users via viz-server WS.
-                // Throttled to ~30Hz. Uses element coords → world space so
-                // all users see the cursor at the same graph-relative position.
+                // Broadcast cursor at ~30Hz; convert to world space so it's graph-relative.
                 if !panning && !creating {
                     let now = js_sys::Date::now();
                     if now - last_cursor_send() >= 33.0 {
@@ -184,15 +167,11 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Mouseup: stop pan, drag, or place new node
             onmouseup: move |evt| {
                 let mut ui_w = ui.write();
 
-                // Restore-placement: an armed terminated agent is dropped at the
-                // click coordinate. We place + open the panel optimistically,
-                // then fire the restore call and roll back on failure (e.g. the
-                // name was reclaimed by a live agent). The `agent.restored` SSE
-                // echo is idempotent against this optimistic node.
+                // Optimistic restore-placement; rolls back on failure (e.g. name
+                // reclaimed). `agent.restored` SSE echo is idempotent against this node.
                 if let Some(draft) = ui_w.restoring_agent.take() {
                     let el = evt.element_coordinates();
                     let (wx, wy) = ui_w.camera.screen_to_world(el.x, el.y);
@@ -220,16 +199,12 @@ pub fn Canvas() -> Element {
                     let mut toasts_c = toasts;
                     wasm_bindgen_futures::spawn_local(async move {
                         if let Err(e) = crate::net::api::restore_agent(&id).await {
-                            // Roll back the optimistic node — the agent stays
-                            // terminated server-side.
+                            // Roll back — the agent stays terminated server-side.
                             graph_c.write().nodes.remove(&id);
                             positions_c.write().positions.remove(&id);
                             {
                                 let mut ui_w = ui_c.write();
-                                // Undo the optimistic panel-open: drop the stale
-                                // per-node card and, if this agent was the
-                                // selection, deselect + close the panel so no
-                                // empty chat lingers for the removed node.
+                                // Undo optimistic panel-open: drop card, deselect, close.
                                 ui_w.cards.remove(&id);
                                 if ui_w.selected_node.as_deref() == Some(id.as_str()) {
                                     ui_w.selected_node = None;
@@ -250,8 +225,7 @@ pub fn Canvas() -> Element {
                     return;
                 }
 
-                // Node creation from sidebar drag (agents only — effect/trigger
-                // node creation is retired; the sidebar exposes only agents).
+                // Node creation from sidebar drag (agents only).
                 if let Some(_node_type_id) = ui_w.creating_node.take() {
                     let el = evt.element_coordinates();
                     let (wx, wy) = ui_w.camera.screen_to_world(el.x, el.y);
@@ -261,9 +235,7 @@ pub fn Canvas() -> Element {
 
                     let local_id = format!("local-{num}");
 
-                    // Empty title — user types a name and commits with Enter
-                    // (or the debounced save fires). Agent is not created in
-                    // Saturn until the user commits a name.
+                    // Empty title: agent isn't created in Saturn until named.
                     let node = AgentNode::new(
                         local_id.clone(), String::new(), None, None, None,
                     );
@@ -273,27 +245,19 @@ pub fn Canvas() -> Element {
                         Position { x: wx, y: wy, pinned: true, ..Default::default() },
                     );
                     sim.write().running = true;
-                    // Open the agent panel so the user lands directly in the
-                    // chat/config view of the agent they just created — matches
-                    // NodesPanel's selection behavior so the two creation paths
-                    // converge on the same end state.
+                    // Open the panel on Chat with the name editor focused — same
+                    // end state as NodesPanel creation; composer greyed until named.
                     let mut ui_w2 = ui.write();
-                    // Land on Chat with the header name editor focused; the
-                    // composer stays greyed until the draft is named + saved.
                     ui_w2.card_mut(&local_id).tab = Some("chat".to_string());
                     ui_w2.focus_name_edit = Some(local_id.clone());
                     ui_w2.selected_node = Some(local_id);
                     ui_w2.agent_panel_open = true;
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
-                    // Mark for settle-diff. SimLoop runs the broadcast on the
-                    // next equilibrium; the 3s timeout below is a safety net
-                    // in case the sim never settles (user keeps poking).
+                    // SimLoop broadcasts settle-diff once the sim reaches equilibrium.
                     ui_w.pending_settle_broadcast = ui_w.drag_snapshot.is_some();
                     drop(ui_w);
-                    // Unpin agent so physics resumes after release. Effects
-                    // don't participate in sim so pinned state is irrelevant
-                    // for them.
+                    // Unpin so physics resumes after release.
                     let (x, y) = {
                         let mut pos_w = positions.write();
                         let pos = pos_w.positions.entry(node_id.clone()).or_default();
@@ -311,13 +275,11 @@ pub fn Canvas() -> Element {
                             pinned: false,
                         },
                     );
-                    // Wake the sim so link/repulsion forces settle after the drag
+                    // Wake the sim so forces settle after the drag.
                     sim.write().running = true;
 
-                    // Safety timeout: if the sim never drops below equilibrium
-                    // (e.g. user is still poking sliders), force the settle
-                    // broadcast after 3s. If SimLoop already ran it,
-                    // `pending_settle_broadcast` is false and this no-ops.
+                    // Safety net: force settle broadcast after 3s if sim never
+                    // settles; no-op if SimLoop already ran it.
                     wasm_bindgen_futures::spawn_local(async move {
                         gloo_timers::future::TimeoutFuture::new(3000).await;
                         crate::helpers::drag_settle::broadcast_settle_diff(
@@ -330,12 +292,8 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Mouse leave: stop in-progress pan/drag. `creating_node` (set by
-            // the floating + button or future drag-from-launcher) is NOT
-            // cleared here — the user often arms placement, then sweeps the
-            // cursor off the canvas to dismiss a tooltip or reach the toolbar.
-            // The intent persists across that; Esc + the button's own
-            // toggle-off are the cancellation paths.
+            // Stops pan/drag but NOT `creating_node` — armed placement must
+            // survive a cursor sweep off-canvas; Esc/toggle-off cancel it.
             onmouseleave: move |_| {
                 let mut ui_w = ui.write();
                 ui_w.panning = false;
@@ -349,12 +307,8 @@ pub fn Canvas() -> Element {
                 }
             },
 
-            // Zoom: scroll wheel toward cursor
             onwheel: move |evt| {
-                // The canvas SVG owns wheel for camera zoom; there is nothing
-                // native to scroll inside it. Without this, a trackpad pinch
-                // (ctrl+wheel) past the zoom cap falls through to the browser's
-                // native ctrl+wheel page-zoom, growing the whole interface.
+                // Needed: ctrl+wheel past the zoom cap hits native page-zoom.
                 evt.prevent_default();
 
                 let delta = evt.delta();
@@ -374,16 +328,13 @@ pub fn Canvas() -> Element {
                 ui_w.camera_anim_id = None;
             },
 
-            // Saturn chart backdrop, all viewport-anchored. Starfield sits
-            // between the gradient/dot stack and the ring band — slower
-            // parallax than the rings so they read as deeper background.
+            // Backdrop layers: starfield parallaxes slower than ring band for depth.
             BackdropDefs {}
             ViewportBackdrop {}
             ViewportStarfield {}
             ViewportRingBand {}
 
-            // Camera transform group — only the network itself zooms/pans
-            // at full rate; everything behind it parallaxes (or sits still).
+            // Only the network zooms/pans at full rate; backdrop parallaxes.
             g {
                 transform: "{transform}",
                 GraphLayer {}
@@ -402,9 +353,8 @@ fn cursor(ui: &UiState) -> &'static str {
     }
 }
 
-/// Clamp a camera zoom level to the supported range. Floor 0.5× keeps the
-/// graph readable on zoom-out; the 5× ceiling is the in-canvas cap that the
-/// onwheel handler enforces in place of native browser page-zoom.
+/// Clamps camera zoom: 0.5× floor keeps the graph readable, 5× ceiling is
+/// the in-canvas cap replacing native page-zoom.
 fn clamp_zoom(z: f64) -> f64 {
     z.clamp(0.5, 5.0)
 }

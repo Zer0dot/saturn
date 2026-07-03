@@ -21,17 +21,10 @@ use super::utilities::{
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
-    /// Build the per-turn tool catalog: builtin tools + HTTP-integration
-    /// derived tools + namespaced MCP tools (`mcp_<name>_<tool>`). Also
-    /// returns the snapshot of integrations attached to this agent and the
-    /// dispatch map from namespaced names → `(integration_id, original_name)`
-    /// used by `execute_tool`'s `mcp_*` branch.
-    ///
-    /// Called at turn start AND mid-turn after any integration-mutating tool
-    /// (see `INTEGRATION_MUTATING_TOOLS`) — without the second call, agents
-    /// would have to end the turn just to make a newly-attached integration's
-    /// tools callable. With it, an agent can `attach_integration` to an existing
-    /// MCP server and call `mcp_<name>_<tool>` in the same round.
+    /// Builds the per-turn tool catalog (builtin + HTTP-integration +
+    /// namespaced MCP tools) and the namespaced → `(integration_id, name)`
+    /// dispatch map `execute_tool` uses for `mcp_*` calls. Re-run mid-turn
+    /// after integration-mutating tools so new integrations work same-turn.
     async fn build_tool_artifacts(
         &self,
         agent: &Agent,
@@ -41,27 +34,12 @@ impl ExecutorContext {
         std::collections::HashMap<String, (String, String)>,
     ) {
         let mut tools_def = tools::get_tool_definitions();
-        // Track tool names already in `tools_def` so duplicates from any
-        // injection path get dropped instead of poisoning the LLM call.
-        // Without this, two integrations sharing a tool_name (e.g. two
-        // catalog installs of the same slug under different
-        // `name_prefix`) produce duplicate function definitions and the
-        // OpenAI-shaped client returns 400 "function name X is
-        // duplicated" every turn — unrecoverable loop. The
-        // `validate_http_integration_tool_name` gate is the primary
-        // prevention; this is defense in depth so a duplicate that
-        // slipped in via any other path (DB-level edit, future
-        // attach-existing flow, etc.) doesn't take an agent permanently
-        // dark.
+        // Dedup tool names across injection paths (colliding names cause a
+        // 400 loop) — defense-in-depth beyond validate_http_integration_tool_name.
         let mut seen_tool_names: std::collections::HashSet<String> =
             tools_def.iter().map(|t| t.name.to_string()).collect();
-        // Ephemeral forks inherit the parent's HTTP + MCP integration tool
-        // suite. The spec's "killer use case" — schedule fires that dispatch
-        // attached bot APIs (telegram_send_message, mcp_*), and ask_agent
-        // forks answering with the target's tools — requires this. Tool
-        // defs become byte-identical with the parent so prompt cache stays
-        // tight. `create_ephemeral_agent` deliberately doesn't copy
-        // `agent_integrations` rows; this lookup is the runtime read.
+        // Ephemeral forks inherit the parent's integration tools via this
+        // lookup (rows aren't copied) so defs stay byte-identical for cache hits.
         let lookup_id = agent.ephemeral_parent_id.as_deref().unwrap_or(&agent.id);
         let injected_integrations = db::get_integrations_for_agent(&self.pool, lookup_id)
             .await
@@ -82,10 +60,8 @@ impl ExecutorContext {
                 tools_def.push(tool);
             }
         }
-        // MCP integrations: pull the catalog snapshot from the supervisor for
-        // each kind='mcp' integration. Skipped silently for integrations not
-        // yet registered (status=pending_credentials/error) — those reappear
-        // on the next refresh once status flips.
+        // Pull each kind='mcp' integration's tool snapshot from the
+        // supervisor; not-yet-registered ones are skipped and retried later.
         let mut mcp_namespace_map: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
         for integration in &injected_integrations {
@@ -117,11 +93,10 @@ impl ExecutorContext {
         (tools_def, injected_integrations, mcp_namespace_map)
     }
 
-    /// History + SSE side effects for an interrupt caught at a non-streaming
-    /// site (pre-LLM check, stream-connect race, post-tool-loop). A
-    /// silent-merge cause (`PriorityMessage`) does nothing — no framing row,
-    /// no INTERRUPTED badge — so the next turn folds the new message in. Other
-    /// causes write their framing entry (if any) and emit `AgentInterrupted`.
+    /// History + SSE side effects for an interrupt caught outside the
+    /// stream loop. Silent-merge causes (`PriorityMessage`) do nothing — no
+    /// framing row/badge, folded into the next turn. Other causes write
+    /// their framing entry and emit `AgentInterrupted`.
     async fn emit_interrupt_notice(
         &self,
         agent_id: &str,
@@ -145,13 +120,11 @@ impl ExecutorContext {
         Ok(())
     }
 
-    /// Interrupt caught mid-stream. Flushes buffered chunks to the live
-    /// preview, then: for a silent-merge cause, persists the partial answer
-    /// generated so far as a real assistant turn (the work is kept, not
-    /// overwritten by a framing notice — and that assistant turn keeps
-    /// user/assistant alternation for the next, merged turn; when there's no
-    /// partial output, `coalesce_consecutive_user_messages` handles it). For
-    /// other causes, falls back to the framing-notice path.
+    /// Interrupt caught mid-stream: flushes buffered chunks to the live
+    /// preview, then persists a silent-merge cause's partial answer as a
+    /// real assistant turn (keeps user/assistant alternation; no-output
+    /// case handled by `coalesce_consecutive_user_messages`). Other causes
+    /// fall back to the framing-notice path.
     #[allow(clippy::too_many_arguments)]
     async fn handle_stream_interrupt(
         &self,
@@ -173,8 +146,8 @@ impl ExecutorContext {
         self.emit_interrupt_notice(agent_id, cause).await
     }
 
-    /// Step 4: Stream LLM responses and execute tool calls in a loop.
-    /// Returns `(final_text, interrupted)`.
+    /// Streams LLM responses and executes tool calls in a loop. Returns
+    /// `Ok(true)` if interrupted, `Ok(false)` on normal completion.
     pub(super) async fn run_tool_loop(
         &self,
         agent: &Agent,
@@ -182,36 +155,28 @@ impl ExecutorContext {
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         github: Option<&GithubAuth>,
     ) -> Result<bool, ExecutorError> {
-        // Resolve at turn start; refreshed mid-turn after any tool that may
-        // have mutated `agent_integrations` (see `INTEGRATION_MUTATING_TOOLS`
-        // below) so newly-attached MCP / HTTP integrations become callable
-        // in the SAME turn — agents don't have to call e.g. attach_integration
-        // and then end the turn just to wait for re-injection.
+        // Resolved at turn start, refreshed mid-turn after any
+        // `INTEGRATION_MUTATING_TOOLS` call so newly-attached integrations
+        // become callable in the SAME turn.
         let (mut tools_def, mut injected_integrations, mut mcp_namespace_map) =
             self.build_tool_artifacts(agent).await;
-        // Token cost of the tool definitions sent on every LLM call. Cached
-        // because tool defs only mutate when an integration-mutating tool
-        // runs (see refresh below), and the per-iteration check would
-        // otherwise tokenize ~25 schemas every round.
+        // Token cost of tool defs sent every call; cached (defs mutate only
+        // on integration-mutating tools) to avoid re-tokenizing ~25 schemas/round.
         let mut tools_def_tokens = context::count_tools_def_tokens(&tools_def);
         let mut final_text = String::new();
         let max_tool_rounds = self.tools_config.max_tool_rounds;
         let send_message_dup_cap = self.tools_config.max_same_target_send_messages_per_turn;
         let mut tool_round = 0;
-        // Turn-scoped counter: key = format!("send_message:{to_agent}"); value
-        // = call count this turn. Closes the runaway-loop attractor where the
-        // LLM, seeing N small "queued" successes, fires another N in the next
-        // round and so on. Capped at `send_message_dup_cap`; over-cap calls
-        // get a synthetic Error result so the LLM gets a loud stop signal.
+        // Turn-scoped counter (key: "send_message:{to_agent}") closing the
+        // runaway-loop attractor where repeated "queued" successes trigger
+        // more sends; over-cap calls get a synthetic Error to stop the LLM.
         let mut send_message_dup_counter: HashMap<String, u32> = HashMap::new();
-        // Cap mid-turn compactions per turn so a freshly-compacted history
-        // that's still over the threshold (e.g., system_prompt + tools_def
-        // alone exceed it) doesn't spin forever; after this many compactions
-        // trip the guard in a single turn, fall back to defensive abort.
+        // Caps mid-turn compactions per turn so a still-over-threshold
+        // history (e.g. system_prompt + tools_def alone exceed it) doesn't
+        // spin forever; past this many, fall back to defensive abort.
         let mut mid_turn_compactions: u32 = 0;
         const MAX_MID_TURN_COMPACTIONS: u32 = 2;
-        // SSE stream batching: flush accumulated chunks to the client when either
-        // threshold is reached, whichever comes first.
+        // SSE stream batching: flush chunks when either threshold below is hit first.
         const CHUNK_BATCH_SIZE: u32 = 4; // max LLM chunks to buffer before flushing
         const CHUNK_BYTE_THRESHOLD: usize = 80; // max bytes to buffer before flushing
 
@@ -233,12 +198,9 @@ impl ExecutorContext {
                 break;
             }
 
-            // Check for interrupt before starting the LLM call. Drop the
-            // watch::Ref before any await — holding it across .await is not
-            // Send. The notice helper branches on cause: a priority message is
-            // a silent merge (no row, no badge — folded into the next turn);
-            // an operator stop writes its framing entry; a termination is a
-            // clean cut (the visualizer learns of it via `agent.terminated`).
+            // Interrupt check before the LLM call; copy cause out before any
+            // await (a held watch::Ref isn't Send). Priority = silent merge;
+            // operator stop writes framing; termination is a clean cut.
             let cause_opt = *interrupt_rx.borrow();
             if let Some(cause) = cause_opt {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Turn interrupted");
@@ -246,26 +208,10 @@ impl ExecutorContext {
                 return Ok(true);
             }
 
-            // Mid-turn compaction guard: if the prompt we'd send next
-            // (messages + tools_def) is already at/over the compaction
-            // threshold, compact in-line and continue the turn. The guard
-            // sits between rounds — at this point the previous round's
-            // assistant→tool→(maybe binary) is already saved to DB, so
-            // history is in a consistent state for `compact_history` to
-            // summarize. Continuing the loop with the compacted history
-            // means the agent doesn't lose a turn; the next LLM call gets
-            // `[system, summary]` + tools_def, which the summary's
-            // "Pending Items" / "Key State" sections preserve enough
-            // continuity for.
-            //
-            // Without in-line compaction, the alternative is end-turn-
-            // and-defer to post_turn_cleanup — but `needs_compaction`
-            // there checks history-only tokens (misses tools_def
-            // overhead), so the post-turn check often misses the trigger
-            // that fired here, and the next dispatch's pre-turn check
-            // misses it for the same reason → agent ends every turn
-            // immediately with no compaction ever running. That was the
-            // bug the user hit.
+            // If prompt tokens (messages + tools_def) hit threshold, compact
+            // in-line; history is DB-consistent between rounds so this is
+            // safe. post_turn_cleanup's needs_compaction only counts history
+            // tokens (misses tools_def), so deferring would never trigger.
             let prompt_tokens = context::count_history_tokens(messages) + tools_def_tokens;
             if prompt_tokens >= self.context_config.compact_threshold {
                 if mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS {
@@ -312,10 +258,8 @@ impl ExecutorContext {
                 .await
                 {
                     Ok(compacted) => {
-                        // Replace `messages` with [system_prompt,
-                        // ...compacted]. The system prompt sits at index 0
-                        // (placed by build_message_history); preserve it
-                        // and drop everything after.
+                        // Replace `messages` with [system_prompt, ...compacted];
+                        // system prompt is always at index 0 (build_message_history).
                         let system_msg = messages.first().cloned();
                         messages.clear();
                         if let Some(sys) = system_msg {
@@ -323,8 +267,7 @@ impl ExecutorContext {
                         }
                         messages.extend(compacted);
                         mid_turn_compactions += 1;
-                        // History prefix rewritten — let the frozen SKILLS
-                        // section refresh on the next turn's prompt build.
+                        // History prefix changed — invalidate cached SKILLS section.
                         crate::skills::prompt_cache::invalidate(
                             &self.skills_prompt_cache,
                             &agent.id,
@@ -354,13 +297,10 @@ impl ExecutorContext {
                 }
             }
 
-            // Build a fresh ChatRequest each iteration. Mark a rolling cache
-            // breakpoint on the last message so the whole prefix (tools +
-            // system + history up to here) caches; the next call reads it and
-            // writes only the newly-appended delta. Set on the clone, never the
-            // persistent `messages` vec, so markers don't accumulate across
-            // tool-loop rounds. Provider-agnostic — genai maps CacheControl per
-            // adapter (Anthropic content-part, OpenAI retention, others ignore).
+            // Fresh ChatRequest each iteration; cache breakpoint marks the
+            // last message so the prefix (tools+system+history) caches —
+            // set on the clone, never persistent `messages`, or markers
+            // accumulate across rounds. genai maps this per-provider.
             let chat_req = ChatRequest::new(with_tail_cache_breakpoint(messages.clone()))
                 .with_tools(tools_def.clone());
             // Provider hint for effort dialects (Moonshot thinking-disable);
@@ -379,20 +319,16 @@ impl ExecutorContext {
             let options =
                 stream_chat_options(&self.reasoning_effort, dispatch_provider, supports_disable);
 
-            // Phase A: Establish the stream connection (race against interrupt).
-            // `biased;` makes select! poll branches in source order, so a
-            // ready stream-result wins same-tick contention against an
-            // interrupt — without it, an unbiased select! can drop an
-            // already-resolved result when both branches are ready.
+            // Phase A: establish the stream connection, racing interrupt.
+            // `biased;` makes a same-tick ready stream-result win over the
+            // interrupt branch — unbiased select! could drop it otherwise.
             let stream_response = tokio::select! {
                 biased;
                 result = self.client.exec_chat_stream(self.model.as_str(), chat_req, Some(&options)) => result?,
                 _ = interrupt_rx.changed() => {
                     // Copy the value out so the Ref doesn't span the awaits
-                    // below. `signal` is the only writer and always sends
-                    // `Some(_)`; expect locks that invariant — a future caller
-                    // that sends `None` would surface as a clear panic, not
-                    // silent miscategorization.
+                    // below. `signal` always sends `Some(_)`; expect locks
+                    // that invariant so a future `None` sender panics loudly.
                     let cause = (*interrupt_rx.borrow())
                         .expect("interrupt::signal must always send Some(cause)");
                     info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
@@ -401,29 +337,26 @@ impl ExecutorContext {
                 }
             };
 
-            // Phase B: Consume stream chunks with per-chunk interrupt check and SSE emission.
+            // Phase B: consume chunks; per-chunk interrupt check + SSE emit.
             let mut stream = stream_response.stream;
             let mut stream_end = None;
             let mut chunk_buffer = String::new();
             let mut chunk_count: u32 = 0;
-            // Parallel buffer for reasoning/thinking deltas, batched + emitted
-            // on its own `agent.reasoning_chunk` channel so the UI can show live
-            // thinking distinctly from the answer.
+            // Parallel buffer for reasoning/thinking deltas, batched onto its
+            // own `agent.reasoning_chunk` channel so the UI shows thinking separately.
             let mut reasoning_buffer = String::new();
             let mut reasoning_count: u32 = 0;
             let mut interrupted = false;
-            // Full accumulators (the *_buffer strings are drained on each SSE
-            // flush). On a silent priority interrupt these let us persist the
-            // partial answer generated so far as a real assistant turn instead
-            // of discarding it.
+            // Full accumulators (*_buffer strings drain on each SSE flush) so
+            // a silent priority interrupt can persist the partial answer
+            // instead of discarding it.
             let mut full_response_text = String::new();
             let mut full_reasoning = String::new();
 
             loop {
-                // An interrupt already latched on a prior iteration:
-                // watch::changed only wakes on an UNSEEN transition, so the
-                // select below wouldn't fire for it. Copy the value out before
-                // any await — a held watch::Ref is not Send.
+                // An interrupt latched on a prior iteration: watch::changed
+                // only wakes on an UNSEEN transition, so the select below
+                // won't fire for it. Copy the value out before any await.
                 let cause_opt = *interrupt_rx.borrow();
                 if let Some(cause) = cause_opt {
                     info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted");
@@ -440,11 +373,9 @@ impl ExecutorContext {
                     break;
                 }
 
-                // Race the next chunk against a fresh interrupt so a priority
-                // message drops the in-flight chunk the instant it lands rather
-                // than blocking on the model's next token. `biased` lets a
-                // ready chunk win a same-tick race so a delivered token isn't
-                // dropped in favor of the interrupt.
+                // Race the next chunk against interrupt so a priority message
+                // lands instantly rather than waiting on the next token;
+                // `biased` lets a ready chunk win a same-tick race.
                 let next = tokio::select! {
                     biased;
                     chunk = stream.next() => chunk,
@@ -510,7 +441,7 @@ impl ExecutorContext {
                         stream_end = Some(end);
                         break;
                     }
-                    Some(Ok(_)) => {} // Start, ToolCallChunk, ThoughtSignatureChunk — captured by genai
+                    Some(Ok(_)) => {} // other chunk kinds: no-op here
                     Some(Err(e)) => {
                         self.flush_and_end_stream(
                             &agent.id,
@@ -531,7 +462,6 @@ impl ExecutorContext {
                 }
             }
 
-            // If interrupted during stream consumption, exit the tool loop
             if interrupted {
                 return Ok(true);
             }
@@ -559,11 +489,9 @@ impl ExecutorContext {
 
             // No tool calls = LLM is done with this message
             if tool_calls.is_empty() {
-                // Save final assistant response (text + reasoning, no tools).
-                // Must attach reasoning_content here too — the tool-call branch
-                // below does it via build_assistant_message_with_tools_and_reasoning,
-                // but a plain ChatMessage::assistant() would silently drop the
-                // captured thinking for pure-chat turns (the common case).
+                // Save final assistant response (text + reasoning). Must
+                // attach reasoning_content here too, or a plain
+                // ChatMessage::assistant() silently drops captured thinking.
                 if !final_text.is_empty() || reasoning_content.is_some() {
                     let assistant_msg = build_assistant_message_with_tools_and_reasoning(
                         &final_text,
@@ -576,9 +504,8 @@ impl ExecutorContext {
                 break;
             }
 
-            // Record substantive work for the skill scout's activity gate —
-            // this turn issued ≥1 tool call. Persistent agents only; recording
-            // ephemeral fork ids would leak the in-memory tracker.
+            // Record activity for the skill scout's gate (≥1 tool call this
+            // turn). Persistent agents only — ephemeral ids would leak the tracker.
             if agent.ephemeral_parent_id.is_none() {
                 crate::skills::scout::note_activity(&self.scout_tracker, &agent.id);
             }
@@ -623,26 +550,20 @@ impl ExecutorContext {
             };
             let mut tool_responses = Vec::new();
             let mut pending_binary_parts: Vec<ContentPart> = Vec::new();
-            // Parallel to `pending_binary_parts`: per-binary basename (history
-            // placeholder label) and real source path (outgoing-reference target).
+            // Parallel to `pending_binary_parts`: basename (history label)
+            // and real source path (outgoing-reference target).
             let mut pending_binary_paths: Vec<String> = Vec::new();
             let mut pending_binary_src_paths: Vec<String> = Vec::new();
-            // Set if the tool loop is broken by an operator-stop / priority
-            // interrupt. The post-loop block writes the framing message and
-            // emits AgentInterrupted using this cause.
+            // Set if the tool loop breaks on interrupt; the post-loop block
+            // writes the framing message and emits AgentInterrupted from this.
             let mut tool_loop_interrupted: Option<crate::interrupt::InterruptCause> = None;
 
             for (idx, call) in tool_calls.iter().enumerate() {
-                // Inter-call interrupt check: catches an interrupt that
-                // landed between two tool calls (no `execute_tool` in
-                // flight yet) so we don't kick off the next tool just to
-                // bail mid-execution. For terminations (`Terminated` cause)
-                // we skip the synthetic tool_result writes — the agent is
-                // dying, there's no next prompt to need balanced tool_use ↔
-                // tool_result, and a `{"interrupted":"...","cause":"terminated"}`
-                // entry would surface as a misleading tool error in the
-                // agent's final history. Same "clean cut" principle as the
-                // history-framing skip at the post-loop interrupt site.
+                // Inter-call interrupt check: catches an interrupt landed
+                // between tool calls, before the next kicks off. For
+                // `Terminated`, skip synthetic tool_result writes — no next
+                // prompt needs the tool_use/tool_result balance, and the
+                // entry would misleadingly read as a tool error in history.
                 let pre_cause = *interrupt_rx.borrow();
                 if let Some(cause) = pre_cause {
                     tool_loop_interrupted = Some(cause);
@@ -671,27 +592,12 @@ impl ExecutorContext {
                 ) {
                     ToolResult::Error(err)
                 } else {
-                    // Wrap execute_tool against the interrupt channel so a
-                    // long-running bash / HTTP integration doesn't pin the
-                    // executor past the operator's Stop click. Dropping the
-                    // tool future cancels it: `kill_on_drop` on the bash
-                    // spawn kills the OS process; HTTP-integration
-                    // `reqwest` calls drop the connection.
-                    //
-                    // `biased;` gives tool-completion priority over a
-                    // same-tick interrupt — an unbiased select! could drop
-                    // an instant-return tool's ToolResult and replace it
-                    // with a synthetic "interrupted" payload even though
-                    // the tool fully ran and committed side effects.
-                    //
-                    // At-most-once contract: dropping a Future in the
-                    // middle of a multi-DB-write tool (spawn_agent,
-                    // send_message+callback, create_* integration tools)
-                    // can leave partially-committed state visible. The
-                    // synthetic tool_result tells the LLM the call was
-                    // interrupted, but the partial DB writes persist.
-                    // Operator accepts this when hitting Stop; documented
-                    // as a follow-on for transactional tool handlers.
+                    // select! races execute_tool against interrupt; drop
+                    // cancels the future. `biased` favors a finished tool
+                    // over a same-tick interrupt. Caveat: dropping mid
+                    // multi-DB-write tools (spawn_agent, send_message+
+                    // callback, create_* integration) can partially commit
+                    // state the interrupted result won't undo — accepted.
                     tokio::select! {
                         biased;
                         r = tools::execute_tool(&tool_ctx, &call.fn_name, &call.fn_arguments) => r,
@@ -699,16 +605,12 @@ impl ExecutorContext {
                             let cause = (*interrupt_rx.borrow())
                                 .expect("interrupt::signal must always send Some(cause)");
                             tool_loop_interrupted = Some(cause);
-                            // Synthetic tool_results for the in-flight call
-                            // + every un-started remaining call. The
-                            // assistant message at line 884 already has
-                            // tool_use blocks for ALL of these; the LLM API
-                            // requires balanced tool_use ↔ tool_result so
-                            // the next prompt (if any) doesn't error.
-                            // Skipped for `Terminated`: no next prompt and
-                            // the synthetic entries would surface as
-                            // misleading tool errors in the agent's final
-                            // history (see the pre-call check above).
+                            // Synthetic tool_results for the in-flight call +
+                            // every un-started remaining one, since the
+                            // assistant message already has tool_use blocks
+                            // for all of them (API requires balanced
+                            // tool_use/tool_result). Skipped for `Terminated`
+                            // — see the pre-call check above.
                             for remaining in &tool_calls[idx..] {
                                 if let Some(payload) =
                                     interrupted_tool_result_payload(&remaining.fn_name, cause)
@@ -730,11 +632,10 @@ impl ExecutorContext {
                         s
                     }
                     ToolResult::SuccessWithBinary(v, parts) => {
-                        // `path` is the tool's real target (read_file's absolute
-                        // path, or read_upload's bare filename); `filename` is its
-                        // basename for the history placeholder. The reference points
-                        // at `path` so it names the actual file, not a same-named one
-                        // reconstructed under uploads_dir.
+                        // `path` is the tool's real target (read_file's abs
+                        // path or read_upload's bare filename); `filename` is
+                        // just the history-placeholder basename. Reference
+                        // `path`, not a same-named file reconstructed under uploads_dir.
                         let path = v
                             .get("path")
                             .and_then(|p| p.as_str())
@@ -768,34 +669,27 @@ impl ExecutorContext {
                 tool_responses.push(ToolResponse::new(call.call_id.clone(), content));
             }
 
-            // Save tool results message (includes synthetic "interrupted"
-            // entries when tool_loop_interrupted is set — keeps the
-            // tool_use ↔ tool_result balance for the next prompt).
+            // Save tool results (includes synthetic "interrupted" entries
+            // when tool_loop_interrupted — keeps tool_use/tool_result balance).
             let tool_msg = build_tool_results_message(tool_responses.clone());
             self.history_append_and_emit(&agent.id, &tool_msg, None, "self")
                 .await?;
 
-            // Tool loop was interrupted mid-execution. The assistant(tool_use)
-            // message and the (real + synthetic) tool_results are already
-            // saved above, so the tool_use ↔ tool_result balance holds for the
-            // next prompt. The notice helper then branches on cause: a priority
-            // message ends the turn silently (folded into the next turn), an
-            // operator stop writes its framing entry, a termination is a clean
-            // cut.
+            // Tool loop interrupted mid-execution; assistant + tool_results
+            // are already saved so the tool_use/tool_result balance holds.
+            // Notice helper branches on cause as elsewhere.
             if let Some(cause) = tool_loop_interrupted {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Tool execution interrupted");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
                 return Ok(true);
             }
 
-            // If tools returned binary content, inject as a user message so the LLM can see it.
-            // This is a genai workaround: Binary content parts are only serialized for user-role
-            // messages, so we fake a user message. We persist it to DB (for history reload) but
-            // do NOT emit an SSE event — the visualizer doesn't need to see this internal plumbing.
+            // genai workaround: Binary content parts only serialize for
+            // user-role messages, so inject a fake user message. Persisted
+            // to DB (history reload) but no SSE — internal plumbing only.
             let binary_msg = if !pending_binary_parts.is_empty() {
-                // History keeps the stripped placeholder copy; the outgoing copy
-                // degrades document binaries the target can't ingest (e.g. a PDF a
-                // tool returned, on Kimi/Moonshot) to a bash-extraction reference.
+                // History keeps the stripped placeholder; outgoing degrades
+                // incompatible binaries (e.g. PDF on Kimi) to a bash-extraction ref.
                 let (msg_stripped, outgoing) = split_binary_message(
                     pending_binary_parts,
                     self.model.as_str(),
@@ -816,7 +710,6 @@ impl ExecutorContext {
                 None
             };
 
-            // Append new messages for the next iteration.
             // Order matters: assistant(tool_calls) → tool(responses) → user(binary)
             messages.push(assistant_msg);
             for tr in tool_responses {
@@ -826,18 +719,10 @@ impl ExecutorContext {
                 messages.push(msg);
             }
 
-            // Mid-turn refresh: if any tool the agent just called is in the
-            // integration-mutating set, rebuild `tools_def` /
-            // `injected_integrations` / `mcp_namespace_map` so newly-attached
-            // tools become callable in the SAME turn (no end-turn-and-wait
-            // dance for the agent). Skipping the rebuild when nothing
-            // mutated keeps the hot path on a 0-cost branch.
-            //
-            // Why a name-allowlist rather than always-rebuild: rebuild costs
-            // one DB query + one read-lock-and-clone per registered MCP
-            // integration. Cheap, but not free; gating on tool name keeps
-            // the steady state (most rounds don't touch integrations) on the
-            // fast path.
+            // If a called tool mutates integrations, rebuild tools_def/
+            // injected_integrations/mcp_namespace_map so new integrations
+            // are callable same-turn. Name-gated, not always-rebuild: a
+            // rebuild costs a DB query + read-lock-clone per MCP integration.
             const INTEGRATION_MUTATING_TOOLS: &[&str] = &[
                 "create_http_integration",
                 "update_http_integration",
@@ -871,15 +756,9 @@ impl ExecutorContext {
 
 #[cfg(test)]
 mod tests {
-    /// The mid-turn compaction cap is local to `run_tool_loop` (a single
-    /// large function) and isn't exposed as a module-level const, so we
-    /// pin its value via source grep — the comment above the const names
-    /// the invariant ("after this many compactions trip the guard in a
-    /// single turn, fall back to defensive abort"), and the value
-    /// determines whether one compaction or two are permitted before the
-    /// abort path fires. A regression that drops it back to 1 would
-    /// re-introduce the off-by-one where the documented "two compactions
-    /// is plenty" intent and the actual behavior diverged.
+    /// Source-grep pin for MAX_MID_TURN_COMPACTIONS: the cap is local to
+    /// `run_tool_loop`, not a module-level const. Guards against a
+    /// regression back to 1, which would abort after just one compaction.
     #[test]
     fn mid_turn_compaction_cap_permits_two_compactions_before_abort() {
         let src = include_str!("streaming.rs");
@@ -889,9 +768,7 @@ mod tests {
              when `mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS`, so a \
              cap of 1 aborts after the FIRST compaction (off-by-one)."
         );
-        // Defense-in-depth: pin the comparison shape too so a refactor
-        // that changes `>=` to `>` doesn't silently turn the cap into "3
-        // compactions permitted" without anyone noticing.
+        // Also pin `>=` — changing to `>` would silently permit a third compaction.
         assert!(
             src.contains("mid_turn_compactions >= MAX_MID_TURN_COMPACTIONS"),
             "abort condition must remain `>=` — `>` would let one extra \
@@ -899,19 +776,11 @@ mod tests {
         );
     }
 
-    /// Source-level regression guard for the duplicate-tool-name death
-    /// loop observed 2026-05-04. When two integrations attached to the
-    /// same agent produced the same tool name (e.g. two catalog installs
-    /// of the telegram slug under different `name_prefix` values), both
-    /// landed in `tools_def` and the LLM client returned 400 "function
-    /// name X is duplicated" every turn — agent stuck forever. The
-    /// `validate_http_integration_tool_name` gate is the primary
-    /// prevention; `build_tool_artifacts` carries a `HashSet`-based
-    /// dedup as defense in depth so a duplicate that slipped in via any
-    /// other path (DB-level edit, future attach-existing flow,
-    /// concurrent install pre-validation race) doesn't take an agent
-    /// permanently dark. Lock the pattern in source so a future refactor
-    /// can't silently revert it.
+    /// Source-level regression guard: two integrations sharing a tool name
+    /// make the LLM client 400 "duplicated function name" every turn,
+    /// sticking the agent forever. `validate_http_integration_tool_name` is
+    /// the primary gate; this pins `build_tool_artifacts`'s HashSet-based
+    /// dedup as defense-in-depth against other paths (DB edits, races).
     #[test]
     fn build_tool_artifacts_dedupes_tool_names() {
         let src = include_str!("streaming.rs");
@@ -921,9 +790,8 @@ mod tests {
         let window_end = (fn_start + 4096).min(src.len());
         let window = &src[fn_start..window_end];
 
-        // Defense-in-depth dedup must use a set keyed on tool name and
-        // skip duplicates. We don't pin the exact identifier, but the
-        // load-bearing pieces must be present:
+        // Dedup must use a set keyed on tool name and skip duplicates;
+        // exact identifier not pinned, but these pieces must be present.
         assert!(
             window.contains("seen_tool_names"),
             "build_tool_artifacts must track tool names already seen so duplicate \
@@ -939,15 +807,13 @@ mod tests {
             "build_tool_artifacts must use HashSet::insert's bool return to \
              detect duplicates (false on collision)"
         );
-        // The duplicate path must `continue` (skip the push) — without
-        // this the integration is still added even though it's flagged.
+        // Duplicate path must `continue` — otherwise it's added despite being flagged.
         assert!(
             window.contains("continue;"),
             "build_tool_artifacts must skip duplicates with `continue;` after \
              the warn log; otherwise the dedup is decorative"
         );
-        // And it must log so operators can diagnose without grepping
-        // every turn's output.
+        // Must log too, so operators can diagnose without grepping every turn.
         assert!(
             window.contains("warn!"),
             "build_tool_artifacts must `warn!` on duplicates so operators can \

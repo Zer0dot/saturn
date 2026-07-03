@@ -1,13 +1,10 @@
 use crate::models::{AgentNode, AgentStatus, Edge, EdgeKey, Position, SimParams, SimState};
 use std::collections::HashMap;
 
-/// Pixels from parent center to each fork's orbit ring. Sized in lockstep
-/// with NODE_RADIUS (currently 10.5) + ring band so forks read as proximate
-/// probes rather than distant strangers.
+/// Pixels from parent center to each fork's orbit ring.
 pub const ORBIT_RADIUS: f64 = 45.0;
 
-/// Radians added to `SimState.orbit_angle` per frame. At 60 FPS this works out
-/// to a ~6s full revolution.
+/// Radians added to `SimState.orbit_angle` per frame (~6s revolution at 60 FPS).
 pub const ORBIT_ANGULAR_VEL_PER_TICK: f64 = std::f64::consts::TAU / (60.0 * 6.0);
 
 /// Node-node repulsion (inverse-square falloff). Operates over agent ids only.
@@ -104,16 +101,8 @@ pub fn apply_springs(
     }
 }
 
-/// Position each live ephemeral fork at a fixed-radius rotating offset from
-/// its `ephemeral_parent_id` target. Siblings sharing a parent are evenly
-/// spaced around the orbit ring (slot index = rank within sorted-by-id
-/// siblings).
-///
-/// Skips terminated forks (their position is frozen at last orbit point so the
-/// fade-out visual doesn't pop) and forks whose parent has no position
-/// recorded yet (avoids the (0, 0) origin pile-up). Advances
-/// `state.orbit_angle` once per call. Call this *every frame* regardless of
-/// force-sim sleep state so the orbit motion stays smooth.
+/// Positions each live fork at a rotating offset from its parent, siblings spaced
+/// evenly by id rank. Terminated forks freeze; parent-less skip. Call every frame.
 pub fn update_orbits(
     state: &mut SimState,
     nodes: &HashMap<String, AgentNode>,
@@ -124,10 +113,7 @@ pub fn update_orbits(
         return;
     }
 
-    // Group LIVE forks by parent so we can assign even slot offsets per orbit.
-    // Terminated forks fall out of the orbit ring on this pass — their
-    // position stays frozen at wherever they were last placed (visually they
-    // get faded by the Terminated opacity treatment in node.rs).
+    // Group live forks by parent to assign even slot offsets per orbit.
     let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
     for fork_id in &state.ephemeral_ids {
         let Some(node) = nodes.get(fork_id) else {
@@ -139,10 +125,7 @@ pub fn update_orbits(
         let Some(parent_id) = node.ephemeral_parent_id.as_deref() else {
             continue;
         };
-        // Skip when the target has no recorded position. Falling back to
-        // (0, 0) caused orphan-fork pile-up at the origin; leaving the fork's
-        // last-known position alone is the lesser evil (fork stays put while
-        // the target hydrates, then jumps into the ring on the next frame).
+        // No parent position yet: keep fork at last-known spot (avoids (0,0) pile-up).
         if !positions.contains_key(parent_id) {
             continue;
         }

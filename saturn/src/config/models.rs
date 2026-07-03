@@ -6,10 +6,8 @@ use crate::provider_keys::ProviderName;
 use std::collections::HashMap;
 
 impl Config {
-    /// Merged view of compiled-in built-in aliases (e.g. `kimi`) overlaid
-    /// with operator `[models.*]` entries. Operator entries with the same
-    /// key win — a `[models.kimi]` stanza in `saturn.toml` overrides the
-    /// built-in (custom Moonshot deployment, pinned model version, etc.).
+    /// Built-in aliases overlaid with operator `[models.*]` entries; operator
+    /// entries win on key collision.
     pub fn merged_models(&self) -> HashMap<String, ModelConfig> {
         let mut models = builtin_models();
         for (k, v) in &self.models {
@@ -18,20 +16,10 @@ impl Config {
         models
     }
 
-    /// Resolve a CLI model alias to a genai model string.
-    ///
-    /// Built-in CLI shortcuts (haiku/sonnet/opus) resolve via the bare-name
-    /// arm of the `BUILTIN_MODELS` table; the built-in `kimi` alias (and
-    /// operator `[models.*]` entries) resolve to namespaced
-    /// `adapter::model_name` strings via the merged models map. Anything
-    /// unknown passes through verbatim (genai native names like "openai::gpt-4o").
+    /// Resolve an alias to a genai model string: bare aliases resolve directly,
+    /// `kimi`/operator entries → namespaced `adapter::model_name`; else verbatim.
     pub fn resolve_model(&self, alias: &str) -> String {
-        // BUILTIN_MODELS table is the source-of-truth for built-in alias
-        // shapes. Bare-genai-name entries (no `::` in genai_name) resolve
-        // here directly — genai routes them by model name. Namespaced
-        // entries fall through to the merged_models() lookup below, which
-        // materializes them as ModelConfig rows (so the resolver picks up
-        // endpoint + byok_provider overrides).
+        // Namespaced entries use merged_models() for endpoint/byok overrides.
         if let Some(entry) = BUILTIN_MODELS
             .iter()
             .find(|m| m.id == alias && !m.genai_name.contains("::"))
@@ -44,21 +32,14 @@ impl Config {
             return format!("{}::{}", model_config.adapter, model_config.model_name);
         }
 
-        // Pass through verbatim (genai native model names)
+        // Pass through verbatim (genai native model names).
         alias.to_string()
     }
 
-    /// True if `value` is a known built-in (a floating alias `id` like `opus`
-    /// or a pinned version `id`/`genai_name` like `claude-opus-4-8`), an
-    /// operator `[models.*]` entry, or a raw namespaced genai model name. Used
-    /// by every API surface that accepts a model string (tier-models endpoint,
-    /// `POST /agents`, `PUT /agents/{id}`) to catch typos before they reach
-    /// dispatch and surface as a runtime adapter mis-route.
+    /// True if `value` is a known built-in id/genai_name, operator `[models.*]`
+    /// entry, or namespaced genai name — catches typos before dispatch.
     pub fn is_valid_model_value(&self, value: &str) -> bool {
-        // Registry-driven — the single source of truth for built-in values.
-        // Matching `genai_name` (not just `id`) is what lets an agent pin a
-        // bare concrete Anthropic version (`claude-opus-4-7`); without it,
-        // bare names fail here even though `resolve_model` passes them through.
+        // Also match genai_name so pinning a concrete version validates.
         if BUILTIN_MODELS
             .iter()
             .any(|m| m.id == value || m.genai_name == value)
@@ -68,18 +49,13 @@ impl Config {
         if self.merged_models().contains_key(value) {
             return true;
         }
-        // Namespaced genai model names (e.g. "openai::gpt-4o") pass through
-        // resolve_model verbatim and are valid by construction.
+        // Namespaced names pass through verbatim — valid by construction.
         value.contains("::")
     }
 }
 
-/// Whether the given resolved model (genai name, e.g. `openai::kimi-k2.6`)
-/// honors an explicit thinking-disable request. Looks the model up in
-/// `BUILTIN_MODELS` by `genai_name`; defaults to `true` for anything not in
-/// the table (operator/custom models — assume disable works unless we know
-/// otherwise). Only meaningful on the Moonshot `reasoning_effort=off` path,
-/// where `stream_chat_options` consults it before sending the disable body.
+/// Whether a resolved model honors thinking-disable; looks up `genai_name` in
+/// `BUILTIN_MODELS`, defaults `true` if unknown. Only used on Moonshot's off-path.
 pub fn model_supports_thinking_disable(genai_name: &str) -> bool {
     BUILTIN_MODELS
         .iter()
@@ -88,19 +64,15 @@ pub fn model_supports_thinking_disable(genai_name: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// One row of the per-dispatch overrides map. `byok_provider` (if set)
-/// takes precedence over `api_key_env`; mutual exclusion is enforced at
-/// config-load via `validate_model_config`. `resolved_key` is set only for
-/// DB-backed custom-provider models (decrypted in-memory; never serialized,
-/// redacted in `Debug`) and short-circuits auth to the carried key.
+/// Per-dispatch override row. `byok_provider` beats `api_key_env` (mutual
+/// exclusion enforced by `validate_model_config`); `resolved_key` short-circuits auth.
 #[derive(Clone, Default)]
 pub struct ModelOverride {
     pub endpoint: Option<String>,
     pub api_key_env: Option<String>,
     pub byok_provider: Option<ProviderName>,
-    /// Decrypted API key for a DB-backed custom-provider model. In-memory
-    /// only — loaded from the encrypted `credentials` row at startup / on
-    /// registry mutation. Takes precedence over every other auth branch.
+    /// Decrypted key for a DB-backed custom-provider model; in-memory only,
+    /// takes precedence over every other auth branch.
     pub resolved_key: Option<String>,
 }
 
@@ -115,76 +87,34 @@ impl std::fmt::Debug for ModelOverride {
     }
 }
 
-/// Map of full namespaced genai model string → override entry. Holds the
-/// merged `[models.X]` config entries (built-in aliases + operator overrides)
-/// plus DB-backed custom-provider models folded in at startup / on mutation.
-/// Wrapped in `Arc<RwLock<…>>` at the app layer: read by the genai resolver
-/// closure and the executor pre-LLM gate on every dispatch, rewritten (in
-/// place) when the custom-provider registry changes — no restart.
+/// Namespaced genai name → override entry; merges built-ins, operator
+/// overrides, DB custom models. `Arc<RwLock<…>>` at app layer — no restart needed.
 pub type ModelOverridesMap = HashMap<String, ModelOverride>;
 
-/// One row in the built-in model registry. Source-of-truth for every
-/// built-in model value an agent can hold; drives the `GET /api/v1/models`
-/// discovery endpoint, `Config::resolve_model`'s lookup, `builtin_models()`'s
-/// `ModelConfig` construction, and `Config::is_valid_model_value`.
-///
-/// Two row roles, distinguished by `is_alias`:
-/// - **Floating alias** (`is_alias = true`) — a tier shortcut (`opus`) whose
-///   `genai_name` is re-pointed to the newest release. These are the only
-///   rows that mutate, and the `[tiers]` defaults reference them by `id`.
-/// - **Pinned version** (`is_alias = false`) — an immutable concrete version
-///   (`claude-opus-4-8`). An agent pinned to one never drifts when an alias
-///   floats. This is how old and new models coexist: keep the old version
-///   row, append the new one.
-///
-/// `genai_name` is bare (`"claude-haiku-4-5"`) when genai auto-routes by
-/// model name to a built-in adapter, or namespaced (`"openai::kimi-k2.6"`)
-/// when alias-level routing is required (custom endpoint, alias-specific
-/// BYOK provider). Namespaced entries also need an `endpoint` value;
-/// `builtin_models()` materializes them into `ModelConfig` rows so the
-/// resolver picks up the override.
-///
-/// **Adding a model:** append a `is_alias = false` version row (never mutate
-/// an existing one — that retires the old model), then re-point the matching
-/// floating alias's `genai_name`/`label` to it.
+/// One row in the built-in registry. `is_alias` rows float to the newest
+/// release via `genai_name`; non-alias rows are immutable pinned versions.
+/// Add a model: append a pinned row, then re-point its alias.
 pub struct BuiltinModel {
     pub id: &'static str,
     pub genai_name: &'static str,
     pub provider: ProviderName,
     pub label: &'static str,
-    /// Custom endpoint URL — set for OpenAI-compatible providers like
-    /// Moonshot. `None` for native genai adapters that hit their default
-    /// endpoint.
+    /// Custom endpoint for OpenAI-compatible providers; `None` for native genai adapters.
     pub endpoint: Option<&'static str>,
-    /// Picker grouping hint (`cheap`|`normal`|`powerful`); surfaced by
-    /// `GET /models` as `tier_hint`. Display-only — not the `[tiers]` system.
+    /// Picker grouping hint, surfaced as `tier_hint`; display-only.
     pub tier_hint: Option<&'static str>,
     /// Featured in the picker's "Recommended" section.
     pub recommended: bool,
-    /// `true` for a floating tier shortcut (`opus`) that re-points to the
-    /// newest release; `false` for an immutable, pinnable concrete version
-    /// (`claude-opus-4-8`). Surfaced by `GET /models` so the picker can split
-    /// "latest" shortcuts from explicit version choices.
+    /// Floating tier shortcut vs. immutable pinnable concrete version.
     pub is_alias: bool,
-    /// Whether the provider honors an explicit "disable thinking" request for
-    /// this model. Consulted ONLY on the Moonshot `reasoning_effort=off` path
-    /// (`stream_chat_options` sends `thinking:{"type":"disabled"}`):
-    /// `kimi-k2.7-code` forces thinking on and 400s on `disabled`, so it is
-    /// `false`. `true` (and unused) for non-Moonshot rows.
+    /// Whether the provider honors thinking-disable; only used on Moonshot's
+    /// `reasoning_effort=off` path.
     pub supports_thinking_disable: bool,
 }
 
-/// Compiled-in registry of built-in models. Order is API-stable (the
-/// `GET /models` endpoint returns entries in this order): floating tier
-/// aliases first, then pinned concrete versions grouped by family.
-///
-/// The kimi entries are the only ones that require alias-level BYOK routing
-/// (namespaced `genai_name` + endpoint); the Anthropic entries dispatch via
-/// `AdapterKind::Anthropic` by bare model name and need no endpoint override.
+/// Compiled-in registry; order is API-stable (`GET /models`): floating
+/// aliases first, then pinned versions per family. Only kimi needs namespaced BYOK.
 pub const BUILTIN_MODELS: &[BuiltinModel] = &[
-    // --- Floating tier shortcuts. `genai_name`/`label` re-point to the
-    // newest release; the `[tiers]` defaults reference these by `id`. An
-    // agent pinned to one of these auto-upgrades when it floats.
     BuiltinModel {
         id: "haiku",
         genai_name: "claude-haiku-4-5",
@@ -218,11 +148,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         is_alias: true,
         supports_thinking_disable: true,
     },
-    // Endpoint matches the international (`.ai`) Moonshot deployment used
-    // in saturn.docker.toml — not the China-region (`.cn`) endpoint which
-    // requires a Chinese phone number. Alias name `kimi` matches the model
-    // family; BYOK slot is `moonshot` to match the `MOONSHOT_API_KEY`
-    // convention and the company-name pattern of every other provider.
+    // `.ai` (international) Moonshot endpoint, not `.cn` (needs Chinese phone).
     BuiltinModel {
         id: "kimi",
         genai_name: "openai::kimi-k2.6",
@@ -234,9 +160,6 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         is_alias: true,
         supports_thinking_disable: true,
     },
-    // --- Pinned concrete versions. Immutable + append-only: each carries its
-    // own `genai_name` so an agent can pin a version that never drifts. Old
-    // and new versions of the same family both live here (e.g. opus 4.7 + 4.8).
     BuiltinModel {
         id: "claude-haiku-4-5",
         genai_name: "claude-haiku-4-5",
@@ -292,11 +215,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         is_alias: false,
         supports_thinking_disable: true,
     },
-    // Coding-specialized model (released 2026-06-12). Pinnable only — the
-    // `kimi` floating alias intentionally stays on k2.6 (a general model)
-    // rather than floating onto this coder. Forces thinking on: the Moonshot
-    // API rejects `thinking:{"type":"disabled"}` for it, so
-    // `supports_thinking_disable` is false (see `stream_chat_options`).
+    // Pin-only; kimi alias stays on k2.6. Moonshot rejects thinking-disable here.
     BuiltinModel {
         id: "kimi-k2.7-code",
         genai_name: "openai::kimi-k2.7-code",
@@ -310,19 +229,12 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
     },
 ];
 
-/// Built-in model aliases compiled into the binary, in `ModelConfig` shape
-/// suitable for `merged_models()` overlay. Only entries with namespaced
-/// `genai_name` (those needing alias-level routing — endpoint override or
-/// BYOK-provider override) materialize here; bare-genai-name aliases like
-/// haiku/sonnet/opus resolve through `resolve_model`'s direct table lookup.
-///
-/// Operator `[models.X]` entries with the same key win over these via
-/// `merged_models()`'s overlay.
+/// Built-in aliases as `ModelConfig` for `merged_models()` overlay; only
+/// namespaced entries needing endpoint/BYOK override materialize here.
 fn builtin_models() -> HashMap<String, ModelConfig> {
     let mut m = HashMap::new();
     for entry in BUILTIN_MODELS {
-        // Bare genai names (haiku/sonnet/opus) need no ModelConfig — the
-        // resolver returns them as-is and genai routes by model name.
+        // Bare genai names need no ModelConfig; genai routes by model name.
         let Some((adapter, model_name)) = entry.genai_name.split_once("::") else {
             continue;
         };
@@ -340,9 +252,7 @@ fn builtin_models() -> HashMap<String, ModelConfig> {
     m
 }
 
-/// Validate a single `ModelConfig`'s field constraints. Currently: reject
-/// entries that set both `api_key_env` and `byok_provider` (only one auth
-/// source per alias).
+/// Reject `ModelConfig`s that set both `api_key_env` and `byok_provider`.
 pub fn validate_model_config(alias: &str, mc: &ModelConfig) -> Result<(), String> {
     if mc.api_key_env.is_some() && mc.byok_provider.is_some() {
         return Err(format!(
@@ -355,15 +265,8 @@ pub fn validate_model_config(alias: &str, mc: &ModelConfig) -> Result<(), String
     Ok(())
 }
 
-/// Build the per-dispatch overrides map from the merged models map (built-in
-/// aliases + operator `[models.*]` entries). Keyed by the full namespaced
-/// genai model string (e.g. `"openai::kimi-k2.6"`). Shared at runtime by:
-///   - `build_service_target_resolver` (resolver path — applies overrides
-///     during genai dispatch).
-///   - `check_provider_key_required` in the executor (pre-LLM gate —
-///     skips halting when a custom `api_key_env` is configured, and checks
-///     the alias-specified `byok_provider` slot before falling back to the
-///     adapter-derived BYOK slot).
+/// Build the per-dispatch overrides map from merged models, keyed by full
+/// namespaced genai name. Used by genai dispatch + the executor's provider-key gate.
 pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOverridesMap {
     models
         .values()
@@ -382,23 +285,16 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
         .collect()
 }
 
-/// Overlay DB-backed custom-model overrides onto a `base` map built from
-/// built-in + operator `[models.*]` entries. Built-in/operator entries WIN on a
-/// `genai_name` collision (`or_insert`), so a custom provider's model can never
-/// silently shadow a built-in alias like `kimi` (which would route the agent
-/// through the custom key/endpoint while the UI still shows the built-in).
-/// Shared by startup (`main.rs`) and the runtime rebuild (`rebuild_and_swap`)
-/// so the two paths can't diverge on collision precedence.
+/// Overlay DB-backed custom-model overrides onto `base`. Built-in/operator
+/// entries win on `genai_name` collision — a custom provider can't shadow e.g. `kimi`.
 pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, ModelOverride)>) {
     for (genai_name, ovr) in custom {
         base.entry(genai_name).or_insert(ovr);
     }
 }
 
-/// Shared detail fragment for "unknown model value" API errors. Every
-/// surface that rejects via `Config::is_valid_model_value` (`POST /agents`,
-/// `PUT /agents/{id}`, the tier-models settings endpoint) composes its
-/// wire message around this single copy so the wording can't drift.
+/// Shared detail fragment for "unknown model value" API errors — single
+/// copy so wording can't drift across surfaces.
 pub const UNKNOWN_MODEL_VALUE_DETAIL: &str =
     "does not match any known alias or namespaced genai model name";
 
@@ -409,11 +305,7 @@ mod tests {
 
     #[test]
     fn builtin_kimi_resolves_to_moonshot_through_real_table() {
-        // End-to-end through the real built-in table: BUILTIN_MODELS →
-        // build_models_overrides → resolve_dispatch_provider. Locks the
-        // kimi=Moonshot routing the thinking-disable dialect depends on against
-        // a BUILTIN_MODELS edit (the hand-built override tests don't catch a
-        // table regression).
+        // Locks kimi routing to Moonshot (thinking-disable dialect depends on it).
         let map = build_models_overrides(&builtin_models());
         assert_eq!(
             crate::config::resolve_dispatch_provider(&map, "openai::kimi-k2.6"),
@@ -432,8 +324,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        // A custom provider (e.g. OpenCode Go) whose model collides on the same
-        // genai_name, carrying its own key and no BYOK slot.
+        // Custom model colliding on the same genai_name, carrying its own key.
         let custom = vec![
             (
                 "openai::kimi-k2.6".to_string(),
@@ -493,9 +384,7 @@ mod tests {
 
     #[test]
     fn resolve_model_kimi_returns_namespaced_genai_name() {
-        // Locks the bug: previously the per-agent dispatch path took `"kimi"`
-        // raw and genai routed it to Ollama. resolve_model must produce the
-        // BUILTIN_MODELS kimi.genai_name verbatim.
+        // Raw "kimi" mis-routes to Ollama in genai; must resolve namespaced.
         let cfg = Config::default();
         assert_eq!(cfg.resolve_model("kimi"), "openai::kimi-k2.6");
     }
@@ -514,10 +403,7 @@ mod tests {
 
     #[test]
     fn is_valid_model_value_accepts_pinned_concrete_versions() {
-        // Regression: before the registry-driven validator, a bare concrete
-        // Anthropic id (no `::`) failed here even though `resolve_model`
-        // passed it through — so an agent could not pin a specific version.
-        // Old and new versions of a family must both validate.
+        // Bare concrete ids must validate so agents can pin any family version.
         let cfg = Config::default();
         for value in [
             "claude-opus-4-7", // old
@@ -537,9 +423,7 @@ mod tests {
 
     #[test]
     fn kimi_k2_7_code_is_pinnable_but_alias_stays_on_k2_6() {
-        // Pin-only: the coder is selectable by its concrete id, but the `kimi`
-        // floating alias intentionally does NOT drift onto it (it's a
-        // coding-specialized model, not a general normal-tier upgrade).
+        // The coder is pin-only; the `kimi` alias intentionally stays on k2.6.
         let cfg = Config::default();
         assert_eq!(
             cfg.resolve_model("kimi-k2.7-code"),
@@ -550,8 +434,7 @@ mod tests {
 
     #[test]
     fn thinking_disable_support_is_per_model() {
-        // kimi-k2.7-code forces thinking on (400s on `disabled`); every other
-        // built-in supports the disable path. Unknown models default to true.
+        // kimi-k2.7-code forces thinking on; unknown models default to true.
         assert!(!model_supports_thinking_disable("openai::kimi-k2.7-code"));
         assert!(model_supports_thinking_disable("openai::kimi-k2.6"));
         assert!(model_supports_thinking_disable("claude-opus-4-8"));
@@ -560,9 +443,7 @@ mod tests {
 
     #[test]
     fn pinned_opus_versions_resolve_without_drift() {
-        // The old + new coexistence guarantee: each pinned version resolves to
-        // its own concrete genai string, while the floating `opus` alias points
-        // at the newest. An agent on `claude-opus-4-7` never floats to 4.8.
+        // Pinned versions never drift; the floating alias points at the newest.
         let cfg = Config::default();
         assert_eq!(cfg.resolve_model("claude-opus-4-7"), "claude-opus-4-7");
         assert_eq!(cfg.resolve_model("claude-opus-4-8"), "claude-opus-4-8");
@@ -571,9 +452,7 @@ mod tests {
 
     #[test]
     fn every_floating_alias_points_at_a_pinned_version() {
-        // Invariant for the append-only catalog: a floating alias's target
-        // must exist as a pinned version row, so the picker can always offer
-        // the concrete version the alias currently resolves to.
+        // Every floating alias's target must exist as a pinned version row.
         for alias in BUILTIN_MODELS.iter().filter(|m| m.is_alias) {
             assert!(
                 BUILTIN_MODELS

@@ -1,7 +1,6 @@
 //! Shared answer mechanics for a user-facing `ask_user` callback, used by both
-//! the toolbar `QuestionsPanel` and the in-chat composer takeover
-//! (`card/message_input.rs`). The two surfaces wrap these controls in their own
-//! chrome; the submit path, credential masking, and reset discipline live here.
+//! the toolbar `QuestionsPanel` and the in-chat composer takeover. Each surface
+//! wraps its own chrome; the submit path, masking, and reset live here.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,14 +12,12 @@ use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::models::{AskUserState, PendingSendsState, SubQuestion, ToastState};
 
 /// The answer the Dismiss button submits. Sent verbatim even for a batched ask;
-/// the runtime detects the non-array shape and applies it as a blanket answer to
-/// every sub-question, so a decline reads as a decline on each question.
+/// the runtime detects the non-array shape and applies it to every sub-question.
 pub(crate) const DECLINE_ANSWER: &str = "User declined to answer.";
 
-/// Serialize a batched ask's per-question answers into the wire payload Saturn
-/// expects: a JSON array of `{"question","answer"}` objects, one per
-/// sub-question, in the batch's order. The runtime frames this into ONE combined
-/// CallbackResponse pairing each question to its answer. Pure so it's unit-testable.
+/// Serialize a batched ask's answers into the wire payload Saturn expects: a
+/// JSON array of `{"question","answer"}` objects in the batch's order, framed
+/// by the runtime into one combined CallbackResponse.
 pub(crate) fn build_batched_answer_payload(subs: &[SubQuestion], answers: &[String]) -> String {
     let pairs: Vec<serde_json::Value> = subs
         .iter()
@@ -35,9 +32,8 @@ pub(crate) fn build_batched_answer_payload(subs: &[SubQuestion], answers: &[Stri
     serde_json::Value::Array(pairs).to_string()
 }
 
-/// Per-chip "answered" state for a batch stepper: a chip is checked once its
-/// sub-question holds a non-empty (trimmed) answer. Drives the checkmark flip.
-/// Pure so it's unit-testable.
+/// Per-chip "answered" state: checked once its sub-question holds a
+/// non-empty (trimmed) answer.
 pub(crate) fn chip_checked(answers: &[String]) -> Vec<bool> {
     answers.iter().map(|a| !a.trim().is_empty()).collect()
 }
@@ -47,9 +43,8 @@ pub(crate) fn all_answered(answers: &[String]) -> bool {
     !answers.is_empty() && answers.iter().all(|a| !a.trim().is_empty())
 }
 
-/// Outcome of answering (or re-answering) the question at `current` in a batch
-/// stepper. `all_done` true means the whole batch is now answered and the caller
-/// should submit; otherwise advance the visible question to `next`.
+/// Outcome of answering the question at `current`. `all_done` means the whole
+/// batch is answered and the caller should submit; otherwise advance to `next`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StepAdvance {
     /// Index to show next; equals `current` when nothing is left unanswered.
@@ -58,10 +53,8 @@ pub(crate) struct StepAdvance {
     pub all_done: bool,
 }
 
-/// Given the answers-so-far (with `current` already committed), pick the next
-/// unanswered question. Scans forward from `current` with wrap-around so the
-/// "next" is the nearest still-open question, never a backwards jump unless the
-/// only gaps are behind. When nothing is open, signals completion.
+/// Pick the next unanswered question, scanning forward from `current` with
+/// wrap-around to the nearest still-open one. Signals completion when none remain.
 pub(crate) fn advance_after_answer(answers: &[String], current: usize) -> StepAdvance {
     if all_answered(answers) {
         return StepAdvance {
@@ -80,25 +73,21 @@ pub(crate) fn advance_after_answer(answers: &[String], current: usize) -> StepAd
     }
 }
 
-/// Previous question for Left-arrow / back navigation. Free movement to any
-/// question regardless of answered state, clamped at the first question (no
-/// wrap). Only full submission is gated on every answer being present.
+/// Previous question for Left-arrow nav. Free movement regardless of answered
+/// state, clamped at the first question (no wrap).
 pub(crate) fn nav_prev(_answers: &[String], current: usize) -> usize {
     current.saturating_sub(1)
 }
 
-/// Next question for Right-arrow / forward navigation. Free movement to any
-/// question regardless of answered state, clamped at the last question (no
-/// wrap). Only full submission is gated on every answer being present.
+/// Next question for Right-arrow nav. Free movement regardless of answered
+/// state, clamped at the last question (no wrap).
 pub(crate) fn nav_next(answers: &[String], current: usize) -> usize {
     let last = answers.len().saturating_sub(1);
     (current + 1).min(last)
 }
 
-/// What a keydown should do to the batch stepper. Only Left/Right arrows
-/// navigate, and only when focus is NOT in an editable field — there the arrows
-/// must move the caret instead. Pure so it's unit-testable; the active-element
-/// lookup lives at the call site and feeds `editable`.
+/// What a keydown should do to the batch stepper. Only Left/Right navigate,
+/// and only outside an editable field (where arrows move the caret instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArrowNav {
     Prev,
@@ -106,9 +95,8 @@ pub(crate) enum ArrowNav {
     Ignore,
 }
 
-/// Decide whether a keydown navigates the batch stepper. Editable focus (the
-/// answer field) always yields `Ignore` so the caret moves; otherwise only
-/// Left/Right map to `Prev`/`Next` and everything else is ignored.
+/// Editable focus always yields `Ignore` so the caret moves; otherwise
+/// Left/Right map to `Prev`/`Next`.
 pub(crate) fn arrow_nav_decision(key: &str, editable: bool) -> ArrowNav {
     if editable {
         return ArrowNav::Ignore;
@@ -121,9 +109,8 @@ pub(crate) fn arrow_nav_decision(key: &str, editable: bool) -> ArrowNav {
 }
 
 /// What a keydown should do to the option list of the CURRENT batch question.
-/// Complements `arrow_nav_decision` (which owns Left/Right question nav): here
-/// Up/Down move the keyboard highlight and Enter selects it, but only when the
-/// current question is an option question and focus is not in an editable field.
+/// Complements `arrow_nav_decision` (Left/Right question nav): Up/Down move the
+/// highlight and Enter selects, only for option questions outside an editable field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OptionKeyAction {
     MovePrev,
@@ -132,12 +119,9 @@ pub(crate) enum OptionKeyAction {
     Ignore,
 }
 
-/// Decide what a keydown does to the highlighted option. Yields `Ignore` while
-/// typing in a field, on a text question, or when there are no options — there
-/// Up/Down/Enter belong to the textarea/caret, not the stepper. Up/Down map to
-/// `MovePrev`/`MoveNext` but clamp to `Ignore` at the respective end (no wrap);
-/// Enter is always `Select`. Pure so it's unit-testable; the caller resolves
-/// `editable`/`is_option_question` and applies the clamped move.
+/// Decide what a keydown does to the highlighted option. `Ignore` while typing,
+/// on a text question, or with no options. Up/Down map to `MovePrev`/`MoveNext`,
+/// clamped (no wrap) at the ends; Enter is always `Select`.
 pub(crate) fn option_key_decision(
     key: &str,
     n_options: usize,
@@ -168,21 +152,15 @@ pub(crate) fn option_key_decision(
     }
 }
 
-/// Whether the batch stepper's window-level keydown listener should act on a
-/// key. The form can sit mounted-but-hidden inside a closed `popover="auto"`
-/// panel (native popovers hide via `display:none`; they don't unmount), so the
-/// listener stays live with no question on screen. Acting then would
-/// `prevent_default` arrows/Enter globally and could silently advance/submit a
-/// stepper the user never saw, so every key is gated on the form's own surface
-/// being visible. Pure so it's unit-testable; the visibility probe lives at the
-/// call site and feeds `surface_visible`.
+/// Whether the window keydown listener should act. A closed `popover="auto"`
+/// panel hides via display:none without unmounting, so gate on visibility —
+/// else keys could silently advance/submit a stepper the user never saw.
 pub(crate) fn stepper_keys_enabled(surface_visible: bool) -> bool {
     surface_visible
 }
 
-/// A credential ask: any `purpose` ending in `_credential` (e.g.
-/// `integration_credential`, `mcp_credential`). Drives the masked input + lock
-/// affordance so the user knows the field holds a secret, not public chat.
+/// A credential ask: any `purpose` ending in `_credential`. Drives the masked
+/// input + lock affordance so the user knows the field holds a secret.
 pub(crate) fn is_credential_purpose(purpose: &Option<String>) -> bool {
     purpose
         .as_deref()
@@ -198,11 +176,9 @@ pub(crate) fn can_answer_question(target_user: &Option<String>, my_id: Option<&s
     }
 }
 
-/// Fulfill an `ask_user` callback: send `answer` as a priority message tagged
-/// with `callback_id`. Pushes an optimistic chat bubble (masked for credentials
-/// so the raw secret never renders), drops the question from `pending` and the
-/// `deferred` set on success, and rolls the bubble back on error. No-ops on an
-/// empty answer or while a send is already in flight.
+/// Fulfill an `ask_user` callback: sends `answer` as a priority message
+/// tagged with `callback_id`, with an optimistic bubble (masked for
+/// credentials) that rolls back on error. No-ops on empty answer or mid-send.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_user_answer(
     mut ask_user: Signal<AskUserState>,
@@ -217,17 +193,15 @@ pub(crate) fn submit_user_answer(
     if answer.trim().is_empty() || sending() {
         return;
     }
-    // Cross-instance dedup: claim the callback in the shared submitting set so a
-    // single keypress that reaches two answer-control instances (toolbar panel +
-    // composer takeover, with independent `sending` flags) only POSTs once. A
-    // lost claim means a sibling already owns this send.
+    // Cross-instance dedup: claim the callback so a keypress reaching both the
+    // toolbar panel and composer takeover (independent `sending` flags) only
+    // POSTs once; a lost claim means a sibling already owns this send.
     if !ask_user.write().claim_submit(&callback_id) {
         return;
     }
     sending.set(true);
-    // Never put a raw secret in the optimistic bubble — it would render
-    // unredacted for the whole send window. The drain matches by agent_id, so a
-    // masked placeholder is safe.
+    // Never put a raw secret in the optimistic bubble; the drain matches by
+    // agent_id, so a masked placeholder is safe.
     let bubble = if is_credential {
         format!("\u{1F512} {}", "\u{2022}".repeat(8))
     } else {
@@ -245,10 +219,9 @@ pub(crate) fn submit_user_answer(
                 st.release_submit(&callback_id);
             }
             Err(e) => {
-                // Keep the bubble, flip it to an inline error rather than
-                // dropping it on a transient toast alone.
+                // Flip the bubble to an inline error rather than a transient toast alone.
                 pending_sends.write().mark_failed(send_id);
-                // Free the cross-instance dedup claim so the user can retry.
+                // Free the dedup claim so the user can retry.
                 ask_user.write().release_submit(&callback_id);
                 crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
                 sending.set(false);
@@ -257,10 +230,9 @@ pub(crate) fn submit_user_answer(
     });
 }
 
-/// The interactive answer controls for one pending question: the agent's
-/// canned options (if any) + a masked-or-plain answer field + Send. Owns its
-/// own draft text; `sending` is owned by the parent (shared with the parent's
-/// dismiss / answer-later chrome to block double-submit).
+/// The interactive answer controls for one pending question: canned options
+/// (if any) + a masked-or-plain answer field + Send. Owns its draft text;
+/// `sending` is owned by the parent (shared to block double-submit).
 #[component]
 pub(crate) fn QuestionAnswerControls(
     agent_id: String,
@@ -275,10 +247,9 @@ pub(crate) fn QuestionAnswerControls(
     let mut reply_text = use_signal(String::new);
     let mut sending = sending;
 
-    // Reset per-question state on reuse. `key` doesn't force a remount of a
-    // singleton (dioxus#3864), so the composer takeover (one slot whose
-    // callback_id advances as questions resolve) would otherwise carry a stale
-    // draft and a stuck `sending` flag into the next question.
+    // Reset per-question state on reuse: `key` doesn't force a remount of a
+    // singleton component, so a stale draft/`sending` flag would otherwise
+    // carry into the next question.
     let mut current_cb = use_signal(String::new);
     if *current_cb.read() != callback_id {
         current_cb.set(callback_id.clone());
@@ -311,8 +282,7 @@ pub(crate) fn QuestionAnswerControls(
         }
     };
 
-    // Enter sends, Shift+Enter inserts a newline — matches the MessageInput
-    // convention so muscle memory carries across textareas.
+    // Enter sends, Shift+Enter inserts a newline (matches MessageInput).
     let on_keydown = {
         let send = send_answer.clone();
         move |evt: KeyboardEvent| {
@@ -338,9 +308,8 @@ pub(crate) fn QuestionAnswerControls(
                         let send = send_answer.clone();
                         rsx! {
                             button {
-                                // Background/border live in Tailwind classes (not
-                                // inline `style`) so the `hover:` brighten applies
-                                // — an inline background-color would win over it.
+                                // Background/border in Tailwind classes, not inline
+                                // `style` — an inline color would beat `hover:`.
                                 class: "text-left px-3 py-1.5 rounded text-xs text-cream cursor-pointer bg-amber/15 border border-amber/40 transition-colors hover:bg-amber/25 hover:border-amber/60 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-amber/15",
                                 disabled: sending(),
                                 onclick: move |_| send(opt_text.clone()),
@@ -355,10 +324,8 @@ pub(crate) fn QuestionAnswerControls(
         div {
             class: "flex flex-col gap-1.5",
             if is_credential {
-                // `type=password` masks input; `autocomplete=new-password`
-                // suppresses autofill + the "save password?" prompt;
-                // `spellcheck=false` avoids red-underlining opaque tokens.
-                // Single line — credentials are almost always single-line tokens.
+                // password masks input; new-password suppresses autofill/save
+                // prompts; spellcheck=false avoids underlining opaque tokens.
                 input {
                     r#type: "password",
                     autocomplete: "new-password",
@@ -396,11 +363,9 @@ pub(crate) fn QuestionAnswerControls(
     }
 }
 
-/// Submit a batched ask's combined answer: one priority message tagged with the
-/// batch `callback_id`, carrying the JSON `[{question,answer}, …]` payload. Drops
-/// the whole batch from `pending`/`deferred` on success, rolls the optimistic
-/// bubble back on error. No-ops while a send is in flight. Batches never carry a
-/// credential purpose, so no masking branch is needed.
+/// Submit a batched ask's combined answer: one priority message tagged with
+/// the batch `callback_id`, carrying the JSON `[{question,answer}, …]`
+/// payload. No masking branch — batches never carry a credential purpose.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_batched_answer(
     mut ask_user: Signal<AskUserState>,
@@ -415,10 +380,8 @@ pub(crate) fn submit_batched_answer(
     if sending() {
         return;
     }
-    // Cross-instance dedup (see `submit_user_answer`): the same batched callback
-    // can be mounted in both the toolbar panel and the composer takeover, each
-    // with its own window keydown listener, so one Enter on the final answer can
-    // fire two submits. Claim the callback so only the first POSTs.
+    // Cross-instance dedup (see `submit_user_answer`): both mounted instances
+    // have their own keydown listener, so one Enter could fire two submits.
     if !ask_user.write().claim_submit(&callback_id) {
         return;
     }
@@ -438,10 +401,9 @@ pub(crate) fn submit_batched_answer(
                 st.release_submit(&callback_id);
             }
             Err(e) => {
-                // Keep the bubble, flip it to an inline error rather than
-                // dropping it on a transient toast alone.
+                // Flip the bubble to an inline error rather than a transient toast alone.
                 pending_sends.write().mark_failed(send_id);
-                // Free the cross-instance dedup claim so the user can retry.
+                // Free the dedup claim so the user can retry.
                 ask_user.write().release_submit(&callback_id);
                 crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
                 sending.set(false);
@@ -450,12 +412,9 @@ pub(crate) fn submit_batched_answer(
     });
 }
 
-/// One-at-a-time stepper for a batched `ask_user` (2+ questions on one callback).
-/// A progress chip row tracks every sub-question; only the CURRENT question's
-/// answer controls are shown below it. Answering advances to the next open
-/// question; once all are answered the whole batch submits as ONE combined
-/// response. Any chip (and Left/Right arrows) navigates freely to any question
-/// in any order; only the full submission is gated on every answer present.
+/// One-at-a-time stepper for a batched `ask_user` (2+ questions, one callback).
+/// Chips + Left/Right navigate freely; answering advances to the next open
+/// question; once all are answered the batch submits as ONE combined response.
 #[component]
 pub(crate) fn BatchedQuestionForm(
     agent_id: String,
@@ -469,28 +428,23 @@ pub(crate) fn BatchedQuestionForm(
     let mut sending = sending;
 
     let n = sub_questions.len();
-    // One answer slot per sub-question + the visible-question index. Both reset
-    // on callback change: the form slot is a singleton that can advance to a new
-    // batch without remount (dioxus#3864), so stale answers/index would bleed in.
+    // Answer slots + visible-question index; both reset on callback change —
+    // the form is a reused singleton, so stale answers/index would bleed in.
     let mut answers = use_signal(|| vec![String::new(); n]);
     let mut current = use_signal(|| 0usize);
-    // Keyboard highlight for the current option question + the question index it
-    // belongs to (so it re-seeds when navigation changes the visible question).
+    // Keyboard highlight + the question index it belongs to (re-seeds when
+    // navigation changes the visible question).
     let mut highlighted_option = use_signal(|| 0usize);
     let mut hl_question = use_signal(|| usize::MAX);
-    // The batch's questions + identity, mirrored into signals so the window-level
-    // keydown listener (registered once for the component's life) reads the
-    // CURRENT batch after a dioxus#3864 reuse swaps the props, not the batch it
-    // was registered with — selecting the final option via Enter must submit the
-    // live callback, not a stale one.
+    // Batch identity mirrored into signals so the once-registered window keydown
+    // listener acts on the LIVE batch after a component-reuse prop swap — Enter
+    // on the final option must submit the current callback, not a stale one.
     let mut subs_sig = use_signal(|| sub_questions.clone());
     let mut agent_sig = use_signal(|| agent_id.clone());
     let mut cb_sig = use_signal(|| callback_id.clone());
-    // This instance's own root element, captured on mount. The window keydown
-    // listener reads it to gate on visibility — the form stays mounted inside a
-    // closed `popover="auto"` panel (hidden via `display:none`), where the
-    // listener must NOT act. Captured once; the same element is reused across
-    // dioxus#3864 prop swaps, so it never needs re-reading on callback change.
+    // Root element, captured once on mount; the window keydown listener reads it
+    // to gate on visibility (a closed popover keeps the form mounted but
+    // display:none, where the listener must NOT act).
     let mut root_el = use_signal(|| None::<web_sys::Element>);
     let mut current_cb = use_signal(String::new);
     if *current_cb.read() != callback_id {
@@ -509,17 +463,13 @@ pub(crate) fn BatchedQuestionForm(
     let answers_vec = answers.read().clone();
     let checks = chip_checked(&answers_vec);
     let cur = current().min(n.saturating_sub(1));
-    // Empty batches never reach here (both call sites gate on len > 1), but index
-    // via get() to match this component's defensive style and avoid a panic if
-    // that invariant ever changes — render nothing rather than crash.
+    // Call sites gate on len > 1; render nothing rather than panic if that changes.
     let Some(cur_sub) = sub_questions.get(cur) else {
         return rsx! {};
     };
     let cur_answer = answers_vec.get(cur).cloned().unwrap_or_default();
-    // Re-seed the keyboard highlight whenever the visible question changes (incl.
-    // the callback-change reset above, which moves `current` to 0): land on the
-    // already-selected option (re-visiting an answered option question) or the
-    // first option. Clamped to the option count via the read below.
+    // Re-seed the highlight when the visible question changes: land on the
+    // already-selected option, else the first.
     let default_hl = cur_sub
         .options
         .iter()
@@ -531,8 +481,7 @@ pub(crate) fn BatchedQuestionForm(
     }
     // Read into a var (subscribes this render) and clamp defensively.
     let hl = highlighted_option().min(cur_sub.options.len().saturating_sub(1));
-    // True once answering the current question leaves no other gaps — its action
-    // submits the batch rather than advancing.
+    // No other gaps left → answering the current question submits, not advances.
     let others_open = answers_vec
         .iter()
         .enumerate()
@@ -540,12 +489,9 @@ pub(crate) fn BatchedQuestionForm(
         .count();
     let is_last_gate = others_open == 0;
 
-    // Commit-then-advance: with the current answer already in `answers`, either
-    // submit the whole batch or step to the next open question. Reads every input
-    // from signals (not captured props) with `try_*`, so the window keydown
-    // listener can hold ONE copy of this for the component's life and still act on
-    // the live batch — even mid-unmount, where a dropped storage yields a clean
-    // early return instead of a panic.
+    // Commit-then-advance: submit the batch or step to the next open question.
+    // Uses `try_*` reads so the long-lived window keydown listener can act on
+    // the live batch even mid-unmount, where dropped storage returns early.
     let mut do_advance = move || {
         if sending.try_read().map(|s| *s).unwrap_or(true) {
             return;
@@ -571,10 +517,9 @@ pub(crate) fn BatchedQuestionForm(
         }
     };
 
-    // Select the option at `opt_index` of the current question: commit it into
-    // `answers`, then advance. The SINGLE select path shared by the option-button
-    // onclick and the keyboard Enter handler — `try_*` so it is safe from the
-    // window listener too.
+    // Commit option `opt_index` into `answers`, then advance. Single select path
+    // shared by button onclick and keyboard Enter; `try_*` so it is safe from
+    // the window listener too.
     let select_option = move |opt_index: usize| {
         let Ok(c) = current.try_read().map(|c| *c) else {
             return;
@@ -594,21 +539,14 @@ pub(crate) fn BatchedQuestionForm(
         do_advance();
     };
 
-    // Keyboard control for the stepper: Left/Right move between questions; on an
-    // option question Up/Down move the highlight and Enter selects it. Registered
-    // window-level (not element-scoped) so it fires no matter where focus sits —
-    // clicking into the chat/history area moves focus out of the stepper subtree,
-    // and an element `onkeydown` would then never receive the keydown. Guarded by
-    // the active element: keys inside a text field stay with the caret/textarea.
-    // The closure outlives a render, so it must use `try_read`/`try_write` on the
-    // component-local signals — on unmount the storage is dropped while a queued
-    // browser callback may still fire before `use_drop` clears it.
+    // Window-level keydown (not onkeydown) so it fires even after focus leaves
+    // the subtree. Uses try_read/try_write on component-local signals: on
+    // unmount the storage drops while a queued browser callback can still fire.
     let listener: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
     {
         let listener = listener.clone();
         use_effect(move || {
-            // Register exactly once for the component's lifetime so a second
-            // batch ask never stacks duplicate global listeners.
+            // Register once per component lifetime — no stacked global listeners.
             if !listener.borrow().is_empty() {
                 return;
             }
@@ -621,11 +559,9 @@ pub(crate) fn BatchedQuestionForm(
                 let Ok(kev) = evt.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
-                // Bail before touching the event when this form's surface is
-                // hidden: a closed `popover="auto"` keeps the form mounted but
-                // `display:none`, so `offset_parent` is None. Without this gate
-                // the window listener would swallow arrows/Enter globally and
-                // could silently advance/submit a stepper no one can see.
+                // Bail while hidden: a closed popover keeps the form mounted but
+                // display:none (offset_parent None); acting would swallow
+                // arrows/Enter globally and advance a stepper no one can see.
                 let visible = root_el
                     .try_read()
                     .ok()
@@ -646,10 +582,10 @@ pub(crate) fn BatchedQuestionForm(
                     })
                     .unwrap_or(false);
 
-                // Left/Right: free question navigation (all question types).
+                // Left/Right: free question navigation.
                 let nav = arrow_nav_decision(&key, editable);
                 if nav != ArrowNav::Ignore {
-                    // Stop the page/canvas from also scrolling/panning on the arrow.
+                    // Stop the page/canvas from also scrolling/panning.
                     kev.prevent_default();
                     let Ok(a) = answers.try_read().map(|a| a.clone()) else {
                         return;
@@ -668,9 +604,8 @@ pub(crate) fn BatchedQuestionForm(
                     return;
                 }
 
-                // Up/Down/Enter: drive the CURRENT option question's highlight +
-                // selection. Resolved from live signals so a reused component acts
-                // on the current batch, not the one this listener registered with.
+                // Up/Down/Enter: highlight + select on the CURRENT option
+                // question, resolved from live signals (not registration-time state).
                 let Ok(c) = current.try_read().map(|c| *c) else {
                     return;
                 };
@@ -683,9 +618,8 @@ pub(crate) fn BatchedQuestionForm(
                 };
                 let hl = highlighted_option.try_read().map(|h| *h).unwrap_or(0);
                 let act = option_key_decision(&key, n_opts, hl, editable, is_option);
-                // We own Up/Down/Enter on option questions: prevent the default
-                // even at a clamped boundary so the page never scrolls and Enter
-                // never also fires a focused option button's native activation.
+                // Prevent default even at a clamped boundary: no page scroll, and
+                // Enter must not also fire a focused button's native activation.
                 if is_option
                     && !editable
                     && matches!(key.as_str(), "ArrowUp" | "ArrowDown" | "Enter")
@@ -714,9 +648,8 @@ pub(crate) fn BatchedQuestionForm(
         listener.borrow_mut().clear();
     });
 
-    // Enter (no Shift) commits the current answer and advances — the same path as
-    // the Next / Send-all-answers button; Shift+Enter falls through to a newline.
-    // Honors the same empty/sending guards the button enforces via `disabled`.
+    // Enter commits + advances (same path and guards as the Next/Send button);
+    // Shift+Enter falls through to a newline.
     let on_textarea_keydown = {
         let mut adv = do_advance;
         move |evt: KeyboardEvent| {
@@ -739,15 +672,13 @@ pub(crate) fn BatchedQuestionForm(
     rsx! {
         div {
             class: "flex flex-col gap-3",
-            // Capture this instance's root so the window listener can gate on
-            // its visibility. The same element is reused across batch swaps.
+            // Capture the root so the window listener can gate on visibility.
             onmounted: move |evt: MountedEvent| {
                 root_el.set(evt.downcast::<web_sys::Element>().cloned());
             },
 
-            // Progress chip row: one box per sub-question, checkmark once answered.
-            // Key sits directly on the looped button (not inside a wrapper block)
-            // so Dioxus reconciles by key, not positionally.
+            // Progress chips. Key sits directly on the looped button (not a
+            // wrapper block) so Dioxus reconciles by key, not positionally.
             div {
                 class: "flex flex-wrap gap-1.5 mb-2",
                 for (idx, sub) in sub_questions.iter().enumerate() {
@@ -761,23 +692,16 @@ pub(crate) fn BatchedQuestionForm(
                         } else {
                             "text-mute border-gray-700 bg-transparent"
                         },
-                        // The current chip gets an offset cream ring so the
-                        // selection is unmistakable even on the gold answered
-                        // fill (a gold-on-gold border would vanish). The 1px
-                        // near-black gap separates the cream from both the gold
-                        // fill and the dark resting chip. Inline box-shadow, not
-                        // a Tailwind ring utility, to avoid a new compiled class.
+                        // Offset cream ring marks the current chip — readable even
+                        // on the gold answered fill, where a gold border vanishes.
                         style: if idx == cur {
                             "box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 3px var(--color-cream);"
                         } else {
                             // Explicit reset: an empty style string doesn't reliably
-                            // clear a previously-applied inline box-shadow on reconcile,
-                            // so the ring would stick after the chip is deselected.
+                            // clear a prior inline box-shadow on reconcile.
                             "box-shadow: none;"
                         },
-                        // Any question is reachable in any order; only sending
-                        // locks the chips. Full submission stays gated on every
-                        // answer being present.
+                        // Only sending locks chips; submission is gated elsewhere.
                         disabled: sending(),
                         onclick: move |_| current.set(idx),
                         span {
@@ -793,7 +717,6 @@ pub(crate) fn BatchedQuestionForm(
                 }
             }
 
-            // Current question only — one at a time.
             div {
                 class: "flex flex-col gap-1.5",
                 div {
@@ -818,11 +741,8 @@ pub(crate) fn BatchedQuestionForm(
                                     button {
                                         key: "{opt_idx}",
                                         class: "text-left px-3 py-1.5 rounded text-xs cursor-pointer border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                                        // Selected wins (filled gold); else the
-                                        // keyboard highlight gets a solid amber
-                                        // border distinct from the resting/hover
-                                        // translucent borders so mouse + keyboard
-                                        // focus read the same.
+                                        // Selected wins (filled gold); else the keyboard
+                                        // highlight gets a solid amber border.
                                         class: if selected {
                                             "text-bg bg-gold border-gold"
                                         } else if highlighted {
@@ -830,28 +750,19 @@ pub(crate) fn BatchedQuestionForm(
                                         } else {
                                             "text-cream bg-amber/15 border-amber/40 hover:bg-amber/25 hover:border-amber/60"
                                         },
-                                        // The keyboard-highlighted option gets an
-                                        // offset cream ring (1px near-black gap, then
-                                        // a thick cream band) so the cursor is
-                                        // unmistakable over both the resting amber
-                                        // border and the gold selected fill — keyed on
-                                        // `highlighted` alone so it still reads when the
-                                        // highlighted option is also selected. Inline
-                                        // box-shadow off CSS vars, not a Tailwind ring
-                                        // utility, to avoid a new compiled class.
+                                        // Offset cream ring marks the keyboard highlight;
+                                        // keyed on `highlighted` alone so it still reads
+                                        // when the highlighted option is also selected.
                                         style: if highlighted {
                                             "box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 3px var(--color-cream);"
                                         } else {
-                                            // Explicit reset: an empty style string
-                                            // doesn't reliably clear a previously-applied
-                                            // inline box-shadow on reconcile, so the ring
-                                            // would stick after the highlight moves away.
+                                            // Explicit reset: an empty style string doesn't
+                                            // reliably clear a prior inline box-shadow.
                                             "box-shadow: none;"
                                         },
                                         disabled: sending(),
                                         onclick: move |_| {
-                                            // Sync the highlight so mouse + keyboard
-                                            // agree, then take the shared select path.
+                                            // Sync the highlight so mouse + keyboard agree.
                                             highlighted_option.set(opt_idx);
                                             sel(opt_idx);
                                         },
@@ -967,9 +878,7 @@ mod tests {
 
     #[test]
     fn enter_advances_mid_batch_but_submits_on_the_final_gap() {
-        // Enter on the batch textarea routes through `advance_after_answer` (the
-        // same path as the Next / Send-all button); the DOM keydown wiring itself
-        // is integration-only. Non-final gap → step forward, not done.
+        // Enter routes through `advance_after_answer` (same path as the button).
         let mid = answers(&["x", "", ""]);
         assert_eq!(
             advance_after_answer(&mid, 0),
@@ -978,7 +887,7 @@ mod tests {
                 all_done: false
             }
         );
-        // Filling the last open gap → all_done, so the action submits the batch.
+        // Last open gap filled → all_done → the action submits the batch.
         let last = answers(&["x", "y", "z"]);
         assert!(advance_after_answer(&last, 2).all_done);
     }
@@ -1005,9 +914,6 @@ mod tests {
 
     #[test]
     fn arrow_nav_navigates_outside_editable_fields() {
-        // Outside an input/textarea, Left/Right drive the stepper. The window
-        // keydown listener that calls this is integration-only; here we pin the
-        // pure decision it routes through.
         assert_eq!(arrow_nav_decision("ArrowLeft", false), ArrowNav::Prev);
         assert_eq!(arrow_nav_decision("ArrowRight", false), ArrowNav::Next);
     }
@@ -1030,8 +936,6 @@ mod tests {
 
     #[test]
     fn option_keys_move_highlight_and_clamp_at_both_ends() {
-        // Up/Down step the highlight on an option question; the DOM wiring that
-        // applies the move is integration-only, here we pin the pure decision.
         assert_eq!(
             option_key_decision("ArrowDown", 3, 0, false, true),
             OptionKeyAction::MoveNext
@@ -1101,8 +1005,7 @@ mod tests {
 
     #[test]
     fn submit_gate_blocks_until_every_answer_present() {
-        // The batch can be navigated freely, but submission stays gated on
-        // all_answered: any empty slot blocks the combined send.
+        // Navigation is free, but any empty slot blocks the combined send.
         assert!(!all_answered(&answers(&["x", "", "z"])));
         assert!(!all_answered(&answers(&["", "y", "z"])));
         assert!(all_answered(&answers(&["x", "y", "z"])));
@@ -1142,11 +1045,9 @@ mod tests {
 
     #[test]
     fn batch_decline_payload_is_a_bare_string_not_the_batch_array() {
-        // The Dismiss-on-batch contract: the wire payload stays the plain
-        // decline string, NOT the JSON array build_batched_answer_payload emits.
-        // If a refactor ever routed Dismiss through the array builder, the
-        // server's blanket-answer branch would never fire and the decline would
-        // render as "(no answer)" per question. Guard the shape here.
+        // Dismiss-on-batch contract: the payload stays a plain string, not the
+        // JSON array — routing it through the array builder would skip the
+        // server's blanket-answer branch.
         assert!(
             serde_json::from_str::<Vec<serde_json::Value>>(DECLINE_ANSWER).is_err(),
             "decline payload must not parse as the batch array"
@@ -1168,11 +1069,7 @@ mod tests {
 
     #[test]
     fn stepper_keys_gated_on_surface_visibility() {
-        // The window keydown listener stays registered while the batch form sits
-        // mounted-but-hidden in a closed popover. Pinning the gate: a hidden
-        // surface processes no keys (no global swallow, no silent submit); a
-        // visible one resumes handling. The DOM visibility probe is
-        // integration-only; here we lock the decision it feeds.
+        // Hidden surface processes no keys; visible resumes handling.
         assert!(!stepper_keys_enabled(false));
         assert!(stepper_keys_enabled(true));
     }
@@ -1189,14 +1086,9 @@ mod tests {
 
     #[test]
     fn submit_claim_dedups_across_instances() {
-        // The seam behind the duplicate-batched-answer guard: two answer-control
-        // instances (toolbar panel + composer takeover) submitting the SAME
-        // callback must collapse to one POST. The DOM/multi-instance wiring is
-        // integration-only; here we pin the shared claim decision.
+        // Two instances submitting the SAME callback must collapse to one POST.
         let mut st = AskUserState::default();
-        // First instance wins the claim and should POST.
         assert!(st.claim_submit("cb-1"));
-        // A second instance sees the callback already in flight → must no-op.
         assert!(!st.claim_submit("cb-1"));
         // A different callback is unaffected.
         assert!(st.claim_submit("cb-2"));

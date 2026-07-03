@@ -1,10 +1,7 @@
-//! Skill scout — the activity-gated ephemeral fork that authors skills on a
-//! parent agent's behalf.
-//!
-//! Per convention (see `skills_authoring.rs`), the tool-dispatch carve-out and
-//! the fire-counter logic are unit-tested in their modules (`tools::mod`,
-//! `skills::scout`); here we exercise the DB-level building blocks of the fork
-//! spawn through the real `spawn_scout_fork` path.
+//! Skill scout — activity-gated ephemeral fork that authors skills for its
+//! parent agent. Tool-dispatch carve-out and fire-counter logic are tested
+//! elsewhere (`tools::mod`, `skills::scout`); this exercises DB-level
+//! fork-spawn building blocks via the real `spawn_scout_fork` path.
 
 use saturn::db::{self, AgentStatus};
 use saturn::events::SystemEvent;
@@ -25,7 +22,7 @@ fn skill_scout_ran_event_name() {
 async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
     let pool = test_pool().await;
     let parent = crate::common::create_test_agent(&pool, "researcher", None).await;
-    // Give the parent some history for the scout to inherit.
+    // History for the scout to inherit.
     for t in ["did-a-thing", "did-another"] {
         let msg = genai::chat::ChatMessage {
             role: genai::chat::ChatRole::Assistant,
@@ -57,9 +54,8 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
         root: "data/workspace".into(),
     };
 
-    // Pass a raw model alias — it must be stored verbatim on the fork so the
-    // dispatcher can resolve tier-or-alias at dispatch (a per-agent override
-    // must not be pre-resolved away).
+    // Raw model alias must be stored verbatim on the fork so the dispatcher
+    // resolves tier-or-alias at dispatch — must not be pre-resolved away.
     let scout_id = scout::spawn_scout_fork(
         &pool,
         &events,
@@ -72,8 +68,6 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
     .await
     .unwrap();
 
-    // The fork is marked a scout, parented to the agent, ephemeral, and carries
-    // the model alias verbatim.
     let fork = db::get_agent(&pool, &scout_id).await.unwrap().unwrap();
     assert!(
         fork.is_skill_scout,
@@ -89,7 +83,6 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
         "scout model must be stored verbatim for dispatch-time resolution"
     );
 
-    // It inherits the parent's 2 history rows + its own seeded brief row.
     let hist = db::get_history_messages(&pool, &scout_id).await.unwrap();
     assert_eq!(hist.len(), 3, "2 inherited parent rows + 1 brief row");
     // The last row is the scout brief (appended after the inherited snapshot).
@@ -138,8 +131,7 @@ async fn has_live_scout_clears_after_termination() {
     .unwrap();
     assert!(db::has_live_skill_scout(&pool, &parent.id).await.unwrap());
 
-    // Self-correcting overlap-skip: terminating the scout frees the slot with
-    // no explicit "release" hook.
+    // Overlap-skip self-corrects — termination frees the slot, no release hook.
     db::transition_agent_status(&pool, &scout_id, AgentStatus::Idle, AgentStatus::Terminated)
         .await
         .unwrap();
@@ -150,7 +142,6 @@ async fn has_live_scout_clears_after_termination() {
 async fn per_agent_scout_model_override_reads_back() {
     let pool = test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "a", None).await;
-    // Default: no override.
     assert_eq!(
         db::get_skill_scout_model(&pool, &agent.id).await.unwrap(),
         None

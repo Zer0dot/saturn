@@ -17,14 +17,10 @@ use saturn_app_auth::{extract_session_cookie, SessionSecret, COOKIE_NAME};
 
 const CANVAS_ID: &str = "default";
 
-/// Keepalive cadence for the collab socket. Chosen well under typical proxy
-/// idle caps (~100-125s) so an idle but healthy socket is never culled.
+/// Keepalive cadence, comfortably under proxy idle caps (~100-125s).
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 
-/// Drains broadcast traffic to one client's sink, emitting a `Ping` on every
-/// idle interval tick. Generic over the sink so the keepalive behavior is
-/// unit-testable without a live socket. Returns when the sink errors or the
-/// broadcast channel closes.
+/// Drains broadcasts to a client sink, pinging when idle; generic for tests.
 async fn outbound_loop<S, E>(
     mut sink: S,
     mut rx: broadcast::Receiver<ServerMessage>,
@@ -34,8 +30,7 @@ async fn outbound_loop<S, E>(
     S: futures::Sink<ws::Message, Error = E> + Unpin,
 {
     let mut ping = tokio::time::interval(ping_interval);
-    // The first tick is immediate; consume it so the first ping waits a full
-    // interval rather than firing the instant the socket connects.
+    // Consume the immediate first tick so the first ping waits a full interval.
     ping.tick().await;
     loop {
         tokio::select! {
@@ -43,9 +38,7 @@ async fn outbound_loop<S, E>(
                 let msg = match recv {
                     Ok(msg) => msg,
                     Err(broadcast::error::RecvError::Closed) => break,
-                    // Cursors/typing/positions are eventually consistent — the next
-                    // frame supersedes the dropped ones — so a lagged client is
-                    // better off skipping ahead than getting disconnected.
+                    // Lagged client skips ahead instead of disconnecting.
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(skipped = n, "WS broadcast receiver lagged");
                         continue;
@@ -111,9 +104,7 @@ pub async fn ws_handler(
     };
 
     tracing::info!(user_id = %user_id, "WS upgrade accepted");
-    // Wrap in Arc<str> once: every subsequent broadcast attachment becomes a
-    // cheap pointer clone instead of a fresh String allocation. With cursor
-    // updates at ~30Hz × N users, this matters.
+    // Arc<str> once: broadcasts clone a pointer, not a String (cursors ~30Hz×N).
     let user_id: Arc<str> = Arc::from(user_id);
     ws.on_upgrade(move |socket| handle_socket(socket, user_id, state))
         .into_response()
@@ -122,7 +113,6 @@ pub async fn ws_handler(
 async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppState>) {
     let conn_id = Uuid::new_v4();
 
-    // Register session
     {
         let mut sessions = state.sessions.lock();
         sessions.insert(
@@ -133,7 +123,6 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
         );
     }
 
-    // Build Welcome message
     let positions = {
         let db = state.db.clone();
         tokio::task::spawn_blocking(move || db::get_positions(&db, CANVAS_ID))
@@ -155,27 +144,21 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
         users,
     };
 
-    // Broadcast UserJoined to others
     let _ = state.tx.send(ServerMessage::UserJoined {
         user_id: user_id.clone(),
     });
 
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // Send Welcome
     if let Ok(json) = serde_json::to_string(&welcome) {
         let _ = ws_tx.send(ws::Message::Text(json.into())).await;
     }
 
-    // Subscribe to broadcast channel for outbound messages
     let rx = state.tx.subscribe();
     let outbound_user_id = user_id.clone();
 
-    // Outbound task: forward broadcast messages to this socket, plus periodic
-    // pings so an idle upstream proxy doesn't cull an otherwise-healthy socket.
     let outbound = tokio::spawn(outbound_loop(ws_tx, rx, outbound_user_id, WS_PING_INTERVAL));
 
-    // Inbound: read client messages
     let inbound_state = state.clone();
     let inbound_user_id = user_id.clone();
     while let Some(Ok(msg)) = ws_rx.next().await {
@@ -235,7 +218,6 @@ async fn handle_socket(socket: ws::WebSocket, user_id: Arc<str>, state: Arc<AppS
         }
     }
 
-    // Cleanup
     outbound.abort();
     {
         let mut sessions = state.sessions.lock();
@@ -252,8 +234,7 @@ mod tests {
     use super::*;
     use futures::channel::mpsc;
 
-    // An idle broadcast channel must still produce a Ping within one interval,
-    // otherwise an upstream proxy culls the socket on its idle timeout.
+    // Idle channel must Ping within one interval or proxies cull the socket.
     #[tokio::test]
     async fn outbound_emits_ping_when_idle() {
         // Keep `tx` alive for the test so the receiver never sees Closed.

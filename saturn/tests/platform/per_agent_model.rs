@@ -1,12 +1,9 @@
-//! Behavioral tests for the per-agent `model` field's alias-resolver contract.
-//!
-//! Locks the contract:
-//! - `POST /agents` + `PUT /agents/{id}` accept the same model-value space as
-//!   `POST /settings/tier-models` (built-in aliases, namespaced genai names,
-//!   operator `[models.*]` entries).
-//! - Typos rejected synchronously with 400 `unknown_model`.
-//! - Stored alias is preserved verbatim — resolution happens at dispatch time
-//!   so operator `[models.*]` edits propagate without DB surgery.
+//! Behavioral tests locking the per-agent `model` alias-resolver contract:
+//! `POST /agents` + `PUT /agents/{id}` accept the same model-value space as
+//! `POST /settings/tier-models` (aliases, namespaced genai names, operator
+//! `[models.*]`); typos reject synchronously with 400 `unknown_model`;
+//! the stored value is verbatim — resolution happens at dispatch time so
+//! `[models.*]` edits propagate without DB surgery.
 
 use crate::common::*;
 use axum::body::Body;
@@ -52,10 +49,6 @@ async fn put_agent(
         .unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// POST /agents
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn post_agent_accepts_builtin_alias_kimi() {
     let (app, _pool, cookie) = test_app_authed().await;
@@ -67,8 +60,7 @@ async fn post_agent_accepts_builtin_alias_kimi() {
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let body = body_json(resp).await;
-    // Stored verbatim — resolve-at-dispatch contract. Locking this means
-    // the dispatcher MUST run `Config::resolve_model` on the way out.
+    // Stored verbatim — dispatcher must resolve via `Config::resolve_model`.
     assert_eq!(body["model"], "kimi");
 }
 
@@ -102,10 +94,7 @@ async fn post_agent_accepts_namespaced_genai_name() {
 
 #[tokio::test]
 async fn post_agent_accepts_pinned_concrete_version() {
-    // Headline of the versioned catalog: an agent can pin a bare concrete
-    // version (here the OLD opus) — which previously 400'd as `unknown_model`
-    // because a bare `claude-*` id is neither a tier-alias keyword nor
-    // namespaced. Stored verbatim so it never drifts when `opus` floats.
+    // Pinned concrete versions validate and store verbatim, immune to alias drift.
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = post_agent(
         &app,
@@ -167,10 +156,6 @@ async fn post_agent_accepts_null_model() {
     assert!(body["model"].is_null());
 }
 
-// ---------------------------------------------------------------------------
-// PUT /agents/{id}
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn put_agent_accepts_builtin_alias_kimi() {
     let (app, pool, cookie) = test_app_authed().await;
@@ -190,7 +175,6 @@ async fn put_agent_accepts_builtin_alias_kimi() {
 #[tokio::test]
 async fn put_agent_rejects_unknown_alias_and_preserves_existing() {
     let (app, pool, cookie) = test_app_authed().await;
-    // Create with a known-good model, then try to update with garbage.
     let create = post_agent(
         &app,
         &cookie,
@@ -247,8 +231,7 @@ async fn put_agent_accepts_namespaced_genai_name() {
 
 #[tokio::test]
 async fn put_agent_accepts_pinned_concrete_version() {
-    // Re-pin an existing agent to a bare concrete version (here the NEW opus).
-    // Covers the agent-update half of the versioned-catalog headline.
+    // Re-pin an existing agent to a bare concrete version (new opus).
     let (app, pool, cookie) = test_app_authed().await;
     let agent = create_test_agent(&pool, "pin-put-target", None).await;
     let resp = put_agent(

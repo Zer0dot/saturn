@@ -1,15 +1,7 @@
-//! SSRF rejection on the REST CRUD surface for HTTP integrations.
-//!
-//! The agent-tool path (`create_http_integration` / `update_http_integration`)
-//! is covered in `tests/http_integration_ssrf.rs`. This file pins the parallel
-//! REST surface — `POST /agents/{id}/integrations` (HTTP variant) and `PUT
-//! /agents/{id}/integrations/{int_id}` — which is reachable by any
-//! authenticated user. Surfaced by the 2026-05-12 post-ship adversarial audit
-//! as a 5th call path the original spec missed.
-//!
-//! Own binary (= own process) so the rejection assertions don't race with
-//! tests in `tests/integrations.rs` that set `SATURN_TEST_ALLOW_LOOPBACK_SSRF=1`
-//! to exercise wiremock-loopback happy paths.
+//! SSRF rejection on the REST CRUD (`POST`/`PUT .../integrations`) surface,
+//! reachable by any authenticated user; agent-tool path is covered in
+//! `http_integration_ssrf.rs`. Own binary/process to avoid racing
+//! `tests/integrations.rs`, which sets `SATURN_TEST_ALLOW_LOOPBACK_SSRF=1`.
 
 use crate::common::{body_json, test_app_authed};
 use axum::body::Body;
@@ -129,19 +121,16 @@ async fn rest_post_rejects_rfc1918_url() {
     );
 }
 
-/// `PUT /agents/{id}/integrations/{int_id}` must run the same SSRF gate. An
-/// agent (or user via REST) could otherwise create a benign integration then
-/// edit the URL to point at cloud metadata. The runtime gate catches the
-/// fire, but fail-fast on the update is the documented contract.
+/// PUT must run the same SSRF gate — otherwise a benign integration could
+/// be edited to point at cloud metadata later. The runtime gate would catch
+/// the fire regardless, but fail-fast on update is the documented contract.
 #[tokio::test]
 async fn rest_put_rejects_url_swap_to_metadata() {
     let (app, pool, cookie) = test_app_authed().await;
     let agent = crate::common::create_test_agent(&pool, "Test", None).await;
 
-    // Step 1: create a benign integration (this part should succeed).
-    // Use a host we know resolves on this machine — `example.com` is
-    // IANA-reserved for documentation but its A/AAAA records resolve in
-    // typical environments.
+    // example.com is IANA-reserved for docs but its A/AAAA records resolve
+    // in typical environments — a reliable stand-in for a reachable host.
     let resp = post_http_integration(
         &app,
         &cookie,
@@ -157,7 +146,6 @@ async fn rest_put_rejects_url_swap_to_metadata() {
     let created = body_json(resp).await;
     let int_id = created["id"].as_str().unwrap().to_string();
 
-    // Step 2: try to PUT the URL to cloud metadata. Must be rejected.
     let patch = serde_json::json!({
         "config_patch": {
             "kind": "http",

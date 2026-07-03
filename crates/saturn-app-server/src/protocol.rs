@@ -20,21 +20,15 @@ pub enum ClientMessage {
         node_id: String,
         x: f64,
         y: f64,
-        // Sender's local pinned state. Receivers mirror it so the dragger's
-        // sim doesn't fight live-drag, and so post-release frames unpin
-        // viewers' copies. Default: legacy clients without the field don't
-        // pin (matches the post-fix safe default).
+        // Sender's pinned state, mirrored by receivers so the sim doesn't
+        // fight live-drag; serde default keeps legacy clients unpinned.
         #[serde(default)]
         pinned: bool,
     },
 }
 
-/// Messages sent by the server over WebSocket.
-///
-/// `user_id` is `Arc<str>` so broadcast fan-out is a cheap pointer clone
-/// rather than a String allocation per recipient. Serde serializes
-/// `Arc<str>` identically to `String` (a JSON string), so the wire format
-/// is unchanged for the client.
+/// Server → client messages. `user_id` is `Arc<str>` so fan-out clones a
+/// pointer, not a String; serde serializes it identically to `String`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {

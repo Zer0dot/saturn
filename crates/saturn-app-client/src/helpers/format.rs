@@ -14,8 +14,7 @@ pub fn relative_time(timestamp: f64) -> String {
     }
 }
 
-/// Render a future timestamp as a countdown ("in 2h 14m", "now", or
-/// "passed Xs ago" if already in the past).
+/// Countdown string for a future timestamp, e.g. "in 2h 14m" or "passed Xs ago".
 pub fn relative_future(timestamp: f64) -> String {
     let now = js_sys::Date::now() / 1000.0;
     let diff = timestamp - now;
@@ -47,8 +46,7 @@ pub fn relative_future(timestamp: f64) -> String {
     }
 }
 
-/// Format an epoch second as the user's local-tz absolute time
-/// (e.g. "Mon, May 5, 2:30 PM"). Uses the browser's locale settings.
+/// Format an epoch second as absolute local time via the browser's locale.
 pub fn format_local_datetime(timestamp: f64) -> String {
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp * 1000.0));
     let opts = js_sys::Object::new();
@@ -71,10 +69,8 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Map a wire-level callback failure reason code to user-friendly text.
-/// Used by both user-asker (`user.callback_failed`) and agent-asker
-/// (`callback.failed`) handlers so failure copy is consistent.
-/// Unknown reasons fall through verbatim — better than swallowing.
+/// Map a wire-level callback failure reason to user-friendly text; shared by
+/// user-asker and agent-asker handlers. Unknown reasons pass through verbatim.
 pub fn friendly_callback_reason(reason: &str) -> &str {
     match reason {
         "responder_terminated" => "agent terminated before answering",
@@ -88,9 +84,7 @@ pub fn friendly_callback_reason(reason: &str) -> &str {
     }
 }
 
-/// Short status label for the SSE connection state shown in Settings.
-/// `connected` wins over `reconnecting`; a disconnected-but-not-yet-retrying
-/// state reads as DISCONNECTED.
+/// Short SSE connection-state label for Settings; `connected` wins over `reconnecting`.
 pub fn connection_status_label(connected: bool, reconnecting: bool) -> &'static str {
     if connected {
         "SSE OK"
@@ -101,8 +95,7 @@ pub fn connection_status_label(connected: bool, reconnecting: bool) -> &'static 
     }
 }
 
-/// Saturn semantic dot color for the SSE connection state:
-/// --good (connected), --amber (reconnecting), --hot (disconnected).
+/// Saturn semantic dot color for SSE state: --good/--amber/--hot.
 pub fn connection_dot_color(connected: bool, reconnecting: bool) -> &'static str {
     if connected {
         "#5ec27a"
@@ -113,8 +106,7 @@ pub fn connection_dot_color(connected: bool, reconnecting: bool) -> &'static str
     }
 }
 
-/// Label for the SSE "last event" time in Settings: relative time when an
-/// event has been seen, lowercase "never" otherwise.
+/// SSE "last event" time label: relative time, or lowercase "never".
 pub fn last_event_label(last_event_at: Option<f64>) -> String {
     match last_event_at {
         Some(ts) => relative_time(ts),

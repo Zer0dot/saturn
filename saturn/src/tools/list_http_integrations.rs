@@ -1,9 +1,7 @@
 //! `list_http_integrations` agent tool.
 //!
-//! Returns the HTTP integrations visible to the caller: ones the caller
-//! created plus ones the caller is currently attached to via
-//! `agent_integrations`. Read-only. Used to find the right `integration_id`
-//! for `update_http_integration` / `delete_http_integration`.
+//! Lists HTTP integrations visible to the caller (created or attached);
+//! read-only, used to find the right `integration_id` for updates/deletes.
 
 use super::{ToolContext, ToolResult};
 use crate::db;

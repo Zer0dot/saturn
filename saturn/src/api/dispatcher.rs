@@ -1,12 +1,9 @@
 //! Operator-controlled dispatcher pause/resume + status.
 //!
-//! When paused, the dispatcher's per-tick body (scheduler tick, watcher tick,
-//! auto-terminate, callback pings, `list_ready_agents` dispatch) is fully
-//! skipped — currently executing agent tasks run to their natural end but no
-//! new work is picked up. The pause flag is shared via
-//! `Arc<Mutex<DispatcherControl>>` between `AppState` (where HTTP handlers
-//! mutate it) and `DispatcherDeps` (where the loop reads it). In-memory only;
-//! restart implies unpaused.
+//! Paused: per-tick body (scheduler/watcher tick, auto-terminate, callback
+//! pings, dispatch) is skipped; in-flight agent tasks still run to completion.
+//! Flag is shared `Arc<Mutex<DispatcherControl>>` between `AppState` (HTTP)
+//! and `DispatcherDeps` (loop); in-memory only, resets unpaused on restart.
 
 use super::AppState;
 use crate::events::{self, SystemEvent};
@@ -27,8 +24,7 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Flip the pause flag to `true`. Idempotent: a second call returns 200 with
-/// the existing `paused_since` and does NOT emit a duplicate SSE event.
+/// Flip pause to true; idempotent (repeat call returns 200, no duplicate SSE).
 async fn pause_handler(State(state): State<AppState>) -> Response {
     let mut ctrl = state.dispatcher_control.lock().unwrap();
     let already_paused = ctrl.paused;
@@ -43,7 +39,6 @@ async fn pause_handler(State(state): State<AppState>) -> Response {
         events::emit(
             &state.events,
             SystemEvent::DispatcherPaused {
-                // Always Some at this point — we just set it under the lock.
                 paused_since: paused_since.expect("paused_since set under lock above"),
             },
         );
@@ -57,8 +52,7 @@ async fn pause_handler(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-/// Flip the pause flag to `false`. Idempotent: a second call returns 200 and
-/// does NOT emit a duplicate SSE event.
+/// Flip pause to false; idempotent (repeat call returns 200, no duplicate SSE).
 async fn resume_handler(State(state): State<AppState>) -> Response {
     let mut ctrl = state.dispatcher_control.lock().unwrap();
     let was_paused = ctrl.paused;
@@ -79,8 +73,7 @@ async fn resume_handler(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-/// Current dispatcher control state. Useful for visualizer banner ("paused
-/// 47s ago") and for tests confirming pause/resume idempotency.
+/// Current dispatcher control state (paused flag + since-timestamp).
 async fn status_handler(State(state): State<AppState>) -> Response {
     let ctrl = state.dispatcher_control.lock().unwrap();
     let body = serde_json::json!({

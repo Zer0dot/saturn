@@ -1,11 +1,6 @@
-//! `uninstall_common_integration` agent tool.
-//!
-//! Atomic teardown of a catalog-installed integration: removes every half
-//! (mcp / watcher / http) sharing a `name_prefix` in one transaction and reaps
-//! the credentials they referenced (refcount-safe). Without an atomic
-//! uninstall, agents delete one half at a time, strand the shared credential,
-//! and then trip the install pre-flight on the surviving half — the chain that
-//! produced the credential-drift bug.
+//! `uninstall_common_integration` — atomic teardown of a catalog install:
+//! deletes every half sharing a `name_prefix` in one transaction and reaps
+//! their credentials (refcount-safe), so no half strands a shared credential.
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -41,8 +36,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         _ => return ToolResult::Error("Missing or empty 'name_prefix'".into()),
     };
 
-    // Caller can only uninstall integrations attached to it — `get_integrations_for_agent`
-    // returns exactly those, so filtering by title is also the authorization boundary.
+    // Authz boundary: only integrations attached to the caller are visible.
     let attached = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
         Ok(v) => v,
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
@@ -71,20 +65,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("DB error during uninstall: {}", e));
     }
 
-    // Cancel any watcher half's in-flight poll so its subprocess tree is reaped
-    // now, not after timeout_seconds. This is the catalog teardown path (e.g.
-    // Telegram), the most common watcher delete — without this the long-poll
-    // curl survives the uninstall.
+    // Cancel in-flight watcher polls so subprocess trees reap now, not after
+    // timeout_seconds — otherwise a long-poll survives the uninstall.
     for h in &halves {
         if h.kind == "watcher" {
             ctx.watcher_runtime.cancel(&h.id);
         }
     }
 
-    // All halves are gone now, so a shared credential is unreferenced and gets
-    // reaped. Run per captured half (config is in hand); the reap is
-    // refcount-safe, so a credential still used elsewhere is kept and a
-    // double-touch of the shared one is a harmless no-op.
+    // Reap is refcount-safe: credentials still referenced elsewhere are kept;
+    // double-touching the shared one is a no-op.
     for h in &halves {
         reap_unreferenced_credentials_for_integration(ctx.pool, h).await;
     }

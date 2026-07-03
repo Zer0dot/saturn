@@ -1,12 +1,9 @@
 //! BYOK provider-key behavioral tests. Locks the contract:
-//!
-//! - DB round-trip via the sentinel `system` user owning rows in the
-//!   existing `credentials` table.
-//! - API surface (POST/GET/DELETE) is session-gated, never echoes the
-//!   value, never logs the value.
+//! - DB round-trip via the sentinel `system` user in the `credentials` table.
+//! - API (POST/GET/DELETE) is session-gated; never echoes or logs the value.
 //! - Resolver hands captured-key bytes to genai via `AuthData::from_single`.
-//! - Pre-LLM gate flips agent to `Errored` with the actionable message
-//!   when the resolved adapter has no key set.
+//! - Pre-LLM gate flips agent to `Errored` with an actionable message when
+//!   the adapter has no key.
 //! - Custom `[models.X.api_key_env]` path stays untouched (regression).
 
 use axum::body::Body;
@@ -23,10 +20,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::broadcast;
 use tower::ServiceExt;
-
-// ---------------------------------------------------------------------------
-// DB layer
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ensure_system_user_is_idempotent() {
@@ -109,9 +102,8 @@ async fn delete_removes_row() {
 
 #[tokio::test]
 async fn get_system_provider_keys_skips_unknown_names() {
-    // Forward-compat: if a stale DB row carries a name we don't recognize
-    // (older build added a provider, was rolled back), the loader must
-    // skip with a warn and continue, NOT panic.
+    // Forward-compat: a stale DB row with an unrecognized provider name must
+    // be skipped with a warn, not panic.
     let pool = crate::common::test_pool().await;
     let credential_key = crate::common::test_credential_key();
     let blob = saturn::credentials::encrypt(&credential_key, "stale-value");
@@ -136,9 +128,8 @@ async fn get_system_provider_keys_skips_unknown_names() {
 
 #[tokio::test]
 async fn get_encrypted_credential_by_name_does_not_leak_system_rows() {
-    // The cross-namespace guard: an integration credential lookup name
-    // (`anthropic`, picked by an agent through a poorly-named catalog
-    // entry) MUST NOT pick up the system row's value.
+    // Cross-namespace guard: an integration lookup by name (e.g. `anthropic`)
+    // must not see the system-owned row's value.
     let pool = crate::common::test_pool().await;
     let credential_key = crate::common::test_credential_key();
     db::upsert_system_provider_key(&pool, &credential_key, ProviderName::Anthropic, "sk-system")
@@ -152,10 +143,6 @@ async fn get_encrypted_credential_by_name_does_not_leak_system_rows() {
         "get_encrypted_credential_by_name must exclude system-owned rows"
     );
 }
-
-// ---------------------------------------------------------------------------
-// API surface
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn post_provider_key_stores_encrypted_and_updates_summary() {
@@ -336,14 +323,8 @@ async fn endpoints_require_session_cookie() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SSE
-// ---------------------------------------------------------------------------
-
-/// Use a value distinctive enough that it can't appear coincidentally in
-/// log output or JSON serialization. Audit-pass-1 stronger version of the
-/// "no leak" assertions — the previous tests checked the literal word
-/// `"value"` only, which would let a future field carrying the bytes pass.
+/// Distinctive sentinel so leak checks can't coincidentally match log/JSON
+/// output — stronger than checking for the literal word "value".
 const SENTINEL_SECRET: &str = "sk-ant-ZZ-DO-NOT-LEAK-THIS-PROVIDER-KEY-SENTINEL-7f3e";
 
 #[tokio::test]
@@ -385,9 +366,8 @@ async fn provider_key_updated_event_fires_on_post_and_delete_and_does_not_leak_s
             assert_eq!(kind, "set");
             assert!(!set_by_user_id.is_empty());
             saw_set = true;
-            // Serialize the captured event and assert the sentinel is
-            // absent — locks the wire shape so a future field carrying
-            // the bytes would fail this test.
+            // Serializes the event and asserts the sentinel is absent, so a
+            // future field carrying the bytes would fail this test.
             let json = serde_json::to_string(&event).unwrap();
             assert!(
                 !json.contains(SENTINEL_SECRET),
@@ -426,12 +406,9 @@ async fn provider_key_updated_event_fires_on_post_and_delete_and_does_not_leak_s
 
 #[tokio::test]
 async fn provider_key_updated_event_json_has_exactly_expected_keys() {
-    // Stronger structural assertion than "the literal word `value` is
-    // absent": parse the serialized JSON, list its keys, and lock the set
-    // to exactly {type, provider, kind, set_by_user_id}. Any future field
-    // added to the variant would fail this test — catching the
-    // "what if a field named `key`/`secret` carrying the bytes lands"
-    // failure mode the audit flagged.
+    // Locks the JSON key set to exactly {type, provider, kind, set_by_user_id};
+    // any future field (e.g. one named `key`/`secret` carrying the bytes) fails
+    // this test.
     let event = SystemEvent::ProviderKeyUpdated {
         provider: "anthropic".to_string(),
         kind: "set".to_string(),
@@ -458,10 +435,6 @@ async fn provider_key_updated_event_json_has_exactly_expected_keys() {
         actual
     );
 }
-
-// ---------------------------------------------------------------------------
-// Tracing buffer audit: POST must not log the captured value anywhere.
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -504,12 +477,8 @@ fn capture_buf() -> Arc<Mutex<Vec<u8>>> {
 
 #[tokio::test]
 async fn post_provider_key_does_not_log_value_anywhere() {
-    // Pin the load-bearing invariant claimed by the handler doc-comment in
-    // `src/api/provider_keys.rs`: the POST handler does not log the request
-    // body or the `value` field, and the DB op (`upsert_system_provider_key`)
-    // only logs the provider name. Install a TRACE-level subscriber that
-    // writes to a shared buffer, drive a POST with a sentinel value, and
-    // assert the sentinel is absent from the captured output.
+    // Neither the POST handler nor `upsert_system_provider_key` may log the
+    // request body / `value` field (only the provider name).
     let buf = capture_buf();
     let start = buf.lock().unwrap().len();
 
@@ -543,14 +512,9 @@ async fn post_provider_key_does_not_log_value_anywhere() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Resolver auth resolution (extracted helper)
-// ---------------------------------------------------------------------------
-//
-// `resolve_byok_auth` is the pure helper the ServiceTargetResolver delegates
-// to. Locks the contract on the 4 resolution paths + the audit-pass-1 fix:
-// `[models.X]` entry with both `endpoint=None` AND `api_key_env=None` MUST
-// fall through to BYOK (not silently bypass with AuthData::None).
+// `resolve_byok_auth` is the pure helper ServiceTargetResolver delegates to.
+// A `[models.X]` entry with both `endpoint=None` AND `api_key_env=None` must
+// fall through to BYOK, not silently bypass with AuthData::None.
 
 fn build_overrides(
     models: &[(&str, &str, Option<&str>, Option<&str>)],
@@ -600,10 +564,9 @@ fn resolver_substitutes_captured_key_for_built_in_adapter() {
 
 #[test]
 fn resolver_returns_authdata_none_for_built_in_with_no_key_set() {
-    // BYOK-only intent: built-in adapter with no captured key gets
-    // explicit `AuthData::None` (override), not pass-through to genai
-    // default. The pre-LLM gate halts before dispatch with a clearer
-    // message, but this is the defense-in-depth at the resolver layer.
+    // Built-in adapter with no captured key gets explicit `AuthData::None`,
+    // not pass-through to genai default — defense-in-depth behind the
+    // pre-LLM gate's clearer halt message.
     let overrides = HashMap::new();
     let keys = empty_keys();
     let auth = resolve_byok_auth(
@@ -618,13 +581,9 @@ fn resolver_returns_authdata_none_for_built_in_with_no_key_set() {
 
 #[test]
 fn resolver_returns_none_option_for_unmapped_adapter_with_no_override() {
-    // Audit pass 2 regression closure: unmapped adapters (Vertex /
-    // Together / Fireworks / etc.) must NOT have their auth clobbered.
-    // `resolve_byok_auth` returns `None` so the closure leaves the
-    // service_target's pre-existing `default_auth(adapter)` env-read in
-    // place. Without this, operators using `VERTEX_API_KEY` /
-    // `TOGETHER_API_KEY` / etc. without a `[models.X]` entry would
-    // silently hit `NoAuthData` at dispatch after this BYOK ship.
+    // Unmapped adapters (Vertex/Together/Fireworks/etc.) must not have auth
+    // clobbered — `resolve_byok_auth` returns `None` so the pre-existing
+    // `default_auth(adapter)` env-read stays in place (else silent `NoAuthData`).
     let overrides = HashMap::new();
     let keys = keys_with(ProviderName::Anthropic, "sk-byok-anthropic");
     for adapter in [
@@ -650,14 +609,9 @@ fn resolver_returns_none_option_for_unmapped_adapter_with_no_override() {
 
 #[test]
 fn resolver_custom_model_with_api_key_env_routes_to_from_env() {
-    // Regression lock on custom-model path (spec test 20): operator-
-    // configured `[models.X.api_key_env]` MUST still produce AuthData::FromEnv
-    // even after BYOK refactor.
-    //
-    // Lookup key matches the closure's behavior: it formats `{adapter}::{model_name}`
-    // at build time and compares against `service_target.model.model_name`,
-    // which genai populates with the namespaced form for `[models.X]`-style
-    // custom entries (e.g. `"openai::kimi-k2.6"`).
+    // `[models.X.api_key_env]` must produce AuthData::FromEnv; lookup key is
+    // `{adapter}::{model_name}`, matching genai's namespaced form for
+    // `[models.X]` custom entries (e.g. `"openai::kimi-k2.6"`).
     let overrides = build_overrides(&[("openai", "kimi-k2.6", None, Some("MOONSHOT_API_KEY"))]);
     let keys = empty_keys();
     let auth = resolve_byok_auth(&overrides, &keys, "openai::kimi-k2.6", AdapterKind::OpenAI)
@@ -673,10 +627,8 @@ fn resolver_custom_model_with_api_key_env_routes_to_from_env() {
 
 #[test]
 fn resolver_custom_model_without_api_key_env_falls_through_to_byok() {
-    // Audit-pass-1 regression lock (Resolver M1): `[models.X]` registered
-    // with endpoint=None + api_key_env=None for a built-in adapter MUST
-    // fall through to BYOK lookup, NOT silently bypass to AuthData::None
-    // while a captured key sits unused.
+    // `[models.X]` with endpoint=None + api_key_env=None on a built-in adapter
+    // must fall through to BYOK lookup, not silently bypass to AuthData::None.
     let overrides = build_overrides(&[("anthropic", "claude-haiku-4-5", None, None)]);
     let keys = keys_with(ProviderName::Anthropic, "sk-from-byok");
     let auth = resolve_byok_auth(
@@ -716,10 +668,6 @@ fn resolver_custom_model_overrides_endpoint_independently_of_auth() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Dispatcher halt-path routing (T2 spec coverage)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn dispatcher_halt_message_for_missing_provider_key_names_the_adapter_and_settings_path() {
     let err = ExecutorError::MissingProviderKey {
@@ -740,10 +688,9 @@ fn dispatcher_halt_message_for_missing_provider_key_names_the_adapter_and_settin
 
 #[test]
 fn dispatcher_halt_message_for_non_halting_variants_returns_none() {
-    // Exhaustive non-halting set: NoMessage / Tool / Database / Compaction
-    // all fall through to the catch-all `_` arm in `halt_message_for_error`.
-    // Locking exhaustively so a future contributor splitting `Database` or
-    // `Compaction` into a halting branch must explicitly update this test.
+    // NoMessage/Tool/Database/Compaction all fall through to the catch-all `_`
+    // arm; locked exhaustively so splitting one into a halting branch must
+    // update this test.
     assert!(halt_message_for_error(&ExecutorError::NoMessage).is_none());
     assert!(halt_message_for_error(&ExecutorError::Tool("x".into())).is_none());
     assert!(halt_message_for_error(&ExecutorError::Database(sqlx::Error::RowNotFound)).is_none());
@@ -755,24 +702,15 @@ fn dispatcher_halt_message_for_non_halting_variants_returns_none() {
 
 #[tokio::test]
 async fn agent_transitions_to_errored_on_missing_provider_key_halt_round_trip() {
-    // Chain the dispatcher's full BYOK halt contract:
-    //   1. `check_provider_key_required` produces a real `MissingProviderKey`
-    //      from an empty `ProviderKeys` store + an Anthropic-routed model.
-    //   2. `halt_message_for_error` derives the operator-visible message.
-    //   3. `halt_agent_on_llm_error` flips the agent row to `Errored` and
-    //      emits `AgentErrored` / `AgentStatusChanged` on the broadcaster.
-    //
-    // Only the literal `ExecutorContext::execute` → `tokio::spawn` boundary
-    // is skipped — every other link in the dispatch-to-halt chain is
-    // exercised with real (not synthesized) values, closing the spec test
-    // 19 gap that the prior pure-fn-only test left open.
+    // Exercises the full BYOK halt chain end-to-end (check_provider_key_required
+    // → halt_message_for_error → halt_agent_on_llm_error) with real values;
+    // only the `ExecutorContext::execute` → `tokio::spawn` boundary is skipped.
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "ResearcherA", None).await;
     db::transition_agent_status(&pool, &agent.id, AgentStatus::Idle, AgentStatus::Executing)
         .await
         .unwrap();
 
-    // Step 1: real gate check, real error.
     let keys = empty_keys();
     let err = check_provider_key_required("claude-sonnet-4-6", &keys, &HashMap::new())
         .expect("gate must produce MissingProviderKey for empty store + Anthropic model");
@@ -781,10 +719,8 @@ async fn agent_transitions_to_errored_on_missing_provider_key_halt_round_trip() 
         other => panic!("expected MissingProviderKey, got {:?}", other),
     }
 
-    // Step 2: real message derivation.
     let msg = halt_message_for_error(&err).expect("MissingProviderKey must produce a halt message");
 
-    // Step 3: real DB + SSE side effects.
     let (events_tx, mut rx) = broadcast::channel::<SystemEvent>(16);
     let halted = halt_agent_on_llm_error(&pool, &events_tx, &agent.id, &msg).await;
     assert!(halted, "halt must succeed for an Executing agent");
@@ -803,7 +739,6 @@ async fn agent_transitions_to_errored_on_missing_provider_key_halt_round_trip() 
         stored_msg
     );
 
-    // Drain the broadcaster; expect AgentStatusChanged + AgentErrored.
     let mut saw_errored = false;
     while let Ok(event) = rx.try_recv() {
         if let SystemEvent::AgentErrored { id, error_message } = event {
@@ -815,17 +750,11 @@ async fn agent_transitions_to_errored_on_missing_provider_key_halt_round_trip() 
     assert!(saw_errored, "halt must emit AgentErrored");
 }
 
-// ---------------------------------------------------------------------------
-// Pre-LLM gate: documented escapes (Vertex / non-BYOK namespaced adapters)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn pre_llm_gate_passes_for_vertex_namespaced_model() {
-    // Vertex uses gcloud ADC, not API keys — `from_model("vertex::claude-…")`
-    // resolves to `AdapterKind::Vertex` which `ProviderName::from_adapter_kind`
-    // returns None for, so the gate intentionally passes. Locked here so a
-    // future BYOK expansion to Vertex must explicitly decide what to do
-    // (and update this test).
+    // Vertex uses gcloud ADC not API keys — `from_adapter_kind` returns None
+    // for it, so the gate intentionally passes; locked so a future BYOK
+    // expansion to Vertex must explicitly revisit this.
     let keys = empty_keys();
     assert!(
         check_provider_key_required("vertex::claude-sonnet-4-6", &keys, &HashMap::new()).is_none()
@@ -847,14 +776,9 @@ fn pre_llm_gate_passes_for_together_namespaced_model() {
 
 #[test]
 fn pre_llm_gate_passes_when_custom_api_key_env_routes_through_mapped_adapter() {
-    // Audit pass 3 regression closure: a `[models.X]` entry with
-    // `adapter="openai"` + `api_key_env="MOONSHOT_API_KEY"` (operator
-    // routes Kimi/Moonshot through the OpenAI adapter shape) MUST NOT
-    // be halted by the pre-LLM gate just because the OpenAI BYOK slot
-    // is empty. The resolver would correctly read `MOONSHOT_API_KEY` at
-    // dispatch — the gate must mirror that behavior. Without the
-    // overrides-aware check the gate would false-halt every dispatch of
-    // such a model on an instance that hasn't set an OpenAI BYOK key.
+    // A `[models.X]` entry routing Kimi/Moonshot through the OpenAI adapter shape
+    // (api_key_env=MOONSHOT_API_KEY) must not false-halt just because the OpenAI
+    // BYOK slot is empty — the gate must mirror the resolver's custom-env read.
     let mut overrides = HashMap::new();
     overrides.insert(
         "openai::kimi-k2.6".to_string(),
@@ -874,11 +798,9 @@ fn pre_llm_gate_passes_when_custom_api_key_env_routes_through_mapped_adapter() {
 
 #[test]
 fn pre_llm_gate_still_halts_for_mapped_adapter_without_custom_env_override() {
-    // Companion to the previous test — verify the override check is
-    // gated on `api_key_env` actually being Some. An entry with only an
-    // endpoint override (and the adapter is mapped) MUST still trigger
-    // BYOK halt when the slot is empty, matching the resolver's
-    // BYOK-fallthrough behavior.
+    // Override check must gate on `api_key_env` being Some — an endpoint-only
+    // override on a mapped adapter must still trigger BYOK halt when the slot
+    // is empty, matching the resolver's fallthrough.
     let mut overrides = HashMap::new();
     overrides.insert(
         "anthropic::claude-haiku-4-5".to_string(),
@@ -897,10 +819,6 @@ fn pre_llm_gate_still_halts_for_mapped_adapter_without_custom_env_override() {
         err
     );
 }
-
-// ---------------------------------------------------------------------------
-// Sentinel-user invariants
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn system_user_is_filtered_from_get_users() {
@@ -976,10 +894,6 @@ async fn check_agent_name_available_rejects_system() {
         .is_err());
 }
 
-// ---------------------------------------------------------------------------
-// Pre-LLM gate (executor)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn pre_llm_gate_errors_when_anthropic_key_missing() {
     // Empty ProviderKeys + a model that resolves to Anthropic → gate fires.
@@ -1002,9 +916,8 @@ async fn pre_llm_gate_passes_when_key_set() {
 
 #[tokio::test]
 async fn pre_llm_gate_passes_for_unmapped_adapter() {
-    // Ollama isn't BYOK-routed — gate must not fire even with empty store.
-    // Use an Ollama-style model name (anything that doesn't match the
-    // built-in prefixes falls through to Ollama in genai).
+    // Ollama isn't BYOK-routed — gate must not fire even with an empty store.
+    // (Names not matching a built-in prefix fall through to Ollama in genai.)
     let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
     assert!(
         check_provider_key_required("llama-3.1-8b-arbitrary", &keys, &HashMap::new()).is_none()
@@ -1021,17 +934,9 @@ async fn pre_llm_gate_routes_openai_resp_to_openai_slot() {
     assert!(check_provider_key_required("gpt-5-mini", &keys, &HashMap::new()).is_none());
 }
 
-// ---------------------------------------------------------------------------
-// Moonshot-specific BYOK routing
-//
-// Moonshot is the first BYOK provider that doesn't map 1:1 to a genai
-// `AdapterKind`. It runs through `AdapterKind::OpenAI` with a Moonshot
-// endpoint via the `kimi` model alias; disambiguation between "real OpenAI"
-// and "Moonshot-via-OpenAI" happens at the alias layer via
-// `ModelConfig.byok_provider`. The PROVIDER is `Moonshot` (company name,
-// matches the `MOONSHOT_API_KEY` env convention); the model ALIAS stays
-// `kimi` (model family name, the `-m kimi` CLI flag).
-// ---------------------------------------------------------------------------
+// Moonshot doesn't map 1:1 to a genai AdapterKind — it runs through
+// AdapterKind::OpenAI via the `kimi` alias; `ModelConfig.byok_provider`
+// disambiguates real-OpenAI from Moonshot-via-OpenAI at the alias layer.
 
 fn kimi_alias_overrides() -> HashMap<String, saturn::config::ModelOverride> {
     let mut overrides = HashMap::new();
@@ -1059,10 +964,9 @@ fn provider_name_moonshot_round_trips_through_parse_and_as_str() {
 
 #[test]
 fn from_adapter_kind_openai_does_not_route_to_moonshot() {
-    // Regression lock on the disambiguation invariant: real-OpenAI dispatches
-    // (gpt-4o, etc.) must continue to look up the OpenAI BYOK slot, NOT
-    // the Moonshot slot. Adding a `Moonshot` arm to `from_adapter_kind` would
-    // silently make every real-OpenAI request steal the Moonshot key.
+    // Real-OpenAI dispatches (gpt-4o, etc.) must keep resolving the OpenAI
+    // BYOK slot, not Moonshot — adding a `Moonshot` arm to `from_adapter_kind`
+    // would silently steal the key on every real-OpenAI request.
     assert_eq!(
         ProviderName::from_adapter_kind(AdapterKind::OpenAI),
         Some(ProviderName::OpenAI),
@@ -1158,9 +1062,8 @@ fn builtin_kimi_alias_resolves_to_moonshot_endpoint_and_k26_model() {
 
 #[test]
 fn user_kimi_alias_overrides_builtin() {
-    // Operator can override the built-in by setting [models.kimi] with a
-    // different model_name (e.g. pinning a newer Moonshot version or
-    // pointing at a private deployment).
+    // Operator can override the built-in via [models.kimi] (e.g. pin a newer
+    // Moonshot version or point at a private deployment).
     let mut cfg = saturn::config::Config::default();
     cfg.models.insert(
         "kimi".to_string(),
@@ -1184,10 +1087,8 @@ fn user_kimi_alias_overrides_builtin() {
 
 #[test]
 fn resolver_uses_moonshot_byok_key_when_dispatching_kimi_alias() {
-    // Both Moonshot and OpenAI BYOK slots are set. Dispatching the kimi alias
-    // (which sets byok_provider=Some(Moonshot) at the alias level) must hand
-    // genai the Moonshot key, NOT the OpenAI key — even though the adapter
-    // kind is OpenAI.
+    // Both slots set. The kimi alias (byok_provider=Some(Moonshot)) must hand
+    // genai the Moonshot key, not OpenAI, despite the adapter kind being OpenAI.
     let overrides = kimi_alias_overrides();
     let mut store = ProviderKeys::empty();
     store.set(ProviderName::Moonshot, "sk-moonshot-byok".into());
@@ -1207,10 +1108,8 @@ fn resolver_uses_moonshot_byok_key_when_dispatching_kimi_alias() {
 
 #[test]
 fn resolver_uses_openai_byok_key_when_dispatching_real_openai_model() {
-    // Companion to the previous test: dispatching a vanilla OpenAI model
-    // (not via the kimi alias) must continue to route to the OpenAI BYOK
-    // slot even when a Moonshot key is also set. Regression lock that the
-    // Moonshot key cannot leak into real-OpenAI requests.
+    // A vanilla OpenAI dispatch (no kimi alias) must route to the OpenAI BYOK
+    // slot even with a Moonshot key set — it must never leak in.
     let overrides = kimi_alias_overrides();
     let mut store = ProviderKeys::empty();
     store.set(ProviderName::Moonshot, "sk-moonshot-byok".into());
@@ -1247,10 +1146,9 @@ fn pre_llm_gate_errors_when_moonshot_key_missing_and_alias_dispatched() {
 
 #[test]
 fn pre_llm_gate_passes_when_moonshot_key_set_even_if_openai_missing() {
-    // Routing-per-alias regression lock: a moonshot-only deploy (Moonshot BYOK
-    // set, OpenAI BYOK empty) must dispatch the kimi alias cleanly. Without
-    // the alias-aware gate, this would false-halt on the empty OpenAI slot
-    // since the kimi alias goes through `AdapterKind::OpenAI`.
+    // A moonshot-only deploy (Moonshot BYOK set, OpenAI empty) must dispatch
+    // the kimi alias cleanly — without the alias-aware gate this would
+    // false-halt on the empty OpenAI slot (kimi routes through AdapterKind::OpenAI).
     let overrides = kimi_alias_overrides();
     let mut store = ProviderKeys::empty();
     store.set(ProviderName::Moonshot, "sk-moonshot-byok".into());
@@ -1263,9 +1161,8 @@ fn pre_llm_gate_passes_when_moonshot_key_set_even_if_openai_missing() {
 
 #[test]
 fn pre_llm_gate_still_halts_for_real_openai_when_only_moonshot_set() {
-    // Inverse of the previous test: Moonshot key set but OpenAI key not, then
-    // dispatching a vanilla OpenAI model must still halt on the empty
-    // OpenAI slot. Locks that Moonshot doesn't paper over real-OpenAI BYOK.
+    // Inverse: Moonshot set but OpenAI not — a vanilla OpenAI dispatch must
+    // still halt on the empty OpenAI slot; Moonshot can't paper over it.
     let overrides = kimi_alias_overrides();
     let mut store = ProviderKeys::empty();
     store.set(ProviderName::Moonshot, "sk-moonshot-byok".into());

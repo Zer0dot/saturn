@@ -1,14 +1,9 @@
-//! Floating + button that initiates agent placement. Sets
-//! `UiState.creating_node = Some("agent")`, switching the canvas into
-//! ghost-preview mode — the next mousedown on the SVG places the agent at
-//! that world coordinate (see `canvas.rs::onmouseup`).
-//!
-//! Layout: anchored top-left. Slides between the inset (closed) and just
-//! right of the NodesPanel (open) by animating `left`, over the same distance
-//! and timing as the panel's slide, so the two move as a single unit rather
-//! than the button sliding while the panel pops. Animated via `left` and not
-//! `transform`: a composited transform on this small backdrop-blurred button
-//! renders a bright 1px edge fringe.
+//! Floating + button that initiates agent placement: sets
+//! `UiState.creating_node = Some("agent")`, putting the canvas into
+//! ghost-preview mode (next mousedown on the SVG places the agent). Anchored
+//! top-left, slides in lockstep with the NodesPanel via `left` — not
+//! `transform`, which renders a bright 1px edge fringe on this
+//! backdrop-blurred button.
 
 use dioxus::prelude::*;
 
@@ -18,8 +13,7 @@ use crate::models::{
 };
 
 const BTN_SIZE_PX: i32 = 32;
-// Gap between the open panel and the button. Equal to the top-left inset so
-// the button's open travel matches the panel's, keeping them in lockstep.
+// Gap between panel and button; matches the inset to keep them in lockstep.
 const GAP_PX: i32 = 16;
 
 #[component]
@@ -33,13 +27,11 @@ pub fn CreateButton() -> Element {
     let placing = ui_r.creating_node.is_some();
     drop(ui_r);
 
-    // Open: just right of the panel; closed: back at the inset. Shares the
-    // panel's `slide_left_px` so both travel the same distance and slide as one
-    // unit (the closed value lands exactly at the inset).
+    // Open: right of the panel; closed: at the inset. Shares the panel's
+    // `slide_left_px` so both travel the same distance as one unit.
     let left_px = slide_left_px(PANEL_INSET_PX + PANEL_WIDTH_PX + GAP_PX, panel_open);
 
-    // Highlight gold when in placement mode so the user can tell the click
-    // armed the canvas; idle is muted ghost button.
+    // Gold highlight signals placement mode armed; idle is a muted ghost button.
     let (border_color, text_color) = if placing {
         ("var(--border-hot)", "var(--gold)")
     } else {
@@ -72,9 +64,8 @@ pub fn CreateButton() -> Element {
             aria_label: "{label}",
             onclick: move |_| {
                 let pk = provider_keys.read();
-                // The `loaded` flag is set on every bootstrap outcome (success
-                // OR error), so `!loaded` only opens the gate during the
-                // in-flight initial fetch; after that we fail closed.
+                // `loaded` is set on every bootstrap outcome; `!loaded` only
+                // opens the gate during the initial fetch — after that, fail closed.
                 let has_keys = !pk.loaded || pk.summary.any_set();
                 drop(pk);
                 let ui_r = ui.read();
@@ -84,10 +75,8 @@ pub fn CreateButton() -> Element {
                 match resolve_create_agent(has_keys, modal_already_open, placing) {
                     CreateAgentOutcome::OpenByokGate { toast } => {
                         let mut ui_w = ui.write();
-                        // Cancel any armed placement — the user can't place
-                        // anything until they BYOK, and a lingering
-                        // `creating_node = Some` keeps the canvas in
-                        // ghost-preview mode behind the modal.
+                        // Cancel armed placement — until BYOK, a lingering
+                        // `creating_node = Some` keeps ghost-preview mode behind the modal.
                         ui_w.creating_node = None;
                         ui_w.settings_modal_open = true;
                         drop(ui_w);
@@ -112,9 +101,8 @@ pub fn CreateButton() -> Element {
                 style: "font-weight: 300;",
                 "+"
             }
-            // Mono-caps label in the topbar voice so users read the button as an
-            // action, not a bare icon. Inherits the button's color (cream idle,
-            // gold armed) — no per-state text swap.
+            // Mono-caps label reads as an action, not a bare icon; inherits the
+            // button's color (cream idle, gold armed) — no per-state text swap.
             span {
                 class: "font-mono text-[12px] font-bold leading-none",
                 style: "letter-spacing: 0.18em;",

@@ -1,9 +1,9 @@
-//! Tests for schedule CRUD agent tools — `list_schedules`, `update_schedule`,
-//! `delete_schedule` (Stream 4b CRUD follow-on).
+//! Tests for schedule CRUD agent tools — `list_schedules`,
+//! `update_schedule`, `delete_schedule`.
 //!
-//! As with the Stream 4a/4b tool tests, we exercise the underlying primitives
-//! (DB ops + auth helper + scheduler) rather than constructing a full
-//! `ToolContext`. The tool exec is a thin wrapper around these.
+//! Exercises the underlying primitives (DB ops + auth helper + scheduler)
+//! rather than constructing a full `ToolContext`; tool exec is a thin
+//! wrapper around these.
 
 use saturn::db::{self, DetachOutcome};
 use saturn::tools::integration_auth::{
@@ -72,11 +72,8 @@ async fn list_returns_creator_and_target_schedules() {
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let bob = crate::common::create_test_agent(&pool, "bob", None).await;
 
-    // alice creates a schedule targeting herself
     let alice_self = seed_schedule(&pool, &alice.id, &alice, "0 0 9 * * *", "morning").await;
-    // bob creates a schedule targeting alice
     let bob_for_alice = seed_schedule(&pool, &bob.id, &alice, "0 0 17 * * *", "evening").await;
-    // bob creates a schedule targeting bob (alice should NOT see this)
     let bob_self = seed_schedule(&pool, &bob.id, &bob, "0 0 12 * * *", "lunch").await;
 
     let visible = db::list_integrations_of_kind_visible_to_agent(&pool, "schedule", &alice.id)
@@ -98,7 +95,6 @@ async fn auth_allows_creator_and_attached_rejects_others() {
     let bob = crate::common::create_test_agent(&pool, "bob", None).await;
     let charlie = crate::common::create_test_agent(&pool, "charlie", None).await;
 
-    // alice creates the schedule, bob is the target. charlie is uninvolved.
     let int_id = seed_schedule(&pool, &alice.id, &bob, "0 * * * * *", "ping").await;
     let int = db::get_integration(&pool, &int_id).await.unwrap().unwrap();
 
@@ -125,7 +121,6 @@ async fn detach_or_delete_detaches_when_others_attached() {
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let bob = crate::common::create_test_agent(&pool, "bob", None).await;
     let int_id = seed_schedule(&pool, &alice.id, &alice, "0 * * * * *", "shared").await;
-    // Also attach bob.
     db::create_agent_integration(&pool, &bob.id, &int_id)
         .await
         .unwrap();
@@ -137,7 +132,6 @@ async fn detach_or_delete_detaches_when_others_attached() {
     assert_eq!(outcome, DetachOutcome::Detached);
     assert!(db::get_integration(&pool, &int_id).await.unwrap().is_some());
 
-    // bob is still attached.
     let attached = db::get_agents_for_integration(&pool, &int_id)
         .await
         .unwrap();
@@ -166,16 +160,13 @@ async fn detach_or_delete_reports_not_attached_when_caller_isnt_attached() {
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let bob = crate::common::create_test_agent(&pool, "bob", None).await;
-    // alice creates a schedule for bob; alice herself is NOT attached.
     let int_id = seed_schedule(&pool, &alice.id, &bob, "0 * * * * *", "for_bob").await;
 
     let outcome = db::detach_or_delete_integration(&pool, &alice.id, &int_id)
         .await
         .unwrap();
     assert_eq!(outcome, DetachOutcome::NotAttached);
-    // Row still exists.
     assert!(db::get_integration(&pool, &int_id).await.unwrap().is_some());
-    // bob still attached.
     let attached = db::get_agents_for_integration(&pool, &int_id)
         .await
         .unwrap();
@@ -202,7 +193,6 @@ async fn target_for_event_falls_back_to_first_attached_when_caller_not_attached(
     let int = db::get_integration(&pool, &int_id).await.unwrap().unwrap();
 
     let chosen = integration_target_for_event(&pool, &alice.id, &int).await;
-    // alice (caller) is creator but not attached. bob is attached; should pick bob.
     assert_eq!(chosen, bob.id);
 }
 
@@ -211,7 +201,6 @@ async fn is_oneshot_schedule_distinguishes_oneshot_from_recurring() {
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
 
-    // Recurring schedule
     let recurring_id = seed_schedule(&pool, &alice.id, &alice, "0 * * * * *", "every minute").await;
     let recurring = db::get_integration(&pool, &recurring_id)
         .await
@@ -245,8 +234,7 @@ async fn is_oneshot_schedule_distinguishes_oneshot_from_recurring() {
 
 #[tokio::test]
 async fn cron_change_via_db_round_trip_advances_next_fire() {
-    // Mimics what update_schedule does after validating the new cron:
-    // call set_integration_next_fire_at with the recomputed next_fire_at.
+    // Mimics update_schedule's post-validation call to set_integration_next_fire_at.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let int_id = seed_schedule(&pool, &alice.id, &alice, "0 * * * * *", "every minute").await;

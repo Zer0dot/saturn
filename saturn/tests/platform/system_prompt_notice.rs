@@ -1,14 +1,9 @@
-//! A system-prompt change appends a passive `system` notice to affected agents'
-//! history — it does NOT post an inbox message, so no turn is triggered.
+//! A system-prompt change appends a passive `system` history notice — no
+//! inbox message, no triggered turn.
 //!
-//! Locks the contract:
-//! - `PUT /settings/system-prompt` with a *changed* value appends one `system`
-//!   history entry to every non-terminated agent (terminated agents skipped).
-//! - A no-op PUT (same value) appends nothing.
-//! - `PUT /agents/{id}` changing `system_prompt` appends to only that agent;
-//!   an unchanged / omitted `system_prompt` appends nothing.
-//! - The notice never creates an inbox message and never makes the agent
-//!   dispatch-ready (`get_next_message` stays `None`).
+//! Contract: `PUT /settings/system-prompt` (changed value) notices every
+//! non-terminated agent; no-op PUT notices nobody. `PUT /agents/{id}` with a
+//! changed `system_prompt` notices only that agent; else nothing.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -47,10 +42,7 @@ async fn history_notice_count(pool: &sqlx::SqlitePool, agent_id: &str) -> usize 
         .count()
 }
 
-/// Stable fragment of the sysprompt-changed notice text. The full notice const
-/// is private to the runtime crate, so tests match on this fragment to count
-/// sysprompt notices specifically (distinct from the rename notice, which is
-/// also a `system` row).
+/// Sysprompt notice fragment — distinct from the rename notice (also `system`).
 const SYSPROMPT_NOTICE_FRAGMENT: &str = "Your instructions were updated";
 
 /// Count only the sysprompt-changed notices (a subset of `system` rows).
@@ -74,8 +66,7 @@ async fn system_inbox_count(pool: &sqlx::SqlitePool, agent_id: &str) -> usize {
         .count()
 }
 
-/// The notice must never make the agent dispatch-ready: with no inbox row,
-/// `get_next_message` returns `None`, so the dispatcher never runs a turn.
+/// Notice must never make the agent dispatch-ready (no inbox row → no turn).
 async fn assert_not_dispatch_ready(pool: &sqlx::SqlitePool, agent_id: &str) {
     assert_eq!(
         system_inbox_count(pool, agent_id).await,
@@ -108,7 +99,6 @@ async fn changed_global_addendum_notifies_active_agents() {
 
     assert_eq!(history_notice_count(&pool, &a.id).await, 1);
     assert_eq!(history_notice_count(&pool, &b.id).await, 1);
-    // No turn triggered: no inbox message, not dispatch-ready.
     assert_not_dispatch_ready(&pool, &a.id).await;
     assert_not_dispatch_ready(&pool, &b.id).await;
 }
@@ -118,7 +108,6 @@ async fn unchanged_global_addendum_notifies_nobody() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let a = crate::common::create_test_agent(&pool, "alpha", None).await;
 
-    // First write establishes the value (and appends one notice).
     let resp = put_json(
         app.clone(),
         SYSTEM_PROMPT_URI,
@@ -129,7 +118,6 @@ async fn unchanged_global_addendum_notifies_nobody() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(history_notice_count(&pool, &a.id).await, 1);
 
-    // Re-PUT the SAME value — no change, so no second notice.
     let resp = put_json(
         app.clone(),
         SYSTEM_PROMPT_URI,
@@ -157,15 +145,13 @@ async fn cleared_global_addendum_notifies_active_agents() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(history_notice_count(&pool, &a.id).await, 1);
 
-    // Simulate a turn so the clear isn't deduped against the prior notice (the
-    // dedup only suppresses an immediately-preceding identical notice).
+    // Simulate a turn so the clear isn't deduped against the prior notice.
     let reply = genai::chat::ChatMessage::assistant("Understood.");
     db::append_history_message(&pool, &a.id, &reply, None, Some("self"))
         .await
         .unwrap();
 
-    // Clear it back to empty — non-empty → "" is still a change, so a second
-    // notice fires.
+    // Clear back to empty — non-empty → "" still counts as a change.
     let resp = put_json(
         app.clone(),
         SYSTEM_PROMPT_URI,
@@ -210,8 +196,7 @@ async fn changed_global_addendum_skips_ephemeral_forks() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let persistent = crate::common::create_test_agent(&pool, "persistent", None).await;
     let fork = crate::common::create_test_agent(&pool, "fork", None).await;
-    // Mark `fork` as an ephemeral fork of `persistent` (the fan-out filters on
-    // ephemeral_parent_id, so this is enough to exercise the exclusion).
+    // Mark as ephemeral fork; fan-out filters on ephemeral_parent_id.
     sqlx::query("UPDATE agents SET ephemeral_parent_id = ? WHERE id = ?")
         .bind(&persistent.id)
         .bind(&fork.id)
@@ -254,9 +239,8 @@ async fn changed_global_addendum_emits_history_updated_sse() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // The passive notice emits a display-only `agent.history_updated`, never a
-    // `message.sent` (which is reserved for inbox messages and would mislead the
-    // visualizer into thinking a turn is pending).
+    // Notice emits display-only `agent.history_updated`, never `message.sent`
+    // (reserved for inbox messages — would look like a pending turn).
     let mut saw_history = false;
     while let Ok(event) = rx.try_recv() {
         match event {
@@ -293,7 +277,6 @@ async fn changed_per_agent_prompt_notifies_only_that_agent() {
 
     assert_eq!(history_notice_count(&pool, &target.id).await, 1);
     assert_eq!(history_notice_count(&pool, &other.id).await, 0);
-    // No turn triggered for the edited agent.
     assert_not_dispatch_ready(&pool, &target.id).await;
 }
 
@@ -314,7 +297,6 @@ async fn unchanged_per_agent_prompt_notifies_nobody() {
     .await
     .unwrap();
 
-    // Re-set the SAME system_prompt → no change → no notice.
     let resp = put_json(
         app.clone(),
         &format!("/api/v1/agents/{}", target.id),
@@ -325,7 +307,7 @@ async fn unchanged_per_agent_prompt_notifies_nobody() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(history_notice_count(&pool, &target.id).await, 0);
 
-    // A PUT that omits system_prompt (changes only the role) appends nothing.
+    // Omitting system_prompt (role-only PUT) appends no notice.
     let resp = put_json(
         app.clone(),
         &format!("/api/v1/agents/{}", target.id),
@@ -339,8 +321,7 @@ async fn unchanged_per_agent_prompt_notifies_nobody() {
 
 #[tokio::test]
 async fn per_agent_empty_prompt_on_unset_agent_notifies_nobody() {
-    // Stored `system_prompt` is None; setting it to "" is a no-op (absent and
-    // empty normalize together), so no notice — locks the None↔"" boundary.
+    // None → "" normalizes to a no-op, so no notice (locks None↔"" boundary).
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let target = crate::common::create_test_agent(&pool, "target", None).await;
     assert!(target.system_prompt.is_none());
@@ -358,8 +339,7 @@ async fn per_agent_empty_prompt_on_unset_agent_notifies_nobody() {
 
 #[tokio::test]
 async fn per_agent_prompt_change_on_a_fork_notifies_nobody() {
-    // Editing a fork's prompt directly via PUT /agents/:id must not append a
-    // notice — parity with the global fan-out exclusion (forks are one-shot).
+    // Direct PUT on a fork appends no notice — parity with global fan-out.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let parent = crate::common::create_test_agent(&pool, "parent", None).await;
     let fork = crate::common::create_test_agent(&pool, "fork", None).await;
@@ -383,9 +363,8 @@ async fn per_agent_prompt_change_on_a_fork_notifies_nobody() {
 
 #[tokio::test]
 async fn back_to_back_changes_without_turn_dedup_to_one_notice() {
-    // Two real changes in a row, before the agent has had a turn, must append
-    // exactly ONE notice — the second change sees the first (unread) notice as
-    // the latest history row and skips.
+    // Two changes before any turn append exactly ONE notice — the second sees
+    // the first as the latest history row and skips.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let a = crate::common::create_test_agent(&pool, "alpha", None).await;
 
@@ -418,9 +397,7 @@ async fn back_to_back_changes_without_turn_dedup_to_one_notice() {
 
 #[tokio::test]
 async fn change_after_a_turn_appends_a_second_notice() {
-    // Once the agent takes a turn (a newer `self` row lands on top of the
-    // notice), the next change appends again — the prior notice is no longer
-    // the latest row.
+    // A turn puts a newer `self` row on top, so the next change appends again.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let a = crate::common::create_test_agent(&pool, "alpha", None).await;
 
@@ -434,7 +411,6 @@ async fn change_after_a_turn_appends_a_second_notice() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(sysprompt_notice_count(&pool, &a.id).await, 1);
 
-    // Simulate the agent having a turn: append a `self` (assistant) row.
     let reply = genai::chat::ChatMessage::assistant("Understood.");
     db::append_history_message(&pool, &a.id, &reply, None, Some("self"))
         .await
@@ -457,8 +433,7 @@ async fn change_after_a_turn_appends_a_second_notice() {
 
 #[tokio::test]
 async fn change_after_intervening_rename_notice_appends_again() {
-    // A *different* intervening system row (the rename notice) is not the
-    // sysprompt notice, so a sysprompt change after a rename still appends.
+    // An intervening rename notice isn't a sysprompt notice — no dedup.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let a = crate::common::create_test_agent(&pool, "alpha", None).await;
 
@@ -482,8 +457,7 @@ async fn change_after_intervening_rename_notice_appends_again() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Now change the prompt again — the latest row is the rename notice, not a
-    // sysprompt notice, so a second sysprompt notice appends.
+    // Latest row is the rename notice, so a second sysprompt notice appends.
     let resp = put_json(
         app.clone(),
         SYSTEM_PROMPT_URI,

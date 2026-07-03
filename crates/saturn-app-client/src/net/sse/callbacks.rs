@@ -45,10 +45,8 @@ pub(super) fn handle_ask_user(
         ..
     } = ctx;
     let now = js_sys::Date::now() / 1000.0;
-    // Only toast when the ask is for *this* user — questions targeted at
-    // someone else still arrive on our SSE stream (multiplayer), but
-    // notifying us would be noise. `target_user: None` means "anyone can
-    // answer," so we DO want the toast in that case.
+    // Toast only asks for *this* user (others' asks share our SSE stream);
+    // `target_user: None` means anyone can answer, so it does toast.
     let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     let for_me = match (&target_user, &my_id) {
         (None, _) => true,
@@ -73,9 +71,8 @@ pub(super) fn handle_ask_user(
     ask_user.write().pending.push(q);
 }
 
-/// Toast copy for an incoming `ask_user`. A `*_credential` purpose takes
-/// precedence (masked-input request); otherwise a batched ask (2+ sub-questions)
-/// reads "N questions" and a single ask reads "a question".
+/// Toast copy for an incoming `ask_user`: `*_credential` purpose wins, then
+/// batched (2+) "N questions", else "a question".
 fn ask_user_toast_message(
     agent_title: &str,
     purpose: Option<&str>,
@@ -92,8 +89,7 @@ fn ask_user_toast_message(
 }
 
 pub(super) fn handle_user_callback_fulfilled(ctx: SseSignals, user_id: String, response: String) {
-    // Only toast if the recipient is the *current* user — other users' asks
-    // also stream through this event in multiplayer.
+    // Toast only for the current user — other users' asks share this event.
     let SseSignals {
         current_user,
         mut toasts,
@@ -160,8 +156,7 @@ mod tests {
 
     #[test]
     fn credential_purpose_overrides_batch_count() {
-        // A credential purpose wins even when sub-questions would otherwise
-        // trigger the batched copy.
+        // Credential purpose wins over batched copy.
         assert_eq!(
             ask_user_toast_message("Atlas", Some("integration_credential"), 4),
             "Atlas is requesting a credential \u{1F512}"

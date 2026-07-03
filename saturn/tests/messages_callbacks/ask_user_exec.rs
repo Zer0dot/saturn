@@ -1,9 +1,5 @@
-//! Integration coverage for the `ask_user` tool's `exec()` glue — the path
-//! `dispatch::execute_tool` runs that assembles a real callback row + the
-//! `AgentAskUser` SSE event from the raw `questions` args. The pure split
-//! helpers are unit-tested in `tools/ask_user.rs`; this exercises the wiring
-//! around them: persisted callback columns and the emitted event shape, for the
-//! single-question scalar path and the multi-question batch path.
+//! Integration coverage for `ask_user`'s `exec()` glue: persisted callback
+//! columns + `AgentAskUser` SSE event shape, for the scalar and batch paths.
 
 use saturn::config::Config;
 use saturn::credentials::CredentialKey;
@@ -19,9 +15,7 @@ use tokio::sync::broadcast;
 
 use crate::common::test_pool;
 
-/// Run `ask_user` through the real dispatch router against a live pool, draining
-/// every emitted event. Returns the tool result + the events so callers can
-/// assert both the persisted callback and the SSE shape.
+/// Runs `ask_user` through the real dispatch router, draining emitted events.
 async fn run_ask_user(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
@@ -29,8 +23,7 @@ async fn run_ask_user(
 ) -> (ToolResult, Vec<SystemEvent>) {
     let (tx, mut rx) = broadcast::channel(64);
 
-    // Heavy collaborators the router threads through but `ask_user` doesn't use;
-    // built with their cheap test constructors so the full ToolContext is valid.
+    // ToolContext requires these even though ask_user ignores them.
     let config = Config::default();
     let resolved_tiers = config.resolve_tiers().expect("default tiers resolve");
     let sandbox = saturn::tools::sandbox::SandboxPolicy::default();

@@ -1,10 +1,7 @@
 //! `list_schedules` agent tool.
 //!
-//! Returns the schedule integrations visible to the caller: ones the caller
-//! created plus ones the caller is currently the target of (attached via
-//! `agent_integrations`). Useful for the agent to audit what cron triggers
-//! are about to wake them, or to pick the right `integration_id` for
-//! `update_schedule` / `delete_schedule`.
+//! Lists schedules visible to the caller (created or targeted); used to audit
+//! upcoming cron triggers or pick the right `integration_id` for updates.
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -46,8 +43,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
         };
 
-    // Resolve target agent IDs (every agent currently attached) in one
-    // batched query rather than one per schedule.
+    // Batched query for all target agent IDs, avoiding one query per schedule.
     let ids: Vec<String> = schedules.iter().map(|s| s.id.clone()).collect();
     let mut agents_by_integration = db::list_agents_for_integrations(ctx.pool, &ids)
         .await
@@ -82,8 +78,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             "is_creator": is_creator,
         });
         if view.oneshot {
-            // For one-shot, surface fire_at (mirrors the create_schedule arg)
-            // so the agent can correlate with what they (or another agent) set.
+            // Mirrors the create_schedule fire_at arg for correlation.
             if let Some(fire_at) = view.fire_at {
                 entry["fire_at"] = json!(fire_at);
             }

@@ -5,10 +5,6 @@ use crate::helpers::provider_models::{label_for, PROVIDERS};
 use crate::models::{ProviderKeysState, ToastKind, ToastState};
 use crate::net::api;
 
-// ============================================================================
-// BYOK provider-keys section
-// ============================================================================
-
 #[component]
 pub fn ProviderKeysSection() -> Element {
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
@@ -32,20 +28,13 @@ pub fn ProviderKeysSection() -> Element {
             return;
         }
         let provider = selected_provider.read().clone();
-        // Snapshot the "was already set" bit BEFORE the wire flips the bool
-        // so the toast can distinguish first-time set vs overwrite. The
-        // contract is UPSERT — both are 204 — but the user wants different
-        // feedback.
+        // Snapshot old state first — server UPSERTs return 204 either way,
+        // so this is the only way to tell updated vs saved.
         let was_set = provider_keys.read().summary.get(&provider);
         saving.set(true);
         error_msg.set(None);
-        // Local signals (`saving`, `key_input`, `error_msg`) live with this
-        // component instance; if the user closes the modal mid-save, the
-        // conditional `if settings_modal_open { SettingsModal {} }` in toolbar
-        // unmounts the subtree and drops the signal storage. Resolved future
-        // writing through .set() would panic. try_write() short-circuits
-        // cleanly on a dropped signal. Toasts is a context signal
-        // (app-lifetime), so .write() is fine there.
+        // Local signals die if the modal unmounts mid-save; use try_write(),
+        // not .set(), to avoid a panic. `toasts` is context, .write() is safe.
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_provider_key(&provider, &value).await {
                 Ok(()) => {
@@ -59,10 +48,7 @@ pub fn ProviderKeysSection() -> Element {
                     );
                 }
                 Err(e) => {
-                    // Inline `error_msg` IS the user-facing channel for save
-                    // failures — the toast would just say the same thing in
-                    // an uglier voice (raw wire status text). Console-log
-                    // the unfriendly form for debugging without surfacing it.
+                    // error_msg is user-facing; log the raw wire error to console.
                     web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
                     if let Ok(mut em) = error_msg.try_write() {
                         *em = Some(friendly_byok_error(&e));
@@ -86,7 +72,6 @@ pub fn ProviderKeysSection() -> Element {
                 class: "text-xs text-gray-500",
                 "Saturn calls LLMs with your keys. Encrypted at rest, never echoed back."
             }
-            // Add-key row
             div {
                 class: "flex flex-col gap-2",
                 div {
@@ -126,7 +111,6 @@ pub fn ProviderKeysSection() -> Element {
                     p { class: "text-xs text-red-400", "{err}" }
                 }
             }
-            // Set providers — clickable Remove rows
             if any_set {
                 div {
                     class: "flex flex-col gap-1.5 pt-1",
@@ -170,8 +154,7 @@ fn ProviderKeyRow(provider_id: &'static str, provider_label: &'static str) -> El
                     .push(ToastKind::Info, format!("{provider_label} key removed")),
                 Err(e) => report_api_error(&mut toasts, "Remove provider key", e),
             }
-            // try_write — row may have been unmounted by SSE-driven re-render
-            // when the parent's `if any_set` flips false.
+            // try_write — row may be unmounted by SSE re-render when any_set flips.
             if let Ok(mut r) = removing.try_write() {
                 *r = false;
             }
@@ -198,10 +181,8 @@ fn ProviderKeyRow(provider_id: &'static str, provider_label: &'static str) -> El
     }
 }
 
-/// Map common 400-code error strings from Saturn's BYOK endpoint to a
-/// user-readable line. Catches the two documented 400 codes; everything else
-/// (401, 5xx, network) collapses to a generic retry prompt rather than
-/// dumping raw status text into the modal.
+/// Maps BYOK endpoint error strings to a user-readable line; unrecognized
+/// errors (401, 5xx, network) collapse to a generic retry prompt.
 fn friendly_byok_error(err: &str) -> String {
     if err.contains("empty_value") {
         "Empty value rejected — paste an actual key.".into()

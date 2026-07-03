@@ -12,21 +12,11 @@ use super::message_builder::{
 use super::ExecutorContext;
 use crate::interrupt::InterruptCause;
 
-/// ChatOptions for streaming: capture content, tool calls, and reasoning at
-/// StreamEnd, plus the resolved reasoning effort. `effort` is the stored/global
-/// value (`off`/`low`/`medium`/`high`).
-///
-/// `off` is provider-dialect-dependent: Moonshot's thinking-by-default models
-/// (kimi) need an explicit `thinking: {"type": "disabled"}` body field — an
-/// absent parameter means thinking ON. For other providers `off` leaves the
-/// option unset (provider default): genai 0.6.5 sends `reasoning_effort` for
-/// ANY model when the option is set, and OpenAI rejects it on non-reasoning
-/// models, so a blanket `"none"` would 400 gpt-4o-class dispatches.
-///
-/// `supports_disable` gates the Moonshot branch on the model's capability:
-/// `kimi-k2.7-code` forces thinking on and 400s on `disabled`, so `off`
-/// becomes a no-op for it (best-effort — the model cannot honor it) rather
-/// than an error.
+/// ChatOptions for streaming (captures content/tool calls/reasoning at
+/// StreamEnd). `effort`: off/low/medium/high; Moonshot thinking-by-default
+/// models need explicit `thinking:{type:disabled}` for "off" (other providers
+/// leave it unset — OpenAI 400s on it); `supports_disable` skips that for
+/// models that themselves 400 on `disabled` (e.g. kimi-k2.7-code).
 pub(super) fn stream_chat_options(
     effort: &str,
     provider: Option<crate::provider_keys::ProviderName>,
@@ -48,12 +38,11 @@ pub(super) fn stream_chat_options(
     }
 }
 
-/// Mark a single rolling prompt-cache breakpoint on the last message so the
-/// whole prefix before it (tools + system + prior history) is cached; the next
-/// call reads the matching prefix and writes only the delta. One marker per
-/// request keeps us well under Anthropic's 4-breakpoint limit. Empty input is
-/// returned unchanged (nothing to cache). Generic: genai maps `CacheControl`
-/// per provider, so no provider-specific code lives here.
+/// Marks a single rolling prompt-cache breakpoint on the last message so the
+/// whole prefix (tools+system+history) is cached; next call reads the prefix
+/// and writes only the delta. One marker/request stays under Anthropic's
+/// 4-breakpoint limit. No-op on empty input. Provider-agnostic: genai maps
+/// `CacheControl` per provider.
 pub(super) fn with_tail_cache_breakpoint(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     if let Some(last) = messages.last_mut() {
         last.options = Some(CacheControl::Ephemeral.into());
@@ -61,39 +50,18 @@ pub(super) fn with_tail_cache_breakpoint(mut messages: Vec<ChatMessage>) -> Vec<
     messages
 }
 
-/// Per-tool-response character cap. Exists so a single chatty tool
-/// (web_search returning a 200K-char Tavily blob, an MCP server dumping
-/// 50 emails, etc.) can't single-handedly blow past the model max in one
-/// round. Tools that already cap (bash at 50K, http_integration at 10K bytes,
-/// read_file by line count) stay well below this and are unaffected.
-///
-/// **Sizing rationale:** at ~4 chars/token, 30K chars ≈ 7.5K tokens. With
-/// `max_tokens=200K, compact_threshold=160K` (40K margin), one round of
-/// up to 5 tool calls × 7.5K ≈ 37.5K tokens fits inside the margin so the
-/// mid-turn guard catches it on the next iteration. Promoting this to a
-/// config knob is fine if an agent legitimately needs more — keep the
-/// invariant `MAX × N_typical_calls < (max_tokens - compact_threshold)`
-/// intact.
+/// Per-tool-response char cap so one chatty response can't blow the round's
+/// token budget: ~4 chars/token, 30K chars ≈ 7.5K tokens; 5 parallel calls ×
+/// 7.5K stays inside the 40K margin between max_tokens=200K and
+/// compact_threshold=160K, so the mid-turn guard catches overflow next turn.
+/// Keep `MAX × N_typical_calls < (max_tokens - compact_threshold)`.
 const MAX_TOOL_RESPONSE_CHARS: usize = 30_000;
 
-/// Truncate a tool-response payload that's grown larger than the per-tool
-/// cap. Replaces the raw content with a small JSON envelope that preserves
-/// the head of the response and tells the agent how to recover (narrow
-/// query, paginate, etc.). The envelope itself is <500 bytes so the head
-/// drives the resulting size.
-/// Synthetic tool_result payload used when an operator-stop / priority
-/// interrupt fires mid-tool-execution. The assistant message at the round
-/// boundary already has tool_use blocks for every entry in `tool_calls`; the
-/// LLM API requires a balanced tool_use ↔ tool_result pair on the next
-/// prompt. This payload acts like a structured tool failure so the LLM (if
-/// the agent re-dispatches after retry) can read "the tool was interrupted"
-/// as a normal failure mode instead of seeing an unbalanced prompt.
-///
-/// Returns `None` for `Terminated`: the agent is being torn down, so there's
-/// no next prompt that needs balanced tool_use ↔ tool_result, and a
-/// `{"interrupted":true,"cause":"terminated"}` entry would surface as a
-/// misleading tool error in the agent's final history. Parallel to
-/// `InterruptCause::history_framing` returning `None` for the same cause.
+/// Truncates an oversize tool-response payload into a small JSON envelope
+/// (head + a recovery hint). Synthetic tool_result for a mid-tool interrupt:
+/// the round's assistant message has unmatched tool_use blocks needing a
+/// paired tool_result next prompt, so this reads as a normal tool failure.
+/// `None` for `Terminated` (no next prompt; mirrors `InterruptCause::history_framing`).
 pub(super) fn interrupted_tool_result_payload(
     tool_name: &str,
     cause: crate::interrupt::InterruptCause,
@@ -136,10 +104,9 @@ pub(super) fn cap_tool_response(content: String, tool_name: &str) -> String {
     .to_string()
 }
 
-/// Per-turn dedup gate for `send_message`. Returns `Some(error_msg)` if
-/// the call would exceed `cap` same-target sends in one turn; otherwise
-/// bumps the counter and returns `None`. Pure function — the dispatch
-/// site swaps in a synthetic `ToolResult::Error` when this returns
+/// Per-turn dedup gate for `send_message`: returns `Some(error_msg)` past
+/// `cap` same-target sends in one turn, else bumps the counter and returns
+/// `None`. Pure — dispatch swaps in a synthetic `ToolResult::Error` on
 /// `Some`, skipping `execute_tool` entirely.
 pub(super) fn check_send_message_dup_cap(
     counter: &mut HashMap<String, u32>,
@@ -225,22 +192,17 @@ fn sanitize_call_id(id: &str) -> Option<String> {
     Some(format!("id_{}", hex::encode(&digest[..16])))
 }
 
-/// Walk the history and rewrite cross-provider-incompatible tool_call ids in
-/// place. Anthropic's API rejects ids outside `^[a-zA-Z0-9_-]+$`; other
-/// providers (notably Moonshot/Kimi with `functions.<name>:<index>`) emit
-/// shapes that fail this check. Pairs of `ContentPart::ToolCall` +
-/// `ContentPart::ToolResponse` carrying the same raw id rewrite to the
-/// same new id because `sanitize_call_id` is deterministic.
-///
-/// Returns the number of part-level rewrites (counted once per `ToolCall`
-/// and once per `ToolResponse`).
+/// Rewrites cross-provider-incompatible tool_call ids in place. Anthropic
+/// rejects ids outside `^[a-zA-Z0-9_-]+$`; Moonshot/Kimi's
+/// `functions.<name>:<index>` shape fails it. Matching ToolCall/ToolResponse
+/// pairs rewrite to the same id (`sanitize_call_id` is deterministic).
+/// Returns the count of part-level rewrites.
 pub(super) fn sanitize_tool_call_ids_for_provider(
     messages: &mut [ChatMessage],
     target_is_anthropic: bool,
 ) -> usize {
-    // No-op for non-Anthropic targets: only Anthropic rejects these shapes,
-    // so rewriting (and logging) for any other provider is wasted work. The
-    // rewrite exists solely for the swap-to-Anthropic case.
+    // Only Anthropic rejects these id shapes — no-op elsewhere avoids wasted
+    // rewrite/logging work.
     if !target_is_anthropic {
         return 0;
     }
@@ -267,11 +229,9 @@ pub(super) fn sanitize_tool_call_ids_for_provider(
     rewrites
 }
 
-/// Scan message history for assistant messages with tool_calls not immediately
-/// followed by a tool message with responses. For each orphan found, inject
-/// synthetic error tool responses at the correct position.
-///
-/// Returns the number of repairs made.
+/// Scans history for assistant tool_calls not immediately followed by a tool
+/// message with responses; injects synthetic error responses at the correct
+/// position. Returns the number of repairs made.
 pub(super) fn repair_orphaned_tool_calls(messages: &mut Vec<ChatMessage>) -> usize {
     let mut repairs = 0;
     let mut i = 0;
@@ -326,7 +286,7 @@ pub(super) fn repair_orphaned_tool_calls(messages: &mut Vec<ChatMessage>) -> usi
 
             messages.insert(i + 1, build_tool_results_message(responses));
             repairs += 1;
-            // Skip past the just-inserted message so forward iteration doesn't re-inspect it
+            // Skip the inserted message so iteration doesn't re-inspect it.
             i += 1;
         }
         i += 1;
@@ -334,15 +294,12 @@ pub(super) fn repair_orphaned_tool_calls(messages: &mut Vec<ChatMessage>) -> usi
     repairs
 }
 
-/// The assistant turn to persist when a silent-merge interrupt (a priority
-/// message) caught partial output mid-stream. Keeps the work as a real
-/// assistant turn instead of overwriting it with a framing notice — and that
-/// assistant turn preserves user/assistant alternation for the next, merged
-/// turn. Returns `None` when there's nothing to save (no text and no
-/// reasoning) or the cause isn't a silent merge (the caller writes the
-/// framing notice instead). Reasoning-only partials still save: the message
-/// carries the captured thinking with empty text. Pure, so the save decision
-/// is unit-testable without a live LLM stream.
+/// Assistant turn to persist when a silent-merge interrupt (priority message)
+/// caught partial output mid-stream — keeps user/assistant alternation for
+/// the merged turn instead of a framing notice. Returns `None` when there's
+/// nothing to save or the cause isn't silent-merge (caller writes the framing
+/// notice). Reasoning-only partials still save (empty text). Pure, so
+/// unit-testable without a live LLM stream.
 pub(super) fn partial_turn_to_save(
     cause: InterruptCause,
     full_text: &str,
@@ -359,15 +316,12 @@ pub(super) fn partial_turn_to_save(
     ))
 }
 
-/// Merge adjacent user-role messages into one, concatenating their content
-/// parts. A priority message that interrupts a turn before the agent produced
-/// any output (silent merge — see `InterruptCause::is_silent_merge`) lands as a
-/// user turn directly after the previous user turn; left as two consecutive
-/// user roles, some providers 400 and others silently merge. Coalescing here
-/// makes the behavior explicit and provider-agnostic: the new message reads as
-/// appended to the one the agent was mid-answering. Tool-result turns are
-/// `ChatRole::Tool`, so an `assistant(tool_use) → tool(results) → user` chain
-/// is never touched. Returns the number of merges performed.
+/// Merges adjacent user-role messages (concatenating content parts). A
+/// silent-merge interrupt (`InterruptCause::is_silent_merge`) lands as a user
+/// turn right after the prior one; left alone, some providers 400 on
+/// consecutive user roles and others silently merge — this makes it explicit
+/// and provider-agnostic. `assistant(tool_use)→tool(results)→user` chains are
+/// untouched (tool turns are `ChatRole::Tool`). Returns the merge count.
 pub(super) fn coalesce_consecutive_user_messages(messages: &mut Vec<ChatMessage>) -> usize {
     use genai::chat::MessageContent;
     let mut merges = 0;
@@ -387,15 +341,11 @@ pub(super) fn coalesce_consecutive_user_messages(messages: &mut Vec<ChatMessage>
     merges
 }
 
-/// Substring-match list against the key name (case-insensitive). Any tool-arg
-/// object key containing one of these has its value replaced with `[REDACTED]`
-/// when formatted for `tracing::debug!`. Long but not-sensitive values still
-/// fall through to the 80-char truncation path.
-///
-/// Covers the realistic credential-bearing key names across the agent tool
-/// surface (HTTP integrations, MCP env_credentials, bash env injection, ask_user
-/// credential collection, etc.). Substring match catches case variants like
-/// `apiKey`, `BearerToken`, `OAuthSecret`.
+/// Case-insensitive substring match against tool-arg object keys; a match
+/// replaces the value with `[REDACTED]` when formatted for `tracing::debug!`
+/// (non-matching long values still truncate at 80 chars). Covers credential
+/// key names across the tool surface; substring match catches case variants
+/// like `apiKey`, `BearerToken`, `OAuthSecret`.
 const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
     "token",
     "password",
@@ -415,22 +365,11 @@ fn key_is_sensitive(key: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// Redact tool argument values for safe logging.
-///
-/// Two-tier protection:
-/// 1. **Key-name redaction**: any object key whose name contains a sensitive
-///    substring (`token`, `password`, `secret`, `bearer`, `api_key`,
-///    `authorization`, `credential`, etc., case-insensitive) has its value
-///    fully replaced with `[REDACTED]` — even a short literal token leaks
-///    enough to identify the credential if it hits a log aggregator.
-/// 2. **Length truncation**: non-sensitive values longer than 80 chars are
-///    head-truncated with a `(N chars)` suffix so very-long inputs (huge
-///    `bash.command`, big JSON payloads) don't bloat the debug log line.
-///
-/// Non-object args fall back to length truncation only — they're rare on
-/// tool calls (most genai schemas declare object args) but the fallback
-/// preserves the old behavior so log lines for stringly-typed tool args
-/// keep their truncation.
+/// Redacts tool argument values for safe logging. Any object key matching a
+/// sensitive substring (`SENSITIVE_KEY_SUBSTRINGS`) has its value fully
+/// replaced with `[REDACTED]` (even a short token can identify a credential);
+/// other values over 80 chars are head-truncated with a `(N chars)` suffix.
+/// Non-object args just get length-truncated.
 pub(super) fn redact_tool_args(args: &serde_json::Value) -> String {
     const MAX_VALUE_LEN: usize = 80;
 
@@ -596,11 +535,9 @@ mod tests {
 
     #[test]
     fn coalesce_matches_db_roundtripped_user_messages() {
-        // History persists each ChatMessage as serialized `message_json` and
-        // reloads it via serde (db::get_history_messages). Coalesce only fires
-        // on ChatRole::User, so a role that didn't survive the round-trip would
-        // make it silently no-op and ship the consecutive-user bug. Lock the
-        // precondition: a user message round-trips as User and still coalesces.
+        // History round-trips ChatMessage via serde (db::get_history_messages).
+        // Coalesce only fires on ChatRole::User, so a role that didn't survive
+        // the round-trip would silently no-op and reintroduce the bug.
         let roundtrip = |s: &str| -> ChatMessage {
             let json = serde_json::to_string(&ChatMessage::user(s)).unwrap();
             serde_json::from_str(&json).unwrap()
@@ -822,9 +759,8 @@ mod tests {
 
     #[test]
     fn interrupted_tool_result_payload_carries_cause_and_interrupted_flag() {
-        // Wire-shape regression. The next-turn LLM sees these as structured
-        // tool failures; the visualizer surfaces them as "interrupted" rows.
-        // Both shapes must remain stable.
+        // Wire-shape regression: next-turn LLM sees these as structured tool
+        // failures; visualizer surfaces them as "interrupted" rows.
         let s =
             interrupted_tool_result_payload("bash", crate::interrupt::InterruptCause::OperatorStop)
                 .expect("OperatorStop must yield a synthetic payload");
@@ -852,22 +788,16 @@ mod tests {
 
     #[test]
     fn interrupted_tool_result_payload_is_none_for_terminated() {
-        // Terminations are a clean cut — no synthetic tool_result is written
-        // for in-flight or un-started tool calls in the round. There's no
-        // next prompt that needs balanced tool_use ↔ tool_result, and a
-        // synthetic `"interrupted by terminated"` entry would surface as a
-        // misleading tool error in the agent's final history (this is the
-        // regression: an ephemeral agent's auto-terminate would otherwise
-        // leak the synthetic into the chat panel — see screenshot from the
-        // user report).
+        // Terminations are a clean cut: no synthetic tool_result needed since
+        // there's no next prompt. Regression: an ephemeral agent's
+        // auto-terminate was leaking a misleading "interrupted" entry into
+        // the chat panel.
         assert!(interrupted_tool_result_payload(
             "send_message",
             crate::interrupt::InterruptCause::Terminated,
         )
         .is_none());
     }
-
-    // ---- redact_tool_args ----
 
     #[test]
     fn redact_tool_args_replaces_sensitive_key_values_with_redacted_marker() {
@@ -948,7 +878,7 @@ mod tests {
             "should include truncation marker; got: {}",
             out
         );
-        // Truncated head must be short — 80 chars + format overhead, not the full 200.
+        // Truncated head is 80 chars + overhead, not the full 200.
         assert!(
             out.len() < long_val.len(),
             "output should be shorter than input"
@@ -996,10 +926,6 @@ mod tests {
         assert!(!out.contains("key-xyz-456"));
     }
 
-    // -----------------------------------------------------------------
-    // Cross-provider tool_call id sanitization
-    // -----------------------------------------------------------------
-
     #[test]
     fn sanitize_call_id_passes_anthropic_compatible_ids_through() {
         assert_eq!(sanitize_call_id("toolu_01ABCxyz"), None);
@@ -1024,9 +950,8 @@ mod tests {
 
     #[test]
     fn sanitize_call_id_is_deterministic() {
-        // Locks the load-bearing property: a `ToolCall` and its matching
-        // `ToolResponse` (carrying the same raw id) must rewrite to the
-        // same new id so the pair stays balanced.
+        // ToolCall and its matching ToolResponse (same raw id) must rewrite
+        // to the same new id so the pair stays balanced.
         let a = sanitize_call_id("functions.search:0").unwrap();
         let b = sanitize_call_id("functions.search:0").unwrap();
         assert_eq!(a, b);
@@ -1041,11 +966,9 @@ mod tests {
 
     #[test]
     fn sanitize_tool_call_ids_balances_call_and_response_pair() {
-        // The exact scenario from the visualizer-reported bug: a stored
-        // assistant message with a Moonshot-shape ToolCall, followed by a
-        // tool message with the matching ToolResponse. After sanitization,
-        // both ids must equal each other (or Anthropic rejects the next
-        // turn for unmatched tool_use ↔ tool_result blocks).
+        // Stored assistant message with a Moonshot-shape ToolCall + matching
+        // tool ToolResponse. After sanitization both ids must equal, or
+        // Anthropic rejects the next turn for unmatched tool_use/tool_result.
         let raw_id = "functions.bash:0";
         let assistant = ChatMessage {
             role: ChatRole::Assistant,
@@ -1087,9 +1010,8 @@ mod tests {
 
     #[test]
     fn sanitize_tool_call_ids_skips_non_anthropic_target() {
-        // The gate: a Kimi-shaped id must be left untouched (and no rewrite
-        // counted, so no log fires) when the turn's target provider isn't
-        // Anthropic — Kimi accepts its own id shapes.
+        // Kimi-shaped id must be untouched (no rewrite counted, no log)
+        // when target provider isn't Anthropic — Kimi accepts its own shapes.
         let raw_id = "functions.bash:0";
         let assistant = ChatMessage {
             role: ChatRole::Assistant,

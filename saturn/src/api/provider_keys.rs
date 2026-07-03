@@ -1,19 +1,8 @@
-//! BYOK provider-key API.
-//!
-//! Three routes, all under `/api/v1/provider-keys` and gated by the standard
-//! session middleware via the `authed` router merge in `api/mod.rs`:
-//!
-//! - `POST /api/v1/provider-keys` `{provider, value}` — upsert.
-//! - `GET  /api/v1/provider-keys` — `{anthropic: bool, openai: bool, …}` summary.
-//! - `DELETE /api/v1/provider-keys/{provider}` — remove.
-//!
-//! ## Logging discipline
-//!
-//! Handlers **do not** log the request body or the `value` field. The DB op
-//! layer is also disciplined: `upsert_system_provider_key` only logs the
-//! provider name. The `tracing` middleware on this router scope must not
-//! log POST bodies — there is no body-logging middleware wired into
-//! `api/mod.rs` today, and adding one would need to skip this route.
+//! BYOK provider-key API — three routes under `/api/v1/provider-keys`,
+//! session-gated via `api/mod.rs`'s `authed` router merge: POST upserts
+//! `{provider, value}`, GET returns a per-provider bool summary, DELETE
+//! removes one. Handlers and the DB layer never log the key `value`;
+//! no body-logging middleware exists; any future one must skip this route.
 
 use super::auth::CurrentUser;
 use super::{db_error, error_response, AppState};
@@ -76,14 +65,11 @@ async fn post_provider_key(
         return db_error(e);
     }
 
-    // Update the in-memory store so the next LLM dispatch sees the new key.
-    // RwLock writes are rare (operator POSTs); resolver reads are uncontended.
+    // Update in-memory store so the next LLM dispatch sees the new key (rare writes).
     match state.provider_keys.write() {
         Ok(mut guard) => guard.set(provider, trimmed.to_string()),
         Err(poisoned) => {
-            // Best-effort recovery: write through the poisoned guard. A
-            // panicked writer means we have a bug elsewhere, but losing
-            // the new key here would silently regress the agent UX.
+            // Write through the poisoned guard so a panic elsewhere doesn't drop this key.
             poisoned.into_inner().set(provider, trimmed.to_string());
         }
     }
@@ -96,9 +82,7 @@ async fn post_provider_key(
             set_by_user_id: user.id.clone(),
         },
     );
-    // Paired event: visualizer's GET /models response may have shifted —
-    // dispatchability for any model with `provider == provider.as_str()`
-    // just flipped to true.
+    // Paired: GET /models may shift — this provider's models are now dispatchable.
     events::emit(
         &state.events,
         SystemEvent::ModelsUpdated {
@@ -155,9 +139,7 @@ async fn delete_provider_key(
             set_by_user_id: user.id.clone(),
         },
     );
-    // Paired event: visualizer's GET /models response may have shifted —
-    // dispatchability for any model with `provider == parsed.as_str()`
-    // just flipped to false.
+    // Paired: GET /models may shift — this provider's models are now non-dispatchable.
     events::emit(
         &state.events,
         SystemEvent::ModelsUpdated {

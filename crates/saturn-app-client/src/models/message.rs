@@ -88,8 +88,7 @@ pub struct HistoryEntry {
     pub role: String,
     pub content: Value,
     pub created_at: f64,
-    /// "user", "system", or an agent UUID. Optional for backwards compat with
-    /// older Saturn versions that don't send this field.
+    /// "user", "system", or an agent UUID; optional on older Saturn versions.
     #[serde(default)]
     pub from: Option<String>,
 }

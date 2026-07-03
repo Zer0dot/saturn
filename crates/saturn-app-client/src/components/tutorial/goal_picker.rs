@@ -1,11 +1,5 @@
-//! Step 2 body: pick a goal, then — if this tenant has no LLM key yet — a BYOK +
-//! model gate, all without leaving the modal so the chosen goal text survives.
-//!
-//! Flow: `GoalPhase` (prefilled prompt + chips + Spawn) → on Spawn, if a provider
-//! key is already set we fire `on_spawn` immediately; otherwise we slide into the
-//! gate (`KeyModelGate`) — paste a key, pick a model, then spawn. `on_spawn`
-//! carries the final prompt plus the chosen model alias (`None` when the tenant
-//! already had a key and keeps its existing default tier).
+//! Step 2 body: pick a goal, then a BYOK + model gate if no LLM key is set yet.
+//! `on_spawn` carries prompt + model alias (`None` = keep the default tier).
 
 use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
@@ -17,8 +11,7 @@ use crate::net::api;
 
 const CUSTOM_GOAL_ID: &str = "tutorial-goal-custom";
 
-/// rAF-deferred focus of the "Something else" text box. It mounts on the render
-/// triggered by selecting Other, so focusing must wait a frame for it to exist.
+/// rAF-deferred focus: box mounts on the Other-select render; wait a frame.
 fn focus_custom_goal() {
     let cb = Closure::once(move || {
         if let Some(ta) = web_sys::window()
@@ -41,18 +34,15 @@ enum Phase {
     Gate,
 }
 
-/// Which goal the user has chosen: one of the presets by index, or the
-/// free-text "Something else" box.
+/// Chosen goal: a preset by index, or the free-text "Something else" box.
 #[derive(Clone, Copy, PartialEq)]
 enum Pick {
     Preset(usize),
     Other,
 }
 
-/// Resolve the staged goal from the current selection. A preset yields its full
-/// prompt; "Something else" yields the trimmed custom text. `None` when nothing
-/// usable is staged (blank custom text, or an out-of-range preset) — this drives
-/// the Spawn button's disabled state.
+/// Staged goal: preset prompt or trimmed custom text. `None` (blank or
+/// out-of-range) drives the Spawn button's disabled state.
 fn resolve_goal(pick: Pick, chips: &[(String, String)], custom: &str) -> Option<String> {
     let goal = match pick {
         Pick::Preset(i) => chips.get(i).map(|c| c.1.clone()).unwrap_or_default(),
@@ -65,9 +55,8 @@ fn resolve_goal(pick: Pick, chips: &[(String, String)], custom: &str) -> Option<
     }
 }
 
-/// What the goal-picker hands back when the user commits. `model` is `Some(alias)`
-/// only when the BYOK gate had them pick one; `None` means a key already existed
-/// and the tenant keeps its current default tier.
+/// Commit payload. `model` is `Some(alias)` only when the BYOK gate had the
+/// user pick one; `None` keeps the tenant's current default tier.
 #[derive(Clone, PartialEq)]
 pub struct SpawnRequest {
     pub prompt: String,
@@ -80,9 +69,7 @@ pub fn GoalPicker(
     on_spawn: Callback<SpawnRequest>,
     on_skip: Callback<()>,
 ) -> Element {
-    // Goal text + which phase we're in are owned here so they survive the swap
-    // between the goal UI and the gate UI (the staged goal is never lost). The
-    // initial text is the first preset's prompt — pre-selected in `GoalPhase`.
+    // Owned here so the staged goal survives the goal↔gate phase swap.
     let initial = chips.first().map(|c| c.1.clone()).unwrap_or_default();
     let text = use_signal(move || initial);
     let phase = use_signal(|| Phase::Goal);
@@ -103,8 +90,7 @@ fn GoalPhase(
     let mut text = text;
     let mut phase = phase;
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
-    // First preset pre-selected so Spawn works in one click; the prefill is
-    // recoverable because it IS a preset (no hidden default text to lose).
+    // First preset pre-selected so Spawn works in one click.
     let mut selected = use_signal(|| Pick::Preset(0));
     let mut custom = use_signal(String::new);
 
@@ -115,8 +101,7 @@ fn GoalPhase(
 
     rsx! {
         div {
-            // 400px fits the card's content box (max-w-440 − p-5×2); min() keeps
-            // it from overflowing the card on narrow viewports.
+            // min() keeps 400px width from overflowing narrow viewports.
             class: "flex flex-col gap-3",
             style: "width: min(400px, 80vw);",
             div {
@@ -130,8 +115,7 @@ fn GoalPhase(
                     "Give your agent something interesting. It'll build a team to handle it."
                 }
             }
-            // Preset goals + a "Something else" escape into free text. Picking a
-            // row only stages the goal; the user confirms with Spawn.
+            // Picking a row stages the goal; user confirms with Spawn.
             div {
                 class: "flex flex-col gap-1.5",
                 for (i, chip) in chips.iter().enumerate() {
@@ -154,7 +138,6 @@ fn GoalPhase(
                     },
                 }
             }
-            // Free-text box — only when "Something else" is the active choice.
             if is_other {
                 textarea {
                     id: CUSTOM_GOAL_ID,
@@ -179,9 +162,7 @@ fn GoalPhase(
                         };
                         // Stage the goal so the gate phase reads the right text.
                         text.set(prompt.clone());
-                        // Key already set → spawn now on the existing default
-                        // tier. No key → drop into the BYOK + model gate so the
-                        // swarm has something to dispatch on.
+                        // Key set → default tier; no key → BYOK gate.
                         if provider_keys.read().summary.any_set() {
                             on_spawn.call(SpawnRequest { prompt, model: None });
                         } else {
@@ -195,10 +176,9 @@ fn GoalPhase(
     }
 }
 
-/// BYOK + model gate. Two reactive states keyed on whether any provider key is
-/// set: paste-a-key, then (once the `provider_key.updated` SSE flips `any_set`)
-/// pick-a-model. The model the user picks is handed to `on_spawn`, which pins
-/// all three tiers to it so the orchestrator *and* its sub-agents dispatch on it.
+/// BYOK + model gate: paste a key (until `provider_key.updated` SSE flips
+/// `any_set`), then pick a model. `on_spawn` pins all three tiers so the
+/// orchestrator and its sub-agents dispatch on it.
 #[component]
 fn KeyModelGate(
     text: Signal<String>,
@@ -218,14 +198,11 @@ fn KeyModelGate(
     let any_set = provider_keys.read().summary.any_set();
     let registry = models.read().models.clone();
 
-    // Providers actually backed by registry models (today anthropic + moonshot),
-    // in PROVIDERS display order. Clamp the selection to one that's available so
-    // an async registry load can't strand us on a dead provider.
+    // Clamp to an available provider so an async registry load can't strand us.
     let avail = available_providers(&registry);
     let provider = clamp(&selected_provider.read(), &avail, "anthropic");
 
-    // Save the pasted key for the chosen provider. Mirrors settings_modal's
-    // do_save (try_write guards so a mid-flight modal unmount can't panic).
+    // Save the pasted key. try_write guards: a mid-flight unmount can't panic.
     let mut do_save = move || {
         if saving() {
             return;
@@ -244,9 +221,7 @@ fn KeyModelGate(
                     if let Ok(mut k) = key_input.try_write() {
                         *k = String::new();
                     }
-                    // `any_set` flips via the provider_key.updated SSE and the
-                    // registry refetches via models.updated — the model picker
-                    // renders itself reactively, no further action here.
+                    // SSE flips any_set + refetches registry; picker re-renders reactively.
                 }
                 Err(e) => {
                     web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
@@ -262,10 +237,8 @@ fn KeyModelGate(
         });
     };
 
-    // Model options for the chosen provider + the default selection. Filter on
-    // provider only (NOT `dispatchable`) so a just-saved key whose models.updated
-    // refetch hasn't landed yet still lists its models — they ARE dispatchable
-    // server-side the instant the key is stored.
+    // Filter by provider only — a saved key's models are dispatchable
+    // server-side before the refetch lands.
     let model_opts: Vec<ModelEntry> = registry
         .iter()
         .filter(|m| m.provider == provider)
@@ -280,7 +253,6 @@ fn KeyModelGate(
             style: "width: min(400px, 80vw);",
 
             if !any_set {
-                // ── Paste a key ──────────────────────────────────────────────
                 div {
                     h3 {
                         class: "font-mono text-[11px] text-gold font-bold mb-1",
@@ -298,10 +270,7 @@ fn KeyModelGate(
                         class: "flex-shrink-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold",
                         value: "{provider}",
                         onchange: move |e| selected_provider.set(e.value()),
-                        // `selected:` per option is load-bearing: a bare `value:`
-                        // on a Dioxus <select> doesn't survive the re-render storm
-                        // from the adjacent key field's oninput, and the selection
-                        // snaps back. (Same fix as card/config.rs.)
+                        // `selected:` is load-bearing; `value:` alone resets.
                         for p in avail.iter() {
                             option {
                                 value: "{p}",
@@ -338,7 +307,6 @@ fn KeyModelGate(
                     p { class: "text-xs text-red-400", "{err}" }
                 }
             } else {
-                // ── Pick a model ─────────────────────────────────────────────
                 div {
                     h3 {
                         class: "font-mono text-[11px] text-gold font-bold mb-1",
@@ -373,8 +341,7 @@ fn KeyModelGate(
                         class: "px-3 py-1.5 rounded-sm text-xs font-mono bg-gold text-bg hover:bg-amber font-medium",
                         onclick: move |_| {
                             let prompt = text.read().clone();
-                            // Empty options (e.g. registry failed to load) → spawn
-                            // on the default tier rather than block onboarding.
+                            // No options: spawn on default tier, don't block onboarding.
                             let model = if current_model.is_empty() {
                                 None
                             } else {
@@ -419,9 +386,8 @@ fn default_provider(models: &ModelsState) -> String {
     }
 }
 
-/// Clamp a stored selection to one of `avail`, falling back to the first
-/// available (or `fallback` if `avail` is empty). Guards against a stale
-/// selection when the registry loads/changes underneath us.
+/// Clamp a stored selection to `avail` (first available, or `fallback` if
+/// empty) — guards a stale selection when the registry loads/changes.
 fn clamp(selected: &str, avail: &[&'static str], fallback: &'static str) -> String {
     if avail.contains(&selected) {
         selected.to_string()
@@ -430,9 +396,8 @@ fn clamp(selected: &str, avail: &[&'static str], fallback: &'static str) -> Stri
     }
 }
 
-/// Resolve the model selection: the stored pick if it's still a valid option,
-/// else the tenant's normal-tier alias if that's an option, else the first
-/// option (empty string when there are no options at all).
+/// Resolve model selection: stored pick if still valid, else the tenant's
+/// normal-tier alias, else the first option (empty string if none exist).
 fn pick_model(selected: &str, opts: &[ModelEntry], default_alias: &str) -> String {
     if opts.iter().any(|m| m.id == selected) {
         selected.to_string()
@@ -460,8 +425,7 @@ mod tests {
 
     #[test]
     fn available_providers_follows_display_order_filtered_to_registry() {
-        // PROVIDERS lists moonshot before anthropic, so both-present → moonshot
-        // first. A provider with no registry models is dropped.
+        // Moonshot precedes anthropic in PROVIDERS; unmodeled providers are dropped.
         let reg = vec![entry("sonnet", "anthropic"), entry("kimi", "moonshot")];
         assert_eq!(available_providers(&reg), vec!["moonshot", "anthropic"]);
         assert!(available_providers(&[]).is_empty());
@@ -489,9 +453,7 @@ mod tests {
 
     #[test]
     fn moonshot_default_gate_preselects_kimi() {
-        // Moonshot-default gate with an unset initial selection resolves the
-        // model dropdown to kimi (moonshot's registry model), so the spawn
-        // follows the moonshot key rather than an anthropic alias.
+        // Unset selection + moonshot default resolves to kimi (not anthropic alias).
         let registry = vec![entry("sonnet", "anthropic"), entry("kimi", "moonshot")];
         let models = ModelsState {
             models: registry.clone(),
@@ -504,7 +466,7 @@ mod tests {
             .filter(|m| m.provider == provider)
             .cloned()
             .collect();
-        // Empty initial selection + an anthropic-tier default still lands on kimi.
+        // Empty initial selection + anthropic-tier default still lands on kimi.
         assert_eq!(pick_model("", &opts, "sonnet"), "kimi");
     }
 
@@ -560,15 +522,14 @@ mod tests {
             entry("opus", "anthropic"),
         ];
         assert_eq!(pick_model("opus", &opts, "sonnet"), "opus"); // stored valid
-        assert_eq!(pick_model("gpt5", &opts, "sonnet"), "sonnet"); // stored stale → default tier
+        assert_eq!(pick_model("gpt5", &opts, "sonnet"), "sonnet"); // stale → default tier
         assert_eq!(pick_model("gpt5", &opts, "gpt5"), "haiku"); // both stale → first
-        assert_eq!(pick_model("x", &[], "y"), ""); // no options → empty (caller spawns on default tier)
+        assert_eq!(pick_model("x", &[], "y"), ""); // no options → default tier fallback
     }
 }
 
-/// One selectable goal row: a radio glyph + title, with the full prompt as a
-/// clamped muted preview (omitted for the "Something else" row). Border/bg live
-/// in Tailwind classes (not inline `style`) so the unselected hover applies.
+/// Selectable goal row: radio glyph + title + clamped preview (omitted for
+/// "Something else"). Uses Tailwind classes (not inline style) for hover to apply.
 #[component]
 fn OptionRow(
     selected: bool,

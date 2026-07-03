@@ -8,14 +8,8 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tracing::debug;
 
-/// Agent-facing message when a spawn is refused at the persistent-agent cap.
-/// Deliberately distinct from `AgentCapError`'s Display (which is shown to the
-/// *user* via REST, where "terminate an agent" is correct advice): an agent has
-/// no terminate tool, so telling it to "terminate an existing agent" sends it
-/// into a dead-end loop asking other agents to exit. Point it at the paths it
-/// can actually take — do the work itself, delegate to a live agent, or fork
-/// ephemerally (forks don't count against the cap) — and reserve user
-/// escalation for work that genuinely needs a new persistent agent.
+/// Agent-facing spawn-cap refusal: unlike `AgentCapError`'s user-facing
+/// Display, points at paths an agent can take (it has no terminate tool).
 pub(super) fn agent_cap_message(current: usize, max: usize) -> String {
     format!(
         "Agent cap reached: {current}/{max} persistent agents. You can't terminate agents to make \
@@ -25,12 +19,9 @@ pub(super) fn agent_cap_message(current: usize, max: usize) -> String {
     )
 }
 
-/// Resolve the (request_callback, auto_terminate_after_callback) pair,
-/// applying the ephemeral-cascade override: when the caller is an ephemeral
-/// fork, both flags are forced true so any agent it spawns is itself
-/// ephemeral and cascade-terminates with its parent. Persistent callers'
-/// args pass through unchanged. Extracted as a pure function so the
-/// invariant is unit-testable in isolation.
+/// Resolves (request_callback, auto_terminate_after_callback); forces both
+/// true for ephemeral callers so the child cascade-terminates with it,
+/// otherwise passes the requested values through unchanged.
 pub(super) fn resolve_cascade_flags(
     is_ephemeral: bool,
     requested_callback: bool,
@@ -43,11 +34,8 @@ pub(super) fn resolve_cascade_flags(
     }
 }
 
-/// Normalize the optional `system_prompt` spawn arg into the value persisted on
-/// the child agent: trimmed, with empty/whitespace-only treated as absent so a
-/// blank field never stores an empty addendum. Persisted into the same per-agent
-/// `system_prompt` column the REST agent endpoints and config UI use, so a child
-/// seeded here can be viewed/edited there afterward.
+/// Normalizes the optional `system_prompt` arg: trims, treats blank/absent as
+/// `None` so a blank field never stores an empty addendum.
 pub(super) fn parse_system_prompt(args: &Value) -> Option<&str> {
     args.get("system_prompt")
         .and_then(|v| v.as_str())
@@ -107,9 +95,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(title) = args.get("title").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'title'".into());
     };
-    // Title shape + namespace check. Names are the addressable identity for
-    // `ask_agent` / `send_message`, so they must be unique across active
-    // persistent agents AND not collide with any user display_name.
+    // Titles are the addressable identity for ask_agent/send_message: must be
+    // unique across active agents and not collide with a user display_name.
     if let Err(msg) = db::validate_agent_title(title) {
         return ToolResult::Error(msg);
     }
@@ -130,12 +117,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // Ephemeral cascade: when an ephemeral fork spawns a child, force both
-    // flags true regardless of caller args so the child is itself ephemeral
-    // and cascade-terminates with its parent (no orphan persistence). MUST
-    // run before the validation check below — a fork passing
-    // `auto_terminate=true, request_callback=false` would otherwise short-
-    // circuit on validation before the override applies.
+    // Ephemeral cascade: force both flags true so the child cascade-terminates
+    // with its parent; must run before the validation check below.
     let (request_callback, auto_terminate_after_callback) = resolve_cascade_flags(
         ctx.ephemeral_parent_id.is_some(),
         request_callback,
@@ -148,16 +131,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         );
     }
 
-    // Auto-termination is keyed off fulfilling the spawn callback (see
-    // `lifecycle::maybe_auto_terminate_after_callback`); without a callback
-    // there's nothing to fulfill, so the flag would silently no-op.
+    // auto_terminate is keyed off fulfilling the spawn callback; without one
+    // there's nothing to fulfill, so it would silently no-op.
     if auto_terminate_after_callback && !request_callback {
         return ToolResult::Error(
             "auto_terminate_after_callback=true requires request_callback=true".into(),
         );
     }
 
-    // Get sender's current workstream for auto-tagging
     let sender_workstream = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(agent)) => agent.workstream,
         Ok(None) => None,
@@ -171,20 +152,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "spawn_agent: inheriting workstream from parent"
     );
 
-    // Resolve model tier to a model string
     let model_tier = args.get("model_tier").and_then(|v| v.as_str());
     let model = match ctx.resolved_tiers.resolve(model_tier) {
         Ok(m) => m,
         Err(e) => return ToolResult::Error(e),
     };
 
-    // Create the agent with calling agent as parent
     let idle_timeout_secs = args.get("idle_timeout_secs").and_then(|v| v.as_i64());
 
-    // Cap gate — same rail as POST /agents. Skipped when limits.enabled=false
-    // or when this caller is itself an ephemeral fork (forks cascading-spawn
-    // child agents already pay through spawn_agent's force-override path; the
-    // cap is on persistent agents, which the child being created here IS).
+    // Cap gate, same rail as POST /agents. Skipped when limits disabled or
+    // caller is itself an ephemeral fork (the cap is on persistent agents).
     if ctx.limits.enabled {
         match db::check_persistent_agent_cap(ctx.pool, ctx.limits.max_persistent_agents).await {
             Ok(()) => {}
@@ -205,8 +182,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         idle_timeout_secs,
         system_prompt,
         Some(&model),
-        // Spawned children use the global default reasoning effort; overridable
-        // per-agent via the config UI afterward.
+        // Global default reasoning effort; overridable later via config UI.
         None,
         auto_terminate_after_callback,
     )
@@ -215,9 +191,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Ok(a) => a,
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
-    // Create per-agent workspace directory if workspace isolation is enabled.
-    // chown to bash.user so the agent can git worktree / npm install / etc.
-    // in their private dir without needing sudo.
+    // Workspace dir chowned to bash.user (isolation enabled) for sudo-free git/npm.
     if let Some(shared_dir) = ctx.shared_dir {
         let agent_dir = shared_dir
             .parent()
@@ -246,9 +220,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // Atomically write the callback obligation (if any), the spawn-callback
-    // pin, and the child's task message. See `write_spawn_task` for why this
-    // must be a single transaction.
+    // Atomically write the callback obligation, spawn-callback pin, and the
+    // child's task message — see write_spawn_task for why this must be one tx.
     let ping_interval = ctx.config.callback_ping_interval_secs;
     let expected_wait = args
         .get("expected_wait_secs")
@@ -273,8 +246,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     let callback_id = callback.map(|c| c.id);
 
-    // Emit events only after the commit, so observers never react to a callback
-    // or task message that could still roll back.
+    // Emit only after commit so observers never react to a row that could roll back.
     if let Some(cb_id) = &callback_id {
         events::emit(
             ctx.events,
@@ -316,17 +288,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     ToolResult::Success(response)
 }
 
-/// Write the spawn obligation (when `request_callback`), the spawn-callback pin
-/// (when `auto_terminate_after_callback`), and the child's task message in ONE
-/// transaction.
-///
-/// Atomicity is load-bearing, not a nicety: the obligation and the task message
-/// must become visible together. A pending callback observed while the child's
-/// inbox is still empty is exactly the state the dispatcher's callback-ping
-/// treats as a zombie obligation — it pings immediately. An auto-terminating
-/// child then answers that ping with an empty payload, fulfills its spawn
-/// callback, and terminates before ever reading its task. Committing both
-/// writes at once means an external reader sees either neither row or both.
+/// Writes callback obligation, spawn-callback pin, and child task in one tx.
+/// Must be atomic: obligation-before-task would let the dispatcher ping a
+/// zombie obligation, or an auto-terminating child fulfill it empty and vanish.
 #[allow(clippy::too_many_arguments)]
 async fn write_spawn_task(
     pool: &SqlitePool,
@@ -407,11 +371,8 @@ mod tests {
         pool
     }
 
-    /// The real production write path (`exec` calls this) commits the obligation
-    /// and the task message atomically, so the child is never pingable with an
-    /// empty inbox — and even if a `system` ping coexists, the child's next
-    /// message is its task, not the reminder, so it never prematurely fulfills
-    /// its spawn callback and terminates.
+    /// Obligation + task commit atomically, so the child is never pingable
+    /// with an empty inbox and never prematurely fulfills its spawn callback.
     #[tokio::test]
     async fn write_spawn_task_atomic_obligation_is_not_pingable() {
         let pool = mem_pool().await;
@@ -445,7 +406,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Obligation created, pinned, and the task is a callback_request.
         let cb = callback.expect("callback created");
         assert_eq!(msg.msg_type, MessageType::CallbackRequest);
         assert_eq!(msg.callback_id.as_deref(), Some(cb.id.as_str()));
@@ -458,7 +418,7 @@ mod tests {
             .unwrap();
         assert!(!needing.iter().any(|a| a.id == child.id));
 
-        // Even if a system ping somehow lands, the task outranks it...
+        // A queued system ping must not preempt the pending task message.
         db::create_message(
             &pool,
             &MessageSender::System,
@@ -475,15 +435,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // ...so the child works its task instead of answering the ping, and
-        // never reaches the premature-fulfill → auto-terminate path. (The kill
-        // chain itself is reproduced end-to-end in ephemeral_spawn.rs.)
+        // Task message wins, confirming precedence over the ping.
         assert_eq!(next.msg_type, MessageType::CallbackRequest);
         assert_eq!(next.payload, "review this PR");
     }
 
-    /// `request_callback=false` still routes through the transaction: a plain
-    /// Standard task, no obligation, nothing pingable.
+    /// `request_callback=false`: plain Standard task, no obligation.
     #[tokio::test]
     async fn write_spawn_task_without_callback_writes_standard() {
         let pool = mem_pool().await;
@@ -542,8 +499,7 @@ mod tests {
 
     #[test]
     fn parse_system_prompt_trims_and_drops_blank() {
-        // Whitespace-only or absent must persist as None, never an empty
-        // addendum; surrounding whitespace is trimmed off real values.
+        // Blank/absent must persist as None, never an empty addendum.
         assert_eq!(
             parse_system_prompt(&json!({ "system_prompt": "   " })),
             None
@@ -558,18 +514,14 @@ mod tests {
 
     #[test]
     fn parse_system_prompt_ignores_non_string() {
-        // A non-string value (wrong type from the model) is treated as absent
-        // rather than erroring the whole spawn.
+        // Wrong-typed value is treated as absent, not a spawn error.
         assert_eq!(parse_system_prompt(&json!({ "system_prompt": 42 })), None);
     }
 
     #[test]
     fn cap_message_does_not_tell_the_agent_to_terminate() {
         let msg = agent_cap_message(7, 7);
-        // The bug this fixes: the user-facing Display says "terminate an
-        // existing agent", which sent agents into a dead-end loop. The
-        // agent-facing message must NOT instruct termination and MUST point at
-        // paths the agent can actually take.
+        // Must not tell agent to terminate (it can't); offers real paths instead.
         assert!(!msg.to_lowercase().contains("terminate an"));
         assert!(msg.contains("can't terminate"));
         assert!(msg.contains("ask_agent"));
@@ -577,14 +529,9 @@ mod tests {
         assert!(msg.contains("7/7"));
     }
 
-    // Lock the override contract: ephemeral forks ALWAYS produce ephemeral
-    // children regardless of caller args, and persistent callers see no
-    // behavior change.
-
     #[test]
     fn ephemeral_caller_forces_both_flags_true_regardless_of_args() {
-        // The whole point of the override: a fork can't accidentally (or
-        // intentionally) spawn a non-ephemeral child.
+        // A fork can never spawn a non-ephemeral child, whatever its args.
         assert_eq!(resolve_cascade_flags(true, false, false), (true, true));
         assert_eq!(resolve_cascade_flags(true, true, false), (true, true));
         assert_eq!(resolve_cascade_flags(true, false, true), (true, true));
@@ -593,17 +540,11 @@ mod tests {
 
     #[test]
     fn persistent_caller_passes_args_through_unchanged() {
-        // Regression guard: the override must NOT affect non-ephemeral
-        // callers. Existing spawn_agent semantics (including the
-        // "auto_terminate=true requires request_callback=true" validation
-        // downstream) must keep working exactly as before.
+        // The override must not affect non-ephemeral callers.
         assert_eq!(resolve_cascade_flags(false, false, false), (false, false));
         assert_eq!(resolve_cascade_flags(false, true, false), (true, false));
         assert_eq!(resolve_cascade_flags(false, true, true), (true, true));
-        // (false, false, true) — auto without callback — is left for the
-        // existing downstream validation to reject; resolve_cascade_flags
-        // doesn't second-guess invalid combinations from non-ephemeral
-        // callers, just passes them through.
+        // Auto-without-callback passes through; downstream validation rejects.
         assert_eq!(resolve_cascade_flags(false, false, true), (false, true));
     }
 }

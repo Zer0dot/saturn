@@ -1,9 +1,7 @@
 //! `update_schedule` agent tool.
 //!
-//! Mutates a schedule integration's `cron`, `message`, and/or `enabled`
-//! fields. Cron changes are validated up front and `next_fire_at` is
-//! recomputed atomically. Auth: caller must be the creator OR currently
-//! attached as a target.
+//! Mutates a schedule's `cron`/`message`/`enabled`; cron is validated up
+//! front and `next_fire_at` recomputed. Auth: creator or attached target.
 
 use super::integration_auth::{
     integration_target_for_event, parse_integration_id_arg, require_integration_owner_or_attached,
@@ -78,7 +76,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         );
     }
 
-    // Look up the integration + verify it's a schedule.
     let integration = match db::get_integration(ctx.pool, integration_id).await {
         Ok(Some(i)) => i,
         Ok(None) => return ToolResult::Error(format!("Schedule '{}' not found", integration_id)),
@@ -88,9 +85,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return e;
     }
 
-    // One-shot schedules are immutable — they fire once and disappear, so
-    // partial mutation is rarely meaningful and easy to misuse. The clean
-    // path is delete + recreate.
+    // One-shot schedules are immutable — the clean path is delete + recreate.
     if is_oneshot_schedule(&integration) {
         return ToolResult::Error(format!(
             "Schedule '{}' is one-shot — it fires once and is auto-deleted, so it can't be updated. \
@@ -99,15 +94,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // Auth: caller must be creator OR attached.
     if let Err(msg) =
         require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
     {
         return ToolResult::Error(msg);
     }
 
-    // Validate the new cron up front so we never persist a row whose cron
-    // is unparseable. Compute the new next_fire_at while we're at it.
+    // Validate cron before persisting; compute next_fire_at from it.
     let now_secs = chrono::Utc::now().timestamp();
     let next_fire_at = if let Some(c) = new_cron {
         match scheduler::compute_next_fire_at(c, now_secs) {
@@ -118,7 +111,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None
     };
 
-    // Build the new config JSON, merging the partial update on top of existing.
     let mut config = integration.config.clone();
     let obj = match config.as_object_mut() {
         Some(o) => o,
@@ -157,9 +149,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("Failed to update schedule: {}", e));
     }
 
-    // If cron changed, reseed next_fire_at. This is a separate UPDATE rather
-    // than a transaction; the scheduler tick re-reads on every cycle so a
-    // microsecond-window where config and next_fire_at disagree is harmless.
+    // Separate UPDATE, not a transaction: scheduler re-reads every tick, so a
+    // brief config/next_fire_at mismatch window is harmless.
     if let Some(t) = next_fire_at {
         if let Err(e) = db::set_integration_next_fire_at(ctx.pool, integration_id, t).await {
             return ToolResult::Error(format!(
@@ -190,8 +181,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 }
 
 /// True if the integration is a one-shot schedule (`config.oneshot == true`).
-/// One-shot schedules can't be updated — `update_schedule` rejects with a
-/// delete-and-recreate hint.
 pub fn is_oneshot_schedule(integration: &db::Integration) -> bool {
     ScheduleView::from_config(&integration.config)
         .map(|v| v.oneshot)

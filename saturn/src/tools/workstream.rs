@@ -7,10 +7,6 @@ use genai::chat::Tool;
 use serde_json::{json, Value};
 use tracing::info;
 
-// =============================================================================
-// Tool Definitions
-// =============================================================================
-
 pub fn enter_tool() -> Tool {
     Tool::new("enter_workstream")
         .with_description("Enter a workstream to focus on messages tagged with that workstream ID. While in a workstream, you only see messages tagged with that workstream. Use exit_workstream to leave.")
@@ -60,16 +56,11 @@ pub fn invite_tool() -> Tool {
         }))
 }
 
-// =============================================================================
-// Tool Executors
-// =============================================================================
-
 pub async fn exec_enter(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(workstream_id) = args.get("workstream_id").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'workstream_id'".into());
     };
 
-    // Check if already in a workstream
     match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(agent)) if agent.workstream.is_some() => {
             return ToolResult::Error(format!(
@@ -79,10 +70,9 @@ pub async fn exec_enter(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
         Ok(None) => return ToolResult::Error("Agent not found".into()),
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        Ok(Some(_)) => {} // Not in workstream, proceed
+        Ok(Some(_)) => {}
     }
 
-    // Enter the workstream
     match db::set_agent_workstream(ctx.pool, ctx.agent_id, Some(workstream_id)).await {
         Ok(()) => {
             events::emit(
@@ -108,7 +98,6 @@ pub async fn exec_enter(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 }
 
 pub async fn exec_exit(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
-    // Check if in a workstream
     let current_workstream = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(agent)) => agent.workstream,
         Ok(None) => return ToolResult::Error("Agent not found".into()),
@@ -119,7 +108,6 @@ pub async fn exec_exit(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
         return ToolResult::Error("Not currently in a workstream".into());
     };
 
-    // Exit the workstream
     match db::set_agent_workstream(ctx.pool, ctx.agent_id, None).await {
         Ok(()) => {
             events::emit(
@@ -153,7 +141,6 @@ pub async fn exec_invite(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     let description = args.get("description").and_then(|v| v.as_str());
 
-    // Validate recipient exists and is not terminated
     match db::get_agent(ctx.pool, to_agent).await {
         Ok(Some(agent)) if agent.status == AgentStatus::Terminated => {
             return ToolResult::Error(format!("Agent '{}' is terminated", to_agent));
@@ -162,17 +149,15 @@ pub async fn exec_invite(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             return ToolResult::Error(format!("Agent '{}' not found", to_agent));
         }
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        Ok(Some(_)) => {} // Valid recipient
+        Ok(Some(_)) => {}
     }
 
-    // Get sender's current workstream for auto-tagging
     let sender_workstream = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(agent)) => agent.workstream,
         Ok(None) => None,
         Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
     };
 
-    // Build structured invite payload
     let payload = json!({
         "type": "workstream_invite",
         "workstream_id": workstream_id,
@@ -180,10 +165,9 @@ pub async fn exec_invite(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "description": description
     });
 
-    // Auto-tag with sender's workstream if in one (invite itself can be workstream-scoped)
+    // Invite itself can be workstream-scoped: tag with sender's current workstream.
     let workstream = sender_workstream;
 
-    // Create the WorkstreamInvite message
     let sender = db::MessageSender::Agent(ctx.agent_id.to_string());
     match db::create_message(
         ctx.pool,

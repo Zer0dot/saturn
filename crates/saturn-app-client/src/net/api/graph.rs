@@ -20,9 +20,8 @@ pub struct GraphNodeData {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub ephemeral_parent_id: Option<String>,
-    /// Populated when `status == "errored"`. Persisted on the Saturn side so
-    /// late-arriving clients see the banner without needing the live
-    /// `agent.errored` SSE event.
+    /// Populated when `status == "errored"`; persisted so late-arriving clients
+    /// see the banner without the live `agent.errored` SSE event.
     #[serde(default)]
     pub error_message: Option<String>,
 }
@@ -55,21 +54,16 @@ impl From<GraphNodeData> for AgentNode {
     }
 }
 
-/// Whether a `/graph` edge should survive bootstrap hydration: both endpoints
-/// must exist as nodes AND neither may be an ephemeral fork. Mirrors the live
-/// `handle_message_sent` invariant (net/sse.rs) — a persistent message edge
-/// to/from a fork outlives the fork's ~1s lifetime and, after a refresh, would
-/// render as a stray solid line straight to the orbiting fork. The live path
-/// never creates such edges; the hydration path must drop them to match.
+/// Whether a `/graph` edge survives bootstrap hydration: both endpoints must
+/// exist and neither be an ephemeral fork (mirrors the live path, which never
+/// creates fork edges — else a refresh shows a stray line to a gone fork).
 pub fn keep_bootstrap_edge(nodes: &HashMap<String, AgentNode>, from: &str, to: &str) -> bool {
     let persistent = |id: &str| nodes.get(id).is_some_and(|n| !n.is_ephemeral());
     persistent(from) && persistent(to)
 }
 
-/// Deterministic fallback position for a node id. Used when bootstrap or a
-/// spawn event doesn't have a better position (no localStorage, no viz-server
-/// seed). Produces a ring around the origin scaled by the id hash so nodes
-/// don't all stack at (0, 0).
+/// Deterministic fallback position (no localStorage/viz-server seed) — rings
+/// nodes around the origin by id hash so they don't all stack at (0, 0).
 pub fn initial_position_for(id: &str) -> (f64, f64) {
     let hash = id
         .bytes()
@@ -115,9 +109,7 @@ pub async fn fetch_history(
     limit: u32,
     offset: u32,
 ) -> Result<Vec<HistoryEntry>, String> {
-    // Always request DESC so `offset` paginates older→older from the most recent entry.
-    // Reverse client-side so callers still see ASC (oldest-first) — preserves the
-    // chat-rendering contract while fixing the >200-entry truncation bug.
+    // Request DESC (offset paginates from most-recent) then reverse to ASC.
     let mut entries: Vec<HistoryEntry> = api_call(
         get(&format!(
             "{BASE_URL}/agents/{agent_id}/history?limit={limit}&offset={offset}&order=desc"
@@ -161,8 +153,7 @@ mod tests {
 
     #[test]
     fn drops_edge_to_ephemeral_fork() {
-        // A → fork(of B): the live path skips this; bootstrap must too, else it
-        // rehydrates as a stray solid line to the orbiting fork.
+        // A → fork(of B): live path skips this; bootstrap must match.
         let nodes = nodes_for(&[("a", None), ("fork", Some("b"))]);
         assert!(!keep_bootstrap_edge(&nodes, "a", "fork"));
     }

@@ -1,21 +1,8 @@
-//! Custom-provider registry — behavioral tests for `/api/v1/custom-providers`
-//! and the `GET /models` merge.
-//!
-//! Locks the lean Avenue-3 spec:
-//! - CRUD round-trip; the API key is encrypted at rest and never echoed
-//!   (`has_key` boolean only).
-//! - A custom model appears in `GET /models` with `source: "custom"`, the
-//!   provider display name as `group`, and `dispatchable` gated on the
-//!   provider having a key.
-//! - `base_url` must be `https` and must not resolve to a private / loopback /
-//!   link-local / Fly-6PN address (SSRF).
-//! - `models.updated` fires on registry mutation.
-//! - `list_custom_model_overrides` carries the normalized endpoint + decrypted
-//!   key into the resolver path; a custom model's `resolved_key` wins over the
-//!   adapter-derived BYOK slot.
-//!
-//! Base URLs are IP literals so validation needs no network DNS and no SSRF
-//! test-bypass env (which would defeat the rejection tests in this binary).
+//! `/api/v1/custom-providers` + `GET /models` merge: CRUD (key encrypted,
+//! never echoed — `has_key` only), custom models in discovery, SSRF base_url
+//! validation (IP-literal URLs so it needs no DNS or SSRF test-bypass env),
+//! `models.updated` on mutation, and the resolver path where a custom
+//! `resolved_key` wins over the adapter-derived BYOK slot.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -76,8 +63,7 @@ async fn delete(app: axum::Router, uri: &str, cookie: &str) -> axum::response::R
     .unwrap()
 }
 
-/// Create a provider, returning its id. Uses a public IP-literal base URL so
-/// SSRF validation passes without network DNS.
+/// Create a provider, returning its id (public IP-literal base URL skips DNS).
 async fn create_provider(
     app: &axum::Router,
     cookie: &str,
@@ -106,10 +92,6 @@ async fn create_provider(
         .to_string()
 }
 
-// ---------------------------------------------------------------------------
-// CRUD + key masking
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn create_lists_and_never_leaks_key() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
@@ -126,7 +108,6 @@ async fn create_lists_and_never_leaks_key() {
     assert_eq!(p["base_url"], "https://1.1.1.1/v1/");
     assert_eq!(p["wire_protocol"], "openai");
     assert_eq!(p["has_key"], true);
-    // The secret must appear nowhere in the response.
     assert!(
         !body.to_string().contains("sk-zen-do-not-leak"),
         "API key leaked into list response"
@@ -193,10 +174,6 @@ async fn delete_provider_cascades_models_out_of_get_models() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn create_rejects_non_https_and_private_base_urls() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
@@ -259,10 +236,6 @@ async fn add_duplicate_model_returns_409_and_namespace_rejected() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Events
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn creating_provider_emits_models_updated() {
     let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
@@ -288,10 +261,6 @@ async fn creating_provider_emits_models_updated() {
     }
     assert!(saw, "ModelsUpdated must fire on custom-provider create");
 }
-
-// ---------------------------------------------------------------------------
-// Resolver data path (the dispatch-time observable)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn list_custom_model_overrides_carries_normalized_endpoint_and_decrypted_key() {
@@ -333,9 +302,7 @@ async fn list_custom_model_overrides_carries_normalized_endpoint_and_decrypted_k
 
 #[test]
 fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
-    // A custom-provider model carries its own key. Even with an OpenAI BYOK
-    // slot set (the adapter is OpenAI), the custom key must win — it is not a
-    // BYOK-mapped provider.
+    // Even with the OpenAI BYOK slot set, the custom model's own key must win.
     let mut overrides: HashMap<String, ModelOverride> = HashMap::new();
     overrides.insert(
         "openai::gpt-5.5".to_string(),
@@ -360,11 +327,7 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
 
 #[test]
 fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
-    // Regression: a custom-provider model carries its own key (`resolved_key`),
-    // so the pre-LLM gate must NOT halt it demanding the adapter's BYOK slot.
-    // Before the fix the gate honored `api_key_env` but not `resolved_key`, so
-    // OpenCode Zen/Go models (adapter=openai, empty OpenAI BYOK slot) were
-    // false-halted with "no provider key set for 'openai'".
+    // Pins: gate must honor `resolved_key`, not just `api_key_env` (avoids false-halt).
     let mut overrides: HashMap<String, ModelOverride> = HashMap::new();
     overrides.insert(
         "openai::glm-5.1".to_string(),

@@ -1,19 +1,9 @@
 //! `GET /api/v1/models` — model registry endpoint.
 //!
-//! Returns the built-in CLI-shortcut aliases (sourced from
-//! `config::BUILTIN_MODELS`) plus every DB-backed custom-provider model
-//! (registered via `/api/v1/custom-providers`). Each entry carries a
-//! `dispatchable: bool`, a `group`/`tier_hint`/`recommended` set for the
-//! grouped, hierarchical picker, and a `source` (`builtin`/`custom`).
-//!
-//! - **Built-in** dispatchability is a single in-memory `ProviderKeys` lookup.
-//! - **Custom** dispatchability is "the owning provider has a stored key".
-//!   Custom entries' `id` is the full genai name (`<adapter>::<model_id>`) —
-//!   the value an agent's `model` field is set to (custom models dispatch by
-//!   genai name; short-alias / tier selection is a deferred follow-on).
-//!
-//! **No env reads.** Built-in dispatchability never touches `std::env`, closing
-//! the prompt-injection concern about provider env vars being read by a handler.
+//! Returns built-in aliases (`BUILTIN_MODELS`) plus DB-backed custom models;
+//! custom `id` is the full genai name, used verbatim as an agent's `model`.
+//! Dispatchability reads in-memory `ProviderKeys` only, never `std::env`,
+//! to close a prompt-injection path via provider env vars.
 
 use super::{db_error, AppState};
 use crate::config::BUILTIN_MODELS;
@@ -34,22 +24,21 @@ struct ModelEntry {
     genai_name: String,
     provider: String,
     label: String,
-    /// Display grouping for the picker (provider family, or custom provider name).
+    /// Display grouping for the picker (provider family or custom name).
     group: String,
     /// `builtin` | `custom`.
     source: &'static str,
-    /// Display tier hint (`cheap`|`normal`|`powerful`), if any. Not the `[tiers]` system.
+    /// Display tier hint (`cheap`|`normal`|`powerful`); distinct from `[tiers]`.
     tier_hint: Option<String>,
     /// Featured in the picker's "Recommended" section.
     recommended: bool,
-    /// `true` for a floating tier shortcut (`opus`, always-latest); `false`
-    /// for a pinned concrete version (`claude-opus-4-8`) or a custom model.
+    /// `true` = floating tier shortcut (always-latest); `false` = pinned
+    /// concrete version or a custom model.
     is_alias: bool,
     dispatchable: bool,
 }
 
-/// Human-facing group label for a built-in model's BYOK provider. Exhaustive
-/// match — adding a `ProviderName` variant forces an update here.
+/// Human-facing group label for a built-in model's BYOK provider.
 fn provider_group_label(p: ProviderName) -> &'static str {
     match p {
         ProviderName::Anthropic => "Anthropic",
@@ -64,8 +53,7 @@ fn provider_group_label(p: ProviderName) -> &'static str {
 }
 
 async fn get_models(State(state): State<AppState>) -> Response {
-    // Built-ins: one provider-keys read covers every entry. Scoped so the
-    // guard drops before the `.await` below (guard discipline).
+    // Scoped so the read guard drops before the `.await` below.
     let mut models: Vec<ModelEntry> = {
         let guard = state
             .provider_keys
@@ -88,7 +76,6 @@ async fn get_models(State(state): State<AppState>) -> Response {
             .collect()
     };
 
-    // DB-backed custom-provider models.
     match db::list_custom_models_for_discovery(&state.pool).await {
         Ok(rows) => {
             for (group, has_key, genai_name, label, tier_hint) in rows {

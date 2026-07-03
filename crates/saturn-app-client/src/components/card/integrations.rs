@@ -1,13 +1,9 @@
 //! Integrations tab body.
 //!
-//! Reads from `IntegrationsState` (per-agent summary cache populated by
-//! `fetch_integrations`). Per-agent invalidation counter triggers refetch on
-//! SSE `integration.created/.updated/.deleted`. Edit modal lazy-fetches full
-//! detail before opening.
-//!
-//! Phase 2/3 scope: HTTP-only authoring (POST returns 501 for other kinds in
-//! Stream 3). Schedules and webhooks are read-only here; they're created by
-//! agent self-tools (`create_schedule`, `create_inbound_webhook`).
+//! Reads `IntegrationsState` (per-agent cache); SSE invalidation bumps a
+//! per-agent counter to trigger refetch; edit modal lazy-fetches detail.
+//! HTTP is the only authoring path — schedules/webhooks are read-only,
+//! created via self-tools (`create_schedule`, `create_inbound_webhook`).
 
 use dioxus::prelude::*;
 
@@ -39,10 +35,8 @@ pub fn IntegrationsView(agent_id: String) -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut last_invalidation = use_signal(|| 0u64);
 
-    // Modal state — kind-routed.
-    // `http_modal`: `Some(None)` for Add, `Some(Some(detail))` for Edit.
-    // `schedule_modal` / `mcp_modal` / `watcher_modal`: `Some(detail)` for
-    // read-only details.
+    // Modal state, kind-routed. http_modal: Some(None)=Add, Some(Some(d))=Edit;
+    // schedule/mcp/watcher_modal: Some(detail) = read-only view.
     let mut http_modal = use_signal(|| Option::<Option<Integration>>::None);
     let mut schedule_modal = use_signal(|| Option::<Integration>::None);
     let mut mcp_modal = use_signal(|| Option::<Integration>::None);
@@ -82,11 +76,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
         }
     });
 
-    // Fetch (re-runs whenever loaded() flips back to false). Schedule and
-    // MCP rows render config-side fields (cron/message/fire times for
-    // schedules; available_tools/server_target/last_error for MCP) that
-    // the list endpoint omits, so kick off detail fetches in parallel
-    // after the list lands.
+    // Re-runs on loaded()->false; list omits per-kind detail, fetched per row.
     let _fetch = use_resource(move || {
         let id = current_agent.read().clone();
         async move {
@@ -119,8 +109,7 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                                     integrations.write().put_detail(d);
                                 }
                                 Err(e) => {
-                                    // Silent failures here cause "loading schedule…" to stick.
-                                    // Surface so wire-shape drift is observable next time.
+                                    // avoids stuck "loading schedule…" on failure
                                     crate::helpers::errors::report_api_error(
                                         &mut toasts,
                                         &format!("Load integration {int_id}"),
@@ -253,12 +242,9 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                 }
             }
 
-            // Ephemeral-forks debug list — outside the integrations-loaded gate
-            // so it shows whenever this agent has live forks, even with no
-            // integrations. Hidden entirely when there are none.
+            // Outside the loaded gate so live forks show even with zero integrations.
             EphemeralForksSection { agent_id: agent_id.clone() }
 
-            // HTTP form modal (Add or Edit).
             if let Some(state) = http_modal.read().clone() {
                 HttpFormModal {
                     agent_id: agent_id.clone(),
@@ -267,7 +253,6 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                 }
             }
 
-            // Schedule details modal (read-only).
             if let Some(detail) = schedule_modal.read().clone() {
                 ScheduleDetailModal {
                     integration: detail,
@@ -275,7 +260,6 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                 }
             }
 
-            // MCP details modal (read-only).
             if let Some(detail) = mcp_modal.read().clone() {
                 McpDetailModal {
                     integration: detail,
@@ -283,7 +267,6 @@ pub fn IntegrationsView(agent_id: String) -> Element {
                 }
             }
 
-            // Watcher details modal (read-only).
             if let Some(detail) = watcher_modal.read().clone() {
                 WatcherDetailModal {
                     integration: detail,
@@ -294,9 +277,8 @@ pub fn IntegrationsView(agent_id: String) -> Element {
     }
 }
 
-/// Pick the right modal for an integration kind. HTTP opens the editable
-/// form; schedule, MCP, and watcher open read-only detail views; webhook
-/// falls back to the HTTP form for now (no dedicated detail surface yet).
+/// Routes to the modal for an integration kind (webhook falls back to the
+/// HTTP form; no dedicated detail view yet).
 fn route_open_modal(
     detail: Integration,
     mut http_modal: Signal<Option<Option<Integration>>>,
@@ -378,9 +360,7 @@ fn IntegrationRow(
         IntegrationScope::PendingReview => ("under review", "text-amber-300 bg-amber-900/30"),
     };
 
-    // Saturn-palette tags for each integration kind — replaces the
-    // pre-Saturn purple/cyan/teal mix with tones from the Saturn vocabulary
-    // (rust / gold / amber / sky / mute) while preserving kind separation.
+    // Kind tags use the Saturn palette (rust/gold/amber/sky/mute).
     let (kind_label, kind_class) = match summary.kind {
         IntegrationKind::Http => ("http", "bg-gray-800 text-mute"),
         IntegrationKind::Mcp => ("mcp", "bg-gray-800 text-cream"),
@@ -393,8 +373,7 @@ fn IntegrationRow(
 
     let aid_edit = summary.agent_id.clone();
     let id_edit = summary.id.clone();
-    // Wrapped in a callback so the same logic feeds both the kebab's
-    // `EventHandler<()>` and the row's `onclick` (`Fn(MouseEvent)`).
+    // Callback bridges kebab's EventHandler<()> and onclick's Fn(MouseEvent).
     let open_edit = use_callback(move |_: ()| {
         let aid = aid_edit.clone();
         let id = id_edit.clone();
@@ -507,9 +486,7 @@ fn IntegrationRow(
                 }
             }
 
-            // Kind-specific body. Schedules render cron + next-fire from
-            // cached detail (eager-fetched after the list lands); other
-            // kinds keep the original status pill row.
+            // Schedules show cached cron/next-fire; other kinds keep the status pill.
             {row_body(&summary_for_body, status_pill, test_status.read().clone())}
 
             div {
@@ -524,9 +501,7 @@ fn IntegrationRow(
                 span { class: "text-gray-700", "·" }
                 span { "{relative_time(summary.created_at as f64)}" }
                 span { class: "text-gray-700", "·" }
-                // Integration id (first 8 chars) — lets a runtime log line
-                // (`integration_id=…`) be matched back to this row. Full id in
-                // the tooltip.
+                // First 8 chars match runtime log's integration_id=…; full id in tooltip.
                 span {
                     class: "font-mono text-gray-400",
                     title: "{summary.id}",
@@ -537,9 +512,8 @@ fn IntegrationRow(
     }
 }
 
-/// Per-kind row body. Schedules and watchers pull a friendly headline +
-/// message preview from the cached `Integration` detail in `IntegrationsState`;
-/// HTTP/MCP/Webhook keep the simpler status-pill row.
+/// Per-kind row body: schedules/watchers show a headline + message preview
+/// from cached detail; HTTP/MCP/Webhook keep the status-pill row.
 fn row_body(
     summary: &IntegrationSummary,
     status_pill: Element,
@@ -722,8 +696,7 @@ fn resolve_provenance(
     }
 }
 
-/// First 8 chars of an integration UUID — enough to eyeball-match a runtime
-/// log's `integration_id=…` to its row, with the full id carried in the tooltip.
+/// First 8 chars of an integration UUID, enough to match a runtime log line.
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }

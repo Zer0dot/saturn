@@ -1,12 +1,5 @@
-//! Saturn App Server
-//!
-//! Axum binary that owns the multiplayer collaboration layer for the Saturn App.
-//!
-//! Responsibilities:
-//! - WebSocket presence channel (cursors, focus, typing indicators).
-//! - Persistent canvas layout state (node positions) in its own SQLite DB.
-//! - Shared HMAC session cookie with Saturn for auth on WS upgrade.
-//! - Serve static WASM assets for the Dioxus client (production, deferred).
+//! Saturn App Server — Axum collab layer: WS presence (cursors/focus/typing),
+//! node positions in SQLite, and Saturn's shared HMAC cookie on WS upgrade.
 
 mod db;
 mod protocol;
@@ -31,13 +24,10 @@ async fn main() {
         )
         .init();
 
-    // Derive signing key from shared secret (panics if missing)
     let secret = SessionSecret::from_env();
 
-    // Initialize SQLite database
     let database = db::init_db();
 
-    // Broadcast channel for WebSocket fan-out
     let (tx, _) = tokio::sync::broadcast::channel(256);
 
     let state = Arc::new(AppState {

@@ -1,13 +1,9 @@
-//! Glass HUD overlays that float over the canvas. Each sub-panel is
-//! `position: absolute` with `pointer-events: auto`, sitting on top of the SVG
-//! visually but transparent to pan/drag where there's nothing to click.
+//! Glass HUD overlays over the canvas: layer root is `pointer-events: none`,
+//! each panel opts in with `auto` so empty regions don't block canvas clicks.
 //!
-//! Mounted by `main.rs` as a sibling of `Canvas` inside the canvas viewport
-//! wrapper (a `relative` flex-child). The layer itself is `pointer-events:
-//! none` so empty regions don't intercept mouse events meant for the SVG.
-//!
-//! Four panels — top-left NodesPanel (+ floating CreateButton beside it),
-//! bottom-left CameraHud, bottom-right Thumbnail, top-center HintPill.
+//! Mounted by `main.rs` as a sibling of `Canvas`. Panels: NodesPanel +
+//! CreateButton (top-left), CameraHud (bottom-left), Thumbnail (bottom-right),
+//! HintPill (top-center).
 
 mod camera_hud;
 mod create_button;

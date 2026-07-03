@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
-/// In-flight `ask_agent` relationships. Drives the dotted asker→target edge
-/// rendered while a fork is answering. Populated on `agent.ask_agent` SSE,
-/// removed on the matching `callback.fulfilled` / `callback.failed`.
+/// In-flight `ask_agent` relationships; drives the dotted asker→target edge
+/// while a fork answers. Populated on `agent.ask_agent` SSE, removed on the
+/// matching `callback.fulfilled`/`callback.failed`.
 ///
-/// Only carries the *agent*-as-asker case. `user.ask_agent` events skip this
-/// state — there's no user node to anchor the edge to.
+/// Agent-as-asker only — `user.ask_agent` skips this (no user node to anchor to).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskedEdgesState {
     /// `callback_id` → `(asker_id, target_id)`.
@@ -18,11 +17,10 @@ pub struct AskedEdge {
     pub target_id: String,
 }
 
-/// Per-target history of questions asked of an agent. Seeded by a paginated
-/// backfill from `GET /agents/{id}/asked-questions` when the Asked tab opens,
-/// then kept live by `agent.ask_agent` / `user.ask_agent` SSE. Indexed by
-/// target agent id so the "Asked" tab can subscribe to only its own slice via
-/// the per-target invalidation counter (mirrors `InboxStreamState`'s pattern).
+/// Per-target history of questions asked of an agent; seeded via paginated
+/// backfill from `GET /agents/{id}/asked-questions`, then kept live by
+/// `agent.ask_agent`/`user.ask_agent` SSE. Per-target invalidation counter
+/// lets the Asked tab subscribe to only its own slice (mirrors `InboxStreamState`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskedQuestionsState {
     pub by_target: HashMap<String, Vec<AskedQuestion>>,
@@ -31,9 +29,8 @@ pub struct AskedQuestionsState {
 }
 
 impl AskedQuestionsState {
-    /// Append a live (SSE-delivered) ask. No-op when an entry with the same
-    /// `callback_id` is already present — it may have arrived via hydration,
-    /// and callback ids are unique, so a second insert is always a duplicate.
+    /// Appends a live (SSE) ask; no-op if `callback_id` already exists (may have
+    /// arrived via hydration — ids are unique, so a repeat is always a duplicate).
     pub fn push(&mut self, target_id: String, q: AskedQuestion) {
         let entries = self.by_target.entry(target_id.clone()).or_default();
         if entries.iter().any(|e| e.callback_id == q.callback_id) {
@@ -43,8 +40,8 @@ impl AskedQuestionsState {
         *self.invalidations.entry(target_id).or_insert(0) += 1;
     }
 
-    /// Find an entry by callback id across all targets and update its status.
-    /// Bumps the matching target's invalidation counter on hit.
+    /// Finds an entry by callback id, updates its status, and bumps that
+    /// target's invalidation counter.
     pub fn update_status(&mut self, callback_id: &str, status: AskedQuestionStatus) {
         for (target_id, entries) in self.by_target.iter_mut() {
             if let Some(entry) = entries.iter_mut().find(|e| e.callback_id == callback_id) {
@@ -55,11 +52,10 @@ impl AskedQuestionsState {
         }
     }
 
-    /// Merge a fetched page of asks for `target_id`. Upserts each row by
-    /// `callback_id` (insert if absent; otherwise advance status but never
-    /// regress a terminal status back to Pending — a live SSE entry can be
-    /// fresher than the fetch snapshot). Advances the page cursor: `has_more`
-    /// is true iff the server returned a full page. Bumps invalidation once.
+    /// Merges a fetched page for `target_id`: upserts by `callback_id` (never
+    /// regresses a terminal status to Pending — live SSE can be fresher than
+    /// the fetch). Advances the cursor; `has_more` iff the server returned a
+    /// full page. Bumps invalidation once.
     pub fn hydrate_page(
         &mut self,
         target_id: String,
@@ -76,12 +72,10 @@ impl AskedQuestionsState {
         *self.invalidations.entry(target_id).or_insert(0) += 1;
     }
 
-    /// Upsert a freshly-fetched page-0 batch WITHOUT advancing the page cursor.
-    /// For a reconnect refresh: it picks up asks created (and statuses advanced)
-    /// during the disconnect window while leaving scroll pagination intact.
-    /// Known tradeoff: only the newest page is repaired — a disconnect window
-    /// with more than one page of activity leaves deeper rows stale until a
-    /// full reload re-hydrates from scratch.
+    /// Upserts a fresh page-0 batch WITHOUT advancing the cursor — for a
+    /// reconnect refresh that picks up changes during the disconnect window
+    /// while leaving scroll pagination intact. Tradeoff: only the newest page
+    /// is repaired; deeper rows stay stale until a full reload.
     pub fn merge_refresh(&mut self, target_id: String, fetched: Vec<AskedQuestion>) {
         if fetched.is_empty() {
             return;
@@ -91,15 +85,12 @@ impl AskedQuestionsState {
         *self.invalidations.entry(target_id).or_insert(0) += 1;
     }
 
-    /// Insert-or-advance each fetched row by `callback_id`. Never regresses a
-    /// terminal status back to Pending — a live SSE entry can be fresher than
-    /// the fetch snapshot; every other transition takes the fetched status.
+    /// Inserts or advances each row by `callback_id`, never regressing a
+    /// terminal status to Pending (live SSE can be fresher than the fetch).
     fn upsert_all(entries: &mut Vec<AskedQuestion>, fetched: Vec<AskedQuestion>) {
         for q in fetched {
             match entries.iter_mut().find(|e| e.callback_id == q.callback_id) {
                 Some(existing) => {
-                    // Take the fetched status unless that would regress a
-                    // terminal status back to Pending (live SSE got there first).
                     if !existing.status.is_terminal() || q.status.is_terminal() {
                         existing.status = q.status;
                     }
@@ -114,9 +105,8 @@ impl AskedQuestionsState {
 /// Asked tab's initial/scroll fetches and the SSE reconnect refresh.
 pub const ASKED_PAGE_SIZE: usize = 50;
 
-/// Pagination cursor for one target's Asked-tab backfill. Held in
-/// `AskedQuestionsState` (not the view) so it survives the card's stale-hook
-/// remount and tab re-entry doesn't re-page from zero.
+/// Pagination cursor for one target's Asked-tab backfill; held in
+/// `AskedQuestionsState` (not the view) so a stale-hook remount doesn't re-page from zero.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskedPage {
     pub next_offset: usize,
@@ -140,8 +130,7 @@ pub struct AskedQuestion {
 pub enum Asker {
     User(String),
     Agent(String),
-    /// A scheduled ephemeral fork — no live SSE surfaces these, so they appear
-    /// only via the asked-questions backfill.
+    /// Scheduled ephemeral fork — no live SSE; appears only via backfill.
     System,
 }
 
@@ -160,8 +149,7 @@ pub enum AskedQuestionStatus {
 }
 
 impl AskedQuestionStatus {
-    /// Resolved/Failed are terminal; Pending isn't. Guards `hydrate_page`
-    /// against regressing a status a live SSE event already advanced.
+    /// Resolved/Failed are terminal; guards against regressing a live-advanced status.
     pub fn is_terminal(&self) -> bool {
         !matches!(self, AskedQuestionStatus::Pending)
     }
@@ -209,9 +197,8 @@ mod asked_tests {
         let entries = &s.by_target["t"];
         assert_eq!(entries.len(), 3, "c2 is not duplicated across pages");
         let page = &s.pages["t"];
-        // 2 returned + 2 returned = next_offset 4; second page was short (we
-        // passed 2 rows but the dedup is client-side — `returned` counts what
-        // the server sent, so has_more reflects requested==returned).
+        // next_offset = 4 (2+2 returned); has_more reflects requested==returned,
+        // not the client-side dedup count.
         assert_eq!(page.next_offset, 4);
         assert!(page.initial_loaded);
     }

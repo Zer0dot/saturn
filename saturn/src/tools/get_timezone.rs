@@ -1,13 +1,7 @@
-//! `get_timezone` agent tool — resolve a user's IANA timezone + current
-//! local time + UTC offset.
-//!
-//! Used by agents converting time-shaped requests ("9am", "every Monday
-//! morning") into UTC cron expressions for `create_schedule`. Defers to
-//! `chrono-tz` for DST-aware offset computation; the caller does the offset
-//! arithmetic when writing the cron expression.
-//!
-//! User lookup mirrors `ask_user`: accepts either a user_id or a
-//! display_name (display names are UNIQUE per the schema).
+//! `get_timezone` agent tool — resolves a user's IANA timezone, current
+//! local time, and UTC offset (DST-aware via `chrono-tz`); the caller does
+//! the offset arithmetic when writing a UTC cron for `create_schedule`.
+//! User lookup mirrors `ask_user` (accepts user_id or display_name).
 
 use super::{ToolContext, ToolResult};
 use crate::db;

@@ -4,13 +4,8 @@ use sqlx::SqlitePool;
 use super::agents::{row_to_agent, AGENT_COLUMNS_A};
 use super::{new_id, now};
 
-// =============================================================================
-// Integration Operations
-//
-// CRUD, visibility/search, and attach-pair operations. Fire/poll/status
-// state writes and due queries live in the sibling `integration_runtime`
-// module.
-// =============================================================================
+// CRUD, visibility, and attach-pair ops. Fire/poll/status state lives in
+// the sibling `integration_runtime` module.
 
 pub(super) const INTEGRATION_COLUMNS: &str = "id, kind, node_type, title, config, discoverable, scope, created_by_kind, created_by_id, credential_id, next_fire_at, last_fire_at, created_at, updated_at";
 
@@ -167,12 +162,8 @@ pub async fn update_integration(
     get_integration(pool, id).await
 }
 
-/// Search discoverable integrations, scoped so callers only see:
-/// - integrations explicitly marked `scope = 'shared'`, OR
-/// - integrations the calling agent created themselves
-///   (`created_by_kind = 'agent' AND created_by_id = caller_agent_id`).
-///
-/// Other agents' `self_only` / `pending_review` integrations are hidden.
+/// Search discoverable integrations: only `scope = 'shared'` ones, or ones
+/// the caller created. Other agents' self_only/pending_review rows are hidden.
 pub async fn search_integrations(
     pool: &SqlitePool,
     caller_agent_id: &str,
@@ -207,13 +198,9 @@ pub async fn search_integrations(
         .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
-/// List every integration of `kind` the caller cares about — ones the
-/// caller created (`created_by_kind='agent' AND created_by_id=?`) OR ones
-/// the caller is currently attached to via `agent_integrations`.
-///
-/// Used by `list_schedules` (kind="schedule") and `list_watchers`
-/// (kind="watcher"). The OR-with-IN (rather than UNION DISTINCT) keeps a
-/// row from showing twice when the caller is both creator and target.
+/// Integrations of `kind` visible to the caller: created by the caller, or
+/// currently attached via `agent_integrations`. OR-with-IN (not UNION
+/// DISTINCT) avoids listing a row twice when the caller is both.
 pub async fn list_integrations_of_kind_visible_to_agent(
     pool: &SqlitePool,
     kind: &str,
@@ -237,21 +224,15 @@ pub async fn list_integrations_of_kind_visible_to_agent(
         .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
-/// Detach the caller from an integration in a single transaction. If no
-/// other agents remain attached after the detach, the integration row is
-/// also deleted (mirrors the detach REST endpoint's DELETE semantics).
-///
-/// Returns the outcome so callers can shape their response and pick the
-/// right SSE event (`IntegrationDetached` vs `IntegrationDeleted`).
+/// Detach the caller from an integration; deletes the row too if no agents
+/// remain attached. Outcome lets callers pick the right SSE event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetachOutcome {
-    /// The agent was detached; the integration row stays because other
-    /// agents are still attached.
+    /// Detached; other agents still attached so the row stays.
     Detached,
-    /// The agent was detached and the integration row was removed because
-    /// it had no remaining attachments.
+    /// Detached and the row was removed (no attachments left).
     DetachedAndDeleted,
-    /// The agent was not attached in the first place. No row mutated.
+    /// Was not attached; nothing changed.
     NotAttached,
 }
 
@@ -292,8 +273,7 @@ pub async fn detach_or_delete_integration(
 }
 
 pub async fn delete_integration(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
-    // Cascade-delete connections and the integration row atomically: a crash
-    // between the two statements would otherwise orphan agent_integrations rows.
+    // Atomic: a crash mid-way would otherwise orphan agent_integrations rows.
     let mut tx = pool.begin().await?;
 
     sqlx::query("DELETE FROM agent_integrations WHERE integration_id = ?")
@@ -310,11 +290,9 @@ pub async fn delete_integration(pool: &SqlitePool, id: &str) -> Result<bool, sql
     Ok(result.rows_affected() > 0)
 }
 
-/// Delete several integration rows (and their `agent_integrations` links) in a
-/// single transaction. Backs the atomic catalog uninstall so a multi-half
-/// integration is torn down all at once — there's no window where one half is
-/// gone and the other lingers (which strands the shared credential and trips
-/// the install pre-flight on the survivor). Returns the rows deleted.
+/// Delete several integrations (+ links) in one transaction — a partial
+/// teardown of a multi-half integration strands the shared credential and
+/// trips the install pre-flight on the survivor. Returns rows deleted.
 pub async fn delete_integrations_atomic(
     pool: &SqlitePool,
     ids: &[String],
@@ -335,10 +313,6 @@ pub async fn delete_integrations_atomic(
     tx.commit().await?;
     Ok(deleted)
 }
-
-// =============================================================================
-// Agent-Integration Connection Operations
-// =============================================================================
 
 pub async fn create_agent_integration(
     pool: &SqlitePool,
@@ -397,14 +371,8 @@ pub async fn get_integrations_for_agent(
     .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
-/// Single-query variant of `get_integrations_for_agent` that also resolves the
-/// creator's user `display_name` for any integration with `created_by_kind = 'user'`.
-///
-/// Each tuple is `(integration, creator_display_name)` where the second element
-/// is `Some(display_name)` when the creator is a known user, and `None` otherwise
-/// (agent-created integrations, or user rows that have since been deleted).
-///
-/// Replaces the N+1 pattern of "fetch integrations, then call get_user per row".
+/// Row for `get_integrations_with_creators_for_agent`: integration columns
+/// plus creator display_name (None for agent creators or deleted users).
 #[derive(sqlx::FromRow)]
 struct IntegrationWithCreatorRow {
     id: String,
@@ -479,13 +447,9 @@ pub async fn get_agents_for_integration(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Batched form of `get_agents_for_integration`: one `IN (...)` query for many
-/// integrations, returning attached agent ids grouped per integration id.
-/// Keeps the same `agents` JOIN as the per-id query so dangling attachment
-/// rows are filtered identically, and orders by attachment rowid within each
-/// integration — the order the per-id index scan yields. Integrations with no
-/// attachments are absent from the map — callers treat a missing key as an
-/// empty list.
+/// Batched `get_agents_for_integration`: attached agent ids grouped per
+/// integration. Same `agents` JOIN + rowid order as the per-id query;
+/// unattached integrations are absent from the map (missing key == empty).
 pub async fn list_agents_for_integrations(
     pool: &SqlitePool,
     integration_ids: &[String],
@@ -535,9 +499,7 @@ mod tests {
         pool
     }
 
-    /// Locks `list_agents_for_integrations` to the semantics of calling
-    /// `get_agents_for_integration` once per id: same agent sets grouped per
-    /// integration, unattached integrations absent from the map.
+    /// Batched lookup must match per-id `get_agents_for_integration` results.
     #[tokio::test]
     async fn batched_lookup_matches_per_integration_lookup() {
         let pool = test_pool().await;

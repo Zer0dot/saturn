@@ -28,9 +28,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// Per-agent interrupt signaling. Maps agent_id → watch sender. Entry exists
-/// only while the agent is executing. The value type carries the cause so the
-/// executor can write distinct history framing per source (priority message vs
-/// operator stop) instead of a single generic "interrupted" string.
+/// Per-agent interrupt signaling: agent_id → watch sender, entry exists only
+/// while executing. Value carries the cause so history framing differs by
+/// source (priority message vs operator stop).
 pub type InterruptMap =
     Arc<Mutex<HashMap<String, watch::Sender<Option<interrupt::InterruptCause>>>>>;

@@ -6,10 +6,9 @@ use crate::components::card::history::items::extract_reasoning;
 use crate::helpers::format::relative_time;
 use crate::models::HistoryEntry;
 
-/// Dedicated component for the live LLM streaming preview bubble. `reasoning`
-/// carries the live thinking stream (separate `agent.reasoning_chunk` channel),
-/// shown auto-expanded above the answer; on finalize the `ChatBubbleAssistant`
-/// collapsed disclosure takes over.
+/// Live LLM streaming preview bubble. `reasoning` carries the separate
+/// `agent.reasoning_chunk` stream, shown auto-expanded until finalize hands
+/// off to `ChatBubbleAssistant`'s collapsed disclosure.
 #[component]
 pub(in crate::components::card::history) fn StreamingPreview(
     text: String,
@@ -51,8 +50,6 @@ pub(in crate::components::card::history) fn StreamingPreview(
     }
 }
 
-// ── Chat bubble components ──────────────────────────────────────────────
-
 #[component]
 pub(in crate::components::card::history) fn ChatBubbleHuman(
     entry: HistoryEntry,
@@ -64,7 +61,7 @@ pub(in crate::components::card::history) fn ChatBubbleHuman(
     let _ = tick; // prop change forces re-render so relative_time recomputes
     let time_str = relative_time(entry.created_at);
 
-    // Current user → right-aligned blue bubble; other users → left-aligned gray bubble
+    // Current user: right-aligned blue; others: left-aligned gray.
     let (justify, bg, border_side, rounded, time_align) = if is_me {
         (
             "flex justify-end",
@@ -121,7 +118,6 @@ pub(in crate::components::card::history) fn ChatBubbleAssistant(
             div {
                 class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
                 if !agent_title.is_empty() {
-                    // Saturn brief: other-agent author name in sky-blue.
                     div {
                         class: "text-[10px] font-semibold text-sky mb-0.5",
                         "{agent_title}"
@@ -155,8 +151,7 @@ pub(in crate::components::card::history) fn ChatBubbleAssistant(
 
 #[component]
 pub(in crate::components::card::history) fn SystemDivider(entry: HistoryEntry) -> Element {
-    // Strip the "[SYSTEM NOTICE]" prefix if present — we're already labeling this
-    // as a system message visually, so the inline marker is redundant.
+    // Strip "[SYSTEM NOTICE]" — already labeled visually as system.
     let raw = extract_text_preview(&entry.content, 240);
     let body = raw.trim_start_matches("[SYSTEM NOTICE]").trim().to_string();
     rsx! {
@@ -174,10 +169,9 @@ pub(in crate::components::card::history) fn SystemDivider(entry: HistoryEntry) -
     }
 }
 
-/// Collapsed agent-to-agent message chip. Uses conditional rendering (same
-/// as ToolUseRow) — expand/collapse is a discrete user click, not a rapid
-/// re-render cascade, so the always-render pattern is not needed here and
-/// applying it prophylactically broke rendering.
+/// Collapsed agent-to-agent chip. Uses conditional rendering (like
+/// ToolUseRow) — expand is a discrete click, not a rapid re-render cascade,
+/// so the always-render pattern isn't needed here.
 #[component]
 pub(in crate::components::card::history) fn AgentMessageChip(
     entry: HistoryEntry,
@@ -202,7 +196,6 @@ pub(in crate::components::card::history) fn AgentMessageChip(
                 div {
                     class: "flex items-center gap-2",
                     span { class: "text-mute", "{arrow}" }
-                    // Saturn brief: other-agent author name in sky-blue.
                     span { class: "font-semibold text-sky", "{agent_name}" }
                     if !expanded {
                         span { class: "text-gray-500 truncate", "{preview}" }

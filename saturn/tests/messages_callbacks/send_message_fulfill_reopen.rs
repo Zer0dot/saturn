@@ -1,10 +1,9 @@
-//! Regression: `send_message`'s callback-fulfill path claims the callback (CAS)
-//! before persisting the response payload. If that payload write faults after a
-//! winning claim, the row must revert to `pending` (via `reopen_callback`) so the
-//! asker's answer is retryable rather than lost behind the CAS reject. Mirrors the
-//! REST `handle_callback_response` guard. We force the post-claim write to fail
-//! with a trigger that aborts any UPDATE of `response_payload` — `fulfill_callback`
-//! and `reopen_callback` touch only `status`/`resolved_at`, so they still run.
+//! Regression: `send_message`'s callback-fulfill claims the callback (CAS)
+//! before persisting the response payload. If that write faults after a
+//! winning claim, the row must revert to `pending` (via `reopen_callback`) so
+//! the answer is retryable, not lost behind the CAS reject — mirrors the REST
+//! `handle_callback_response` guard. Test forces the post-claim write to fail
+//! via a trigger aborting UPDATEs of `response_payload` only.
 
 use saturn::config::Config;
 use saturn::credentials::CredentialKey;
@@ -19,9 +18,8 @@ use tokio::sync::broadcast;
 
 use crate::common::{create_test_agent, test_pool};
 
-/// Read a callback's raw status string without selecting `response_payload`
-/// (the column is fine here, but this keeps the assertion independent of the
-/// payload-write machinery under test).
+/// Read a callback's raw status without selecting `response_payload` — keeps
+/// the assertion independent of the payload-write machinery under test.
 async fn callback_status(pool: &sqlx::SqlitePool, id: &str) -> String {
     sqlx::query_scalar::<_, String>("SELECT status FROM callbacks WHERE id = ?")
         .bind(id)
@@ -51,8 +49,7 @@ async fn agent_fulfill_reopens_callback_when_payload_write_faults() {
     .await
     .unwrap();
 
-    // Force the post-CAS payload write to fault: any UPDATE of `response_payload`
-    // aborts, while the status-only UPDATEs of fulfill/reopen are untouched.
+    // Aborts response_payload UPDATEs; fulfill/reopen's status-only UPDATEs pass through.
     sqlx::query(
         "CREATE TRIGGER block_payload_write BEFORE UPDATE OF response_payload ON callbacks \
          BEGIN SELECT RAISE(ABORT, 'blocked'); END",

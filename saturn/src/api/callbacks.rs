@@ -11,7 +11,6 @@ use std::str::FromStr;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
-        // Agent-scoped views.
         .route("/agents/{id}/callbacks", get(get_callbacks))
         .route("/agents/{id}/asked-questions", get(get_asked_questions))
         // User-scoped: the unified collection + the missing point read.
@@ -22,9 +21,8 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/callbacks/asked", get(get_asked_by_user))
 }
 
-/// Default page sizes (capped at `MAX_PAGINATION_LIMIT` by `validate_pagination`).
-/// `asked-questions` defaults to an Asked-tab page; the unified `/callbacks`
-/// list defaults larger.
+/// Default page sizes, capped by validate_pagination's MAX_PAGINATION_LIMIT:
+/// asked-questions gets an Asked-tab page; unified /callbacks defaults larger.
 fn default_asked_limit() -> i64 {
     50
 }
@@ -63,7 +61,6 @@ struct CallbacksQuery {
 }
 
 async fn get_callbacks(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    // Verify agent exists
     match db::get_agent(&state.pool, &id).await {
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
         Err(e) => return db_error(e),
@@ -106,10 +103,9 @@ async fn get_asked_questions(
     json_or_db_error(db::get_asked_questions_for_agent(&state.pool, &id, q.limit, q.offset).await)
 }
 
-/// A single callback by id. Agent/system callbacks are canvas-shared (any authed
-/// viewer, matching `/agents/{id}/callbacks`); a user-asker callback is visible
-/// only to its asker or its targeted answerer — otherwise 404 (don't leak the
-/// existence of other users' asks).
+/// A single callback by id. Agent/system callbacks are canvas-shared (any
+/// authed viewer); a user-asker callback is visible only to its asker or
+/// targeted answerer — otherwise 404, to avoid leaking other users' asks.
 async fn get_callback_by_id(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -168,9 +164,8 @@ async fn list_callbacks(
     )
 }
 
-/// Pending user-facing callbacks the current user can answer (untargeted + targeted at them).
-/// Used by the visualizer to prepopulate questions on login. Alias of
-/// `GET /callbacks?role=pending`.
+/// Pending user-facing callbacks the user can answer (untargeted + targeted).
+/// Used to prepopulate login questions; alias of GET /callbacks?role=pending.
 async fn get_pending_for_user(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -178,16 +173,12 @@ async fn get_pending_for_user(
     json_or_db_error(db::get_pending_user_callbacks(&state.pool, &user.id).await)
 }
 
-/// The current user's outbound asks — callbacks created via
-/// `POST /agents/:id/ask`. Returns both pending and fulfilled (with
-/// `response_payload`). Strictly filtered by user-asker rows matching
-/// `current_user.id` so users only see their own asks (multiplayer isolation).
-/// Alias of `GET /callbacks?role=asked` (which adds `agent`/`status` filters +
-/// pagination).
+/// The current user's outbound asks (via POST /agents/:id/ask), pending and
+/// fulfilled; filtered strictly by user-asker id (multiplayer isolation).
+/// Alias of GET /callbacks?role=asked, with agent/status filters + pagination.
 ///
-/// Reconnect contract: a `UserCallbackFulfilled` SSE event fires when the
-/// fork answers; if the user wasn't connected at that moment, this endpoint
-/// surfaces the answer on reconnect.
+/// Reconnect contract: UserCallbackFulfilled SSE fires when the fork
+/// answers; if the user was disconnected, this endpoint surfaces it later.
 async fn get_asked_by_user(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,

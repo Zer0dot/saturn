@@ -1,5 +1,5 @@
-//! read_file tool - read file contents with hash tracking for optimistic concurrency.
-//! Supports both text and binary files (images, PDFs).
+//! read_file tool: reads contents with hash tracking for optimistic
+//! concurrency. Supports text and binary files (images, PDFs).
 
 use super::protected::validate_tool_path;
 use super::{ToolContext, ToolResult};
@@ -55,7 +55,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
 
-    // Resolve to absolute path
     let path = resolve_path(path_str);
     let abs_path = path.to_string_lossy().to_string();
 
@@ -71,17 +70,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "read_file: reading"
     );
 
-    // Check if this is a known binary file type
     if is_binary_extension(&path) {
         return read_binary(ctx, &path, path_str).await;
     }
 
-    // Try reading as text
     match tokio::fs::read_to_string(&path).await {
         Ok(contents) => {
             let file_hash = sha256_hex(&contents);
 
-            // Track read in DB
             if let Err(e) =
                 db::upsert_file_read(ctx.pool, ctx.agent_id, &abs_path, &file_hash).await
             {
@@ -96,7 +92,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             read_text(ctx, &path, &file_hash, &contents, offset, limit)
         }
         Err(e) => {
-            // read_to_string failed — might be an unknown binary file
             if e.kind() == std::io::ErrorKind::InvalidData {
                 debug!(
                     agent_id = %ctx.agent_id,
@@ -124,15 +119,9 @@ pub fn is_binary_extension(path: &Path) -> bool {
     )
 }
 
-/// Read a file and return its content as `ContentPart`(s).
-///
-/// Binary files (by extension or UTF-8 fallback) → `ContentPart::Binary`.
-/// Text files → `ContentPart::Text` with the file content.
-///
-/// Precondition: the caller MUST have already run `validate_tool_path` (or an
-/// equivalent path-validation pass) on `path`; this function performs no
-/// sandbox or protected-paths check, so calling it on an unvalidated path can
-/// read protected files like `/proc/self/environ`.
+/// Read a file into `ContentPart`s — Binary (by extension or UTF-8 fallback)
+/// or Text. Precondition: caller MUST have already run `validate_tool_path`;
+/// no sandbox/protected-paths check happens here.
 pub fn read_as_content_parts(path: &Path) -> Result<Vec<ContentPart>, std::io::Error> {
     if is_binary_extension(path) {
         return ContentPart::from_binary_file(path)
@@ -149,7 +138,6 @@ pub fn read_as_content_parts(path: &Path) -> Result<Vec<ContentPart>, std::io::E
             ))])
         }
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            // Not valid UTF-8 — treat as binary
             ContentPart::from_binary_file(path)
                 .map(|p| vec![p])
                 .map_err(|e| std::io::Error::other(e.to_string()))
@@ -212,14 +200,12 @@ fn read_text(
 async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> ToolResult {
     let abs_path = path.to_string_lossy();
 
-    // Get file size
     let metadata = match tokio::fs::metadata(path).await {
         Ok(m) => m,
         Err(e) => return ToolResult::Error(format!("Failed to stat '{}': {}", path_str, e)),
     };
     let size_bytes = metadata.len();
 
-    // Reject files exceeding the configured limit
     let max_bytes = ctx.config.read_file.max_binary_read_bytes as u64;
     if size_bytes > max_bytes {
         return ToolResult::Error(format!(
@@ -228,7 +214,7 @@ async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> Tool
         ));
     }
 
-    // Use genai's Binary::from_file which handles reading, MIME detection, and base64
+    // genai handles read, MIME detection, and base64.
     let binary_part = match ContentPart::from_binary_file(path) {
         Ok(p) => p,
         Err(e) => return ToolResult::Error(format!("Failed to read binary '{}': {}", path_str, e)),

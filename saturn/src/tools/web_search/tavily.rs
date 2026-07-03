@@ -30,8 +30,7 @@ struct TavilyResult {
     score: Option<f64>,
 }
 
-/// Execute a search against a Tavily-compatible endpoint. `url` is the prod
-/// API URL in production; tests pass a mock server's URL.
+/// Search a Tavily-compatible endpoint; tests pass a mock server's `url`.
 pub async fn search(
     api_key: &str,
     url: &str,

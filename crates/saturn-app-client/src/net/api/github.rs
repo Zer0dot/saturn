@@ -11,17 +11,12 @@ pub struct GithubRepoItem {
     pub in_pool: bool,
 }
 
-/// `GET /auth/github/repositories` response — the installed universe plus
-/// whether a pool restriction is currently active.
+/// `GET /auth/github/repositories` response.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct GithubRepoList {
     pub repositories: Vec<GithubRepoItem>,
     pub selection_active: bool,
 }
-
-// ============================================================================
-// GitHub App endpoints — see docs/api/http.md → GitHub Auth
-// ============================================================================
 
 #[derive(Debug, Clone, Deserialize)]
 struct GithubStatusResponse {
@@ -44,10 +39,7 @@ struct GithubStatusResponse {
     connected_by: Option<UserRef>,
 }
 
-/// Map a status response to the connect-panel state machine. Pure (no I/O) so
-/// the lifecycle precedence is unit-testable:
-/// key_error → not-provisioned (urls? → NotProvisioned else NotConfigured) →
-/// provisioned-not-installed → Connected.
+/// Maps status to connect-panel state; checks below run in precedence order.
 fn map_github_status(body: GithubStatusResponse) -> GithubAuthState {
     if body.key_error {
         return GithubAuthState::KeyError;
@@ -74,9 +66,7 @@ fn map_github_status(body: GithubStatusResponse) -> GithubAuthState {
     }
 }
 
-/// `GET /auth/github/status` — current GitHub connection state. Never returns
-/// the access token. Translates HTTP 503 (`github_not_configured`) into
-/// `GithubAuthState::NotConfigured`.
+/// `GET /auth/github/status`: omits access token; HTTP 503 -> NotConfigured.
 pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
     let resp = get(&format!("{BASE_URL}/auth/github/status"))
         .send()
@@ -112,9 +102,8 @@ pub async fn post_github_disconnect() -> Result<(), String> {
     .await
 }
 
-/// `POST /auth/github/app/deprovision` — forget the self-provisioned App
-/// entirely (drops the stored key + installation → NOT_PROVISIONED). Rejected
-/// (409) for config/env Apps, which have no DB row.
+/// `POST /auth/github/app/deprovision`: drops the self-provisioned App's key
+/// and installation; 409 for config/env Apps (no DB row to deprovision).
 pub async fn post_github_app_deprovision() -> Result<(), String> {
     api_call_unit(
         post(&format!("{BASE_URL}/auth/github/app/deprovision")),
@@ -125,7 +114,7 @@ pub async fn post_github_app_deprovision() -> Result<(), String> {
     .await
 }
 
-/// `GET /auth/github/repositories` — the installed-repo universe with pool flags.
+/// `GET /auth/github/repositories`: installed repos with pool flags.
 pub async fn fetch_github_repositories() -> Result<GithubRepoList, String> {
     api_call(
         get(&format!("{BASE_URL}/auth/github/repositories")),
@@ -136,8 +125,7 @@ pub async fn fetch_github_repositories() -> Result<GithubRepoList, String> {
     .await
 }
 
-/// `PUT /auth/github/pool` — set the canvas repo pool to `repo_ids`. An empty
-/// list (or selecting every installed repo) clears the restriction.
+/// `PUT /auth/github/pool`: sets the repo pool; empty or all-repos clears it.
 pub async fn put_github_pool(repo_ids: Vec<i64>) -> Result<(), String> {
     let body = serde_json::json!({ "repo_ids": repo_ids });
     api_call_unit(
@@ -159,7 +147,7 @@ mod status_tests {
 
     #[test]
     fn key_error_takes_precedence() {
-        // A stored row may report a source/owner alongside key_error — still KeyError.
+        // source/owner present alongside key_error; key_error still wins.
         let s = parse(serde_json::json!({
             "configured": false, "connected": false, "provisioned": false,
             "url_configured": true, "key_error": true, "source": "manifest",
@@ -188,10 +176,7 @@ mod status_tests {
 
     #[test]
     fn key_error_wins_even_when_install_row_is_stale() {
-        // After a credential-key rotation the server can report key_error:true
-        // AND connected:true (the install row outlives the now-unreadable key).
-        // KeyError must win — the unreadable key makes the install non-functional,
-        // so the panel surfaces "re-provision" rather than a healthy Connected.
+        // key_error must win even over a stale connected:true install row.
         let s = parse(serde_json::json!({
             "configured": false, "connected": true, "provisioned": false,
             "url_configured": true, "key_error": true,

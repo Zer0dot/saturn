@@ -52,8 +52,7 @@ fn App() -> Element {
     let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
     let pointer = use_context_provider(|| Signal::new(PointerState::default()));
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
-    // Split out of `UiState` so 60Hz resize-drag writes don't re-render every
-    // UI subscriber (mirrors `NodePositions`/`PointerState`).
+    // Split out so 60Hz drag writes don't re-render every UiState subscriber.
     let _panel_width = use_context_provider(|| Signal::new(AgentPanelWidth::default()));
     let mut sim = use_context_provider(|| Signal::new(SimState::default()));
     let conn = use_context_provider(|| Signal::new(ConnectionState::default()));
@@ -84,14 +83,10 @@ fn App() -> Element {
         use_context_provider(|| Signal::new(None::<web_sys::WebSocket>));
 
     let dev_panel_open = ui.read().dev_panel_open;
-    // `bootstrapped` ensures the main bootstrap (SSE + REST hydration) only
-    // runs once per session, even if the user logs out and back in.
+    // Ensures the main bootstrap (SSE + REST hydration) runs once per session.
     let mut bootstrapped = use_signal(|| false);
 
-    // Load persisted UI/dev settings from localStorage. Runs once before the
-    // save effects below so defaults don't overwrite stored values. New keys
-    // (`saturn_settings_sim`, `saturn_settings_ui`) win; the legacy combined
-    // key is read as a fallback so existing users don't lose their config.
+    // Load before the save effects run (else defaults overwrite); new keys beat legacy.
     let mut settings_loaded = use_signal(|| false);
     use_hook(|| {
         let legacy = helpers::storage::get_json::<DevSettings>(DEV_SETTINGS_KEY);
@@ -179,16 +174,11 @@ fn App() -> Element {
         helpers::storage::set_json(settings::KEYMAP_SETTINGS_KEY, &bindings);
     });
 
-    // Window-level keyboard shortcuts. Using `window` instead of the app div's
-    // onkeydown so shortcuts fire regardless of focus — closing a modal moves
-    // focus to document.body, which isn't a descendant of the app div, so
-    // div-level handlers would miss events there. The browser's Ctrl+E etc.
-    // would take over without this.
+    // Bind on window (not the app div) so shortcuts fire regardless of focus.
     use_hook(|| {
         let window = web_sys::window().unwrap();
         let target: &web_sys::EventTarget = window.unchecked_ref();
         let handle = helpers::dom::add_listener(target, "keydown", move |evt| {
-            // Ignore when typing in an input or textarea
             if let Some(active) = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.active_element())
@@ -205,8 +195,7 @@ fn App() -> Element {
             let key = kb.key();
             let ctrl = kb.ctrl_key() || kb.meta_key();
             let binding = KeyBinding::new(key, ctrl, kb.shift_key(), kb.alt_key());
-            // Read+clone the matched action, then drop the keymap guard before
-            // mutating other signals.
+            // Drop the keymap guard before mutating other signals below.
             let action = keymap.read().lookup(&binding);
             let Some(action) = action else {
                 return;
@@ -221,9 +210,7 @@ fn App() -> Element {
                     ui.write().sidebar_open = !current;
                 }
                 Action::ToggleAgentPanel => {
-                    // The panel only mounts for a selected agent, so opening it
-                    // with nothing selected renders nothing. Tell the user why
-                    // instead of silently no-opping. Closing always works.
+                    // Panel needs a selected agent; toast instead of no-opping silently.
                     let (current, has_agent) = {
                         let ui_r = ui.read();
                         let has_agent = ui_r
@@ -250,10 +237,7 @@ fn App() -> Element {
                     ui.write().agent_launcher_open = !current;
                 }
                 Action::CreateAgent => {
-                    // Mirror the create button's onclick via the shared decision
-                    // fn. The `loaded` flag is set on every bootstrap outcome
-                    // (success OR error), so `!loaded` only opens the gate during
-                    // the in-flight initial fetch; after that we fail closed.
+                    // `!loaded` gates mid-fetch only; fails closed once loaded.
                     let pk = provider_keys.read();
                     let has_keys = !pk.loaded || pk.summary.any_set();
                     drop(pk);
@@ -264,10 +248,7 @@ fn App() -> Element {
                     match resolve_create_agent(has_keys, modal_already_open, placing) {
                         CreateAgentOutcome::OpenByokGate { toast } => {
                             let mut ui_w = ui.write();
-                            // Cancel any armed placement — the user can't place
-                            // anything until they BYOK, and a lingering
-                            // `creating_node = Some` keeps the canvas in
-                            // ghost-preview mode behind the modal.
+                            // Cancel armed placement to avoid stuck ghost-preview mode.
                             ui_w.creating_node = None;
                             ui_w.settings_modal_open = true;
                             drop(ui_w);
@@ -287,8 +268,7 @@ fn App() -> Element {
                     }
                 }
                 Action::EscapeOrSettings => {
-                    // Build the overlay snapshot from a single ui read plus the
-                    // two sibling context signals, drop all guards, then write.
+                    // Snapshot from one ui read + sibling signals, drop guards, then write.
                     let flags = {
                         let ui_r = ui.read();
                         OverlayFlags {
@@ -327,15 +307,7 @@ fn App() -> Element {
         std::mem::forget(handle);
     });
 
-    // Global pointer tracking. The placement ghost (graph layer) paints at
-    // `PointerState.last_mouse_*` the instant placement is armed (C hotkey,
-    // Create button, restore). The canvas only refreshes that position on its
-    // own mouse events, so without a window-level tracker the ghost would paint
-    // at a stale position until the first move over the canvas. Stored
-    // canvas-element-relative (clientX/Y minus the canvas rect) so it composes
-    // with `Camera::screen_to_world`. Skipped while panning or dragging a node,
-    // where the canvas's own handlers keep `last_mouse_*` current in the same
-    // canvas-element frame.
+    // Avoids ghost-paint at a stale last_mouse_* before first move; pan/drag keeps it live.
     use_hook(|| {
         let window = web_sys::window().unwrap();
         let target: &web_sys::EventTarget = window.unchecked_ref();
@@ -365,10 +337,7 @@ fn App() -> Element {
         std::mem::forget(handle);
     });
 
-    // Check URL for ?github_auth=success|error set by Saturn's GitHub callback
-    // redirects. The error label rides `code` (install flow) or `err` (manifest
-    // flow); read either. Show a toast, then strip the params so refreshing
-    // doesn't re-trigger it.
+    // Toasts on ?github_auth=..., then strips params so refresh doesn't re-trigger.
     use_hook(move || {
         let Some(window) = web_sys::window() else {
             return;
@@ -384,9 +353,7 @@ fn App() -> Element {
         match status.as_str() {
             "success" => toasts.write().push(ToastKind::Success, "GitHub connected"),
             "error" => {
-                // The install callback labels errors with `code`; the manifest
-                // callback uses `err` (its `code` param is the secret conversions
-                // code, never reflected here). Accept either.
+                // Install callback param is `code`, manifest's is `err`; accept both.
                 let code = p
                     .get("err")
                     .filter(|s| !s.is_empty())
@@ -416,19 +383,13 @@ fn App() -> Element {
         }
     });
 
-    // Effect A: probe `/me` once on mount. If the cookie is valid, populate
-    // CurrentUserState and the gated bootstrap effect (Effect B) fires.
-    // If 401, stay on the LoginScreen. Other errors are surfaced via the
-    // `error` field on CurrentUserState.
+    // Probes /me: valid cookie triggers Effect B; 401 -> LoginScreen, else error shown.
     use_effect(move || {
         current_user.write().loading = true;
         wasm_bindgen_futures::spawn_local(async move {
             match net::api::fetch_me().await {
                 Ok(user) => {
-                    // Reconcile stored timezone against the browser's current
-                    // zone. Catches the "user moved + repeat-logged-in" path
-                    // that POST /login on first login already covered. Silent:
-                    // a failure here doesn't block app boot.
+                    // Sync stored timezone to browser's; failures are silent.
                     if let Some(browser_tz) = helpers::timezone::browser_timezone() {
                         if user.timezone.as_deref() != Some(browser_tz.as_str()) {
                             wasm_bindgen_futures::spawn_local(async move {
@@ -453,18 +414,14 @@ fn App() -> Element {
         });
     });
 
-    // Effect B: main bootstrap. Subscribes to current_user (read at the top)
-    // so it re-fires when the user transitions from None → Some after login.
-    // Guarded by `bootstrapped` so it doesn't run more than once per session.
+    // Effect B: main bootstrap; re-fires on user None→Some, runs once per session.
     use_effect(move || {
         if current_user.read().user.is_none() || bootstrapped() {
             return;
         }
         bootstrapped.set(true);
 
-        // Subscribe to SSE immediately — handlers that update existing nodes
-        // no-op safely on missing nodes; agent.spawned inserts are idempotent
-        // (REST overwrites); edge/particle creation for absent nodes is harmless.
+        // Subscribes to SSE at once; missing-node handlers no-op, spawn inserts idempotent.
         net::sse::connect_sse(net::sse::SseSignals {
             graph,
             positions,
@@ -491,13 +448,8 @@ fn App() -> Element {
             models_registry,
         });
 
-        // BYOK + tier-model + model-registry bootstrap — runs as a SIBLING
-        // task to the graph fetch below (not nested inside its Ok arm). If
-        // the graph fetch fails and we fall back to mock_graph, this still
-        // completes — the spawn-gate would otherwise stay open forever
-        // because `loaded` wouldn't get set. Four independent GETs run
-        // concurrently via join4; `loaded = true` is asserted on every
-        // outcome so the gate fails CLOSED on network errors.
+        // Sibling task to the graph fetch (not nested in its Ok arm), so it still runs
+        // on fetch failure; `loaded=true` on every outcome keeps the BYOK gate fail-closed.
         wasm_bindgen_futures::spawn_local(async move {
             let (pk_res, tm_res, dt_res, re_res, models_res) = futures_util::future::join5(
                 net::api::fetch_provider_keys(),
@@ -565,13 +517,7 @@ fn App() -> Element {
                         let node: AgentNode = node_data.into();
                         nodes.insert(node.id.clone(), node);
                     }
-                    // Keep only edges whose endpoints both exist as persistent
-                    // nodes. Drops edges sourced at the legacy "user" sentinel
-                    // (no user node → orphan phantom lines) and edges touching
-                    // an ephemeral fork — the latter mirrors the live
-                    // `handle_message_sent` skip so an in-flight `ask_agent`
-                    // doesn't rehydrate as a stray solid line to the orbiting
-                    // fork. See `net::api::keep_bootstrap_edge`.
+                    // Also drops sentinel/fork edges, as in handle_message_sent.
                     let edges: HashMap<EdgeKey, Edge> = resp
                         .edges
                         .into_iter()
@@ -579,14 +525,9 @@ fn App() -> Element {
                         .filter(|edge| net::api::keep_bootstrap_edge(&nodes, &edge.from, &edge.to))
                         .map(|edge| ((edge.from.clone(), edge.to.clone()), edge))
                         .collect();
-                    // Wholesale replace — any SSE mutations (status, inbox counts) applied
-                    // during the fetch window are transiently lost but refreshed by the
-                    // next SSE event. A merge-based approach would preserve them but adds
-                    // complexity for a ~100-500ms window that self-heals.
+                    // Wholesale replace; may race with in-flight SSE self-heal.
 
-                    // Seed positions for every agent before flipping the graph.
-                    // Welcome (WS) will overlay server-persisted positions once
-                    // the socket connects.
+                    // Seed positions before flipping graph; WS Welcome may overlay later.
                     {
                         let mut pos_w = positions.write();
                         for id in nodes.keys() {
@@ -611,7 +552,6 @@ fn App() -> Element {
                         Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch users", &e),
                     }
 
-                    // Fetch GitHub OAuth connection status
                     match net::api::fetch_github_status().await {
                         Ok(state) => github_auth.set(state),
                         Err(e) => helpers::errors::report_api_error(
@@ -621,9 +561,7 @@ fn App() -> Element {
                         ),
                     }
 
-                    // Connect to viz-server WebSocket for multiplayer presence.
-                    // Must run after fetch_users() so the Welcome handler can
-                    // resolve display names from the populated UsersState.
+                    // Must run after fetch_users() so Welcome can resolve display names.
                     net::ws::connect_ws(
                         net::ws::WsSignals {
                             presence,
@@ -635,11 +573,7 @@ fn App() -> Element {
                         ws_socket,
                     );
 
-                    // Fallback gate: if Welcome hasn't flipped
-                    // `positions.authoritative` within 1.5s (WS failed,
-                    // viz-server offline, slow network), flip it anyway so
-                    // GraphLayer + auto-fit don't hang on a blank canvas.
-                    // Seeded ring positions become canonical in that case.
+                    // Flips authoritative at 1.5s if no Welcome yet, unblocking auto-fit.
                     {
                         let mut positions = positions;
                         wasm_bindgen_futures::spawn_local(async move {
@@ -652,7 +586,6 @@ fn App() -> Element {
                         });
                     }
 
-                    // Fetch workstreams
                     match net::api::fetch_workstreams().await {
                         Ok(ws_data) => {
                             let mut ws = WorkstreamState::default();
@@ -679,9 +612,7 @@ fn App() -> Element {
                             let g = graph.read();
                             let mut questions = Vec::new();
                             for cb in callbacks {
-                                // `/callbacks/pending` returns user-facing callbacks; in
-                                // practice the asker is always an agent. Defensive skip
-                                // if the wire shape ever broadens to user/system askers.
+                                // Skip non-agent askers (shouldn't happen in practice).
                                 let Some(agent_id) =
                                     cb.asker.id.filter(|_| cb.asker.kind == "agent")
                                 else {
@@ -719,17 +650,14 @@ fn App() -> Element {
                     }
                 }
                 Err(e) => {
-                    // Detect cookie expiry / auth loss between /me and bootstrap.
-                    // Crude string match — see plan §7. The error format from
-                    // net::api fetch helpers is "...returned status 401".
+                    // 401 here means the session cookie expired between /me and bootstrap.
                     if e.contains("status 401") {
                         let mut cu = current_user.write();
                         cu.user = None;
                         cu.error = Some("session expired, please log in again".into());
                         bootstrapped.set(false);
                     } else {
-                        // No Saturn server — toast so the mock-graph mode is visible,
-                        // then fall back to mock data so the canvas isn't empty.
+                        // No Saturn server — toast, then fall back to mock data.
                         helpers::errors::report_api_error(
                             &mut toasts,
                             "Couldn't reach Saturn — showing mock graph",
@@ -751,19 +679,8 @@ fn App() -> Element {
         net::ws::send_message(&ws_socket, &net::ws::ClientMessage::Focus { agent_id });
     });
 
-    // Auto-fit on first load — same effect as pressing F once nodes have
-    // populated. Runs once per session, gated by `auto_fit_done`, and gated
-    // on `positions.authoritative` so the fit happens against the user's
-    // saved layout (not the seeded ring fallbacks).
-    //
-    // The effect fires after vdom commit, by which point the canvas has
-    // been mounted for hundreds of ms (since login flipped logged_in true).
-    // So `get_bounding_client_rect()` inside `fit_to_viewport` returns real
-    // dimensions immediately — no async delay needed. We also flip
-    // `display_ready` here in the same effect tick, so GraphLayer's next
-    // render sees nodes + camera as one atomic state. The user goes from
-    // "backdrop only" straight to "nodes at their fitted position", no
-    // intermediate seeded-camera frame.
+    // Auto-fits on first load once positions.authoritative is set (fits the saved
+    // layout, not the seeded fallback); flips display_ready same tick for atomic render.
     let mut auto_fit_done = use_signal(|| false);
     use_effect(move || {
         if auto_fit_done() {
@@ -785,36 +702,24 @@ fn App() -> Element {
     let logged_in = cu.user.is_some();
     let bootstrap_complete = cu.bootstrap_complete;
     drop(cu);
-    // Hide both LoginScreen and the app shell until the initial /me probe
-    // resolves. Without this gate, a logged-in user sees "Sign in with
-    // Google" for ~50-200ms before the auth check completes and the app
-    // takes over.
+    // Hide both LoginScreen and app shell until the initial /me probe resolves.
     let show_login = bootstrap_complete && !logged_in;
     let show_app = bootstrap_complete && logged_in;
 
-    // Dev gallery for the Spotlight primitive — `?spotlight_demo=1`. Read once.
     let spotlight_demo_on = use_hook(components::shell::demo_enabled);
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: MAIN_CSS }
         document::Stylesheet { href: TAILWIND_CSS }
-        // LoginScreen is always rendered (per CLAUDE.md "always-render + display
-        // toggle" pattern to avoid Dioxus 0.7 VDOM HierarchyRequestError on
-        // conditional component insert/remove). It hides itself when logged in
-        // or before the /me probe has finished.
+        // Always rendered; avoids Dioxus VDOM error on conditional insert/remove.
         LoginScreen { visible: show_login }
         div {
             class: if show_app { "flex flex-col h-screen w-screen overflow-hidden bg-gray-950 text-white" } else { "hidden" },
             Toolbar {}
             div {
-                // `relative` anchors the absolute right chat drawer (RightDrawer)
-                // to this row so it overlays the canvas instead of reserving
-                // flex width — the canvas keeps full width underneath.
+                // `relative` lets RightDrawer overlay the canvas without taking flex space.
                 class: "relative flex flex-1 min-h-0",
-                // Canvas + floating HUD overlays. The wrapper is `relative` so
-                // OverlayLayer's `absolute inset-0` anchors to the canvas area
-                // (not the viewport), keeping panels off the toolbar.
                 div {
                     // Anchor target for tutorial "watch the swarm" steps.
                     id: "tutorial-canvas",
@@ -822,8 +727,6 @@ fn App() -> Element {
                     Canvas {}
                     OverlayLayer {}
                 }
-                // Right chat drawer: slides in/out over the canvas (toggle with
-                // M key). Owns its own open/close animation + mount lifecycle.
                 RightDrawer {}
             }
             if dev_panel_open {

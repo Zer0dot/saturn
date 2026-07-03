@@ -1,8 +1,6 @@
-//! Real-handler lock: answering a `github_repo_grant` callback through the API
-//! must add the repo to the asking agent's per-agent extras on "Approve", and
-//! do nothing on "Deny". Drives the actual `handle_callback_response` →
-//! `github_grant::handle_github_repo_grant` path, so a regression in the
-//! dispatch wiring is caught here.
+//! Locks the `github_repo_grant` callback: Approve adds the repo to the
+//! asking agent's extras, Deny adds nothing. Exercises the real
+//! `handle_callback_response` → `handle_github_repo_grant` dispatch path.
 
 use crate::common::{create_test_agent, test_app_authed};
 use axum::body::Body;

@@ -126,9 +126,7 @@ mod tests {
 
     #[test]
     fn deserializes_missing_fields_via_default() {
-        // Forward-compat: if Saturn ships a 7-field response (e.g. a future
-        // version drops one), absent fields default to false rather than
-        // failing to parse.
+        // Forward-compat: absent fields default to false, not a parse failure.
         let json = r#"{"anthropic": true}"#;
         let s: ProviderKeysSummary = serde_json::from_str(json).unwrap();
         assert!(s.anthropic);

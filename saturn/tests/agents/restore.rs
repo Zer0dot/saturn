@@ -1,12 +1,9 @@
-//! Tests for `POST /agents/{id}/restore` — bringing a terminated persistent
-//! agent back to `idle`.
+//! Tests for `POST /agents/{id}/restore` — terminated persistent agent → idle.
 //!
-//! Restore is the inverse of terminate at the row level: it flips
-//! `terminated` → `idle`, keeps the agent's id + full conversation history, and
-//! re-admits it to the dispatcher. Ephemeral forks are never revivable, a
-//! non-terminated agent can't be restored, and a name now held by a live agent
-//! blocks the restore (the active-title unique index would otherwise reject the
-//! flip).
+//! Restore flips `terminated` → `idle`, keeps id + history, re-admits to the
+//! dispatcher. Ephemeral forks are never revivable, non-terminated agents can't
+//! restore, and a name now held by a live agent blocks the flip (active-title
+//! unique index).
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -131,7 +128,6 @@ async fn restore_rejects_ephemeral_fork() {
 #[tokio::test]
 async fn restore_rejects_name_collision_with_live_agent() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
-    // Terminate "dupe", then spawn a fresh live agent that reclaims the name.
     let dead = crate::common::create_test_agent(&pool, "dupe", None).await;
     db::force_terminate_agent(&pool, &dead.id).await.unwrap();
     crate::common::create_test_agent(&pool, "dupe", None).await;
@@ -179,8 +175,7 @@ async fn restore_emits_agent_restored_event() {
         other => panic!("expected AgentRestored, got {other:?}"),
     }
 
-    // Paired AgentStatusChanged{idle} follows so liveness-only consumers see the
-    // terminated→idle flip (mirrors retry/terminate).
+    // Paired AgentStatusChanged{idle} follows for liveness-only consumers.
     let evt = rx
         .try_recv()
         .expect("a status_changed event must follow AgentRestored");
@@ -195,10 +190,7 @@ async fn restore_emits_agent_restored_event() {
 
 #[tokio::test]
 async fn restore_resets_last_activity() {
-    // The restore must bump `last_activity` to now so a long-dead agent doesn't
-    // auto-terminate on the dispatcher's first idle-timeout tick. Force the row
-    // to an ancient timestamp post-terminate, then assert restore moved it
-    // forward.
+    // Must bump last_activity or it hits idle-timeout auto-terminate immediately.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let agent = crate::common::create_test_agent(&pool, "rip-van-winkle", None).await;
     db::force_terminate_agent(&pool, &agent.id).await.unwrap();
@@ -208,9 +200,7 @@ async fn restore_resets_last_activity() {
         .await
         .unwrap();
 
-    // Lower bound captured just before the call: restore's `now()` must be at or
-    // after this, so a tighter assertion than `> 0` (which any nonzero write
-    // would pass).
+    // Lower bound captured pre-call: tighter than `> 0`, which any write passes.
     let before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -233,16 +223,12 @@ async fn restore_resets_last_activity() {
 
 #[tokio::test]
 async fn restore_drains_unprocessed_inbox() {
-    // A restored agent must wake clean: messages queued when it died are
-    // drained on restore so the dispatcher doesn't immediately re-run it on a
-    // stale backlog. `list_ready_agents` keys off unprocessed inbox rows, so an
-    // empty inbox means no auto-dispatch.
+    // Leftover inbox rows would re-dispatch it: list_ready_agents keys off them.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let agent = crate::common::create_test_agent(&pool, "backlogged", None).await;
     crate::common::create_test_message(&pool, &agent.id, "queued before death").await;
     crate::common::create_test_message(&pool, &agent.id, "also queued").await;
     db::force_terminate_agent(&pool, &agent.id).await.unwrap();
-    // Guard against vacuity: the backlog must actually exist before restore.
     assert_eq!(
         db::get_agent_inbox(&pool, &agent.id, false)
             .await
@@ -265,7 +251,6 @@ async fn restore_drains_unprocessed_inbox() {
         "restore must drain the pre-death inbox, found {} message(s)",
         inbox.len()
     );
-    // And the agent is idle but not queued for dispatch.
     let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
         !ready.iter().any(|a| a.id == agent.id),
@@ -275,9 +260,7 @@ async fn restore_drains_unprocessed_inbox() {
 
 #[tokio::test]
 async fn restore_rejects_when_agent_cap_reached() {
-    // Restoring re-admits a persistent agent, so it's subject to the cap just
-    // like a fresh spawn. With the cap at 1 and one live agent already filling
-    // it, restoring a terminated agent must 429.
+    // Restore re-admits a persistent agent, so a filled cap makes it 429 like spawn.
     let mut cfg = Config::default();
     cfg.limits.enabled = true;
     cfg.limits.max_persistent_agents = 1;
@@ -286,8 +269,7 @@ async fn restore_rejects_when_agent_cap_reached() {
         .await
         .unwrap();
 
-    // One live agent fills the cap; a second is created + terminated (terminated
-    // agents don't count toward the cap).
+    // Live agent fills the cap; terminated agents don't count toward it.
     crate::common::create_test_agent(&pool, "incumbent", None).await;
     let dead = crate::common::create_test_agent(&pool, "challenger", None).await;
     db::force_terminate_agent(&pool, &dead.id).await.unwrap();
@@ -302,7 +284,6 @@ async fn restore_rejects_when_agent_cap_reached() {
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["code"], "agent_cap_reached");
 
-    // The failed restore left the agent terminated.
     let row = db::get_agent(&pool, &dead.id).await.unwrap().unwrap();
     assert_eq!(row.status, AgentStatus::Terminated);
 }

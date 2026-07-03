@@ -1,10 +1,8 @@
 //! `update_watcher` agent tool.
 //!
-//! Mutates a watcher's editable fields (poll_command, interval_seconds,
-//! on_fire_message, timeout_seconds, name, description, enabled).
-//! Read-only state (`last_polled_at`, `consecutive_errors`, `last_errors`,
-//! `last_fire_at`) is owned by the runtime and not exposed for edit. Auth:
-//! caller must be the creator OR currently attached as a target.
+//! Mutates a watcher's editable fields; runtime-owned read-only state
+//! (`last_polled_at`, `consecutive_errors`, `last_errors`, `last_fire_at`)
+//! is not exposed for edit. Auth: caller must be creator or attached target.
 
 use super::create_watcher::MAX_TIMEOUT_SECONDS;
 use super::{ToolContext, ToolResult};
@@ -57,8 +55,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return e,
     };
 
-    // Pull each editable field as Option so we can detect "not provided"
-    // vs "provided as empty string" (the latter is a validation error).
+    // Option distinguishes "not provided" from "provided as empty string" (error).
     let new_name = args.get("name").and_then(|v| v.as_str());
     let new_description = args.get("description").and_then(|v| v.as_str());
     let new_poll_command = args.get("poll_command").and_then(|v| v.as_str());
@@ -81,9 +78,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Nothing to update: pass at least one editable field".into());
     }
 
-    // Validate empty-string and out-of-range cases for the optional fields
-    // *that were explicitly provided*. Don't reject "not provided" — that
-    // means "leave as-is" not "set to empty".
+    // Validate only explicitly-provided fields; "not provided" means leave as-is.
     if matches!(new_name, Some("")) {
         return ToolResult::Error("'name' must not be empty if provided".into());
     }
@@ -102,7 +97,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // Look up the integration + verify it's a watcher.
     let integration = match db::get_integration(ctx.pool, integration_id).await {
         Ok(Some(i)) => i,
         Ok(None) => return ToolResult::Error(format!("Watcher '{}' not found", integration_id)),
@@ -112,16 +106,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return e;
     }
 
-    // Auth: caller must be creator OR attached (kind-agnostic helper shared
-    // with the schedule CRUD tools).
     if let Err(msg) =
         require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
     {
         return ToolResult::Error(msg);
     }
 
-    // Parse existing config so we can detect "was disabled, now enabled"
-    // (triggers next_fire_at reseed).
+    // Detects "was disabled, now enabled" to trigger next_fire_at reseed.
     let mut cfg: WatcherConfig = match serde_json::from_value(integration.config.clone()) {
         Ok(c) => c,
         Err(e) => {
@@ -130,7 +121,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     let was_enabled = cfg.enabled;
 
-    // Apply the patch.
     let mut fields_changed: Vec<String> = Vec::new();
     if let Some(d) = new_description {
         cfg.description = if d.is_empty() {
@@ -159,21 +149,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     if let Some(e) = new_enabled {
         cfg.enabled = e;
         fields_changed.push("enabled".into());
-        // Re-enabling resets `consecutive_errors` to 0 so the
-        // backoff clock starts fresh — without this, a re-enabled watcher
-        // would still be on a 5-minute backoff from the auto-disable
-        // sequence and feel "stuck." `last_errors` is preserved as the
-        // sliding-window audit trail (don't clear; agents may want to
-        // see why it was disabled even after re-enabling).
+        // Re-enable clears consecutive_errors; last_errors kept as audit trail.
         if e && !was_enabled && cfg.consecutive_errors > 0 {
             cfg.consecutive_errors = 0;
             fields_changed.push("consecutive_errors".into());
         }
     }
 
-    // Name change goes through the integration row's `title` column, not
-    // the JSON config. Validate uniqueness against the caller's *other*
-    // watchers (excluding this one).
+    // `name` maps to the integration's `title`; must stay unique per agent.
     let mut new_title: Option<String> = None;
     if let Some(n) = new_name {
         if n != integration.title {
@@ -215,9 +198,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("Failed to update watcher: {}", e));
     }
 
-    // Reseed next_fire_at when re-enabling — without this a previously
-    // disabled watcher would wait for whatever next_fire_at was stored
-    // before pause, which could be far in the past or the future.
+    // Reseed next_fire_at on re-enable — the old value may be stale.
     let mut reseeded_next_fire_at: Option<i64> = None;
     if let Some(true) = new_enabled {
         if !was_enabled {

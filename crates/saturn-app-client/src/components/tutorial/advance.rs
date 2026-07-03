@@ -1,6 +1,4 @@
-//! Auto-advance condition evaluation. Only "the team has assembled" remains —
-//! see `script::AdvanceWhen` for why we deliberately don't gate any step on the
-//! debate progressing or a verdict landing.
+//! Auto-advance condition evaluation. See `script::AdvanceWhen` for the gating rule.
 
 use crate::models::GraphState;
 

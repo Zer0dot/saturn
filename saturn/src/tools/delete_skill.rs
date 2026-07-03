@@ -1,9 +1,8 @@
-//! delete_skill tool — an agent soft-deletes a skill it owns (or an ownerless
-//! one). Same owner gate as `update_skill` (orphan-rule A decay). Mutating, so
-//! it's on the ephemeral deny-list.
+//! delete_skill tool — an agent soft-deletes a skill it owns (or an
+//! ownerless one). Same owner gate as `update_skill`. Mutating — on the
+//! ephemeral deny-list.
 //!
-//! Soft-delete: the directory moves to `_archived/` and the index row drops —
-//! recoverable by an operator, not gone for good.
+//! Soft-delete: dir moves to `_archived/`, index row drops; operator-recoverable.
 
 use super::{ToolContext, ToolResult};
 use crate::db;

@@ -1,13 +1,9 @@
 //! update_skill tool — an agent revises a skill it owns (or an ownerless one).
 //!
-//! Owner-gated via [`crate::skills::ownership::can_edit`]: the caller must be the
-//! attributed creator, unless the owner is terminated/gone or the skill was
-//! operator-imported (no owner) — then any agent may edit (orphan-rule A).
-//! Mutating, so it's on the ephemeral deny-list.
-//!
-//! Field semantics: pass only what you want to change; absent fields keep their
-//! current value. `files` adds or overwrites supporting files (no removal — use
-//! the REST per-file DELETE for that). No similarity check on update.
+//! Owner-gated via [`crate::skills::ownership::can_edit`]: caller must be creator,
+//! unless owner is terminated/gone or the skill was operator-imported (orphan-rule A).
+//! Mutating, so on the ephemeral deny-list. Pass only fields to change — absent ones
+//! keep their value; `files` adds/overwrites only (use REST per-file DELETE to remove).
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -96,7 +92,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Existing skill is malformed: {}", e)),
     };
 
-    // Apply provided fields; absent → keep.
     if let Some(v) = args.get("description").and_then(|v| v.as_str()) {
         parsed.frontmatter.description = Some(v.to_string());
     }
@@ -157,12 +152,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("Failed to write skill: {}", e));
     }
 
-    // New/overwritten supporting files. Overwrite-in-place: unlike create, a
-    // mid-loop write failure here is NOT rolled back — SKILL.md is already
-    // updated and earlier files are written. The index `updated_at` then lags
-    // disk until the next `reindex_skills` (disk is source of truth), which is
-    // acceptable for an edit; a create rolls back because a half-written *new*
-    // skill must never index at all.
+    // Overwrite-in-place; no rollback on mid-loop failure (unlike create). Index
+    // may lag disk till reindex -- disk is the source of truth.
     if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
         for f in files {
             let path = f.get("path").and_then(|v| v.as_str());

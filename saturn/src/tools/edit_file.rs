@@ -62,7 +62,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // Resolve to absolute path
     let path = resolve_path(path_str);
     let abs_path = path.to_string_lossy().to_string();
 
@@ -81,7 +80,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let lock = file_lock(&abs_path);
     let _guard = lock.lock().await;
 
-    // 1. Check file_reads — agent must have read this file
     match db::get_file_read(ctx.pool, ctx.agent_id, &abs_path).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -95,13 +93,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     };
 
-    // 2. Read current file from disk
     let contents = match tokio::fs::read_to_string(&path).await {
         Ok(c) => c,
         Err(e) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
     };
 
-    // 3. Compute current hash and compare to expected_hash
     let current_hash = sha256_hex(&contents);
     if current_hash != expected_hash {
         return ToolResult::Error(format!(
@@ -110,7 +106,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // 4. Count occurrences of old_string
     let count = contents.matches(old_string).count();
 
     if count == 0 {
@@ -124,7 +119,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // 5. Perform replacement
     let new_contents = if replace_all {
         contents.replace(old_string, new_string)
     } else {
@@ -133,12 +127,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let replacements = count;
 
-    // 6. Write file to disk
     if let Err(e) = tokio::fs::write(&path, &new_contents).await {
         return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e));
     }
 
-    // 7. Compute new hash and update file_reads
     let new_hash = sha256_hex(&new_contents);
 
     if let Err(e) = db::upsert_file_read(ctx.pool, ctx.agent_id, &abs_path, &new_hash).await {

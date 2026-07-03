@@ -2,23 +2,11 @@ use dioxus::prelude::*;
 
 use crate::models::{DustSpec, ParticleState, MSG_LIFETIME_MS};
 
-/// Render all active particles + dissolution bursts.
+/// Renders active message particles + dissolution bursts.
 ///
-/// **Message particles**: mounted by Dioxus on spawn with a stable DOM
-/// `id="particle-{key}"`; `cx`/`cy` are live-updated each frame by
-/// `sim_loop.rs` via direct `web_sys` writes (bypasses Dioxus), so the
-/// dot stays on the edge line even as endpoints drag/jitter. CSS handles
-/// only the opacity fade on the compositor.
-///
-/// **Dissolution bursts**: fully GPU-driven via CSS keyframes — the
-/// anchor doesn't move (the ephemeral's last position is fixed), so
-/// no per-frame updates needed.
-///
-/// Both render paths use `#[component]` instances so `key:` lives directly
-/// on the for-loop child. Function-call-wrapped rsx (`{helper(item)}`)
-/// places the key one level too deep — Dioxus falls back to positional
-/// reconciliation and underlying DOM elements get reused across different
-/// items, which restarts CSS animations on every `ParticleLayer` re-render.
+/// Particles: `sim_loop.rs` writes cx/cy per frame via raw DOM writes
+/// (bypasses Dioxus; CSS only fades opacity). Bursts are pure CSS keyframes.
+/// Both use `#[component]` children, not function-wrapped, to keep `key:`.
 #[component]
 pub fn ParticleLayer() -> Element {
     let particles = use_context::<Signal<ParticleState>>();
@@ -49,9 +37,7 @@ pub fn ParticleLayer() -> Element {
 
 #[component]
 fn MessageParticle(particle_key: u64, from_x: f64, from_y: f64, color: String) -> Element {
-    // `id` lets `sim_loop.rs` find this circle by key for live cx/cy
-    // updates each frame. CSS animation is opacity-only — position is
-    // owned by the rAF, not the keyframe.
+    // sim_loop.rs writes cx/cy via this id each frame; CSS only fades opacity.
     let style = format!("animation: msg-particle {MSG_LIFETIME_MS}ms linear forwards;");
     rsx! {
         circle {

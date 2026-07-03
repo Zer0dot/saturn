@@ -1,14 +1,9 @@
 //! `delete_http_integration` agent tool.
 //!
-//! Detaches the caller from an HTTP integration. If no other agents remain
-//! attached, the integration row is also removed (matching the schedule /
-//! watcher CRUD detach-vs-delete semantics). Auth: caller must be the
-//! creator OR currently attached.
-//!
-//! Optional `also_delete_credential_if_unreferenced` arg cleans up the
-//! credential row when no other integration still references it (FK or
-//! `credential_lookup_name`). Off by default — caller-agent has the context
-//! to know whether the credential was integration-specific.
+//! Detaches the caller; if no agents remain attached, also deletes the integration row (matches
+//! schedule/watcher semantics). Auth: creator or currently-attached only. Optional
+//! `also_delete_credential_if_unreferenced` (off by default) also drops the credential when
+//! unreferenced elsewhere (FK or `credential_lookup_name`).
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, DetachOutcome};
@@ -88,8 +83,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
 
-    // Caller wasn't attached but is the creator — go through the full delete
-    // path so creators can clean up integrations they targeted at someone else.
+    // Creator-but-not-attached: still runs full delete for owner cleanup.
     if outcome == DetachOutcome::NotAttached {
         if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
             match db::delete_integration(ctx.pool, integration_id).await {
@@ -143,8 +137,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     by: actor,
                 },
             );
-            // No credential cleanup on bare detach — the integration row
-            // (and thus the credential) is still in use by other agents.
+            // Bare detach keeps the credential — integration row still in use elsewhere.
             ToolResult::Success(success_payload(
                 "detached",
                 integration_id,
@@ -180,34 +173,21 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
-/// Outcome of the optional credential-deletion step. Shaped so the success
-/// payload can express all three states without ambiguity. `pub` so tests
-/// can assert on the decision without reconstructing a full `ToolContext`.
+/// Outcome of the optional credential-deletion step; `pub` for unit testing
+/// without a full ToolContext.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CredentialOutcome {
-    /// `also_delete_credential_if_unreferenced` was false, OR the integration
-    /// was only detached (not fully deleted), OR the integration had no
-    /// `credential_id`. The credential (if any) was not touched.
+    /// Flag was false, integration only detached, or it had no credential.
     NotApplicable,
-    /// Flag was true, integration was deleted, and the credential had no
-    /// remaining references. Credential row removed.
+    /// Credential had no remaining references; row removed.
     Deleted,
-    /// Flag was true, integration was deleted, but other integrations still
-    /// reference the credential (FK or `credential_lookup_name`). Kept.
+    /// Other integrations still reference the credential; kept.
     KeptStillReferenced,
 }
 
-/// Decide whether to delete the credential after an HTTP-integration delete,
-/// and (if yes) actually delete it. Pulled out as a `pub` helper taking
-/// `&SqlitePool` (not `&ToolContext`) so the load-bearing branch — keep on
-/// still-referenced, delete on truly orphan — is unit-testable without a
-/// full executor context.
-///
-/// `excluding_integration_id` is the integration that was just removed from
-/// the DB; passed through to `credential_is_referenced` so the helper
-/// doesn't see its own about-to-vanish row (defense-in-depth — the caller
-/// has already deleted it, but the explicit exclusion makes the contract
-/// independent of caller ordering).
+/// Decides whether to delete the credential after an HTTP-integration delete
+/// (takes `&SqlitePool`, not `&ToolContext`, so it's unit-testable standalone).
+/// `excluding_integration_id` skips the just-deleted integration in the check.
 pub async fn maybe_delete_credential(
     pool: &sqlx::SqlitePool,
     flag: bool,
@@ -225,10 +205,8 @@ pub async fn maybe_delete_credential(
         Ok(true) => CredentialOutcome::KeptStillReferenced,
         Ok(false) => match db::delete_credential(pool, cred_id).await {
             Ok(_) => CredentialOutcome::Deleted,
-            // Treat a delete-failure as kept-but-still-there. Surfacing the
-            // raw error here would be confusing — the integration delete
-            // already succeeded; the credential is just stuck. Logged for
-            // ops visibility.
+            // Delete failure: treated as kept (integration delete already
+            // succeeded); logged.
             Err(e) => {
                 tracing::warn!(
                     credential_id = %cred_id,

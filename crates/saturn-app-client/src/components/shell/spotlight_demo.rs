@@ -1,7 +1,5 @@
-//! Dev-only gallery for the `Spotlight` primitive. Mounted by `main.rs` when
-//! the URL carries `?spotlight_demo=1`. Renders a fixed control strip plus the
-//! currently-selected spotlight variant over the live UI, so variations can be
-//! eyeballed against real chrome (toolbar, canvas, panels) with no Saturn data.
+//! Dev-only gallery for `Spotlight`, mounted at `?spotlight_demo=1`. Shows a
+//! control strip + the selected variant over live UI chrome, no Saturn data.
 
 use dioxus::prelude::*;
 
@@ -141,8 +139,7 @@ pub fn SpotlightDemo() -> Element {
             Variant::CornerBR => rsx! { CornerDemo { corner: Corner::BottomRight, on_dismiss: close } },
         }
 
-        // A visible marker the anchored variants target. Sits mid-screen so it
-        // is always present regardless of toolbar/panel state.
+        // Marker the anchored variants target; mid-screen so it's always visible.
         div {
             id: "spotlight-demo-anchor",
             class: "fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[55] \

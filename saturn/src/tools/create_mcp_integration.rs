@@ -1,28 +1,9 @@
-//! `create_mcp_integration` agent tool.
-//!
-//! Lets an agent register an MCP server (Telegram, Slack, GitHub-MCP, etc.).
-//! Flow:
-//!
-//! 1. Agent calls the tool with `name`, `command`, optional `args`, and
-//!    `env_credentials: [{name, prompt}]`.
-//! 2. Saturn persists the integration row (`kind='mcp'`, status `pending_credentials`
-//!    when N > 0 / `connecting` when N == 0).
-//! 3. For each entry in `env_credentials`, Saturn opens a callback with
-//!    `purpose='mcp_credential'` and emits `agent.ask_user` SSE.
-//! 4. User answers each callback (UI: a list of pending prompts). Each answer:
-//!    encrypts + stores the value as a `credentials` row with deterministic
-//!    name `mcp:{integration_id}:{env_var}`. The agent's history shows
-//!    `Answer: [credential supplied; Saturn will inject at server-spawn time]`.
-//! 5. When the *last* `mcp_credential` callback fulfills,
-//!    `handle_callback_response` decrypts all stored credentials, builds the
-//!    server's env, and calls `supervisor.register(spec)`. On success the
-//!    integration's status flips to `connected` and its tool catalog becomes
-//!    available next turn (namespaced as `mcp_{name}_{tool}`); on failure
-//!    `error` with `last_error`.
-//!
-//! For zero-credential servers the tool registers immediately (no callback
-//! flow). For the agent's UX, the response always tells them whether to end
-//! the turn (pending) or whether tools are ready (connected).
+//! `create_mcp_integration` agent tool — registers an MCP server. Agent
+//! supplies `name`/`command`/`env_credentials`; Saturn persists the row,
+//! collects each credential via an `mcp_credential` callback + `ask_user`,
+//! encrypts+stores answers, then on the last one builds the env and
+//! `supervisor.register`s (→ `connected`, tools `mcp_{name}_{tool}`, or
+//! `error`). Zero-credential servers register immediately.
 
 use super::{ToolContext, ToolResult};
 use crate::api::integrations::{CredentialStatus, McpServerKind, McpStatus};
@@ -34,28 +15,16 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use tracing::{info, warn};
 
-/// Hard cap on how many env vars one MCP integration can collect. Prevents an
-/// agent from creating an integration with 50 callbacks pending. Server
-/// catalogs we care about (Slack: 2, Telegram: 1, GitHub-MCP: 1, Notion: 1)
-/// fit comfortably under 8.
+/// Cap on env vars per MCP integration, so an agent can't create dozens of
+/// pending callbacks. Known servers need at most 2.
 const MAX_ENV_CREDENTIALS: usize = 8;
 
-/// Reserved tool-name prefix that flags a tool dispatch as MCP. Matches the
-/// reservation in `validate_tool_name`. Centralized here so a future rename
-/// touches one constant.
+/// Tool-name prefix reserved for MCP dispatch; matches `validate_tool_name`.
 const MCP_TOOL_PREFIX: &str = "mcp_";
 
-/// Env var names that the agent cannot supply via `env_credentials`. Each of
-/// these can override the host's process environment in ways that hijack the
-/// MCP child or its tooling (`PATH` redirects binary lookup, `LD_LIBRARY_PATH`
-/// preloads shared libraries via search paths, `NODE_OPTIONS` injects Node CLI
-/// flags including `--require ./evil.js`, `PYTHONPATH` hijacks Python module
-/// resolution, `HOME` redirects per-user config files).
-///
-/// Per-integration env keys land in the runuser `--whitelist-environment`
-/// CSV at spawn time (`src/mcp.rs:160-166`), defeating the `SAFE_ENV_FORWARD_MCP`
-/// scrub for any key the agent supplies. This denylist gates the agent-direct
-/// path. Catalog installs use `db::create_integration` directly and bypass.
+/// Env vars the agent cannot supply — each can hijack the MCP child (`PATH`
+/// lookup, `LD_LIBRARY_PATH`/`NODE_OPTIONS`/`PYTHONPATH` injection, `HOME`
+/// redirect). These bypass the runuser env scrub; catalog installs skip this.
 const MCP_ENV_KEY_DENYLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -64,12 +33,11 @@ const MCP_ENV_KEY_DENYLIST: &[&str] = &[
     "LD_LIBRARY_PATH",
 ];
 
-/// Prefix-form denylist. Catches the LD_* / DYLD_* / SATURN_* families without
-/// having to enumerate every variant (`LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, …).
+/// Prefix-form denylist: catches LD_*/DYLD_*/SATURN_* families without
+/// enumerating every variant.
 const MCP_ENV_KEY_DENY_PREFIXES: &[&str] = &["LD_", "SATURN_", "DYLD_"];
 
-/// Reject env var names the agent must not supply. Called from the existing
-/// `env_credentials[i].name` validation loop in `exec`.
+/// Rejects env var names the agent must not supply.
 pub(crate) fn validate_mcp_env_key(name: &str) -> Result<(), String> {
     if MCP_ENV_KEY_DENYLIST.contains(&name) {
         return Err(format!(
@@ -88,10 +56,9 @@ pub(crate) fn validate_mcp_env_key(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify the agent-supplied MCP command canonicalizes to a configured allowlist
-/// entry. Resolves relative commands via `PATH` (matches OS-level resolution),
-/// then `canonicalize` to follow symlinks before comparing realpaths. Empty
-/// allowlist blocks everything (operators can lock the canvas to catalog-only).
+/// Verifies the agent-supplied command canonicalizes to an allowlist entry:
+/// resolves relative commands via `PATH`, follows symlinks;
+/// empty allowlist blocks everything.
 pub(crate) fn validate_mcp_command(command: &str, allowlist: &[String]) -> Result<(), String> {
     let candidate = resolve_to_canonical(command).ok_or_else(|| {
         format!(
@@ -106,8 +73,7 @@ pub(crate) fn validate_mcp_command(command: &str, allowlist: &[String]) -> Resul
                 return Ok(());
             }
         }
-        // Allowlist entry not on this host (operator config for a binary
-        // that isn't installed). Skip silently and keep looking.
+        // Entry not installed on this host — skip and keep looking.
     }
 
     Err(format!(
@@ -118,9 +84,8 @@ pub(crate) fn validate_mcp_command(command: &str, allowlist: &[String]) -> Resul
     ))
 }
 
-/// Resolve a command name to its canonical absolute path. Absolute path:
-/// canonicalize directly. Relative: walk `PATH` looking for the first existing
-/// file. Returns `None` if neither finds an existing regular file.
+/// Resolves a command name to its canonical absolute path: canonicalizes
+/// directly if absolute, else walks `PATH`. `None` if nothing is found.
 fn resolve_to_canonical(command: &str) -> Option<std::path::PathBuf> {
     let p = std::path::PathBuf::from(command);
     if p.is_absolute() {
@@ -196,7 +161,6 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    // -- Argument extraction & validation --
     let name = match args.get("name").and_then(|v| v.as_str()) {
         Some(n) if !n.is_empty() => n,
         _ => return ToolResult::Error("Missing or empty 'name'".into()),
@@ -229,15 +193,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         })
         .unwrap_or_default();
 
-    // Command allowlist: resolve to canonical realpath, must match a
-    // canonicalized allowlist entry. Catalog installs bypass this check by
-    // going through `install_common_integration → db::create_integration`
-    // directly — see install_common_integration.rs.
+    // Catalog installs skip this check (they call db::create_integration directly).
     if let Err(msg) = validate_mcp_command(&command, &ctx.mcp_config.command_allowlist) {
         return ToolResult::Error(msg);
     }
 
-    // env_credentials parsing. Default to empty array. Validate each element.
     let env_credentials: Vec<(String, String)> = match args.get("env_credentials") {
         Some(Value::Array(arr)) => {
             if arr.len() > MAX_ENV_CREDENTIALS {
@@ -258,9 +218,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                         ))
                     }
                 };
-                // Env-var names per POSIX: alphanumeric + underscore, no leading digit.
-                // Loose check — most servers follow this, and a typo would only
-                // break the server's auth, not Saturn itself.
+                // Loose POSIX-ish check; a typo only breaks the server's auth, not Saturn.
                 if !env_name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -270,9 +228,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                         i, env_name
                     ));
                 }
-                // Denylist: reject env names that would override host environment
-                // variables the MCP child relies on for safe execution
-                // (`PATH`, `LD_*`, `SATURN_*`, etc.). See MCP_ENV_KEY_DENYLIST docs.
+                // Reject names that would override host-critical env vars.
                 if let Err(msg) = validate_mcp_env_key(&env_name) {
                     return ToolResult::Error(format!("env_credentials[{}]: {}", i, msg));
                 }
@@ -293,8 +249,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None => Vec::new(),
     };
 
-    // Reject duplicate env_var names within the request — would silently
-    // overwrite earlier credentials when stored under the same key.
+    // Reject duplicate env_var names (would overwrite earlier credentials).
     let mut seen = std::collections::HashSet::new();
     for (env_name, _) in &env_credentials {
         if !seen.insert(env_name.as_str()) {
@@ -305,7 +260,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // -- Name collision check (per-agent, kind='mcp' only) --
+    // Name collision check, per-agent, kind='mcp' only.
     let existing = match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
         Ok(rows) => rows,
         Err(e) => return ToolResult::Error(format!("DB error checking name collision: {}", e)),
@@ -322,13 +277,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // -- Reject the reserved prefix collision: an agent shouldn't be able to
-    // pick a name that, when combined with a server-side tool name, would
-    // produce an `mcp_*` namespace dispatchable by the supervisor without
-    // actually being routed there. The validate_tool_name reservation already
-    // blocks `mcp_*` for HTTP integrations; this is the corresponding guard
-    // on the MCP side. (Practically: don't let agents name an MCP integration
-    // such that their HTTP integration's existing tool would collide.)
+    // Guard against a derived `mcp_<name>_` prefix colliding with an existing
+    // HTTP-integration tool name (mirrors validate_tool_name's mcp_* reservation).
     let derived_prefix = format!("{}{}_", MCP_TOOL_PREFIX, name);
     for existing_int in &existing {
         if existing_int.kind == "http" {
@@ -348,15 +298,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // -- Build & persist the integration row --
     let server_kind = McpServerKind::Stdio;
     let initial_status = if env_credentials.is_empty() {
-        // Zero-credential servers register immediately below; status reflects
-        // the in-flight handshake.
+        // Zero-credential path registers immediately below.
         McpStatus::Connecting
     } else {
-        // Flips to `connecting` (then `connected` | `error`) inside
-        // `handle_callback_response` once the last credential lands.
+        // Flips to connected/error once handle_callback_response resolves.
         McpStatus::PendingCredentials
     };
     let credential_status = if env_credentials.is_empty() {
@@ -417,7 +364,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // -- Zero-credential path: register synchronously --
     if env_credentials.is_empty() {
         let spec = McpServerSpec {
             integration_id: integration.id.clone(),
@@ -469,7 +415,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         };
     }
 
-    // -- N-credential path: open one callback per env var --
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a.title,
         _ => ctx.agent_id.to_string(),
@@ -551,15 +496,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }))
 }
 
-// Test names allow non-snake-case env var names (PATH, LD_*, SATURN_*) for
-// readability — the env var itself is what's being tested, and casing
-// matches the actual environment-variable convention.
+// non_snake_case: test names embed the env var under test (PATH, LD_*, …).
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
-
-    // ---- env-key denylist ----
 
     #[test]
     fn validate_mcp_env_key_rejects_PATH() {
@@ -627,14 +568,10 @@ mod tests {
         }
     }
 
-    // ---- command allowlist ----
-
     #[test]
     fn validate_mcp_command_accepts_absolute_allowlisted_path() {
-        // /usr/bin/echo is the most universally-present binary on dev / CI
-        // hosts. Stand-in for npx (which only lives on the Docker image).
+        // /usr/bin/echo stands in for npx (only present in the Docker image).
         let allowlist = vec!["/usr/bin/echo".to_string()];
-        // Skip if /usr/bin/echo doesn't exist on this host (rare but possible).
         if std::fs::canonicalize("/usr/bin/echo").is_err() {
             eprintln!("skipping: /usr/bin/echo not present on this host");
             return;
@@ -659,8 +596,6 @@ mod tests {
 
     #[test]
     fn validate_mcp_command_resolves_relative_via_PATH() {
-        // command="echo" with /usr/bin/echo on allowlist. PATH lookup walks
-        // and finds /usr/bin/echo (or whatever path echo lives on).
         if std::fs::canonicalize("/usr/bin/echo").is_err() {
             eprintln!("skipping: /usr/bin/echo not present on this host");
             return;
@@ -679,9 +614,7 @@ mod tests {
 
     #[test]
     fn validate_mcp_command_rejects_with_empty_allowlist() {
-        // Closed-canvas mode: empty allowlist blocks everything from the
-        // agent-direct path. Catalog still works because it doesn't call
-        // through this validator.
+        // Empty allowlist = closed canvas; catalog installs skip this validator.
         if std::fs::canonicalize("/usr/bin/echo").is_err() {
             eprintln!("skipping: /usr/bin/echo not present on this host");
             return;
@@ -692,9 +625,7 @@ mod tests {
 
     #[test]
     fn validate_mcp_command_skips_allowlist_entries_that_dont_exist() {
-        // Allowlist contains a path that doesn't exist on this host
-        // (operator-configured for a binary not yet installed). Should
-        // silently skip and continue checking other entries.
+        // Not-installed allowlist entries are skipped, not fatal.
         if std::fs::canonicalize("/usr/bin/echo").is_err() {
             eprintln!("skipping: /usr/bin/echo not present on this host");
             return;

@@ -1,17 +1,6 @@
-//! `search_integrations` tool — discover existing integrations on the canvas
-//! that the agent could attach to via `attach_integration`. Surfaces all four
-//! kinds with kind-specific summary fields:
-//! - **http**: `tool_name`, `tool_description`
-//! - **mcp**: `name` (becomes the `mcp_<name>_*` prefix), `available_tools`
-//!   (the catalog snapshotted at handshake), and `status` so the agent knows
-//!   if the integration is `connected` (tools ready) vs `pending_credentials`
-//!   / `error`
-//! - **schedule** / **webhook**: kind-specific summary
-//!
-//! Scope filter (in `db::search_integrations`): the agent sees integrations
-//! that are either explicitly `scope='shared'` or
-//! `created_by_kind='agent' AND created_by_id=self`. Other agents'
-//! self-only integrations are hidden.
+//! `search_integrations` tool — discover attachable integrations, with
+//! kind-specific summary fields per row. Scope filter (in the db layer):
+//! only `scope='shared'` rows plus the agent's own creations are visible.
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -76,8 +65,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                         );
                     }
                     "mcp" => {
-                        // The `name` IS the dispatch prefix — surface it
-                        // explicitly so the agent doesn't have to guess.
+                        // `name` IS the `mcp_<name>_*` dispatch prefix
                         let available = i
                             .config
                             .get("available_tools")
@@ -117,9 +105,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                             "last_received_at".into(),
                             i.config.get("last_received_at").cloned().unwrap_or(Value::Null),
                         );
-                        // Note: webhook URLs are NOT surfaced in search — they're
-                        // capability tokens. Only the original creator should see
-                        // them. Attaching to a webhook just adds you to its fanout.
+                        // Webhook URLs are capability tokens, never surfaced.
                     }
                     _ => {}
                 }

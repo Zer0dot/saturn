@@ -3,20 +3,9 @@ use dioxus::prelude::*;
 use crate::models::CurrentUserState;
 use crate::net::api::{self, AuthError};
 
-/// Full-screen login overlay. Always rendered, but hidden via the `visible`
-/// prop when a user is authenticated — uses the project's "always-render +
-/// display toggle" pattern (see CLAUDE.md) to avoid Dioxus 0.7 VDOM crashes
-/// from conditional component mount/unmount.
-///
-/// Two paths:
-/// - **Production (Google OAuth via the edge):** clicking "Sign in with Google"
-///   does a full-page navigation to `/auth/google/start` on the edge service.
-///   The edge mints the same HMAC session cookie the runtime + viz-server
-///   already verify, then redirects to `/`.
-/// - **Local dev (no edge):** a display-name form posts to Saturn `/login`,
-///   which mints the same cookie shape. Visible only when the page is served
-///   from a loopback hostname (`localhost` / `127.*`) so the field doesn't
-///   clutter the production sign-in.
+/// Full-screen login overlay; always rendered, hidden via `visible`
+/// (toggling display avoids Dioxus 0.7 VDOM crashes on unmount). Prod uses
+/// Google OAuth; local dev (loopback) uses a display-name form to `/login`.
 #[component]
 pub fn LoginScreen(visible: bool) -> Element {
     let mut current_user = use_context::<Signal<CurrentUserState>>();
@@ -88,8 +77,7 @@ pub fn LoginScreen(visible: bool) -> Element {
                 button {
                     class: "w-full flex items-center justify-center gap-2 bg-white hover:bg-gray-100 text-bg text-sm font-medium rounded px-4 py-2 transition-colors",
                     onclick: google_signin,
-                    // Inline Google "G" mark — avoids a network fetch for an
-                    // asset on the login screen.
+                    // Inline Google "G" mark — avoids a network fetch on login.
                     svg {
                         width: "18",
                         height: "18",
@@ -113,8 +101,7 @@ pub fn LoginScreen(visible: bool) -> Element {
                     }
                     "Sign in with Google"
                 }
-                // Only surface the dev-mode name form on loopback hosts. Keeps
-                // dev.sh / run.sh ergonomic without cluttering the public UI.
+                // Dev-mode name form only on loopback hosts.
                 if dev_mode {
                     div {
                         class: "flex items-center gap-2 text-[10px] uppercase tracking-wider text-gray-500",
@@ -160,9 +147,8 @@ pub fn LoginScreen(visible: bool) -> Element {
     }
 }
 
-/// `true` when the page is served from `localhost` or a loopback IP.
-/// Used to show the dev-mode display-name form. Anywhere else (production,
-/// LAN, ngrok, fly.dev) the form stays hidden — production uses Google only.
+/// True when served from `localhost` or a loopback IP; gates the dev-mode
+/// display-name form (everywhere else is Google-only).
 fn is_loopback_host() -> bool {
     let Some(window) = web_sys::window() else {
         return false;

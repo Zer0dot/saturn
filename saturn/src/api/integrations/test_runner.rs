@@ -1,6 +1,4 @@
-// =============================================================================
-// HTTP test runner — SSRF-hardened
-// =============================================================================
+// HTTP test runner — SSRF-hardened.
 
 use super::helpers::ensure_agent_exists;
 use super::{HttpIntegrationConfig, TestRequest, TestResponse};
@@ -52,9 +50,8 @@ pub(super) async fn test_integration(
     let payload = body.map(|Json(b)| b).unwrap_or_default();
     let resp = run_http_test(&cfg, payload.payload).await;
     if !resp.ok {
-        // Sanitize for broadcast — the SSE channel reaches every subscriber,
-        // so we never include verbatim upstream bodies / error strings here.
-        // The detailed `body_preview` stays in the direct caller's response.
+        // Sanitize for broadcast: SSE reaches every subscriber, so never include
+        // verbatim bodies/errors; body_preview stays in the direct response only.
         let category = resp
             .failure_category
             .clone()
@@ -68,38 +65,28 @@ pub(super) async fn test_integration(
                 reason: category,
             },
         );
-        // 502 for any failure (transport, DNS, TLS, or non-2xx upstream).
-        // The detailed envelope (status, body_preview, failure_category) is
-        // the response body so the caller can render specifics; the SSE
-        // broadcast carries only the coarse category.
+        // 502 for any failure; detailed envelope (status, body_preview, category)
+        // is the response body — SSE broadcast gets only the coarse category.
         return (StatusCode::BAD_GATEWAY, Json(resp)).into_response();
     }
     Json(resp).into_response()
 }
 
-// Forbidden-header policy lives in `crate::tools::ssrf_guard` next to the URL
-// guard — write paths (REST + agent tools) reject these headers and the test
-// runner below strips them.
+// Forbidden-header policy lives in crate::tools::ssrf_guard next to the URL
+// guard; write paths reject these headers, this runner strips them instead.
 use crate::tools::ssrf_guard::is_forbidden_header;
 
-// SSRF guard moved to `crate::tools::ssrf_guard`. It's called from this module
-// (`run_http_test`), from `create_http_integration` / `update_http_integration`
-// (agent-facing surface), and from `http_integration::exec` (runtime invocation),
-// so the helpers live in `tools/` where the other agent-callsite code lives.
+// SSRF guard shared by this module, create/update_http_integration, and
+// http_integration::exec (runtime) — lives in tools/ near other agent code.
 use crate::tools::ssrf_guard::validate_url_for_ssrf;
 
-/// Make a single HTTP request against an HTTP integration's config. Used by
-/// `POST /test`. No template placeholder substitution (callers wanting that
-/// path call the actual injected tool from an agent turn).
+/// Single HTTP request against an integration's config, for `POST /test`.
+/// No template substitution (that's the injected-tool path from a turn).
 ///
-/// SSRF mitigations:
-/// - URL must be `http` or `https`.
-/// - Host is resolved and rejected if any A/AAAA record is private /
-///   loopback / link-local / multicast / etc.
-/// - Redirects are disabled (otherwise a 302 to `http://127.0.0.1` would
-///   bypass the up-front check).
-/// - `Authorization` / `Cookie` / `Host` / `Proxy-*` headers are stripped
-///   from `cfg.headers` before the request goes out.
+/// SSRF mitigations: URL must be http/https; host resolution rejects any
+/// private/loopback/link-local/multicast record; redirects disabled (blocks
+/// a 302-to-127.0.0.1 bypass); Authorization/Cookie/Host/Proxy-* headers are
+/// stripped from cfg.headers before the request goes out.
 async fn run_http_test(
     cfg: &HttpIntegrationConfig,
     body_override: Option<serde_json::Value>,
@@ -201,11 +188,8 @@ fn classify_reqwest_error(e: &reqwest::Error) -> String {
         return "timeout".into();
     }
     if e.is_connect() {
-        // DNS errors and TCP-level failures both surface as connect errors
-        // in reqwest. We can't reliably split DNS from refused-connection
-        // without inspecting the source chain string, which would risk
-        // leaking content. "dns" is the broader of the two and matches the
-        // mapping spec.
+        // DNS and TCP failures both surface as reqwest connect errors; splitting
+        // them risks leaking content via the source chain, so "dns" covers both.
         return "dns".into();
     }
     let s = format!("{:?}", e).to_ascii_lowercase();

@@ -11,9 +11,7 @@ pub struct ListenerHandle {
 
 impl Drop for ListenerHandle {
     fn drop(&mut self) {
-        // Removal must pass the same capture flag the listener was added with,
-        // otherwise the browser treats it as a different registration and the
-        // listener leaks.
+        // Must match the capture flag from add time or the listener leaks.
         let _ = self.target.remove_event_listener_with_callback_and_bool(
             self.event_name,
             &self.js_fn,
@@ -22,9 +20,7 @@ impl Drop for ListenerHandle {
     }
 }
 
-/// Canvas-element-relative position of a client-space pointer point — the frame
-/// the placement ghost reads, so pointer writes from any gesture compose with
-/// `Camera::screen_to_world`. `None` when the canvas isn't mounted.
+/// Client-space point → canvas-relative offset; None if canvas isn't mounted.
 pub fn client_to_canvas(client_x: f64, client_y: f64) -> Option<(f64, f64)> {
     let rect = web_sys::window()
         .and_then(|w| w.document())
@@ -38,7 +34,7 @@ pub fn canvas_relative(client_x: f64, client_y: f64, rect_left: f64, rect_top: f
     (client_x - rect_left, client_y - rect_top)
 }
 
-/// Register a bubble-phase event listener, returning a handle that removes it on drop.
+/// Register a bubble-phase listener; returned handle removes it on drop.
 pub fn add_listener(
     target: &web_sys::EventTarget,
     event_name: &'static str,
@@ -47,11 +43,7 @@ pub fn add_listener(
     add_listener_with_capture(target, event_name, false, handler)
 }
 
-/// Register an event listener with an explicit capture flag. Capture-phase
-/// listeners fire before any bubble-phase listener on an ancestor (including
-/// `window`), so a capture-phase handler that calls `stop_immediate_propagation`
-/// can consume an event before other window listeners or Dioxus's delegated
-/// synthetic handlers ever see it.
+/// Capture fires before bubble/window; pre-empts Dioxus's synthetic handlers.
 pub fn add_listener_with_capture(
     target: &web_sys::EventTarget,
     event_name: &'static str,
@@ -76,9 +68,7 @@ mod tests {
 
     #[test]
     fn canvas_relative_subtracts_rect_origin() {
-        // A client point lands at the same canvas-relative coords the ghost
-        // reads — the toolbar inset (rect.top) is removed, so a placement armed
-        // right after a pan/drag paints at the cursor, not offset by the inset.
+        // rect.top corrects the toolbar inset so placement lands at cursor.
         assert_eq!(canvas_relative(120.0, 80.0, 0.0, 48.0), (120.0, 32.0));
     }
 

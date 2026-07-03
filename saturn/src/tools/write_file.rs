@@ -45,7 +45,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     let expected_hash = args.get("expected_hash").and_then(|v| v.as_str());
 
-    // Resolve to absolute path
     let path = resolve_path(path_str);
     let abs_path = path.to_string_lossy().to_string();
 
@@ -60,14 +59,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "write_file: starting"
     );
 
-    // Serialize writes to the same path to prevent TOCTOU races
+    // Serialize writes per path to prevent TOCTOU races
     let lock = file_lock(&abs_path);
     let _guard = lock.lock().await;
 
     let file_exists = path.exists();
 
     if file_exists {
-        // Existing file: require expected_hash
         let Some(expected) = expected_hash else {
             return ToolResult::Error(
                 "File already exists. Provide expected_hash from a read_file call, \
@@ -76,7 +74,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             );
         };
 
-        // Agent must have a file_reads record
         match db::get_file_read(ctx.pool, ctx.agent_id, &abs_path).await {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -90,7 +87,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }
         };
 
-        // Read current file, compute hash, compare
         let current_contents = match tokio::fs::read_to_string(&path).await {
             Ok(c) => c,
             Err(e) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
@@ -117,12 +113,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // Write content to disk
     if let Err(e) = tokio::fs::write(&path, content).await {
         return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e));
     }
 
-    // Compute new hash and upsert file_reads
     let new_hash = sha256_hex(content);
 
     if let Err(e) = db::upsert_file_read(ctx.pool, ctx.agent_id, &abs_path, &new_hash).await {

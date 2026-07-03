@@ -4,12 +4,8 @@
 use crate::db::{self, SqlitePool};
 use tracing::warn;
 
-/// Persist the post-poll watcher state via `db::update_watcher_after_poll`.
-/// Every poll outcome (fire, no-fire, error, timeout, skip, config error)
-/// funnels through here. A failed write is logged as `warn_msg` — with the
-/// integration id and error attached — and never propagated: the poll task
-/// has already produced its side effects, so the only remaining recourse is
-/// operator visibility.
+/// Persists post-poll state via `db::update_watcher_after_poll`. A failed
+/// write only logs (via `warn_msg`) — the poll's side effects already happened.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_poll_outcome(
     pool: &SqlitePool,
@@ -44,9 +40,8 @@ pub(super) async fn apply_poll_outcome(
     }
 }
 
-/// Convert a `Vec<String>` to a JSON array of strings. Used by the
-/// watcher state-update paths to serialize the `last_errors` ring
-/// buffer into the form `update_watcher_after_poll` expects.
+/// Serializes the `last_errors` ring buffer into the JSON array shape
+/// `update_watcher_after_poll` expects.
 pub(super) fn vec_to_json_array(v: &[String]) -> serde_json::Value {
     serde_json::Value::Array(
         v.iter()

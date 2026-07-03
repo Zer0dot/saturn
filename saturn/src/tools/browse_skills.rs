@@ -1,10 +1,8 @@
 //! browse_skills tool — discover skills available on the canvas.
 //!
-//! Read-only, so it stays available to ephemeral forks. Fuzzy substring match
-//! across name + description + when_to_use; empty/absent query returns all.
-//! Surfaces owner info (id + title + status) so an agent can message a skill's
-//! owner to propose changes — there's no dedicated request-change tool; the
-//! social path is a plain `send_message` to the owner (system-prompt guidance).
+//! Read-only (stays available to ephemeral forks). Substring match across
+//! name + description + when_to_use; empty query returns all. Surfaces owner
+//! info so change requests go via plain `send_message` — no dedicated tool.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, Skill};
@@ -74,9 +72,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     ToolResult::Success(json!({ "skills": out, "count": out.len() }))
 }
 
-/// Resolve a skill owner's id → {id, title, status}. `None` when the skill has
-/// no recorded owner (operator-imported) or the owner row vanished. N+1 over a
-/// browse result is acceptable at current skill counts.
+/// Resolve a skill owner's id → {id, title, status}; Null when unowned.
+/// N+1 over a browse result is acceptable at current skill counts.
 pub(super) async fn resolve_owner(ctx: &ToolContext<'_>, owner_id: Option<&str>) -> Value {
     let Some(id) = owner_id else {
         return Value::Null;

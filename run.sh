@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
-# Production-like run: release WASM build served via Caddy + viz-server.
-# Saturn must already be running at localhost:3000 with the same SATURN_SESSION__SECRET.
-#
-# Usage:
-#   export SATURN_SESSION__SECRET="your-secret-here"   # must match Saturn
-#   ./run.sh
-#
-# For remote access:
-#   ngrok http 9000
+# Production-like run: release WASM build via Caddy + viz-server.
+# Usage: export SATURN_SESSION__SECRET=<same as Saturn>; ./run.sh
+# Requires Saturn already running at localhost:3000.
 
 set -euo pipefail
 

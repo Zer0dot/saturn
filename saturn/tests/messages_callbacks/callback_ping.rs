@@ -1,8 +1,6 @@
-//! Regression tests for the callback-ping query's three-branch timing:
-//! (1) zombie short-circuit — no outbound pending → ping now,
-//! (2) delegator grace — outbound pending → wait `expected_wait_secs`,
-//! (3) subsequent throttle — `last_pinged_at + ping_interval`,
-//! plus the status/inbox gates that bound the whole thing.
+//! Callback-ping timing: zombie short-circuit (ping now), delegator grace
+//! (wait `expected_wait_secs`), throttle (`last_pinged_at + ping_interval`),
+//! plus the status/inbox gates.
 
 use saturn::db::{self, AgentStatus};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,8 +12,7 @@ fn now_ts() -> i64 {
         .as_secs() as i64
 }
 
-/// Helper: insert a pending inbound callback from `requester` → `responder`
-/// with an explicit `expected_wait_secs`.
+/// Insert a pending callback requester → responder with an explicit wait.
 async fn insert_pending_callback(
     pool: &db::SqlitePool,
     requester: &str,
@@ -41,9 +38,7 @@ async fn insert_pending_callback(
 
 #[tokio::test]
 async fn idle_agent_with_unfulfilled_inbound_callback_is_pinged_on_next_tick() {
-    // Zombie-fork case: callback has a long `expected_wait_secs` (1 hour),
-    // but the agent is idle and the inbox is empty. The first ping must
-    // fire immediately — not wait for `expected_wait_secs` to elapse.
+    // Zombie fork: idle+empty inbox pings immediately, ignoring expected_wait_secs.
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -62,14 +57,12 @@ async fn idle_agent_with_unfulfilled_inbound_callback_is_pinged_on_next_tick() {
 
 #[tokio::test]
 async fn pinged_callback_throttled_by_ping_interval() {
-    // Subsequent-ping throttle: after a recent ping, the agent must NOT
-    // be returned again until `ping_interval_secs` has elapsed.
+    // After a recent ping the agent must not return until ping_interval elapses.
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
     let cb_id = insert_pending_callback(&pool, &requester.id, &responder.id, 0).await;
 
-    // Recent ping: 5 seconds ago. With ping_interval=30, throttle blocks.
     let recent = now_ts() - 5;
     sqlx::query("UPDATE callbacks SET last_pinged_at = ? WHERE id = ?")
         .bind(recent)
@@ -85,7 +78,6 @@ async fn pinged_callback_throttled_by_ping_interval() {
         "callback pinged 5s ago with 30s interval must be throttled"
     );
 
-    // Old ping: 31 seconds ago. Throttle releases.
     let old = now_ts() - 31;
     sqlx::query("UPDATE callbacks SET last_pinged_at = ? WHERE id = ?")
         .bind(old)
@@ -130,8 +122,7 @@ async fn executing_agent_with_pending_callback_is_not_pinged() {
 
 #[tokio::test]
 async fn idle_agent_with_unprocessed_message_is_not_pinged() {
-    // Inbox gate: don't ping while the inbox still has work for the
-    // agent — they'll process it on the next dispatch.
+    // Inbox gate: don't ping while the inbox still has work for the agent.
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -149,9 +140,7 @@ async fn idle_agent_with_unprocessed_message_is_not_pinged() {
 
 #[tokio::test]
 async fn get_pending_callback_details_returns_first_ping_immediately() {
-    // Companion to list_agents_needing_callback_ping: the details query
-    // must also surface the callback on the first pass when the responder
-    // is a zombie (no outbound pending).
+    // Details query must also surface a zombie's callback on the first pass.
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -169,10 +158,7 @@ async fn get_pending_callback_details_returns_first_ping_immediately() {
 
 #[tokio::test]
 async fn delegator_with_outbound_pending_is_not_pinged_until_grace_elapses() {
-    // Legitimate-delegator path: responder has an inbound callback AND
-    // an outbound callback (they spawned a child). First-ping zombie
-    // short-circuit must NOT fire — wait `expected_wait_secs` before
-    // the first ping.
+    // Outbound-pending delegator: no zombie short-circuit, waits expected_wait_secs.
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -207,8 +193,7 @@ async fn delegator_with_outbound_pending_is_not_pinged_until_grace_elapses() {
 
 #[tokio::test]
 async fn messages_table_has_no_legacy_from_agent_column() {
-    // Lock the schema cleanup: re-adding `messages.from_agent` would
-    // resurrect the dual-write contract every code site has been freed of.
+    // Re-adding messages.from_agent would resurrect the dual-write contract.
     let pool = crate::common::test_pool().await;
     let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
         sqlx::query_as("PRAGMA table_info(messages)")
@@ -229,9 +214,7 @@ async fn messages_table_has_no_legacy_from_agent_column() {
 
 #[tokio::test]
 async fn get_pending_callback_details_respects_delegator_grace() {
-    // Mirror of the find query: details must hide the inbound callback
-    // while the responder is a legitimate delegator (outbound pending,
-    // grace not yet elapsed), and surface it once grace elapses.
+    // Details must hide the inbound during delegator grace, surface it after.
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;

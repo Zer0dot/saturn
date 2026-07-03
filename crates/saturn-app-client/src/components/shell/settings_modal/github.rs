@@ -53,10 +53,8 @@ pub fn GithubSection() -> Element {
     }
 }
 
-/// NOT_PROVISIONED: no App exists yet. Offer "Set up GitHub" with an owner
-/// chooser (personal account vs an organization). The button navigates to
-/// `/auth/github/app/new` (a server-rendered auto-submit manifest form), so it
-/// is a plain link, not a fetch.
+/// NOT_PROVISIONED: no App yet. Owner chooser + a plain link (not a fetch) to
+/// `/auth/github/app/new`, a server-rendered auto-submit manifest form.
 #[component]
 fn GithubSetupView() -> Element {
     let mut use_org = use_signal(|| false);
@@ -136,17 +134,15 @@ fn GithubSetupView() -> Element {
     }
 }
 
-/// KEY_ERROR: a stored App registration exists but its key won't decrypt (the
-/// instance credential key changed). Provisioned-but-unusable. Re-provisioning
-/// (forget the broken App, then set up a fresh one) is the fix.
+/// KEY_ERROR: a stored App registration exists but its key won't decrypt.
+/// Fix is re-provisioning: forget the broken App, set up a fresh one.
 #[component]
 fn GithubKeyErrorView() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut github_auth = use_context::<Signal<GithubAuthState>>();
     let mut working = use_signal(|| false);
 
-    // Forget the broken registration → NOT_PROVISIONED, which surfaces the
-    // Set-up view so the user can provision a fresh App.
+    // Forget the registration → NOT_PROVISIONED, surfacing the Set-up view.
     let reprovision = move |_| {
         if working() {
             return;
@@ -204,8 +200,7 @@ fn GithubKeyErrorView() -> Element {
     }
 }
 
-/// PROVISIONED: an App exists but isn't installed on any repos yet. Offer
-/// "Install on repos" (the existing install flow at `/auth/github/start`).
+/// PROVISIONED: an App exists but isn't installed on any repos yet.
 #[component]
 fn GithubProvisionedView(source: Option<String>, owner_login: Option<String>) -> Element {
     let provenance = match (source.as_deref(), owner_login.as_deref()) {
@@ -249,13 +244,11 @@ fn GithubConnectedView(
     let mut disconnecting = use_signal(|| false);
     let mut deprovisioning = use_signal(|| false);
     let mut show_help = use_signal(|| false);
-    // Only a self-provisioned (manifest) App can be forgotten from the UI; a
-    // config/env App is operator-managed.
+    // Only a self-provisioned (manifest) App can be forgotten from the UI.
     let is_manifest = source.as_deref() == Some("manifest");
 
-    // Disconnect permission: only the user who connected can disconnect.
-    // Edge case: if connected_by is absent (that Saturn user was deleted), the
-    // connection is "orphaned" — allow anyone to clean it up.
+    // Only the connecting user can disconnect; if connected_by is absent
+    // (that user was deleted) the connection is orphaned — anyone can clean it up.
     let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     let can_disconnect = match &connected_by {
         Some(cb) => current_user_id.as_ref() == Some(&cb.id),
@@ -274,7 +267,6 @@ fn GithubConnectedView(
         if !can_disconnect || disconnecting() {
             return;
         }
-        // Plain window.confirm — same pattern as other destructive actions
         let confirm_msg = match &connected_by_name {
             Some(who) => format!(
                 "Forget the installation on @{connected_account} (connected by @{who})? Agents will immediately lose GitHub access; you can reinstall without re-provisioning."
@@ -294,10 +286,7 @@ fn GithubConnectedView(
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_disconnect().await {
                 Ok(()) => {
-                    // Forgetting the install leaves the App provisioned — refetch
-                    // the authoritative state (Provisioned vs NotProvisioned)
-                    // rather than assuming. The SSE event also arrives and
-                    // refetches; this just snaps the acting user's UI sooner.
+                    // Refetch rather than assume; SSE refetches too, just snaps sooner.
                     if let Ok(state) = api::fetch_github_status().await {
                         github_auth.set(state);
                     }
@@ -312,8 +301,7 @@ fn GithubConnectedView(
         });
     };
 
-    // Forget the App entirely (manifest only): drops the stored key + install,
-    // back to NOT_PROVISIONED. More destructive than forgetting the install.
+    // Drops the stored key + install, back to NOT_PROVISIONED (manifest only).
     let deprovision = move |_| {
         if deprovisioning() {
             return;
@@ -370,7 +358,6 @@ fn GithubConnectedView(
                         class: "text-xs text-gray-500",
                         "as {bot_login}"
                     }
-                    // Inline (?) help icon explaining commit attribution
                     button {
                         class: "text-gray-500 hover:text-gray-300 text-[10px] w-4 h-4 rounded-full border border-gray-700 hover:border-gray-500 flex items-center justify-center leading-none",
                         onclick: move |_| {
@@ -411,9 +398,7 @@ fn GithubConnectedView(
         GithubRepoPool {}
         div {
             class: "flex gap-2",
-            // Edit which repos the App is installed on (add/remove on GitHub).
-            // Reuses the install flow, which routes an already-installed App to
-            // GitHub's configure page.
+            // Reuses install flow; GitHub routes an installed App to its configure page.
             a {
                 class: "flex-1 text-center text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 no-underline",
                 href: "/api/v1/auth/github/start",
@@ -428,8 +413,7 @@ fn GithubConnectedView(
                 if disconnecting() { "Forgetting…" } else { "Forget installation" }
             }
         }
-        // Nuclear option (manifest Apps only): forget the App itself, not just
-        // its installation. De-emphasized below the common actions.
+        // Nuclear option (manifest Apps only), de-emphasized below.
         if is_manifest {
             div {
                 class: "flex justify-end",
@@ -445,9 +429,8 @@ fn GithubConnectedView(
     }
 }
 
-/// Repo-pool editor: lists the App-installed repositories with checkboxes and
-/// saves the selection as the canvas pool. Selecting all (or none) restores the
-/// "all installed repos" default. Lives inside the connected view.
+/// Repo-pool editor: checkboxes over App-installed repos, saved as the canvas
+/// pool. Selecting all or none restores the "all installed repos" default.
 #[component]
 fn GithubRepoPool() -> Element {
     use std::collections::HashSet;
@@ -458,15 +441,12 @@ fn GithubRepoPool() -> Element {
     let mut checked = use_signal(HashSet::<i64>::new);
     let mut seeded = use_signal(|| false);
     let mut saving = use_signal(|| false);
-    // Latest desired selection recorded while a PUT is in flight. The running
-    // saver drains it after each request, so rapid toggles coalesce to a single
-    // tail PUT and the server always lands on the *last* selection — not
-    // whichever overlapping request happened to arrive last.
+    // Latest desired selection while a PUT is in flight; the running saver
+    // drains it after each request so rapid toggles coalesce to one tail PUT.
     let mut pending = use_signal(|| None::<Vec<i64>>);
 
-    // Seed the checked set the first time the list resolves. Reading `repos`
-    // here establishes the reactive dependency; the snapshot drops the read
-    // guard before we touch the other signals.
+    // Reading `repos` here establishes the reactive dependency; drop the read
+    // guard before touching other signals.
     use_effect(move || {
         if seeded() {
             return;
@@ -495,7 +475,7 @@ fn GithubRepoPool() -> Element {
         .and_then(|r| r.as_ref().ok())
         .map(|l| l.repositories.len())
         .unwrap_or(0);
-    // Mirror the server's normalization: all-selected or none-selected = unrestricted.
+    // Mirrors server normalization: all- or none-selected = unrestricted.
     let restricted = !checked_now.is_empty() && checked_now.len() < total;
     let is_saving = saving();
     rsx! {
@@ -536,15 +516,8 @@ fn GithubRepoPool() -> Element {
                                 input {
                                     r#type: "checkbox",
                                     checked: checked_now.contains(&r.id),
-                                    // Auto-save: toggle locally, then persist the
-                                    // full set. Saves are serialized — if one is
-                                    // already in flight, record the latest set as
-                                    // `pending` and let the running saver pick it
-                                    // up, so the server ends on the last selection
-                                    // (no out-of-order overlap). The checkbox is
-                                    // the feedback; only failures toast. Safe under
-                                    // WASM's single thread: the check-and-take steps
-                                    // never interleave across the `.await`.
+                                    // Auto-save serializes via `pending`; single-threaded
+                                    // WASM never interleaves check/take across `.await`.
                                     onchange: {
                                         let id = r.id;
                                         move |_| {

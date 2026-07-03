@@ -1,13 +1,5 @@
-//! Executes a single agent turn.
-//!
-//! Flow:
-//! 1. Load the next message from the agent's inbox
-//! 2. Load conversation history (previous turns)
-//! 3. Build a prompt with system context + history + current message
-//! 4. Call the LLM with available tools
-//! 5. If LLM returns tool calls, execute them and loop back to step 4
-//! 6. When LLM returns no tool calls, save the turn to history
-//! 7. Mark message as processed
+//! Executes a single agent turn: fetch message → build prompt → stream LLM
+//! with tool loop → persist history → mark processed.
 
 mod cleanup;
 mod message_builder;
@@ -18,12 +10,7 @@ mod utilities;
 
 pub use setup::check_provider_key_required;
 
-/// Render the system prompt as seen by a default unspecialized agent
-/// (no role, no workstream, no GitHub connection). Useful for inspecting
-/// what every fresh agent reads on every turn. `workspace_mode = true`
-/// renders the isolated-workspace variant; `false` renders legacy mode.
-/// `uploads_dir` is templated into the FILES block — pass the deployment's
-/// resolved uploads path to preview the prompt that real agents see.
+/// System prompt for a default agent; `workspace_mode` picks isolated vs legacy.
 pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> String {
     use crate::db::AgentStatus;
     use std::path::Path;
@@ -75,32 +62,25 @@ use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 use tracing::info;
 
-/// Shared dependencies for a single agent execution.
-/// Cheap to own — most fields are Arc-backed handles; the rest are small configs.
+/// Shared dependencies for one agent execution; cheap to own (mostly Arc-backed).
 pub struct ExecutorContext {
     /// SQLite connection pool (Arc internally).
     pub pool: SqlitePool,
     /// Model identifier for LLM calls.
     pub model: Arc<String>,
-    /// Resolved reasoning effort for this turn (`off`/`low`/`medium`/`high`).
-    /// Applied to the chat request; genai no-ops it for non-reasoning models.
+    /// Reasoning effort (off/low/medium/high); no-op for non-reasoning models.
     pub reasoning_effort: Arc<String>,
     /// Tool execution settings (max rounds, timeouts, etc.).
     pub tools_config: ToolsConfig,
-    /// Workspace isolation settings (needed by lifecycle::terminate to clean
-    /// up per-agent worktrees when an ephemeral child auto-terminates).
+    /// Workspace isolation settings, used to clean up per-agent worktrees on terminate.
     pub workspace_config: crate::config::WorkspaceConfig,
     /// MCP policy — command allowlist for the agent-callable `create_mcp_integration`.
     pub mcp_config: crate::config::McpConfig,
-    /// Canvas-wide resource caps. Threaded to `ToolContext` so the
-    /// `spawn_agent` tool can refuse new spawns past `max_persistent_agents`.
+    /// Canvas-wide resource caps; spawn_agent enforces `max_persistent_agents`.
     pub limits_config: crate::config::LimitsConfig,
-    /// Skill system config — threaded to `ToolContext` for the skill tools and
-    /// consulted by the executor to decide whether to inject the SKILLS section.
+    /// Skill system config; used by skill tools and to gate the SKILLS section.
     pub skills_config: crate::config::SkillsConfig,
-    /// HTTP API server config — `create_inbound_webhook` reads
-    /// `external_base_url` + `host`/`port` from here to mint URLs the
-    /// external sender can actually reach.
+    /// HTTP API server config; `create_inbound_webhook` uses it to mint reachable URLs.
     pub api_config: crate::config::ApiConfig,
     /// Context window management settings (compaction thresholds).
     pub context_config: ContextConfig,
@@ -114,77 +94,42 @@ pub struct ExecutorContext {
     pub protected_paths: Arc<ProtectedPaths>,
     /// genai client for LLM streaming.
     pub client: Client,
-    /// Resolved model tiers for spawn_agent tool. Snapshot of the live
-    /// `AppState.tiers` taken at dispatch time by the dispatcher; the
-    /// value won't shift mid-turn even if the settings API mutates the
-    /// source-of-truth. Next turn's dispatch re-snapshots.
+    /// Tier→model map for spawn_agent; snapshotted at dispatch, not mid-turn.
     pub resolved_tiers: Arc<ResolvedTiers>,
     /// Per-agent workspace directory (None = legacy shared workspace).
     pub workspace_dir: Option<std::path::PathBuf>,
     /// Shared workspace directory (None = legacy).
     pub shared_dir: Option<std::path::PathBuf>,
-    /// Credential encryption key. Threaded into `ToolContext` so tools that
-    /// touch credentials (`create_http_integration`, HTTP request-time auth
-    /// application) have access without going through `AppState`.
+    /// Credential encryption key for tools that touch credentials directly (no AppState).
     pub credential_key: Arc<crate::credentials::CredentialKey>,
-    /// MCP supervisor. Threaded into `ToolContext` so
-    /// `create_mcp_integration` can register servers and the `mcp_*`
-    /// dispatch branch can call `supervisor.call_tool`. Cheap to clone
-    /// (internally `Arc`-backed).
+    /// MCP supervisor for `create_mcp_integration` and `mcp_*` dispatch (Arc-backed).
     pub mcp: crate::mcp::McpSupervisor,
-    /// Per-agent interrupt-signaling map. Threaded through so that when a
-    /// tool call triggers an auto-terminate (e.g. ephemeral fork fulfilling
-    /// its spawn callback), the lifecycle path can signal the dying agent's
-    /// interrupt channel — closing the gap between status flip and the
-    /// executor's next pre-LLM check.
+    /// Per-agent interrupt channels; lifecycle signals dying agents on auto-terminate.
     pub interrupt_map: crate::InterruptMap,
-    /// BYOK provider keys store. Read by the pre-LLM gate to verify the
-    /// resolved adapter has a key set before dispatching to genai, so the
-    /// agent flips to `Errored` with an actionable reason instead of
-    /// getting a generic `NoAuthData` from the provider client.
+    /// BYOK keys; pre-LLM gate flips the agent to `Errored` when the key is missing.
     pub provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
-    /// `[models.X]` override map — same instance the resolver closure
-    /// captured. Threaded into the gate so a model with a custom
-    /// `api_key_env` (operator routing through a built-in adapter shape
-    /// to a different provider) is not false-halted just because the
-    /// matched BYOK slot is empty.
+    /// `[models.X]` overrides; gate skips custom-`api_key_env` models on empty slots.
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
-    /// Shared skill-scout fire tracker (activity-gated per-turn counter).
-    /// Cloned from the dispatcher; the post-turn hook ticks it and may dispatch
-    /// a scout fork. In-memory — resets on restart by design.
+    /// Per-agent skill-scout turn counter; in-memory, resets on restart.
     pub scout_tracker: crate::skills::scout::ScoutTracker,
-    /// Per-agent freeze of the Level-1 SKILLS system-prompt section. Cloned
-    /// from the dispatcher; keeps the cached prompt prefix stable when skills
-    /// are authored mid-conversation. In-memory — resets on restart.
+    /// Frozen per-agent SKILLS section so the cached prompt prefix stays stable.
     pub skills_prompt_cache: crate::skills::prompt_cache::SkillsPromptCache,
-    /// Spawn-callback ids currently awaited by a blocking (synchronous)
-    /// `use_skill` caller. Threaded to `ToolContext` so `use_skill` can park
-    /// itself and `send_message` can suppress the redundant inbox delivery;
-    /// shared with the dispatcher, which subtracts its length from the
-    /// executing count so parked callers don't consume concurrency slots.
+    /// Callback ids parked by blocking `use_skill`; `send_message` skips the inbox
+    /// delivery and the dispatcher excludes parked callers from concurrency counts.
     pub sync_parked: crate::skills::sync_wait::SyncParked,
-    /// Watcher runtime handle (shared with the dispatcher + `AppState`).
-    /// Threaded to `ToolContext` so `delete_watcher` can cancel a deleted
-    /// watcher's in-flight poll. Cheap to clone (Arc-backed internals).
+    /// Watcher runtime handle; `delete_watcher` can cancel an in-flight poll.
     pub watcher_runtime: crate::watcher::WatcherRuntime,
-    /// GitHub App config (app id, slug, private key, base URLs). Read each turn
-    /// to mint an installation token for the bash tool's GitHub env.
+    /// GitHub App config; read each turn to mint an installation token for bash's env.
     pub github_config: crate::config::GithubConfig,
-    /// Process-lifetime cache for the canvas installation token, shared with
-    /// every other agent turn so concurrent agents reuse one minted token.
+    /// Process-lifetime cache for the canvas installation token, shared across turns.
     pub github_token_cache: crate::github_app::GithubTokenCache,
 }
 
 impl ExecutorContext {
-    /// Resolve GitHub App auth for this turn: read the installation row and mint
-    /// (or reuse a cached) installation access token, plus the bot commit
-    /// identity. Returns `None` when no App is configured/connected, or when
-    /// minting fails — a transient GitHub problem degrades the turn to "no
-    /// GitHub" rather than failing the whole turn.
+    /// Mint (or reuse cached) a GitHub installation token + bot identity;
+    /// `None` (unconfigured or mint failure) degrades to "no GitHub".
     async fn resolve_github_auth(&self, agent_id: &str) -> Option<crate::github_app::GithubAuth> {
-        // Resolve the App identity + signing key (DB registration or config/env).
-        // No App provisioned → feature off; an unreadable stored key degrades the
-        // turn to "no GitHub" rather than minting as the wrong App.
+        // No App = feature off; unreadable stored key degrades rather than mis-mints.
         let creds = match crate::github_app::resolve_app_credentials(
             &self.pool,
             &self.github_config,
@@ -204,10 +149,7 @@ impl ExecutorContext {
             .ok()
             .flatten()?;
 
-        // Effective scope = canvas pool ∪ this agent's extras. An empty canvas
-        // pool means "full installation", so extras are already subsumed and
-        // the token stays unscoped. Read every turn so pool/extra edits take
-        // effect next turn.
+        // Scope = canvas pool ∪ agent extras; empty pool = full installation, unscoped.
         let pool = db::get_repo_pool(&self.pool).await.unwrap_or_default();
         let (repo_ids, effective_repos) = if pool.is_empty() {
             (Vec::new(), None)
@@ -237,8 +179,7 @@ impl ExecutorContext {
                 return None;
             }
         };
-        // GitHub App bot commits use a `{id}+{login}@users.noreply.github.com`
-        // address; fall back to a slug-only noreply if the bot id is unknown.
+        // Bot commit email: `{id}+{login}@users.noreply...`, slug-only if id unknown.
         let bot_email = match inst.bot_user_id {
             Some(id) => format!("{}+{}@users.noreply.github.com", id, inst.bot_login),
             None => format!("{}@users.noreply.github.com", inst.bot_login),
@@ -265,11 +206,7 @@ pub enum ExecutorError {
     Tool(String),
     #[error("Compaction error: {0}")]
     Compaction(#[from] context::CompactionError),
-    /// Pre-LLM gate fired: the resolved model's adapter has no captured
-    /// BYOK key in `ProviderKeys`. Dispatcher catches this alongside `Llm`
-    /// and routes through `halt_agent_on_llm_error` so the agent flips to
-    /// `Errored` with the displayed message — UI can offer a deep link to
-    /// `/settings/provider-keys`.
+    /// Pre-LLM gate: no BYOK key; dispatcher flips the agent to `Errored`.
     #[error("No provider key set for '{adapter}' — set one in /settings/provider-keys")]
     MissingProviderKey { adapter: String },
 }
@@ -286,15 +223,7 @@ impl ExecutorContext {
             agent.title, agent.id, self.model
         );
 
-        // Pre-LLM BYOK gate: resolve adapter for the agent's model, look up
-        // the captured key in `ProviderKeys`. If the slot is empty, fail
-        // fast with a clear message — the dispatcher routes it through
-        // `halt_agent_on_llm_error` so the agent transitions to `Errored`
-        // with the same UX as a real provider auth failure. Catches the
-        // missing-key case before genai's `NoAuthData` round-trip and
-        // before the inbox message is locked, so re-dispatch after the
-        // operator sets a key (and clears `Errored` via /retry) just
-        // works.
+        // BYOK gate before the message locks so key-set + /retry re-dispatches cleanly.
         if let Some(err) = self.check_provider_key_or_error(&agent) {
             return Err(err);
         }
@@ -307,9 +236,7 @@ impl ExecutorContext {
             .pre_turn_compaction(&agent.id, history, token_count)
             .await?;
 
-        // Resolve GitHub App auth, if connected — minting (or reusing a cached)
-        // installation token. Re-resolved every turn so connect/disconnect takes
-        // effect on the next message without restarting the agent.
+        // Re-resolved every turn so connect/disconnect takes effect immediately.
         let github = self.resolve_github_auth(&agent.id).await;
 
         let mut messages = self

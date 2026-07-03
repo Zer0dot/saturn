@@ -12,9 +12,8 @@ use http_body_util::BodyExt;
 use saturn::config::Config;
 use tower::ServiceExt;
 
-/// A config whose DB path lives in `dir` — `export_bundle` creates its scratch
-/// directory beside this path, so it must be writable. (The test pool itself is
-/// in-memory; only the path is used for scratch placement.)
+/// DB path lives in `dir`; `export_bundle` stages its scratch dir beside it,
+/// so `dir` must be writable (the test pool itself stays in-memory).
 fn cfg_with_db_path(dir: &std::path::Path) -> Config {
     let mut cfg = Config::default();
     cfg.database.path = dir.join("saturn.db").to_string_lossy().into_owned();

@@ -1,16 +1,12 @@
 //! Shared auth + event-target helpers for integration-mutating tools.
 //!
-//! Kind-agnostic — used by schedule, watcher, and HTTP-integration CRUD.
-//! Takes primitives (not `ToolContext`) so the auth rule can be unit-tested
-//! without building the full executor context.
+//! Takes primitives, not `ToolContext`, so auth logic stays unit-testable.
 
 use super::ToolResult;
 use crate::db;
 use serde_json::Value;
 
-/// Extract and validate the `integration_id` string argument shared by the
-/// integration-mutating tools. Returns the ready-to-return `ToolResult` error
-/// when the argument is missing or empty so callers stay a two-arm match.
+/// Parses `integration_id`, erroring via `ToolResult` if missing/empty.
 pub fn parse_integration_id_arg(args: &Value) -> Result<&str, ToolResult> {
     match args.get("integration_id").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => Ok(s),
@@ -20,9 +16,7 @@ pub fn parse_integration_id_arg(args: &Value) -> Result<&str, ToolResult> {
     }
 }
 
-/// Verify a looked-up integration has the kind the tool expects — all kinds
-/// share one id namespace, so a schedule tool handed an http id would
-/// otherwise mutate the wrong row.
+/// Checks integration kind matches expected (kinds share one id namespace).
 pub fn require_kind(integration: &db::Integration, expected: &str) -> Result<(), ToolResult> {
     if integration.kind != expected {
         return Err(ToolResult::Error(format!(
@@ -33,12 +27,8 @@ pub fn require_kind(integration: &db::Integration, expected: &str) -> Result<(),
     Ok(())
 }
 
-/// Best-effort purge of unprocessed `[trigger:<kind>:<id>]` messages in any
-/// agent's inbox after a trigger integration is deleted. Without this, a
-/// deleted trigger's already-queued fires keep landing on the agent's next
-/// dispatch — contradicting the explicit delete. Already-processed history
-/// rows stay (audit trail). Failures log + continue: the integration row
-/// removal already committed and is the source of truth.
+/// Best-effort purge of unprocessed `[trigger:<kind>:<id>]` inbox messages
+/// after deletion; queued fires must not land post-delete. Failures just log.
 pub async fn purge_pending_trigger_messages(
     pool: &sqlx::SqlitePool,
     trigger_kind: &str,
@@ -61,9 +51,7 @@ pub async fn purge_pending_trigger_messages(
     }
 }
 
-/// Authorize an integration mutation: caller must be the creator OR currently
-/// attached. Returns the error message string when denied so callers wrap it
-/// into the appropriate `ToolResult::Error` variant.
+/// Authorizes a mutation: caller must be the creator or currently attached.
 pub async fn require_integration_owner_or_attached(
     pool: &sqlx::SqlitePool,
     caller_agent_id: &str,
@@ -89,16 +77,9 @@ pub async fn require_integration_owner_or_attached(
     }
 }
 
-/// Reap every credential a now-deleted integration referenced that no longer
-/// has any *other* referencer. Takes `(pool, &Integration)` (no `ToolContext`)
-/// so it stays unit-testable. Call it AFTER the integration row is removed:
-/// [`db::credential_is_referenced`] excludes this integration's id, so a
-/// just-orphaned credential is deleted while one still held by a sibling
-/// (http `credential_lookup_name`, another watcher's ref, or the owning MCP
-/// integration) is kept. Without this, deleting a watcher/http left its
-/// `watcher:<id>:…` credential stranded forever — the confirmed orphan leak.
-/// Best-effort: a lookup miss just skips that id (a kept credential is benign,
-/// never corruption). Returns the count actually deleted.
+/// Deletes credentials orphaned by a just-deleted integration. Call AFTER
+/// the row is removed so [`db::credential_is_referenced`] excludes it and
+/// shared credentials survive; a lookup miss just skips that id.
 pub async fn reap_unreferenced_credentials_for_integration(
     pool: &sqlx::SqlitePool,
     integration: &db::Integration,
@@ -107,7 +88,7 @@ pub async fn reap_unreferenced_credentials_for_integration(
     if let Some(id) = integration.credential_id.clone() {
         ids.push(id);
     }
-    // http single-credential link, resolved name → id.
+    // http single-credential link: resolve name → id.
     if let Some(name) = integration
         .config
         .get("credential_lookup_name")
@@ -156,9 +137,8 @@ pub async fn reap_unreferenced_credentials_for_integration(
     reaped
 }
 
-/// Pick a representative `agent_id` for the IntegrationUpdated/Deleted event.
-/// Prefer the caller (most relevant subscriber); fall back to the first
-/// attached agent so the visualizer can still locate which card to refresh.
+/// Representative `agent_id` for the Updated/Deleted event: prefers the
+/// caller, else the first attached agent.
 pub async fn integration_target_for_event(
     pool: &sqlx::SqlitePool,
     caller_agent_id: &str,

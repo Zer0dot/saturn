@@ -43,9 +43,7 @@ pub enum StorageError {
 /// symlinks or `..` components. Used by every read/write entry point.
 fn resolve_under_root(root: &Path, candidate: &Path) -> Result<PathBuf, StorageError> {
     let joined = root.join(candidate);
-    // canonicalize() requires the path exists; for write-paths we resolve
-    // the parent and re-attach the filename. Read-paths must already exist
-    // so canonicalize() works directly.
+    // canonicalize() needs an existing path; writes resolve the parent, re-attach the name.
     let resolved = if joined.exists() {
         joined.canonicalize()?
     } else if let Some(parent) = joined.parent() {
@@ -70,9 +68,8 @@ fn resolve_under_root(root: &Path, candidate: &Path) -> Result<PathBuf, StorageE
     Ok(resolved)
 }
 
-/// Compose a SKILL.md from frontmatter + body. Round-trip helper used by
-/// `POST /skills` and `PUT /skills/{name}` so the on-disk format matches
-/// what the parser expects.
+/// Compose a SKILL.md from frontmatter + body; round-trip helper used by
+/// `POST/PUT /skills` so the on-disk format matches what the parser expects.
 pub fn render_skill_md(fm: &Frontmatter, body: &str) -> Result<String, StorageError> {
     let fm_yaml = serde_norway::to_string(fm)?;
     let mut out = String::with_capacity(fm_yaml.len() + body.len() + 16);
@@ -154,10 +151,9 @@ pub fn read_sidecar(root: &Path, name: &str) -> Result<Option<SaturnSidecar>, St
     Ok(Some(sidecar))
 }
 
-/// Add or overwrite a supporting file inside an existing skill's directory.
-/// `relative_path` is validated upstream (`validate::validate_file_path` +
-/// `validate_file_extension`); this function additionally enforces the path
-/// resolves under the skill's root after canonicalization.
+/// Add or overwrite a supporting file in a skill's directory. `relative_path`
+/// is validated upstream; this fn additionally enforces resolution under
+/// the skill's root after canonicalization.
 pub fn write_supporting_file(
     root: &Path,
     name: &str,
@@ -173,9 +169,7 @@ pub fn write_supporting_file(
     let target_rel = PathBuf::from(name).join(relative_path);
     let target_abs = root.join(&target_rel);
 
-    // Create intermediate dirs BEFORE resolving so the canonicalize path
-    // safety check has a real parent to anchor on. Defensive guard against
-    // `..` / absolute paths still applies upstream + via `resolve_under_root`.
+    // Dirs created before resolving (needs a real parent); guards below still apply.
     if let Some(parent) = target_abs.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -213,9 +207,7 @@ pub fn delete_supporting_file(
     let target_rel = PathBuf::from(name).join(relative_path);
     let resolved = resolve_under_root(root, &target_rel)?;
     if resolved == skill_md_path(root, name) {
-        // SKILL.md is structural — `PUT /skills/{name}` is the right surface
-        // for body edits, not the per-file API. Refuse here so callers can't
-        // accidentally nuke a skill via a file-DELETE.
+        // SKILL.md is structural; body edits go through PUT /skills/{name}, not here.
         return Err(StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "SKILL.md cannot be deleted via the per-file endpoint",
@@ -225,9 +217,8 @@ pub fn delete_supporting_file(
     Ok(())
 }
 
-/// List relative paths of supporting files in a skill's directory (excluding
-/// SKILL.md and the sidecar). Used by `GET /skills/{name}` to enumerate
-/// what `GET /skills/{name}/files/{path}` can fetch.
+/// List relative paths of supporting files (excludes SKILL.md + sidecar).
+/// Used by `GET /skills/{name}` to enumerate what `.../files/{path}` can fetch.
 pub fn list_supporting_files(root: &Path, name: &str) -> Result<Vec<(String, u64)>, StorageError> {
     let dir = skill_dir(root, name);
     if !dir.exists() {
@@ -240,9 +231,8 @@ pub fn list_supporting_files(root: &Path, name: &str) -> Result<Vec<(String, u64
     Ok(out)
 }
 
-/// Recursive walk shared by [`walk_files`] and [`walk_total`]: visits every
-/// regular file under `current` (descending into subdirectories), invoking
-/// `visit` with the file's path and metadata.
+/// Recursive walk shared by [`walk_files`]/[`walk_total`]: visits every
+/// regular file under `current`, invoking `visit` with path + metadata.
 fn walk_dir<F: FnMut(&Path, &fs::Metadata)>(
     current: &Path,
     visit: &mut F,
@@ -276,8 +266,7 @@ fn walk_files(
     })
 }
 
-/// Sum file sizes in a skill's directory; used to enforce
-/// `max_skill_size_bytes` after write operations.
+/// Sum file sizes in a skill's directory; enforces `max_skill_size_bytes` post-write.
 pub fn skill_total_size(root: &Path, name: &str) -> Result<u64, StorageError> {
     let dir = skill_dir(root, name);
     if !dir.exists() {
@@ -294,8 +283,7 @@ fn walk_total(current: &Path, total: &mut u64) -> Result<(), StorageError> {
     })
 }
 
-/// Soft-delete a skill — move its directory under `_archived/` with a
-/// timestamp-suffixed name so re-creates don't collide.
+/// Soft-delete: moves the dir to `_archived/`, timestamp-suffixed to avoid collisions.
 pub fn soft_delete_skill(root: &Path, name: &str) -> Result<PathBuf, StorageError> {
     let dir = skill_dir(root, name);
     if !dir.exists() {
@@ -317,15 +305,9 @@ pub fn soft_delete_skill(root: &Path, name: &str) -> Result<PathBuf, StorageErro
     Ok(dest)
 }
 
-/// Unpack a `.tar.gz` archive into the skills root, treating the top-level
-/// directory inside the archive as the skill name. Returns the skill name.
-///
-/// Validates STRUCTURE only — top level is exactly one directory; SKILL.md is
-/// present at its root; no path-traversal; only regular files / directories
-/// (symlinks, hardlinks, devices rejected); total decompressed size ≤
-/// `max_total_bytes` (a streaming budget so a gzip bomb can't OOM before the
-/// post-write size cap runs). The caller MUST still run the name / frontmatter
-/// / extension gauntlet (`validate_*`) — this function does not.
+/// Unpacks a `.tar.gz` into the skills root; top-level dir becomes the name.
+/// Validates structure only (one top dir, SKILL.md present, no traversal/
+/// symlinks/devices, size capped at `max_total_bytes`); caller still runs `validate_*`.
 pub fn unpack_tar_gz(
     root: &Path,
     archive_bytes: &[u8],
@@ -359,9 +341,7 @@ pub fn unpack_tar_gz(
                 path.display()
             )));
         }
-        // Only regular files and directories belong in a skill package. Reject
-        // symlinks / hardlinks / devices outright — silently skipping them
-        // (the old behavior) left a write-through-link traversal vector open.
+        // Only files/dirs allowed; symlinks/hardlinks/devices rejected (traversal risk).
         let entry_type = entry.header().entry_type();
         if !entry_type.is_file() && !entry_type.is_dir() {
             return Err(StorageError::ArchiveParse(format!(
@@ -377,9 +357,7 @@ pub fn unpack_tar_gz(
         };
         top_dirs.insert(first);
         if entry_type.is_file() {
-            // Streaming size budget: read at most the remaining budget + 1 so a
-            // single declared-huge entry (gzip bomb) can't allocate unbounded
-            // before we notice. Overshoot of 1 byte → over cap → reject.
+            // Reads at most remaining+1 bytes; bounds one entry's size (gzip-bomb guard).
             let remaining = max_total_bytes.saturating_sub(total_bytes);
             let mut buf = Vec::new();
             entry
@@ -405,7 +383,6 @@ pub fn unpack_tar_gz(
     }
     let skill_name = top_dirs.into_iter().next().unwrap();
 
-    // Verify SKILL.md exists.
     let has_skill_md = files
         .iter()
         .any(|(p, _)| p == &PathBuf::from(&skill_name).join("SKILL.md"));
@@ -415,7 +392,6 @@ pub fn unpack_tar_gz(
         ));
     }
 
-    // Materialize into the skills root.
     let target = root.join(&skill_name);
     if target.exists() {
         return Err(StorageError::AlreadyExists {
@@ -533,8 +509,7 @@ mod tests {
         ensure_root(tmp.path()).unwrap();
         let fm = fm_with("foo", "d");
         write_skill(tmp.path(), "foo", &fm, "", &SaturnSidecar::default(), false).unwrap();
-        // Even if upstream validation missed it, canonicalization at the
-        // storage layer must refuse.
+        // Even if upstream validation misses it, canonicalization here must still refuse.
         let err = read_supporting_file(tmp.path(), "foo", "../../etc/passwd");
         assert!(matches!(
             err,
@@ -597,8 +572,7 @@ mod tests {
 
     #[test]
     fn unpack_enforces_decompressed_size_budget() {
-        // A skill whose decompressed content exceeds the budget is rejected
-        // mid-stream, before it can be fully materialized (gzip-bomb guard).
+        // Content exceeding the budget is rejected mid-stream, before full materialization.
         let tmp = TempDir::new().unwrap();
         ensure_root(tmp.path()).unwrap();
         let fm = fm_with("big", "d");
@@ -637,7 +611,6 @@ mod tests {
             h.set_cksum();
             tb.append_data(&mut h, "eviltar/SKILL.md", &content[..])
                 .unwrap();
-            // A symlink entry.
             let mut sl = tar::Header::new_gnu();
             sl.set_entry_type(tar::EntryType::Symlink);
             sl.set_size(0);
@@ -657,7 +630,6 @@ mod tests {
 
     #[test]
     fn unpack_rejects_no_top_level_dir() {
-        // Archive with files at root (no top-level dir).
         let tmp = TempDir::new().unwrap();
         ensure_root(tmp.path()).unwrap();
         let mut buf = Vec::new();

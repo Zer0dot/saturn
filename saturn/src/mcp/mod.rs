@@ -1,24 +1,9 @@
 //! MCP (Model Context Protocol) client supervisor.
 //!
-//! Runtime model: **per-canvas, long-lived child process** per registered
-//! MCP integration. Saturn spawns one `tokio::process::Command` per integration
-//! at startup (or when an integration is created via the REST surface), keeps
-//! the handshake / I/O loop alive across agent turns, and exposes `list_tools`
-//! / `call_tool` to the rest of the codebase via the supervisor.
-//!
-//! Why per-canvas (not per-agent or per-call):
-//! - **per-agent**: process count grows with `agent_count × integration_count`.
-//!   Burns RAM and process slots for no isolation gain (same canvas =
-//!   same trust boundary).
-//! - **per-call**: handshake cost (50–300ms over stdio) on every tool call
-//!   kills latency.
-//! - **per-canvas long-lived**: process count grows with integration count.
-//!   Handshake cost paid once at startup. Crash recovery is per-integration.
-//!
-//! Deliberately out of scope for this module:
-//! - HTTP and SSE transports — useful for hosted-MCP gateways but not
-//!   implemented yet; only stdio child processes are supported today.
-//! - OAuth (deferred; Slack/Telegram bots use static bot tokens).
+//! One long-lived child process per MCP integration, shared canvas-wide —
+//! not per-agent (no isolation gain, shared trust boundary) or per-call
+//! (handshake cost kills latency). Crash recovery is per-integration.
+//! Stdio transport only — no HTTP/SSE gateways, no OAuth (static bot tokens).
 
 mod dispatch;
 mod spawn;
@@ -40,11 +25,9 @@ use tracing::{info, warn};
 use crate::db;
 use spawn::McpHandle;
 
-/// Status of an individual MCP integration's child-process connection.
-/// Stored as `config.status` on the integration row (mirrors
-/// `McpStatus` in `src/api/integrations.rs::McpStatus`). Kept as a plain
-/// `&'static str` here so the supervisor doesn't grow a transitive dep on
-/// the api module's enum.
+/// Status of an MCP integration's child-process connection, stored as
+/// `config.status` (mirrors `McpStatus` in `api::integrations`). Kept as
+/// plain `&'static str` here to avoid a transitive dep on the api module's enum.
 pub mod status {
     pub const CONNECTING: &str = "connecting";
     pub const CONNECTED: &str = "connected";
@@ -53,9 +36,8 @@ pub mod status {
     pub const PENDING_CREDENTIALS: &str = "pending_credentials";
 }
 
-/// How long to wait for the MCP server to complete its handshake before
-/// giving up. The MCP spec doesn't bound this; some servers do non-trivial
-/// startup work (auth, schema validation). 10s is generous for v1.
+/// Handshake timeout before giving up; the MCP spec doesn't bound this and
+/// some servers do non-trivial startup work. 10s is generous for v1.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -70,20 +52,16 @@ pub enum McpError {
     SpawnFailed(#[from] std::io::Error),
     #[error("MCP service error: {0}")]
     Service(#[from] ServiceError),
-    /// Failed to list stored credentials for the integration. Distinct from
-    /// `CredentialDecrypt` so replay can log "skipping integration; will
-    /// retry next startup" and register can map to a 500 with a different
-    /// error code.
+    /// Failed to list stored credentials; kept distinct from `CredentialDecrypt`
+    /// so replay can log-and-skip and register can map to a different 500 code.
     #[error("failed to list credentials for integration {integration_id}: {source}")]
     CredentialList {
         integration_id: String,
         #[source]
         source: sqlx::Error,
     },
-    /// Decrypt failed on a specific stored credential. Carries the env-var
-    /// name so callers can surface which credential is bad — the replay
-    /// path logs `env_var = ...` separately, and the register path
-    /// includes the error in the 500 body.
+    /// Decrypt failed for one credential; carries the env-var name so replay
+    /// can log it and register can include it in the 500 body.
     #[error("decrypt failed for credential '{env_var}': {source}")]
     CredentialDecrypt {
         env_var: String,
@@ -92,9 +70,8 @@ pub enum McpError {
     },
 }
 
-/// Public supervisor handle. Cloneable (internally `Arc`-backed). Hand to
-/// `AppState` so HTTP handlers + the `create_mcp_integration` tool can share
-/// one instance.
+/// Public supervisor handle, cloneable (`Arc`-backed internally). Shared via
+/// `AppState` so HTTP handlers and the `create_mcp_integration` tool see one instance.
 #[derive(Clone)]
 pub struct McpSupervisor {
     inner: Arc<McpSupervisorInner>,
@@ -103,10 +80,8 @@ pub struct McpSupervisor {
 struct McpSupervisorInner {
     handles: RwLock<HashMap<String, McpHandle>>,
     pool: SqlitePool,
-    /// Process-sandboxing parameters applied to every spawned MCP child.
-    /// Stored on the supervisor (not threaded per-register call) so
-    /// `replay_existing_integrations` and the credential-completion
-    /// register path both get the same hardening automatically.
+    /// Process-sandboxing params for every spawned MCP child; stored here (not
+    /// per-call) so replay and the credential-completion path share hardening.
     spawn_config: McpSpawnConfig,
 }
 
@@ -121,10 +96,8 @@ impl McpSupervisor {
         }
     }
 
-    /// Register and start a new MCP integration. Mirrors `connecting` →
-    /// `connected` (or `error` with `last_error`) into the DB row's config.
-    /// Returns the snapshotted tool catalog on success so callers can persist
-    /// `available_tools` synchronously.
+    /// Register and start a new MCP integration, mirroring connecting →
+    /// connected/error into the DB row; returns the tool catalog to persist synchronously.
     pub async fn register(&self, spec: McpServerSpec) -> Result<Vec<McpTool>, McpError> {
         let int_id = spec.integration_id.clone();
         let spawn_config = self.inner.spawn_config.clone();
@@ -132,10 +105,9 @@ impl McpSupervisor {
             .await
     }
 
-    /// Test-only: register with a pre-built transport (e.g. a duplex pipe
-    /// connected to an in-process fake server). Same status-mirroring path
-    /// as [`Self::register`]. Marked `pub` (not `#[cfg(test)]`) so tests in
-    /// `tests/` can reach it; not intended for production callers.
+    /// Test-only: register with a pre-built transport (e.g. an in-process
+    /// fake server pipe); same status-mirroring path as [`Self::register`].
+    /// `pub` (not `#[cfg(test)]`) so external `tests/` can reach it; not for prod use.
     #[doc(hidden)]
     pub async fn register_with_transport<T, E, A>(
         &self,
@@ -157,9 +129,8 @@ impl McpSupervisor {
         int_id: &str,
         fut: impl std::future::Future<Output = Result<McpHandle, McpError>>,
     ) -> Result<Vec<McpTool>, McpError> {
-        // Mark `connecting` immediately so SSE consumers see the spinner.
-        // Best-effort; if the row doesn't exist (test fixture without a DB
-        // row) the UPDATE is a no-op and we proceed to handshake.
+        // Mark `connecting` immediately for the SSE spinner; best-effort — a
+        // missing row (test fixture) makes the UPDATE a no-op and we proceed.
         let _ = db::set_mcp_status(&self.inner.pool, int_id, status::CONNECTING, None).await;
 
         match fut.await {
@@ -185,9 +156,8 @@ impl McpSupervisor {
         }
     }
 
-    /// Stop and unregister an integration. Drop semantics: the underlying
-    /// `RunningService`'s `DropGuard` cancels the I/O loop, which closes
-    /// the transport and kills the child process. Idempotent.
+    /// Stop and unregister an integration; idempotent. Dropping the handle's
+    /// `RunningService` cancels the I/O loop, closing the transport and killing the child.
     pub async fn deregister(&self, integration_id: &str) {
         let removed = self.inner.handles.write().await.remove(integration_id);
         if removed.is_some() {
@@ -204,13 +174,9 @@ impl McpSupervisor {
     }
 }
 
-/// Pull every stored credential for an MCP integration, decrypt each, and
-/// assemble the env var map for the supervisor's spawn. Two callers share
-/// this: `replay_existing_integrations` on Saturn startup and
-/// `register_mcp_after_last_credential` in the credential-collection
-/// callback handler. Decrypt failure on any single credential is fatal —
-/// the env-var name is returned via `McpError::CredentialDecrypt` so the
-/// caller can decide whether to log+skip (replay) or 500 (register).
+/// Pull, decrypt, and assemble the env var map for an MCP integration's
+/// spawn; shared by startup replay and the credential-completion callback.
+/// Any decrypt failure is fatal (`CredentialDecrypt`) — caller decides log+skip vs 500.
 pub async fn build_mcp_env_from_credentials(
     pool: &SqlitePool,
     credential_key: &crate::credentials::CredentialKey,
@@ -239,20 +205,9 @@ pub async fn build_mcp_env_from_credentials(
     Ok(env)
 }
 
-/// Replay all `kind='mcp'` integrations against the supervisor at startup.
-/// Skips rows whose `config.status == 'pending_credentials'` — those are
-/// waiting on user input and will register when the last credential answer
-/// fulfills its callback.
-///
-/// Per integration:
-/// 1. Pull all stored credentials (decrypt via `CredentialKey`).
-/// 2. Read `command` + `args` from `config`.
-/// 3. Build the env map and call `supervisor.register(spec)`.
-/// 4. Errors are logged + the row's status flips to `error` (handled inside
-///    `supervisor.register`); replay continues with the next integration.
-///
-/// Spawned as a detached tokio task by `main.rs` so Saturn startup doesn't block
-/// on slow MCP servers (some do non-trivial init).
+/// Replay `kind='mcp'` integrations at startup: decrypt, rebuild env,
+/// register each. Skips `pending_credentials` rows (registered later via
+/// the credential-answer callback). Runs detached so startup doesn't block.
 pub async fn replay_existing_integrations(
     pool: SqlitePool,
     supervisor: McpSupervisor,
@@ -299,11 +254,8 @@ pub async fn replay_existing_integrations(
             })
             .unwrap_or_default();
 
-        // Decrypt every stored credential. If any decrypt fails, we abort
-        // this integration's replay rather than spawn the server with a
-        // partial env (would surface as opaque server-side auth errors).
-        // Helper builds the env map; we map its variants back to the
-        // log-and-skip message shape this path has always emitted.
+        // Abort this integration's replay on any decrypt failure rather than
+        // spawn with a partial env (would surface as opaque server-side auth errors).
         let env = match build_mcp_env_from_credentials(&pool, &credential_key, &int_id).await {
             Ok(e) => e,
             Err(McpError::CredentialList { source, .. }) => {
@@ -324,9 +276,8 @@ pub async fn replay_existing_integrations(
                 continue;
             }
             Err(e) => {
-                // The helper currently only returns CredentialList /
-                // CredentialDecrypt; future variants land here so a new
-                // failure mode doesn't get silently swallowed.
+                // Catch-all: future McpError variants land here so a new
+                // failure mode isn't silently swallowed.
                 warn!(
                     integration_id = %int_id,
                     error = %e,
@@ -342,8 +293,7 @@ pub async fn replay_existing_integrations(
             args,
             env,
         };
-        // `register` mirrors connecting → connected | error into the row,
-        // so we don't need to do that bookkeeping here.
+        // `register` already mirrors connecting → connected|error into the row.
         match supervisor.register(spec).await {
             Ok(tools) => {
                 info!(
@@ -368,11 +318,9 @@ mod tests {
     use super::status;
     use crate::api::integrations::McpStatus;
 
-    /// The `status::*` constants are written into the integration's JSON
-    /// config (via `db::set_mcp_status`); the same column is read back and
-    /// deserialized into `McpStatus` on the API surface. Assert the strings
-    /// agree so a typo in either place fails the test, not a downstream
-    /// deserialize at runtime.
+    /// `status::*` constants are written into `config.status` and later
+    /// deserialized into `McpStatus` on the API surface; assert they agree so a
+    /// typo fails here, not at runtime deserialize.
     #[test]
     fn status_constants_match_mcp_status_enum_serialization() {
         let cases = [
@@ -393,11 +341,9 @@ mod tests {
         }
     }
 
-    /// The wire form for `pending_credentials` is load-bearing: it appears
-    /// verbatim in JSON config blobs persisted by the agent-direct +
-    /// catalog install paths and is matched as a raw string in
-    /// `replay_existing_integrations`. Round-trip through serde to lock the
-    /// shape so a future `rename_all` change or rename can't drift it.
+    /// `pending_credentials`'s wire form is load-bearing — persisted verbatim
+    /// in config JSON and matched as a raw string in `replay_existing_integrations`.
+    /// Round-trips through serde to lock the shape against a future rename.
     #[test]
     fn mcp_status_pending_credentials_round_trip_wire_shape() {
         let serialized = serde_json::to_value(McpStatus::PendingCredentials).unwrap();

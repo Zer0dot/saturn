@@ -1,9 +1,5 @@
-//! read_skill tool — inspect a skill's full procedure before invoking.
-//!
-//! Read-only, available to ephemeral forks. Returns the rendered SKILL.md
-//! body, parsed frontmatter, supporting-file list, and owner info. Lets an
-//! agent decide whether a skill fits before paying to fork-and-run it, or
-//! learn the procedure to execute inline via `use_skill(ephemeral=false)`.
+//! read_skill tool — inspect a skill's full procedure (SKILL.md body,
+//! frontmatter, files, owner) before invoking. Read-only; ephemeral-safe.
 
 use super::{ToolContext, ToolResult};
 use crate::db;

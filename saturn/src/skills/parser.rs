@@ -1,14 +1,9 @@
 //! Hand-rolled SKILL.md splitter matching Anthropic's `quick_validate.py`
-//! byte-for-byte: find the opening `---\n`, then the next `\n---` line break,
-//! YAML-parse the middle, return the body as-is.
+//! byte-for-byte: find opening `---\n`, next `\n---`, YAML-parse the middle.
 //!
-//! Why hand-rolled and not `gray_matter` (the only credibly-maintained
-//! frontmatter crate): three reasons documented in the skill-system stream:
-//! (1) `gray_matter`'s tri-format flexibility (YAML+TOML+JSON) is a tax we
-//! never collect; (2) it wraps `yaml-rust2` which has no first-party serde
-//! adapter, so we'd still need `serde_norway` underneath; (3) Anthropic's
-//! reference validator is 4 lines of regex+yaml — matching it directly is
-//! the safest interop strategy.
+//! Not `gray_matter`: unused YAML+TOML+JSON tax, wraps `yaml-rust2` (no serde
+//! adapter — we'd need `serde_norway` anyway), and matching Anthropic's
+//! 4-line regex+yaml validator directly is the safest interop.
 
 use super::models::{Frontmatter, ParsedSkill};
 use thiserror::Error;
@@ -37,8 +32,7 @@ pub enum ParseError {
 /// ```
 ///
 /// Tolerates trailing whitespace around the closing delimiter and a missing
-/// trailing newline on the body. Does NOT honor `!\`cmd\`` preprocessing
-/// blocks — Saturn explicitly skips those for security (host-shell-at-load).
+/// trailing newline. Skips `!\`cmd\`` preprocessing blocks — no host-shell-at-load.
 pub fn parse_skill_md(input: &str) -> Result<ParsedSkill, ParseError> {
     // Normalize line endings so CRLF imports from a Windows packager don't
     // throw off the `\n---` match.
@@ -54,8 +48,6 @@ pub fn parse_skill_md(input: &str) -> Result<ParsedSkill, ParseError> {
         .strip_prefix("---\n")
         .ok_or(ParseError::MissingOpening)?;
 
-    // Match the next line that is exactly `---` (optionally followed by `\n`
-    // and then any body). The body is everything after that delimiter line.
     let (fm_str, body) = split_at_closing(after_opening).ok_or(ParseError::MissingClosing)?;
 
     let frontmatter: Frontmatter = serde_norway::from_str(fm_str)?;
@@ -65,19 +57,14 @@ pub fn parse_skill_md(input: &str) -> Result<ParsedSkill, ParseError> {
     })
 }
 
-/// Find the closing `---` delimiter and split. Returns
-/// `Some((frontmatter_yaml, body))`, where `body` is everything after the
-/// closing line including its trailing newline. `None` when no closing line
-/// is found.
+/// Finds the closing `---` and splits; `body` includes the trailing newline
+/// after the delimiter line. `None` if no closing line is found.
 fn split_at_closing(rest: &str) -> Option<(&str, &str)> {
-    // The closing delimiter is a line that is exactly `---` (no leading/
-    // trailing whitespace other than the trailing newline). Look for the
-    // first such line.
+    // Closing delimiter: exact `---` line, trailing whitespace tolerated.
     let bytes = rest.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() {
         let line_start = pos;
-        // Find end-of-line.
         let line_end = bytes[pos..]
             .iter()
             .position(|&b| b == b'\n')
@@ -86,8 +73,7 @@ fn split_at_closing(rest: &str) -> Option<(&str, &str)> {
         let line = &rest[line_start..line_end];
         if line.trim_end() == "---" {
             let fm = &rest[..line_start];
-            // Body starts after the newline following the `---`, or at EOF
-            // if no trailing newline.
+            // Body starts after the newline following `---`, or at EOF if none.
             let body_start = if line_end < bytes.len() {
                 line_end + 1
             } else {
@@ -100,9 +86,8 @@ fn split_at_closing(rest: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Coerce a frontmatter field that accepts both "space separated string"
-/// and "YAML list" forms into a `Vec<String>`. Used for `allowed-tools` and
-/// `arguments`. Returns an empty vec for `None`.
+/// Coerces a frontmatter field accepting "space separated string" or "YAML
+/// list" into a `Vec<String>` (used for `allowed-tools`/`arguments`); `None` → empty.
 pub fn coerce_string_list(value: &Option<serde_norway::Value>) -> Vec<String> {
     use serde_norway::Value;
     match value {
@@ -115,8 +100,7 @@ pub fn coerce_string_list(value: &Option<serde_norway::Value>) -> Vec<String> {
                 _ => None,
             })
             .collect(),
-        // Anything else is a malformed frontmatter; the validator rejects
-        // upstream. Empty vec here is defensive.
+        // Malformed frontmatter is rejected upstream; empty vec here is defensive.
         _ => Vec::new(),
     }
 }

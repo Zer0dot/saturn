@@ -5,14 +5,9 @@ use tracing::warn;
 use super::agents::get_agent;
 use super::{new_id, now};
 
-// =============================================================================
-// Agent History Operations (Structured ChatMessage storage)
-// =============================================================================
-
 use genai::chat::ChatMessage;
 
-/// Append a ChatMessage to agent's conversation history.
-/// Stores the full structured message as JSON.
+/// Append a ChatMessage to an agent's history, stored as structured JSON.
 pub async fn append_history_message(
     pool: &SqlitePool,
     agent_id: &str,
@@ -41,8 +36,8 @@ pub async fn append_history_message(
     Ok(())
 }
 
-/// Check if a history entry already exists for a given message ID.
-/// Used for idempotent user message append on re-dispatch after executor failure.
+/// Whether a history entry exists for a message id — makes append
+/// idempotent across executor retries.
 pub async fn has_history_for_message(
     pool: &SqlitePool,
     agent_id: &str,
@@ -57,16 +52,12 @@ pub async fn has_history_for_message(
     Ok(row.0 > 0)
 }
 
-/// Parent's max `agent_history.rowid` at fork time, used as the upper bound on
-/// inherited rows. SQLite ROWID is monotonic so this gives correct
-/// insertion-order bounds (agent_history.id is a UUIDv4 and is NOT sortable —
-/// see the `ephemeral_history_snapshot_rowid` column comment in the migration).
-/// Returns None if the target has no history rows yet.
+/// Parent's max `agent_history.rowid` at fork time (upper bound on inherited
+/// rows); ROWID is monotonic, unlike the UUIDv4 `id`. None if no history yet.
 pub async fn get_latest_history_rowid(
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
-    // MAX over an empty set returns NULL; sqlx surfaces that as None.
     let row: Option<(Option<i64>,)> =
         sqlx::query_as("SELECT MAX(rowid) FROM agent_history WHERE agent_id = ?")
             .bind(agent_id)
@@ -75,9 +66,8 @@ pub async fn get_latest_history_rowid(
     Ok(row.and_then(|(r,)| r))
 }
 
-/// The agent's most recent history row (highest rowid), as
-/// `(message_json, from_label)`. Lets a caller dedup against the last appended
-/// row without loading full history. Returns None when the agent has no rows.
+/// Most recent history row as `(message_json, from_label)`; dedupes appends
+/// without loading full history.
 pub async fn latest_history_entry(
     pool: &SqlitePool,
     agent_id: &str,
@@ -92,24 +82,11 @@ pub async fn latest_history_entry(
     Ok(row)
 }
 
-/// Snapshot rowid for an ephemeral fork that should start from the target's
-/// last settled turn rather than from whatever turn the target happens to be
-/// mid-way through. The executor appends the inbound message's user-row to
-/// `agent_history` at turn start (`build_message_history`) and the partial
-/// assistant/tool rows as the turn proceeds, so `get_latest_history_rowid`
-/// taken while the target is replying would seed the fork with that
-/// half-finished turn. Instead we snapshot just before the in-flight turn's
-/// first row.
-///
-/// The in-flight turn's anchor is the history row whose `message_id` references
-/// a message that is still `processed = 0`. Only inbound user-rows carry a
-/// non-null `message_id`, and `post_turn_cleanup` marks the message processed
-/// at turn end — including on interrupt — so such a row exists ONLY during a
-/// genuine in-flight turn, and at most one (turns serialize per agent; a queued
-/// message gets its history row only when its own turn starts). `MIN` is
-/// defensive. Returns `anchor - 1` so `rowid <= snapshot` excludes the whole
-/// in-flight turn; falls back to `get_latest_history_rowid` when the target is
-/// idle (no in-flight row, or the inbound row isn't written yet).
+/// Snapshot rowid excluding the target's in-flight turn (avoids seeding a
+/// fork mid-turn); anchor = the row still `processed = 0`, returns `anchor - 1`,
+/// or latest rowid when idle. At most one anchor can exist: queued messages
+/// get no history row until their own turn starts, and post-turn cleanup
+/// marks processed even on interrupt — `MIN` is defensive.
 pub async fn get_pre_inflight_snapshot_rowid(
     pool: &SqlitePool,
     agent_id: &str,
@@ -123,20 +100,14 @@ pub async fn get_pre_inflight_snapshot_rowid(
     .fetch_optional(pool)
     .await?;
     if let Some((Some(anchor),)) = row {
-        // Inherit everything strictly before the in-flight turn's anchor row.
         return Ok(Some(anchor - 1));
     }
     get_latest_history_rowid(pool, agent_id).await
 }
 
-/// Walk back from the end of inherited parent rows and drop any whose
-/// `from_label` is neither `'self'` nor `'system'`. The motivation is the
-/// "dangling user prompt" case: target was mid-turn or had queued messages at
-/// fork time, so its last row is an incoming `'user'` / `'<agent_id>:...'`
-/// message with no answering `'self'` row. Without this trim, the fork's
-/// history ends in two consecutive user-role messages (parent's dangling
-/// prompt + fork's own incoming question) and the LLM gets confused about
-/// which one to answer.
+/// Drop trailing inherited rows whose `from_label` isn't `self`/`system` —
+/// else a dangling parent prompt + the fork's question yield two consecutive
+/// user-role messages, confusing the LLM.
 fn trim_trailing_non_self(rows: &mut Vec<(String, Option<String>)>) {
     while let Some((_, label)) = rows.last() {
         match label.as_deref() {
@@ -148,16 +119,8 @@ fn trim_trailing_non_self(rows: &mut Vec<(String, Option<String>)>) {
     }
 }
 
-/// Load all history messages for an agent, ordered by creation time.
-/// Returns structured ChatMessage objects.
-///
-/// For ephemeral forks (`agent.ephemeral_parent_id IS NOT NULL`), the history
-/// is the union of:
-/// 1. Parent's rows where `rowid <= ephemeral_history_snapshot_rowid`, with the
-///    trailing-non-self trim applied.
-/// 2. The fork's own rows.
-///
-/// This is the "virtual history seeding" mechanism.
+/// Load all history as ChatMessages in insertion order; ephemeral forks get
+/// parent rows up to the snapshot rowid (trimmed) + the fork's own rows.
 pub async fn get_history_messages(
     pool: &SqlitePool,
     agent_id: &str,
@@ -210,8 +173,8 @@ pub async fn get_history_messages(
     Ok(out)
 }
 
-/// Get raw history entries with timestamps for API exposure.
-/// Returns each entry as a JSON value (parsed ChatMessage) with created_at added.
+/// Raw history entries for API exposure: ChatMessage JSON + `created_at`
+/// (and `from`, when labeled) injected.
 pub async fn get_history_entries(
     pool: &SqlitePool,
     agent_id: &str,
@@ -257,7 +220,6 @@ pub async fn get_history_entries(
 }
 
 /// Replace all history for an agent with a single compacted summary.
-/// Used during auto-compaction to reduce context size.
 pub async fn replace_history_with_summary(
     pool: &SqlitePool,
     agent_id: &str,
@@ -270,13 +232,11 @@ pub async fn replace_history_with_summary(
 
     let mut tx = pool.begin().await?;
 
-    // Delete all existing history for this agent
     sqlx::query("DELETE FROM agent_history WHERE agent_id = ?")
         .bind(agent_id)
         .execute(&mut *tx)
         .await?;
 
-    // Insert the summary as the new history
     sqlx::query(
         "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
          VALUES (?, ?, ?, NULL, 'system', ?)",
@@ -293,15 +253,8 @@ pub async fn replace_history_with_summary(
     Ok(())
 }
 
-/// Replace the *prefix* of an agent's history (rows with `rowid < tail_start_rowid`)
-/// with a single summary, keeping the tail rows verbatim and preserving their
-/// ordering. The summary lands at the start of the resulting history.
-///
-/// Implementation: read tail rows + metadata, delete every row, insert the
-/// summary first, then re-insert each tail row in its original order. The
-/// re-inserts get fresh (ascending) rowids so `ORDER BY rowid ASC` reads
-/// summary-then-tail correctly; original `id` / `message_id` / `from_label` /
-/// `created_at` per tail row are preserved.
+/// Replace rows before `tail_start_rowid` with one summary; tail rows are
+/// reinserted after so fresh rowids read summary-then-tail, keeping their metadata.
 pub async fn replace_history_prefix_with_summary(
     pool: &SqlitePool,
     agent_id: &str,
@@ -309,11 +262,8 @@ pub async fn replace_history_prefix_with_summary(
     tail_start_rowid: i64,
 ) -> Result<(), sqlx::Error> {
     if tail_start_rowid <= 0 {
-        // Callers always derive this from an existing rowid (≥ 1). A zero or
-        // negative value means caller's index → rowid translation is broken;
-        // proceeding would either replace nothing (whole history becomes tail)
-        // or behave like `replace_history_with_summary`. Refuse and let the
-        // caller surface a clearer error.
+        // Rowids are ≥1; non-positive means broken index→rowid translation —
+        // refuse rather than silently replace nothing.
         return Err(sqlx::Error::Protocol(format!(
             "replace_history_prefix_with_summary called with non-positive tail_start_rowid {} for agent {}",
             tail_start_rowid, agent_id
@@ -336,11 +286,8 @@ pub async fn replace_history_prefix_with_summary(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Summary timestamp must sort BEFORE the earliest preserved tail row so
-    // the public `GET /agents/:id/history` endpoint (which orders by
-    // `created_at`, not rowid) shows summary first. Using `now()` would put
-    // it after the tail under ASC ordering, scrambling the API view. Fall
-    // back to `now()` only when the tail is empty (degenerate case).
+    // Summary ts must sort before the earliest tail row (API orders by
+    // created_at, not rowid); falls back to now() only when tail is empty.
     let summary_ts = tail_rows
         .iter()
         .map(|(_, _, _, _, ts)| *ts)
@@ -384,13 +331,8 @@ pub async fn replace_history_prefix_with_summary(
     Ok(())
 }
 
-/// Read each history row's `rowid` (ascending) along with its position in the
-/// in-memory ChatMessage view returned by `get_history_messages`. Used by
-/// compaction to translate a tail-start *message index* into a tail-start
-/// *rowid* for `replace_history_prefix_with_summary`.
-///
-/// Only own rows are returned. Inherited ephemeral-parent rows live in a
-/// different agent_id and are not deletable from here.
+/// Ascending rowids of the agent's own rows; compaction maps index→tail-start
+/// rowid (excludes inherited parent rows).
 pub async fn get_own_history_rowids(
     pool: &SqlitePool,
     agent_id: &str,

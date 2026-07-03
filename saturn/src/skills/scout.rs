@@ -1,18 +1,9 @@
-//! Skill scout — a Hermes-style ephemeral fork that reviews a parent agent's
-//! recent work and may author a skill on the parent's behalf.
+//! Skill scout — a Hermes-style ephemeral fork that reviews a parent's
+//! recent work and may author a skill on its behalf.
 //!
-//! Two pieces live here:
-//!   - [`ScoutTracker`] + [`note_activity`] / [`tick`] — the in-memory,
-//!     activity-gated fire counter (shared from the dispatcher into each
-//!     executor, like `InterruptMap`). Resets on restart by design.
-//!   - [`spawn_scout_fork`] — creates the scout fork, mirroring the ephemeral
-//!     schedule-fire spawn (snapshot inheritance, System-asker callback,
-//!     auto-terminate), plus the scout marker that unlocks `create_skill`.
-//!
-//! The scout authors via the normal `create_skill` tool (granted a narrow
-//! ephemeral carve-out), which attributes the skill to the PARENT and drops a
-//! one-line notice into the parent's history. The scout itself just reviews,
-//! optionally creates one skill, then resolves its callback and terminates.
+//! `ScoutTracker`/`note_activity`/`tick` track an in-memory activity-gated
+//! fire counter (resets on restart). `spawn_scout_fork` creates the fork +
+//! a scout marker unlocking `create_skill`, attributed to the PARENT.
 
 use crate::db::{self, Agent, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
@@ -23,21 +14,19 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tracing::warn;
 
-/// Per-parent fire state. In-memory only — a restart resets the counters,
-/// which is fine for an opportunistic background feature. Fields are private;
-/// the type is public only because it appears in the [`ScoutTracker`] alias.
+/// Per-parent fire state, in-memory only (restart resets counters — fine for
+/// an opportunistic feature). Fields private; type public only for the alias.
 #[derive(Default)]
 pub struct ScoutState {
     /// Completed turns since the last fire.
     turns_since: u32,
-    /// Did the parent do substantive work (≥1 tool-using turn) since the last
-    /// fire? Gates firing so pure-chatter intervals don't spawn useless scouts.
+    /// Did the parent do substantive work (≥1 tool-using turn) since the
+    /// last fire? Gates firing so pure-chatter intervals don't spawn scouts.
     did_work_since: bool,
 }
 
-/// Shared activity tracker, keyed by **persistent** agent id. Only persistent
-/// agents are ever inserted (forks are excluded at the call sites) so the map
-/// stays bounded by the live-agent count.
+/// Shared activity tracker, keyed by **persistent** agent id (forks excluded
+/// at call sites) so the map stays bounded by the live-agent count.
 pub type ScoutTracker = Arc<Mutex<HashMap<String, ScoutState>>>;
 
 /// Construct an empty tracker for the dispatcher to own and clone into executors.
@@ -45,22 +34,15 @@ pub fn new_tracker() -> ScoutTracker {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// The raw model selection for a scout fork: per-agent `skill_scout_model`
-/// override → canvas `default`. Returned verbatim; [`resolve_scout_model_value`]
-/// then turns a tier keyword into a concrete model. Kept separate so a raw-alias
-/// override survives the tier-resolution step instead of being dropped.
+/// Raw model pick: per-agent override → canvas default, verbatim. Split
+/// from [`resolve_scout_model_value`] so a raw alias survives tier resolution.
 pub fn pick_scout_model(per_agent_override: Option<String>, default: &str) -> String {
     per_agent_override.unwrap_or_else(|| default.to_string())
 }
 
-/// The concrete model string to store on a scout fork. Picks the override-or-
-/// default ([`pick_scout_model`]), then resolves a tier keyword
-/// (`cheap`/`normal`/`powerful`) through the tier table. A raw alias or
-/// namespaced model passes through untouched — the dispatcher's
-/// `resolve_agent_model` handles those, but it does NOT understand tier
-/// keywords, so storing a bare tier keyword would reach genai verbatim and
-/// fail the turn. The scout is the only agent whose configured default is a
-/// tier keyword, which is why this resolution lives here and not at dispatch.
+/// Concrete model for a scout fork: override-or-default, then tier keyword
+/// resolved via the tier table (raw aliases pass through — the scout is the
+/// only agent whose default may be a bare tier keyword).
 pub fn resolve_scout_model_value(
     per_agent_override: Option<String>,
     default: &str,
@@ -75,18 +57,16 @@ pub fn resolve_scout_model_value(
     }
 }
 
-/// Record that `agent_id` did substantive work this turn (issued ≥1 tool call).
-/// Call only for persistent agents — forks must not create entries (their ids
-/// are unique and would leak the map).
+/// Record that `agent_id` did substantive work (≥1 tool call) this turn.
+/// Persistent agents only — fork ids are unique and would leak the map.
 pub fn note_activity(tracker: &ScoutTracker, agent_id: &str) {
     if let Ok(mut map) = tracker.lock() {
         map.entry(agent_id.to_string()).or_default().did_work_since = true;
     }
 }
 
-/// Tick the per-agent counter at turn end. Returns `true` when the scout should
-/// fire: `interval` turns elapsed AND substantive work happened since the last
-/// fire. Firing resets both counters. Call only for persistent agents.
+/// Tick the per-agent counter at turn end; returns `true` when `interval`
+/// turns elapsed AND work happened since the last fire (resets both then).
 pub fn tick(tracker: &ScoutTracker, agent_id: &str, interval: u32) -> bool {
     if interval == 0 {
         return false;
@@ -105,10 +85,9 @@ pub fn tick(tracker: &ScoutTracker, agent_id: &str, interval: u32) -> bool {
     }
 }
 
-/// The scout's brief — a `from_label='system'` seed row distinct from
-/// `ask_agent`/schedule fork guidance. Carries the existing-skills list inline
-/// so the scout dedups before attempting (the create_skill similarity guard is
-/// the backstop).
+/// The scout's brief — a `from_label='system'` seed row (distinct from
+/// ask_agent/schedule guidance), listing existing skills so the scout dedups
+/// before attempting (create_skill's similarity guard is the backstop).
 fn build_scout_brief(parent_title: &str, existing: &[(String, String)]) -> String {
     let mut skills_block = String::new();
     if existing.is_empty() {
@@ -137,13 +116,9 @@ fn build_scout_brief(parent_title: &str, existing: &[(String, String)]) -> Strin
     )
 }
 
-/// Create + seed + wire a skill-scout fork for `parent`. Mirrors the ephemeral
-/// schedule-fire spawn. Returns the scout fork's id on success. On any
-/// post-creation failure, terminates the partial fork to avoid an orphan.
-///
-/// `model` is the scout's model alias, stored verbatim on the fork (per-agent
-/// override → canvas default) and resolved at dispatch like any agent's model;
-/// `None` lets the fork fall back to the global default.
+/// Create + seed + wire a skill-scout fork for `parent`; terminates the
+/// partial fork on post-creation failure to avoid an orphan. `model` is
+/// stored verbatim and resolved like any agent's model.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_scout_fork(
     pool: &SqlitePool,
@@ -173,8 +148,7 @@ pub async fn spawn_scout_fork(
     .await
     .map_err(|e| format!("create_ephemeral_agent failed: {}", e))?;
 
-    // Mark it a scout BEFORE it can be dispatched, so the create_skill carve-out
-    // is in place by the time the dispatcher builds its ToolContext.
+    // Mark it a scout BEFORE dispatch so the create_skill carve-out is in place.
     if let Err(e) = db::mark_skill_scout(pool, &fork.id).await {
         cleanup(pool, events, workspace, interrupt_map, &fork.id).await;
         return Err(format!("mark_skill_scout failed: {}", e));
@@ -234,8 +208,7 @@ async fn setup_scout_fork(
         .await
         .map_err(|e| format!("scout brief insert failed: {}", e))?;
 
-    // System-asker spawn callback: resolving it (the scout's send_message ack)
-    // fires auto_terminate_after_callback.
+    // System-asker callback: resolving it (send_message ack) fires auto-terminate.
     let callback = db::create_callback(
         pool,
         &MessageSender::System,
@@ -303,8 +276,7 @@ async fn setup_scout_fork(
             attachments: Vec::new(),
         },
     );
-    // Observability: a scout was dispatched for this parent. Correlate with
-    // `skill.created` (same parent as agent_id) to read the hit rate.
+    // Observability: correlate with skill.created (same parent) for hit rate.
     events::emit(
         events,
         SystemEvent::SkillScoutRan {
@@ -326,22 +298,18 @@ mod tests {
         for _ in 0..5 {
             assert!(!tick(&t, "a", 3));
         }
-        // Work recorded, but interval not yet reached since the (nonexistent)
-        // last fire — counter kept climbing above, so it already passed 3.
-        // Use a fresh agent to test the gate cleanly.
+        // Test with a fresh agent so the interval/work gate is exercised cleanly.
         note_activity(&t, "b");
         assert!(!tick(&t, "b", 3)); // turns=1
         assert!(!tick(&t, "b", 3)); // turns=2
         assert!(tick(&t, "b", 3)); // turns=3 + work → fire
-                                   // Reset after fire: needs another interval AND fresh work.
+                                   // Reset after fire: needs another interval + fresh work.
         assert!(!tick(&t, "b", 3)); // turns=1, did_work reset → no
     }
 
     #[test]
     fn pick_scout_model_prefers_override_verbatim() {
-        // The pick step is verbatim; tier resolution happens in
-        // resolve_scout_model_value, which is what lets a raw-alias override
-        // survive while a tier-keyword default still gets resolved.
+        // Verbatim pick; tier resolution happens in resolve_scout_model_value.
         assert_eq!(pick_scout_model(Some("haiku".into()), "cheap"), "haiku");
         assert_eq!(pick_scout_model(Some("cheap".into()), "powerful"), "cheap");
         // No override → canvas default.
@@ -365,8 +333,8 @@ mod tests {
     #[test]
     fn resolve_scout_model_value_resolves_tier_keywords() {
         let tiers = test_tiers();
-        // The live bug: default "cheap" (no override) must resolve to a
-        // concrete model, not reach genai as the bare keyword "cheap".
+        // Regression pin: default "cheap" must resolve to a concrete model,
+        // not reach genai as the bare keyword "cheap".
         assert_eq!(
             resolve_scout_model_value(None, "cheap", &tiers),
             "openai::kimi-k2.6"

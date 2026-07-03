@@ -9,17 +9,13 @@ use crate::helpers::format::truncate_text;
 use crate::helpers::markdown::render_markdown;
 use crate::net::api;
 
-// ── Content rendering helpers ───────────────────────────────────────────
-
 fn should_render_markdown(role: &str) -> bool {
     matches!(role, "assistant" | "user" | "Assistant" | "User")
 }
 
-/// Render a text segment (between `[File:]` markers) as markdown when the
-/// role supports it, otherwise as plain pre-wrapped text. Each segment is
-/// treated as its own block — attachment markers in the middle of a
-/// paragraph will split it visually, which is fine since Saturn virtually
-/// always emits markers on their own line.
+/// Render a segment between `[File:]` markers as markdown (role-gated) or
+/// pre-wrapped text. Each segment is its own block — a mid-paragraph marker
+/// splits it visually, acceptable since markers land on their own line.
 fn render_segment(text: &str, role: &str) -> Element {
     if should_render_markdown(role) {
         render_markdown(text)
@@ -73,11 +69,9 @@ pub(in crate::components::card::history) fn render_text_with_files(
     }
 }
 
-/// Render a `[File: filename (mime/type)]` placeholder as an inline image or
-/// file chip. Non-image chips are an `<a download>` for click-to-download.
-/// Images open a full-screen lightbox on click; the wrapping `<a href>`
-/// preserves middle-click / Cmd-click "open in new tab" and right-click
-/// "Save image as".
+/// `[File: name (mime)]` placeholder as inline image or `<a download>` chip.
+/// Images open a lightbox on click; the wrapping `<a href>` preserves
+/// middle/modified-click open-in-tab and right-click save.
 #[component]
 fn FilePlaceholder(filename: String, mime_type: String) -> Element {
     let mut lightbox = use_context::<Signal<crate::models::LightboxState>>();
@@ -98,9 +92,7 @@ fn FilePlaceholder(filename: String, mime_type: String) -> Element {
                     href: "{url}",
                     class: "inline-block max-w-full",
                     onclick: move |evt| {
-                        // Plain left-click → lightbox. Middle-click and modified
-                        // clicks fall through to the browser, opening the image
-                        // in a new tab via the href. Right-click is unaffected.
+                        // Left-click opens lightbox; modified/middle clicks use href.
                         let m = evt.modifiers();
                         if !m.ctrl() && !m.meta() && !m.shift() && !m.alt() {
                             evt.prevent_default();
@@ -163,12 +155,9 @@ fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
     }
 }
 
-/// Shared object-part inspection for `render_content` and `render_array_item`:
-/// text → files-aware text, tool call → args, tool response → result text,
-/// otherwise pretty-printed JSON. `in_array` adds the per-item bottom margin
-/// and skips `ReasoningContent` parts — reasoning is surfaced by the
-/// collapsible "Thinking" disclosure in `ChatBubbleAssistant`, so rendering
-/// it here would also dump it as raw JSON.
+/// Object-part dispatch: text / tool call / tool response / JSON fallback.
+/// `in_array` adds per-item margin and skips `ReasoningContent` — reasoning
+/// is shown by the "Thinking" disclosure; rendering here would dump raw JSON.
 fn render_object_part(item: &Value, role: &str, in_array: bool) -> Element {
     if in_array && item.get("ReasoningContent").is_some() {
         return rsx! {};
@@ -191,7 +180,6 @@ fn render_object_part(item: &Value, role: &str, in_array: bool) -> Element {
         };
         return rsx! { pre { class: pre_class, "{txt}" } };
     }
-    // Fallback: render as JSON
     let json_str = serde_json::to_string_pretty(item).unwrap_or_default();
     let pre_class = if in_array {
         "text-gray-400 text-xs overflow-x-auto whitespace-pre-wrap mb-1"

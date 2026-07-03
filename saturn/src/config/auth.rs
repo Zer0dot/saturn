@@ -9,9 +9,8 @@ use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ServiceTarget};
 use std::sync::{Arc, RwLock};
 
-/// Normalize a provider base URL for genai's `Url::join`, which appends
-/// `chat/completions` (etc.) *relative* to the base — so the base MUST end in a
-/// trailing slash or `Url::join` drops the last path segment. Idempotent.
+/// Normalize base URL for genai's `Url::join`, which is relative to the
+/// base — must end in `/` or the last path segment is dropped. Idempotent.
 pub fn normalize_base_url(url: &str) -> String {
     if url.ends_with('/') {
         url.to_string()
@@ -20,19 +19,9 @@ pub fn normalize_base_url(url: &str) -> String {
     }
 }
 
-/// Resolve which BYOK provider slot (if any) backs a given dispatch. Pure
-/// function over the captured overrides — does NOT read `ProviderKeys`. Used
-/// by both `resolve_byok_auth` (auth path) and `check_provider_key_required`
-/// (pre-LLM gate) so they agree on which slot a given model dispatches
-/// against.
-///
-/// Resolution order:
-/// 1. Alias-level `byok_provider` (e.g. built-in `kimi` alias → Moonshot slot).
-/// 2. Adapter-derived BYOK mapping (`AdapterKind::Anthropic` → Anthropic slot).
-///
-/// Returns `None` when the dispatch does NOT route through a BYOK slot:
-/// custom-env-routed (`api_key_env` set), unmapped adapter (Ollama,
-/// Together, Vertex, etc.), or any combination thereof.
+/// Resolves the BYOK provider slot (if any) backing a dispatch; pure over
+/// `overrides`, shared with `check_provider_key_required` so both agree.
+/// Order: alias `byok_provider` then adapter mapping; `None` if env-routed or unmapped.
 pub fn resolve_required_byok_provider(
     overrides: &ModelOverridesMap,
     model_name: &str,
@@ -49,14 +38,9 @@ pub fn resolve_required_byok_provider(
     ProviderName::from_adapter_kind(adapter_kind)
 }
 
-/// Resolve which provider a model dispatch routes through, for
-/// provider-specific request shaping (e.g. Moonshot's `thinking: disabled`
-/// dialect when reasoning effort is `off`). Same resolution as the auth
-/// path — keyed off `resolve_required_byok_provider` so the dialect decision
-/// can't drift from where the request is actually sent. `None` for
-/// custom-env-routed models and unmapped adapters: those get no
-/// provider-specific shaping (a future per-model `thinking_dialect` field is
-/// the explicit opt-in for that case).
+/// Resolves which provider a dispatch routes through, for provider-specific
+/// shaping (e.g. Moonshot's `thinking: disabled`). Delegates to
+/// `resolve_required_byok_provider` to avoid drifting from actual auth routing.
 pub fn resolve_dispatch_provider(
     overrides: &ModelOverridesMap,
     model_name: &str,
@@ -65,37 +49,10 @@ pub fn resolve_dispatch_provider(
     resolve_required_byok_provider(overrides, model_name, adapter)
 }
 
-/// Auth resolution for a single dispatch — extracted from the resolver
-/// closure so it can be unit-tested without constructing a `ServiceTarget`.
-/// Pure function over the captured state.
-///
-/// Returns `Some(auth)` when the resolver should OVERRIDE genai's
-/// `default_auth(adapter)`. Returns `None` when the resolver should leave
-/// `service_target.auth` alone so genai's per-adapter default takes effect
-/// (env reads for adapters Saturn doesn't BYOK-route — Vertex / Together /
-/// Fireworks / Bigmodel / Aliyun / Nebius / Mimo / Zai).
-///
-/// Resolution order:
-/// 0. **Custom-provider key** — a DB-backed custom model carries its own
-///    decrypted key (`resolved_key`); returns `Some(AuthData::Key(key))`.
-/// 1. **Custom-model env name** wins if `[models.X.api_key_env]` is set —
-///    returns `Some(AuthData::FromEnv(env_name))` regardless of adapter.
-/// 2. **Alias-level `byok_provider`** — e.g. built-in `kimi` alias routes
-///    to the Kimi BYOK slot even though its adapter is OpenAI.
-/// 3. **Adapter-derived BYOK** — if the adapter maps to a `ProviderName`,
-///    look up the captured value. Returns `Some(AuthData::Key(captured))`
-///    or `Some(AuthData::None)` if the slot is empty (BYOK-only intent:
-///    a built-in adapter without a captured key must NOT fall back to
-///    env; the pre-LLM gate halts the agent with an actionable message).
-/// 4. **Unmapped adapter, no override** — returns `None` so genai's
-///    `default_auth()` env read keeps working for operators who use
-///    non-BYOK adapters via env vars.
-///
-/// Critical contracts:
-/// - A `[models.X]` entry with both `endpoint=None` AND `api_key_env=None`
-///   AND `byok_provider=None` MUST fall through to BYOK on a mapped adapter.
-/// - An UNMAPPED adapter without a custom override MUST NOT have its auth
-///   clobbered.
+/// Pure, testable per-dispatch auth resolution. `Some` overrides genai's default auth;
+/// `None` keeps env-read auth intact. Precedence: resolved_key > api_key_env > alias
+/// byok_provider > adapter BYOK slot (`Some(None)` if unset, never env-fallback) >
+/// unmapped (`None`). Mapped must fall through to BYOK; unmapped must not be clobbered.
 pub fn resolve_byok_auth(
     overrides: &ModelOverridesMap,
     provider_keys: &Arc<RwLock<ProviderKeys>>,
@@ -103,7 +60,7 @@ pub fn resolve_byok_auth(
     adapter_kind: AdapterKind,
 ) -> Option<AuthData> {
     if let Some(ovr) = overrides.get(model_name) {
-        // DB-backed custom-provider model: use its own decrypted key.
+        // DB-backed custom-provider model: uses its own decrypted key.
         if let Some(key) = &ovr.resolved_key {
             return Some(AuthData::from_single(key.clone()));
         }
@@ -122,9 +79,8 @@ pub fn resolve_byok_auth(
     })
 }
 
-/// Build a `ServiceTargetResolver` that swaps in auth (and optional endpoint
-/// overrides for custom models) at every genai dispatch. Resolver closure
-/// is thin — auth resolution delegates to `resolve_byok_auth`.
+/// Build a `ServiceTargetResolver` that swaps in auth (and optional custom
+/// endpoint overrides) at every genai dispatch; delegates to `resolve_byok_auth`.
 pub fn build_service_target_resolver(
     overrides: Arc<RwLock<ModelOverridesMap>>,
     provider_keys: Arc<RwLock<ProviderKeys>>,
@@ -132,26 +88,20 @@ pub fn build_service_target_resolver(
     ServiceTargetResolver::from_resolver_fn(move |mut service_target: ServiceTarget| {
         let model_name = service_target.model.model_name.to_string();
 
-        // Read the live override map once for both endpoint + auth. The
-        // closure is synchronous (no `.await`), so holding the read guard
-        // across its body is fine; the map is rewritten only on a
-        // custom-provider registry mutation.
+        // Read override map once for endpoint+auth; holding the guard is
+        // safe since the closure is synchronous (no `.await`).
         let overrides_guard = overrides.read().unwrap_or_else(|e| e.into_inner());
 
-        // Apply custom-endpoint override independently of auth — operator
-        // may point a built-in adapter at a compatible alternate endpoint
-        // and still want BYOK to supply the key for it.
+        // Endpoint override is independent of auth — operator can repoint
+        // a built-in adapter while still using BYOK for the key.
         if let Some(ovr) = overrides_guard.get(&model_name) {
             if let Some(url) = &ovr.endpoint {
                 service_target.endpoint = Endpoint::from_owned(url.clone());
             }
         }
 
-        // Only override auth when the helper returns Some — leaving the
-        // service_target's existing auth alone for unmapped adapters lets
-        // genai's `default_auth()` env-read keep working (Vertex/Together/
-        // Fireworks/etc.). For built-in adapters and custom env-name
-        // entries the helper returns Some and overrides as expected.
+        // Override auth only if the helper returns Some; None leaves
+        // genai's default_auth() env-read intact for unmapped adapters.
         if let Some(auth) = resolve_byok_auth(
             &overrides_guard,
             &provider_keys,
@@ -165,20 +115,16 @@ pub fn build_service_target_resolver(
     })
 }
 
-/// Build a configured `Client` with service target resolver. Always wires
-/// the resolver — even without custom `[models.X]` entries, the BYOK store
-/// drives auth for every built-in adapter dispatch.
+/// Build a configured `Client`. Always wires the resolver — BYOK store
+/// drives auth for every built-in adapter dispatch, even with no `[models.X]`.
 pub fn build_client(
     overrides: Arc<RwLock<ModelOverridesMap>>,
     provider_keys: Arc<RwLock<ProviderKeys>>,
 ) -> Client {
     let resolver = build_service_target_resolver(overrides, provider_keys);
-    // Custom-provider base URLs are user-supplied, so inject a hardened HTTP
-    // client for LLM dispatch (genai's default follows redirects with no
-    // validation). `redirect::none()` stops a 3xx from a save-time-validated
-    // public host to a private one from bypassing the SSRF check; a connect
-    // timeout stops a black-holed internal target from hanging a worker. No
-    // total/read timeout — streaming completions are legitimately long-running.
+    // User-supplied endpoints get a hardened client: `redirect::none()` blocks
+    // the validated-host-then-3xx-to-private-host SSRF bypass; connect timeout
+    // stops a black-holed target hanging a worker. No read timeout (streaming).
     let http = reqwest013::Client::builder()
         .redirect(reqwest013::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))

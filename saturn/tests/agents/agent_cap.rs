@@ -1,14 +1,9 @@
 //! Global persistent-agent cap — a safety rail (deferred).
 //!
-//! Coverage groups:
-//!   - DB layer: `count_persistent_agents` excludes ephemeral forks and
-//!     terminated agents; `check_persistent_agent_cap` returns
-//!     `AgentCapError::Reached { current, max }` at the boundary.
-//!   - REST gate: `POST /api/v1/agents` returns `429 Too Many Requests`
-//!     with `error.code = "agent_cap_reached"` once `max_persistent_agents`
-//!     has been hit.
-//!   - Feature flag: `limits.enabled = false` disables enforcement
-//!     entirely, regardless of the configured ceiling.
+//! - DB: `count_persistent_agents` excludes forks + terminated; cap check
+//!   errors `Reached{current,max}` at boundary.
+//! - REST: `POST /agents` 429s `agent_cap_reached` once the max is hit.
+//! - `limits.enabled=false` disables enforcement regardless of ceiling.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -65,7 +60,7 @@ async fn count_persistent_agents_excludes_terminated() {
 
     let count = db::count_persistent_agents(&pool).await.unwrap();
     assert_eq!(count, 1, "terminated agents must free a slot");
-    let _ = a; // bind to silence unused
+    let _ = a;
 }
 
 #[tokio::test]
@@ -78,10 +73,8 @@ async fn check_cap_returns_reached_at_boundary() {
         .await
         .unwrap();
 
-    // Below cap: Ok.
     db::check_persistent_agent_cap(&pool, 3).await.unwrap();
 
-    // At cap: Reached.
     let err = db::check_persistent_agent_cap(&pool, 2)
         .await
         .expect_err("expected cap to be reached");
@@ -99,8 +92,6 @@ async fn post_agents_returns_429_when_cap_reached() {
     let (app, pool) = test_app_with_config(config_with_cap(2, true)).await;
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
-    // Fill the cap directly via the DB so the test doesn't depend on multiple
-    // REST calls succeeding in a specific order.
     db::create_agent(&pool, "first", None, None, None, None, None, None, false)
         .await
         .unwrap();
@@ -149,7 +140,6 @@ async fn post_agents_succeeds_under_cap() {
 
 #[tokio::test]
 async fn post_agents_bypasses_cap_when_limits_disabled() {
-    // Cap is 1, but enabled=false should waive enforcement entirely.
     let (app, pool) = test_app_with_config(config_with_cap(1, false)).await;
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 

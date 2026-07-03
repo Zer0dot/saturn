@@ -1,6 +1,5 @@
-//! Callbacks/asks API redesign: by-id point read, the unified user-scoped
-//! `GET /callbacks` collection (role/agent/status filters + pagination), the
-//! `kind` discriminant, and `POST /ask` → 202 + `Location`.
+//! Callbacks/asks API: by-id reads, unified `GET /callbacks` (role/agent/
+//! status filters + pagination), the `kind` discriminant, `POST /ask` → 202.
 
 use crate::common::get_req;
 use axum::body::Body;
@@ -20,16 +19,14 @@ fn post_ask(agent_id: &str, cookie: &str, question: &str) -> Request<Body> {
         .unwrap()
 }
 
-/// The headline: user A asks agent X, then fetches their asks to agent X.
-/// Locks the 202 + `Location`, the `target_id` fork→parent derivation, and the
-/// `role=asked&agent=` filter.
+/// User asks agent X then lists asks; locks 202+Location, target_id
+/// fork→parent derivation, and the `role=asked&agent=` filter.
 #[tokio::test]
 async fn ask_then_list_returns_user_asks_to_agent_with_target_id() {
     let (app, pool) = crate::common::test_app().await;
     let cookie = crate::common::mint_signed_session_cookie("user-a");
     let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
 
-    // POST /ask → 202 Accepted + Location at the callback.
     let resp = app
         .clone()
         .oneshot(post_ask(&agent_x.id, &cookie, "what time is it?"))
@@ -48,7 +45,6 @@ async fn ask_then_list_returns_user_asks_to_agent_with_target_id() {
         "Location points at the callback: {loc}"
     );
 
-    // GET /callbacks?role=asked&agent=X → the one ask, target_id == X, kind ask.
     let resp = app
         .clone()
         .oneshot(get_req(
@@ -93,8 +89,8 @@ async fn ask_then_list_returns_user_asks_to_agent_with_target_id() {
     );
 }
 
-/// `GET /callbacks/{id}` is the asker's (or targeted answerer's) private read;
-/// another user gets 404 (existence not leaked), and a missing id is 404.
+/// `GET /callbacks/{id}` is scoped to asker/answerer; other users get 404
+/// (existence not leaked), and a missing id is 404.
 #[tokio::test]
 async fn get_callback_by_id_is_scoped_to_asker() {
     let (app, pool) = crate::common::test_app().await;
@@ -149,7 +145,6 @@ async fn list_callbacks_validates_role_status_and_pagination() {
     let (app, _pool) = crate::common::test_app().await;
     let cookie = crate::common::mint_signed_session_cookie("user-a");
 
-    // Missing role → 400.
     assert_eq!(
         app.clone()
             .oneshot(get_req("/api/v1/callbacks", &cookie))
@@ -158,7 +153,6 @@ async fn list_callbacks_validates_role_status_and_pagination() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    // Invalid role → 400.
     assert_eq!(
         app.clone()
             .oneshot(get_req("/api/v1/callbacks?role=bogus", &cookie))
@@ -167,7 +161,6 @@ async fn list_callbacks_validates_role_status_and_pagination() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    // Valid role, no asks yet → 200 + empty array.
     let resp = app
         .clone()
         .oneshot(get_req("/api/v1/callbacks?role=pending", &cookie))
@@ -182,7 +175,6 @@ async fn list_callbacks_validates_role_status_and_pagination() {
             .len(),
         0
     );
-    // Invalid pagination → 400.
     assert_eq!(
         app.clone()
             .oneshot(get_req("/api/v1/callbacks?role=asked&limit=0", &cookie))
@@ -289,8 +281,8 @@ async fn kind_discriminant_classifies_callbacks() {
     );
 }
 
-/// A batched ask_user callback (sub_questions set, scalar question NULL)
-/// round-trips through the DB and classifies as `Ask`.
+/// Batched ask_user (sub_questions set, scalar question NULL) round-trips
+/// and classifies as `Ask`.
 #[tokio::test]
 async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
     let pool = crate::common::test_pool().await;
@@ -328,8 +320,8 @@ async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
     assert_eq!(reread.kind, CallbackKind::Ask);
 }
 
-/// The legacy `/callbacks/asked` alias still works and now carries `kind`
-/// additively; `target_id` stays null there (the unified endpoint derives it).
+/// The legacy `/callbacks/asked` alias still works and now carries `kind`;
+/// `target_id` stays null there (only the unified endpoint derives it).
 #[tokio::test]
 async fn alias_asked_returns_array_with_kind() {
     let (app, pool) = crate::common::test_app().await;
@@ -437,8 +429,8 @@ async fn list_callbacks_paginates() {
     );
 }
 
-/// An agent-asker callback is canvas-shared: any authed user (not just the
-/// asker) can read it by id. Complements the user-asker 404 isolation test.
+/// An agent-asker callback is canvas-shared: any authed user can read it by
+/// id (complements the user-asker 404 isolation test).
 #[tokio::test]
 async fn get_callback_by_id_agent_asker_is_canvas_shared() {
     let (app, pool) = crate::common::test_app().await;
@@ -471,7 +463,7 @@ async fn get_callback_by_id_agent_asker_is_canvas_shared() {
     );
 }
 
-/// The legacy `/callbacks/asked` surface serializes the new resolution metadata
+/// The legacy `/callbacks/asked` surface serializes resolution metadata
 /// (`resolved_at`/`fail_reason`) now that they're in `CALLBACK_COLUMNS`.
 #[tokio::test]
 async fn legacy_asked_surfaces_resolution_fields() {
@@ -498,17 +490,14 @@ async fn legacy_asked_surfaces_resolution_fields() {
     assert_eq!(item["status"], "failed");
 }
 
-/// Regression: the duplicate-batched-answer bug. Two fulfillments of the SAME
-/// pending callback used to both pass the status guard and both enqueue a
-/// `CallbackResponse` inbox row. `fulfill_callback` is now a compare-and-swap,
-/// so exactly one fulfillment wins the claim — only the winner persists the
-/// response and creates the inbox message; the loser is told the callback is
-/// already resolved and delivers nothing.
+/// Regression: two fulfillments of the same pending callback used to both pass
+/// the status guard and enqueue duplicate inbox rows; `fulfill_callback` is
+/// now a CAS — exactly one winner delivers.
 #[tokio::test]
 async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
     let (_app, pool) = crate::common::test_app().await;
     let asker = crate::common::create_test_agent(&pool, "asker", None).await;
-    // user-facing ask_user callback (to_agent = None, agent asker).
+    // user-facing ask_user callback (to_agent = None).
     let cb = db::create_callback(
         &pool,
         &MessageSender::Agent(asker.id.clone()),
@@ -524,8 +513,7 @@ async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
     .await
     .unwrap();
 
-    // Two fulfillment paths race past the pending guard; each delivers (persist
-    // + inbox message) only when it wins the CAS.
+    // Both race past the pending guard; only the CAS winner delivers.
     let mut delivered = 0;
     for answer in ["a", "b"] {
         if db::fulfill_callback(&pool, &cb.id).await.unwrap() {
@@ -564,11 +552,9 @@ async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
     assert_eq!(resolved.status, db::CallbackStatus::Fulfilled);
 }
 
-/// Regression: if the write that follows a winning CAS claim fails before any
-/// response is delivered, `reopen_callback` reverts the claim to `pending` so
-/// the response is retryable rather than lost behind `callback_already_resolved`.
-/// A second claim must then succeed (single-delivery preserved — the first claim
-/// delivered nothing). The guard must only ever undo a `fulfilled` row.
+/// Regression: if the post-claim write fails before delivery, `reopen_callback`
+/// reverts the claim to `pending` (retryable, not stuck behind
+/// `callback_already_resolved`); only undoes a `fulfilled` row.
 #[tokio::test]
 async fn reopen_callback_makes_a_failed_post_claim_write_retryable() {
     let (_app, pool) = crate::common::test_app().await;

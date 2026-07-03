@@ -15,15 +15,9 @@ use crate::tools::sandbox::{self, SandboxPolicy};
 /// Process-sandboxing parameters threaded into the supervisor at construction
 /// and applied to every spawned MCP child.
 ///
-/// **Why**: an MCP child inherits stdin/stdout from this process. Without
-/// `env_clear` it also inherits `SATURN_CREDENTIALS__KEY`, `SATURN_SESSION__SECRET`,
-/// provider API keys, and every other env var Saturn started with. A malicious
-/// or compromised MCP server (and agents can self-register one via
-/// `create_mcp_integration`) could `printenv` and exfiltrate the credential
-/// key in a single tool call. `apply_safe_env` (via the supervisor's
-/// spawn path) scrubs the env down to `SAFE_ENV_FORWARD_MCP`; `run_as_user`
-/// drops privileges via `runuser`; `sandbox.enabled` triggers Landlock in
-/// the forked child on Linux.
+/// An MCP child inherits Saturn's full env via stdin/stdout unless hardened:
+/// `apply_safe_env` scrubs to `SAFE_ENV_FORWARD_MCP`, `run_as_user` drops
+/// privileges via `runuser`, `sandbox.enabled` applies Landlock on Linux.
 #[derive(Debug, Clone, Default)]
 pub struct McpSpawnConfig {
     pub sandbox: SandboxPolicy,
@@ -55,28 +49,13 @@ pub(super) struct McpHandle {
 }
 
 impl McpHandle {
-    /// Build the `tokio::process::Command` that runs an MCP server child,
-    /// applying the env-scrub + per-integration overlay + optional `runuser`
-    /// wrap + Linux Landlock pre_exec. Exposed at module scope (not just as
-    /// part of `start`) so tests can spawn the post-fix Command directly
-    /// against a sacrificial binary (e.g. `printenv`) to assert env-leak
-    /// invariants without needing the full rmcp handshake.
+    /// Build the `tokio::process::Command`: env-scrub, per-integration overlay,
+    /// optional `runuser` wrap, Linux Landlock pre_exec. Exposed at module
+    /// scope so tests can assert env-leak invariants without the full handshake.
     pub(crate) fn build_command(spec: &McpServerSpec, spawn_config: &McpSpawnConfig) -> Command {
-        // 1. Choose entry program: direct exec when no UID drop, else
-        //    `runuser -u <user> --whitelist-environment=<csv> -- <command>
-        //    <args...>`. We deliberately do NOT wrap in `sh -c` — the rmcp
-        //    stdio transport frames stdin/stdout directly with the child,
-        //    and a shell wrapper would buffer or strip framing bytes.
-        //
-        //    `--whitelist-environment` is load-bearing: runuser runs PAM
-        //    (`pam_getenvlist()`) in all cases as a final env-modification
-        //    step. Without an explicit whitelist, PAM-based env policies
-        //    (`/etc/security/pam_env.conf`) can strip language-runtime
-        //    vars like `NODE_PATH`/`PYTHONPATH`, making the host's MCP
-        //    server resolution non-deterministic across distros. HOME is
-        //    deliberately excluded from the whitelist — we want runuser to
-        //    reset it to the target user's home (the agent's `/workspace`),
-        //    not preserve Saturn root's HOME.
+        // 1. Direct exec, or (UID drop) via `runuser`. Never `sh -c` (breaks
+        //    rmcp's stdio framing). Whitelist is load-bearing: runuser's PAM
+        //    strips NODE_PATH/PYTHONPATH without it; HOME excluded so it resets.
         let mut cmd = if let Some(user) = &spawn_config.run_as_user {
             let whitelist = sandbox::SAFE_ENV_FORWARD_MCP
                 .iter()
@@ -99,28 +78,23 @@ impl McpHandle {
             c
         };
 
-        // 2. Scrub inherited env down to the MCP-safe allowlist. This is the
-        //    critical step that closes the `printenv SATURN_CREDENTIALS__KEY`
-        //    exfil path. Without env_clear, the child sees the entire Saturn
-        //    process env.
+        // 2. Scrub inherited env to the MCP-safe allowlist — closes the
+        //    `printenv SATURN_CREDENTIALS__KEY` exfil path.
         sandbox::apply_safe_env(&mut cmd, sandbox::SAFE_ENV_FORWARD_MCP);
 
-        // 3. Layer per-integration credentials on top. `spec.env` is the
-        //    documented overlay for things like `SLACK_BOT_TOKEN`,
-        //    `TELEGRAM_BOT_TOKEN`, etc. — caller-intentional, post-scrub.
+        // 3. Layer per-integration credentials (`spec.env`, e.g.
+        //    SLACK_BOT_TOKEN) on top — caller-intentional, applied post-scrub.
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
 
-        // 4. kill_on_drop — belt-and-suspenders on top of rmcp's own
-        //    DropGuard, covering the early-failure window between spawn and
-        //    handshake completion.
+        // 4. kill_on_drop: belt-and-suspenders alongside rmcp's DropGuard for
+        //    the early-failure window between spawn and handshake.
         cmd.kill_on_drop(true);
 
-        // 5. Linux: apply Landlock in the forked child before exec. Closure
-        //    must own its policy clone because pre_exec runs after fork.
-        //    Landlock persists across exec — runuser's exec into the MCP
-        //    binary keeps the restriction.
+        // 5. Linux: Landlock in the forked child before exec (closure owns
+        //    its policy clone since pre_exec runs post-fork); persists
+        //    across runuser's exec into the MCP binary.
         #[cfg(target_os = "linux")]
         {
             if spawn_config.sandbox.enabled {
@@ -148,11 +122,9 @@ impl McpHandle {
     }
 
     /// Lower-level entry: handshake against a pre-built transport. Used by
-    /// tests with a duplex-pipe-backed fake server so CI runs offline. Also
-    /// the natural injection point for future HTTP / SSE transports.
-    ///
-    /// Status mirroring is the supervisor's job; this method only returns
-    /// errors and lets the supervisor decide what string to write.
+    /// tests with a duplex-pipe fake server (CI runs offline); also the
+    /// injection point for future HTTP/SSE transports. Status mirroring is
+    /// the supervisor's job — this only returns errors.
     pub(super) async fn start_with_transport<T, E, A>(
         spec: McpServerSpec,
         transport: T,
@@ -198,17 +170,12 @@ mod tests {
         }
     }
 
-    /// Critical Bundle A regression: Saturn process secrets (the credential
-    /// encryption key, the session secret, provider API keys) must never
-    /// leak into a spawned MCP child via inheritance. Set a canary
-    /// `SATURN_LEAK_CANARY_MCP_*` var in the parent env, build the
-    /// post-hardening Command, spawn `/usr/bin/printenv <var>`, and
-    /// assert printenv reports the var is absent.
+    /// Regression: Saturn secrets (credential key, session secret, provider
+    /// keys) must never leak into a spawned MCP child via env inheritance.
     #[tokio::test]
     async fn mcp_spawn_strips_ams_secrets() {
         let var = "SATURN_LEAK_CANARY_MCP_STRIP";
-        // SAFETY: distinctive variable name, single setter/reader in this
-        // test. Matches the pattern oneshot.rs uses for its parallel test.
+        // SAFETY: distinctive var name, single setter/reader — no cross-test races.
         unsafe {
             std::env::set_var(var, "should-not-leak");
         }
@@ -236,10 +203,8 @@ mod tests {
         );
     }
 
-    /// Per-integration credentials in `spec.env` must reach the child
-    /// (this is the documented overlay path for SLACK_BOT_TOKEN,
-    /// TELEGRAM_BOT_TOKEN, etc.). The env-scrub closes the Saturn-leak
-    /// path WITHOUT closing this overlay path.
+    /// Regression: per-integration env (`spec.env`, e.g. SLACK_BOT_TOKEN)
+    /// must survive the scrub that blocks Saturn-secret leaks.
     #[tokio::test]
     async fn mcp_spawn_preserves_per_integration_env() {
         let var = "MCP_OVERLAY_TEST_VAR";
@@ -269,13 +234,9 @@ mod tests {
         );
     }
 
-    /// The production Docker path sets `run_as_user = Some("agent")` so
-    /// MCP children drop UID via runuser. This test exercises the argv
-    /// shape *without* actually invoking runuser (which would require
-    /// root). Asserts: `runuser -u <user> --whitelist-environment=<csv>
-    /// -- <command> <args...>` with no `sh -c` and with the language-
-    /// runtime vars listed in the whitelist (so PAM's pam_env step
-    /// doesn't strip them).
+    /// Docker sets `run_as_user = Some("agent")` for a UID-dropped runuser
+    /// wrap; asserts the argv shape (no `sh -c`, whitelist covers
+    /// language-runtime vars) without actually invoking runuser (needs root).
     #[test]
     fn mcp_spawn_with_run_as_user_wraps_runuser_with_env_whitelist() {
         let mut env = HashMap::new();
@@ -313,9 +274,8 @@ mod tests {
             "NODE_PATH",
             "PYTHONPATH",
             "NVM_DIR",
-            // Per-integration env var name (TG_BOT_TOKEN) must also be
-            // whitelisted, otherwise runuser/PAM could drop credentials
-            // we just overlaid.
+            // TG_BOT_TOKEN must also be whitelisted or PAM could drop the
+            // credential we just overlaid.
             "TG_BOT_TOKEN",
         ] {
             assert!(
@@ -325,9 +285,8 @@ mod tests {
                 whitelist_arg
             );
         }
-        // HOME deliberately excluded so runuser resets it to target user's home.
-        // Allow it to appear inside another var (e.g. "NPM_CONFIG_PREFIX"),
-        // but not as a standalone CSV token.
+        // HOME deliberately excluded (runuser resets it to the target user's
+        // home); allowed inside another var name, not as a standalone CSV token.
         let csv = whitelist_arg
             .trim_start_matches("--whitelist-environment=")
             .to_string();
@@ -354,10 +313,8 @@ mod tests {
         }
     }
 
-    /// Counter-test for the env scrub: language-runtime vars in
-    /// `SAFE_ENV_FORWARD_MCP` (NODE_PATH here) must still reach the
-    /// child, otherwise `npx`-style MCP servers can fail to resolve
-    /// their interpreter on hosts that need them.
+    /// Regression: `SAFE_ENV_FORWARD_MCP` vars (NODE_PATH) must still reach
+    /// the child, or `npx`-style MCP servers fail to resolve their interpreter.
     #[tokio::test]
     async fn mcp_spawn_forwards_node_runtime_env() {
         let var = "NODE_PATH";

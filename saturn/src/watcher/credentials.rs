@@ -1,23 +1,13 @@
-//! Credential resolution for watcher polls — the phase between "watcher is
-//! due" and "dispatch the poll".
+//! Credential resolution for watcher polls: between watcher-due and dispatch.
 
 use crate::api::integrations::CredentialRef;
 use crate::credentials::CredentialKey;
 use crate::db::{self, SqlitePool};
 use tracing::warn;
 
-/// Resolve and decrypt every `credential_refs` entry into `(env_name,
-/// plaintext)` pairs, in ref order. Each ref resolves id-first (the stable
-/// link), falling back to the legacy name for refs the startup reconcile
-/// hasn't backfilled yet. Lookups are batched into at most two queries —
-/// one `id IN (...)`, then one `name IN (...)` for the refs whose id
-/// missed (or that carry no id) — with per-ref semantics identical to a
-/// sequential id-then-name lookup.
-///
-/// All three failure classes (DB error, missing credential, decrypt
-/// failure) abort the whole resolution and return the agent-facing error
-/// summary; the caller routes it through a single
-/// `handle_error(..., "credential_error", ...)` call.
+/// Resolve + decrypt `credential_refs` into `(env_name, plaintext)` pairs.
+/// Each ref resolves id-first, falling back to legacy name lookup, batched
+/// into at most two queries; any failure aborts with an agent-facing error.
 pub(super) async fn resolve_poll_credentials(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
@@ -77,8 +67,7 @@ pub(super) async fn resolve_poll_credentials(
     Ok(plaintext)
 }
 
-/// Log + format a credential-lookup DB failure into the agent-facing
-/// summary string.
+/// Log + format a credential-lookup DB failure into an agent-facing message.
 fn db_error_summary(integration_id: &str, e: &sqlx::Error) -> String {
     warn!(integration_id = %integration_id, error = %e, "watcher: credential lookup DB error");
     format!("credential lookup db error: {}", e)

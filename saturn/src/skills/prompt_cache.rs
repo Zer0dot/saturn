@@ -1,25 +1,15 @@
 //! In-memory freeze for the Level-1 SKILLS system-prompt section.
 //!
-//! The SKILLS section is deterministic from the skill set, so rebuilding it
-//! live every turn is correct — but the instant a skill is authored it changes
-//! the system-prompt front, which (with prompt caching on) invalidates the
-//! entire cached history behind it. To keep the cached prefix stable we freeze
-//! the rendered section per agent and refresh it only at boundaries: compaction
-//! (the prefix is busting anyway → free) or every `section_refresh_turns` turns.
-//!
-//! Mirrors [`crate::skills::scout::ScoutTracker`]: an in-memory map owned by the
-//! dispatcher and cloned into each executor. Resets on restart (one rebuild per
-//! agent), which is fine and avoids a schema change. Keyed by the agent's
-//! parent for forks (`ephemeral_parent_id.unwrap_or(agent_id)` at the call
-//! site), so a fork reuses its target's frozen section and the fork/target
-//! prompt prefix stays byte-identical (preserving cross-fork cache sharing).
+//! Rebuilding it every turn is correct but busts the prompt cache by
+//! changing the prefix; freezing per agent and refreshing only at
+//! compaction or every `section_refresh_turns` keeps it stable. Keyed by
+//! fork parent so fork/target prompts stay byte-identical, sharing cache.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// One agent's frozen SKILLS section. `section = None` means "built, but no
-/// skills exist" (distinct from "no entry yet", which is map-absence). Fields
-/// private; the type is public only because it appears in [`SkillsPromptCache`].
+/// One agent's frozen SKILLS section; `section: None` = built-with-no-skills
+/// (distinct from map-absence = no entry yet). Public only for `SkillsPromptCache`.
 pub struct FrozenSkills {
     section: Option<String>,
     turns_since_build: u32,
@@ -28,15 +18,14 @@ pub struct FrozenSkills {
 /// Shared per-agent freeze, keyed by the agent (or its parent, for forks).
 pub type SkillsPromptCache = Arc<Mutex<HashMap<String, FrozenSkills>>>;
 
-/// Construct an empty cache for the dispatcher to own and clone into executors.
+/// Empty cache for the dispatcher to own and clone into executors.
 pub fn new_cache() -> SkillsPromptCache {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Tick `key`'s turn counter and report whether the section must be (re)built
-/// this turn: true when there's no snapshot yet, the staleness ceiling is hit,
-/// or `refresh_turns == 0` (freeze disabled → rebuild every turn). A poisoned
-/// lock returns true (rebuild) — correctness over cache efficiency.
+/// Ticks `key`'s turn counter; true if rebuild needed (no snapshot, ceiling
+/// hit, or `refresh_turns == 0`). Poisoned lock also returns true
+/// (correctness over cache).
 pub fn needs_build(cache: &SkillsPromptCache, key: &str, refresh_turns: u32) -> bool {
     let Ok(mut map) = cache.lock() else {
         return true;
@@ -50,7 +39,7 @@ pub fn needs_build(cache: &SkillsPromptCache, key: &str, refresh_turns: u32) -> 
     }
 }
 
-/// The frozen section for `key`, if a snapshot exists (inner `None` = no skills).
+/// Frozen section for `key`, if it exists (inner `None` = no skills).
 pub fn cached_section(cache: &SkillsPromptCache, key: &str) -> Option<String> {
     cache.lock().ok()?.get(key)?.section.clone()
 }
@@ -68,8 +57,8 @@ pub fn store(cache: &SkillsPromptCache, key: &str, section: Option<String>) {
     }
 }
 
-/// Drop `key`'s snapshot so the next turn rebuilds. Called when the agent
-/// compacts (the cached prefix is busting regardless, so refreshing is free).
+/// Drop `key`'s snapshot so the next turn rebuilds; called on compaction
+/// (the cached prefix busts anyway, so refreshing is free).
 pub fn invalidate(cache: &SkillsPromptCache, key: &str) {
     if let Ok(mut map) = cache.lock() {
         map.remove(key);

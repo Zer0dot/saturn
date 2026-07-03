@@ -1,16 +1,9 @@
-//! Behavioral coverage for `POST /agents/clear-all` (canvas-wide drain).
-//!
-//! Locks the contract:
-//! - Pass 1: per agent, fail outgoing asks + awaiting-user callbacks.
-//! - Pass 2: per agent, drain unprocessed inbox messages (sweeps Pass 1's
-//!   cascade byproducts + pre-existing queued work via
-//!   `apply_inbox_message_cascade`).
-//! - Cascade-dedup guard: callbacks already failed by Pass 1 don't
-//!   re-emit `CallbackFailed` / `UserCallbackFailed` SSE on the Pass 2
-//!   drain.
-//! - `AgentsInboxesCleared` SSE event fires once at the end with aggregate
-//!   counters.
-//! - Terminated agents are skipped (list filter).
+//! Behavioral coverage for `POST /agents/clear-all` (canvas-wide drain):
+//! Pass 1 fails each agent's outgoing asks + awaiting-user callbacks; Pass 2
+//! drains inboxes (Pass 1 byproducts + pre-existing queued work) via
+//! `apply_inbox_message_cascade`. Dedup guard: callbacks Pass 1 already
+//! failed don't re-emit SSE during the Pass 2 drain. `AgentsInboxesCleared`
+//! fires once at the end with aggregate counts; terminated agents skipped.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -69,8 +62,7 @@ async fn clear_all_skips_terminated_agents() {
     db::transition_agent_status(&pool, &dead.id, AgentStatus::Idle, AgentStatus::Terminated)
         .await
         .unwrap();
-    // Inject a message directly into the terminated agent's inbox — clear-all
-    // must NOT touch it (terminated agents are excluded from list_agents).
+    // Injected directly since terminated agents are excluded from list_agents.
     crate::common::create_test_message(&pool, &dead.id, "untouched").await;
     crate::common::create_test_message(&pool, &alive.id, "queued").await;
 
@@ -95,9 +87,8 @@ async fn clear_all_skips_terminated_agents() {
 
 #[tokio::test]
 async fn clear_all_fails_outgoing_asks_and_drains_pass1_byproducts() {
-    // A asks B; B asks A. Clear-all's Pass 1 writes cascade callback_failed
-    // messages into both inboxes (A's into B, B's into A). Pass 2 drains
-    // those byproducts. Net: NEITHER inbox has any leftover after the loop.
+    // A asks B, B asks A: Pass 1 writes cascade callback_failed into both
+    // inboxes, Pass 2 drains those byproducts — neither inbox has leftovers.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let a = crate::common::create_test_agent(&pool, "a", None).await;
     let b = crate::common::create_test_agent(&pool, "b", None).await;
@@ -116,7 +107,6 @@ async fn clear_all_fails_outgoing_asks_and_drains_pass1_byproducts() {
         "both A→B and B→A failed"
     );
 
-    // Both callbacks Failed.
     for cb_id in [&cb_a_asks_b.id, &cb_b_asks_a.id] {
         let cb = db::get_callback(&pool, cb_id).await.unwrap().unwrap();
         assert_eq!(cb.status, CallbackStatus::Failed);
@@ -167,11 +157,8 @@ async fn clear_all_fails_awaiting_user_callbacks() {
 
 #[tokio::test]
 async fn clear_all_dedup_guard_prevents_double_cascade() {
-    // Locks the cascade-dedup guard in `apply_inbox_message_cascade`. Setup
-    // mimics Pass 1's effect: a callback_request message exists in the
-    // responder's inbox + the linked callback is already failed. Pass 2's
-    // drain MUST NOT re-cascade (write a duplicate callback_failed message
-    // into the asker's inbox).
+    // Pins the cascade-dedup guard: mimics Pass 1 already having failed the
+    // callback + queued a callback_request; Pass 2 must not re-cascade.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let asker = crate::common::create_test_agent(&pool, "asker", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -196,8 +183,7 @@ async fn clear_all_dedup_guard_prevents_double_cascade() {
         .execute(&pool)
         .await
         .unwrap();
-    // Seed a callback_request message into the responder's inbox that
-    // points at the (now-failed) callback.
+    // Seed a callback_request in the responder's inbox pointing at it.
     db::create_message(
         &pool,
         &MessageSender::Agent(asker.id.clone()),
@@ -217,10 +203,8 @@ async fn clear_all_dedup_guard_prevents_double_cascade() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Dedup-guard observable side-effect: cascade did NOT write a
-    // callback_failed message into the asker's inbox for this pre-failed
-    // callback. Without the guard, `apply_inbox_message_cascade` would
-    // re-fire CallbackFailed and write a cascade inbox message.
+    // Without the guard, the cascade would re-fire CallbackFailed and write
+    // a duplicate message into the asker's inbox for this pre-failed callback.
     let asker_inbox = db::get_agent_inbox(&pool, &asker.id, false).await.unwrap();
     assert!(
         asker_inbox.is_empty(),

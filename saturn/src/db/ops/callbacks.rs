@@ -6,11 +6,8 @@ use tracing::warn;
 use super::agents::{row_to_agent, AGENT_COLUMNS_A};
 use super::{new_id, now};
 
-/// Classify a callback by what it IS. Precedence: a credential-collection
-/// callback (a `purpose` is set) and a system-asker signal are not "questions",
-/// so they're classified before `Ask`; everything else with no question is a
-/// bare `Spawn` request-callback. Single source for the two construction sites
-/// (`row_to_callback` + `create_callback`) so they can't drift.
+/// Classifies callback kind by precedence: purpose set→Credential, system
+/// asker→Signal, question/sub_questions→Ask, else Spawn. Shared to avoid drift.
 fn classify_callback_kind(
     asker: &MessageSender,
     purpose: Option<&str>,
@@ -79,26 +76,16 @@ fn row_to_callback(r: CallbackRow) -> Callback {
 
 const CALLBACK_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, status, created_at, expected_wait_secs, last_pinged_at, target_user_id, question, options, sub_questions, purpose, purpose_ref, response_payload, resolved_at, fail_reason";
 
-/// `fail_reason` wire string set when a callback fails because its asker (not
-/// its responder) went away — matches the `CallbackFailed.reason` the lifecycle
-/// cascade emits. Bound (not inlined) so the two fail-paths stay in lockstep.
+/// fail_reason for asker-terminated-first; const keeps both fail-paths in sync.
 const ASKER_TERMINATED_REASON: &str = "asker_terminated";
 
-/// SELECT for callback reads that need the derived `target_id` (the persistent
-/// target behind a responder fork). Columns are `c.`-qualified because the
-/// `agents` join shares names (`id`/`status`/`created_at`); `target_id` is the
-/// `COALESCE` of the fork's parent and the raw `to_agent`. Append a `WHERE`.
+/// SELECT with derived `target_id` (COALESCE ephemeral_parent_id else to_agent);
+/// `c.`-qualified since the `agents` join shares column names. Caller appends WHERE.
 const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
 
-/// Find idle agents with pending callbacks that are due for a ping.
-///
-/// Three-branch timing:
-/// 1. First ping, no outbound pending → fire now (zombie short-circuit; agent
-///    has come to rest with no delegated work and an unfulfilled obligation).
-/// 2. First ping, outbound pending → wait `expected_wait_secs` (legitimate
-///    delegator grace; child gets time to respond before we eat a turn
-///    asking the parent to send a status update).
-/// 3. Subsequent ping → throttled by `last_pinged_at + ping_interval_secs`.
+/// Idle agents with pending callbacks due for a ping: (1) no outbound
+/// pending → fire now; (2) outbound pending → wait `expected_wait_secs`;
+/// (3) else throttled by `last_pinged_at + ping_interval_secs`.
 pub async fn list_agents_needing_callback_ping(
     pool: &SqlitePool,
     ping_interval_secs: u64,
@@ -130,16 +117,14 @@ pub async fn list_agents_needing_callback_ping(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Get pending callback details for an agent that are due for a ping.
-/// Returns: callback ID, requester name, and original message.
-/// Same three-branch timing as `list_agents_needing_callback_ping`.
+/// Pending callback details (id, requester name, original message) due for
+/// a ping. Same three-branch timing as `list_agents_needing_callback_ping`.
 pub async fn get_pending_callback_details(
     pool: &SqlitePool,
     agent_id: &str,
     ping_interval_secs: u64,
 ) -> Result<Vec<(String, String, String)>, sqlx::Error> {
     let ts = now();
-    // Join callbacks → messages (to get original payload) and agents (to get requester name)
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT c.id, COALESCE(a.title, 'unknown'), COALESCE(m.payload, 'no message found')
          FROM callbacks c
@@ -185,20 +170,9 @@ pub async fn mark_callbacks_pinged(
     Ok(())
 }
 
-// =============================================================================
-// Callback Operations
-// =============================================================================
-
-/// Create a callback obligation.
-///
-/// - `asker` carries the originator identity. Agent and user asks set
-///   `MessageSender::{Agent,User}(id)`; ephemeral-schedule fork spawn callbacks
-///   set `MessageSender::System`.
-/// - `to_agent: None` = user-facing callback (from `ask_user`); `Some(id)` = agent-to-agent.
-/// - `target_user: Some(id)` restricts which user can fulfill (strict targeting).
-///   Only meaningful when `to_agent` is `None`. If `None`, any authenticated user can answer.
-///
-/// Sacred invariant: agents cannot be auto-terminated while they hold pending obligations.
+/// Create a callback obligation. `to_agent: None` = user-facing (ask_user),
+/// `Some(id)` = agent-to-agent. `target_user` restricts who may fulfill
+/// (only meaningful when `to_agent` is None); blocks holder termination.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_callback<'e, E>(
     executor: E,
@@ -264,13 +238,8 @@ where
     })
 }
 
-/// Persist the responder's answer on the callback row. Called from
-/// `send_message`'s fulfill path before flipping the callback to `fulfilled`,
-/// for every asker kind. Originally user-only (users have no inbox, so the
-/// column was the delivery channel); broadened to all askers so a future
-/// `GET /agents/{id}/asked-questions` endpoint can backfill SSE-missed
-/// callback responses by column lookup rather than joining through
-/// `messages`. `GET /callbacks/asked` still reads it for user-askers.
+/// Persist the responder's answer on the callback row (all asker kinds);
+/// read surfaces use the column instead of joining through `messages`.
 pub async fn set_callback_response_payload(
     pool: &SqlitePool,
     callback_id: &str,
@@ -284,8 +253,7 @@ pub async fn set_callback_response_payload(
     Ok(())
 }
 
-/// User's outbound callbacks — pending and recently-fulfilled with response.
-/// Strictly filtered by user-asker rows so multiplayer users only see their own asks.
+/// User's outbound callbacks, filtered to their own asks (multiplayer scoping).
 pub async fn get_user_asked_callbacks(
     pool: &SqlitePool,
     user_id: &str,
@@ -302,12 +270,8 @@ pub async fn get_user_asked_callbacks(
     .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
-/// Atomically claim a pending callback as fulfilled. The `status = 'pending'`
-/// guard makes this a compare-and-swap: when two fulfillment paths race on the
-/// same callback, exactly one UPDATE touches a row. Returns `true` to the caller
-/// that won the claim (it alone owns response-payload persistence and the inbox
-/// `CallbackResponse` message), `false` to a loser whose row was already
-/// resolved — that caller must NOT enqueue a duplicate response.
+/// CAS-claim a callback as fulfilled (`status='pending'` guard); `true` =
+/// winner (sole owner of response delivery), `false` loser must not enqueue.
 pub async fn fulfill_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let res =
         sqlx::query("UPDATE callbacks SET status = 'fulfilled', resolved_at = ? WHERE id = ? AND status = 'pending'")
@@ -318,13 +282,8 @@ pub async fn fulfill_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx:
     Ok(res.rows_affected() == 1)
 }
 
-/// Compensating revert for a CAS claim whose immediate follow-up write failed
-/// before any response was delivered. Flips `fulfilled` back to `pending` so the
-/// caller can retry and the response is not lost. Guarded on `status =
-/// 'fulfilled'` so it only ever undoes a claim this request still owns — it can
-/// never resurrect a `failed` callback or a claim a concurrent path has since
-/// resolved. Only sound to call before the inbox `CallbackResponse` message
-/// exists (no delivery to roll back). Returns `true` if a row was reverted.
+/// Revert a CAS claim to `pending` (guarded by `status='fulfilled'` so it
+/// can't resurrect a failed callback); sound only before the inbox response exists.
 pub async fn reopen_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let res = sqlx::query(
         "UPDATE callbacks SET status = 'pending', resolved_at = NULL WHERE id = ? AND status = 'fulfilled'",
@@ -335,10 +294,8 @@ pub async fn reopen_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::
     Ok(res.rows_affected() == 1)
 }
 
-/// Shared core of every fail path: flip one callback row to `failed`,
-/// stamping `resolved_at` + `fail_reason`. Generic over the executor so the
-/// transactional cascade paths and the plain pool path issue the identical
-/// UPDATE — the four fail flows must not drift on this statement.
+/// Shared fail-path UPDATE (→ `failed`, stamps `resolved_at`/`fail_reason`);
+/// executor-generic so transactional and pool fail flows can't drift.
 async fn mark_callback_failed<'e, E>(executor: E, id: &str, reason: &str) -> Result<(), sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -358,8 +315,7 @@ pub async fn fail_callback(pool: &SqlitePool, id: &str, reason: &str) -> Result<
     mark_callback_failed(pool, id, reason).await
 }
 
-/// Get callbacks that this agent must fulfill (obligations).
-/// Agents cannot terminate while they have pending obligations.
+/// Callbacks this agent must fulfill; blocks termination while pending.
 pub async fn get_pending_obligations(
     pool: &SqlitePool,
     agent_id: &str,
@@ -374,7 +330,7 @@ pub async fn get_pending_obligations(
     .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
-/// Get a callback by ID (for validation).
+/// Get a callback by ID.
 pub async fn get_callback(pool: &SqlitePool, id: &str) -> Result<Option<Callback>, sqlx::Error> {
     sqlx::query_as::<_, CallbackRow>(&format!(
         "SELECT {CALLBACK_COLUMNS}
@@ -386,8 +342,7 @@ pub async fn get_callback(pool: &SqlitePool, id: &str) -> Result<Option<Callback
     .map(|opt| opt.map(row_to_callback))
 }
 
-/// Get callbacks this agent is waiting for (sent CallbackRequest, awaiting response).
-/// Agents cannot terminate while awaiting callbacks.
+/// Callbacks this agent awaits; blocks termination while pending.
 pub async fn get_awaiting_callbacks(
     pool: &SqlitePool,
     agent_id: &str,
@@ -402,16 +357,9 @@ pub async fn get_awaiting_callbacks(
     .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
-/// Outbound pending callback with the target agent's title and status joined in.
-/// Used by the `list_pending_callbacks` tool so agents can see who they're waiting on
-/// — and whether that agent is still alive — before spawning a replacement.
-///
-/// `response_queued` is true when the callback has already been fulfilled by
-/// the responder but the response message is still sitting in the caller's
-/// inbox unprocessed. This happens when many siblings reply near-simultaneously:
-/// Saturn processes one message per turn, so responses #2..N wait. Without this
-/// flag, the caller sees those callbacks "drop off" the pending list and may
-/// wrongly respawn agents whose answers are already on the way.
+/// Outbound pending callback with target title/status joined for display.
+/// `response_queued` = fulfilled but still unprocessed in the inbox — without
+/// it, callers would respawn agents already answering.
 #[derive(Debug, Clone)]
 pub struct OutboundPendingCallback {
     pub id: String,
@@ -422,8 +370,7 @@ pub struct OutboundPendingCallback {
     pub expected_wait_secs: i64,
     pub last_pinged_at: Option<i64>,
     pub question: Option<String>,
-    /// Batched ask: the per-question list when this callback carried 2+ questions
-    /// (scalar `question` is NULL in that case). `None` for single-question/agent asks.
+    /// Per-question list for batched asks (scalar `question` NULL then).
     pub sub_questions: Option<Vec<SubQuestion>>,
     pub response_queued: bool,
 }
@@ -432,12 +379,8 @@ pub async fn list_outbound_pending_callbacks(
     pool: &SqlitePool,
     from_agent: &str,
 ) -> Result<Vec<OutboundPendingCallback>, sqlx::Error> {
-    // Two buckets unioned:
-    //   1. status = 'pending' — responder hasn't replied yet (response_queued = 0).
-    //   2. status = 'fulfilled' AND a corresponding callback_response message is
-    //      still unprocessed in the caller's inbox (response_queued = 1).
-    // Both are "open from the caller's perspective" — the caller hasn't seen
-    // the answer in history yet, so listing them prevents duplicate respawns.
+    // Union: pending rows + fulfilled rows whose response message is still
+    // unprocessed in the caller's inbox — both are open to the caller.
     let rows: Vec<(String, Option<String>, Option<String>, Option<String>, i64, i64, Option<i64>, Option<String>, Option<String>, i64)> = sqlx::query_as(
         "SELECT * FROM (
            SELECT c.id, c.to_agent, a.title, a.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.question, c.sub_questions, 0 as response_queued
@@ -496,9 +439,7 @@ pub async fn list_outbound_pending_callbacks(
         .collect())
 }
 
-/// Inbound pending obligation: a callback this agent owes a response on,
-/// joined with the requester's title for display. Mirrors `OutboundPendingCallback`
-/// so the `list_pending_callbacks` tool can surface both directions symmetrically.
+/// Callback this agent owes a response on, with requester title for display.
 #[derive(Debug, Clone)]
 pub struct InboundPendingObligation {
     pub id: String,
@@ -514,8 +455,7 @@ pub async fn list_inbound_pending_obligations(
     pool: &SqlitePool,
     to_agent: &str,
 ) -> Result<Vec<InboundPendingObligation>, sqlx::Error> {
-    // LEFT JOIN keyed on agent-asker rows only — user/system askers join NULL
-    // and the consumer renders them via the (None, None) display arm.
+    // LEFT JOIN matches agent askers only; user/system askers join NULL.
     let rows: Vec<(
         String,
         Option<String>,
@@ -563,8 +503,8 @@ pub async fn list_inbound_pending_obligations(
         .collect())
 }
 
-/// Handle forced termination: mark pending obligations as failed, send CallbackFailed messages.
-/// Wrapped in a transaction to avoid partial failure (some callbacks failed, others orphaned).
+/// On forced termination: fail pending obligations + send CallbackFailed
+/// messages, in one transaction to avoid partial failure.
 pub async fn fail_pending_obligations(
     pool: &SqlitePool,
     dead_agent_id: &str,
@@ -572,7 +512,7 @@ pub async fn fail_pending_obligations(
 ) -> Result<Vec<Callback>, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
-    // Read obligations INSIDE the transaction to avoid race conditions
+    // Read obligations inside the transaction to avoid races.
     let obligations: Vec<Callback> = sqlx::query_as::<_, CallbackRow>(&format!(
         "SELECT {CALLBACK_COLUMNS}
          FROM callbacks WHERE to_agent = ? AND to_agent IS NOT NULL AND status = 'pending'"
@@ -592,17 +532,13 @@ pub async fn fail_pending_obligations(
     for callback in &obligations {
         mark_callback_failed(&mut *tx, &callback.id, reason.as_str()).await?;
 
-        // Notify the asker via their inbox — but only for agent-asker
-        // callbacks. User/system askers have no inbox; the lifecycle layer
-        // emits `UserCallbackFailed` SSE for user askers when it reads the
-        // returned Vec<Callback>, and system askers need no notification.
+        // Inbox notify agent askers only; user/system askers have no inbox
+        // (user askers get `UserCallbackFailed` SSE from the lifecycle layer).
         if let MessageSender::Agent(asker_agent) = &callback.asker {
             let msg_id = new_id();
             let ts = now();
-            // Raw insert (mid-transaction; create_message takes only &SqlitePool).
-            // Sender attribution via (sender_kind, sender_id); omitting them
-            // would default to 'user' + NULL and misattribute the cascade
-            // message as from a phantom unknown user.
+            // Raw insert (create_message can't run mid-transaction). Explicit
+            // (sender_kind, sender_id) — defaults would misattribute to a user.
             sqlx::query(
                 "INSERT INTO messages (id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
                  VALUES (?, ?, 'callback_failed', NULL, ?, ?, 0, ?, NULL, 'agent', ?)",
@@ -623,17 +559,9 @@ pub async fn fail_pending_obligations(
     Ok(obligations)
 }
 
-/// Fail callbacks where this agent is the asker (agent-asker rows matching
-/// `dead_agent_id`) and an agent — not the user — is the responder. Used for
-/// the ephemeral cascade: when an ephemeral fork terminates, any outstanding
-/// asks it made should fail so downstream ephemeral forks (that were going to
-/// answer this agent) can cascade-terminate via their own
-/// `auto_terminate_after_callback` hooks.
-///
-/// Returns the failed callbacks so the caller can both emit `CallbackFailed`
-/// SSE events and fire `lifecycle::maybe_auto_terminate_after_callback` for each
-/// `to_agent` — that's the cascade engine. Wrapped in a transaction to avoid
-/// partial failure. Mirrors `fail_pending_obligations` but inverse-direction.
+/// Fail this dead asker's pending agent-responder asks (ephemeral cascade:
+/// downstream forks then auto-terminate). Returns failed callbacks so the
+/// caller can emit SSE + fire per-`to_agent` cascade hooks. Transactional.
 pub async fn fail_outgoing_asks(
     pool: &SqlitePool,
     dead_agent_id: &str,
@@ -682,9 +610,8 @@ pub async fn fail_outgoing_asks(
     Ok(asks)
 }
 
-/// Cancel pending user-facing callbacks (from ask_user) when the asking agent is
-/// terminated. Returns the IDs of the callbacks that were failed so callers can
-/// emit matching SSE events.
+/// Fail pending ask_user callbacks when the asking agent terminates;
+/// returns failed IDs so callers can emit matching SSE events.
 pub async fn fail_awaiting_user_callbacks(
     pool: &SqlitePool,
     agent_id: &str,
@@ -704,10 +631,8 @@ pub async fn fail_awaiting_user_callbacks(
     Ok(ids.into_iter().map(|(id,)| id).collect())
 }
 
-/// Get all pending user-facing callbacks this user can answer: untargeted (any
-/// user) plus those specifically targeted at this user. Excludes callbacks
-/// targeted at other users. Used by `GET /callbacks/pending` to prepopulate
-/// questions when a user logs in.
+/// Pending user-facing callbacks this user can answer: untargeted plus
+/// those targeted at this user (excludes other users' targeted asks).
 pub async fn get_pending_user_callbacks(
     pool: &SqlitePool,
     user_id: &str,
@@ -725,10 +650,8 @@ pub async fn get_pending_user_callbacks(
     .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
-/// Every question asked OF an agent: callbacks whose responder is an ephemeral
-/// fork of `agent_id`, across ALL asker kinds (agent / user / system). Canvas-
-/// shared (no per-user scoping) — backs the visualizer's Asked tab on refresh.
-/// Paginated, newest first.
+/// Questions asked OF an agent (responder is one of its ephemeral forks),
+/// all asker kinds, canvas-shared. Paginated, newest first.
 pub async fn get_asked_questions_for_agent(
     pool: &SqlitePool,
     agent_id: &str,
@@ -749,10 +672,9 @@ pub async fn get_asked_questions_for_agent(
     .map(|rows| rows.into_iter().map(row_to_callback).collect())
 }
 
-/// A single callback visible to `user_id`. Agent/system callbacks are canvas-
-/// shared (visible to any authed user, matching `/agents/{id}/callbacks`); a
-/// user-asker callback is private to its asker or its targeted answerer.
-/// Returns `None` (→ 404) otherwise, so a caller can't probe others' asks.
+/// One callback visible to `user_id`: agent/system asks are canvas-shared;
+/// user asks are private to asker/targeted answerer. `None` otherwise so
+/// callers can't probe others' asks.
 pub async fn get_callback_visible_to_user(
     pool: &SqlitePool,
     id: &str,
@@ -771,10 +693,8 @@ pub async fn get_callback_visible_to_user(
     .map(|opt| opt.map(row_to_callback))
 }
 
-/// Unified user-scoped callback list. `role`: `"asked"` (callbacks this user
-/// asked) or `"pending"` (user-facing callbacks this user can answer). Optional
-/// `agent` filters by the derived persistent target; optional `status` filters
-/// lifecycle state. Paginated, newest first. The handler validates `role`.
+/// User-scoped callback list. `role`: asked (this user's asks) or pending
+/// (answerable by this user); optional agent/status filters. Newest first.
 pub async fn list_callbacks_for_user(
     pool: &SqlitePool,
     user_id: &str,
@@ -784,11 +704,11 @@ pub async fn list_callbacks_for_user(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    // Each role clause carries exactly one `?`, bound first as `user_id` below;
-    // the optional agent/status clauses then LIMIT/OFFSET bind in that order.
+    // Each role clause has exactly one `?` (user_id, bound first); then the
+    // optional agent/status clauses, then LIMIT/OFFSET, in that order.
     let role_clause = match role {
         CallbackRole::Asked => "c.sender_kind = 'user' AND c.sender_id = ?",
-        // user-facing, still open, untargeted or targeted at this user.
+        // User-facing, still open, untargeted or targeted at this user.
         CallbackRole::Pending => {
             "c.to_agent IS NULL AND c.status = 'pending' AND (c.target_user_id IS NULL OR c.target_user_id = ?)"
         }

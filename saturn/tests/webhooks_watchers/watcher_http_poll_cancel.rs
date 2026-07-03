@@ -1,13 +1,9 @@
-//! http_poll-mode cancellation coverage: cancelling a deleted watcher must
-//! reap the `post_process` subprocess tree, not just abort the in-process
-//! fetch. The shell-mode equivalent lives in `watcher_runtime.rs`; this proves
-//! the same reap holds when the in-flight await is the http_poll post_process
-//! `run_oneshot` (a different await topology — reqwest fetch, then shell).
+//! http_poll-mode cancellation: cancelling a deleted watcher must reap the
+//! `post_process` subprocess tree, not just abort the in-process fetch (shell
+//! mode is covered in `watcher_runtime.rs`).
 //!
-//! Own test binary because it sets `SATURN_TEST_ALLOW_LOOPBACK_SSRF` (wiremock
-//! binds to loopback, which the SSRF guard rejects by default). A separate
-//! binary keeps that env var off the rejection tests and makes the single
-//! `set_var` in this process sound.
+//! Own binary: sets `SATURN_TEST_ALLOW_LOOPBACK_SSRF` for wiremock's loopback
+//! bind, kept off the SSRF-rejection tests to keep the `set_var` sound.
 
 use saturn::api::integrations::{CredentialRef, HttpPollConfig, WatcherConfig, WatcherRequest};
 use saturn::config::Config;
@@ -38,8 +34,7 @@ async fn cancel_reaps_http_poll_post_process_subprocess() {
         }
     }
 
-    // Upstream getUpdates returns 200 so the in-process fetch succeeds and the
-    // poll proceeds to the post_process stage.
+    // Upstream getUpdates returns 200 so the fetch succeeds into post_process.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path_regex(r"^/bot.+/getUpdates$"))
@@ -59,9 +54,8 @@ async fn cancel_reaps_http_poll_post_process_subprocess() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pidfile = dir.path().join("pp.pid");
 
-    // post_process backgrounds a long-lived grandchild, records its pid, then
-    // blocks in `wait` — so the poll stays in-flight at the post_process stage
-    // (no fire, no self-timeout) until we cancel.
+    // post_process backgrounds a grandchild, records its pid, then blocks in
+    // `wait` — poll stays in-flight (no fire/self-timeout) until cancelled.
     let post_process = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
     let request_url = server.uri() + "/bot{{$credential}}/getUpdates?offset={{cursor}}&timeout=1";
 

@@ -1,19 +1,9 @@
 //! create_skill tool — an agent authors a reusable procedural skill.
 //!
-//! Writes a Claude-format SKILL.md (+ optional supporting files) under
-//! `config.skills.dir/<name>/`, attributes it to the calling agent, and indexes
-//! it. Authors **normal** skills only: it deliberately does NOT expose
-//! `disable-model-invocation` / `user-invocable` (operators set those via
-//! `PUT /skills`) — agent-authored skills are always agent- and user-invocable.
-//!
-//! Duplicate guards:
-//!   - exact name collision → hard error (point at `update_skill`);
-//!   - description trigram-Jaccard ≥ 0.5 vs any existing skill → a non-fatal
-//!     warning listing the close matches; the agent re-invokes with
-//!     `force: true` to author anyway.
-//!
-//! State-mutating, so it's on the ephemeral deny-list (a skill-execution fork
-//! can't author skills — only the persistent agent does).
+//! Writes a Claude-format SKILL.md (+ files) under `config.skills.dir/<name>/`,
+//! attributed to the caller; never exposes disable-model-invocation/user-invocable
+//! (operator-only). Exact-name collision errors; near-dupe description (Jaccard
+//! ≥0.5) warns, overridable with `force: true`. On the ephemeral deny-list.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, Skill};
@@ -24,14 +14,11 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tracing::info;
 
-/// Description-similarity warning threshold (trigram-Jaccard). Above this, an
-/// existing skill is close enough that the agent should confirm with `force`.
+/// Trigram-Jaccard threshold above which a skill is flagged near-duplicate.
 const SIMILARITY_THRESHOLD: f64 = 0.5;
 
-/// The agent a created skill is attributed to. A skill-scout fork authors on
-/// its PARENT's behalf — attribute to the parent (a live, accountable agent),
-/// not the ephemeral scout that's about to terminate. Falls back to the caller
-/// if a scout somehow has no parent. Non-scout callers own what they create.
+/// Resolves the skill's owner: a scout fork attributes to its parent (falls
+/// back to the caller if none); non-scout callers own what they create.
 pub(crate) fn resolve_author<'a>(
     is_skill_scout: bool,
     agent_id: &'a str,
@@ -118,8 +105,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(e.to_string());
     }
 
-    // Build + validate the frontmatter (normal skills only — no
-    // disable_model_invocation / user_invocable).
+    // Frontmatter: normal skills only (no disable_model_invocation/user_invocable).
     let mut fm = skills::models::Frontmatter {
         name: Some(name.to_string()),
         description: Some(description.to_string()),
@@ -204,8 +190,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("Failed to write skill: {}", e));
     }
 
-    // Supporting files — validate path + extension, then write. Roll back the
-    // whole skill on any failure so a half-written skill never indexes.
+    // Validate + write supporting files; roll back the whole skill on any failure.
     if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
         for f in files {
             let path = f.get("path").and_then(|v| v.as_str());
@@ -235,7 +220,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // Size cap — safeguard, same ceiling the REST surface enforces.
+    // Size cap matches the REST surface's ceiling.
     match skills::storage::skill_total_size(root, name) {
         Ok(total) if total > ctx.skills.max_skill_size_bytes => {
             let _ = skills::storage::soft_delete_skill(root, name);
@@ -265,9 +250,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // Scout-authored: drop a one-line notice into the parent's history so it
-    // (and the operator, via the SSE event) knows the library grew, without
-    // having to poll. Best-effort — a failed notice doesn't unwind the skill.
+    // Scout-authored: best-effort notify to parent's history; failure
+    // doesn't unwind the skill.
     if ctx.is_skill_scout {
         if let Some(parent) = ctx.ephemeral_parent_id {
             let note = format!(
@@ -303,11 +287,8 @@ mod tests {
 
     #[test]
     fn scout_attributes_to_parent_not_the_fork() {
-        // A scout fork authors on the parent's behalf → parent owns the skill.
         assert_eq!(resolve_author(true, "scout-fork", Some("parent")), "parent");
-        // Defensive: a scout with no parent falls back to itself.
         assert_eq!(resolve_author(true, "scout-fork", None), "scout-fork");
-        // A normal caller owns what it creates, parent field ignored.
         assert_eq!(resolve_author(false, "agent", Some("whatever")), "agent");
     }
 }

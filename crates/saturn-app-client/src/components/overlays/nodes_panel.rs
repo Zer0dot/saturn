@@ -1,15 +1,9 @@
-//! Floating glass panel listing every live (non-fork) agent. Replaces the
-//! legacy left sidebar. Click a row to select; click the already-selected row
-//! to pan the camera to it. Toggled by `N`. Uses the existing
-//! `UiState.sidebar_open` field as its visibility flag (semantically reused).
+//! Floating glass panel listing every live (non-fork) agent. Click a row to
+//! select, click again to pan to it. Toggled by `N`; visibility flag is
+//! `UiState.sidebar_open` (repurposed, kept for persisted-schema compat).
 //!
-//! A footer toggle reveals terminated agents (fetched on demand via
-//! `GET /agents?status=terminated`). Each terminated row offers a "Restore"
-//! action that arms restore-placement: the canvas's next click drops the
-//! revived agent at that coordinate (see `canvas.rs::onmouseup`).
-//!
-//! Status dot color comes from `helpers::color::node_fill` so it matches the
-//! canvas node. Status pill is mono-caps, Saturn-tinted.
+//! Footer toggle reveals terminated agents (fetched on demand); each offers
+//! "Restore", arming restore-placement for the canvas's next click.
 
 use dioxus::prelude::*;
 
@@ -25,13 +19,9 @@ pub const PANEL_WIDTH_PX: i32 = 240;
 /// Top-left inset shared by the panel and the CreateButton.
 pub const PANEL_INSET_PX: i32 = 16;
 
-/// `left` px for the left-anchored slide unit (NodesPanel + CreateButton):
-/// the element's open position, shifted one inset+width left when closed (which
-/// parks the panel fully off the left edge and the button back at the inset).
-/// Both animate `left` over this shared distance so they move as one unit — and
-/// on the same layout pipeline, so they can't desync. (`left`, not `transform`:
-/// a composited transform on a `backdrop-filter` element renders a bright edge
-/// fringe — visible on the small button and at the panel's leading edge.)
+/// `left` px for the slide unit (NodesPanel + CreateButton): open position,
+/// shifted one inset+width left when closed (fully off-screen). Animates
+/// `left` not `transform` (transform on `backdrop-filter` fringes) — lockstep.
 pub fn slide_left_px(open_left_px: i32, open: bool) -> i32 {
     if open {
         open_left_px
@@ -40,11 +30,9 @@ pub fn slide_left_px(open_left_px: i32, open: bool) -> i32 {
     }
 }
 
-/// Filter + sort the API's terminated-agent list down to the rows the panel
-/// offers a Restore action for: persistent agents (ephemeral forks are not
-/// revivable) that aren't already live in the graph (drops a just-restored
-/// agent without a refetch). Sorted case-insensitively by title to match the
-/// live list's ordering.
+/// Filter + sort terminated agents down to Restore-eligible rows: persistent
+/// (forks aren't revivable) and not already live (drops a just-restored agent
+/// without a refetch). Sorted case-insensitively to match the live list.
 fn restorable_terminated(
     fetched: Vec<TerminatedAgent>,
     live_ids: &std::collections::HashSet<String>,
@@ -62,8 +50,7 @@ pub fn NodesPanel() -> Element {
     let ui = use_context::<Signal<UiState>>();
     let graph = use_context::<Signal<GraphState>>();
 
-    // Hooks first — they must run unconditionally, before the closed-panel
-    // early return.
+    // Hooks run unconditionally, before the closed-panel early return.
     let mut show_terminated = use_signal(|| false);
     let terminated_res = use_resource(move || async move {
         if show_terminated() {
@@ -79,17 +66,16 @@ pub fn NodesPanel() -> Element {
     drop(ui_r);
 
     let g = graph.read();
-    // Live section: persistent, non-terminated agents only. Terminated agents
-    // live in the collapsible section below (sourced from the API list so
-    // agents that died before this session show up too).
+    // Live section: persistent, non-terminated agents only; terminated agents
+    // live in the collapsible section below (API-sourced, includes prior sessions).
     let mut agents: Vec<AgentNode> = g
         .nodes
         .values()
         .filter(|n| !n.is_ephemeral() && n.status != AgentStatus::Terminated)
         .cloned()
         .collect();
-    // Ids that are currently live in the graph — used to drop just-restored
-    // agents from the terminated list without a refetch.
+    // Ids live in the graph — drops just-restored agents from the terminated
+    // list without a refetch.
     let live_ids: std::collections::HashSet<String> = g
         .nodes
         .values()
@@ -104,19 +90,14 @@ pub fn NodesPanel() -> Element {
     });
     let count = agents.len();
 
-    // Restorable terminated agents: persistent (non-fork) and not already
-    // brought back live this session.
+    // Restorable: persistent, not already brought back live this session.
     let terminated =
         restorable_terminated(terminated_res.read().clone().unwrap_or_default(), &live_ids);
     let terminated_count = terminated.len();
     let show_term = show_terminated();
 
-    // Slide in from the left, parked off-screen when closed. Always-mounted so
-    // the `left` transition fires both ways (a class/keyframe toggle would only
-    // animate on fresh insertion). Same distance + 200ms timing as CreateButton
-    // and on the same layout pipeline, so the two move as a single unit. `left`
-    // (not `transform`) because a composited transform on this `backdrop-filter`
-    // panel renders a bright fringe at its leading edge.
+    // Always-mounted so the `left` transition fires both ways (class-toggled
+    // keyframes only fire on insertion); same timing as CreateButton for lockstep.
     let left_px = slide_left_px(PANEL_INSET_PX, open);
     let pointer_events = if open { "auto" } else { "none" };
 
@@ -151,9 +132,8 @@ pub fn NodesPanel() -> Element {
                 }
             }
 
-            // Row list. `min-h-0` lets the flex child shrink below content size
-            // so the inner scroll container actually scrolls instead of pushing
-            // the panel past max-height.
+            // `min-h-0` lets the flex child shrink below content size so the
+            // inner scroll container scrolls instead of pushing past max-height.
             div {
                 class: "flex-1 min-h-0 overflow-y-auto",
                 if count == 0 {
@@ -171,7 +151,6 @@ pub fn NodesPanel() -> Element {
                 }
 
                 if show_term {
-                    // Terminated subsection header.
                     div {
                         class: "flex items-center gap-2 px-3 py-1.5 mt-1",
                         style: "letter-spacing: 0.22em; border-top: 1px solid var(--border); \
@@ -197,8 +176,8 @@ pub fn NodesPanel() -> Element {
                 }
             }
 
-            // Footer toggle — reveal/hide the terminated section. Fetches lazily
-            // (the use_resource only hits the API while `show_terminated` is on).
+            // Footer toggle for the terminated section; use_resource only
+            // fetches while `show_terminated` is on (lazy).
             button {
                 r#type: "button",
                 class: "flex items-center gap-2 px-3 py-2 flex-shrink-0 cursor-pointer w-full text-left appearance-none saturn-row-hover",
@@ -229,13 +208,9 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
         agent.title.clone()
     };
 
-    // `<button>` gives us native Enter/Space activation + focus ring for free;
-    // the reset classes strip the default UA appearance so it reads as a row.
-    // Always provide explicit values for `border-left-color` + `background-
-    // color` so Dioxus diffs the style attribute cleanly when the selected
-    // flag flips — otherwise an empty style string fails to override the
-    // previously-set inline values (Tailwind utility specificity loses to
-    // any inline style, so `border-transparent` couldn't clear the gold).
+    // `<button>` gives native Enter/Space + focus ring; reset classes strip UA
+    // appearance. Always set explicit `border-left-color`/`background-color`
+    // (never empty) — Dioxus won't diff away a previously-set inline value.
     let base = "flex items-center gap-2 px-3 py-2 cursor-pointer border-l-2 transition-colors w-full text-left appearance-none";
     let row_class = if selected {
         base.to_string()
@@ -274,9 +249,8 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
                 let same = ui_r.selected_node.as_deref() == Some(id.as_str());
                 let panel_open = ui_r.agent_panel_open;
                 drop(ui_r);
-                // Re-clicking the same row while the panel is already open
-                // pans the camera to the agent; otherwise (different row, or
-                // same row with panel closed) we just select + open the panel.
+                // Re-clicking the same row while the panel is open pans the
+                // camera; otherwise (different row, or panel closed) select + open.
                 if same && panel_open {
                     pan_to_agent(&mut ui, &positions, &id);
                 } else {
@@ -302,9 +276,8 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
     }
 }
 
-/// A terminated agent row. Clicking it reveals an inline "Restore" button;
-/// clicking Restore arms restore-placement (the canvas's next click drops the
-/// revived agent) and dismisses the panel-side menu.
+/// A terminated agent row: click reveals an inline "Restore" button; Restore
+/// arms restore-placement (canvas's next click drops the agent) and closes the menu.
 #[component]
 fn TerminatedRow(agent: TerminatedAgent) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
@@ -357,8 +330,7 @@ fn TerminatedRow(agent: TerminatedAgent) -> Element {
                     onclick: move |_| {
                         menu_open.set(false);
                         let mut ui_w = ui.write();
-                        // Restore + create placement are mutually exclusive —
-                        // arming one cancels the other.
+                        // Restore/create placement exclusive; arming one clears the other.
                         ui_w.creating_node = None;
                         ui_w.restoring_agent = Some(draft.clone());
                         drop(ui_w);

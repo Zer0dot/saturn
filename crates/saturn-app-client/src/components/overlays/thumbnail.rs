@@ -1,11 +1,8 @@
-//! Bottom-right minimap. Shows every node as a 2px status-colored dot in
-//! world-space normalized to the thumbnail's bounding box, with a 1px gold
-//! rectangle marking the current viewport. Click anywhere inside to pan the
-//! main camera so the clicked thumb-coordinate becomes the new viewport
-//! center.
+//! Bottom-right minimap: every node as a 2px status-colored dot in
+//! world-space normalized to the thumbnail's bbox, with a 1px gold rect
+//! marking the viewport. Click inside to pan the main camera there.
 //!
-//! Empty graph → still render the chrome but skip the dots and viewport rect
-//! (nothing to bound).
+//! Empty graph renders the chrome only — no dots or viewport rect.
 
 use dioxus::prelude::*;
 
@@ -19,9 +16,7 @@ const THUMB_H: f64 = 120.0;
 const PADDING: f64 = 12.0;
 const THUMB_MARGIN: f64 = 16.0;
 
-/// Extra right-inset (px) so the open agent drawer doesn't cover the minimap:
-/// push it left by the drawer's width while the drawer is showing, flush
-/// otherwise. Pure seam over the drawer's open state + measured width.
+/// Right-inset (px) so the open agent drawer doesn't cover the minimap.
 fn minimap_right_offset(drawer_shown: bool, panel_width: f64) -> f64 {
     if drawer_shown {
         panel_width
@@ -37,8 +32,7 @@ pub fn Thumbnail() -> Element {
     let positions = use_context::<Signal<NodePositions>>();
     let panel_width = use_context::<Signal<AgentPanelWidth>>();
 
-    // Hidden unless the user opts in from Settings. Guard sits after the
-    // context hooks so the hook order stays stable across the toggle.
+    // Opt-in via Settings; guard sits after hooks so hook order stays stable.
     if !ui.read().show_minimap {
         return rsx! {};
     }
@@ -49,9 +43,7 @@ pub fn Thumbnail() -> Element {
     let selected = ui_r.selected_node.clone();
     drop(ui_r);
 
-    // Snapshot every persistent agent's (id, x, y, status). The same borrow
-    // resolves whether the right drawer is actually showing (open flag AND a
-    // selected agent that still exists in the graph) — mirrors `RightDrawer`.
+    // drawer_shown decided in same borrow; mirrors RightDrawer's check.
     let g = graph.read();
     let drawer_shown = panel_open && selected.as_ref().is_some_and(|id| g.nodes.contains_key(id));
     let pos_r = positions.read();
@@ -67,13 +59,11 @@ pub fn Thumbnail() -> Element {
     drop(pos_r);
     drop(g);
 
-    // Slide the minimap left by the drawer width while it's showing so the
-    // drawer never covers it; the `right` transition matches the drawer slide.
+    // Slides left by drawer width while showing; `right` transition matches it.
     let panel_w = panel_width.read().0.unwrap_or_else(default_panel_width);
     let right_px = THUMB_MARGIN + minimap_right_offset(drawer_shown, panel_w);
 
-    // Viewport in world coords. canvas size taken from the actual element so
-    // resize works; falls back to 1000x700 before first layout.
+    // Viewport in world coords; canvas size from DOM (resize-safe), else 1000x700.
     let (canvas_w, canvas_h) = web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.get_element_by_id("canvas"))
@@ -87,9 +77,7 @@ pub fn Thumbnail() -> Element {
     let vw1 = vw0 + canvas_w / cam.zoom;
     let vh1 = vh0 + canvas_h / cam.zoom;
 
-    // Compute world bbox including viewport so the user always sees where they
-    // are relative to the cluster. Otherwise panning far away makes the gold
-    // rect disappear.
+    // Include viewport in bbox so panning far away doesn't hide the gold rect.
     let mut min_x = vw0;
     let mut min_y = vh0;
     let mut max_x = vw1;
@@ -112,8 +100,7 @@ pub fn Thumbnail() -> Element {
     let bbox_w = max_x - min_x;
     let bbox_h = max_y - min_y;
 
-    // Single uniform scale (preserve aspect). Center the content in the
-    // padded inner box.
+    // Uniform scale preserves aspect; centers content in the padded inner box.
     let inner_w = THUMB_W - PADDING * 2.0;
     let inner_h = THUMB_H - PADDING * 2.0;
     let scale = (inner_w / bbox_w).min(inner_h / bbox_h);
@@ -127,8 +114,7 @@ pub fn Thumbnail() -> Element {
         let ty = offset_y + (wy - min_y) * scale;
         (tx, ty)
     };
-    // Inverse — used by click-to-pan to convert minimap-space coords back to
-    // world space.
+    // Inverse of world_to_thumb, used by click-to-pan.
     let thumb_to_world = move |tx: f64, ty: f64| -> (f64, f64) {
         let wx = (tx - offset_x) / scale + min_x;
         let wy = (ty - offset_y) / scale + min_y;
@@ -154,11 +140,8 @@ pub fn Thumbnail() -> Element {
 
     rsx! {
         div {
-            // `role="img"` (not "button") because the click handler lives on
-            // the inner SVG and we don't wire keyboard activation here —
-            // promising a button affordance without tab-focus + keydown is
-            // worse than describing the minimap as the visual it is. Keyboard
-            // users have the agent launcher and nodes panel as pan paths.
+            // role="img" not "button": no keyboard handler wired (honest affordance).
+            // Keyboard users pan via the agent launcher/nodes panel.
             class: "absolute pointer-events-auto",
             role: "img",
             aria_label: "Minimap of agents and current viewport",
@@ -190,13 +173,8 @@ pub fn Thumbnail() -> Element {
                     pointer_events: "none",
                 }
 
-                // Nodes — `ThumbDot` is the direct for-loop child so `key:`
-                // lands on the component invocation instead of nested inside a
-                // block-wrapped rsx (Dioxus would otherwise reconcile dots
-                // positionally — dots swap status colors as agents come and go).
-                // World→thumb math inlined for the same reason; the `for` body
-                // must be a single component call, no `{ let ...; rsx! {} }`.
-                // See MEMORY: feedback_dioxus_function_wrap_key_loss.md.
+                // ThumbDot must be direct for-loop child (key on invocation, not
+                // block-wrapped) or Dioxus reconciles positionally, swapping colors.
                 for (id, x, y, status) in nodes {
                     ThumbDot {
                         key: "{id}",

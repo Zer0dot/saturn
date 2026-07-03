@@ -32,12 +32,8 @@ pub(super) async fn run_watcher_poll(
     credential_key: &Arc<CredentialKey>,
     watcher: Integration,
 ) {
-    // Capture the wall-clock once per poll so every state-write path
-    // records the same timestamp. Without this the credential-error
-    // paths and the post-run path each call `Utc::now()` independently
-    // and drift across a single poll if multiple credentials fail.
-    // The `Instant`/`elapsed` tracking around `run_oneshot` is separate
-    // and intentionally remains live (it measures real run duration).
+    // Capture wall-clock once so every state-write shares one timestamp
+    // (Instant/elapsed below is separate — it measures actual run duration).
     let now_secs = chrono::Utc::now().timestamp();
     let cfg: WatcherConfig = match serde_json::from_value(watcher.config.clone()) {
         Ok(c) => c,
@@ -47,8 +43,7 @@ pub(super) async fn run_watcher_poll(
                 error = %e,
                 "watcher: config parse failed; cannot poll"
             );
-            // Bump next_fire_at far enough that we don't busy-loop on the
-            // bad row; operators can fix the config and reset.
+            // Bump next_fire_at far out so we don't busy-loop on the bad row.
             apply_poll_outcome(
                 pool,
                 &watcher.id,
@@ -70,9 +65,8 @@ pub(super) async fn run_watcher_poll(
         }
     };
 
-    // Resolve attached agents. A watcher with `scope=self_only` (the
-    // default) has exactly one. We pick the first non-terminated agent;
-    // if none, skip-and-advance so we don't busy-loop on an orphan.
+    // scope=self_only has one agent: pick first non-terminated, else
+    // skip-and-advance to avoid busy-looping an orphan.
     let agents = match db::get_agents_for_integration(pool, &watcher.id).await {
         Ok(a) => a,
         Err(e) => {
@@ -92,17 +86,15 @@ pub(super) async fn run_watcher_poll(
         }
     };
 
-    // Resolve workspace dir: per-agent if isolation is enabled, else None
-    // (the bash tool's fallback chain handles legacy shared workspace).
+    // Workspace dir is per-agent if isolation is enabled, else None (bash
+    // tool's fallback chain handles the legacy shared workspace).
     let workspace_dir: Option<PathBuf> = if config.workspace.enabled {
         let dir = PathBuf::from(&config.workspace.root)
             .join("agents")
             .join(&target.id);
         if !dir.exists() {
-            // Don't auto-create here — the agent's own dispatch path is
-            // responsible for that. If the dir is missing the agent
-            // hasn't been dispatched yet; we'd be running poll commands
-            // in a phantom location. Skip-and-advance instead.
+            // Don't auto-create: a missing dir means not dispatched yet;
+            // skip-and-advance rather than poll in a phantom location.
             debug!(
                 integration_id = %watcher.id,
                 agent_id = %target.id,
@@ -117,12 +109,8 @@ pub(super) async fn run_watcher_poll(
         None
     };
 
-    // Decrypt credential_refs and build the spawn env. We own the
-    // plaintext values for the duration of this fn (the borrows in
-    // `extra_env` reference these owned strings) — they drop with the
-    // task. Failure to resolve or decrypt any single credential aborts
-    // the poll and surfaces as an error in last_errors so the agent can
-    // debug.
+    // Decrypt credential_refs; plaintext is owned here (extra_env's &str refs
+    // borrow it). A failing credential aborts the poll, surfaced via last_errors.
     let credential_plaintext: Vec<(String, String)> =
         match resolve_poll_credentials(pool, credential_key, &watcher.id, &cfg.credential_refs)
             .await
@@ -147,10 +135,8 @@ pub(super) async fn run_watcher_poll(
             }
         };
 
-    // http_poll mode: Saturn performs the credentialed request in-process so
-    // the secret never enters a subprocess argv or /proc/<pid>/environ. Branch
-    // here — after credentials are decrypted but before any shell spawns — and
-    // hand off to the dedicated runner.
+    // http_poll: request runs in-process so the secret never enters a
+    // subprocess argv or /proc/<pid>/environ; branch before any shell spawns.
     if let Some(hp) = cfg.http_poll.clone() {
         run_http_poll(
             pool,
@@ -169,11 +155,9 @@ pub(super) async fn run_watcher_poll(
         return;
     }
 
-    // WATCHER_* metadata + decrypted credentials. Pre-build owned String
-    // pairs so all the &str references in extra_env live long enough.
-    // Clone-extend so `credential_plaintext` survives for the post-poll
-    // diag scrub — the canvas-wide `list_watchers` surface must not leak
-    // injected plaintext via `last_poll_output` / `last_errors`.
+    // Owned Strings so extra_env's &str refs live long enough; cloned (not
+    // moved) so credential_plaintext survives for the post-poll diag scrub —
+    // must not leak into last_poll_output/last_errors.
     let mut env_owned: Vec<(String, String)> = vec![
         ("WATCHER_NAME".to_string(), watcher.title.clone()),
         ("WATCHER_ID".to_string(), watcher.id.clone()),
@@ -197,14 +181,10 @@ pub(super) async fn run_watcher_poll(
     .await;
     let elapsed = started.elapsed();
 
-    // `now_secs` was captured at the top of the fn so credential-error
-    // paths and the post-run path share a single wall-clock reading.
     match result {
         Ok(out) if out.exit_code == 0 && !out.stdout.is_empty() => {
-            // Tight-loop detector: only fire path can hit this case
-            // (empty stdout / errors are no-fire/error paths). If the
-            // user wrote a poll that hits 100% on every reissue, Saturn
-            // shouldn't be the bottleneck protecting them.
+            // Tight-loop detector: only the fire path hits this (no-fire/error
+            // don't) — guards a poll misconfigured to fire on every reissue.
             apply_tight_loop_floor(&cfg, elapsed).await;
             let duration_ms = elapsed.as_millis() as i64;
             handle_fire(
@@ -227,10 +207,8 @@ pub(super) async fn run_watcher_poll(
             // misconfigured continuous-mode watchers that exit 0 instantly.
             apply_tight_loop_floor(&cfg, elapsed).await;
             let next_fire_at = compute_next_no_fire(&cfg, now_secs);
-            // Success resets `consecutive_errors` to 0 but preserves
-            // `last_errors` as a sliding window across streaks (debugging
-            // continuity — agents should still see prior failures even
-            // after recovery).
+            // Success resets consecutive_errors but preserves last_errors as
+            // a sliding window — agents still see prior failures after recovery.
             let preserved_last_errors = vec_to_json_array(&cfg.last_errors);
             let truncated_output = truncate_for_diag(&out.stdout, &credential_plaintext);
             let duration_ms = elapsed.as_millis() as i64;
@@ -253,7 +231,6 @@ pub(super) async fn run_watcher_poll(
             .await;
         }
         Ok(out) => {
-            // Non-zero exit. Treat as error.
             let stderr_summary = summarize_stderr(&out.stderr, out.exit_code);
             let combined = combine_stdio_for_diag(&out.stdout, &out.stderr, &credential_plaintext);
             handle_error(
@@ -314,9 +291,8 @@ struct PostProcessResult {
     /// New opaque cursor for the next `{{cursor}}`. Omitted ⇒ unchanged.
     #[serde(default)]
     cursor: Option<String>,
-    /// Items Saturn should issue the credentialed `ack_request` for (one
-    /// request per item). Each item's string/number fields are templated into
-    /// the ack request as `{{field}}`.
+    /// Items to issue the credentialed `ack_request` for (one request per
+    /// item); each item's fields template into the request as `{{field}}`.
     #[serde(default)]
     ack: Vec<serde_json::Value>,
 }
@@ -373,10 +349,9 @@ async fn perform_watcher_request(
             )
         })
         .collect();
-    // Credential is carried url-inline via `{{$credential}}` (already
-    // substituted above), so no header auth — pass AuthKind::None. A non-empty
-    // body is sent on its own; the request's own Content-Type header (if any)
-    // governs, so body_is_json can stay false.
+    // Credential already substituted inline via {{$credential}}, so pass
+    // AuthKind::None (no header auth); body_is_json stays false since
+    // Content-Type, if any, comes from the request's own headers.
     crate::tools::http_integration::send_guarded_request(
         &url,
         &req.method,
@@ -390,11 +365,9 @@ async fn perform_watcher_request(
     .await
 }
 
-/// Run one http_poll watcher poll end-to-end: credentialed fetch in-process →
-/// non-credentialed `post_process` shell (response on stdin, NO credential in
-/// env) → persist cursor → issue credentialed acks → fire/advance. The token
-/// only ever lives on a Rust stack frame, never a subprocess argv or environ —
-/// this is the leak fix relative to the legacy `poll_command` mode.
+/// Run one http_poll watcher poll: credentialed fetch in-process → non-
+/// credentialed `post_process` shell (response on stdin) → persist cursor →
+/// credentialed acks → fire/advance. Credential never touches argv or environ.
 #[allow(clippy::too_many_arguments)]
 async fn run_http_poll(
     pool: &SqlitePool,
@@ -409,8 +382,8 @@ async fn run_http_poll(
     credentials: &[(String, String)],
     now_secs: i64,
 ) {
-    // Single credential maps to `{{$credential}}` (v1: single-credential
-    // http_poll watchers). None when the watcher polls an unauthenticated URL.
+    // Single credential maps to `{{$credential}}`; None when the watcher
+    // polls an unauthenticated URL.
     let credential = credentials.first().map(|(_, v)| v.as_str());
     let cursor = hp.cursor.clone().unwrap_or_default();
     let timeout = Duration::from_secs(cfg.timeout_seconds.max(1) as u64);
@@ -453,8 +426,7 @@ async fn run_http_poll(
         return;
     }
 
-    // 2. Non-credentialed post_process: response body on stdin, NO credential
-    //    in the env. WATCHER_* metadata only.
+    // 2. Non-credentialed post_process: body on stdin, no credential in env.
     let extra_env: Vec<(&str, &str)> = vec![
         ("WATCHER_NAME", watcher.title.as_str()),
         ("WATCHER_ID", watcher.id.as_str()),
@@ -547,8 +519,7 @@ async fn run_http_poll(
         }
     };
 
-    // 4. Persist the advanced cursor (the upstream offset is consumed even when
-    //    nothing fires — dropping a stranger's message still advances it).
+    // 4. Persist cursor even on no-fire, so a dropped message still advances.
     if let Some(new_cursor) = result.cursor.as_deref() {
         if hp.cursor.as_deref() != Some(new_cursor) {
             if let Err(e) = db::set_watcher_poll_cursor(pool, &watcher.id, new_cursor).await {
@@ -561,8 +532,7 @@ async fn run_http_poll(
         }
     }
 
-    // 5. Issue credentialed acks (best-effort — a failed ack must never
-    //    suppress the fire, mirroring the shell catalog's `|| true`).
+    // 5. Best-effort credentialed acks — a failed ack must never suppress fire.
     if let Some(ack_req) = &hp.ack_request {
         for item in &result.ack {
             if let Err(e) =

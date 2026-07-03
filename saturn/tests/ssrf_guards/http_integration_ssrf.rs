@@ -1,25 +1,16 @@
-//! SSRF-guard coverage for the four call paths that can fire an outbound HTTP
-//! request from an agent-controlled URL:
-//!
-//! - `create_http_integration` tool — covered via source-level
-//!   `include_str!` regression check (the tool's exec lives in a private
-//!   module, so behavioral exercise from `tests/` would need a full
-//!   ToolContext).
-//! - `update_http_integration` tool — same.
-//! - `http_integration::exec` runtime — covered behaviorally below.
-//! - `POST /api/v1/integrations/:id/test` REST endpoint — pre-existing guard;
-//!   we add a rejection assertion to lock it.
-//!
-//! Plus a redirect-non-following test that proves the runtime client now uses
-//! `Policy::none()`, so a public→private 302 chain can't bypass.
+//! SSRF-guard coverage for the four paths that can fire agent-controlled
+//! outbound HTTP: `create_http_integration`/`update_http_integration` tools
+//! (source-level checks — exec is private, needs a full ToolContext to test
+//! behaviorally), `http_integration::exec` runtime (behavioral, below), and
+//! `POST /integrations/:id/test` (pre-existing guard, locked here). Also
+//! locks `Policy::none()` on the runtime client so a public→private redirect
+//! can't bypass it.
 
 use crate::common::*;
 use saturn::tools::ToolResult;
 
-/// Build an Integration row directly in the DB (bypassing the
-/// `create_http_integration` tool's create-time gate) with a stored URL we
-/// want to test the runtime gate against. Returns the loaded Integration
-/// ready to hand to `http_integration::exec`.
+/// Builds an Integration row directly in the DB, bypassing the create-time
+/// gate, with a stored URL to test the runtime gate against.
 async fn seed_integration_with_url(pool: &sqlx::SqlitePool, url: &str) -> saturn::db::Integration {
     let user_id = saturn::db::get_user_by_name(pool, "test_user")
         .await
@@ -140,13 +131,9 @@ async fn runtime_rejects_rfc1918_url() {
     }
 }
 
-/// The runtime SSRF guard MUST fire AFTER `{{$credential}}` substitution.
-/// Otherwise a `url_inline` integration whose credential decrypts to a
-/// private IP (e.g. via a hostile credential-collection flow, or a
-/// hijacked operator-side credential file) would bend the host past the
-/// validator. We bypass the create-time gate by writing the integration
-/// directly to the DB (the create-time validator rejects `{{$credential}}`
-/// in the host position before substitution).
+/// Runtime SSRF check must run AFTER `{{$credential}}` substitution, or a
+/// credential decrypting to a private IP could bend the host past it.
+/// Writes directly to the DB to bypass the create-time host-template gate.
 #[tokio::test]
 async fn runtime_rejects_credential_substituted_to_private_host() {
     let (_app, pool, _cookie) = test_app_authed().await;
@@ -157,18 +144,16 @@ async fn runtime_rejects_credential_substituted_to_private_host() {
         .unwrap()
         .id;
 
-    // Credential plaintext is a cloud-metadata IP. Anyone with control of
-    // the credential collection can in principle steer the host of a
-    // `url_inline` integration this way — the runtime gate must catch it.
+    // Credential plaintext is a cloud-metadata IP — anyone controlling
+    // credential collection could steer a url_inline host this way.
     let blob = saturn::credentials::encrypt(&key, "169.254.169.254");
     let cred_name = "ssrf-host-bend-test";
     let cred = saturn::db::create_credential(&pool, &user_id, cred_name, blob)
         .await
         .unwrap();
 
-    // Host-templated URL — would be rejected by create-time validation
-    // because `{{$credential}}` is in the host position. Write directly
-    // to the DB to bypass create-time and exercise the runtime path.
+    // Host-templated URL: create-time validation rejects `{{$credential}}`
+    // in host position, so write directly to the DB to hit the runtime path.
     let int = saturn::db::create_integration(
         &pool,
         "http",
@@ -226,8 +211,7 @@ async fn runtime_rejects_credential_substituted_to_private_host() {
     }
 }
 
-/// Source-level regression: `create_http_integration::exec` must call the SSRF
-/// validator at create time. Catches a future refactor that drops the gate.
+/// Source guard: `create_http_integration::exec` must call the SSRF validator.
 #[test]
 fn create_http_integration_invokes_ssrf_guard() {
     let src = include_str!("../../src/tools/create_http_integration.rs");
@@ -238,9 +222,8 @@ fn create_http_integration_invokes_ssrf_guard() {
     );
 }
 
-/// Source-level regression: `update_http_integration::exec` must call the SSRF
-/// validator when the URL is being updated. Closes the create-benign-then-edit-
-/// malicious attack vector.
+/// Source guard: `update_http_integration::exec` must call the SSRF validator
+/// on URL update — closes the create-benign-then-edit-malicious attack.
 #[test]
 fn update_http_integration_invokes_ssrf_guard() {
     let src = include_str!("../../src/tools/update_http_integration.rs");
@@ -251,11 +234,9 @@ fn update_http_integration_invokes_ssrf_guard() {
     );
 }
 
-/// Source-level regression: the agent-tool create path must reject forbidden
-/// headers (Authorization/Cookie/Host/Proxy-*) before any DB write. The REST
-/// path is covered behaviorally in `tests/integrations.rs`; the tool path
-/// needs a full ToolContext, so it gets the same source-level lock as the
-/// SSRF gates above.
+/// Source guard: the agent-tool create path must reject forbidden headers
+/// (Authorization/Cookie/Host/Proxy-*) before any DB write — REST is covered
+/// behaviorally in `tests/integrations.rs`; the tool path needs a ToolContext.
 #[test]
 fn create_http_integration_validates_header_names() {
     let src = include_str!("../../src/tools/create_http_integration.rs");
@@ -266,8 +247,7 @@ fn create_http_integration_validates_header_names() {
     );
 }
 
-/// Source-level regression: same forbidden-header gate on the agent-tool
-/// update path, so update isn't the loophole around the create gate.
+/// Source guard: same forbidden-header gate on update, closing the create-only loophole.
 #[test]
 fn update_http_integration_validates_header_names() {
     let src = include_str!("../../src/tools/update_http_integration.rs");
@@ -278,9 +258,8 @@ fn update_http_integration_validates_header_names() {
     );
 }
 
-/// Source-level regression: `http_integration::exec` must use `Policy::none()` on
-/// its reqwest client. The default policy follows up to 10 redirects, which
-/// silently bypasses the validate-before-fire check for public→private 302s.
+/// Source guard: `http_integration::exec` must use `Policy::none()` — the
+/// default follows up to 10 redirects, silently bypassing the SSRF check.
 #[test]
 fn http_integration_uses_no_redirect_policy() {
     let src = include_str!("../../src/tools/http_integration.rs");
@@ -289,7 +268,6 @@ fn http_integration_uses_no_redirect_policy() {
         "http_integration.rs no longer uses Policy::none() — a 302 from a public URL \
          to a private destination will silently bypass the SSRF gate."
     );
-    // And the runtime-side validate call:
     assert!(
         src.contains("validate_url_for_ssrf"),
         "http_integration.rs no longer calls validate_url_for_ssrf at runtime — \

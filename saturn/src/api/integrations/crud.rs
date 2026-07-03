@@ -36,10 +36,7 @@ pub(super) async fn create_integration(
             tool_name,
             tool_description,
         } => {
-            // SSRF guard: reject create requests that target non-public
-            // hosts (cloud metadata, loopback, RFC1918, link-local, etc.).
-            // Mirrors the `create_http_integration` agent-tool gate so the
-            // REST surface doesn't admit URLs the agent path would reject.
+            // SSRF guard: reject non-public hosts (metadata/loopback/RFC1918/link-local).
             if let Err(reason) = validate_url_for_ssrf(&url) {
                 return error_response(
                     StatusCode::BAD_REQUEST,
@@ -48,31 +45,24 @@ pub(super) async fn create_integration(
                 );
             }
 
-            // Forbidden-header gate: mirrors the agent-tool create path so
-            // neither entry point can store Authorization/Cookie/Host/Proxy-*
-            // in cleartext config.
+            // Forbidden-header gate: blocks Authorization/Cookie/Host/Proxy-*
+            // from persisting (same gate as the agent-tool path).
             if let Err(msg) =
                 tools::ssrf_guard::validate_header_names(headers.keys().map(String::as_str))
             {
                 return error_response(StatusCode::BAD_REQUEST, "invalid_header", &msg);
             }
 
-            // Validate tool_name format + builtin collision + per-agent
-            // collision BEFORE any DB write. The per-agent check was
-            // previously skipped on this REST path while the
-            // create_http_integration agent tool ran it; deliberate
-            // alignment so a single helper governs both entry points and
-            // an agent can't mint two HTTP integrations with the same
-            // tool_name via REST.
+            // Validates tool_name format + collisions before any DB write
+            // (same helper as the agent tool).
             if let Err(msg) =
                 tools::validate_http_integration_tool_name(&state.pool, &agent_id, &tool_name).await
             {
                 return error_response(StatusCode::BAD_REQUEST, "invalid_tool_name", &msg);
             }
 
-            // The credential-persistence flow (encrypt + store + status=set)
-            // is owned elsewhere. Until that lands we refuse to accept a token
-            // here rather than silently dropping it and lying about status.
+            // Credential persistence lives elsewhere; refuse a token rather
+            // than silently dropping it and lying about status.
             if credential_token.is_some() && auth_kind != HttpAuthKind::None {
                 return error_response(
                     StatusCode::NOT_IMPLEMENTED,
@@ -151,7 +141,7 @@ pub(super) async fn create_integration(
     let row = match db::create_integration(
         &state.pool,
         kind,
-        kind, // node_type mirrors kind in this stream
+        kind, // node_type mirrors kind
         &name,
         &config_json,
         true, // discoverable
@@ -165,8 +155,7 @@ pub(super) async fn create_integration(
         Err(e) => return db_error(e),
     };
 
-    // Connect the new integration to the agent so it appears in
-    // GET /agents/{id}/integrations.
+    // Links integration to agent so it shows in GET /agents/{id}/integrations.
     if let Err(e) = db::create_agent_integration(&state.pool, &agent_id, &row.id).await {
         return db_error(e);
     }
@@ -186,8 +175,7 @@ pub(super) async fn create_integration(
         Err(resp) => return resp,
     };
 
-    // Per the contract reply q10: 201 + envelope. credential_status already
-    // lives inside envelope.config for HTTP; clients read it from there.
+    // credential_status lives in envelope.config for HTTP; clients read it there.
     (StatusCode::CREATED, Json(envelope)).into_response()
 }
 
@@ -209,8 +197,7 @@ pub(super) async fn update_integration(
         Err(e) => return db_error(e),
     };
 
-    // Apply typed partial config patch on top of existing config. Kind cannot
-    // change — patch's tag must match existing row's kind.
+    // Applies typed patch onto existing config; patch kind must match the row.
     let merged_config = match body.config_patch.as_ref() {
         Some(patch) => {
             let new_cfg = match apply_config_patch(
@@ -304,8 +291,7 @@ pub(super) async fn delete_integration(
                 &existing,
             )
             .await;
-            // Reap a watcher's in-flight poll subprocess tree now rather than
-            // after `timeout_seconds`. No-op for other kinds / nothing running.
+            // Reap watcher's in-flight poll now rather than at timeout_seconds.
             if existing.kind == "watcher" {
                 state.watcher.cancel(&int_id);
             }
@@ -325,16 +311,9 @@ pub(super) async fn delete_integration(
     }
 }
 
-/// Apply a typed `UpdateIntegrationConfig` patch on top of the existing
-/// config JSON. Validates kind agreement and applies field-by-field; absent
-/// `Option` fields are left untouched. Returns the new full config as a
-/// `serde_json::Value`.
-//
-// `Err` is `axum::Response` because the error path constructs a complete
-// HTTP response (with body) for the caller to return verbatim — `Response`
-// carries `Body` which is genuinely large. The pattern is consistent across
-// the api/ module; boxing every Err here would cost an alloc per error
-// without removing the underlying Response weight.
+/// Applies a typed `UpdateIntegrationConfig` patch onto existing config
+/// JSON, field-by-field; absent `Option` fields are left untouched.
+// `Err(Response)` unboxed by design — heavy either way, consistent with api/.
 #[allow(clippy::result_large_err)]
 async fn apply_config_patch(
     pool: &sqlx::SqlitePool,
@@ -343,7 +322,7 @@ async fn apply_config_patch(
     existing_config: &serde_json::Value,
     patch: &UpdateIntegrationConfig,
 ) -> Result<serde_json::Value, Response> {
-    // Kind agreement check — patch's tag must match the row.
+    // Patch's tag must match the row's kind.
     let patch_kind = match patch {
         UpdateIntegrationConfig::Http { .. } => "http",
         UpdateIntegrationConfig::Mcp {} => "mcp",
@@ -379,11 +358,8 @@ async fn apply_config_patch(
                     )
                 })?;
             if let Some(v) = url {
-                // SSRF guard on the REST update surface: same gate the
-                // `update_http_integration` agent tool applies. Without
-                // this, an authenticated user could PUT a benign-created
-                // integration's URL to `http://169.254.169.254/...` via
-                // the REST CRUD endpoint.
+                // SSRF guard on update (mirrors the agent-tool gate) — blocks
+                // PUTting a metadata IP via REST.
                 if let Err(reason) = validate_url_for_ssrf(v) {
                     return Err(error_response(
                         StatusCode::BAD_REQUEST,
@@ -397,8 +373,7 @@ async fn apply_config_patch(
                 cfg.method = v.clone();
             }
             if let Some(v) = headers {
-                // Same forbidden-header gate as create — update must not be
-                // the create-benign-then-edit-malicious loophole.
+                // Same forbidden-header gate as create — no edit-after-create loophole.
                 if let Err(msg) =
                     tools::ssrf_guard::validate_header_names(v.keys().map(String::as_str))
                 {
@@ -430,8 +405,7 @@ async fn apply_config_patch(
             if let Some(v) = tool_description {
                 cfg.tool_description = v.clone();
             }
-            // Re-tag for storage (matches the on-disk shape: kind discriminator
-            // sits inside config alongside fields).
+            // Re-tag for storage (kind discriminator lives in config).
             serde_json::to_value(IntegrationConfig::Http(cfg)).map_err(|_| {
                 error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -440,10 +414,7 @@ async fn apply_config_patch(
                 )
             })
         }
-        // Patch fields for non-http integration kinds will be added once
-        // their runtime wiring lands. Until then a non-http integration
-        // cannot exist (creation returns 422), so this branch is
-        // unreachable in practice.
+        // Non-http kinds can't exist yet (create returns 422); unreachable until wired.
         _ => Err(error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             "kind_not_yet_implemented",

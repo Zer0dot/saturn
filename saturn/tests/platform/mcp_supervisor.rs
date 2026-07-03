@@ -1,19 +1,8 @@
-//! Tests for Stream 5 Phase 5.1 — `McpSupervisor` + `McpHandle` runtime model.
+//! Tests `McpSupervisor`/`McpHandle` against an in-process fake MCP server over
+//! a duplex pipe (no subprocess/Node) — same handshake/discovery/call path as prod.
 //!
-//! Strategy: skip the child-process startup path entirely (production code at
-//! `McpSupervisor::register`) and exercise the supervisor against a duplex
-//! pipe connected to an in-process fake MCP server. Same handshake / tool
-//! discovery / call path as real servers, no subprocess flakiness, runs in
-//! CI without Node or any other external dependency.
-//!
-//! Coverage:
-//! - Handshake success snapshots the tool catalog.
-//! - Handshake timeout fails fast with a clear error.
-//! - Tool catalog round-trips through `translate_tool` into `genai::Tool`.
-//! - `call_tool` round-trips arguments + parses result.
-//! - DB status mirroring: connecting → connected on success, error on failure.
-//! - Supervisor drop kills the I/O loop (graceful close).
-//! - `deregister` is idempotent.
+//! Coverage: handshake success/timeout, tool-catalog translation, call_tool
+//! round-trip, DB status mirroring, drop/deregister idempotency.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -22,12 +11,7 @@ use saturn::mcp::{translate_tool, McpServerSpec, McpSupervisor};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
-// =============================================================================
-// In-process fake MCP server
-// =============================================================================
-
-/// Behaviour-knobs for the fake server, so individual tests can shape the
-/// handshake (delay it, refuse it, return a custom tool catalog, etc.).
+/// Fake-server behavior knobs (handshake delay, custom catalog, custom result).
 #[derive(Clone, Default)]
 struct FakeServerConfig {
     /// Delay before responding to `initialize`. Used to test timeout behaviour.
@@ -38,17 +22,8 @@ struct FakeServerConfig {
     call_result: Option<Value>,
 }
 
-/// Spawn a fake MCP server task that reads JSON-RPC line-delimited messages
-/// from `client_to_server` and writes responses to `server_to_client`. Returns
-/// the half pair to hand to the supervisor.
-///
-/// The protocol surface implemented here is the bare minimum the rmcp client
-/// side requires for handshake + tools/list + tools/call:
-/// - `initialize` → returns capabilities incl. `tools: {}`.
-/// - `notifications/initialized` (notification — no response).
-/// - `tools/list` → returns the configured catalog.
-/// - `tools/call` → returns the configured result.
-/// - Anything else → JSON-RPC method-not-found error.
+/// Fake MCP server: replies to `initialize`/`tools/list`/`tools/call` over the
+/// duplex pipe (else method-not-found); returns the client-side transport half.
 fn spawn_fake_server(cfg: FakeServerConfig) -> DuplexStream {
     // 64KB pipe — way more than handshake + a couple list/call exchanges.
     let (server_side, client_side) = tokio::io::duplex(64 * 1024);
@@ -165,10 +140,6 @@ fn spec(int_id: &str) -> McpServerSpec {
     }
 }
 
-// =============================================================================
-// Handshake
-// =============================================================================
-
 #[tokio::test]
 async fn handshake_succeeds_and_snapshots_tool_catalog() {
     let pool = crate::common::test_pool().await;
@@ -218,10 +189,6 @@ async fn handshake_timeout_returns_clear_error() {
     );
 }
 
-// =============================================================================
-// Tool catalog translation
-// =============================================================================
-
 #[tokio::test]
 async fn rmcp_tool_translates_to_genai_tool_preserving_name_description_schema() {
     let pool = crate::common::test_pool().await;
@@ -263,10 +230,6 @@ async fn rmcp_tool_translates_to_genai_tool_preserving_name_description_schema()
     assert!(required.iter().any(|v| v == "text"));
 }
 
-// =============================================================================
-// Tool invocation
-// =============================================================================
-
 #[tokio::test]
 async fn call_tool_round_trips_args_and_returns_content() {
     let pool = crate::common::test_pool().await;
@@ -298,11 +261,8 @@ async fn call_tool_round_trips_args_and_returns_content() {
     );
 }
 
-/// MCP servers signal in-band tool errors via `is_error: true` on the result
-/// (vs transport errors, which surface as `ServiceError`). Stream 4d will be
-/// responsible for translating in-band errors into `ToolResult::Error` for
-/// the agent — but the supervisor must forward the result verbatim. Verify
-/// the `is_error: true` field round-trips so 4d has something to dispatch on.
+/// In-band tool errors set `is_error: true` on the result (vs transport errors,
+/// which throw `ServiceError`); supervisor must forward this field verbatim.
 #[tokio::test]
 async fn call_tool_returns_is_error_true_when_server_signals_tool_failure() {
     let pool = crate::common::test_pool().await;
@@ -345,19 +305,12 @@ async fn call_tool_on_unregistered_integration_errors() {
     );
 }
 
-// =============================================================================
-// DB status mirroring
-// =============================================================================
-
-/// Seed a kind=mcp integration row, register against it, assert the
-/// `config.status` field flips connecting → connected → disconnected.
+/// Asserts `config.status` flips connecting -> connected -> disconnected.
 #[tokio::test]
 async fn status_mirroring_connecting_connected_disconnected() {
     let pool = crate::common::test_pool().await;
     let supervisor = McpSupervisor::new(pool.clone(), Default::default());
 
-    // Seed a row so `set_mcp_status` has somewhere to write. Use the existing
-    // `db::create_integration` helper with a placeholder MCP config blob.
     let agent = crate::common::create_test_agent(&pool, "owner", None).await;
     let cfg = json!({
         "kind": "mcp",
@@ -414,10 +367,6 @@ async fn status_mirroring_connecting_connected_disconnected() {
         Some("disconnected")
     );
 }
-
-// =============================================================================
-// Lifecycle / drop semantics
-// =============================================================================
 
 #[tokio::test]
 async fn deregister_is_idempotent() {

@@ -12,34 +12,25 @@ pub struct GraphNode {
     pub status: AgentStatus,
     pub workstream: Option<String>,
     pub parent_id: Option<String>,
-    /// Set on ephemeral forks — points to the persistent agent whose history
-    /// was inherited at fork time. The visualizer renders forks as orbital
-    /// satellites of this id rather than as ordinary canvas citizens.
+    /// Ephemeral fork: the persistent agent whose history was inherited.
     pub ephemeral_parent_id: Option<String>,
 }
 
 /// Graph edge for visualization (message flow between agents/users/system).
-///
-/// `unprocessed_count` and `pending_callback_count` let the visualizer render
-/// an edge as "live" regardless of `last_message_at`: as long as there's work
-/// in-flight (unread inbox, open callback obligation) the edge stays visible
-/// past the client-side 15-min fade TTL.
+/// Nonzero `unprocessed_count`/`pending_callback_count` keeps an edge "live"
+/// past the client-side fade TTL regardless of `last_message_at`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GraphEdge {
     pub from: String,
     pub to: String,
     pub message_count: i64,
     pub last_message_at: i64,
-    /// Messages on this edge still in the recipient's inbox (`processed = 0`).
+    /// Messages on this edge still unprocessed in the recipient's inbox.
     pub unprocessed_count: i64,
-    /// Agent-to-agent callbacks from `from` → `to` with `status = 'pending'`.
-    /// Always 0 for user / system edges — users don't owe callbacks to agents.
+    /// Pending agent-to-agent callbacks `from` → `to`; 0 for user/system edges.
     pub pending_callback_count: i64,
-    /// Edge kind: `"message"` for the existing message-flow edges, `"asked"` for
-    /// transient ephemeral-ask edges (asker → target whose fork is answering).
-    /// The visualizer renders "asked" with a dotted style; "message" stays
-    /// solid. Defaults to `"message"` on deserialize so old clients/snapshots
-    /// stay compatible.
+    /// `"message"` (solid flow edge) or `"asked"` (dotted, asker→fork target).
+    /// Consumers default a missing `kind` to `"message"` (old-snapshot compat).
     pub kind: String,
 }
 
@@ -97,11 +88,7 @@ pub async fn get_graph_data(
     .fetch_all(pool)
     .await?;
 
-    // Agent-to-agent pending callbacks only. User-facing (ask_user) callbacks
-    // where `to_agent IS NULL` aren't edges in the agent graph — the visualizer
-    // tracks those separately. User-asker and system-asker callbacks are
-    // excluded via `sender_kind = 'agent'`; `pending_map` is keyed by agent id
-    // and only consumed for the `sender_kind == "agent"` lookup below.
+    // Only agent→agent pending callbacks; user-facing/user-system asks excluded.
     let pending_callbacks = sqlx::query_as::<_, PendingCallbackCountRow>(
         "SELECT sender_id,
                 to_agent AS to_agent,
@@ -150,15 +137,8 @@ pub async fn get_graph_data(
         })
         .collect();
 
-    // Ephemeral "asked" edges: in-flight callbacks where the responder is a
-    // fork. The edge points asker → fork's `ephemeral_parent_id` (the target
-    // whose history was inherited), NOT asker → fork — readers trace cascade
-    // chains by following these dotted edges across the canvas. Aggregated
-    // per (asker, target) pair so N parallel asks to the same target render
-    // as one edge with `pending_callback_count = N`. Handles both agent and
-    // user askers — the SELECT computes a normalized asker key
-    // (`<agent_id>` or `user:<user_id>`, matching the message-flow edge
-    // convention above).
+    // "Asked" edges: asker → fork's ephemeral_parent_id (not the fork), one
+    // row per (asker, target) with pending_callback_count = N parallel asks.
     let asked_rows: Vec<AskedEdgeRow> = sqlx::query_as(
         "SELECT CASE c.sender_kind
                   WHEN 'agent'  THEN c.sender_id

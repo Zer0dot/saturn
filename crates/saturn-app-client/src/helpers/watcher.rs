@@ -6,9 +6,8 @@
 use crate::helpers::format::relative_time;
 use crate::models::{Integration, IntegrationConfig};
 
-/// Convert `interval_seconds` to a human cadence. `0` is the headline
-/// "continuous mode" (re-issue immediately on exit) used by long-poll
-/// APIs to land sub-3s alerts.
+/// Convert `interval_seconds` to a human cadence; `0` = continuous mode
+/// (re-issue immediately on exit, for long-poll APIs).
 pub fn humanize_interval(seconds: u32) -> String {
     if seconds == 0 {
         return "Continuous".to_string();

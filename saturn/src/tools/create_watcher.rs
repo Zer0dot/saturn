@@ -1,25 +1,9 @@
-//! `create_watcher` agent tool.
-//!
-//! Lets an agent define a polling primitive: a shell command Saturn runs on
-//! a cadence, with the agent woken on non-empty stdout. Sandbox + spawn +
-//! timeout flow through `tools::oneshot::run_oneshot`. The watcher row is
-//! `kind = 'watcher'`, attached to the caller (self_only in v1), and
-//! fired by `WatcherRuntime::tick`.
-//!
-//! Credentials: two arrays, can be combined.
-//! - `env_credentials_to_collect`: Saturn spawns one `ask_user` callback per
-//!   entry (purpose `watcher_credential`); the user's plaintext answer is
-//!   encrypted and stored under `watcher:<integration_id>:<env_var>`.
-//! - `env_credentials_to_reuse`: agent points at a credential already on
-//!   one of their attached integrations (currently MCP-only, since HTTP
-//!   integrations bind credentials to outgoing requests rather than env
-//!   vars). Saturn validates the reference at create time and stores it as
-//!   a name-keyed pointer; runtime decrypt happens at poll time.
-//!
-//! Either way the agent never sees plaintext. The previous "agent-managed
-//! credential file" path was removed because the agent has no way to
-//! acquire a token without it landing in their context (chat, ask_user,
-//! bash output — all leak into the LLM trace).
+//! `create_watcher` agent tool: shell-command polling that wakes the agent
+//! on non-empty stdout. Row is `kind = 'watcher'`, self_only, polled by
+//! `WatcherRuntime::tick` via `run_oneshot`.
+//! Credentials (combinable): `env_credentials_to_collect` (ask_user, then
+//! encrypted) or `env_credentials_to_reuse` (decrypted at poll time). Agent
+//! never sees plaintext — any leak path exposes it in the LLM trace.
 
 use super::{ToolContext, ToolResult};
 use crate::api::integrations::{CredentialRef, WatcherConfig};
@@ -32,8 +16,7 @@ use tracing::info;
 
 pub(crate) const MAX_TIMEOUT_SECONDS: u32 = 600;
 
-/// Soft cap on env_credentials count so a misbehaving agent can't queue
-/// hundreds of ask_user prompts in one tool call.
+/// Cap on env_credentials so one call can't queue mass ask_user prompts.
 const MAX_ENV_CREDENTIALS: usize = 16;
 
 pub fn tool() -> Tool {
@@ -118,17 +101,14 @@ pub fn tool() -> Tool {
         }))
 }
 
-/// One entry in `env_credentials_to_collect`. Captured into a typed
-/// struct because we validate + spawn callbacks in two passes (validate
-/// all first, then mutate state) — easier with owned values.
+/// One entry in `env_credentials_to_collect`.
 struct CollectEntry {
     name: String,
     prompt: String,
     where_to_get: Option<String>,
 }
 
-/// One entry in `env_credentials_to_reuse`. After validation we know the
-/// credential exists at `source_credential_name`.
+/// One validated entry in `env_credentials_to_reuse`.
 struct ReuseEntry {
     name: String,
     source_credential_id: Option<String>,
@@ -136,7 +116,6 @@ struct ReuseEntry {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    // -- Required scalar fields --
     let name = match args.get("name").and_then(|v| v.as_str()) {
         Some(n) if !n.is_empty() => n,
         _ => return ToolResult::Error("Missing or empty 'name'".into()),
@@ -175,7 +154,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    // -- Per-agent name uniqueness check --
+    // Per-agent name uniqueness.
     match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
         Ok(existing) => {
             for e in &existing {
@@ -191,7 +170,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("DB error checking name collision: {}", e)),
     }
 
-    // -- Credential arrays: parse + validate (no state mutation yet) --
+    // Parse + validate credential arrays before any state mutation.
     let collect_entries = match parse_collect_array(args.get("env_credentials_to_collect")) {
         Ok(v) => v,
         Err(e) => return ToolResult::Error(e),
@@ -210,8 +189,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // No duplicate env var names across the two arrays — would clobber
-    // each other in the spawn env at poll time.
+    // Duplicate env var names across the arrays would clobber in the spawn env.
     let mut seen: HashSet<&str> = HashSet::new();
     for c in &collect_entries {
         if !seen.insert(c.name.as_str()) {
@@ -230,9 +208,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // -- Build the WatcherConfig. credential_refs starts populated with
-    // reuse entries; collect entries get appended as their callbacks
-    // resolve in handle_callback_response. --
+    // Reuse entries seed credential_refs; collects append on callback resolve.
     let credential_refs: Vec<CredentialRef> = reuse_entries
         .iter()
         .map(|r| CredentialRef {
@@ -286,11 +262,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // Seed `next_fire_at = now()` ONLY if we won't be waiting on
-    // ask_user callbacks. With pending collects, the runtime must not
-    // start polling — credentials don't exist yet, every poll would
-    // fail. The last fulfilled callback in handle_callback_response
-    // seeds next_fire_at then.
+    // Seed next_fire_at only with no pending collects — polling before the
+    // credentials exist would fail; the last fulfilled callback seeds it.
     let now_secs = chrono::Utc::now().timestamp();
     let pending_collects = collect_entries.len();
     if pending_collects == 0 {
@@ -313,16 +286,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // -- Spawn ask_user callbacks for each collect entry. --
+    // Spawn one ask_user callback per collect entry.
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a.title,
         _ => ctx.agent_id.to_string(),
     };
     let mut callback_ids: Vec<String> = Vec::with_capacity(collect_entries.len());
     for entry in &collect_entries {
-        // Verb phrase differs from install_common_integration's "is
-        // installing ... (catalog)"; pre-format the intro here so the
-        // shared helper can stay wording-agnostic.
         let intro = format!(
             "Agent '{}' wants to register watcher '{}'.",
             agent_title, name
@@ -390,20 +360,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }))
 }
 
-/// Spawn one `watcher_credential` ask_user callback for a watcher
-/// integration's env-var collection. Both `create_watcher::exec` and
-/// `install_common_integration::install_watcher_half` build the same
-/// question shape (encrypted-at-rest claim, backticked env var, etc.) —
-/// this fn is the single source of truth so wording can't drift.
-///
-/// Question text encodes the env var name in backticks so
-/// `handle_callback_response` can recover it via `extract_mcp_env_var_name`
-/// (kind-agnostic helper despite the name).
-///
-/// `intro` is pre-formatted by the caller because the leading verb phrase
-/// differs ("wants to register watcher" vs "is installing watcher
-/// (catalog)") and existing tests / agent-facing copy depend on the exact
-/// wording at each call site.
+/// Single source of the `watcher_credential` question wording (shared with
+/// `install_common_integration`); backticks the env var name so
+/// `handle_callback_response` can recover it via `extract_mcp_env_var_name`.
 pub(crate) async fn spawn_watcher_credential_callback(
     ctx: &ToolContext<'_>,
     integration_id: &str,
@@ -436,9 +395,7 @@ pub(crate) async fn spawn_watcher_credential_callback(
     )
     .await
     .map_err(|e| e.to_string())?;
-    // Event-emit order is callback-created then ask-user; both call sites
-    // historically emit in this order so the UI sees the callback row
-    // before the ask_user prompt resolves.
+    // Emit callback-created before ask-user so the UI sees the row first.
     events::emit(
         ctx.events,
         SystemEvent::CallbackCreated {
@@ -518,8 +475,7 @@ async fn parse_reuse_array(
         return Ok(Vec::new());
     }
 
-    // Pre-fetch attached integrations for the security check (must be
-    // attached to the caller). Single DB query for the whole array.
+    // One query: attached integrations for the must-be-attached check.
     let attached = db::get_integrations_for_agent(ctx.pool, ctx.agent_id)
         .await
         .map_err(|e| format!("DB error resolving attached integrations: {}", e))?;
@@ -544,16 +500,13 @@ async fn parse_reuse_array(
                     idx
                 )
             })?;
-        // Optional for HTTP sources (a single credential); required for
-        // MCP/watcher sources to pick which env-var credential to reuse.
+        // Optional for HTTP sources; required for MCP/watcher to pick the var.
         let from_env_var = entry
             .get("from_env_var")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
 
-        // Security: source must be attached to the caller. This is the
-        // boundary that prevents an agent from referencing credentials
-        // on integrations they don't own.
+        // Security: source integration must be attached to caller, not just exist.
         let source = attached
             .iter()
             .find(|i| i.id == from_integration_id)
@@ -565,10 +518,7 @@ async fn parse_reuse_array(
             )
             })?;
 
-        // Resolve the source credential to a stable id (+ name fallback).
-        // Reuse spans integration kinds so a recreated watcher can re-bind
-        // the SAME credential its companion uses, instead of collecting a
-        // fresh one and splitting inbound/outbound onto different tokens.
+        // Resolves (id, name) so a recreated watcher rebinds the same credential.
         let (source_credential_id, source_credential_name) =
             resolve_reuse_source(ctx.pool, idx, source, from_env_var).await?;
 
@@ -581,13 +531,9 @@ async fn parse_reuse_array(
     Ok(out)
 }
 
-/// Resolve the credential to reuse from `source` into `(id, name)`, supporting
-/// every kind that can own a credential. The id is the stable link the watcher
-/// stores; the name is kept as the resolution fallback.
-/// - mcp: `mcp:<id>:<from_env_var>` (from_env_var required).
-/// - http: the integration's single credential — its `credential_id` FK, else
-///   its `credential_lookup_name`; `from_env_var` is ignored.
-/// - watcher: the `credential_refs` entry whose env-var `name` == `from_env_var`.
+/// Resolves the credential to reuse into `(id, name)` (id stored, name is fallback).
+/// mcp: `mcp:<id>:<var>` (var required). http: its single credential (`credential_id`
+/// FK else `credential_lookup_name`; var ignored). watcher: `credential_refs` entry == var.
 pub async fn resolve_reuse_source(
     pool: &sqlx::SqlitePool,
     idx: usize,
@@ -701,10 +647,7 @@ pub async fn resolve_reuse_source(
     }
 }
 
-/// Env var name must be POSIX-portable (alphanumeric + underscores,
-/// starting with a non-digit). Tightens the schema beyond JSON Schema's
-/// minimal `string` so a bad name doesn't surface as a confusing shell
-/// error inside `poll_command`.
+/// Env var names must be POSIX-portable: `[A-Za-z_][A-Za-z0-9_]*`, ≤64 chars.
 fn validate_env_var_name(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
         return Err("must not be empty");

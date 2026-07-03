@@ -1,14 +1,9 @@
-//! Shared skill-fork spawning, used by both the agent-side `use_skill` tool
-//! and the user-side `POST /agents/:id/use_skill` endpoint. Centralizes the
-//! delicate create-fork → seed-procedure → create-callback → pin → queue-
-//! trigger → emit sequence so the two callers can't drift.
+//! Shared skill-fork spawning for `use_skill` (agent tool) and
+//! `POST /agents/:id/use_skill` — centralizes create→seed→callback→pin→trigger→emit.
 //!
-//! The fork machinery is identical to `ask_agent`'s; only the seed differs
-//! (a rendered skill procedure instead of inherited Q&A context). The caller
-//! supplies the `asker` (Agent for the tool, User for the REST endpoint),
-//! which determines how the eventual result is delivered: an Agent asker gets
-//! a CallbackResponse in its inbox; a User asker gets `response_payload` +
-//! a `UserCallbackFulfilled` SSE (handled in `send_message`'s fulfill path).
+//! Mirrors `ask_agent`'s fork machinery (seed is a rendered procedure, not
+//! inherited Q&A). Delivery depends on `asker`: Agent gets a CallbackResponse
+//! in its inbox; User gets `response_payload` + a `UserCallbackFulfilled` SSE.
 
 use crate::db::{self, Agent, Callback, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
@@ -16,8 +11,7 @@ use crate::skills::invoke;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use tokio::sync::broadcast;
 
-/// Everything `spawn_skill_fork` needs. Borrowed where possible so callers
-/// don't allocate just to pass through.
+/// Everything `spawn_skill_fork` needs (borrowed to avoid pass-through allocs).
 pub struct SkillForkParams<'a> {
     pub skill_name: &'a str,
     /// SKILL.md body with `$`-substitutions already applied.
@@ -25,32 +19,25 @@ pub struct SkillForkParams<'a> {
     pub allowed_tools: &'a [String],
     /// Who asked — drives result delivery (Agent inbox vs user callback path).
     pub asker: MessageSender,
-    /// Display id for SSE `caller_id` / `CallbackCreated.from`. The asker's id
-    /// (agent id or user id).
+    /// Display id for SSE `caller_id`/`CallbackCreated.from` — the asker's id.
     pub caller_label: String,
-    /// The fork's `ephemeral_parent_id` — its lineage host. For the agent tool
-    /// this is the calling agent; for user invocation it's the chosen host.
+    /// `ephemeral_parent_id`: lineage host — calling agent, or the user's chosen host.
     pub parent_agent_id: &'a str,
-    /// `None` → isolated (no inherited history). `Some(rowid)` → contextual
-    /// (fork inherits the host's history up to this rowid).
+    /// `None` = isolated (no history); `Some(rowid)` = inherits host history up to rowid.
     pub snapshot: Option<i64>,
     pub model: Option<&'a str>,
     pub workstream: Option<&'a str>,
     pub callback_ping_interval: u64,
-    /// Skills storage root (`config.skills.dir`) — source for staging the
-    /// skill's supporting files into the fork workspace.
+    /// Skills storage root (`config.skills.dir`) — source for staging supporting files.
     pub skills_dir: &'a str,
-    /// Workspace root (`config.workspace.root`) when isolation is enabled;
-    /// `None` disables file staging (multi-file skills degrade to body-only).
+    /// Workspace root when isolation is on; `None` disables staging (body-only fallback).
     pub workspace_root: Option<&'a str>,
     /// User to chown staged files to, so the fork's bash user can read them.
     pub bash_user: Option<&'a str>,
 }
 
-/// Failure modes the caller must distinguish: `Create` means no fork exists
-/// (nothing to clean up); `Setup` means the fork was created but a later step
-/// failed — the caller MUST terminate `fork_id` to avoid an immortal orphan
-/// with partial state (it has `idle_timeout_secs = 0`).
+/// `Create`: no fork exists, nothing to clean up. `Setup`: fork exists but a later
+/// step failed — caller MUST terminate `fork_id` (else immortal orphan, idle_timeout=0).
 pub enum SkillForkError {
     Create(String),
     Setup { fork_id: String, msg: String },
@@ -65,18 +52,14 @@ impl SkillForkError {
     }
 }
 
-/// Create + seed + wire a skill-execution fork. Emits the standard four SSE
-/// events (`AgentSpawned`, `CallbackCreated`, `MessageSent`, `SkillInvoked`)
-/// on success. Returns the fork and its spawn callback; the result of the
-/// skill arrives later via that callback.
+/// Creates + seeds + wires a skill-execution fork; emits AgentSpawned/CallbackCreated/
+/// MessageSent/SkillInvoked. Returns the fork + spawn callback; the result arrives via it.
 pub async fn spawn_skill_fork(
     pool: &SqlitePool,
     events: &broadcast::Sender<SystemEvent>,
     p: SkillForkParams<'_>,
 ) -> Result<(Agent, Callback), SkillForkError> {
-    // Fork title is the skill name (stable across invocations → prompt-cache
-    // friendly). No persona addendum (system_prompt=None) — the skill runs
-    // clean, not as the host's persona.
+    // Fork title = skill name (prompt-cache friendly); no persona addendum — runs clean.
     let fork = db::create_ephemeral_agent(
         pool,
         &format!("{} (skill)", p.skill_name),
@@ -84,8 +67,7 @@ pub async fn spawn_skill_fork(
         Some(p.parent_agent_id),
         None,
         p.model,
-        // Skill forks run clean (own model, not the host's persona) → use the
-        // global default reasoning effort rather than inheriting the host's.
+        // Skill forks run clean → use the global default reasoning effort, not the host's.
         None,
         p.workstream,
         p.parent_agent_id,
@@ -94,12 +76,8 @@ pub async fn spawn_skill_fork(
     .await
     .map_err(|e| SkillForkError::Create(format!("Failed to create skill fork: {}", e)))?;
 
-    // Stage the skill's supporting files into the fork's workspace under
-    // `./skill/` so the fork can read them on demand (progressive disclosure —
-    // nothing auto-loaded into context). Best-effort: a failure logs and the
-    // seed tells the fork the files are unavailable rather than aborting the
-    // whole invocation. `file_count` drives the seed note even when staging is
-    // skipped (workspace disabled), so the fork knows the files exist.
+    // Stages supporting files into `./skill/` for on-demand read (progressive disclosure,
+    // nothing auto-loaded); best-effort — failures log, note says "unavailable", no abort.
     let file_count =
         super::storage::list_supporting_files(std::path::Path::new(p.skills_dir), p.skill_name)
             .map(|v| v.len())
@@ -117,9 +95,7 @@ pub async fn spawn_skill_fork(
     let files_note = invoke::supporting_files_note(file_count, staged);
 
     let setup = async {
-        // Seed the procedure as a `from_label='system'` row. With an isolated
-        // fork this is the only history; with a contextual fork it sorts after
-        // the inherited host rows.
+        // Seeds procedure as a `from_label='system'` row, sorted after inherited history.
         let seed = invoke::build_fork_seed(
             p.skill_name,
             p.rendered_body,
@@ -154,9 +130,7 @@ pub async fn spawn_skill_fork(
             .await
             .map_err(|e| format!("Failed to pin spawn callback: {}", e))?;
 
-        // The CallbackRequest framing (message_builder) already tells the fork
-        // to respond via send_message with this callback_id; the trigger text
-        // just kicks off execution.
+        // CallbackRequest framing tells the fork how to respond; this just starts it.
         let trigger = format!(
             "Execute the skill `{}` per the procedure in your context. Return your final result \
              by calling send_message with the callback_id below.",
@@ -233,16 +207,11 @@ pub async fn spawn_skill_fork(
     Ok((fork, callback))
 }
 
-/// Copy a skill's supporting files from `{skills_dir}/{skill_name}/` into the
-/// fork's workspace under `{workspace_root}/agents/{fork_id}/skill/`, preserving
-/// relative subpaths, then chown the fork's dir tree to `bash_user` so the
-/// fork's bash user can read them. Returns `true` iff at least one file landed.
+/// Copies a skill's supporting files from `{skills_dir}/{skill_name}/` into
+/// `{workspace_root}/agents/{fork_id}/skill/` (preserving subpaths), then chowns the tree.
 ///
-/// Best-effort: per-file failures are logged and skipped; the caller treats a
-/// `false` return as "files unavailable" in the seed note. We chown the fork's
-/// whole base dir (not just `skill/`) because pre-creating the subtree here
-/// means the dispatcher's later `ensure_agent_owned_dir` sees the dir already
-/// exists and skips its own chown.
+/// Best-effort: per-file failures log/skip (`false` = "unavailable" in the seed note).
+/// Chowns the whole base dir so `ensure_agent_owned_dir` later sees it already exists.
 fn stage_supporting_files(
     skills_dir: &str,
     skill_name: &str,

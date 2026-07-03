@@ -46,18 +46,14 @@ pub(super) fn handle_message_sent(
 
     let mut g = graph.write();
     if is_synthetic {
-        // Human users have no graph node — they appear as cursors/bubbles, not
-        // nodes — so skip edge + particle and just bump the inbox counter.
+        // Users/system have no graph node — skip edge + particle, bump inbox.
         if let Some(target) = g.nodes.get_mut(&to) {
             target.inbox_count += 1;
         }
         return;
     }
     let from_id = sender.id.unwrap_or_default();
-    // Skip persistent edge creation if either side is an ephemeral fork. The
-    // asker→target asked-edge + orbit ring already convey the relationship;
-    // a permanent message edge to/from a fork would survive past the fork's
-    // ~1s lifetime and clutter the graph.
+    // Skip edge if either side is an ephemeral fork (would outlive its ~1s life).
     let from_is_ephemeral = g.nodes.get(&from_id).is_some_and(|n| n.is_ephemeral());
     let to_is_ephemeral = g.nodes.get(&to).is_some_and(|n| n.is_ephemeral());
     if !from_is_ephemeral && !to_is_ephemeral {
@@ -70,20 +66,14 @@ pub(super) fn handle_message_sent(
     }
     drop(g);
 
-    // Skip particle spawn when tab is hidden — events queue and replay all at
-    // once on refocus, producing a flurry. State above is already updated.
+    // Skip particles while tab hidden (avoids a refocus flurry); state's already updated.
     let tab_hidden = web_sys::window()
         .and_then(|w| w.document())
         .map(|d| d.hidden())
         .unwrap_or(false);
     if !tab_hidden {
-        // Re-route particles through an ephemeral fork's parent. Forks live
-        // ~1s and terminate immediately after responding, so a particle
-        // anchored to the fork freezes/vanishes mid-flight (target's
-        // position gets removed by the dissolution step). Substituting the
-        // fork's `ephemeral_parent_id` (the agent the user/asker actually
-        // asked) keeps the particle anchored to a stable node. Purely
-        // visual — message routing through Saturn is unchanged.
+        // Anchor particles to an ephemeral fork's parent — the fork's position
+        // vanishes mid-flight on dissolve (~1s). Purely visual; routing unchanged.
         let (particle_from, particle_to) = {
             let g = graph.read();
             let from_via_parent = g
@@ -145,11 +135,8 @@ pub(super) fn handle_message_processed(ctx: SseSignals, id: String, agent_id: St
     stream.invalidate_agent(&agent_id);
 }
 
-/// Inbox row removed before processing (user click, bulk clear, future cascade).
-/// Mirrors `handle_message_processed` — same `inbox_count` decrement, same
-/// invalidation bump — but pushes into the `removed_ids` channel so the
-/// `agent_panel` drain effect retains the row out of view entirely instead of
-/// merely marking it processed.
+/// Inbox row removed before processing; mirrors `handle_message_processed`
+/// but pushes to `removed_ids` so the drain effect drops the row entirely.
 pub(super) fn handle_message_deleted(ctx: SseSignals, id: String, agent_id: String) {
     let SseSignals {
         mut graph,

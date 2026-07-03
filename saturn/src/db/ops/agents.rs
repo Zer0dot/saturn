@@ -34,22 +34,15 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
     }
 }
 
-// =============================================================================
-// Agent Operations
-// =============================================================================
-
 pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout";
 
 pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout";
 
-/// Max length for agent titles + user display names. Caps chat-visible labels at
-/// a sane size so the visualizer can render them in a single line.
+/// Max length for agent titles + user display names (single-line render cap).
 pub const MAX_AGENT_TITLE_LEN: usize = 64;
 
-/// Pure validation for agent titles + user display names. Rejects empty,
-/// whitespace-only, oversize, and control characters (newlines, null bytes,
-/// tabs). Doesn't check uniqueness — that lives in
-/// `check_agent_name_available`.
+/// Validates agent titles + user display names: rejects empty, whitespace-
+/// only, oversize, or control chars. Uniqueness is checked separately.
 pub fn validate_agent_title(title: &str) -> Result<(), String> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -73,17 +66,12 @@ pub fn validate_agent_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check the agent-name namespace for a collision. Returns `Ok(())` if the
-/// name is free (no active non-fork agent has it, no user has it), else a
-/// descriptive error. Race-safe enough — the partial unique index on agents
-/// catches concurrent agent-side duplicates at INSERT time, and `users.display_name`'s
-/// existing UNIQUE constraint catches the user side. This fn provides clean
-/// error messages BEFORE the SQL constraint fires.
+/// Check the agent-name namespace for a collision (active non-fork agents +
+/// users), giving a descriptive error before the SQL constraint fires. Not
+/// itself race-safe — the DB's unique index/constraint is the backstop.
 pub async fn check_agent_name_available(pool: &SqlitePool, name: &str) -> Result<(), String> {
-    // Reserve the `system` name (case-insensitive). The sentinel system
-    // user owns BYOK provider-key credentials; letting an agent shadow
-    // its display_name would confuse senders and break the cross-namespace
-    // invariant the user-name path also enforces.
+    // Reserve `system` (case-insensitive): the sentinel system user owns
+    // BYOK credentials; an agent shadowing it would confuse senders.
     if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
         return Err("'system' is a reserved name".to_string());
     }
@@ -121,13 +109,9 @@ pub async fn check_agent_name_available(pool: &SqlitePool, name: &str) -> Result
     Ok(())
 }
 
-/// Availability counterpart to `check_agent_name_available` that returns a bool
-/// and reserves `Err` for genuine DB failures. Callers in a retry loop (e.g.
-/// auto-deriving a unique continuation title) need to distinguish "name taken,
-/// try the next candidate" from "the database errored, bail" — which the
-/// `Result<(), String>` shape of `check_agent_name_available` collapses into one
-/// `Err`. Same three namespaces (reserved `system`, active non-fork agents,
-/// user display names).
+/// Bool-returning counterpart to `check_agent_name_available`, for retry
+/// loops that must distinguish "name taken" from "DB error". Same three
+/// namespaces (reserved `system`, active non-fork agents, user display names).
 pub async fn is_agent_name_available(pool: &SqlitePool, name: &str) -> Result<bool, sqlx::Error> {
     if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
         return Ok(false);
@@ -205,10 +189,8 @@ pub async fn create_agent(
     })
 }
 
-/// Count live persistent agents — what the global cap enforces against.
-/// "Live" = not terminated; "persistent" = not an ephemeral fork. Ephemeral
-/// forks come and go in milliseconds; counting them would make the cap behavior
-/// unpredictable from the operator's perspective.
+/// Count live (non-terminated) persistent (non-ephemeral) agents — what the
+/// cap enforces against. Ephemeral forks are excluded so they can't churn it.
 pub async fn count_persistent_agents(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM agents WHERE ephemeral_parent_id IS NULL AND status != 'terminated'",
@@ -218,9 +200,8 @@ pub async fn count_persistent_agents(pool: &SqlitePool) -> Result<i64, sqlx::Err
 }
 
 /// Check whether one more persistent agent fits under the configured cap.
-/// Race window: another caller can insert between this check and the spawn's
-/// `create_agent`. SQLite is single-writer so the window is small; in closed
-/// beta the cap is a soft rail, not a hard transactional invariant.
+/// Soft rail, not transactional: a concurrent insert can race between this
+/// check and `create_agent`.
 pub async fn check_persistent_agent_cap(
     pool: &SqlitePool,
     max: usize,
@@ -240,15 +221,9 @@ pub enum AgentCapError {
     Reached { current: usize, max: usize },
 }
 
-/// Create an ephemeral fork of an existing agent. The fork inherits the parent's
-/// history virtually via `ephemeral_history_snapshot_rowid` (which bounds the parent
-/// rows it sees) and auto-terminates when its spawn callback resolves
-/// (fulfilled OR failed — see `lifecycle::maybe_auto_terminate_after_callback`).
-///
-/// `idle_timeout_secs` is forced to `Some(0)` (immortal — never idle-times-out).
-/// `auto_terminate_after_callback` is forced to `true`. Caller must set
-/// `spawn_callback_id` separately via `set_agent_spawn_callback_id` after
-/// creating the spawn callback.
+/// Create an ephemeral fork: inherits the parent's history virtually via
+/// `ephemeral_history_snapshot_rowid`, auto-terminates when its spawn
+/// callback resolves; caller sets `spawn_callback_id` after creating it.
 pub async fn create_ephemeral_agent(
     pool: &SqlitePool,
     title: &str,
@@ -305,37 +280,9 @@ pub async fn create_ephemeral_agent(
     })
 }
 
-/// Materialize a brand-new *persistent* agent from an ephemeral fork, copying
-/// the fork's effective conversation into the new agent's own history rows. The
-/// result is fully independent of `fork` and its source: a normal canvas
-/// citizen (no `ephemeral_parent_id`, no auto-terminate, owns every history
-/// row) that the user can keep chatting with.
-///
-/// History copied (in order), mirroring the fork's virtual view from
-/// `get_history_messages` but preserving `from_label`:
-/// 1. Source rows where `rowid <= fork.ephemeral_history_snapshot_rowid`, with
-///    the same trailing-non-self trim the fork's read path applies.
-/// 2. The fork's own rows, verbatim — including its creation-time guidance
-///    marker, kept as provenance. A final `from_label='system'` continuation
-///    notice (`fork_guidance::CONTINUATION_NOTICE`) is appended to supersede the
-///    marker's now-false "you will terminate" framing, rather than deleting
-///    history (which would also risk dropping a compaction summary).
-///
-/// Copied rows get fresh ids and `message_id = NULL`: they are settled history,
-/// not references to live inbox messages, so a future fork-of-this-agent's
-/// in-flight snapshot logic must not treat them as anchors.
-///
-/// Config (`role`, `workstream`, `system_prompt` addendum, `model`,
-/// `reasoning_effort`) is taken from the **live source's current state**, not
-/// the fork's ask-time snapshot — the source may have been re-configured after
-/// the ask, and the continuation should match the agent as it is now. Falls back
-/// to the fork's snapshot only when the source row is gone (hard-deleted).
-///
-/// `parent_id` is set to the fork's source (its `ephemeral_parent_id`) for
-/// lineage — the visualizer draws a spawn edge source→new. `idle_timeout_secs`
-/// is `0` (immortal), matching UI-created agents. The caller is responsible for
-/// the revivable-shape check (fork must have `ephemeral_parent_id` set) and
-/// name-availability before calling.
+/// Materialize an ephemeral fork into a persistent agent: copies its
+/// effective conversation into fresh settled (`message_id = NULL`) rows.
+/// Caller pre-checks revivable shape + name availability.
 pub async fn materialize_persistent_fork(
     pool: &SqlitePool,
     fork: &Agent,
@@ -345,12 +292,8 @@ pub async fn materialize_persistent_fork(
     let ts = now();
     let source_id = fork.ephemeral_parent_id.as_deref();
 
-    // Config (persona/model/role/workstream) comes from the source's CURRENT
-    // state, not the fork's ask-time snapshot — the user may have edited the
-    // source's system-prompt addendum or model after the ask was taken, and the
-    // continuation should reflect the agent as it is now. The source row
-    // survives termination (soft-delete), so a terminated source still yields
-    // its config; only a hard-deleted source falls back to the fork snapshot.
+    // Source rows survive termination (soft-delete), so a terminated source
+    // still yields its config; only a hard-deleted one falls back to the fork.
     let source = match source_id {
         Some(sid) => get_agent(pool, sid).await?,
         None => None,
@@ -359,8 +302,7 @@ pub async fn materialize_persistent_fork(
 
     let mut tx = pool.begin().await?;
 
-    // The new persistent agent. parent_id = the source agent (lineage), NOT the
-    // dead fork. idle_timeout 0 = immortal. auto_terminate_after_callback = 0.
+    // parent_id = the source agent (lineage), NOT the dead fork.
     sqlx::query(
         "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback)
          VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, 0)",
@@ -379,7 +321,7 @@ pub async fn materialize_persistent_fork(
     .await?;
 
     // (1) Source rows up to the snapshot, trimmed of any trailing non-self
-    // dangling prompt (same rule as `get_history_messages`).
+    // dangling prompt (same rule as the fork's read path).
     let mut rows: Vec<(String, Option<String>, i64)> = Vec::new();
     if let (Some(src), Some(snap)) = (source_id, fork.ephemeral_history_snapshot_rowid) {
         let mut parent_rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
@@ -401,12 +343,8 @@ pub async fn materialize_persistent_fork(
         rows.append(&mut parent_rows);
     }
 
-    // (2) The fork's own rows, dropping the creation-time ephemeral-guidance
-    // marker (its first row). We drop ONLY that exact marker, never any
-    // `system` row: a fork that compacted mid-turn collapses its whole turn
-    // into a single `from_label='system'` summary row, and dropping that would
-    // lose the question + answer entirely. The marker is matched by text via
-    // `fork_guidance::is_marker`, which a summary never matches.
+    // (2) The fork's own rows, verbatim — never drop `system` rows here: a
+    // mid-turn compaction collapses the whole turn into one system summary row.
     let own_rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
         "SELECT message_json, from_label, created_at FROM agent_history
          WHERE agent_id = ? ORDER BY rowid ASC",
@@ -416,9 +354,8 @@ pub async fn materialize_persistent_fork(
     .await?;
     rows.extend(own_rows);
 
-    // (3) Append the continuation notice as the final `system` row so it lands
-    // most-recent (highest rowid AND latest created_at, since copied rows all
-    // predate `ts`). It supersedes the inherited "you will terminate" guidance.
+    // (3) Final `system` row: continuation notice, most-recent by rowid and
+    // created_at, superseding the inherited "you will terminate" guidance.
     let notice = ChatMessage {
         role: ChatRole::System,
         content: MessageContent::from_text(crate::fork_guidance::CONTINUATION_NOTICE),
@@ -467,9 +404,8 @@ pub async fn materialize_persistent_fork(
     })
 }
 
-/// Mark an (ephemeral) agent as a skill scout. Set immediately after the
-/// scout fork is created; grants the narrow `create_skill` carve-out at tool
-/// dispatch. No-op-safe to call once per scout.
+/// Mark an ephemeral agent as a skill scout (grants the `create_skill`
+/// carve-out at tool dispatch). Idempotent.
 pub async fn mark_skill_scout(pool: &SqlitePool, agent_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE agents SET is_skill_scout = 1 WHERE id = ?")
         .bind(agent_id)
@@ -478,9 +414,7 @@ pub async fn mark_skill_scout(pool: &SqlitePool, agent_id: &str) -> Result<(), s
     Ok(())
 }
 
-/// Per-agent skill-scout model override (migration 002 column). `None` =
-/// fall back to `config.skills.scout.default_model`. A lightweight single-column
-/// read so the scout-fire path doesn't need the column on every `Agent`.
+/// Per-agent skill-scout model override; `None` = config default.
 pub async fn get_skill_scout_model(
     pool: &SqlitePool,
     agent_id: &str,
@@ -493,10 +427,8 @@ pub async fn get_skill_scout_model(
     Ok(row.and_then(|(m,)| m))
 }
 
-/// Overlap-skip check for the scout fire path: is there already a live
-/// (non-terminated) skill-scout fork for this parent? Avoids piling up
-/// concurrent scouts. Self-correcting — once the scout terminates this returns
-/// false again, so no termination hook is needed to "release" the slot.
+/// True if a live skill-scout fork exists for this parent — the overlap-skip
+/// gate that prevents concurrent scouts; self-releases on scout termination.
 pub async fn has_live_skill_scout(pool: &SqlitePool, parent_id: &str) -> Result<bool, sqlx::Error> {
     let row: Option<(i64,)> = sqlx::query_as(
         "SELECT 1 FROM agents WHERE ephemeral_parent_id = ? AND is_skill_scout = 1 \
@@ -508,14 +440,8 @@ pub async fn has_live_skill_scout(pool: &SqlitePool, parent_id: &str) -> Result<
     Ok(row.is_some())
 }
 
-/// Returns true iff `agent_id` is revivable by a future "revive terminated
-/// agent" feature. Ephemeral forks are NEVER revivable — they exist to answer
-/// one question and die, by contract.
-///
-/// Returns Ok(false) if the agent doesn't exist (revival of nothing is not
-/// meaningful; the caller should fetch the agent first if it cares about
-/// existence). The contract is purely: "is this agent shape compatible with
-/// revival?" — and ephemeral shape is not.
+/// True iff the agent's shape is revival-compatible: ephemeral forks never
+/// are, and a missing agent returns `Ok(false)`.
 pub async fn is_revivable(pool: &SqlitePool, agent_id: &str) -> Result<bool, sqlx::Error> {
     let agent = get_agent(pool, agent_id).await?;
     match agent {
@@ -524,9 +450,7 @@ pub async fn is_revivable(pool: &SqlitePool, agent_id: &str) -> Result<bool, sql
     }
 }
 
-/// Pin the spawn callback that will trigger auto-termination when fulfilled.
-/// Called immediately after `create_callback` when spawning with
-/// `auto_terminate_after_callback=true`.
+/// Pin the spawn callback that triggers auto-termination when it resolves.
 pub async fn set_agent_spawn_callback_id<'e, E>(
     executor: E,
     agent_id: &str,
@@ -543,17 +467,13 @@ where
     Ok(())
 }
 
-/// Find non-terminated agents by exact title match.
-/// Used as fallback when send_message receives a title instead of ID.
+/// Find a non-terminated agent by exact title (send-by-title fallback).
 pub async fn get_agent_by_title(
     pool: &SqlitePool,
     title: &str,
 ) -> Result<Option<Agent>, sqlx::Error> {
-    // Returns at most one row by construction: `idx_agents_title_active`
-    // (partial unique index on title WHERE status != 'terminated' AND
-    // ephemeral_parent_id IS NULL) enforces uniqueness across active
-    // persistent agents. Forks inherit the target's title byte-identically
-    // but are excluded from the index + from this lookup.
+    // At most one row: a partial unique index enforces title uniqueness across
+    // active persistent agents; forks share the title but are excluded here.
     sqlx::query_as::<_, AgentRow>(&format!(
         "SELECT {AGENT_COLUMNS} FROM agents WHERE title = ? AND status != 'terminated' AND ephemeral_parent_id IS NULL LIMIT 1"
     ))
@@ -571,8 +491,7 @@ pub async fn get_agent(pool: &SqlitePool, id: &str) -> Result<Option<Agent>, sql
         .map(|opt| opt.map(row_to_agent))
 }
 
-/// Atomically transition an agent from one status to another.
-/// Returns true if the transition succeeded, false if the agent was not in the expected state.
+/// Atomic status transition; false if the agent wasn't in the `from` state.
 pub async fn transition_agent_status(
     pool: &SqlitePool,
     id: &str,
@@ -590,12 +509,8 @@ pub async fn transition_agent_status(
     Ok(result.rows_affected() > 0)
 }
 
-/// Force an agent to `Terminated` from any non-terminated status. Unlike
-/// `transition_agent_status`, it isn't pinned to a specific `from`, so a forced
-/// terminate succeeds whether the agent is idle, executing, or errored. The
-/// `status != 'terminated'` guard keeps it atomic + idempotent: it returns false
-/// only when the agent was already terminated, preserving already-terminated
-/// semantics for callers.
+/// Force `Terminated` from any non-terminated status. Atomic + idempotent:
+/// returns false only when the agent was already terminated.
 pub async fn force_terminate_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let result =
         sqlx::query("UPDATE agents SET status = ?, last_activity = ? WHERE id = ? AND status != ?")
@@ -608,13 +523,9 @@ pub async fn force_terminate_agent(pool: &SqlitePool, id: &str) -> Result<bool, 
     Ok(result.rows_affected() > 0)
 }
 
-/// Bring a terminated agent back to life: flip `terminated` → `idle`, clear any
-/// stale error message, and bump `last_activity` so the idle-timeout clock
-/// restarts from now (a long-dead agent shouldn't auto-terminate on its first
-/// dispatcher tick). Only transitions from `terminated`, so it's atomic +
-/// idempotent against a concurrent caller: returns false when the agent was
-/// not terminated. Caller is responsible for the revivable-shape + name-
-/// availability checks before calling.
+/// Revive a terminated agent: `terminated` → `idle`, clear stale error, bump
+/// `last_activity` so the idle-timeout clock restarts. Atomic + idempotent
+/// (false if not terminated). Caller pre-checks shape + name availability.
 pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE agents SET status = 'idle', error_message = NULL, last_activity = ?
@@ -627,9 +538,8 @@ pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Er
     Ok(result.rows_affected() > 0)
 }
 
-/// Halt an agent into the Errored state and persist the error message. Only
-/// transitions from `Executing` — race-safe against a concurrent terminate or
-/// turn-completion. Returns whether the row was updated.
+/// Halt into `Errored` and persist the message. Only from `Executing`, so it
+/// can't race a concurrent terminate or turn-completion.
 pub async fn set_agent_errored(
     pool: &SqlitePool,
     id: &str,
@@ -647,9 +557,7 @@ pub async fn set_agent_errored(
     Ok(result.rows_affected() > 0)
 }
 
-/// Clear an agent's errored state on operator retry. Only transitions from
-/// `Errored` — calling on any other status is a no-op. Returns whether the
-/// row was updated.
+/// Clear errored state on operator retry; no-op unless status is `Errored`.
 pub async fn clear_agent_error(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE agents SET status = 'idle', error_message = NULL, last_activity = ?
@@ -684,9 +592,8 @@ pub async fn count_executing_agents(pool: &SqlitePool) -> Result<i64, sqlx::Erro
     Ok(row.0)
 }
 
-/// Reset agents stuck in 'executing' status to 'idle' on process resume.
-/// This handles agents that were interrupted when the process died.
-/// Returns the count of agents that were reset.
+/// Reset agents stuck in 'executing' to 'idle' on process resume (interrupted
+/// by a process death); returns the reset count.
 pub async fn reset_stuck_executing_agents(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE agents SET status = 'idle', last_activity = ? WHERE status = 'executing'",
@@ -697,20 +604,9 @@ pub async fn reset_stuck_executing_agents(pool: &SqlitePool) -> Result<u64, sqlx
     Ok(result.rows_affected())
 }
 
-/// Fork ids of skill-execution forks whose spawn callback is still pending.
-/// On startup these are orphans: a synchronous `use_skill` caller's in-memory
-/// wait does not survive a restart and the fork's trigger was already consumed,
-/// so the callback would stay pending forever — and a pending obligation blocks
-/// the fork's auto-termination, leaving a permanent zombie. The boot reap
-/// terminates each, which fails the callback cleanly.
-///
-/// Identified structurally so a stray callback can't be swept on free text
-/// alone: the responder must be an ephemeral fork (`ephemeral_parent_id IS NOT
-/// NULL`) pinned to THIS callback as its spawn callback (`spawn_callback_id =
-/// c.id`), and the callback must carry the skill marker `skill:<name>` in
-/// `question` (set by `skills::run::spawn_skill_fork`). Without the structural
-/// join, any pending callback whose user-supplied question happened to start
-/// "skill:" (e.g. an `ask_agent` to a fork) would be reaped.
+/// Skill-fork ids with a still-pending spawn callback: restart orphans (the
+/// in-memory `use_skill` waiter died) that boot reap fails cleanly. Matched
+/// structurally (fork + spawn_callback_id + `skill:` marker), not question text.
 pub async fn pending_skill_fork_ids(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT c.to_agent \
@@ -726,14 +622,9 @@ pub async fn pending_skill_fork_ids(pool: &SqlitePool) -> Result<Vec<String>, sq
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// Find all agents ready to be dispatched.
-///
-/// An agent is ready if:
-/// 1. Status is 'idle' (not already executing)
-/// 2. Has at least one unprocessed message that qualifies:
-///    - Priority or CallbackResponse → always qualifies (bypass workstream)
-///    - No workstream set → any message qualifies
-///    - Workstream set → only messages with matching workstream tag
+/// Find idle agents with a qualifying unprocessed message. Priority/callback/
+/// system messages bypass the workstream filter; otherwise workstream-tagged
+/// agents only take messages matching their workstream.
 pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Error> {
     sqlx::query_as::<_, AgentRow>(&format!(
         "SELECT DISTINCT {AGENT_COLUMNS_A}
@@ -751,15 +642,8 @@ pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Er
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Find agents eligible for auto-termination.
-///
-/// An agent is eligible if ALL conditions are met:
-/// 1. Status is 'idle' (not executing or already terminated)
-/// 2. Not in a workstream
-/// 3. Has no awaiting callbacks (not waiting for replies from others)
-/// 4. Has no pending obligations (callbacks it must fulfill for others)
-/// 5. Has no unprocessed messages in inbox
-/// 6. Has been idle longer than the timeout (last_activity + timeout < now)
+/// Find agents eligible for auto-termination: idle past the timeout, no
+/// workstream, no pending callbacks either direction, empty inbox.
 pub async fn list_agents_for_termination(
     pool: &SqlitePool,
     idle_timeout_secs: u64,
@@ -767,12 +651,9 @@ pub async fn list_agents_for_termination(
     let ts = now();
     let global_timeout = idle_timeout_secs as i64;
 
-    // Per-agent idle_timeout_secs: NULL = use global default, 0 = immortal (never terminate).
-    // COALESCE picks the per-agent value when set, otherwise the global fallback.
-    //
-    // Callbacks are sacred: an agent with pending obligations (callbacks it must fulfill)
-    // cannot be terminated. This prevents the race where an agent processes a CallbackRequest
-    // but hasn't responded yet.
+    // idle_timeout_secs: NULL = global default (COALESCE), 0 = immortal.
+    // Callbacks are sacred: pending obligations block termination, closing the
+    // processed-CallbackRequest-but-not-yet-responded race.
     sqlx::query_as::<_, AgentRow>(&format!(
         "SELECT {AGENT_COLUMNS_A}
          FROM agents a
@@ -792,8 +673,7 @@ pub async fn list_agents_for_termination(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Search for agents by title (substring) and/or role (exact match).
-/// Excludes the calling agent from results.
+/// Search agents by title substring and/or exact role, excluding the caller.
 pub async fn search_agents(
     pool: &SqlitePool,
     title_query: Option<&str>,
@@ -801,12 +681,8 @@ pub async fn search_agents(
     exclude_id: Option<&str>,
     limit: i64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    // Build query dynamically based on provided filters. Always exclude
-    // ephemeral forks: they share the target's title/role for prompt-cache
-    // stability, but agents shouldn't be able to discover or send to them —
-    // forks are answer-only and short-lived; messages to them get lost on
-    // auto-terminate. The asker already has the fork_id from `ask_agent`'s
-    // return value and doesn't need to search.
+    // Always exclude ephemeral forks: they share the target's title/role but
+    // are answer-only — messages to them get lost on auto-terminate.
     let mut sql =
         format!("SELECT {AGENT_COLUMNS} FROM agents WHERE 1=1 AND ephemeral_parent_id IS NULL");
 
@@ -821,7 +697,6 @@ pub async fn search_agents(
     }
     sql.push_str(" ORDER BY created_at DESC LIMIT ?");
 
-    // Bind parameters in order
     let mut query = sqlx::query_as::<_, AgentRow>(&sql);
     if let Some(id) = exclude_id {
         query = query.bind(id);
@@ -840,13 +715,8 @@ pub async fn search_agents(
         .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-// =============================================================================
-// API Query Operations
-// =============================================================================
-
-/// List agents with optional status filter.
-/// If status_filter is None, returns all non-terminated agents.
-/// If status_filter is Some, returns only agents with that status.
+/// List agents by optional status filter; `None` = all non-terminated
+/// (unless `include_terminated`).
 pub async fn list_agents(
     pool: &SqlitePool,
     status_filter: Option<AgentStatus>,
@@ -874,10 +744,6 @@ pub async fn list_agents(
         .map(|rows| rows.into_iter().map(row_to_agent).collect()),
     }
 }
-
-// =============================================================================
-// Agent Update
-// =============================================================================
 
 /// Fields for partial agent update. Only `Some` fields are written.
 pub struct UpdateAgentFields {

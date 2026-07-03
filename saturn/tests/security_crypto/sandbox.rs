@@ -10,11 +10,9 @@ fn file_tool_rejects_outside_path() {
         allowed_roots: vec![dir.path().to_path_buf()],
     };
 
-    // Path outside the allowed root should be rejected
     assert!(policy.validate_path(Path::new("/etc/passwd")).is_err());
     assert!(policy.validate_path(Path::new("/tmp/escape.txt")).is_err());
 
-    // Path inside the allowed root should be accepted
     let inside = dir.path().join("test.txt");
     std::fs::write(&inside, "hello").unwrap();
     assert!(policy.validate_path(&inside).is_ok());
@@ -39,9 +37,8 @@ mod linux {
 
     #[test]
     fn bash_sandbox_blocks_outside_write() {
-        // Create tempdirs in CWD (not /tmp) since /tmp is always in the
-        // Landlock write allowlist. One is the sandbox root, the other is
-        // the "outside" target that should be blocked.
+        // CWD tempdirs, not /tmp (always Landlock-allowlisted): one is the
+        // sandbox root, the other the "outside" target that must be blocked.
         let sandbox_root = tempfile::tempdir_in(".").unwrap();
         let outside_dir = tempfile::tempdir_in(".").unwrap();
         let escape_path = outside_dir.path().join("saturn-sandbox-test-escape");
@@ -59,7 +56,6 @@ mod linux {
 
         match output {
             Ok(out) => {
-                // touch should have failed with a non-zero exit code
                 assert!(
                     !out.status.success() || !escape_path.exists(),
                     "Sandbox escape: file was created outside allowed root"

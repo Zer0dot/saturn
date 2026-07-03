@@ -3,38 +3,30 @@
 
 use super::Config;
 
-/// Resolved tier mappings. Carries both the resolved genai model strings
-/// (used at dispatch time) and the user-facing aliases (returned by
-/// `GET /api/v1/settings/tier-models` and the default-tier selector).
-/// Constructed at startup from DB-backed overrides + `saturn.toml` defaults
-/// and held in `Arc<RwLock<…>>` so live updates from the settings API are
-/// visible to the dispatcher/executor on the very next turn.
+/// Resolved tier model strings + user-facing aliases (`GET /settings/tier-models`).
+/// Held in `Arc<RwLock<…>>` so settings-API updates apply on the very next turn.
 #[derive(Debug, Clone)]
 pub struct ResolvedTiers {
-    /// Fully resolved genai model string for each tier — what the LLM
-    /// dispatch uses. e.g. `"claude-haiku-4-5"`, `"openai::kimi-k2.6"`.
+    /// Fully resolved genai model string per tier, e.g. `"claude-haiku-4-5"`.
     pub cheap: String,
     pub normal: String,
     pub powerful: String,
-    /// Resolved model for the currently-selected default tier. Mirrors
-    /// one of `cheap`/`normal`/`powerful` depending on `default_tier`.
+    /// Resolved model for the default tier (mirrors cheap/normal/powerful).
     pub default_model: String,
-    /// User-facing alias strings as POSTed / configured. Returned by GET
-    /// for round-trip POSTability.
+    /// User-facing alias strings as POSTed/configured; returned by GET.
     pub cheap_alias: String,
     pub normal_alias: String,
     pub powerful_alias: String,
-    /// Which tier slot drives `default_model` — one of `cheap`/`normal`/`powerful`.
+    /// Which tier slot drives `default_model`: `cheap`/`normal`/`powerful`.
     pub default_tier: String,
-    /// Global default reasoning effort (`off`/`low`/`medium`/`high`). Read at
-    /// dispatch as the fallback when an agent has no per-agent override.
+    /// Default reasoning effort (off/low/medium/high); dispatch fallback
+    /// absent a per-agent override.
     pub reasoning_effort: String,
 }
 
 impl Config {
-    /// Resolve the tier configuration into fully resolved model strings.
-    /// Used by both startup (via saturn.toml `[tiers]`) and the runtime
-    /// settings handler (via DB overrides — see `build_resolved_tiers`).
+    /// Resolve the tier configuration into fully resolved model strings; used
+    /// by startup (saturn.toml `[tiers]`) and the settings handler (DB overrides).
     pub fn resolve_tiers(&self) -> Result<ResolvedTiers, String> {
         build_resolved_tiers(
             self,
@@ -63,9 +55,8 @@ impl ResolvedTiers {
     }
 }
 
-/// Build a `ResolvedTiers` from per-tier aliases + a default-tier selector.
-/// Shared by `Config::resolve_tiers` (startup, saturn.toml-only path) and
-/// `db::get_tier_settings` (startup + runtime, DB-overlay path).
+/// Build a `ResolvedTiers` from per-tier aliases + a default-tier selector; shared
+/// by `Config::resolve_tiers` (saturn.toml) and `db::get_tier_settings` (DB overlay).
 pub fn build_resolved_tiers(
     config: &Config,
     cheap_alias: &str,
@@ -103,9 +94,8 @@ pub fn build_resolved_tiers(
     })
 }
 
-/// Parse a stored/configured reasoning-effort string into a genai effort.
-/// `""`/`"off"`/`"none"` -> `None` (thinking left unset); other keywords
-/// (`"low"`/`"medium"`/`"high"`/…) reuse genai's own `FromStr`.
+/// Parse a stored reasoning-effort string into a genai effort; `""`/`"off"`/
+/// `"none"` -> `None` (unset), other keywords reuse genai's own `FromStr`.
 pub fn parse_reasoning_effort(value: &str) -> Option<genai::chat::ReasoningEffort> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "off" | "none" => None,
@@ -113,17 +103,15 @@ pub fn parse_reasoning_effort(value: &str) -> Option<genai::chat::ReasoningEffor
     }
 }
 
-/// True if `value` is an accepted reasoning-effort setting. Used by the API
-/// surfaces that accept an effort string (global default + per-agent override),
-/// mirroring `Config::is_valid_model_value`.
+/// True if `value` is an accepted reasoning-effort setting (mirrors
+/// `Config::is_valid_model_value`).
 pub fn is_valid_reasoning_effort(value: &str) -> bool {
     matches!(value, "off" | "low" | "medium" | "high")
 }
 
-/// True when the stored effort EXPLICITLY asks for no thinking (`off`/`none`),
-/// as opposed to `""` = never set. The distinction matters for providers whose
-/// models think by default (Moonshot): explicit off must send their disable
-/// dialect, while unset stays a no-op.
+/// True when the stored effort explicitly means no thinking (`off`/`none`) vs
+/// `""` = never set. Matters for providers that think by default (Moonshot):
+/// explicit off sends their disable dialect; unset is a no-op.
 pub fn reasoning_effort_is_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "none")
 }

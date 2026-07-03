@@ -9,9 +9,8 @@
 
 set -euo pipefail
 
-# Runtime root = parent of this script's directory (the saturn/ dir). The
-# image is built from the REPO root one level up (so docker/entrypoint.sh is in
-# context); the binary build and .env stay rooted here.
+# Runtime root = parent of this script's dir. Image builds from the repo root
+# one level up (docker/entrypoint.sh needs that context); binary + .env stay here.
 cd "$(dirname "$0")/.."
 REPO_ROOT="$(cd .. && pwd)"
 
@@ -45,9 +44,8 @@ if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER}$"; then
 fi
 
 echo "==> Starting container $CONTAINER"
-# No --restart needed: the image runs docker/entrypoint.sh with ROLE=runtime,
-# whose supervisor relaunches saturn in-place on the canvas-import exit (75).
-# A genuine crash exits the container so the failure is visible (not looped).
+# No --restart: entrypoint.sh's ROLE=runtime supervisor relaunches saturn
+# in-place on the canvas-import exit (75); a genuine crash exits visibly.
 docker run -d \
   -p "${PORT}:3000" \
   -v "${DATA_VOLUME}:/app/data" \

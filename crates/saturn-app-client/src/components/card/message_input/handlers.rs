@@ -6,10 +6,9 @@ use super::attachments::{is_duplicate_file, is_image_mime, PendingFile, UploadSt
 use super::markers::build_markers_text;
 use crate::net::api;
 
-const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
-/// Process a list of files, returning the local_ids of files to insert markers for.
-/// Duplicates return the existing file's local_id (marker inserted, no re-upload).
+/// Returns local_ids to insert markers for; duplicates reuse the existing local_id.
 fn process_file_list(
     files: &web_sys::FileList,
     pending_files: Signal<Vec<PendingFile>>,
@@ -26,9 +25,7 @@ fn process_file_list(
     ids
 }
 
-/// Process a single file. Returns the local_id to use for the marker.
-/// If the file is a duplicate of an already-pending file, returns the existing
-/// file's local_id (so a new marker is inserted without re-uploading).
+/// Returns the local_id for the marker; duplicates reuse the existing file's id.
 fn process_file(
     file: web_sys::File,
     mut pending_files: Signal<Vec<PendingFile>>,
@@ -46,7 +43,7 @@ fn process_file(
         return None;
     }
 
-    // Duplicate of already-pending file: return existing id for marker, skip upload
+    // Duplicate of pending file: reuse its id, skip upload
     if let Some(existing) = pending_files
         .read()
         .iter()
@@ -104,8 +101,8 @@ fn get_textarea(aid: &str) -> Option<web_sys::HtmlTextAreaElement> {
         .and_then(|el| el.dyn_into().ok())
 }
 
-/// Process files from a FileList and, if any are accepted, build markers and insert
-/// them at the textarea cursor. Shared by paste, drop, and file-picker handlers.
+/// Builds markers for accepted files and inserts at the cursor; shared by
+/// paste, drop, and file-picker handlers.
 pub(super) fn ingest_files(
     files: &web_sys::FileList,
     pending_files: Signal<Vec<PendingFile>>,
@@ -120,8 +117,7 @@ pub(super) fn ingest_files(
     }
 }
 
-/// Insert text at the textarea's current cursor position, updating the input_text signal.
-/// Falls back to appending at the end if cursor position is unavailable.
+/// Inserts text at the cursor (falls back to appending if position unknown).
 fn insert_text_at_cursor(mut input_text: Signal<String>, aid: &str, text_to_insert: &str) {
     let cursor_char_offset = get_textarea(aid)
         .and_then(|ta| ta.selection_start().ok().flatten())

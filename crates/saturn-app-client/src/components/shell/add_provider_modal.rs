@@ -5,8 +5,7 @@ use crate::models::{ToastKind, ToastState};
 use crate::net::api;
 
 /// `(wire_protocol value, human label)` for the protocol dropdown. Mirrors
-/// Saturn's `VALID_WIRE_PROTOCOLS`; `openai` (Chat Completions) is the default
-/// and covers every gateway we ship presets for.
+/// Saturn's `VALID_WIRE_PROTOCOLS`; `openai` is the default.
 const WIRE_PROTOCOLS: &[(&str, &str)] = &[
     ("openai", "OpenAI (chat completions)"),
     ("openai_resp", "OpenAI (responses)"),
@@ -14,15 +13,13 @@ const WIRE_PROTOCOLS: &[(&str, &str)] = &[
     ("gemini", "Gemini"),
 ];
 
-/// `(label, base_url)` quick-fills. base_url carries the trailing slash Saturn
-/// normalizes to anyway, and the `/v1/` segment the discovery probe appends
-/// `models` onto. Convenience only — the user can edit or ignore.
+/// `(label, base_url)` quick-fills; base_url includes the `/v1/` segment the
+/// discovery probe appends `models` onto. Editable, not enforced.
 const PRESETS: &[(&str, &str)] = &[
     ("OpenCode Zen", "https://opencode.ai/zen/v1/"),
     ("OpenCode Go", "https://opencode.ai/zen/go/v1/"),
     ("OpenRouter", "https://openrouter.ai/api/v1/"),
-    // http/localhost — only reachable where the SSRF bypass env is set (dev /
-    // self-hosted). Rejected by the https-only guard on the hosted deployment.
+    // Only reachable with the SSRF bypass env (dev); hosted https-only guard rejects it.
     ("Ollama (local)", "http://localhost:11434/v1/"),
 ];
 
@@ -35,12 +32,10 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
     let mut wire_protocol = use_signal(|| "openai".to_string());
     let mut api_key = use_signal(String::new);
 
-    // Discovery + selection.
     let mut testing = use_signal(|| false);
     let mut test_msg = use_signal(|| None::<(bool, String)>); // (ok, message)
     let mut discovered = use_signal(Vec::<String>::new);
-    // Chosen models as (model_id, display_label); label defaults to model_id
-    // and is editable in the selected list below.
+    // (model_id, display_label) pairs; label defaults to model_id, editable below.
     let mut chosen = use_signal(Vec::<(String, String)>::new);
     let mut manual_id = use_signal(String::new);
 
@@ -53,7 +48,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
         && !api_key.read().trim().is_empty()
         && !chosen.read().is_empty();
 
-    // --- test / discover -----------------------------------------------------
     let do_test = move |_| {
         if testing() || !test_ready {
             return;
@@ -91,7 +85,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
         });
     };
 
-    // --- save ----------------------------------------------------------------
     let do_save = move |_| {
         if saving() || !save_ready {
             return;
@@ -116,9 +109,7 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                     return;
                 }
             };
-            // Provider exists now. Attach each model; collect failures rather
-            // than aborting — a duplicate or one bad id shouldn't discard the
-            // provider the user just created.
+            // Don't abort on a bad model id — the provider is already created.
             let mut failed = Vec::<String>::new();
             for (model_id, label) in &models {
                 if let Err(e) = api::add_custom_model(&provider_id, model_id, label).await {
@@ -160,7 +151,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                 span { class: "brk tr" }
                 span { class: "brk bl" }
                 span { class: "brk br" }
-                // Header
                 div {
                     class: "flex items-center justify-between p-4 border-b border-gray-700",
                     div {
@@ -178,7 +168,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         "\u{00d7}"
                     }
                 }
-                // Body
                 div {
                     class: "flex-1 overflow-y-auto p-4 flex flex-col gap-3",
                     p {
@@ -186,7 +175,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         "Register an OpenAI-compatible endpoint (OpenCode, OpenRouter, a cloud Ollama, …). Its key is stored separately from the API keys above."
                     }
 
-                    // Presets
                     div {
                         class: "flex flex-wrap gap-1.5",
                         for (label, url) in PRESETS {
@@ -195,8 +183,7 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                                 onclick: {
                                     let url = url.to_string();
                                     let label = label.to_string();
-                                    // A preset is a full identity pick (name + URL), so always
-                                    // override the name — clicking Zen then Go must land on "Go".
+                                    // Preset overrides both name and URL (Zen then Go lands on Go).
                                     move |_| {
                                         base_url.set(url.clone());
                                         display_name.set(label.clone());
@@ -207,7 +194,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         }
                     }
 
-                    // Display name
                     LabeledField { label: "Display name" }
                     input {
                         r#type: "text",
@@ -219,7 +205,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         oninput: move |e| display_name.set(e.value()),
                     }
 
-                    // Base URL
                     LabeledField { label: "Base URL" }
                     input {
                         r#type: "text",
@@ -231,7 +216,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         oninput: move |e| base_url.set(e.value()),
                     }
 
-                    // Wire protocol
                     LabeledField { label: "Wire protocol" }
                     select {
                         class: INPUT_CLASS,
@@ -246,7 +230,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         }
                     }
 
-                    // API key
                     LabeledField { label: "API key" }
                     input {
                         r#type: "password",
@@ -258,7 +241,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         oninput: move |e| api_key.set(e.value()),
                     }
 
-                    // Test connection
                     div {
                         class: "flex items-center gap-2 pt-1",
                         button {
@@ -275,7 +257,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         }
                     }
 
-                    // Discovered models (checkboxes)
                     if !discovered_list.is_empty() {
                         div {
                             class: "flex flex-col gap-1 border-t border-gray-800 pt-2",
@@ -315,7 +296,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         }
                     }
 
-                    // Manual add
                     div {
                         class: "flex items-end gap-2 border-t border-gray-800 pt-2",
                         div {
@@ -354,7 +334,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         }
                     }
 
-                    // Selected models — editable labels + remove
                     if !chosen_list.is_empty() {
                         div {
                             class: "flex flex-col gap-1 border-t border-gray-800 pt-2",
@@ -390,7 +369,6 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         p { class: "text-xs text-red-400", "{err}" }
                     }
                 }
-                // Footer
                 div {
                     class: "flex justify-end gap-2 p-4 border-t border-gray-700",
                     button {
@@ -420,10 +398,8 @@ fn LabeledField(label: String) -> Element {
     }
 }
 
-/// Strip the `net::api` error envelope (`"create_custom_provider returned 400:
-/// {json}"`) down to the human bit. Saturn's error body is flat
-/// `{ "error": <message>, "code": <code> }`; pull `error`, else the status
-/// tail, else the raw string.
+/// Strip the `net::api` error envelope down to the human message: pull
+/// `error` from the flat JSON body, else the status tail, else the raw string.
 fn friendly_error(raw: &str) -> String {
     if let Some(idx) = raw.find('{') {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[idx..]) {

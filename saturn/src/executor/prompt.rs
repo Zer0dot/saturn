@@ -12,14 +12,7 @@ use super::utilities::{
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
-    /// Step 3: Assemble the full message history for the LLM call.
-    /// Includes system prompt, history (reloaded if compacted), orphan repair,
-    /// and saving the current user message(s).
-    ///
-    /// Every message in `batch` is appended as its own distinct user turn — both
-    /// to persisted history (one `agent_history` row per message, FIFO) and to
-    /// the outgoing LLM messages — so a batched turn reads as several consecutive
-    /// user messages rather than one merged blob.
+    /// Step 3: assemble prompt+history+batch; each message is its own FIFO turn.
     pub(super) async fn build_message_history(
         &self,
         agent: &Agent,
@@ -46,13 +39,7 @@ impl ExecutorContext {
                 system_prompt.push_str(agent_prompt);
             }
         }
-        // Level 1 skill disclosure — frozen per agent so authoring a skill
-        // doesn't mutate the cached system-prompt prefix (and bust the cached
-        // history) mid-conversation. Rebuilt from the live skill set only at a
-        // refresh boundary (`section_refresh_turns` or compaction); reused
-        // verbatim otherwise. Keyed by parent for forks so the fork/target
-        // prefix stays byte-identical. `browse_skills` reads the live set, so
-        // on-demand discovery is never stale.
+        // Skills section frozen per agent (fork = parent key) for prompt-cache stability.
         if self.skills_config.enabled {
             use crate::skills::prompt_cache;
             let key = agent
@@ -65,9 +52,7 @@ impl ExecutorContext {
                 &key,
                 self.skills_config.section_refresh_turns,
             ) {
-                // Only store on a successful list — a transient DB error leaves
-                // the prior snapshot (or none) so the next turn retries rather
-                // than freezing an empty section.
+                // Store only on success; a DB error retries next turn, not freeze-empty.
                 if let Ok(skills) = db::list_skills(&self.pool).await {
                     let section = message_builder::build_skills_section(
                         &skills,
@@ -89,17 +74,8 @@ impl ExecutorContext {
             warn!(agent_id = %agent.id, count = repairs, "Repaired orphaned tool calls in history");
         }
 
-        // Some providers (e.g. Moonshot/Kimi) emit tool_call ids shaped like
-        // `functions.<name>:<index>`, which Anthropic's API rejects because
-        // its `tool_use.id` validator is `^[a-zA-Z0-9_-]+$`. When an agent
-        // swaps from a permissive provider to Anthropic, the stored ids
-        // would otherwise wedge the next turn. Rewrite at the load
-        // boundary so storage stays raw and swapping back preserves the
-        // original ids.
-        // Only Anthropic rejects ids outside `^[a-zA-Z0-9_-]+$`; every other
-        // provider accepts its native id shapes, so gating on the turn's
-        // resolved target adapter avoids wasted rewrites and misleading
-        // "cross-provider" log noise on non-Anthropic canvases.
+        // Anthropic rejects tool_use ids outside `^[a-zA-Z0-9_-]+$` (Kimi emits
+        // `functions.<name>:<idx>`); rewritten at load, storage stays raw.
         let target_is_anthropic = matches!(
             genai::adapter::AdapterKind::from_model(self.model.as_str()),
             Ok(genai::adapter::AdapterKind::Anthropic)
@@ -113,11 +89,7 @@ impl ExecutorContext {
             );
         }
 
-        // Append each batched message as its own distinct user turn, FIFO. Each
-        // is idempotency-guarded on its own message_id so a re-dispatch after a
-        // partial failure doesn't double-append already-persisted entries — and
-        // a skipped item is dropped from the outgoing LLM messages too, since
-        // the loaded `history` above already carries it.
+        // Skip messages a prior partial attempt persisted; loaded history has them.
         let to_append = select_batch_items_to_append(&self.pool, &agent.id, batch).await?;
         for &idx in &to_append {
             let item = &batch[idx];
@@ -135,11 +107,8 @@ impl ExecutorContext {
                         .to_string()
                 })
                 .collect();
-            // History persists a filename-labelled placeholder copy (no base64 in
-            // the DB / over SSE); the outgoing message keeps real binaries only for
-            // adapters that can ingest them, else degrades non-image attachments to
-            // a bash-extraction reference so a document part doesn't 400 the turn.
-            // Uploads resolve by name under uploads_dir (no source_paths needed).
+            // History stores filename placeholders; outgoing keeps binaries only for
+            // capable adapters, else degrades docs to a bash-extraction ref.
             let (user_msg_stripped, outgoing) = split_binary_message(
                 item.user_parts.clone(),
                 self.model.as_str(),
@@ -157,12 +126,8 @@ impl ExecutorContext {
             messages.push(outgoing);
         }
 
-        // Collapse adjacent user turns into one before the LLM call. The case
-        // this exists for: a silent priority interrupt ended the prior turn
-        // with no assistant output, so the new message sits directly after the
-        // one the agent was answering — two consecutive user roles the provider
-        // may reject. Content-blind by design (any adjacent user pair merges),
-        // so the log doesn't claim a cause it can't observe here.
+        // Merge adjacent user turns: a silent priority interrupt can leave two
+        // consecutive user roles, which some providers reject. Content-blind.
         let merges = coalesce_consecutive_user_messages(&mut messages);
         if merges > 0 {
             warn!(agent_id = %agent.id, count = merges, "Coalesced adjacent user turns before LLM call");
@@ -172,11 +137,7 @@ impl ExecutorContext {
     }
 }
 
-/// Idempotency filter for the batched-turn append loop: return the indices of
-/// `batch` (in FIFO order) whose message is not already in the agent's history.
-/// A message already persisted from a prior partial attempt is skipped so a
-/// re-dispatch neither double-appends its history row nor re-pushes it onto the
-/// outgoing LLM messages.
+/// Idempotency filter: FIFO indices of batch items not already in history.
 async fn select_batch_items_to_append(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
@@ -263,10 +224,7 @@ mod tests {
         let m0 = user_msg(&pool, &agent, "first").await;
         let m1 = user_msg(&pool, &agent, "second").await;
 
-        // Simulate a prior partial attempt that already persisted the head's
-        // history row. The re-dispatch must skip it (no double-append, and it
-        // is also dropped from the outgoing LLM messages by the caller) while
-        // still appending the sibling.
+        // Prior partial attempt already persisted the head's history row.
         db::append_history_message(
             &pool,
             &agent,

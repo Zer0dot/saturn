@@ -1,11 +1,10 @@
 //! Canvas export / import endpoints.
 //!
 //! `GET /canvas/export` streams a `.tar.gz` (scrubbed runtime DB + opaque
-//! positions DB). `POST /canvas/import` accepts such an archive, validates and
-//! stages it, then exits the process so the next boot loads the imported state
-//! cleanly (no live hot-swap of an open pool). On hosted Fly tenants the
-//! supervised non-zero exit triggers an automatic machine restart; locally the
-//! operator restarts the runtime (and the visualizer server, for positions).
+//! positions DB). `POST /canvas/import` validates and stages such an archive,
+//! then exits the process so the next boot loads it cleanly (no live pool
+//! hot-swap) — a Fly machine restart, or locally restarting both the runtime
+//! and the visualizer server (staged positions live in its separate DB).
 
 use super::{error_response, AppState};
 use crate::backup::{self, BackupError};
@@ -16,24 +15,19 @@ use axum::routing::{get, post};
 use axum::Router;
 use std::time::Duration;
 
-/// Exit code that requests a post-import restart. The Docker entrypoint
-/// recognizes it and relaunches the process stack in-place (so the staged
-/// import applies on the next boot) regardless of the container's restart
-/// policy; on Fly the non-zero exit also restarts the Machine. Outside Docker
-/// (bare `cargo run` / binary self-host) there's no supervisor — the operator
-/// restarts. Keep in sync with `IMPORT_RESTART_CODE` in `docker/entrypoint.sh`.
+/// Exit code for a post-import restart; Docker entrypoint relaunches the
+/// stack in-place (no supervisor outside Docker). Must match
+/// `IMPORT_RESTART_CODE` in `docker/entrypoint.sh`.
 const IMPORT_RESTART_EXIT_CODE: i32 = 75;
 
-/// Grace window before exiting, so the 200 response flushes to the client
-/// before the socket drops.
+/// Grace window before exit so the 200 response flushes before socket drop.
 const RESTART_DELAY: Duration = Duration::from_millis(750);
 
 pub fn routes(import_max_bytes: usize) -> Router<AppState> {
     Router::new()
         .route("/canvas/export", get(export_canvas))
         .route("/canvas/import", post(import_canvas))
-        // Override the global 1MB `/api/v1` ceiling for these routes — a full
-        // DB with history is far larger. (export carries no request body.)
+        // Overrides the global 1MB body ceiling — DB w/ history is much larger.
         .layer(DefaultBodyLimit::max(import_max_bytes))
 }
 
@@ -107,9 +101,7 @@ async fn import_canvas(State(state): State<AppState>, mut multipart: Multipart) 
                 staged_positions = staged_viz,
                 "canvas import staged — restarting to apply"
             );
-            // Respond first, then exit after a short grace period so the
-            // client learns the import succeeded and can show a reconnecting
-            // state. The staged file applies on the next boot.
+            // Respond, exit after grace so client sees success + reconnects.
             tokio::spawn(async {
                 tokio::time::sleep(RESTART_DELAY).await;
                 std::process::exit(IMPORT_RESTART_EXIT_CODE);

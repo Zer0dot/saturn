@@ -4,13 +4,12 @@ use crate::helpers::errors::report_api_error;
 use crate::models::{TierModelsState, ToastState};
 use crate::net::api;
 
-/// Global default reasoning effort. Applied to every agent that doesn't pin its
-/// own effort; model-agnostic (genai no-ops it for models that can't reason).
+/// Default reasoning effort for agents that don't pin their own; genai
+/// no-ops it for models that can't reason.
 #[component]
 pub fn DefaultReasoningEffortSection() -> Element {
     let tier_models = use_context::<Signal<TierModelsState>>();
-    // Empty until the bootstrap fetch resolves — show the server default
-    // ("medium") as the highlighted button once loaded.
+    // Empty until bootstrap fetch resolves; server default is "medium".
     let current = tier_models.read().default_reasoning_effort.clone();
 
     rsx! {

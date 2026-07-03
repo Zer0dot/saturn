@@ -1,8 +1,6 @@
-//! Tests for `uninstall_common_integration` — registration + the DB-level
-//! teardown it performs (atomic multi-delete + credential reap). The exec
-//! orchestration needs a full ToolContext (per the established convention,
-//! not constructed in tests); these lock the composed effect via the same
-//! primitives exec calls.
+//! Tests for `uninstall_common_integration`: registration + the DB-level
+//! teardown (atomic multi-delete + credential reap) exec performs, exercised
+//! directly since exec needs a full ToolContext unavailable in tests.
 
 use saturn::db;
 use saturn::tools::integration_auth::reap_unreferenced_credentials_for_integration;
@@ -123,7 +121,7 @@ async fn uninstall_teardown_reaps_shared_credential() {
     )
     .await;
 
-    // Capture rows (as exec does), tear down atomically, reap each captured half.
+    // Capture rows (as exec does), tear down atomically, reap each half.
     let wi = db::get_integration(&pool, &w).await.unwrap().unwrap();
     let hi = db::get_integration(&pool, &h).await.unwrap().unwrap();
     db::delete_integrations_atomic(&pool, &[w, h])

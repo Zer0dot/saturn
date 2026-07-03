@@ -17,7 +17,6 @@ async fn block_returns_payload_when_callback_is_fulfilled() {
     let fork = create_test_agent(&pool, "skill-fork", None).await;
     let cb = create_test_callback(&pool, &asker.id, Some(&fork.id), 60).await;
 
-    // Resolve the callback shortly after we start blocking.
     let pool2 = pool.clone();
     let cb_id = cb.id.clone();
     tokio::spawn(async move {
@@ -96,9 +95,8 @@ async fn block_times_out_when_callback_stays_pending() {
     );
 }
 
-// Helper: a real ephemeral skill fork (ephemeral_parent_id set) pinned to a
-// pending callback carrying the `skill:<name>` marker in `question`, exactly as
-// skills::run::spawn_skill_fork builds it. Returns (fork_id, callback_id).
+// Builds a real skill fork: ephemeral_parent_id set, callback question =
+// `skill:<name>` (matches spawn_skill_fork). Returns (fork_id, callback_id).
 async fn make_skill_fork(
     pool: &saturn::db::SqlitePool,
     asker_id: &str,
@@ -146,14 +144,12 @@ async fn pending_skill_fork_ids_returns_only_pending_skill_forks() {
     // (1) A real pending skill fork → should be reaped.
     let (skill_fork_id, _) = make_skill_fork(&pool, &asker.id, "summarize").await;
 
-    // (2) A pinned skill fork whose callback is already fulfilled → not pending,
-    // must NOT reap.
+    // (2) Pinned fork, callback fulfilled → not pending, must NOT reap.
     let (_, done_cb) = make_skill_fork(&pool, &asker.id, "done").await;
     db::fulfill_callback(&pool, &done_cb).await.unwrap();
 
-    // (3) Structural exclusion: a NON-ephemeral agent with a pending callback
-    // whose user-supplied question merely starts "skill:" must NOT be reaped —
-    // it is not a pinned ephemeral fork. This is the MED the audit caught.
+    // (3) Structural exclusion: a NON-ephemeral agent whose pending callback
+    // question merely starts "skill:" must NOT be reaped (not a pinned fork).
     let plain = create_test_agent(&pool, "plain-target", None).await;
     db::create_callback(
         &pool,

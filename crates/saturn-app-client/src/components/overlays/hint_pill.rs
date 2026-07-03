@@ -13,15 +13,13 @@ const STORAGE_KEY: &str = "saturn_hint_dismissed";
 pub fn HintPill() -> Element {
     let ui = use_context::<Signal<UiState>>();
 
-    // `dismissed` carries both the user's prior choice (localStorage) and any
-    // interaction during this session. Setting it writes through to storage so
-    // the dismissal is sticky.
+    // `dismissed`: prior choice (localStorage) + this-session interaction;
+    // setting it writes through to storage so the dismissal stays sticky.
     let mut dismissed = use_signal(|| storage::get_json::<bool>(STORAGE_KEY).unwrap_or(false));
 
-    // Capture the initial camera once on mount. Any subsequent camera mutation
-    // (pan, zoom, fit) means the user has engaged with the canvas — dismiss
-    // the hint. We seed from `ui.peek()` so the effect's initial run doesn't
-    // self-trigger via the read it later does for reactivity.
+    // Seed from `ui.peek()` (not `.read()`) so capturing the initial camera
+    // doesn't itself register reactivity; a later camera mutation (seen via
+    // the effect's own `.read()`) means the user engaged the canvas — dismiss.
     let initial_camera = use_hook(|| ui.peek().camera.clone());
 
     use_effect(move || {
@@ -44,16 +42,11 @@ pub fn HintPill() -> Element {
 
     rsx! {
         div {
-            // `max-width` keeps the pill inside the canvas on narrow viewports
-            // (~<400px) — without it, the `translateX(-50%)` recenter clips
-            // the left edge off-screen because the pill is wider than 50vw.
-            // `white-space: nowrap` + the cap together degrade to an ellipsis
-            // rather than wrapping into a multi-line tower.
+            // max-width keeps translateX(-50%) off narrow viewports;
+            // nowrap ellipsizes instead of wrapping.
             //
-            // `role="status"` + `aria-live="polite"` makes the pill audible to
-            // screen readers — without them the hint auto-dismisses before SR
-            // users ever discover it. `polite` defers to in-progress speech
-            // (vs `assertive`) since the hint is informational, not urgent.
+            // role=status + aria-live=polite: audible pre-dismiss without
+            // interrupting in-progress speech (polite, not assertive).
             class: "absolute pointer-events-none flex items-center gap-2 px-3 py-1.5 overflow-hidden",
             role: "status",
             aria_live: "polite",

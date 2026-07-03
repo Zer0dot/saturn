@@ -51,11 +51,8 @@ pub struct TierModelsState {
     /// until the bootstrap fetch resolves.
     pub default_reasoning_effort: String,
     pub loaded: bool,
-    /// In-flight POST counter for `set_tier_models` / `delete_tier_model`.
-    /// The SSE `tier_models_updated` handler skips its refetch while this is
-    /// non-zero so the POST-success refetch is canonical. Without this gate
-    /// the SSE refetch can overtake the POST refetch and write a stale
-    /// read-path response, silently reverting the user's selection.
+    /// In-flight POST counter; SSE `tier_models_updated` refetch skips while
+    /// non-zero, else it may overtake the POST and revert to a stale read.
     pub tier_models_pending: u32,
     /// Same as `tier_models_pending`, for `set_default_tier`.
     pub default_tier_pending: u32,

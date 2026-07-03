@@ -1,28 +1,17 @@
 #!/usr/bin/env bash
-# Saturn container entrypoint. Dispatches on $ROLE.
-#
-#   ROLE=edge    → run only saturn-app-edge (single proc, public Fly app)
-#   ROLE=tenant  → run saturn + saturn-app-server + Caddy under a supervisor
-#                  (the prod Fly image — everything in one container)
-#   ROLE=runtime → run only saturn under the same supervisor (the dev image;
-#                  viz-server + Caddy run on the host via ./dev.sh)
-#
-# tenant/runtime share the supervisor loop: on Saturn's import-restart exit
-# (code 75) relaunch in-place so the staged canvas import applies regardless of
-# the container's restart policy; any other exit propagates non-zero (Fly
-# restarts the Machine, a bare container surfaces the failure).
+# Container entrypoint; dispatches on $ROLE: edge (saturn-app-edge only),
+# tenant (saturn+viz-server+Caddy under a supervisor), runtime (saturn only, dev).
+# Supervisor relaunches in-place on import-restart exit 75; other exits propagate.
 
 set -euo pipefail
 
 ROLE="${ROLE:-tenant}"
 
-# Saturn exits with this code to request a restart after staging a canvas
-# import (the staged DB applies on the next boot). Keep in sync with
+# Saturn's post-import restart request; keep in sync with
 # IMPORT_RESTART_EXIT_CODE in saturn/src/api/backup.rs.
 IMPORT_RESTART_CODE=75
 
-# Reap anything orphaned to PID 1 (MCP server children Saturn spawned) so an
-# in-place restart doesn't leave duplicate child processes behind.
+# Reap PID-1 orphans (spawned MCP servers) so restarts don't duplicate them.
 reap_orphans() { pkill -TERM -P 1 2>/dev/null || true; }
 
 case "$ROLE" in
@@ -34,25 +23,14 @@ case "$ROLE" in
   tenant)
     echo "[entrypoint] role=tenant — seeding volume layout"
 
-    # Idempotent — runs every boot, no-ops if already populated.
-    #
-    # /data/state is root-only (0700): Saturn's saturn.db + viz.db live here
-    # (via SATURN_DATABASE__PATH / VIZ_DB_PATH) so the unprivileged `agent`
-    # user that bash-tool commands drop to cannot read them. uploads +
-    # workspace are agent-owned so agents can use them.
+    # /data/state stays root-only (0700) so the unprivileged `agent` user
+    # (bash-tool cmds) can't read the DBs; uploads/workspace are agent-owned.
     mkdir -p /data/state
     chown root:root /data/state
     chmod 0700      /data/state
-    # Reconcile each DB's on-disk location with where the app is *configured*
-    # to look (SATURN_DATABASE__PATH / VIZ_DB_PATH). Gated on the config: only
-    # act when it points into /data/state, otherwise we'd orphan data the
-    # running app still reads from /data. Per-DB and WAL-atomic — a DB's
-    # -wal/-shm only ever travel *with* their own DB, never onto a foreign one.
-    #
-    #   target exists  → it's the live DB; delete any stray /data/<db>* the app
-    #                    created when the env was briefly wrong (a fresh empty
-    #                    DB + its WAL). Never moves that WAL onto the real DB.
-    #   target missing → first relocation: move the DB plus its own -wal/-shm.
+    # Gated on config targeting /data/state, else we'd orphan data still
+    # read from /data. WAL-atomic: -wal/-shm move only with their own DB;
+    # strays from a briefly-wrong env are deleted, never merged.
     reconcile_db() {
       base="$1"
       if [ -f "/data/state/$base" ]; then
@@ -70,10 +48,7 @@ case "$ROLE" in
     chown agent:agent /data/uploads /data/workspace
     chmod 0755         /data/uploads /data/workspace
 
-    # Seed the agent user's gitconfig on first boot. Lives at
-    # /data/workspace/.gitconfig (= agent's $HOME). Mirrors what the Saturn
-    # runtime Dockerfile writes at build time; we can't do it at build time
-    # because /data is a Fly volume mount, empty until first boot.
+    # /data is a Fly volume, empty until boot — can't seed at build time.
     if [ ! -f /data/workspace/.gitconfig ]; then
       echo "[entrypoint] seeding /data/workspace/.gitconfig"
       sudo -u agent git config --global credential.https://github.com.helper '!gh auth git-credential'
@@ -83,9 +58,7 @@ case "$ROLE" in
 
     start_stack() {
       echo "[entrypoint] starting saturn-runtime (:3000)"
-      # cd /app so Saturn's Config::load() finds /app/saturn.toml.
-      # Env-var SATURN_* overrides (DATABASE__PATH, UPLOADS__DIR, etc.) layer
-      # on top per figment's precedence rules.
+      # cd /app so Config::load() finds /app/saturn.toml (SATURN_* env layers on).
       cd /app
       /usr/local/bin/saturn &
       SATURN_PID=$!
@@ -112,13 +85,8 @@ case "$ROLE" in
     }
     trap shutdown INT TERM
 
-    # Supervisor loop. `wait -n` returns when ANY child exits.
-    #   - exit == IMPORT_RESTART_CODE → Saturn requested a post-import restart:
-    #     tear the stack down and relaunch it in-place, so the import applies
-    #     regardless of the container's restart policy (a bare `docker run` has
-    #     none — relying on the orchestrator to restart would brick it).
-    #   - any other exit → a process died unexpectedly: tear down and exit
-    #     non-zero so Fly restarts the Machine (and a bare container surfaces it).
+    # Import-restart exits relaunch in-place (bare `docker run` has no restart
+    # policy); any other exit propagates so Fly restarts the Machine.
     while true; do
       start_stack
       if wait -n; then
@@ -138,10 +106,7 @@ case "$ROLE" in
     ;;
 
   runtime)
-    # Dev / single-process: run ONLY saturn. viz-server + Caddy run on the host
-    # (./dev.sh), so there's nothing to supervise here but saturn — and no
-    # /data/state seeding (this image keeps state at /app/data per
-    # saturn.docker.toml). Same import-restart loop as tenant.
+    # Dev image: saturn only (host runs viz-server+Caddy); state at /app/data.
     cd /app
 
     shutdown() {

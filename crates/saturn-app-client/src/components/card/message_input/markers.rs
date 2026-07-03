@@ -2,8 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::attachments::PendingFile;
 
-/// Build marker text for the given file local_ids, e.g. "[attachment:1] [attachment:2]".
-/// Marker numbers are local_id + 1 (1-indexed).
+/// Builds marker text like "[attachment:1] [attachment:2]" (local_id + 1, 1-indexed).
 pub(super) fn build_markers_text(ids: &[usize]) -> String {
     ids.iter()
         .map(|id| format!("[attachment:{}]", id + 1))
@@ -11,9 +10,8 @@ pub(super) fn build_markers_text(ids: &[usize]) -> String {
         .join(" ")
 }
 
-/// Remove every occurrence of the given attachment marker (e.g. `[attachment:3]`) from
-/// `text` in a single pass. Returns None if no occurrence was found, so callers can
-/// avoid an unnecessary signal write.
+/// Removes every occurrence of `marker` from `text`. Returns None if not
+/// found, so callers can skip an unnecessary signal write.
 pub(super) fn strip_marker(text: &str, marker: &str) -> Option<String> {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
@@ -30,9 +28,8 @@ pub(super) fn strip_marker(text: &str, marker: &str) -> Option<String> {
     Some(result)
 }
 
-/// Parse [attachment:N] markers in text (where N = local_id + 1), build an ordered
-/// attachments array, and renumber markers to be contiguous 1-indexed.
-/// Files not referenced by any marker are appended at the end.
+/// Parses [attachment:N] markers, builds an ordered attachments array, and
+/// renumbers markers contiguously. Unreferenced files are appended at the end.
 pub(super) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec<String>) {
     let file_paths: HashMap<usize, &str> = files
         .iter()

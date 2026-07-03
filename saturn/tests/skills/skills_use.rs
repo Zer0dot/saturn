@@ -1,13 +1,9 @@
-//! Phase 2 — skill invocation surface (use_skill / browse_skills / read_skill).
+//! Skill invocation surface (use_skill / browse_skills / read_skill).
 //!
-//! Per the established convention (see `tools_create_schedule.rs`), tools whose
-//! `exec()` needs a full `ToolContext` are exercised via their DB-level
-//! building blocks + pure helpers rather than by constructing the heavy
-//! context. The load-bearing snapshot invariant — a fork created with
-//! `snapshot = None` inherits ZERO history and runs only on its seeded
-//! procedure, while a fork created with the caller's latest rowid inherits the
-//! caller's history — is locked directly at the DB layer here. Pure helpers
-//! (render/effort/seed/section) are unit-tested in their modules.
+//! Tools whose `exec()` needs a full `ToolContext` are exercised via their
+//! DB-level building blocks + pure helpers instead. Pins the snapshot
+//! invariant: `snapshot = None` inherits ZERO history (runs only its seeded
+//! procedure); the caller's latest rowid inherits the caller's history too.
 
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 use saturn::db;
@@ -49,8 +45,8 @@ fn skill_tools_are_registered() {
 
 #[test]
 fn use_skill_blocked_for_forks_browse_and_read_allowed() {
-    // Fork-of-fork prevention: a skill-execution fork must not invoke another
-    // skill. Read-only discovery stays available so forks can still inspect.
+    // Fork-of-fork prevention: a skill fork can't invoke another skill;
+    // read-only discovery stays available so forks can still inspect.
     assert!(
         tools::is_ephemeral_disabled("use_skill"),
         "use_skill must be on the ephemeral deny-list (no fork-of-fork)"
@@ -67,22 +63,18 @@ fn use_skill_blocked_for_forks_browse_and_read_allowed() {
 
 #[tokio::test]
 async fn skill_fork_with_null_snapshot_has_no_inherited_history() {
-    // The snapshot=None DB invariant. A caller with a rich history forks for
-    // skill execution with snapshot=None; the fork must see ONLY its seeded
-    // procedure row, none of the caller's history. (Contextual mode passes
-    // None only when the caller has no history yet.)
+    // snapshot=None invariant: fork of a caller with history must see ONLY
+    // its seeded row — contextual mode only passes None when caller has none.
     let pool = test_pool().await;
     let caller = db::create_agent(&pool, "caller", None, None, None, None, None, None, false)
         .await
         .unwrap();
-    // Caller accumulates history.
     for t in ["turn-1", "turn-2", "turn-3"] {
         db::append_history_message(&pool, &caller.id, &self_msg(t), None, Some("self"))
             .await
             .unwrap();
     }
 
-    // snapshot = None path: create_ephemeral_agent with no inherited rows.
     let fork = db::create_ephemeral_agent(
         &pool,
         "release-notes (skill)",
@@ -111,17 +103,14 @@ async fn skill_fork_with_null_snapshot_has_no_inherited_history() {
         "fork must see ONLY its seeded procedure row, not the caller's 3 turns"
     );
     assert_eq!(history[0].role, ChatRole::System);
-    // And the caller's history is untouched.
     let caller_history = db::get_history_messages(&pool, &caller.id).await.unwrap();
     assert_eq!(caller_history.len(), 3);
 }
 
 #[tokio::test]
 async fn contextual_skill_fork_inherits_caller_history_plus_seed() {
-    // mode="contextual": the fork is created with snapshot = caller's latest
-    // rowid, so it inherits the caller's history AND the seeded procedure.
-    // This is the "operate on what I've been doing" path. Mirrors use_skill's
-    // contextual branch at the DB layer.
+    // mode="contextual": snapshot=caller's latest rowid, so the fork inherits
+    // caller history AND the seed — mirrors use_skill's contextual branch.
     let pool = test_pool().await;
     let caller = db::create_agent(&pool, "caller", None, None, None, None, None, None, false)
         .await
@@ -132,7 +121,6 @@ async fn contextual_skill_fork_inherits_caller_history_plus_seed() {
             .unwrap();
     }
 
-    // Contextual snapshot = caller's current latest rowid.
     let snapshot = db::get_latest_history_rowid(&pool, &caller.id)
         .await
         .unwrap();
@@ -161,7 +149,6 @@ async fn contextual_skill_fork_inherits_caller_history_plus_seed() {
         .unwrap();
 
     let history = db::get_history_messages(&pool, &fork.id).await.unwrap();
-    // 3 inherited caller turns + 1 seeded procedure row.
     assert_eq!(
         history.len(),
         4,
@@ -184,9 +171,8 @@ async fn contextual_skill_fork_inherits_caller_history_plus_seed() {
 
 #[tokio::test]
 async fn disable_model_invocation_skill_is_indexed_but_flagged() {
-    // A skill with disable-model-invocation=true is still browseable/indexed,
-    // but use_skill must refuse it. We lock the DB-level flag here; the refusal
-    // path lives in use_skill::exec (guarded by skill.disable_model_invocation).
+    // disable_model_invocation=true stays browseable/indexed but use_skill
+    // must refuse it; refusal lives in use_skill::exec — this locks the DB flag.
     let pool = test_pool().await;
     let now = chrono::Utc::now().timestamp();
     let skill = db::Skill {
@@ -212,8 +198,7 @@ async fn disable_model_invocation_skill_is_indexed_but_flagged() {
 #[tokio::test]
 async fn browse_filter_matches_name_and_description() {
     // Locks the fuzzy-match contract browse_skills relies on (substring over
-    // name + description + when_to_use). We exercise the DB list + the same
-    // lowercase-substring predicate browse uses.
+    // name+description+when_to_use) via DB list + the same lowercase predicate.
     let pool = test_pool().await;
     let now = chrono::Utc::now().timestamp();
     for (name, desc) in [
@@ -252,16 +237,12 @@ async fn browse_filter_matches_name_and_description() {
     assert_eq!(matched[0].name, "bisect-flaky");
 }
 
-// The require-inputs gate's truth table is now observed at exec's actual call
-// site by `require_inputs_gate_rejects_only_args_skill_without_inputs` in
-// `src/tools/use_skill.rs` (which drives the same `require_inputs_conflict`
-// helper exec runs). The underlying `skill_takes_args` / `inputs_are_empty` /
-// `missing_inputs_error` helpers are unit-tested in `skills::invoke`.
+// require-inputs gate is tested at exec's call site (src/tools/use_skill.rs);
+// its helpers are unit-tested in skills::invoke.
 
 #[test]
 fn effort_tier_mapping_reachable_from_public_api() {
-    // The effort→tier mapping is load-bearing for use_skill's model selection;
-    // confirm it's reachable + correct through the public module path.
+    // effort→tier mapping is load-bearing for use_skill's model selection.
     assert_eq!(invoke::effort_to_tier(Some("low")), Some("cheap"));
     assert_eq!(invoke::effort_to_tier(Some("high")), Some("normal"));
     assert_eq!(invoke::effort_to_tier(Some("max")), Some("powerful"));

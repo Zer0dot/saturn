@@ -51,9 +51,8 @@ pub fn DisplaySection() -> Element {
 
 #[component]
 fn DisplayToggle(label: String, checked: bool, on_toggle: EventHandler<bool>) -> Element {
-    // A custom box instead of a native checkbox: `accent-color` only tints the
-    // checked fill and leaves the browser-default border/shape, which reads as a
-    // stock light control on the dark panel. The box reuses Saturn gold classes.
+    // Custom box, not native checkbox: `accent-color` only tints the fill,
+    // leaving a stock-light-control border that clashes with the dark panel.
     let box_class = if checked {
         "w-4 h-4 rounded-sm border border-gold bg-gold flex items-center justify-center transition"
     } else {

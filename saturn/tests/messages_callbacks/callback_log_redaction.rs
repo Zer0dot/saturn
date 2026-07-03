@@ -1,18 +1,6 @@
-//! Behavioral test: `handle_callback_response`'s INFO log line must NOT emit
-//! credential plaintext in `payload_preview` for credential-collection
-//! callbacks. The persisted message is already redacted by
-//! `frame_ask_user_answer`; this test pins the parallel surface — the
-//! `tracing::info!` that historically logged `body.payload` verbatim.
-//!
-//! Approach: install a global `tracing_subscriber` writing to a shared
-//! `Vec<u8>` buffer, drive a real credential callback through the API, and
-//! assert the redaction marker is present + plaintext is absent. A second
-//! test asserts non-credential callbacks still log the truncated payload
-//! (no regression on debuggability).
-//!
-//! Tests share the same global subscriber (set-once-per-binary), so we
-//! serialize them with a process-local mutex and snapshot the buffer window
-//! per test.
+//! Pins that `handle_callback_response`'s INFO log redacts credential
+//! plaintext in `payload_preview` while non-credential payloads keep it.
+//! Tests share one global tracing subscriber, so they serialize on a mutex.
 
 use crate::common::*;
 use axum::body::Body;
@@ -42,25 +30,16 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
 }
 
 static CAPTURE: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
-// Reduce interleaving on the shared buffer. NOT load-bearing for correctness:
-// the capture buffer is process-global across every test in this binary (they
-// run multithreaded), so a peer test's INFO line can still land inside our
-// [start..end] window even while this lock is held. Per-callback-id filtering
-// (`lines_for_callback`) is what actually isolates each test. `tokio::sync::Mutex`
-// (not `std`) because it's held across `.await` (the std lock-across-await lint
-// correctly rejects the std variant).
+// Only reduces interleaving — per-callback-id filtering (`lines_for_callback`)
+// actually isolates tests. tokio (not std) Mutex: held across `.await`.
 static SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn serial_lock() -> &'static tokio::sync::Mutex<()> {
     SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Keep only the captured log lines tagged with `cb_id`. The capture buffer is
-/// shared across every concurrently-running test in this binary, so a peer
-/// test's callback-response line — e.g. another callback's `[credential
-/// redacted]` — can land inside our window. Each callback-response INFO line
-/// carries `callback_id=<id>`, so filtering on our own id yields exactly the
-/// line(s) we meant to assert on, regardless of cross-test interleaving.
+/// Keep only log lines tagged `callback_id=<cb_id>` — the buffer is shared
+/// across concurrent tests, so peer tests' lines can land in our window.
 fn lines_for_callback(captured: &[u8], cb_id: &str) -> String {
     String::from_utf8_lossy(captured)
         .lines()
@@ -85,10 +64,7 @@ fn capture() -> Arc<Mutex<Vec<u8>>> {
         .clone()
 }
 
-/// Seed an HTTP integration row so `set_integration_credential`'s FK lands
-/// when the `integration_credential` branch fires. The integration's
-/// `config.credential_status` starts as `pending_collection`; the handler
-/// flips it to `set` as a side effect we don't assert on here.
+/// Seed an HTTP integration so `set_integration_credential`'s FK lands.
 async fn seed_integration_for_credential(pool: &sqlx::SqlitePool, user_id: &str) -> String {
     let int = db::create_integration(
         pool,
@@ -198,10 +174,7 @@ async fn callback_response_log_preserves_non_credential_preview() {
         .id;
     let agent = create_test_agent(&pool, "Asker", None).await;
 
-    // Plain ask_user callback — no purpose, no purpose_ref. The handler's
-    // credential branches all `if let Some(...) ==` guards skip; the
-    // `frame_ask_user_answer` produces a non-redacted body; the log line
-    // emits the truncated payload preview.
+    // No purpose → credential branches skip; log emits the truncated preview.
     let cb = db::create_callback(
         &pool,
         &db::MessageSender::Agent(agent.id.clone()),

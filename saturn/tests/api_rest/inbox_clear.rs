@@ -1,11 +1,9 @@
 //! Tests for `POST /agents/{id}/inbox/clear`.
 //!
-//! Bulk-clear runs the per-message cascade from `DELETE
-//! /agents/{id}/inbox/{msg_id}` over every unprocessed message in the
-//! inbox: fail any linked callback, notify the asker, fire
-//! `auto_terminate_after_callback` for ephemeral forks. Locked here so a
-//! future refactor of `apply_inbox_message_cascade` can't silently weaken
-//! the cascade for the bulk path.
+//! Bulk-clear runs the per-message cascade from `DELETE /agents/{id}/inbox/{msg_id}`
+//! over every unprocessed message: fails linked callbacks, notifies the asker, and
+//! fires `auto_terminate_after_callback` for ephemeral forks. Locked here so a
+//! refactor of `apply_inbox_message_cascade` can't silently weaken the bulk path.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -58,7 +56,6 @@ async fn clear_skips_already_processed_messages() {
     crate::common::create_test_message(&pool, &agent.id, "u-1").await;
     crate::common::create_test_message(&pool, &agent.id, "u-2").await;
     let processed = crate::common::create_test_message(&pool, &agent.id, "p-1").await;
-    // Mark one message processed directly via the DB ops layer.
     sqlx::query("UPDATE messages SET processed = 1 WHERE id = ?")
         .bind(&processed.id)
         .execute(&pool)
@@ -72,7 +69,6 @@ async fn clear_skips_already_processed_messages() {
         "only the two unprocessed should be deleted"
     );
 
-    // The processed row survives.
     let all = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].id, processed.id);
@@ -98,7 +94,6 @@ async fn clear_cascades_callback_failed_for_callback_requests() {
     )
     .await
     .unwrap();
-    // The pending CallbackRequest sitting in the responder's inbox.
     db::create_message(
         &pool,
         &MessageSender::Agent(asker.id.clone()),
@@ -120,11 +115,9 @@ async fn clear_cascades_callback_failed_for_callback_requests() {
     assert_eq!(body["deleted"], 1);
     assert_eq!(body["callbacks_failed"], 1);
 
-    // Callback row transitioned to Failed.
     let reread = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
     assert_eq!(reread.status, db::CallbackStatus::Failed);
 
-    // Asker's inbox now carries the CallbackFailed notice.
     let asker_inbox = db::get_agent_inbox(&pool, &asker.id, false).await.unwrap();
     assert!(asker_inbox
         .iter()
@@ -134,11 +127,10 @@ async fn clear_cascades_callback_failed_for_callback_requests() {
 
 #[tokio::test]
 async fn clear_cascades_user_callback_failed_sse_for_user_asker() {
-    // The default test_app_authed wires its own events_tx; we need access
-    // to the broadcast receiver so we use test_app_with_events instead.
+    // test_app_authed hides its events_tx; test_app_with_events exposes it.
     let (app, pool, events_tx) = crate::common::test_app_with_events().await;
     let cookie = {
-        // Mirror test_app_authed's login flow.
+        // Mirrors test_app_authed's login flow.
         use axum::body::Body;
         let resp = app
             .clone()
@@ -163,7 +155,6 @@ async fn clear_cascades_user_callback_failed_sse_for_user_asker() {
             .to_string()
     };
 
-    // Resolve the just-logged-in user id.
     let user = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE display_name = ?")
         .bind("clearer")
         .fetch_one(&pool)
@@ -206,9 +197,7 @@ async fn clear_cascades_user_callback_failed_sse_for_user_asker() {
     let body = crate::common::body_json(resp).await;
     assert_eq!(body["callbacks_failed"], 1);
 
-    // Drain SSE events; expect a UserCallbackFailed for our user with the
-    // snake_case `message_deleted` reason (matches docs/api/sse.md and the
-    // `responder_terminated` / `asker_terminated` convention used elsewhere).
+    // Drain SSE for UserCallbackFailed; reason is snake_case (wire format).
     let mut got_user_callback_failed = false;
     while let Ok(ev) = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
     {
@@ -240,8 +229,7 @@ async fn clear_cascades_auto_terminate_for_ephemeral_fork() {
     let parent = crate::common::create_test_agent(&pool, "parent", None).await;
     let asker = crate::common::create_test_agent(&pool, "asker", None).await;
 
-    // Create the ephemeral fork via the DB primitive so we can pin the
-    // spawn_callback_id afterward. Fork inherits parent's identity.
+    // DB primitive pins spawn_callback_id; fork inherits parent's identity.
     let fork = db::create_ephemeral_agent(
         &pool,
         &parent.title,
@@ -329,7 +317,6 @@ async fn clear_is_idempotent() {
     assert_eq!(second_body["callbacks_failed"], 0);
     assert_eq!(second_body["auto_terminated_forks"], 0);
 
-    // Suppress unused warning for broadcast (we declared the import for
-    // the user-callback-failed test).
+    // Keeps the unused `broadcast` import used across this file's tests.
     let _ = broadcast::channel::<()>(1);
 }

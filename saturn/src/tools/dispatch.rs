@@ -23,17 +23,8 @@ use super::{
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
 static FILE_LOCKS: OnceLock<FileLocks> = OnceLock::new();
 
-/// Validate that a tool name is safe for LLM function calling. Must be
-/// non-empty, max 64 chars, alphanumeric + underscores + hyphens only.
-/// Used by all entry points that mint a new agent-callable tool name —
-/// `/agents/{id}/integrations` POST and the `create_http_integration`
-/// agent tool.
-///
-/// **Reserved prefix:** `mcp_` is reserved for MCP-server tool dispatch.
-/// `create_mcp_integration` namespaces server tools as `mcp_<name>_<tool>`;
-/// allowing an HTTP integration to mint a tool starting with `mcp_` would
-/// shadow the MCP dispatch path in `execute_tool`. Reject at the validation
-/// boundary rather than waiting for runtime confusion.
+/// Validates tool_name format; rejects `mcp_` prefix — reserved for MCP
+/// dispatch (`mcp_<name>_<tool>`) to avoid colliding with `execute_tool`.
 pub(crate) fn validate_tool_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() {
         return Err("tool_name must not be empty");
@@ -55,20 +46,15 @@ pub(crate) fn validate_tool_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validate an HTTP integration's tool_name against format rules + the
-/// built-in tool list + the per-agent existing-integration list. Used
-/// by both the REST POST path and the create_http_integration agent
-/// tool to keep their validation rules in lockstep — divergence here
-/// previously let an agent mint two integrations with the same
-/// tool_name via REST while the agent-tool path correctly rejected the
-/// second one.
+/// Validates tool_name: format + built-in + per-agent collision checks.
+/// Shared by REST POST and create_http_integration — must stay in lockstep
+/// or one path can mint a duplicate tool_name the other rejects.
 pub async fn validate_http_integration_tool_name(
     pool: &SqlitePool,
     agent_id: &str,
     tool_name: &str,
 ) -> Result<(), String> {
-    // Call through the parent re-export so `tools::validate_tool_name` stays
-    // a live crate path for other tool-name-minting entry points.
+    // Route via the re-export to keep tools::validate_tool_name referenced.
     if let Err(msg) = super::validate_tool_name(tool_name) {
         return Err(msg.to_string());
     }
@@ -78,9 +64,7 @@ pub async fn validate_http_integration_tool_name(
             tool_name
         ));
     }
-    // Per-agent collision check — the LLM dispatch table can't tolerate
-    // two injected tools sharing a name; the second silently shadows the
-    // first.
+    // Duplicate tool_name here would silently shadow entries in dispatch table.
     if let Ok(existing) = crate::db::get_integrations_for_agent(pool, agent_id).await {
         for existing_int in &existing {
             let existing_name = existing_int
@@ -99,9 +83,8 @@ pub async fn validate_http_integration_tool_name(
     Ok(())
 }
 
-/// Get or create a per-path async mutex for serializing file writes.
-/// Bounded growth: every time the map size hits a multiple of 64, sweep
-/// entries whose only remaining holder is the map itself.
+/// Get or create a per-path async mutex serializing file writes. Sweeps
+/// unreferenced entries every 64 map insertions to bound growth.
 pub(crate) fn file_lock(path: &str) -> Arc<AsyncMutex<()>> {
     let locks = FILE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = locks.lock().unwrap();
@@ -115,8 +98,7 @@ pub(crate) fn file_lock(path: &str) -> Arc<AsyncMutex<()>> {
     arc
 }
 
-/// Route a tool call to its handler. Tries builtins first; if the name isn't
-/// recognized, falls back to HTTP integrations attached to the agent via
+/// Route a tool call: builtins first, then HTTP integrations attached via
 /// `agent_integrations`.
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
     if ephemeral_tool_denied(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout) {
@@ -169,10 +151,8 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "update_skill" => update_skill::exec(ctx, args).await,
         "delete_skill" => delete_skill::exec(ctx, args).await,
         _ => {
-            // MCP tool dispatch — `mcp_{integration_name}_{tool_name}` was
-            // injected into the per-turn tool list by the executor; the
-            // namespace map has the (integration_id, original_tool_name)
-            // pair.
+            // MCP dispatch: `mcp_{integration}_{tool}` was injected per-turn;
+            // namespace map holds (integration_id, original_name).
             if let Some((int_id, original_name)) = ctx.mcp_namespace_map.get(name) {
                 let arguments = match args {
                     Value::Object(map) => Some(map.clone()),
@@ -193,19 +173,13 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
                 };
                 return match ctx.mcp.call_tool(int_id, original_name, arguments).await {
                     Ok(result) => {
-                        // In-band tool error: server-side validation / business
-                        // logic failed. Surface as ToolResult::Error so the
-                        // agent's history shows it, not as a Success blob.
+                        // In-band tool error -> ToolResult::Error, not Success.
                         if matches!(result.is_error, Some(true)) {
                             let text = serde_json::to_string(&result.content)
                                 .unwrap_or_else(|_| "<unserializable error content>".into());
                             ToolResult::Error(format!("MCP tool reported error: {}", text))
                         } else {
-                            // Success: serialize the result. Future work
-                            // could surface binary content blocks via
-                            // SuccessWithBinary, but text-only is the common
-                            // case for the headline servers (Slack/Telegram/
-                            // GitHub-MCP).
+                            // Text-only; binary blocks not surfaced yet.
                             match serde_json::to_value(&result) {
                                 Ok(v) => ToolResult::Success(v),
                                 Err(e) => ToolResult::Error(format!(
@@ -222,7 +196,6 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
                     )),
                 };
             }
-            // Check injected integrations for matching tool_name (HTTP path).
             if let Some(node) = ctx
                 .injected_integrations
                 .iter()

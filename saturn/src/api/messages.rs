@@ -41,8 +41,7 @@ pub struct MessagePayload {
     callback_id: Option<String>,
 }
 
-/// Wrap the shared validator with the HTTP status mapping the API layer expects:
-/// a misconfigured uploads dir is a server fault (500), bad client paths are 400.
+/// Bad uploads-dir config → 500; bad client paths → 400.
 fn validate_attachments(
     attachments: &[String],
     upload_dir: &str,
@@ -57,19 +56,13 @@ fn validate_attachments(
     })
 }
 
-/// True if a callback's `purpose` string is a known credential kind. Single
-/// source of truth: `CredentialPurpose::parse` — adding a new credential
-/// variant to that enum automatically extends this predicate without
-/// changes here.
+/// Whether `purpose` is a known credential kind (`CredentialPurpose::parse`).
 fn purpose_is_credential(purpose: Option<&str>) -> bool {
     purpose.and_then(CredentialPurpose::parse).is_some()
 }
 
-/// Redaction-aware preview for the `payload_preview` field on the
-/// `handle_callback_response` INFO log. Credential callbacks emit a fixed
-/// marker so plaintext never lands in stdout/journald/log aggregators (those
-/// surfaces are outside the at-rest encrypt boundary). Non-credential
-/// callbacks keep the existing 200-char truncated preview.
+/// Log preview for callback responses: credential answers are redacted
+/// (logs sit outside the at-rest encrypt boundary); others get a 200-char preview.
 fn callback_payload_log_preview(purpose: Option<&str>, payload: &str) -> String {
     if purpose_is_credential(purpose) {
         "[credential redacted]".to_string()
@@ -78,17 +71,9 @@ fn callback_payload_log_preview(purpose: Option<&str>, payload: &str) -> String 
     }
 }
 
-/// Frame a user's ask_user answer with the original question(s) + options so the
-/// agent sees the full Q&A unit on wake.
-///
-/// Three shapes, in precedence order:
-/// 1. **Batched** (`sub_questions` non-empty): the answer payload is a JSON
-///    array of `{"question","answer"}` objects (one per sub-question, in order).
-///    Render each pair as one labeled Q&A block so the agent gets the whole
-///    batch in a single message. Batched asks never carry a credential purpose.
-/// 2. **Single question** (`question` set): one `Question/Options/Answer` block,
-///    credential answers redacted.
-/// 3. **Pass-through** (no question — agent-to-agent callbacks): the raw answer.
+/// Frames a user's ask_user answer with the original question+options so the
+/// agent sees the full Q&A on wake. Precedence: non-empty `sub_questions` →
+/// batched block; else single question → Q/O/A (credentials redacted); else raw answer.
 fn frame_ask_user_answer(
     question: Option<&str>,
     options: Option<&[String]>,
@@ -110,11 +95,7 @@ fn frame_ask_user_answer(
             out.push_str(&format!("Options: {}\n", opts.join(", ")));
         }
     }
-    // Credential prompts: redact the user's answer in the agent's history.
-    // The plaintext is encrypted server-side; agents shouldn't see secrets
-    // in their own conversation log. The per-variant hint string is owned
-    // by `CredentialPurpose::agent_history_hint` — exhaustive match there
-    // forces new variants to ship redaction in the same patch.
+    // Credential answers are redacted; hint is `CredentialPurpose::agent_history_hint`.
     let displayed_answer = match purpose.and_then(CredentialPurpose::parse) {
         Some(p) => p.agent_history_hint().to_string(),
         None => answer.to_string(),
@@ -123,22 +104,12 @@ fn frame_ask_user_answer(
     out
 }
 
-/// Pair each sub-question with the user's answer. The payload is normally the
-/// JSON array the client submits: `[{"question","answer"}, …]`; we pair by the
-/// callback's stored `sub_questions` order, matching each answer positionally
-/// (the client always submits in batch order) and falling back to a
-/// question-text lookup only when the positional entry is absent or its text
-/// disagrees — so a reordered/partial payload still frames sensibly, and two
-/// sub-questions sharing identical text each keep their own answer.
-///
-/// When the payload is NOT that array (e.g. the toolbar/composer "Dismiss"
-/// button sends a plain "User declined to answer." string), the whole raw
-/// payload is applied as the answer to every sub-question — so a decline reads
-/// as a decline on each question rather than vanishing into "(no answer)".
-/// A genuinely empty/garbage array still renders "(no answer)" per question.
+/// Pairs each sub-question with its answer from the client's JSON array,
+/// matched positionally with a question-text fallback (keeps duplicate-text
+/// questions distinct on reorder); non-array payload declines every sub-question.
 fn frame_batched_answer(subs: &[crate::db::SubQuestion], answer_payload: &str) -> String {
     let parsed = serde_json::from_str::<Vec<serde_json::Value>>(answer_payload).ok();
-    // A non-array payload (plain text) becomes a blanket answer for every Q.
+    // Non-array payload = blanket answer for every sub-question.
     let blanket: Option<&str> = if parsed.is_none() {
         Some(answer_payload)
     } else {
@@ -150,11 +121,7 @@ fn frame_batched_answer(subs: &[crate::db::SubQuestion], answer_payload: &str) -
         if i > 0 {
             out.push('\n');
         }
-        // Match the answer entry positionally first (the client submits in
-        // batch order), falling back to a question-text lookup only when the
-        // positional entry is absent or its text disagrees. Index-first keeps
-        // two sub-questions with identical text from collapsing onto the first
-        // matching entry.
+        // Positional match first, text fallback — keeps duplicate sub-questions distinct.
         let positional = parsed.get(i).filter(|e| {
             let q = e.get("question").and_then(|v| v.as_str());
             q.is_none() || q == Some(sub.question.as_str())
@@ -194,7 +161,6 @@ async fn get_inbox(
     Path(id): Path<String>,
     Query(query): Query<InboxQuery>,
 ) -> Response {
-    // Verify agent exists
     match db::get_agent(&state.pool, &id).await {
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found"),
         Err(e) => return db_error(e),
@@ -246,10 +212,8 @@ async fn post_priority(
     post_message_impl(state, user, id, body, MessageType::Priority, true).await
 }
 
-/// Shared body for `POST /agents/{id}/inbox` and `POST /agents/{id}/priority`.
-/// Differs only in the `MessageType` written, the log-line prefix, and the
-/// optional trailing interrupt-signal — kept gated by `interrupt_after` so
-/// the priority path remains the sole emitter of `PriorityMessage` interrupts.
+/// Shared body for `POST /agents/{id}/inbox` and `/priority`; only the
+/// priority path (`interrupt_after`) emits `PriorityMessage` interrupts.
 async fn post_message_impl(
     state: AppState,
     user: User,
@@ -278,7 +242,6 @@ async fn post_message_impl(
 
     let type_str = msg_type.as_str();
 
-    // Handle callback response (from ask_user)
     if let Some(ref cb_id) = body.callback_id {
         return handle_callback_response(&state, &user, &id, &body, cb_id, type_str).await;
     }
@@ -289,17 +252,8 @@ async fn post_message_impl(
         Some(body.attachments.as_slice())
     };
     let sender = MessageSender::User(user.id.clone());
-    // Signal the priority interrupt BEFORE creating the message. If we created
-    // it first, the dispatcher could pick up the now-ready message, spawn the
-    // turn to *process* it, and install that turn's interrupt channel — all
-    // before this signal fires — so the signal would land on the processing
-    // turn and abort it: the priority message gets recorded, then the framing
-    // after it, and it is never handled (the inversion the user reported).
-    // Signaling first means the signal can only reach a genuinely-running
-    // *prior* turn (interrupting it, with the framing written to that turn);
-    // the priority message is created afterward and handled in a fresh turn, so
-    // the framing precedes the priority in history and the priority is
-    // processed. Idle agent → no running turn → the signal is a harmless no-op.
+    // Signal BEFORE creating the message — create-first risks the dispatcher
+    // installing the interrupt channel before the signal fires, aborting it (idle = no-op).
     if interrupt_after {
         crate::interrupt::signal(
             &state.interrupt_map,
@@ -359,8 +313,7 @@ async fn post_message_impl(
     }
 }
 
-/// Handle a user response to an ask_user callback.
-/// Validates the callback, fulfills it, and creates a CallbackResponse message.
+/// Validates, fulfills, and records a user's ask_user callback response.
 async fn handle_callback_response(
     state: &AppState,
     user: &User,
@@ -381,7 +334,7 @@ async fn handle_callback_response(
         Err(e) => return db_error(e),
     };
 
-    // Must be a user-facing callback (to_agent=NULL)
+    // Must be user-facing (to_agent=NULL).
     if callback.to_agent.is_some() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -398,10 +351,7 @@ async fn handle_callback_response(
         );
     }
 
-    // The target agent must match the callback's requester. This endpoint
-    // handles ask_user (user replies on behalf of an agent's callback), so
-    // we expect an agent asker — user/system-asker callbacks are fulfilled
-    // by the fork via send_message, not by users via this path.
+    // Asker must be the target agent; user/system-asker callbacks fulfill via send_message.
     let asker_agent_ok = matches!(
         &callback.asker,
         crate::db::MessageSender::Agent(id) if id == agent_id
@@ -414,7 +364,7 @@ async fn handle_callback_response(
         );
     }
 
-    // If callback targets a specific user, only that user can answer
+    // A targeted callback may only be answered by its target user.
     if let Some(ref target_id) = callback.target_user_id {
         if target_id != &user.id {
             return error_response(
@@ -425,12 +375,8 @@ async fn handle_callback_response(
         }
     }
 
-    // Atomically claim the callback BEFORE any side effects. The CAS is the
-    // race-safe backstop behind the fast-path Pending check above: two POSTs
-    // for the same callback that both read `pending` (overlapping in time) both
-    // clear that check, but only one wins this UPDATE. The loser stops here with
-    // a 409 and creates no message, so a single answer can never enqueue two
-    // inbox `CallbackResponse` rows.
+    // CAS-claim before side effects: racing POSTs can both pass the Pending
+    // check, but only one wins the UPDATE — the loser 409s; no double-enqueue.
     match db::fulfill_callback(&state.pool, callback_id).await {
         Ok(true) => {}
         Ok(false) => {
@@ -442,22 +388,12 @@ async fn handle_callback_response(
         }
         Err(e) => return db_error(e),
     }
-    // Persist the response on the callback row so future
-    // GET /agents/{id}/asked-questions can backfill SSE-missed answers.
-    // Mirrors the agent-asker + system-asker paths in send_message::exec.
+    // Persisted on the callback row so asked-questions reads backfill SSE-missed answers.
     if let Err(e) = db::set_callback_response_payload(&state.pool, callback_id, &body.payload).await
     {
-        // This write runs immediately after the CAS claim, before any inbox
-        // message exists or any side effect fires. Revert the claim to pending
-        // so the lost response is retryable — a retry re-claims cleanly instead
-        // of hitting `callback_already_resolved`. Single-delivery still holds:
-        // the row only returns to pending because nothing was delivered.
-        //
-        // Best-effort: a crash between the claim and this revert leaves the
-        // callback fulfilled-but-empty (a rare local-disk-write-failure window).
-        // A transaction would close it but can't span the post-claim non-DB side
-        // effects (the interrupt signal must precede message creation), so this
-        // window is an accepted limitation.
+        // Revert to pending so a retry re-claims cleanly (nothing delivered yet).
+        // A crash before this revert leaves it fulfilled-but-empty — accepted,
+        // since a transaction can't span the post-claim side effects.
         let _ = db::reopen_callback(&state.pool, callback_id).await;
         return db_error(e);
     }
@@ -470,10 +406,7 @@ async fn handle_callback_response(
         },
     );
 
-    // Credential callbacks (issued by the create_http_integration /
-    // create_mcp_integration / create_watcher flows) encrypt + persist the
-    // user's answer and run kind-specific post-persist work before the
-    // agent-facing message is framed below (which redacts the plaintext).
+    // Credential callbacks encrypt+persist the answer, then run kind-specific work below.
     let credential_outcome = match callback
         .purpose
         .as_deref()
@@ -503,9 +436,7 @@ async fn handle_callback_response(
         return resp;
     }
 
-    // Non-credential purpose hooks (the answer is NOT redacted): run approval
-    // side effects before framing the agent's answer. request_github_repo
-    // records the per-agent repo grant on "Approve".
+    // Non-credential hook (answer not redacted): records the per-agent GitHub repo grant.
     if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE) {
         if let Err(resp) =
             github_grant::handle_github_repo_grant(state, agent_id, &callback, &body.payload).await
@@ -519,11 +450,7 @@ async fn handle_callback_response(
     } else {
         Some(body.attachments.as_slice())
     };
-    // Frame ask_user responses with the original question + options so the
-    // agent can disambiguate on wake, even if compaction has since erased the
-    // prior ask_user tool_call from history. Agent-to-agent callbacks never
-    // have `question` set, so they pass through untouched. Credential
-    // prompts get the answer redacted (see frame_ask_user_answer).
+    // Frames with the original question so the agent can disambiguate a lost tool_call.
     let framed_payload = frame_ask_user_answer(
         callback.question.as_deref(),
         callback.options.as_deref(),
@@ -578,7 +505,6 @@ async fn delete_message(
     State(state): State<AppState>,
     Path((agent_id, msg_id)): Path<(String, String)>,
 ) -> Response {
-    // Check the message exists and belongs to this agent
     let msg = match db::get_message(&state.pool, &msg_id).await {
         Ok(Some(m)) => m,
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Message not found"),
@@ -623,23 +549,16 @@ async fn delete_message(
     }
 }
 
-/// Outcome of running the inbox-delete cascade on a single message. Used by
-/// both the single-delete (`DELETE /agents/{id}/inbox/{msg_id}`) and the
-/// bulk-clear (`POST /agents/{id}/inbox/clear`) handlers so the cascade
-/// contract is single-sourced.
+/// Outcome of the inbox-delete cascade; shared by single- and bulk-delete.
 #[derive(Debug, Default)]
 struct InboxCascadeOutcome {
     callback_failed: bool,
     fork_terminated: bool,
 }
 
-/// Per-message cascade run after a queued inbox message is deleted. If the
-/// message carried a `CallbackRequest` whose callback is still pending: fail
-/// the callback, emit `CallbackFailed`, notify the asker (agent → inbox msg;
-/// user → `UserCallbackFailed` SSE; system → no-op), and fire
-/// `maybe_auto_terminate_after_callback` so any ephemeral fork on the
-/// responder side unwinds. All steps are best-effort — errors logged, no
-/// abort. Returns observable counts the caller surfaces in the response.
+/// Cascade after deleting a queued inbox message: a pending `CallbackRequest`
+/// gets failed + `CallbackFailed` emitted, the asker notified (agent → inbox
+/// msg; user → SSE; system → no-op), and any ephemeral fork auto-terminated. Best-effort.
 async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> InboxCascadeOutcome {
     let mut outcome = InboxCascadeOutcome::default();
     if msg.msg_type != MessageType::CallbackRequest {
@@ -652,11 +571,7 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
         Ok(Some(cb)) => cb,
         _ => return outcome,
     };
-    // Dedup guard: if the callback is already failed (e.g. by clear-all's
-    // Pass 1 fail_outgoing_asks fan-out), don't re-fail and don't re-emit
-    // CallbackFailed/UserCallbackFailed. The Pass 2 inbox-drain still
-    // deletes the row; we just skip the cascade work to avoid double events
-    // and duplicate cascade inbox messages.
+    // Already-failed (clear-all fan-out): skip cascade; caller still deletes the row.
     if cb.status == db::CallbackStatus::Failed {
         return outcome;
     }
@@ -669,10 +584,7 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
             reason: "message_deleted".to_string(),
         },
     );
-    // Notify the asker. Agent-asker: write a callback_failed message into
-    // their inbox. User-asker: emit UserCallbackFailed SSE — users have no
-    // inbox. System-asker: nothing to notify; the fork's auto-terminate
-    // hook below catches the cleanup.
+    // Notify asker: agent → inbox message; user → SSE (no inbox); system → nothing.
     match &cb.asker {
         crate::db::MessageSender::Agent(asker_agent) => {
             let _ = db::create_message(
@@ -716,9 +628,8 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
     outcome
 }
 
-/// Aggregate counters returned by `clear_inbox_inner` for a single agent.
-/// Shared shape so both the per-agent endpoint and the canvas-wide
-/// `POST /agents/clear-all` get the same observability surface.
+/// Aggregate counters from `clear_inbox_inner`; shared by the per-agent
+/// endpoint and canvas-wide clear-all.
 #[derive(Debug, Default)]
 pub(crate) struct InboxClearOutcome {
     pub deleted: u64,
@@ -726,10 +637,8 @@ pub(crate) struct InboxClearOutcome {
     pub auto_terminated_forks: u64,
 }
 
-/// Drain one agent's unprocessed inbox + run the per-message cascade.
-/// Returns aggregate counters. Extracted from `clear_inbox` so the
-/// canvas-wide `clear_all_handler` reuses the same source-of-truth for
-/// the per-message cascade behavior.
+/// Drains one agent's unprocessed inbox + runs the per-message cascade;
+/// also used by the canvas-wide clear-all handler.
 pub(crate) async fn clear_inbox_inner(
     state: &AppState,
     agent_id: &str,
@@ -737,9 +646,7 @@ pub(crate) async fn clear_inbox_inner(
     let mut outcome = InboxClearOutcome::default();
     let msgs = db::get_agent_inbox(&state.pool, agent_id, false).await?;
     for msg in &msgs {
-        // delete_unprocessed_message returns Ok(true) on actual delete,
-        // Ok(false) if the row was processed between fetch and delete
-        // (executor race). Skip races silently.
+        // Ok(false) = processed between fetch and delete (executor race); skip silently.
         if let Ok(true) = db::delete_unprocessed_message(&state.pool, &msg.id).await {
             outcome.deleted += 1;
             events::emit(
@@ -816,9 +723,7 @@ mod tests {
             callback_payload_log_preview(None, "the answer is yes"),
             "the answer is yes"
         );
-        // Future-proofing: an unknown purpose isn't auto-treated as a
-        // credential. If a new credential purpose ships, both
-        // `purpose_is_credential` and `frame_ask_user_answer` must be updated.
+        // Unknown ≠ credential; new purposes update this fn + frame_ask_user_answer.
         assert_eq!(
             callback_payload_log_preview(Some("some_future_non_credential_purpose"), "hello"),
             "hello"
@@ -829,8 +734,7 @@ mod tests {
     fn callback_payload_log_preview_truncates_long_non_credential() {
         let long = "x".repeat(500);
         let preview = callback_payload_log_preview(None, &long);
-        // truncate() caps at max_len; the exact wrap shape (ellipsis or not) is
-        // owned by util::truncate, so we just assert "shorter than input".
+        // Wrap shape is util::truncate's job; we just assert "shorter than input".
         assert!(
             preview.len() < long.len(),
             "non-credential preview should be truncated; got {} chars from {} input",
@@ -903,9 +807,8 @@ mod tests {
 
     #[test]
     fn frame_batched_answer_keeps_distinct_answers_for_duplicate_question_text() {
-        // Two sub-questions with byte-identical text must each render their own
-        // answer — positional pairing prevents both collapsing onto the first
-        // payload entry's answer.
+        // Duplicate-text sub-questions must each render their own answer —
+        // positional pairing prevents both collapsing onto the first entry.
         let dup_subs = vec![
             crate::db::SubQuestion {
                 question: "Pick one".into(),
@@ -929,8 +832,7 @@ mod tests {
 
     #[test]
     fn frame_batched_answer_applies_plain_text_payload_to_every_question() {
-        // The Dismiss button sends a plain string, not the JSON array. It must
-        // read as a decline on EVERY sub-question, not vanish into "(no answer)".
+        // Dismiss sends plain text, not JSON; declines every question, not "(no answer)".
         let out = frame_batched_answer(&subs(), "User declined to answer.");
         assert_eq!(out.matches("Answer: User declined to answer.").count(), 2);
         assert_eq!(out.matches("Answer: (no answer)").count(), 0);
@@ -967,15 +869,10 @@ mod tests {
         assert!(!purpose_is_credential(Some("")));
     }
 
-    /// Concurrency invariant — source-level because the dispatcher race that
-    /// makes the order matter isn't exercised in tests (an idle agent makes the
-    /// signal a no-op and an executing one receives it either way, so no
-    /// behavioral test distinguishes the orderings). In `post_message_impl` the
-    /// priority `interrupt::signal` MUST precede `db::create_message`: if the
-    /// message is created first, the dispatcher can spawn the turn that
-    /// processes it and install that turn's interrupt channel before the signal
-    /// fires, so the signal aborts the *processing* turn — the priority message
-    /// is recorded, the framing lands after it, and it's never handled.
+    /// Source-level check: the ordering race isn't behaviorally exercisable
+    /// (idle → no-op; executing → receives either way). `interrupt::signal`
+    /// MUST precede `db::create_message` in `post_message_impl` — creating first
+    /// lets the dispatcher install the turn's channel before the signal fires, aborting it.
     #[test]
     fn priority_signal_precedes_message_create() {
         let src = include_str!("messages.rs");

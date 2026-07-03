@@ -67,14 +67,8 @@ pub(super) fn handle_provider_key_updated(ctx: SseSignals, provider: String, kin
 }
 
 pub(super) fn handle_tier_models_updated(ctx: SseSignals, _tier: String, _model: Option<String>) {
-    // Never trust the SSE payload's `model` field — it has been observed to
-    // diverge from what Saturn actually persists. Refetch GET instead.
-    //
-    // Suppress the refetch entirely when a local POST is in flight: the
-    // POST-success refetch is canonical, and a parallel SSE refetch can
-    // overtake it and write a stale read-path response, silently reverting
-    // the user's selection. The re-check after `.await` covers the case
-    // where the user starts a new POST between the gate and the fetch.
+    // Payload's `model` may be stale; always refetch. Skip if a POST already
+    // has a refetch pending, and recheck after `.await` for started races.
     let SseSignals {
         mut tier_models, ..
     } = ctx;
@@ -112,8 +106,7 @@ pub(super) fn handle_default_tier_updated(ctx: SseSignals, _tier: String) {
 }
 
 pub(super) fn handle_reasoning_effort_updated(ctx: SseSignals, _value: String) {
-    // Same gating as `handle_default_tier_updated` — refetch is canonical,
-    // suppressed while a local POST is in flight.
+    // Same gating as `handle_tier_models_updated`.
     let SseSignals {
         mut tier_models, ..
     } = ctx;
@@ -131,11 +124,8 @@ pub(super) fn handle_reasoning_effort_updated(ctx: SseSignals, _value: String) {
     });
 }
 
-/// `models.updated` fires alongside `provider_key.updated` whenever the
-/// server-computed `dispatchable` set may have shifted. The payload's
-/// `provider` field is just a hint — we re-fetch the whole list rather than
-/// patching one entry, since the cost is small (one GET, <2KB) and the
-/// invalidation is rare. Could be made surgical if it becomes a hot path.
+/// `models.updated` fires when the server-computed `dispatchable` set may have
+/// shifted; the payload's `provider` is only a hint, so re-fetch the whole list.
 pub(super) fn handle_models_updated(ctx: SseSignals) {
     let SseSignals {
         mut models_registry,

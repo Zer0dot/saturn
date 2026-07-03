@@ -27,7 +27,6 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
     let max_size = state.config.uploads.max_file_size_bytes;
     let upload_dir = &state.config.uploads.dir;
 
-    // Extract the first file field
     let field = match multipart.next_field().await {
         Ok(Some(f)) => f,
         Ok(None) => {
@@ -46,7 +45,6 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
         }
     };
 
-    // Get original filename for extension
     let original_name = field.file_name().unwrap_or("upload").to_string();
     let ext: String = Path::new(&original_name)
         .extension()
@@ -63,7 +61,6 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
         ext
     };
 
-    // Read all bytes
     let data = match field.bytes().await {
         Ok(b) => b,
         Err(e) => {
@@ -75,7 +72,6 @@ async fn upload_file(State(state): State<AppState>, mut multipart: Multipart) ->
         }
     };
 
-    // Validate size
     if data.len() > max_size {
         return error_response(
             StatusCode::PAYLOAD_TOO_LARGE,

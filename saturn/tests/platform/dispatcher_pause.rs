@@ -1,12 +1,6 @@
-//! Behavioral coverage for the operator-controlled dispatcher pause flag.
-//!
-//! Locks the contract:
-//! - `POST /dispatcher/pause` flips the shared flag + emits `DispatcherPaused` SSE with
-//!   `paused_since`. Idempotent — second call doesn't re-emit.
-//! - `POST /dispatcher/resume` clears the flag + emits `DispatcherResumed` SSE.
-//!   Idempotent — second call doesn't re-emit.
-//! - `GET /dispatcher/status` reports current flag state.
-//! - Dispatcher loop's top-of-tick gate observes the flag.
+//! Dispatcher pause flag: pause/resume flip the shared flag and emit SSE
+//! (idempotent — repeat calls don't re-emit), status reports it, and the
+//! dispatcher loop's top-of-tick gate observes it.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -68,7 +62,6 @@ async fn pause_handler_flips_flag_and_emits_sse() {
     }
     assert!(saw_paused, "DispatcherPaused SSE must fire on first pause");
 
-    // Status confirms the flip.
     let resp = app
         .oneshot(get("/api/v1/dispatcher/status", &cookie))
         .await
@@ -85,7 +78,6 @@ async fn resume_handler_clears_flag_and_emits_sse() {
         .await
         .unwrap();
 
-    // First pause so resume has something to undo.
     app.clone()
         .oneshot(post("/api/v1/dispatcher/pause", &cookie))
         .await
@@ -115,7 +107,6 @@ async fn resume_handler_clears_flag_and_emits_sse() {
         "DispatcherResumed SSE must fire on resume after pause"
     );
 
-    // Status confirms unpaused.
     let resp = app
         .oneshot(get("/api/v1/dispatcher/status", &cookie))
         .await
@@ -132,19 +123,17 @@ async fn pause_is_idempotent_and_does_not_double_emit() {
         .await
         .unwrap();
 
-    // First pause subscribes BEFORE so we catch the event.
+    // Subscribe before the first pause so its event is caught.
     let mut rx = events_tx.subscribe();
     app.clone()
         .oneshot(post("/api/v1/dispatcher/pause", &cookie))
         .await
         .unwrap();
-    // Drain the first DispatcherPaused event.
     let _first = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
         .await
         .unwrap()
         .unwrap();
 
-    // Second pause: 200 OK, same paused_since, no new SSE event.
     let resp = app
         .clone()
         .oneshot(post("/api/v1/dispatcher/pause", &cookie))
@@ -169,7 +158,7 @@ async fn resume_is_idempotent_and_does_not_double_emit() {
         .await
         .unwrap();
 
-    // No pause was ever called, so resume is a no-op.
+    // Resume without a prior pause is a no-op.
     let mut rx = events_tx.subscribe();
     let resp = app
         .clone()
@@ -193,7 +182,6 @@ async fn status_endpoint_reports_initial_and_paused_state() {
         .await
         .unwrap();
 
-    // Initial: paused=false.
     let resp = app
         .clone()
         .oneshot(get("/api/v1/dispatcher/status", &cookie))
@@ -203,7 +191,6 @@ async fn status_endpoint_reports_initial_and_paused_state() {
     assert_eq!(initial["paused"], false);
     assert!(initial["paused_since"].is_null());
 
-    // After pause: paused=true + paused_since set.
     app.clone()
         .oneshot(post("/api/v1/dispatcher/pause", &cookie))
         .await
@@ -222,25 +209,21 @@ async fn status_endpoint_reports_initial_and_paused_state() {
 
 #[tokio::test]
 async fn pause_resume_round_trip_preserves_state_machine() {
-    // Sanity: pause → resume → pause again should re-emit (since each
-    // pause-from-unpaused is a real state flip, not a duplicate).
+    // pause → resume → pause must re-emit: each flip from unpaused is real.
     let (app, _pool, events_tx) = crate::common::test_app_with_events().await;
     let cookie = crate::common::make_test_cookie(&app, "test_user")
         .await
         .unwrap();
     let mut rx = events_tx.subscribe();
 
-    // pause #1
     app.clone()
         .oneshot(post("/api/v1/dispatcher/pause", &cookie))
         .await
         .unwrap();
-    // resume #1
     app.clone()
         .oneshot(post("/api/v1/dispatcher/resume", &cookie))
         .await
         .unwrap();
-    // pause #2
     app.clone()
         .oneshot(post("/api/v1/dispatcher/pause", &cookie))
         .await
@@ -266,8 +249,7 @@ async fn pause_resume_round_trip_preserves_state_machine() {
 
 #[tokio::test]
 async fn dispatcher_control_default_starts_unpaused() {
-    // Unit-level lock on the initial state. Restart implies unpaused; a
-    // future refactor that flips the default would break the contract.
+    // Restart must imply unpaused — locks the default.
     let ctrl = saturn::api::DispatcherControl::default();
     assert!(!ctrl.paused);
     assert!(ctrl.paused_since.is_none());
@@ -275,10 +257,7 @@ async fn dispatcher_control_default_starts_unpaused() {
 
 #[tokio::test]
 async fn paused_dispatcher_does_not_dispatch_queued_agents() {
-    // Behavioral lock for the gate's effect on the dispatcher loop's
-    // dispatch step. Models the loop's own gate-then-list_ready_agents
-    // pattern: when `dispatcher_control.paused` is true, `list_ready_agents`
-    // is never called and the queued message stays untouched.
+    // Mirrors the loop's gate: paused means list_ready_agents never runs.
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "victim", None).await;
     crate::common::create_test_message(&pool, &agent.id, "queued work").await;
@@ -288,7 +267,6 @@ async fn paused_dispatcher_does_not_dispatch_queued_agents() {
         paused_since: Some(0),
     }));
 
-    // Mirror the loop's gate. Paused → no dispatch decision made.
     let dispatchable = if ctrl.lock().unwrap().paused {
         Vec::new()
     } else {
@@ -299,7 +277,6 @@ async fn paused_dispatcher_does_not_dispatch_queued_agents() {
         "paused dispatcher must not see queued agents as dispatchable"
     );
 
-    // Unpause → the agent becomes dispatchable.
     ctrl.lock().unwrap().paused = false;
     let dispatchable = if ctrl.lock().unwrap().paused {
         Vec::new()
@@ -316,11 +293,7 @@ async fn paused_dispatcher_does_not_dispatch_queued_agents() {
 
 #[tokio::test]
 async fn paused_dispatcher_skips_scheduler_tick() {
-    // Same gate-pattern test for the scheduler step. The dispatcher loop
-    // runs scheduler::tick → watcher::tick → auto-terminate → pings →
-    // list_ready_agents all BELOW the gate's `continue`, so a single
-    // `paused` flag skips them all. This test locks the contract for the
-    // scheduler specifically.
+    // All dispatcher steps share one pause gate; this pins the scheduler step.
     use saturn::config::WorkspaceConfig;
     use saturn::events::SystemEvent;
     use saturn::scheduler;
@@ -348,8 +321,7 @@ async fn paused_dispatcher_skips_scheduler_tick() {
 
 #[tokio::test]
 async fn pause_endpoints_require_auth() {
-    // No cookie → 401 from require_auth middleware. Locks that the
-    // dispatcher control endpoints aren't accidentally mounted public.
+    // No cookie → 401; locks that dispatcher control isn't mounted public.
     let (app, _pool) = crate::common::test_app().await;
 
     for uri in [

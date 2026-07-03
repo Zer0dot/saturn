@@ -1,11 +1,8 @@
-//! Validation for skill names, frontmatter, and file paths. Mirrors the
-//! constraints in Anthropic's `quick_validate.py`:
-//!
-//! - Skill name: lowercase kebab-case, ≤ 64 chars.
-//! - Description: required, ≤ 1024 chars, no angle brackets (Anthropic
-//!   considers `<` / `>` an XSS-shape risk for downstream rendering).
-//! - Combined description + when_to_use ≤ 1536 chars (Claude's
-//!   discovery-context budget).
+//! Validation for skill names, frontmatter, and file paths — mirrors
+//! Anthropic's `quick_validate.py` constraints:
+//! - Name: lowercase kebab-case, ≤64 chars.
+//! - Description: required, ≤1024 chars, no `<`/`>` (XSS-shape risk).
+//! - description + when_to_use combined: ≤1536 chars (discovery-context budget).
 //! - Supporting file extensions: allowlist.
 
 use super::models::Frontmatter;
@@ -60,9 +57,8 @@ pub fn validate_skill_name(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Validate parsed frontmatter against the Saturn constraints (which match
-/// Anthropic's). Caller may also pass an expected directory name to enforce
-/// directory==frontmatter equality (rule locked 2026-05-27 in the stream).
+/// Validate parsed frontmatter against Saturn's constraints (mirrors
+/// Anthropic's). Caller may pass an expected dir name to enforce dir==name.
 pub fn validate_frontmatter(
     fm: &Frontmatter,
     expected_dir_name: Option<&str>,
@@ -104,17 +100,15 @@ pub fn validate_frontmatter(
     Ok(())
 }
 
-/// Validate that a supporting-file extension is in the allowlist. Strips the
-/// leading `.` if present. `path` is the filename or relative path; we look
-/// at its final extension.
+/// Validate a supporting-file extension is in the allowlist (leading `.`
+/// stripped); only the final extension of `path` is checked.
 pub fn validate_file_extension(path: &str, allowed: &[String]) -> Result<(), ValidationError> {
     let ext = path
         .rsplit('.')
         .next()
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    // No extension is rejected (treated as a sentinel that won't match the
-    // allowlist) — posture is "explicit or no go".
+    // No extension is rejected; posture is explicit-or-no-go.
     if ext.is_empty() || !allowed.iter().any(|a| a == &ext) {
         return Err(ValidationError::FileExtensionDenied {
             ext,
@@ -124,9 +118,8 @@ pub fn validate_file_extension(path: &str, allowed: &[String]) -> Result<(), Val
     Ok(())
 }
 
-/// Reject path-traversal shapes. Caller still canonicalizes downstream;
-/// this is the early-rejection gate at the API boundary so invalid paths
-/// never reach the filesystem layer.
+/// Reject path-traversal shapes; early gate at the API boundary. Caller
+/// still canonicalizes downstream — invalid paths never reach the filesystem.
 pub fn validate_file_path(path: &str) -> Result<(), ValidationError> {
     if path.is_empty()
         || path.contains("..")

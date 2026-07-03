@@ -29,26 +29,19 @@ use crate::net::{api, ws};
 const TEXTAREA_MIN_HEIGHT: f64 = 48.0;
 const TEXTAREA_MAX_HEIGHT: f64 = 360.0;
 
-/// The chat composer is live only for a persisted agent. A freshly-placed
-/// `local-` draft shows the composer greyed with a "name me first" hint —
-/// sending needs a server-backed agent, and naming it (via the header editor)
-/// persists it and re-enables the composer.
+/// False for unnamed `local-` drafts, which show "name me first" instead of chat.
 fn composer_enabled(agent_id: &str) -> bool {
     !agent_id.starts_with("local-")
 }
 
-/// Index of the oldest pending question not yet deferred — the one the takeover
-/// surfaces (one at a time, oldest first). `None` when every question is
-/// deferred or the list is empty.
+/// Oldest non-deferred pending index — the takeover target; `None` if all deferred/empty.
 fn active_question_index(pending: &[PendingQuestion], deferred: &HashSet<String>) -> Option<usize> {
     pending
         .iter()
         .position(|q| !deferred.contains(&q.callback_id))
 }
 
-/// The composer morphs into the question UI only with an active question AND
-/// either an empty chat box (auto) or an explicit reopen via the pending banner
-/// (`force_open`) — so a typed draft is never hidden without a deliberate click.
+/// Active question AND (empty box or forced) — never hides a typed draft.
 fn should_take_over(has_active: bool, composer_empty: bool, force_open: bool) -> bool {
     has_active && (composer_empty || force_open)
 }
@@ -56,13 +49,9 @@ fn should_take_over(has_active: bool, composer_empty: bool, force_open: bool) ->
 #[component]
 pub fn MessageInput(agent_id: String) -> Element {
     let mut input_text = use_signal(String::new);
-    // Default ON — user messages should interrupt the agent unless the user
-    // explicitly opts out via the toggle. Matches the Baymax-style "react
-    // now, don't queue" UX. Saturn-side: routes through POST /agents/{id}/priority
-    // and signals the interrupt channel; non-priority sits in the inbox queue.
+    // Default ON: routes through POST /agents/{id}/priority; off = inbox queue.
     let mut is_priority = use_signal(|| true);
-    // Draft-naming affordance: a `local-` draft's composer shows a click-to-name
-    // button that opens into a text entry. `false` = button, `true` = entry.
+    // `false` = click-to-name button, `true` = open text entry (draft naming).
     let mut naming = use_signal(|| false);
     let mut pending_files: Signal<Vec<PendingFile>> = use_signal(Vec::new);
     let mut next_file_id = use_signal(|| 0usize);
@@ -71,16 +60,13 @@ pub fn MessageInput(agent_id: String) -> Element {
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
 
     let mut aid = use_signal(|| agent_id.clone());
-    // Manual override height (set when user drags the resize grip).
-    // None = auto-grow based on content. Cleared when the input is sent.
+    // None = auto-grow based on content; set by resize drag, cleared on send.
     let mut manual_height = use_signal(|| None::<f64>);
     let mut resizing = use_signal(|| false);
     let mut resize_start = use_signal(|| (0.0_f64, 0.0_f64)); // (mouse_y, height)
-                                                              // Question-takeover state. `force_open` lets the pending-question banner
-                                                              // re-expand the takeover even over a typed draft (the draft is preserved
-                                                              // and restored on defer); `sending_answer` is shared by the takeover's
-                                                              // answer controls, dismiss, and answer-later to block double-submit.
+                                                              // Re-expands takeover over a typed draft (banner trigger); restored on defer.
     let mut force_open = use_signal(|| false);
+    // Blocks double-submit across the takeover's answer/dismiss/defer controls.
     let mut sending_answer = use_signal(|| false);
     if *aid.read() != agent_id {
         aid.set(agent_id.clone());
@@ -95,7 +81,6 @@ pub fn MessageInput(agent_id: String) -> Element {
         naming.set(false);
     }
 
-    // --- Event listeners (paste + drag-drop) ---
     let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
 
     {
@@ -166,7 +151,6 @@ pub fn MessageInput(agent_id: String) -> Element {
         });
     }
 
-    // --- Window listeners for manual resize drag ---
     let resize_handles: Rc<RefCell<Vec<ListenerHandle>>> =
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
     {
@@ -183,8 +167,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 }
                 let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
                 let (start_y, start_h) = resize_start();
-                // Top-right handle: dragging up (current_y < start_y) grows the
-                // textarea. delta_y is positive when the mouse moves up.
+                // Top-right handle: dragging up grows the textarea (delta_y > 0).
                 let delta_y = start_y - mouse_evt.client_y() as f64;
                 let new_h = (start_h + delta_y).clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
                 manual_height.set(Some(new_h));
@@ -204,12 +187,10 @@ pub fn MessageInput(agent_id: String) -> Element {
         });
     }
 
-    // --- Auto-grow textarea based on content ---
-    // Runs whenever input_text changes OR the agent switches. When a manual
-    // override is set, skip — the user's drag is authoritative until send.
+    // Auto-grow skipped once manual resize is set; user's drag wins until send.
     let textarea_id_for_effect = format!("textarea-{}", aid.read());
     use_effect(move || {
-        // Subscribe to input_text + aid so this reruns on edits / agent switch.
+        // Reads establish reactivity: rerun on edits / agent switch.
         let _ = input_text.read();
         let _ = aid.read();
         if manual_height.read().is_some() {
@@ -224,8 +205,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
             {
                 let style = ta.style();
-                // Reset to auto first so scrollHeight reflects the content
-                // height, not the previous (larger) height.
+                // Reset to auto so scrollHeight reflects new content, not old height.
                 let _ = style.set_property("height", "auto");
                 let scroll_h = ta.scroll_height() as f64;
                 let clamped = scroll_h.clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
@@ -238,7 +218,6 @@ pub fn MessageInput(agent_id: String) -> Element {
         cb.forget();
     });
 
-    // --- File picker ---
     let open_file_picker = move |_| {
         if let Some(input) = get_file_input(&aid.read()) {
             input.click();
@@ -254,7 +233,6 @@ pub fn MessageInput(agent_id: String) -> Element {
         }
     };
 
-    // --- Send logic ---
     let files_ref = pending_files.read();
     let can_send = !files_ref
         .iter()
@@ -272,11 +250,8 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut ask_user = use_context::<Signal<AskUserState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
 
-    // Focus the composer after a draft is named: the header editor sets
-    // `focus_composer` to the new id once the agent is persisted. Subscribe (not
-    // peek) so this fires on whichever render the flag lands on — after the
-    // greyed → live composer swap commits — then clear it. rAF defers the focus
-    // until the freshly-mounted textarea is painted.
+    // Must subscribe (not peek) focus_composer to catch whichever render sets
+    // it, then clear it; rAF defers focus until the new textarea mounts.
     {
         let mut ui = ui;
         use_effect(move || {
@@ -325,8 +300,7 @@ pub fn MessageInput(agent_id: String) -> Element {
 
         let id = aid.read().clone();
 
-        // Optimistic bubble — renders immediately as a sent message. The id
-        // ties it to this exact send so a failure flips the right bubble.
+        // Optimistic bubble; id ties it to this send so a failure flips the right one.
         let send_id = pending_sends.write().push(id.clone(), payload.clone());
 
         let priority = is_priority();
@@ -337,8 +311,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 api::send_message(&id, &payload, &attachments).await
             };
             if let Err(e) = result {
-                // Keep the bubble, flip it to an inline error so the failure is
-                // visible in place rather than vanishing on a transient toast.
+                // Keep the bubble, flip it to an inline error instead of a transient toast.
                 pending_sends.write().mark_failed(send_id);
                 crate::helpers::errors::report_api_error(&mut toasts, "Send message", e);
             }
@@ -350,14 +323,8 @@ pub fn MessageInput(agent_id: String) -> Element {
         manual_height.set(None);
     };
 
-    // A freshly-placed `local-` draft can reach the Chat tab but isn't a server
-    // agent yet — instead of a chat box it shows an inline name step: a
-    // click-to-name button that opens a text entry. The entry writes the shared
-    // graph title on each keystroke, so the card header's name mirrors it live
-    // (and vice-versa — both read/write the same title). Committing (Enter/blur)
-    // persists the draft, which re-keys it to a UUID and re-enables the normal
-    // composer. All hooks above still run, so the component stays valid across
-    // the draft → persisted remount.
+    // Unnamed local- draft: name step replaces the chat box; live edits write
+    // graph.title (mirrored by the header); commit persists + re-keys to a UUID.
     if !composer_enabled(&agent_id) {
         let draft_title = graph
             .read()
@@ -417,13 +384,8 @@ pub fn MessageInput(agent_id: String) -> Element {
         };
     }
 
-    // --- Question takeover ---
-    // When the open agent has a pending question for this user, the composer
-    // morphs into the answer UI (options + masked-or-plain field + Send) so the
-    // answer happens in-context and a credential is never typed into normal
-    // chat. Auto-takeover only over an empty composer; a typed draft yields to a
-    // compact banner instead (the draft survives in `input_text`). One question
-    // at a time, oldest first; "answer later" defers stickily via `deferred`.
+    // Pending question replaces the composer (credentials never typed in chat);
+    // auto-takeover only over an empty box — oldest first, one at a time.
     let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     let (pending_for_agent, active_idx) = {
         let st = ask_user.read();
@@ -438,10 +400,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         let idx = active_question_index(&pending, &st.deferred);
         (pending, idx)
     };
-    // Drop a stale force-open once the agent has nothing answerable left (all
-    // resolved or deferred), so the next question still honors the
-    // empty-composer gate instead of barging over a fresh draft. Guarded to
-    // write only when actually set, so it converges (no render loop).
+    // Clear force_open once nothing's answerable so the next question re-gates.
     if force_open() && active_idx.is_none() {
         force_open.set(false);
     }
@@ -469,8 +428,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 div {
                     class: "flex items-center gap-2 mb-2",
                     span { class: "text-amber text-xs", "?" }
-                    // Click the title to minimize — same as ANSWER LATER (defer
-                    // the question to the pending banner, keep it answerable).
+                    // Title click minimizes, like ANSWER LATER: defers, stays answerable.
                     span {
                         class: "font-mono text-[10px] text-amber font-bold cursor-pointer hover:text-gold transition-colors",
                         style: "letter-spacing: 0.16em;",
@@ -551,8 +509,7 @@ pub fn MessageInput(agent_id: String) -> Element {
             }
         };
     }
-    // Not taking over but questions remain (deferred, or yielding to a draft):
-    // a compact banner above the composer re-opens the takeover on click.
+    // Deferred or yielded questions surface as a banner that reopens takeover.
     let pending_count = pending_for_agent.len();
     let banner_cbs: Vec<String> = pending_for_agent
         .iter()
@@ -572,8 +529,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                     style: "border-radius: 2px; background-color: rgba(232,154,60,0.06);",
                     title: "Answer the agent's pending question",
                     onclick: move |_| {
-                        // Un-defer this agent's questions + force the takeover
-                        // open even over a draft (preserved, restored on defer).
+                        // Un-defer questions; force takeover open over any draft.
                         let mut st = ask_user.write();
                         for cb in banner_cbs.iter() {
                             st.deferred.remove(cb);
@@ -652,16 +608,8 @@ pub fn MessageInput(agent_id: String) -> Element {
                         }
                     },
                     onkeydown: move |evt| {
-                        // Esc behavior depends on agent status:
-                        //   Executing → Stop the agent (keyboard shortcut for
-                        //               the header Stop button). Panel stays
-                        //               open so the user can keep the agent in
-                        //               view.
-                        //   Otherwise → close the agent panel (and N sidebar)
-                        //               via the same chain as the window-level
-                        //               Esc handler (main.rs:221–236). The
-                        //               window handler skips when a textarea is
-                        //               focused, so we have to do it here.
+                        // Esc: stop if executing, else close panel — duplicates the window
+                        // handler, which skips when the textarea has focus.
                         if evt.key() == Key::Escape {
                             let executing = graph
                                 .read()
@@ -742,8 +690,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                     button {
                         class: "font-mono text-[10px] font-bold px-2 py-1 border transition-colors",
                         style: "letter-spacing: 0.18em; border-radius: 2px;",
-                        // Saturn voice: Priority ON pops amber-tinted; OFF is
-                        // mute ghost. No more loud bg-orange-600.
+                        // Saturn voice: Priority ON pops amber-tinted; OFF is mute ghost.
                         class: if is_priority() {
                             "text-amber border-amber/60 bg-amber/15 hover:bg-amber/20"
                         } else {
@@ -775,8 +722,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                 button {
                     class: "font-mono text-[11px] font-bold px-4 py-1.5 border transition-colors",
                     style: "letter-spacing: 0.18em; border-radius: 2px;",
-                    // Saturn voice: Send is the primary gold action when
-                    // armed; mute ghost when not.
+                    // Saturn voice: Send is gold when armed, mute ghost when not.
                     class: if can_send {
                         "text-bg bg-gold border-gold hover:bg-amber hover:border-amber"
                     } else {
@@ -799,8 +745,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     }
 }
 
-/// The naming affordance the draft composer renders: the click-to-name button
-/// until the user opens it, then the text entry.
+/// Draft composer naming affordance: click-to-name button, then text entry.
 #[derive(Debug, PartialEq, Eq)]
 enum DraftNamePrompt {
     Button,
@@ -815,21 +760,17 @@ fn draft_name_prompt(naming_active: bool) -> DraftNamePrompt {
     }
 }
 
-/// Write a node's title into the shared graph state. The card header reads the
-/// same title, so an inline composer edit surfaces there live. No-op for an
-/// unknown id.
+/// Writes a node's title into shared graph state (mirrored live by the card
+/// header). No-op for an unknown id.
 fn set_node_title(state: &mut GraphState, id: &str, name: &str) {
     if let Some(node) = state.nodes.get_mut(id) {
         node.title = name.to_string();
     }
 }
 
-/// Persist a draft named inline in the composer. The name is already live in the
-/// shared graph title (written on each keystroke, mirrored to the header), so
-/// this just routes through `save_agent` — create for a `local-` draft, which
-/// re-keys it to a UUID and re-enables the normal composer. A blank title is a
-/// no-op (nothing to persist yet). `naming` gates the button↔entry swap and is
-/// closed here so a blur firing right after Enter doesn't double-fire.
+/// Persists a draft named inline in the composer via `save_agent`, re-keying
+/// it to a UUID. Blank title is a no-op; `naming` is closed here first so a
+/// blur right after Enter doesn't double-fire.
 fn commit_draft_name(
     mut naming: Signal<bool>,
     graph: Signal<GraphState>,
@@ -852,8 +793,7 @@ fn commit_draft_name(
     }
     wasm_bindgen_futures::spawn_local(async move {
         match crate::components::card::config::save_agent(graph, ui, id).await {
-            // Draft just created — focus the now-enabled chat composer so the
-            // user can type immediately after naming it.
+            // Draft just created — focus the now-enabled chat composer.
             Ok(Some(new_id)) => {
                 if let Ok(mut u) = ui.try_write() {
                     u.focus_composer = Some(new_id);
@@ -867,8 +807,7 @@ fn commit_draft_name(
     });
 }
 
-/// rAF-deferred focus of the draft-name entry once it mounts (render precedes
-/// paint, so the element isn't in the DOM until the next frame).
+/// rAF-deferred focus of the draft-name entry once it mounts.
 fn focus_draft_name(input_id: String) {
     let cb = Closure::once(move || {
         if let Some(input) = web_sys::window()
@@ -902,16 +841,12 @@ mod tests {
 
     #[test]
     fn draft_prompt_is_button_until_opened() {
-        // A draft's composer shows the click-to-name button; clicking it (flips
-        // the naming signal) swaps to the text entry.
         assert_eq!(draft_name_prompt(false), DraftNamePrompt::Button);
         assert_eq!(draft_name_prompt(true), DraftNamePrompt::Entry);
     }
 
     #[test]
     fn set_node_title_writes_shared_title() {
-        // Typing in the composer entry writes the same graph title the header
-        // reads — the live mirror.
         let mut graph = GraphState::default();
         graph.nodes.insert(
             "local-1".to_string(),
@@ -966,9 +901,9 @@ mod tests {
 
     #[test]
     fn take_over_only_with_active_and_empty_or_forced() {
-        assert!(should_take_over(true, true, false)); // active + empty box
-        assert!(should_take_over(true, false, true)); // active + forced over a draft
-        assert!(!should_take_over(true, false, false)); // active but draft present, not forced
-        assert!(!should_take_over(false, true, true)); // no active question
+        assert!(should_take_over(true, true, false));
+        assert!(should_take_over(true, false, true));
+        assert!(!should_take_over(true, false, false));
+        assert!(!should_take_over(false, true, true));
     }
 }

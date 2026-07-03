@@ -37,8 +37,7 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
     let mut saving = use_signal(|| false);
     let mut just_saved = use_signal(|| false);
 
-    // Show the resolved alias alongside the tier name (e.g. "Cheap (haiku)")
-    // so the user can see at a glance which model each tier maps to.
+    // Show the resolved alias alongside the tier name, e.g. "Cheap (haiku)".
     let alias = {
         let st = tier_models.read();
         match tier {
@@ -72,9 +71,8 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
                     let mut ok = false;
                     match api::set_default_tier(tier).await {
                         Ok(()) => {
-                            // No optimistic write — refetch is authoritative.
-                            // SSE handler skips its refetch while
-                            // default_tier_pending > 0.
+                            // No optimistic write; refetch is authoritative. SSE
+                            // handler skips its refetch while pending > 0.
                             match api::fetch_default_tier().await {
                                 Ok(fresh) => {
                                     {

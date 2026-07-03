@@ -15,14 +15,12 @@ pub struct PendingQuestion {
     pub callback_id: String,
     pub question: String,
     pub options: Vec<String>,
-    /// Batched ask: 2+ questions answered as one unit. Empty for a
-    /// single-question ask (use `question`/`options`). When non-empty the panel
-    /// renders one grouped form and submits a single combined answer.
+    /// Batched ask: 2+ questions as one unit (empty = single, use
+    /// `question`/`options`). Non-empty renders one grouped form, one combined answer.
     pub sub_questions: Vec<crate::models::SubQuestion>,
     pub target_user: Option<String>,
-    /// Server-side intent hint. `None` for plain `ask_user`. Non-null values
-    /// ending in `_credential` (e.g. `integration_credential`, `mcp_credential`,
-    /// `watcher_credential`) request a masked-input + lock affordance.
+    /// Server-side intent hint; `None` for plain `ask_user`. Values ending in
+    /// `_credential` (e.g. `mcp_credential`) request a masked-input + lock affordance.
     pub purpose: Option<String>,
     pub created_at: f64,
 }
@@ -30,49 +28,37 @@ pub struct PendingQuestion {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AskUserState {
     pub pending: Vec<PendingQuestion>,
-    /// Callback ids the user pushed to "answer later" in the in-chat takeover.
-    /// Session-scoped (no server concept): a deferred question stays out of the
-    /// auto-takeover until a new question arrives or the user reopens it via the
-    /// pending banner. Cleared when the question resolves or fails.
+    /// Callback ids deferred via "answer later" (session-scoped, no server
+    /// concept). Excluded from auto-takeover until a new question arrives or
+    /// the user reopens it; cleared when the question resolves or fails.
     pub deferred: HashSet<String>,
-    /// Callback ids with an answer POST currently in flight. The toolbar
-    /// `QuestionsPanel` and the in-chat composer takeover can both mount answer
-    /// controls for the SAME callback, each with its own `sending` flag and its
-    /// own window keydown listener — so a single Enter can fire two submit
-    /// paths. This shared set collapses them to one network send. Cleared when
-    /// the send completes or fails.
+    /// Callback ids with an answer POST in flight. `QuestionsPanel` and the
+    /// in-chat takeover can both mount controls for the same callback with
+    /// separate listeners, so this set collapses double-submits to one send.
     pub submitting: HashSet<String>,
 }
 
 impl AskUserState {
-    /// Claim a callback for submission. Returns `true` if THIS caller won the
-    /// claim (it should POST); `false` if a sibling answer-control instance is
-    /// already submitting this callback (the caller must no-op). Synchronous so
-    /// two listeners firing on one keypress can't both pass before either marks
-    /// the callback in flight.
+    /// Claim a callback for submission: `true` if this caller won (it should
+    /// POST), `false` if a sibling instance already claimed it. Synchronous so
+    /// two listeners on one keypress can't both pass before one marks in-flight.
     pub fn claim_submit(&mut self, callback_id: &str) -> bool {
         self.submitting.insert(callback_id.to_string())
     }
 
-    /// Release a callback's submit claim once its send completes or fails, so a
-    /// retry after an error can submit again.
+    /// Release a submit claim after the send completes or fails, so a retry can resubmit.
     pub fn release_submit(&mut self, callback_id: &str) {
         self.submitting.remove(callback_id);
     }
 }
 
-/// One optimistic send — a message the user has sent but whose finalized
-/// `agent_history` entry hasn't arrived yet. Rendered immediately as a normal
-/// "sent" bubble (no "Sending…" wait — the bubble is already on screen the
-/// instant the user hits send; the only thing that used to lag was the label,
-/// which is gone). Reconciled away when the real history entry lands, or
-/// flipped to `failed` (inline error) if the POST errors so the user is never
-/// silently dropped.
+/// An optimistic send: rendered as a "sent" bubble immediately, before the
+/// finalized `agent_history` entry arrives. Reconciled away once that entry
+/// lands, or flipped to `failed` (inline error) if the POST fails.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingSend {
-    /// Process-unique id assigned by [`PendingSendsState::push`]. Ties a send
-    /// to its bubble so `mark_failed`/`dismiss` hit the exact one even when two
-    /// sends carry identical text and their POSTs resolve out of order.
+    /// Process-unique id from [`PendingSendsState::push`], so `mark_failed`/
+    /// `dismiss` target the exact send even when identical-text POSTs race.
     pub id: u64,
     pub agent_id: String,
     pub payload: String,
@@ -83,14 +69,12 @@ pub struct PendingSend {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PendingSendsState {
     pub messages: Vec<PendingSend>,
-    /// Monotonic id source. Never reused within a session (vec position is not
-    /// stable as bubbles reconcile away, so it can't identify a send).
+    /// Monotonic, never reused — vec position isn't stable as bubbles reconcile.
     next_id: u64,
 }
 
 impl PendingSendsState {
-    /// Record an optimistic send. Renders as a sent bubble straight away.
-    /// Returns the send's id so the caller can target it on POST failure.
+    /// Record a send; returns its id so a later POST failure can target this exact bubble.
     pub fn push(&mut self, agent_id: String, payload: String) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -103,11 +87,9 @@ impl PendingSendsState {
         id
     }
 
-    /// POST failed: flip this exact send's bubble to an inline error instead of
-    /// removing it (so the failure stays visible inline, not just a transient
-    /// toast). Targets by id — not payload — so concurrent identical sends that
-    /// resolve out of order can't mark the wrong bubble. Returns whether the
-    /// bubble was found and flipped.
+    /// POST failed: flip this bubble to an inline error (kept visible, not a
+    /// toast). Targets by id, not payload, so out-of-order concurrent
+    /// identical sends can't mark the wrong bubble.
     pub fn mark_failed(&mut self, id: u64) -> bool {
         match self.messages.iter_mut().find(|s| s.id == id && !s.failed) {
             Some(s) => {
@@ -118,18 +100,15 @@ impl PendingSendsState {
         }
     }
 
-    /// Drop a (typically failed) bubble by id — the user dismissing an inline
-    /// send error. Returns whether one was removed.
+    /// Drop a (typically failed) bubble by id, e.g. dismissing an inline send error.
     pub fn dismiss(&mut self, id: u64) -> bool {
         let before = self.messages.len();
         self.messages.retain(|s| s.id != id);
         self.messages.len() != before
     }
 
-    /// Reconcile arrived user-history entries: drop up to `count` of the oldest
-    /// non-failed optimistic bubbles for this agent (the finalized rows now
-    /// render in their place). Failed bubbles are left alone — they never get a
-    /// history entry. Returns how many were removed.
+    /// Drop up to `count` oldest non-failed bubbles for this agent as their
+    /// finalized rows arrive; failed bubbles are left alone (no history entry).
     pub fn reconcile(&mut self, agent_id: &str, count: usize) -> usize {
         let mut removed = 0;
         while removed < count {
@@ -158,15 +137,14 @@ impl PendingSendsState {
     }
 }
 
-/// A file reference observed in some agent's history. Used by the global
-/// Files panel to aggregate attachments across agents without re-scanning
-/// history every render.
+/// A file reference from some agent's history, cached for the global Files
+/// panel so it doesn't re-scan history every render.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileRef {
     pub filename: String,
     pub mime_type: String,
     pub agent_id: String,
-    /// History entry timestamp (seconds since epoch, matches `HistoryEntry.created_at`).
+    /// Timestamp (seconds since epoch), matches `HistoryEntry.created_at`.
     pub created_at: f64,
 }
 
@@ -176,12 +154,8 @@ pub struct FilesState {
 }
 
 impl FilesState {
-    /// Insert a file reference if it's not already present. Dedup key is
-    /// (filename, agent_id) — filenames are content-addressed SHA prefixes
-    /// (`docs/api/http.md`), so the same `(filename, agent_id)` is always the
-    /// same physical file. If an existing entry has a later `created_at`
-    /// (e.g. the user upload was scanned after a `read_upload` tool response),
-    /// keep the smallest one so the panel reflects the original share time.
+    /// Dedups by (filename, agent_id) — content-addressed, so that pair
+    /// always names one file. Keeps the earliest `created_at`.
     pub fn insert_unique(&mut self, file: FileRef) {
         if let Some(existing) = self
             .files
@@ -235,15 +209,14 @@ impl ToastState {
 }
 
 /// Per-agent cache of integration summaries plus a detail cache populated
-/// lazily when the user opens an Edit modal. SSE-driven invalidation works
-/// like `HistoryStreamState.invalidations`: bumping a counter triggers a
-/// refetch in the consuming component.
+/// lazily on Edit-modal open. SSE invalidation bumps a counter (like
+/// `HistoryStreamState.invalidations`) to trigger a refetch in the consumer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IntegrationsState {
     pub summaries: HashMap<String, Vec<crate::models::IntegrationSummary>>,
     pub details: HashMap<String, crate::models::Integration>,
-    /// Bumped on `integration.created/.updated/.deleted` events for the agent.
-    /// IntegrationsView watches this and re-fetches the summary list.
+    /// Bumped on integration created/updated/deleted events; IntegrationsView
+    /// watches this to re-fetch the summary list.
     pub invalidations: HashMap<String, u64>,
 }
 
@@ -273,19 +246,16 @@ impl IntegrationsState {
     }
 }
 
-/// Full-screen image viewer state. `Some(url)` shows the lightbox; `None` hides
-/// it. Triggered by clicking a chat-bubble image; cleared by backdrop click or
-/// Esc.
+/// Full-screen image viewer state: `Some(url)` shows it, `None` hides it.
+/// Triggered by clicking a chat-bubble image; cleared by backdrop click or Esc.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LightboxState {
     pub url: Option<String>,
 }
 
-/// GitHub App connection state — the connect-panel state machine. Sourced from
-/// Saturn via `GET /auth/github/status` and updated live through
-/// `github.connected` / `github.disconnected` / `github.app_provisioned` SSE
-/// events. Lifecycle: `NotProvisioned` → (set up) → `Provisioned` → (install) →
-/// `Connected`, with `KeyError` as a stuck-but-provisioned branch.
+/// GitHub App connect-panel state, from `GET /auth/github/status` + SSE
+/// (`github.connected/.disconnected/.app_provisioned`). Lifecycle:
+/// NotProvisioned → Provisioned → Connected; KeyError = stuck-but-provisioned.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum GithubAuthState {
     /// Before bootstrap fetch has resolved.
@@ -343,9 +313,8 @@ mod pending_sends_tests {
 
     #[test]
     fn mark_failed_targets_the_exact_send_even_with_identical_text() {
-        // The regression this guards: two identical sends whose POSTs resolve
-        // out of order must flip the bubble whose POST actually failed, not the
-        // oldest same-text one.
+        // Regression: identical-text sends resolving out of order must flip
+        // the actually-failed bubble, not the oldest same-text one.
         let mut s = PendingSendsState::default();
         let first = s.push("a".into(), "dup".into());
         let second = s.push("a".into(), "dup".into());
@@ -375,8 +344,8 @@ mod pending_sends_tests {
 
     #[test]
     fn reconcile_removes_oldest_unfailed_and_skips_failed() {
-        // A failed bubble must survive reconciliation (it never gets a history
-        // entry); only the live optimistic ones are replaced by real rows.
+        // Failed bubbles survive reconciliation (never get a history entry);
+        // only live ones are replaced by real rows.
         let mut s = PendingSendsState::default();
         let failed = s.push("a".into(), "failed".into());
         s.mark_failed(failed);
@@ -399,8 +368,7 @@ mod pending_sends_tests {
         s.mark_failed(af);
         s.push("b".into(), "b-live".into());
 
-        // Asked to remove 5 for agent a, but only 1 non-failed exists there;
-        // agent b is untouched.
+        // Requesting more than available caps at what exists; other agents untouched.
         assert_eq!(s.reconcile("a", 5), 1);
         assert_eq!(s.for_agent("a").len(), 1);
         assert!(s.for_agent("a")[0].failed);
@@ -420,9 +388,7 @@ mod pending_sends_tests {
         let mut s = PendingSendsState::default();
         let one = s.push("a".into(), "one".into());
         let two = s.push("a".into(), "two".into());
-        // `one`'s history row arrives → reconcile drops the oldest live (one).
         assert_eq!(s.reconcile("a", 1), 1);
-        // `two`'s POST now errors → only `two` remains to flip.
         assert!(s.mark_failed(two));
         assert!(!s.mark_failed(one), "reconciled-away send can't be flipped");
         let b = s.for_agent("a");

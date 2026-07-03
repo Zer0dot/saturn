@@ -87,9 +87,8 @@ async fn list_outbound_handles_user_facing_callback() {
 
 #[tokio::test]
 async fn list_outbound_surfaces_batched_sub_questions() {
-    // A batched ask_user stores its questions in `sub_questions` with the scalar
-    // `question` NULL. The asker's outbound view must carry the sub_questions so
-    // it sees its own batch instead of `question: null`.
+    // Batched ask_user: scalar `question` is NULL, questions live in
+    // `sub_questions`; outbound view must surface that, not `question: null`.
     let pool = test_pool().await;
     let a = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
         .await
@@ -153,10 +152,8 @@ async fn list_outbound_excludes_fulfilled() {
 
 #[tokio::test]
 async fn list_outbound_includes_fulfilled_with_unprocessed_response() {
-    // Regression: when sibling responders reply near-simultaneously, callbacks
-    // are fulfilled before the asker processes their inboxes (one msg/turn).
-    // The asker must still see those callbacks — flagged response_queued — so
-    // they don't respawn agents whose answers are already on the way.
+    // Regression: near-simultaneous replies fulfill callbacks before the asker's
+    // inbox catches up; must still surface (response_queued) so callers don't respawn.
     let pool = test_pool().await;
     let asker = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
         .await

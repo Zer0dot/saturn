@@ -1,20 +1,9 @@
-//! Per-character typewriter rendering for the LLM streaming preview.
-//!
-//! `start_typewriter(...)` spawns a `requestAnimationFrame` loop that advances
-//! `visible_len` at `ui.typewriter_rate_cps` chars/sec while the SSE stream is
-//! live, accelerating to `rate * ui.typewriter_drain_multiplier` once
-//! `agent.stream_end` fires (detected as the agent's entry disappearing from
-//! `StreamingState.streams`).
-//!
-//! Cancellation follows the generation-counter pattern from
-//! `helpers/camera_anim.rs`: each call mints a fresh `anim_id`, writes it to
-//! `anim_id_signal`, and the loop bails on each tick if the signal no longer
-//! matches. Callers cancel by writing `None` (e.g. `HistoryView` does this on
-//! agent-change reset and when the finalized history entry drains).
-//!
-//! `visible_len` is a **character count** (not byte index) so it works on
-//! multi-byte UTF-8 cleanly. The render site is responsible for converting it
-//! back to a safe byte boundary via `char_indices`.
+//! Per-character typewriter rAF loop for the LLM streaming preview; runs at
+//! `typewriter_rate_cps`, × `typewriter_drain_multiplier` after stream end.
+//! Cancellation is generation-based (as in `camera_anim.rs`): the loop bails
+//! when `anim_id_signal` no longer matches; callers cancel by writing `None`.
+//! `visible_len` is a CHAR count, not a byte index — the render site must
+//! convert to a byte boundary via `char_indices`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -45,10 +34,8 @@ fn schedule_next(cb: &RafCallback) {
     }
 }
 
-/// Signals the typewriter rAF loop reads and writes. Bundled so callers
-/// don't trip clippy's `too_many_arguments` and so the loop body can pattern-
-/// destructure cleanly. Signals are `Copy`, so passing the struct by value
-/// hands out independent handles per field.
+/// Signals the typewriter rAF loop reads/writes; Signals are `Copy`, so
+/// passing by value hands out independent handles per field.
 pub struct TypewriterSignals {
     pub streaming: Signal<StreamingState>,
     pub ui: Signal<UiState>,
@@ -59,19 +46,9 @@ pub struct TypewriterSignals {
     pub is_at_bottom: Signal<bool>,
 }
 
-/// Spawn the typewriter rAF loop for `agent_id`. Idempotent at the call site:
-/// callers should only invoke when `*signals.anim_id.read() == None`.
-///
-/// The loop reads `stream_target` each tick (the full accumulated SSE text),
-/// advances `visible_len` toward `target.chars().count()`, and bails when:
-/// - `*anim_id.read() != Some(my_id)` (cancelled by caller), or
-/// - `stream_target.read().is_none()` (drain branch cleared the target), or
-/// - the cursor caught up AND `streaming.streams[agent_id]` is gone — the
-///   loop exits but **does not clear** `stream_target`/`visible_len`. The
-///   drain branch in `HistoryView` clears them atomically when the finalized
-///   entry arrives, which keeps the bubble visible (showing the full text)
-///   until the swap. If the loop cleared here, there'd be a one-frame gap
-///   between bubble-vanishing and finalized-entry-appearing.
+/// Spawn the typewriter rAF loop for `agent_id`; call only when `anim_id`
+/// is `None`. Bails on cancel, cleared target, or caught-up+stream-gone,
+/// leaving state for HistoryView's drain branch to clear atomically (no flash).
 pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
     let TypewriterSignals {
         streaming,
@@ -92,14 +69,8 @@ pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
     let cb_inner = cb.clone();
 
     *cb.borrow_mut() = Some(Closure::new(move |_ts: f64| {
-        // Defensive: most of these signals (`stream_target`, `visible_len`,
-        // `anim_id_signal`, `needs_scroll`, `is_at_bottom`) are `use_signal`
-        // handles owned by `HistoryView`. If the panel unmounts (M-toggle,
-        // logout) while an rAF is pending, the storage is dropped but the
-        // browser still calls us. `try_read`/`try_write` returns `Err` on
-        // dropped storage instead of panicking — we treat that as "loop is
-        // orphaned, terminate cleanly." `ui` and `streaming` are context
-        // signals (app-lifetime) but we still use `try_*` for uniformity.
+        // HistoryView-owned signals: unmount drops storage but rAF still fires.
+        // try_read/try_write Err = orphaned loop → terminate cleanly.
         let bail = || {
             let _ = cb_inner.borrow_mut().take();
         };
@@ -143,10 +114,7 @@ pub fn start_typewriter(signals: TypewriterSignals, agent_id: String) {
             }
         };
 
-        // Caught up + stream ended → bail but leave target/visible alone so
-        // the bubble stays visible (with the full text) until the drain branch
-        // swaps in the finalized entry. Clearing here would create a
-        // bubble-vanish flash.
+        // Caught up + stream done: bail; drain branch clears state, no flash.
         if current_visible >= total_chars && !stream_live {
             let _ = anim_id_signal.try_write().map(|mut g| *g = None);
             bail();

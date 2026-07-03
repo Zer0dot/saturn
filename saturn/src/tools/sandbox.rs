@@ -8,21 +8,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::process::Command;
 
-// =============================================================================
-// Safe-env forward lists — used by `apply_safe_env` to clear inherited env on
-// spawned children, then re-inject only the listed vars. Anything not listed
-// (notably `SATURN_CREDENTIALS__KEY`, `SATURN_SESSION__SECRET`, provider API keys)
-// must NOT cross the boundary.
-//
-// Per-integration env (GitHub tokens, watcher metadata, MCP credentials) is
-// always injected by the caller via `.env(...)` *after* this scrub, so the
-// scrub guarantees Saturn process secrets are gone while leaving room for the
-// caller's intentional additions.
-// =============================================================================
-
-/// Allowlist for `oneshot` (bash subshell, watchers, one-shot agent commands).
-/// Smallest viable set: shell + locale + timezone. Tooling-specific env
-/// (PATH-resolved binaries, language runtimes) is reached through PATH alone.
+/// Allowlist for `oneshot` children: shell + locale + timezone only;
+/// PATH-resolved tooling reaches its runtime through PATH alone.
 pub const SAFE_ENV_FORWARD_ONESHOT: &[&str] = &[
     "PATH",     // shell needs this to resolve `git`, `gh`, `npm`, etc.
     "HOME",     // many tools read ~/.gitconfig, ~/.npmrc, etc.
@@ -33,12 +20,9 @@ pub const SAFE_ENV_FORWARD_ONESHOT: &[&str] = &[
     "TZ",       // timezone for tools that format dates
 ];
 
-/// Allowlist for MCP children. Extends the oneshot list with language-runtime
-/// env vars that MCP servers need to resolve their interpreter. Without
-/// `NVM_DIR` for instance, an `npx`-launched MCP server can fail to find the
-/// right Node binary when Saturn was started from an nvm-managed shell.
-/// Per-MCP-integration secrets land in `spec.env` (per-integration overlay
-/// after this scrub).
+/// Allowlist for MCP children: oneshot list + language-runtime vars MCP
+/// servers need to resolve their interpreter (e.g. `NVM_DIR` for npx-Node).
+/// Per-integration secrets land in `spec.env`, applied after this scrub.
 pub const SAFE_ENV_FORWARD_MCP: &[&str] = &[
     "PATH",
     "HOME",
@@ -57,11 +41,9 @@ pub const SAFE_ENV_FORWARD_MCP: &[&str] = &[
     "VIRTUAL_ENV",
 ];
 
-/// Clear inherited env on a child `Command` and re-inject only the vars listed
-/// in `allowlist`. The two production allowlists are
-/// [`SAFE_ENV_FORWARD_ONESHOT`] and [`SAFE_ENV_FORWARD_MCP`]; callers pick the
-/// shape matching their child's runtime needs. Intentional caller env
-/// (credentials, integration-specific config) must be added *after* this call.
+/// Clear inherited env on `cmd`, re-inject only vars in `allowlist`
+/// ([`SAFE_ENV_FORWARD_ONESHOT`]/[`SAFE_ENV_FORWARD_MCP`]). Caller env
+/// (credentials, integration config) must be added after this call.
 pub fn apply_safe_env(cmd: &mut Command, allowlist: &[&str]) {
     cmd.env_clear();
     for var in allowlist {
@@ -91,8 +73,8 @@ pub struct SandboxPolicy {
 }
 
 impl SandboxPolicy {
-    /// Build a SandboxPolicy from config. Canonicalizes all paths.
-    /// If `allowed_paths` is empty, defaults to the current working directory.
+    /// Build a SandboxPolicy from config; canonicalizes paths, defaults to
+    /// cwd if `allowed_paths` is empty.
     pub fn from_config(config: &SandboxConfig) -> Result<Self, SandboxError> {
         if !config.enabled {
             return Ok(Self {
@@ -126,9 +108,8 @@ impl SandboxPolicy {
         })
     }
 
-    /// Validate that a path falls within one of the allowed roots.
-    /// Uses safe canonicalization: for non-existent files, canonicalize the
-    /// parent directory and append the filename.
+    /// Validate `path` falls within an allowed root (non-existent files:
+    /// canonicalize the parent, then append the filename).
     pub fn validate_path(&self, path: &Path) -> Result<(), SandboxError> {
         if !self.enabled {
             return Ok(());
@@ -148,13 +129,12 @@ impl SandboxPolicy {
     }
 }
 
-/// Canonicalize a path, handling non-existent files by canonicalizing the
-/// parent directory and appending the filename.
+/// Canonicalize `path`; for non-existent files, canonicalize the parent and
+/// append the filename.
 pub(crate) fn safe_canonicalize(path: &Path) -> Result<PathBuf, SandboxError> {
     match std::fs::canonicalize(path) {
         Ok(p) => Ok(p),
         Err(_) => {
-            // File doesn't exist yet — canonicalize parent, append filename
             let parent = path.parent().unwrap_or(Path::new("."));
             let filename = path
                 .file_name()
@@ -171,20 +151,13 @@ pub(crate) fn safe_canonicalize(path: &Path) -> Result<PathBuf, SandboxError> {
     }
 }
 
-// =============================================================================
-// Linux: Landlock
-// =============================================================================
-
 #[cfg(target_os = "linux")]
 pub fn apply_landlock(policy: &SandboxPolicy) -> Result<(), SandboxError> {
     use landlock::{
         AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
     };
 
-    // Only restrict write operations. Reads and executes are left unhandled
-    // (unrestricted) so commands can freely run binaries and read system files.
-    // This avoids the fragile deny-default-for-reads approach which breaks on
-    // systems with non-standard library/binary paths.
+    // Restrict writes only — full read/exec deny breaks nonstandard lib layouts.
     let write_access = AccessFs::WriteFile
         | AccessFs::RemoveFile
         | AccessFs::RemoveDir
@@ -202,11 +175,7 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<(), SandboxError> {
         .create()
         .map_err(|e| SandboxError::Setup(format!("Failed to create ruleset: {}", e)))?;
 
-    // Allow writes to: allowed roots + /tmp + common tool directories.
-    // Development tools (cargo, nix, pip, etc.) need write access to their
-    // cache/data directories. Without these, basic `cargo build` or `nix build`
-    // fails. The security goal is preventing writes to system files and other
-    // users' data, not blocking tool caches.
+    // Writable: allowed roots, /tmp, tool caches — blocks system writes only.
     let home = std::env::var("HOME").unwrap_or_default();
     let mut extra_paths = vec![PathBuf::from("/tmp")];
     if !home.is_empty() {
@@ -257,10 +226,6 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<(), SandboxError> {
     Ok(())
 }
 
-// =============================================================================
-// macOS: Seatbelt profile generation
-// =============================================================================
-
 #[cfg(target_os = "macos")]
 pub fn generate_seatbelt_profile(policy: &SandboxPolicy, working_dir: Option<&str>) -> String {
     let mut profile = String::from(
@@ -278,7 +243,6 @@ pub fn generate_seatbelt_profile(policy: &SandboxPolicy, working_dir: Option<&st
 "#,
     );
 
-    // System read-only directories
     let system_read_dirs = [
         "/usr",
         "/bin",
@@ -294,7 +258,6 @@ pub fn generate_seatbelt_profile(policy: &SandboxPolicy, working_dir: Option<&st
         "/var/folders",
     ];
 
-    // Build file-read* rule
     profile.push_str("(allow file-read*");
     for dir in &system_read_dirs {
         profile.push_str(&format!(" (subpath \"{}\")", dir));
@@ -307,7 +270,6 @@ pub fn generate_seatbelt_profile(policy: &SandboxPolicy, working_dir: Option<&st
     }
     profile.push_str(")\n");
 
-    // Build file-write* rule
     profile.push_str("(allow file-write*");
     for root in &policy.allowed_roots {
         profile.push_str(&format!(" (subpath \"{}\")", root.display()));
@@ -329,10 +291,6 @@ pub fn filter_seatbelt_warnings(stderr: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-
-// =============================================================================
-// Tests
-// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -367,7 +325,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let policy = policy_with_root(dir.path());
 
-        // Create a symlink inside the root that points outside
         let link_path = dir.path().join("escape");
         std::os::unix::fs::symlink("/etc/passwd", &link_path).unwrap();
 
@@ -394,7 +351,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let policy = policy_with_root(dir.path());
 
-        // File doesn't exist but parent is valid
         let new_file = dir.path().join("new_file.txt");
         assert!(policy.validate_path(&new_file).is_ok());
     }

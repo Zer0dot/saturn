@@ -1,15 +1,9 @@
-//! End-to-end behavioral coverage of http_poll watcher mode.
-//!
-//! Proves the security property that motivates the mode: Saturn performs the
-//! credentialed request in-process (the bot token reaches the upstream URL but
-//! NEVER a subprocess argv or environ), pipes the response to the
-//! non-credentialed `post_process` shell, fires into the agent inbox, persists
-//! the cursor, and issues the credentialed ack — the token never leaving a
-//! Rust stack frame into a subprocess.
-//!
-//! Own test binary because it sets `SATURN_TEST_ALLOW_LOOPBACK_SSRF` (wiremock
-//! binds to loopback, which the SSRF guard rejects by default). Isolating to a
-//! separate binary keeps that env var from contaminating the rejection tests.
+//! End-to-end coverage of http_poll watcher mode: Saturn performs the
+//! credentialed request in-process (token never reaches subprocess argv/environ),
+//! pipes the response to the non-credentialed `post_process` shell, fires into
+//! the agent inbox, persists the cursor, and issues the credentialed ack. Own
+//! test binary: sets `SATURN_TEST_ALLOW_LOOPBACK_SSRF` (wiremock binds loopback)
+//! without contaminating the SSRF-rejection tests in other binaries.
 
 use saturn::api::integrations::{CredentialRef, HttpPollConfig, WatcherConfig, WatcherRequest};
 use saturn::config::Config;
@@ -30,8 +24,7 @@ async fn http_poll_fetches_in_process_keeps_token_out_of_shell_and_fires() {
     unsafe {
         std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
     }
-    // post_process needs bash + jq; skip on minimal hosts (same convention as
-    // the catalog behavioral test).
+    // post_process needs bash + jq; skip on minimal hosts.
     for bin in ["bash", "jq"] {
         if std::process::Command::new(bin)
             .arg("--version")
@@ -43,8 +36,7 @@ async fn http_poll_fetches_in_process_keeps_token_out_of_shell_and_fires() {
         }
     }
 
-    // Upstream mock. The credential lands in the URL path, so matching on
-    // `/bot.+/...` lets us later assert the token was substituted in-process.
+    // URL-embedded credential; regex matches path for the substitution check.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path_regex(r"^/bot.+/getUpdates$"))
@@ -70,10 +62,8 @@ async fn http_poll_fetches_in_process_keeps_token_out_of_shell_and_fires() {
         .await
         .expect("create_credential");
 
-    // post_process proves the leak fix: it tries to read the credential from
-    // its OWN env under the ref's env-var name (`MY_TOKEN` — exactly what the
-    // legacy shell mode would inject) and reports the result in the fire
-    // payload. http_poll injects NO credential into the shell, so LEAK is empty.
+    // post_process reads its own env for MY_TOKEN (what legacy shell mode would
+    // inject) and reports it; http_poll injects none, so LEAK must be empty.
     let post_process = r#"RESP=$(cat); \
 LEAK=$(printenv MY_TOKEN 2>/dev/null || true); \
 CID=$(printf '%s' "$RESP" | jq -r '.result[0].message.chat.id'); \
@@ -150,8 +140,7 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
         .await
         .unwrap();
 
-    // workspace disabled → post_process runs in the process cwd; no privilege
-    // drop (runs as the current user).
+    // workspace disabled: post_process runs as current user, no privilege drop.
     let mut config = Config::default();
     config.workspace.enabled = false;
     let config = Arc::new(config);
@@ -167,7 +156,6 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
         .await
         .expect("tick");
 
-    // Wait for the fire to land in the agent inbox.
     let mut payload: Option<String> = None;
     for _ in 0..250 {
         let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
@@ -186,8 +174,7 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
         payload
     );
 
-    // LEAK FIX: the credential is not in the post_process env, so LEAK is empty,
-    // and the token never appears anywhere in the fire payload.
+    // Credential absent from post_process env; must never reach the fire payload.
     assert!(
         payload.contains("leak:[]"),
         "post_process must see NO credential in its env (leak fix); got: {}",
@@ -199,8 +186,7 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
         payload
     );
 
-    // In-process credentialing: the upstream received getUpdates with the token
-    // in the URL path, and the credentialed ack POST.
+    // In-process credentialing: upstream saw the token in URL, plus ack POST.
     let reqs = server.received_requests().await.unwrap();
     assert!(
         reqs.iter().any(|r| {

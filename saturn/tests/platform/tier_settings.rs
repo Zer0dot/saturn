@@ -1,15 +1,9 @@
 //! Settable tier defaults — DB-overlaid `[tiers]` settings.
 //!
-//! Behavioral tests for `GET/POST /api/v1/settings/tier-models`,
-//! `DELETE /api/v1/settings/tier-models/{tier}`, and
-//! `GET/POST /api/v1/settings/models/default`.
-//!
-//! Locks the contract:
-//! - Per-key partial updates persist to DB and update in-memory RwLock.
-//! - DELETE reverts to saturn.toml/compile defaults (no DELETE on /default).
-//! - Validation: typo aliases → 400 `unknown_model`; bad default-tier → 400.
-//! - SSE: per-tier delta shape (`model: null` on revert).
-//! - Loader: missing keys + unresolvable aliases fall back to config defaults.
+//! Locks the contract: partial POST updates persist to DB + in-memory
+//! RwLock; DELETE reverts to config defaults (not allowed on /default);
+//! unknown alias/tier → 400; SSE emits per-tier deltas (`model: null` on
+//! revert); loader falls back to config defaults for missing/unresolvable data.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -64,26 +58,17 @@ async fn delete_uri(app: axum::Router, uri: &str, cookie: &str) -> axum::respons
     .unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// GET /settings/tier-models — defaults when nothing stored
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn get_tier_models_returns_compile_defaults_when_unset() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = get_uri(app, SETTINGS_TIER_MODELS, &cookie).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value = crate::common::body_json(resp).await;
-    // Compile-time defaults: cheap=haiku, normal=kimi, powerful=opus
-    // (mirrors saturn.toml so the three tiers route to distinct models).
+    // Compile defaults: cheap=haiku, normal=kimi, powerful=opus (saturn.toml).
     assert_eq!(body["cheap"], "haiku");
     assert_eq!(body["normal"], "kimi");
     assert_eq!(body["powerful"], "opus");
 }
-
-// ---------------------------------------------------------------------------
-// POST /settings/tier-models — sparse partial updates
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn post_tier_models_persists_partial_update() {
@@ -135,8 +120,7 @@ async fn post_tier_models_rejects_empty_body() {
 
 #[tokio::test]
 async fn post_tier_models_accepts_namespaced_genai_model() {
-    // Raw `adapter::model` strings should pass — `is_valid_model_value`
-    // accepts them by construction (genai passthrough).
+    // Raw `adapter::model` strings pass — genai passthrough validation.
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = post_json(
         app.clone(),
@@ -153,10 +137,8 @@ async fn post_tier_models_accepts_namespaced_genai_model() {
 
 #[tokio::test]
 async fn post_tier_models_accepts_pinned_concrete_version() {
-    // Regression: a bare concrete Anthropic version (an old model kept in the
-    // catalog) must validate through the real HTTP path. Before the registry-
-    // driven validator this 400'd as `unknown_model` because bare names lacked
-    // a `::` and weren't a tier-alias keyword.
+    // Bare concrete model version (no `::`, not a tier alias) must still
+    // validate — regression guard for the registry-driven validator.
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = post_json(
         app.clone(),
@@ -171,14 +153,9 @@ async fn post_tier_models_accepts_pinned_concrete_version() {
     assert_eq!(body["powerful"], "claude-opus-4-7");
 }
 
-// ---------------------------------------------------------------------------
-// DELETE /settings/tier-models/{tier} — revert single tier
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn delete_tier_model_reverts_to_default() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    // Override normal → haiku, then DELETE.
     let _ = post_json(
         app.clone(),
         SETTINGS_TIER_MODELS,
@@ -205,7 +182,6 @@ async fn delete_tier_model_reverts_to_default() {
 #[tokio::test]
 async fn delete_tier_model_idempotent_when_not_overridden() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    // DELETE on a tier that was never POSTed should still 204 (idempotent).
     let resp = delete_uri(app, &format!("{}/cheap", SETTINGS_TIER_MODELS), &cookie).await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
@@ -218,10 +194,6 @@ async fn delete_tier_model_unknown_tier_returns_404() {
     let body: serde_json::Value = crate::common::body_json(resp).await;
     assert_eq!(body["code"], "unknown_tier");
 }
-
-// ---------------------------------------------------------------------------
-// GET / POST /settings/models/default — default-tier selector
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn get_default_tier_returns_compile_default_when_unset() {
@@ -265,10 +237,6 @@ async fn post_default_tier_rejects_invalid_value() {
     let body: serde_json::Value = crate::common::body_json(resp).await;
     assert_eq!(body["code"], "invalid_tier");
 }
-
-// ---------------------------------------------------------------------------
-// SSE event emission
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn post_tier_models_emits_per_tier_sse_event() {
@@ -385,10 +353,6 @@ async fn post_default_tier_emits_sse_event() {
     assert!(saw_event, "expected SettingsDefaultTierUpdated event");
 }
 
-// ---------------------------------------------------------------------------
-// Auth gate
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn settings_endpoints_require_session() {
     let (app, _pool) = crate::common::test_app().await;
@@ -423,14 +387,9 @@ async fn settings_endpoints_require_session() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Loader behavior
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn get_tier_settings_falls_back_for_missing_keys() {
-    // DB has only `tier_cheap` set; the loader must populate the other
-    // two slots from saturn.toml/compile defaults.
+    // Only tier_cheap set in DB; loader must fill the rest from compile defaults.
     let pool = crate::common::test_pool().await;
     saturn::db::set_setting(&pool, saturn::db::TIER_KEY_CHEAP, "haiku")
         .await
@@ -446,9 +405,8 @@ async fn get_tier_settings_falls_back_for_missing_keys() {
 
 #[tokio::test]
 async fn get_tier_settings_falls_back_for_unresolvable_alias() {
-    // DB stores an alias that doesn't resolve against the current models
-    // map (operator removed a `[models.*]` entry the alias pointed at).
-    // Loader must WARN + fall back to compile default.
+    // Stored alias unresolvable (its `[models.*]` entry is gone) → loader
+    // WARNs and falls back to compile default.
     let pool = crate::common::test_pool().await;
     saturn::db::set_setting(
         &pool,
@@ -468,8 +426,7 @@ async fn get_tier_settings_falls_back_for_unresolvable_alias() {
 
 #[tokio::test]
 async fn get_tier_settings_falls_back_for_invalid_default_tier() {
-    // DB stores a default_tier that isn't cheap/normal/powerful — loader
-    // must WARN + fall back to dispatcher.default_model compile default.
+    // Invalid default_tier in DB → loader WARNs, falls back to compile default.
     let pool = crate::common::test_pool().await;
     saturn::db::set_setting(&pool, saturn::db::TIER_KEY_DEFAULT, "spicy")
         .await
@@ -483,16 +440,10 @@ async fn get_tier_settings_falls_back_for_invalid_default_tier() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// End-to-end resolution: default-tier selector picks the right slot
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn default_tier_routing_selects_correct_resolved_model() {
-    // POST default_tier=powerful + tier_powerful=haiku → the loader's
-    // ResolvedTiers must have default_model = "claude-haiku-4-5"
-    // (haiku's resolved form). This is the contract the dispatcher relies on
-    // when an agent has `model = None`.
+    // default_tier=powerful + tier_powerful=haiku → default_model must resolve
+    // to haiku's concrete id; dispatcher relies on this when agent.model=None.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let _ = post_json(
         app.clone(),
@@ -522,16 +473,10 @@ async fn default_tier_routing_selects_correct_resolved_model() {
     assert_eq!(tiers.resolve(None).unwrap(), "claude-haiku-4-5");
 }
 
-// ---------------------------------------------------------------------------
-// Compile-default tier aliases must be distinct, valid models
-// ---------------------------------------------------------------------------
-
 #[test]
 fn tier_compile_defaults_resolve_to_three_distinct_models() {
-    // Locks the contract that `default_tier_cheap/normal/powerful` cannot
-    // silently collapse to the same model again. Each default must (a) pass
-    // `is_valid_model_value` and (b) resolve via `resolve_model` to a
-    // distinct genai string — otherwise the tier system is degenerate.
+    // Locks: cheap/normal/powerful compile defaults must each be valid and
+    // resolve to distinct genai models — else the tier system is degenerate.
     let cfg = saturn::config::Config::default();
     let cheap = cfg.tiers.cheap.clone();
     let normal = cfg.tiers.normal.clone();

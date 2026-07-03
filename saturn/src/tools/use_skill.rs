@@ -1,22 +1,9 @@
-//! use_skill tool — invoke a procedural skill.
+//! use_skill tool — the only entry point to invoke a procedural skill.
 //!
-//! Three modes:
-//! - **contextual (default)**: fork the caller into a one-turn agent that
-//!   inherits the caller's history up to now, seed it with the rendered skill
-//!   procedure, and have it return its result to the caller via a spawn
-//!   callback. The fork's intermediate work never touches the caller's
-//!   history — only the final result arrives, as a CallbackResponse. Mirrors
-//!   `ask_agent`'s fork + callback machinery, seeded with the skill body.
-//! - **isolated**: same fork + callback machinery, but the fork inherits NONE
-//!   of the caller's history (`snapshot = None`) — a clean room for
-//!   self-contained skills.
-//! - **inline**: return the rendered procedure as the tool result so the
-//!   caller executes it inline in its own context this turn.
-//!
-//! Skills route exclusively through this tool — they are never first-class
-//! tools, so there's no tool-name collision surface. `use_skill` is on the
-//! ephemeral deny-list: a skill-execution fork can't invoke another skill
-//! (no fork-of-fork), mirroring `ask_agent`'s ephemeral-target rejection.
+//! `mode`: **contextual** (default) forks inheriting the caller's history,
+//! result via callback (like `ask_agent`); **isolated** forks with no
+//! history; **inline** runs the procedure in the caller's own turn.
+//! On the ephemeral deny-list — a skill fork can't invoke another skill.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, MessageSender};
@@ -71,11 +58,8 @@ pub fn tool() -> Tool {
         }))
 }
 
-/// The require-inputs gate, applied only when the skill actually takes
-/// arguments (non-empty `argument_hint` OR `$`-placeholders in the body): empty
-/// inputs (absent/null/`{}`) → reject, surfacing `argument_hint`; any non-empty
-/// inputs are accepted. Argless skills stay invocable with no inputs. Returns
-/// the actionable error when rejected, `None` when the invocation may proceed.
+/// Rejects empty `inputs` when the skill takes args (hint or `$`-placeholders);
+/// argless skills always pass. Returns the error, or `None` to proceed.
 fn require_inputs_conflict(
     skill_name: &str,
     argument_hint: Option<&str>,
@@ -91,9 +75,8 @@ fn require_inputs_conflict(
     None
 }
 
-/// `background: true` only makes sense for fork modes — `inline` runs in the
-/// caller's own turn and has no fork to detach. Returns the rejection message
-/// when the combination is invalid, `None` otherwise.
+/// `background: true` only applies to fork modes — `inline` has no fork to
+/// detach. Returns the rejection message when invalid, `None` otherwise.
 fn background_mode_conflict(mode: &str, background: bool) -> Option<String> {
     if background && mode == "inline" {
         Some(
@@ -106,11 +89,8 @@ fn background_mode_conflict(mode: &str, background: bool) -> Option<String> {
     }
 }
 
-/// Resolve the requested `mode`, defaulting to "contextual" — a fork that
-/// inherits the caller's history (the same mechanism `ask_agent` uses).
-/// "isolated" is a bare fork that inherits none of it; "inline" runs the
-/// procedure in the caller's own turn (no fork). Unknown values are rejected.
-/// Returns the resolved mode or an actionable error string.
+/// Resolves `mode`: default "contextual" (like `ask_agent`), "isolated"
+/// (no history), or "inline" (runs in caller's turn). Rejects unknown values.
 fn resolve_mode(args: &Value) -> Result<&str, String> {
     let mode = args
         .get("mode")
@@ -147,7 +127,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(err);
     }
 
-    // Resolve the skill via the DB index, then read its body from disk.
     let skill = match db::get_skill(ctx.pool, name).await {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -177,8 +156,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Skill '{}' is malformed: {}", name, e)),
     };
 
-    // Require inputs when the skill actually takes arguments and the caller
-    // supplied none. Argless skills stay invocable with no inputs.
     if let Some(err) =
         require_inputs_conflict(name, skill.argument_hint.as_deref(), &parsed.body, &inputs)
     {
@@ -189,9 +166,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let allowed = invoke::allowed_tools(&parsed.frontmatter);
 
     if mode == "inline" {
-        // Inline mode: hand the procedure back as the tool result so the
-        // caller executes it inline THIS turn. (A separate history row would
-        // only be visible next turn.)
+        // Inline hands back the procedure so the caller runs it this turn, not next.
         events::emit(
             ctx.events,
             SystemEvent::SkillInvoked {
@@ -224,8 +199,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("DB error loading caller: {}", e)),
     };
 
-    // Model resolution: skill `effort` → tier → resolved model; else inherit
-    // the caller's model (mirrors ask_agent inheriting the target's model).
+    // Model: skill effort → tier → resolved model; else inherit caller's model.
     let model: Option<String> = match invoke::effort_to_tier(skill.effort.as_deref()) {
         Some(tier) => match ctx.resolved_tiers.resolve(Some(tier)) {
             Ok(m) => Some(m),
@@ -234,13 +208,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None => caller.model.clone(),
     };
 
-    // Snapshot bound decides whether the fork inherits the caller's history:
-    //   isolated   → None (zero inherited rows; the inherited-rows branch in
-    //                get_history_messages is skipped entirely)
-    //   contextual → caller's latest history rowid (fork sees the caller's
-    //                history up to now, then its seeded skill body — same
-    //                mechanism ask_agent uses to inherit a target's context).
-    //                `None` (caller has no history yet) yields zero inherited rows.
+    // Snapshot bound: isolated → None; contextual → caller's latest history
+    // rowid (None if no history yet), inheriting up to that point + skill body.
     let snapshot = if mode == "contextual" {
         match db::get_latest_history_rowid(ctx.pool, ctx.agent_id).await {
             Ok(r) => r,
@@ -250,9 +219,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None
     };
 
-    // Spawn + seed + wire the fork through the shared helper (same path the
-    // user-invocation REST endpoint uses). asker = the calling agent → the
-    // result returns as a CallbackResponse in this agent's inbox.
+    // Spawn + seed + wire via the shared helper (same path the REST endpoint
+    // uses); asker = calling agent, so the result returns as a CallbackResponse.
     let params = SkillForkParams {
         skill_name: name,
         rendered_body: &rendered,
@@ -293,14 +261,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 }));
             }
 
-            // Synchronous (default): park this turn and block until the fork's
-            // spawn callback resolves, then return the result inline. Parking
-            // frees a dispatch slot for the fork (so this caller's executing
-            // slot doesn't starve it) and tells send_message to suppress the
-            // redundant inbox delivery for this specific callback. The
-            // executor's interrupt select! wraps this await, so an operator
-            // stop / priority interrupt cancels the block (the guard drops and
-            // un-parks); the fork then finishes and auto-terminates on its own.
+            // Park until the fork's callback resolves: frees a dispatch slot,
+            // suppresses redundant inbox delivery. Interrupt/stop drops the
+            // guard to cancel waiting; the fork still auto-terminates itself.
             let timeout = Duration::from_secs(ctx.skills.sync_timeout_secs);
             let poll = Duration::from_millis(ctx.skills.sync_poll_interval_ms);
             info!(
@@ -386,8 +349,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
         Err(SkillForkError::Create(m)) => ToolResult::Error(m),
         Err(SkillForkError::Setup { fork_id, msg }) => {
-            // Fork was created but a setup step failed — terminate it so we
-            // don't leave an immortal orphan with partial state.
+            // Setup failed after fork creation — terminate to avoid an orphan.
             if let Err(e) = crate::lifecycle::terminate(
                 ctx.pool,
                 ctx.events,
@@ -431,7 +393,6 @@ mod tests {
         // Absent mode → contextual (the fork inherits the caller's history).
         assert_eq!(resolve_mode(&json!({})).unwrap(), "contextual");
         assert_eq!(resolve_mode(&json!({"name": "x"})).unwrap(), "contextual");
-        // All three modes are selectable.
         assert_eq!(
             resolve_mode(&json!({"mode": "contextual"})).unwrap(),
             "contextual"
@@ -441,7 +402,6 @@ mod tests {
             "isolated"
         );
         assert_eq!(resolve_mode(&json!({"mode": "inline"})).unwrap(), "inline");
-        // Unknown values are rejected.
         assert!(resolve_mode(&json!({"mode": "bogus"})).is_err());
     }
 
@@ -460,31 +420,22 @@ mod tests {
 
     #[test]
     fn require_inputs_gate_rejects_only_args_skill_without_inputs() {
-        // This is the exact gate `exec` runs (lines under the skill-load): it
-        // wires `skill_takes_args && inputs_are_empty` and surfaces
-        // `missing_inputs_error`. Flipping the conjunction, dropping a clause,
-        // or not passing `argument_hint` through would change these outcomes.
-
-        // args-taking skill (hint) + no inputs → rejected, hint surfaced.
+        // Pins exec's gate: skill_takes_args && inputs_are_empty → missing_inputs_error.
         let err = require_inputs_conflict("relnotes", Some("[diff]"), "Process it", &Value::Null)
             .expect("args skill with null inputs must be rejected");
         assert!(err.contains("relnotes"));
         assert!(err.contains("requires inputs"));
         assert!(err.contains("[diff]"), "argument_hint must be surfaced");
-        // Empty object is also "no inputs".
         assert!(
             require_inputs_conflict("relnotes", Some("[diff]"), "Process it", &json!({})).is_some()
         );
-        // Placeholder-only skill (no hint) + no inputs → rejected, no dangling clause.
         let ph = require_inputs_conflict("summarize", None, "Read $ARGUMENTS", &Value::Null)
             .expect("placeholder skill with no inputs must be rejected");
         assert!(!ph.contains("Expected arguments"));
 
-        // Argless skill (no hint, no placeholders) + no inputs → allowed.
         assert!(require_inputs_conflict("cleanup", None, "Just tidy up.", &Value::Null).is_none());
         assert!(require_inputs_conflict("cleanup", Some("  "), "Tidy.", &json!({})).is_none());
 
-        // args-taking skill WITH inputs → allowed.
         assert!(require_inputs_conflict(
             "relnotes",
             Some("[diff]"),

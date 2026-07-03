@@ -8,18 +8,16 @@ pub(super) struct PendingFile {
     pub(super) name: String,
     pub(super) mime_type: String,
     pub(super) size_bytes: u64,
-    /// Browser `File.lastModified` (ms epoch). Part of the dedup key so an
-    /// overwritten file edited to the same size is re-uploaded, not served stale.
+    /// Browser `File.lastModified` (ms epoch); dedup-key part so an in-place
+    /// edit re-uploads instead of serving the stale cached path.
     pub(super) last_modified: f64,
     pub(super) preview_url: Option<String>,
     pub(super) status: UploadStatus,
     pub(super) uploaded_path: Option<String>,
 }
 
-/// Whether an already-pending file is the same one being re-added: name + size +
-/// last-modified must all match. Including `last_modified` distinguishes a file
-/// that was edited in place (same name and size, newer timestamp) so it re-uploads
-/// instead of returning the stale cached `uploaded_path`.
+/// True iff name+size+last_modified all match; a differing last_modified
+/// means an in-place edit, which must re-upload rather than reuse the path.
 pub(super) fn is_duplicate_file(
     existing: &PendingFile,
     name: &str,
@@ -127,8 +125,7 @@ mod tests {
 
     #[test]
     fn dedupes_only_when_last_modified_also_matches() {
-        // name + size identical: old name+size-only logic would dedupe regardless of
-        // timestamp. Assert the match flips solely on last_modified to lock it into the key.
+        // Same name+size; assert the match flips solely on last_modified.
         let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
         assert!(is_duplicate_file(
             &existing,
@@ -146,7 +143,7 @@ mod tests {
 
     #[test]
     fn reuploads_when_last_modified_differs() {
-        // Overwritten file: same name and size, newer timestamp -> not a duplicate.
+        // Overwritten file: same name/size, newer timestamp -> not a duplicate.
         let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
         assert!(!is_duplicate_file(
             &existing,

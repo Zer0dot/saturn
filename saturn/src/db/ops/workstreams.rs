@@ -28,10 +28,6 @@ pub async fn get_workstream_agents(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-// =============================================================================
-// Workstream Dissolution Operations
-// =============================================================================
-
 /// Find workstreams where ALL member agents are idle (no executing agents).
 pub async fn list_idle_workstreams(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(

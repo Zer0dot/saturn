@@ -1,15 +1,9 @@
 //! Print the default per-agent system prompt to stdout for inspection.
 //!
-//! Usage:
-//!   cargo run --example print_prompt                          # workspace mode, default uploads dir
-//!   cargo run --example print_prompt -- legacy                # legacy mode
-//!   cargo run --example print_prompt -- workspace /data/uploads
-//!
-//! Renders the prompt a fresh unspecialized agent would see — no role, no
-//! workstream, no GitHub connection — so you can read exactly what the
-//! LLM gets on every turn. The second arg overrides the uploads directory
-//! templated into the FILES block; defaults to `/app/uploads` for parity
-//! with the standalone Docker image.
+//! Usage: `cargo run --example print_prompt [workspace|legacy] [uploads_dir]`
+//! (workspace mode and `/app/uploads` are the defaults). Shows the prompt a
+//! fresh unspecialized agent sees — no role, workstream, or GitHub
+//! connection — for inspecting exactly what the LLM gets each turn.
 
 fn main() {
     let mode_arg = std::env::args().nth(1);

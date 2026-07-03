@@ -10,11 +10,9 @@ use crate::db::OutboundPendingCallback;
 /// Inbound obligation details, as returned by `db::get_pending_callback_details`.
 pub type InboundObligation = (String, String, String); // (callback_id, requester, original_message)
 
-/// Build the SYSTEM REMINDER payload for an agent being pinged about unfulfilled
-/// callbacks. The payload is structured differently depending on whether the
-/// agent also has outbound callbacks in flight: if they do, the ping explicitly
-/// teaches the "send a plain status update" move so they don't default to
-/// redoing delegated work.
+/// Build the SYSTEM REMINDER payload for an agent pinged about unfulfilled
+/// callbacks. If the agent also has outbound callbacks in flight, the ping
+/// teaches the "send a plain status update" move instead of redoing delegated work.
 pub fn build_ping_payload(
     inbound: &[InboundObligation],
     outbound: &[OutboundPendingCallback],
@@ -113,7 +111,7 @@ mod tests {
         assert!(p.contains("Requested by: parent"));
         assert!(p.contains("Respond to each one using send_message"));
         assert!(!p.contains("Outbound"));
-        // No "MUST" — dropped on purpose.
+        // Wording intentionally avoids "MUST".
         assert!(!p.contains("MUST"));
     }
 

@@ -1,6 +1,5 @@
 //! DB reconciliation. The filesystem is the source of truth; this module
-//! syncs the `skills` table to match what's on disk at startup, and provides
-//! helpers the REST API uses when writing/deleting skills.
+//! syncs the `skills` table to disk at startup and backs REST read/writes.
 
 use super::models::{Frontmatter, SaturnSidecar};
 use super::parser;
@@ -51,18 +50,12 @@ pub fn skill_row_from_parts(
     }
 }
 
-/// Walk `{root}/*/SKILL.md` and upsert each into the `skills` table. Skills
-/// in the DB but missing on disk are removed from the index. Called at
-/// startup so operator edits-outside-the-API are reconciled.
-///
-/// Errors during reconciliation are logged but non-fatal — startup must not
-/// abort because of one bad skill file. The bad row is left out of the
-/// index; the file stays on disk for the operator to fix.
+/// Walk `{root}/*/SKILL.md`, upsert into `skills`, drop orphan DB rows.
+/// Per-skill errors are logged but non-fatal so one bad file can't block startup.
 pub async fn reindex_skills(pool: &SqlitePool, root: &Path) -> Result<(), sqlx::Error> {
     storage::ensure_root(root)
         .map_err(|e| sqlx::Error::Protocol(format!("ensure_root failed: {}", e)))?;
 
-    // Collect filesystem skills.
     let mut fs_skills: Vec<String> = Vec::new();
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
@@ -90,7 +83,6 @@ pub async fn reindex_skills(pool: &SqlitePool, root: &Path) -> Result<(), sqlx::
         fs_skills.push(name);
     }
 
-    // Upsert each filesystem skill.
     let now = chrono::Utc::now().timestamp();
     for name in &fs_skills {
         let md = match storage::read_skill_md(root, name) {
@@ -117,7 +109,6 @@ pub async fn reindex_skills(pool: &SqlitePool, root: &Path) -> Result<(), sqlx::
         }
     }
 
-    // Remove DB rows that no longer have a corresponding directory.
     let db_skills = db::list_skill_names(pool).await?;
     for name in db_skills {
         if !fs_skills.contains(&name) {

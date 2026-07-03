@@ -1,19 +1,8 @@
 //! Domain models for the agent management system.
-//!
-//! Core entities:
-//! - User: Human participant on the canvas
-//! - Agent: An LLM instance with an inbox
-//! - Message: Async communication between agents
-//! - Callback: Tracks request/response obligations
 
 use serde::{Deserialize, Serialize};
 
-// =============================================================================
-// User
-// =============================================================================
-
-/// A human participant on the canvas. Persistent, agent-visible identity.
-/// Authentication is via a signed session cookie that carries the user id.
+/// Human participant on the canvas; auth via signed session cookie with id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
@@ -30,10 +19,6 @@ pub struct UserRow {
     pub timezone: Option<String>,
     pub created_at: i64,
 }
-
-// =============================================================================
-// Agent
-// =============================================================================
 
 /// Lifecycle state of an agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,32 +62,29 @@ pub struct Agent {
     pub role: Option<String>,       // Optional role for discovery (e.g., "researcher")
     pub workstream: Option<String>, // If set, only process messages tagged with this
     pub status: AgentStatus,
-    pub last_activity: i64,               // Unix timestamp, for expiration
-    pub parent_id: Option<String>,        // Who spawned this agent
-    pub idle_timeout_secs: Option<i64>,   // NULL = global default, 0 = immortal
-    pub system_prompt: Option<String>,    // Per-agent system prompt addendum
-    pub model: Option<String>,            // Per-agent model string (NULL = default tier)
-    pub reasoning_effort: Option<String>, // Per-agent effort override (NULL = global default)
+    pub last_activity: i64,             // Unix timestamp, for expiration
+    pub parent_id: Option<String>,      // Who spawned this agent
+    pub idle_timeout_secs: Option<i64>, // NULL = global default, 0 = immortal
+    pub system_prompt: Option<String>,  // Per-agent system prompt addendum
+    pub model: Option<String>,          // Per-agent model string (NULL = default tier)
+    // Per-agent effort override (NULL = global default)
+    pub reasoning_effort: Option<String>,
     pub created_at: i64,
-    pub auto_terminate_after_callback: bool, // True = terminate when spawn_callback_id is fulfilled
-    pub spawn_callback_id: Option<String>,   // Which callback triggers auto-termination
-    pub ephemeral_parent_id: Option<String>, // Set = ephemeral fork; the target whose history was inherited
-    pub ephemeral_history_snapshot_rowid: Option<i64>, // Parent's max agent_history.rowid at fork time; bounds the inherited view
-    pub error_message: Option<String>, // Set when status == Errored; cleared by POST /agents/:id/retry
-    pub is_skill_scout: bool, // True = ephemeral skill-scout fork; grants the narrow create_skill carve-out
+    // True = terminate when spawn_callback_id is fulfilled
+    pub auto_terminate_after_callback: bool,
+    pub spawn_callback_id: Option<String>, // Which callback triggers auto-termination
+    // Set = ephemeral fork; target whose history was inherited
+    pub ephemeral_parent_id: Option<String>,
+    // Parent's max history rowid at fork; bounds inherited view
+    pub ephemeral_history_snapshot_rowid: Option<i64>,
+    // Set when status == Errored; cleared by POST /agents/:id/retry
+    pub error_message: Option<String>,
+    // True = ephemeral skill-scout fork; grants narrow create_skill carve-out
+    pub is_skill_scout: bool,
 }
 
-// =============================================================================
-// GitHub App installation
-// =============================================================================
-
-/// A connected GitHub App installation, shared by all agents on this canvas.
-///
-/// Singleton (at most one row exists, enforced by `id = 1` DB check). No access
-/// token is stored: installation tokens are minted on demand and scoped to the
-/// installed repositories (see `github_app`). Only the installation id and bot
-/// identity are persisted — none of it is secret, so the struct serializes and
-/// debug-prints freely.
+/// Connected GitHub App installation (singleton row, `id = 1`). No token is
+/// stored: installation tokens are minted on demand, scoped to installed repos.
 #[derive(Debug, Clone)]
 pub struct GithubInstallation {
     pub installation_id: i64,
@@ -121,12 +103,9 @@ pub struct GithubInstallation {
     pub created_at: i64,
 }
 
-/// GitHub App *registration* — the App identity + encrypted signing key this
-/// Saturn instance authenticates as (singleton, `id = 1`). Distinct from
-/// `GithubInstallation` (where the App is installed): this is *which App we are*.
-/// Populated by the App-Manifest provisioning flow; absent on config/env-only
-/// deployments. The `enc_*` fields are ChaCha20-Poly1305 ciphertext — decrypted
-/// only at resolve time, never held in plaintext on this struct.
+/// GitHub App registration — which App we authenticate as (singleton, `id =
+/// 1`); distinct from `GithubInstallation` (where the App is installed).
+/// `enc_*` fields are ChaCha20-Poly1305 ciphertext, decrypted only at resolve.
 #[derive(Debug, Clone)]
 pub struct GithubApp {
     /// Numeric GitHub App id (the JWT `iss`).
@@ -137,9 +116,9 @@ pub struct GithubApp {
     pub client_id: Option<String>,
     /// App private key (PEM), encrypted at rest.
     pub enc_private_key: Vec<u8>,
-    /// OAuth client secret, encrypted at rest (captured but unused in 4a).
+    /// OAuth client secret, encrypted at rest (currently unused).
     pub enc_client_secret: Option<Vec<u8>>,
-    /// Webhook signing secret, encrypted at rest (captured but unused in 4a).
+    /// Webhook signing secret, encrypted at rest (currently unused).
     pub enc_webhook_secret: Option<Vec<u8>>,
     /// How the App was provisioned: `"manifest"` | `"config"`.
     pub source: Option<String>,
@@ -150,18 +129,13 @@ pub struct GithubApp {
     pub created_at: i64,
 }
 
-/// One repository in the canvas repo pool — the curated subset of installed
-/// repos agents' tokens are scoped to. `id` is GitHub's stable numeric repo id;
-/// `full_name` is `owner/repo`, cached for display.
+/// One repo in the canvas pool agents' tokens are scoped to. `id` is GitHub's
+/// numeric repo id; `full_name` is `owner/repo`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GithubRepo {
     pub id: i64,
     pub full_name: String,
 }
-
-// =============================================================================
-// Message
-// =============================================================================
 
 /// Type of message determines how it's processed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,12 +145,8 @@ pub enum MessageType {
     CallbackRequest,  // Sender expects a response
     CallbackResponse, // Response to a CallbackRequest
     CallbackFailed,   // System notification: responder terminated
-    /// High-priority message that bypasses workstream filtering and signals
-    /// the recipient's `InterruptMap` to interrupt any currently-executing
-    /// turn. Source-agnostic — emitted by user POSTs to `/agents/{id}/priority`
-    /// AND by schedule fires that interrupt time-sensitive triggers. Future
-    /// emitters (stop-endpoint, fork-from notifications) will use the same
-    /// type rather than proliferate per-source variants.
+    /// Bypasses workstream filtering and interrupts an executing turn via the
+    /// recipient's `InterruptMap`. Source-agnostic (user POST or schedule fire).
     Priority,
     WorkstreamInvite, // Invitation to join a workstream
     System,           // System-generated message (e.g., callback ping from dispatcher)
@@ -212,15 +182,7 @@ impl std::str::FromStr for MessageType {
     }
 }
 
-// =============================================================================
-// MessageSender
-// =============================================================================
-
-/// Who sent a message. Stored as `(sender_kind, sender_id)` in the DB.
-/// Agents and users always have IDs; system messages do not.
-///
-/// JSON: `{"kind": "agent", "id": "uuid"}`, `{"kind": "user", "id": "uuid"}`,
-/// or `{"kind": "system"}` (no `id` field for System).
+/// Who sent a message; stored as `(sender_kind, sender_id)`. System has no id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id")]
 pub enum MessageSender {
@@ -264,10 +226,6 @@ pub struct Message {
     pub attachments: Option<Vec<String>>, // File paths for message attachments
 }
 
-// =============================================================================
-// Callback
-// =============================================================================
-
 /// Tracks the lifecycle of a callback obligation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -299,11 +257,10 @@ impl std::str::FromStr for CallbackStatus {
     }
 }
 
-/// Coarse classification of what a callback IS, derived from existing fields so
-/// API clients don't have to reconstruct it from `asker.kind × purpose ×
-/// to_agent`. `Credential` (a `purpose` is set) and `Signal` (system asker — a
-/// pure obligation) take precedence over `Ask` (carries a question) and the
-/// bare `Spawn` request-callback.
+/// Coarse classification of what a callback IS, derived from existing fields
+/// (`asker.kind × purpose × to_agent`) so API clients don't reconstruct it.
+/// `Credential` (purpose set) and `Signal` (system asker) take precedence
+/// over `Ask` (has a question) and the bare `Spawn` request-callback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackKind {
@@ -333,10 +290,9 @@ impl std::str::FromStr for CallbackRole {
     }
 }
 
-/// Why an agent's responder-side callbacks are being failed. Carried through
-/// `db::fail_pending_obligations` so the cascade inbox-message payload and the
-/// `CallbackFailed.reason` SSE wire string both match the actual lifecycle
-/// event (terminate vs operator stop) instead of always claiming "terminated".
+/// Why an agent's responder-side callbacks are failing. Threaded through
+/// `db::fail_pending_obligations` so the cascade message and SSE
+/// `CallbackFailed.reason` both name the real event, not always "terminated".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObligationFailReason {
     Terminated,
@@ -363,10 +319,9 @@ impl ObligationFailReason {
     }
 }
 
-/// One question within a batched `ask_user`. A single `ask_user` tool call may
-/// carry N of these; they're stored together on ONE callback (the
-/// `sub_questions` column) so the user answers the whole batch at once and the
-/// agent receives ONE combined response pairing each question to its answer.
+/// One question within a batched `ask_user` call. N of these are stored on
+/// ONE callback's `sub_questions` column so the user answers the whole batch
+/// at once and the agent gets ONE combined response pairing question→answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubQuestion {
     pub question: String,
@@ -376,11 +331,10 @@ pub struct SubQuestion {
     pub options: Vec<String>,
 }
 
-/// A callback obligation: someone owes a response. `asker` carries the
-/// originator identity, mirroring `MessageSender` on the messages table:
-/// `Agent(id)` for `spawn_agent + request_callback`, `ask_agent`, `ask_user`;
-/// `User(id)` for `POST /agents/:id/ask`; `System` for ephemeral-schedule
-/// fork spawn callbacks (no inbox to deliver to — fulfillment is signal-only).
+/// A callback obligation: someone owes a response. `asker` mirrors
+/// `MessageSender`: `Agent(id)` for `spawn_agent`+`request_callback`,
+/// `ask_agent`, `ask_user`; `User(id)` for `POST /agents/:id/ask`; `System`
+/// for ephemeral-schedule spawns (no inbox — fulfillment is signal-only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Callback {
     pub id: String,
@@ -390,50 +344,40 @@ pub struct Callback {
     pub created_at: i64,
     pub expected_wait_secs: i64,
     pub last_pinged_at: Option<i64>,
-    pub target_user_id: Option<String>, // If set, only this user can answer (ask_user targeting)
-    pub question: Option<String>,       // Question text from ask_user/ask_agent
-    pub options: Option<Vec<String>>,   // Choices; None if free-form
-    /// Batched `ask_user`: 2+ questions answered as one unit. `Some` only when a
-    /// single `ask_user` call carried multiple questions; in that case the scalar
-    /// `question`/`options` are `None` (a batch can't be represented by them).
-    /// `None` for single-question asks and all agent-to-agent callbacks.
+    // If set, only this user can answer (ask_user targeting)
+    pub target_user_id: Option<String>,
+    pub question: Option<String>, // Question text from ask_user/ask_agent
+    pub options: Option<Vec<String>>, // Choices; None if free-form
+    /// Batched `ask_user` (2+ questions as one unit): `Some` only when a
+    /// call carried multiple questions, in which case scalar `question`/
+    /// `options` are `None`. `None` otherwise (single asks, agent callbacks).
     pub sub_questions: Option<Vec<SubQuestion>>,
-    pub purpose: Option<String>, // CredentialPurpose::as_str() | None for plain ask_user/ask_agent
-    pub purpose_ref: Option<String>, // referenced entity id (integration_id when purpose is a credential kind)
-    /// Fork's response payload when the asker is a user. NULL until the fork
-    /// fulfills the callback. Users don't have an inbox so we can't deliver
-    /// via `messages` — `send_message` stores it here and emits
+    // CredentialPurpose::as_str(); None for plain ask_user/ask_agent
+    pub purpose: Option<String>,
+    // Referenced entity id (integration_id when purpose is a credential kind)
+    pub purpose_ref: Option<String>,
+    /// Fork's response payload when asker is a user (NULL until fulfilled).
+    /// Users have no inbox — `send_message` stores it here and emits
     /// `UserCallbackFulfilled` SSE.
     pub response_payload: Option<String>,
     /// Unix secs when status left `pending` (fulfilled or failed); NULL while pending.
     pub resolved_at: Option<i64>,
     /// Wire reason string when `status == failed`; NULL otherwise.
     pub fail_reason: Option<String>,
-    /// The persistent target agent this callback was asked of — the responder
-    /// fork's `ephemeral_parent_id` (or `to_agent` itself for a non-fork
-    /// responder, NULL for user-facing callbacks). Lets clients filter "asks of
-    /// agent X" without joining through forks. Populated on the by-id, unified
-    /// `/callbacks`, and asked-questions surfaces; NULL on the legacy aliases.
+    /// Persistent target this callback was asked of (fork's
+    /// `ephemeral_parent_id`, or `to_agent` for non-fork responders; NULL for
+    /// user-facing). Lets clients filter by target without joining forks;
+    /// populated only on unified surfaces, NULL on legacy aliases.
     pub target_id: Option<String>,
     /// Derived discriminant (see `CallbackKind`).
     pub kind: CallbackKind,
 }
 
-// =============================================================================
-// CredentialPurpose
-// =============================================================================
-
-/// Closed set of `Callback::purpose` values that carry a credential plaintext
-/// from the user back to Saturn. Every redaction surface
-/// (`api::messages::frame_ask_user_answer` for the agent-facing message,
-/// `api::messages::callback_payload_log_preview` for the INFO log) routes
-/// through `parse` and the variant's methods — adding a new variant here
-/// fails the build until both surfaces handle it via the exhaustive matches
-/// in `as_str` / `agent_history_hint`. Replaces the previous comment-only
-/// "keep these two match arms in sync" contract.
-///
-/// Non-credential callbacks (plain `ask_user`) carry `purpose = None` and
-/// never construct this enum.
+/// Closed set of `Callback::purpose` values carrying a credential plaintext
+/// back to Saturn. Every redaction surface routes through `parse` and the
+/// variant's methods — adding a variant fails the build until `as_str` and
+/// `agent_history_hint` handle it exhaustively. Non-credential callbacks
+/// (`purpose = None`) never construct this enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialPurpose {
     /// HTTP integration: single credential per integration, substituted into
@@ -448,10 +392,9 @@ pub enum CredentialPurpose {
 }
 
 impl CredentialPurpose {
-    /// Wire-format string persisted in `callbacks.purpose` and recognised by
-    /// `handle_callback_response`'s branch checks. **Stable** — changing a
-    /// value is a database-breaking migration. The `wire_format_strings_are_stable`
-    /// test locks each literal explicitly; bump deliberately.
+    /// Wire-format string persisted in `callbacks.purpose`, matched by
+    /// `handle_callback_response`. **Stable** — changing a value is a
+    /// database-breaking migration; `wire_format_strings_are_stable` locks it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Integration => "integration_credential",
@@ -460,10 +403,8 @@ impl CredentialPurpose {
         }
     }
 
-    /// Inverse of `as_str`. Returns `None` for any string that isn't a
-    /// known credential purpose — non-credential callbacks (`None` purpose
-    /// on plain `ask_user`) are filtered by the caller via
-    /// `Option::and_then`.
+    /// Inverse of `as_str`; `None` for unknown strings — callers filter
+    /// non-credential callbacks (`purpose = None`) via `Option::and_then`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "integration_credential" => Some(Self::Integration),
@@ -473,10 +414,8 @@ impl CredentialPurpose {
         }
     }
 
-    /// The redacted answer string shown to the agent in conversation history.
-    /// Distinct per variant because each substitution site (HTTP URL/header,
-    /// MCP env, watcher poll env) differs and the wording helps the agent
-    /// reason about *where* its credential is going to be used.
+    /// Redacted answer shown to the agent in history; wording differs per
+    /// variant so the agent knows where its credential is being used.
     pub fn agent_history_hint(self) -> &'static str {
         match self {
             Self::Integration => "[credential supplied; Saturn will substitute at request time]",
@@ -532,10 +471,8 @@ mod message_type_tests {
         }
     }
 
-    /// `user_priority` was the old wire string for `Priority` (renamed when
-    /// schedule fires moved from `System` to `Priority` — source-agnostic now).
-    /// The rename is a clean break: parsing the old literal must return Err so
-    /// any stray reference fails loudly rather than silently routing through.
+    /// `user_priority` is a retired wire string for `Priority` — parsing it
+    /// must return Err so a stray reference fails loudly, not silently.
     #[test]
     fn legacy_user_priority_literal_no_longer_parses() {
         assert_eq!(MessageType::from_str("user_priority"), Err(()));
@@ -546,10 +483,9 @@ mod message_type_tests {
 mod credential_purpose_tests {
     use super::CredentialPurpose;
 
-    /// Wire-format stability — these strings are persisted in the
-    /// `callbacks.purpose` column. Changing any of them breaks every
-    /// in-flight callback at upgrade time. If you must rename, ship a SQL
-    /// migration that rewrites existing rows in lockstep.
+    /// Wire-format stability: these strings persist in `callbacks.purpose`.
+    /// Changing any breaks every in-flight callback at upgrade time — rename
+    /// only with a SQL migration that rewrites existing rows in lockstep.
     #[test]
     fn wire_format_strings_are_stable() {
         assert_eq!(
@@ -599,10 +535,6 @@ mod credential_purpose_tests {
         }
     }
 }
-
-// =============================================================================
-// SQL Row Structs (for sqlx::FromRow derive)
-// =============================================================================
 
 /// Raw row from agents table. Use row_to_agent() to convert to Agent.
 #[derive(sqlx::FromRow)]
@@ -656,8 +588,9 @@ pub struct CallbackRow {
     pub last_pinged_at: Option<i64>,
     pub target_user_id: Option<String>,
     pub question: Option<String>,
-    pub options: Option<String>,       // JSON array from DB
-    pub sub_questions: Option<String>, // JSON array of {question, options} from DB; NULL unless batched
+    pub options: Option<String>, // JSON array from DB
+    // JSON array of {question, options} from DB; NULL unless batched
+    pub sub_questions: Option<String>,
     pub purpose: Option<String>,
     pub purpose_ref: Option<String>,
     pub response_payload: Option<String>,
@@ -668,10 +601,6 @@ pub struct CallbackRow {
     #[sqlx(default)]
     pub target_id: Option<String>,
 }
-
-// =============================================================================
-// FileRead
-// =============================================================================
 
 /// Tracks a file read for optimistic concurrency in edit_file/write_file.
 /// Agents must read a file before editing it, and the hash must match.
@@ -692,15 +621,10 @@ pub struct FileReadRow {
     pub read_at: i64,
 }
 
-// =============================================================================
-// Effect Node
-// =============================================================================
-
 /// A server-side configuration that grants an agent a tool when connected.
 /// Today: HTTP endpoints; future: schedules, inbound webhooks, MCP servers.
-/// `created_by_kind` + `created_by_id` mirror `MessageSender`'s polymorphic
-/// shape — only `user` and `agent` are valid here (system never creates
-/// integrations).
+/// `created_by_kind`/`created_by_id` mirror `MessageSender`'s polymorphic
+/// shape — only `user` and `agent` are valid here (system never creates one).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Integration {
     pub id: String,
@@ -712,9 +636,10 @@ pub struct Integration {
     pub scope: String,           // "self_only" | "shared" | "pending_review"
     pub created_by_kind: String, // "user" | "agent"
     pub created_by_id: String,
-    pub credential_id: Option<String>, // FK to credentials.id; NULL until a credential is attached
-    pub next_fire_at: Option<i64>,     // schedule kind only: next-fire epoch seconds
-    pub last_fire_at: Option<i64>,     // schedule kind only: most recent fire epoch seconds
+    // FK to credentials.id; NULL until a credential is attached
+    pub credential_id: Option<String>,
+    pub next_fire_at: Option<i64>, // schedule kind only: next-fire epoch seconds
+    pub last_fire_at: Option<i64>, // schedule kind only: most recent fire epoch seconds
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -747,14 +672,9 @@ pub struct AgentIntegration {
     pub created_at: i64,
 }
 
-// =============================================================================
-// Skills
-// =============================================================================
-
-/// DB-indexed metadata for a Claude-Skills-compatible procedural skill.
-/// The body lives on disk under `{config.skills.dir}/<name>/SKILL.md`; this
-/// row carries only the searchable + system-prompt-injectable fields plus
-/// provenance.
+/// DB-indexed metadata for a Claude-Skills-compatible procedural skill. The
+/// body lives on disk under `{config.skills.dir}/<name>/SKILL.md`; this row
+/// carries only the searchable + system-prompt-injectable fields + provenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
     pub name: String,
@@ -816,10 +736,6 @@ impl From<SkillRow> for Skill {
     }
 }
 
-// =============================================================================
-// History
-// =============================================================================
-
 /// Sort order for history entry pagination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -829,16 +745,10 @@ pub enum HistoryOrder {
     Desc,
 }
 
-// =============================================================================
-// Credential
-// =============================================================================
-
-/// Encrypted credential, owned by a user. Used by HTTP integrations,
-/// MCP integrations, and webhook shared-secret validation.
-///
-/// `encrypted_value` is opaque ciphertext: redacted in `Debug`, never
-/// serialized, never returned in API responses. Decryption goes through
-/// `crate::credentials::decrypt`.
+/// Encrypted credential, owned by a user. Used by HTTP integrations, MCP
+/// integrations, and webhook shared-secret validation. `encrypted_value` is
+/// opaque ciphertext: redacted in `Debug`, never serialized or returned in
+/// API responses. Decryption goes through `crate::credentials::decrypt`.
 #[derive(Clone)]
 pub struct Credential {
     pub id: String,
@@ -871,10 +781,6 @@ pub struct CredentialRow {
     pub encrypted_value: Vec<u8>,
     pub created_at: i64,
 }
-
-// =============================================================================
-// Custom providers / models (end-user-defined OpenAI-compatible providers)
-// =============================================================================
 
 /// A registered custom LLM provider (hosted OpenAI-compatible gateway). The
 /// API key is stored encrypted on the row and never read into this struct —

@@ -2,17 +2,9 @@ use sqlx::SqlitePool;
 
 use super::now;
 
-/// Flip `config.credential_status` from `"missing"` to `"set"` on every
-/// `kind = 'http'` integration whose `config.credential_lookup_name` matches
-/// `credential_name`. Returns the affected integration IDs so the caller can
-/// emit `IntegrationUpdated` for each.
-///
-/// Called from `handle_callback_response` after a watcher / MCP credential
-/// lands, to cover the catalog-install case where the credential is stored
-/// against the watcher (or MCP) integration but a companion HTTP integration
-/// references it by name. Without this, the HTTP integration's
-/// `credential_status` stays "missing" forever even though the runtime
-/// successfully resolves the credential by name on every request.
+/// Flips `credential_status` "missing"→"set" on `kind='http'` integrations
+/// matching `credential_lookup_name`; returns affected IDs for `IntegrationUpdated`.
+/// Display-only: runtime resolves by name regardless; credential may live on a companion watcher/MCP integration.
 pub async fn upgrade_http_integrations_for_credential_lookup(
     pool: &SqlitePool,
     credential_name: &str,

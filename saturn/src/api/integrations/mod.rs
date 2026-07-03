@@ -1,14 +1,9 @@
 //! `/agents/{id}/integrations` REST surface.
 //!
-//! HTTP integrations are fully wired. MCP / Schedule / Webhook payload shapes
-//! are defined here so the visualizer can lock its types, but their POST
-//! creation paths return `422 kind_not_yet_implemented` — runtime wiring for
-//! those kinds is handled elsewhere.
-//!
-//! **Access policy:** all endpoints in this module are session-gated, but
-//! currently any logged-in user can list/create/update/delete integrations on
-//! any agent. The per-agent ownership model is parked alongside multiplayer;
-//! revisit when multiplayer resumes.
+//! HTTP integrations are fully wired; MCP/Schedule/Webhook payload shapes are
+//! defined for the visualizer but POST returns `422 kind_not_yet_implemented`.
+//! Access policy: session-gated only — any logged-in user can CRUD any
+//! agent's integrations (no per-agent ownership yet).
 
 mod crud;
 mod helpers;
@@ -23,11 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use test_runner::test_integration;
 
-// =============================================================================
-// Public types — payload shapes per §3 of the integrations contract reply.
-// Kind-specific config is stored as JSON in `integrations.config` and
-// (de)serialized via `IntegrationConfig` here.
-// =============================================================================
+// integrations.config JSON (de)serializes via IntegrationConfig here.
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserRef {
@@ -35,8 +26,8 @@ pub struct UserRef {
     pub display_name: String,
 }
 
-/// What the API returns. `created_by` and `created_by_agent` are mutually
-/// exclusive — derived from the row's `created_by_kind` + `created_by_id`.
+/// What the API returns. `created_by`/`created_by_agent` are mutually
+/// exclusive, derived from `created_by_kind` + `created_by_id`.
 #[derive(Debug, Serialize)]
 pub struct IntegrationEnvelope {
     pub id: String,
@@ -51,7 +42,6 @@ pub struct IntegrationEnvelope {
 }
 
 /// Summary form for the list endpoint — envelope without the full config.
-/// HTTP integrations include `tool_name` so the UI can label entries.
 #[derive(Debug, Serialize)]
 pub struct IntegrationSummary {
     pub id: String,
@@ -62,10 +52,9 @@ pub struct IntegrationSummary {
     pub created_by: Option<UserRef>,
     pub created_by_agent: Option<String>,
     pub created_at: i64,
-    /// Status text. For HTTP, this is `credential_status` (set/missing/n_a).
-    /// For MCP, `status` (connecting/connected/disconnected/error). For
-    /// schedule (enabled/disabled), webhook (active/awaiting_first), and
-    /// watcher (enabled/idle/errors/disabled), kind-specific summary.
+    /// Kind-specific summary: HTTP=`credential_status`, MCP=`status`,
+    /// schedule=enabled/disabled, webhook=active/awaiting_first,
+    /// watcher=enabled/idle/errors/disabled.
     pub status: String,
 }
 
@@ -91,17 +80,9 @@ pub struct HttpIntegrationConfig {
     pub credential_status: CredentialStatus,
     pub tool_name: String,
     pub tool_description: String,
-    /// When set, http_integration resolves the credential by name lookup
-    /// against the `credentials` table (`db::get_encrypted_credential_by_name`)
-    /// instead of via the `credential_id` FK. Used when the HTTP
-    /// integration shares a credential collected by a sibling
-    /// integration (e.g., a watcher and an HTTP integration both reusing
-    /// the same TELEGRAM_BOT_TOKEN). The stored value is the credential's
-    /// `name` column (e.g. `watcher:<id>:TELEGRAM_BOT_TOKEN`).
-    ///
-    /// Mutually exclusive with `credential_id` semantically — if both
-    /// are set, lookup-by-name wins so catalog-installed integrations
-    /// can't accidentally fall back to a stale FK.
+    /// When set, resolves the credential by name instead of the `credential_id`
+    /// FK — used when this integration reuses a credential collected by a
+    /// sibling. If both are set, lookup-by-name wins.
     #[serde(default)]
     pub credential_lookup_name: Option<String>,
 }
@@ -111,19 +92,13 @@ pub struct HttpIntegrationConfig {
 pub enum HttpAuthKind {
     None,
     Bearer,
-    /// `Authorization: Bot <token>`. Discord uses this scheme (instead of
-    /// the more common `Bearer`), as do a handful of other bot-style APIs.
-    /// Plumbed through the same `apply_auth` path as Bearer — only the
-    /// literal prefix differs.
+    /// `Authorization: Bot <token>` (Discord and similar bot-style APIs).
+    /// Same `apply_auth` path as Bearer, only the prefix differs.
     Bot,
     ApiKey,
     Basic,
-    /// Credential is substituted into the URL via the `{{$credential}}`
-    /// placeholder rather than added as a header. Used by APIs that
-    /// authenticate via URL path (Telegram bot API:
-    /// `https://api.telegram.org/bot{{$credential}}/sendMessage`) or
-    /// query string. No `Authorization` header is added; the request
-    /// goes out as-is with the substituted URL.
+    /// Credential substituted into the URL via `{{$credential}}` instead of
+    /// a header (e.g. Telegram's `.../bot{{$credential}}/sendMessage`).
     UrlInline,
 }
 
@@ -136,23 +111,17 @@ pub enum CredentialStatus {
     NotApplicable,
 }
 
-/// Initial credential status for a freshly-created HTTP integration, before
-/// any credential-persistence flow runs. `auth_kind=none` → no credential
-/// needed; anything else → caller must supply one later.
+/// Initial credential status before any credential-persistence flow runs.
 pub fn http_credential_status(auth_kind: HttpAuthKind) -> CredentialStatus {
     match auth_kind {
         HttpAuthKind::None => CredentialStatus::NotApplicable,
-        // UrlInline is a credential-bearing kind even though it doesn't
-        // use a header — same `Missing` until collection completes.
         _ => CredentialStatus::Missing,
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpIntegrationConfig {
-    /// `server_target` covers all three transports: stdio command path,
-    /// http URL, sse URL. `server_url` was the visualizer's first proposal —
-    /// renamed per the contract reply because stdio targets aren't URLs.
+    /// Covers all three transports: stdio command path, http URL, sse URL.
     pub server_target: String,
     pub server_kind: McpServerKind,
     #[serde(default)]
@@ -174,15 +143,13 @@ pub enum McpServerKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum McpStatus {
-    /// In-flight handshake state. Without this, child-process MCP servers
-    /// flicker disconnected→connected on bootstrap.
+    /// In-flight handshake; avoids a disconnected→connected bootstrap flicker.
     Connecting,
     Connected,
     Disconnected,
     Error,
-    /// Awaiting user answers for `env_credentials` ask_user prompts before
-    /// the supervisor can spawn the child. Wire form is `pending_credentials`;
-    /// `replay_existing_integrations` skips rows in this state on startup.
+    /// Awaiting `env_credentials` ask_user answers before the supervisor can
+    /// spawn the child. `replay_existing_integrations` skips these on startup.
     #[serde(rename = "pending_credentials")]
     PendingCredentials,
 }
@@ -201,62 +168,34 @@ pub struct ScheduleConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookConfig {
-    /// Prepended to the inbound payload when the receiver enqueues an inbox
-    /// message. Useful for "User said:" framing on user-paste senders.
+    /// Prepended to the inbound payload for framing (e.g. "User said:").
     #[serde(default)]
     pub context_prefix: Option<String>,
-    /// Path-form URL: `/webhooks/<token>`. The token is the URL-as-capability
-    /// secret — anyone who can read this string can fire the webhook. The
-    /// visualizer composes the absolute URL by prefixing
-    /// `window.location.origin`; the agent receives the absolute URL via the
-    /// `create_inbound_webhook` tool response.
+    /// Path-form URL `/webhooks/<token>` — the token is a URL-as-capability
+    /// secret. Visualizer prefixes `window.location.origin` for the full URL.
     pub url: String,
-    /// Most-recent inbound POST timestamp (epoch seconds); null if never received.
+    /// Most-recent inbound POST timestamp; null if never received.
     #[serde(default)]
     pub last_received_at: Option<i64>,
 }
 
-/// Watcher: agent-defined polling primitive. The scheduler runs
-/// `poll_command` every `interval_seconds` (or continuously when the value
-/// is 0 — long-poll mode for chat-style triggers). Exit 0 + non-empty
-/// stdout fires the agent; empty stdout = no fire = no LLM cost. Solves
-/// the "wake on Telegram message" use case where webhooks (need public
-/// URL) and schedules (every fire = full LLM dispatch) don't fit.
-///
-/// Storage convention: timing fields live on the `integrations` row's
-/// top-level columns where indexes make scans cheap:
-/// - `next_fire_at` (column) → next due time; `list_due_watchers` filters
-///   on this via the partial index. Watchers reuse the schedule column —
-///   the column is generic, the index is shared, and queries stay O(due).
-/// - `last_fire_at` (column) → most recent fire timestamp.
-///
-/// Watcher-only state (`last_polled_at`, `consecutive_errors`,
-/// `last_errors`) lives in this JSON config since it's not shared with
-/// other kinds and isn't queried in hot paths.
-///
-/// Rationale for headline fields:
-/// - `interval_seconds=0` is legal and the killer feature: re-issues the
-///   poll command immediately after exit. Combined with a generous
-///   `timeout_seconds` (Telegram's `getUpdates?timeout=25` etc.), latency
-///   becomes process-spawn + RTT, not interval-bound.
-/// - `consecutive_errors` drives backoff (`max(interval_seconds, 1) *
-///   2^N min 300s`) and auto-disable at 20.
-/// - `last_errors` is a ring buffer of last 5 stderr-truncated entries for
-///   `list_watchers` debugging.
+/// Watcher: agent-defined polling primitive. Runs `poll_command` every
+/// `interval_seconds` (0 = continuous long-poll); non-empty stdout fires the
+/// agent, empty stdout costs no LLM call. Timing lives on the shared
+/// `integrations` row; everything else is this JSON config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherConfig {
-    /// Shell command run via the `oneshot` sandbox. Exit 0 + non-empty
-    /// stdout = fire signal; empty stdout = no fire; non-zero exit =
-    /// error path (see `consecutive_errors`).
+    /// Shell command run via the `oneshot` sandbox. Exit 0 + non-empty stdout
+    /// fires; empty = no-op; non-zero exit = error path (see `consecutive_errors`).
     pub poll_command: String,
-    /// 0 means "reissue immediately after exit" (HTTP long-poll mode).
-    /// Otherwise wall-clock seconds between exits and the next start.
+    /// 0 = reissue immediately after exit (long-poll mode); else seconds
+    /// between exits and the next start.
     pub interval_seconds: u32,
     /// Inbox message template fired on non-empty stdout. Supports
     /// `{stdout}`, `{timestamp}`, `{watcher_name}` substitutions.
     pub on_fire_message: String,
-    /// Per-run hard cap. Default 60s; long-poll watchers typically set
-    /// this to 30s+ to fit Telegram's 25s `getUpdates` timeout.
+    /// Per-run hard cap (default 60s); long-poll watchers typically set
+    /// 30s+ to fit e.g. Telegram's 25s `getUpdates` timeout.
     #[serde(default = "default_watcher_timeout")]
     pub timeout_seconds: u32,
     /// Optional human-readable description for `list_watchers` display.
@@ -264,9 +203,8 @@ pub struct WatcherConfig {
     pub description: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Epoch seconds of the most recent poll completion (whether it
-    /// fired or not). Distinct from `last_fire_at` (which is on the
-    /// integration row's top-level column and only updates on fire).
+    /// Epoch seconds of most recent poll completion (fired or not);
+    /// distinct from row-level `last_fire_at`, which updates only on fire.
     #[serde(default)]
     pub last_polled_at: Option<i64>,
     #[serde(default)]
@@ -274,59 +212,39 @@ pub struct WatcherConfig {
     /// Ring buffer of last 5 stderr-truncated entries (4KB cap each).
     #[serde(default)]
     pub last_errors: Vec<String>,
-    /// Credentials referenced by `poll_command`. Each entry maps an env
-    /// var name (what the shell sees) to a credential lookup key in the
-    /// `credentials` table (e.g., `mcp:<integration_id>:<env_var>` for
-    /// reuse from an MCP integration; `watcher:<integration_id>:<env_var>`
-    /// for credentials this watcher's `create_watcher` call collected
-    /// directly). At poll time `run_watcher_poll` decrypts each and
-    /// injects via `OneshotOpts.extra_env` — the agent never sees
-    /// plaintext.
+    /// Credentials referenced by `poll_command`: maps env var name to a lookup
+    /// key in `credentials` (`mcp:<id>:<var>` or `watcher:<id>:<var>`).
+    /// Decrypted + injected via `OneshotOpts.extra_env` — agent never sees plaintext.
     #[serde(default)]
     pub credential_refs: Vec<CredentialRef>,
-    /// Diagnostic fields written every poll for in-agent debugging.
-    /// `last_errors` only fills on error paths; these capture every poll
-    /// outcome so agents can call `list_watchers` and see "polls succeed
-    /// but never fire" cases (stuck offset, empty result, etc.) without
-    /// shell access to container logs.
+    /// Diagnostic fields written every poll (unlike error-only `last_errors`)
+    /// so `list_watchers` can surface silent-no-fire cases without log access.
     #[serde(default)]
     pub last_poll_outcome: Option<String>,
     #[serde(default)]
     pub last_poll_output: Option<String>,
     #[serde(default)]
     pub last_poll_duration_ms: Option<i64>,
-    /// When present, the watcher runs in **http_poll mode**: Saturn performs
-    /// the credentialed `request` in-process (so the credential never lands in
-    /// any subprocess argv or `/proc/<pid>/environ`) and pipes the response to
-    /// the non-credentialed `post_process` shell. Absent = legacy
-    /// `poll_command` subprocess mode. Grouped into one optional sub-struct so
-    /// adding the mode left every existing `WatcherConfig` literal a single
-    /// `http_poll: None` away from compiling. Boxed so the (rarely-set)
-    /// http_poll config doesn't bloat every `WatcherConfig` /
-    /// `IntegrationConfig::Watcher` value — serde treats `Box<T>` transparently,
-    /// so stored configs round-trip unchanged.
+    /// When set, runs http_poll mode: the credentialed request happens
+    /// in-process (never touches subprocess argv/environ), piped to the
+    /// non-credentialed `post_process` shell. None = legacy subprocess mode.
+    /// Boxed so this rarely-set config doesn't bloat every `WatcherConfig`.
     #[serde(default)]
     pub http_poll: Option<Box<HttpPollConfig>>,
 }
 
-/// One env var the watcher's `poll_command` will see, sourced from the
-/// `credentials` table by name. Stored on `WatcherConfig.credential_refs`.
+/// One env var the watcher's `poll_command` sees, sourced from the
+/// `credentials` table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CredentialRef {
     /// Env var name the spawned `poll_command` sees (e.g., `TG_TOKEN`).
     pub name: String,
-    /// Stable id of the credential row. Resolution prefers this; it makes
-    /// the link survive credential renames and lets delete refcount by id
-    /// rather than by an integration-id-embedding name. `None` on legacy
-    /// rows written before id-linkage — the startup reconcile backfills it,
-    /// and resolution falls back to `source_credential_name` meanwhile.
+    /// Stable credential row id — preferred lookup (survives renames).
+    /// `None` on legacy rows; startup reconcile backfills, name is fallback.
     #[serde(default)]
     pub source_credential_id: Option<String>,
-    /// Fallback lookup key in the `credentials` table, used only when
-    /// `source_credential_id` is absent or no longer resolves:
-    /// - `mcp:<integration_id>:<env_var>` — reused from an MCP integration.
-    /// - `watcher:<integration_id>:<env_var>` — collected by this watcher's
-    ///   own `create_watcher` flow via a `watcher_credential` callback.
+    /// Fallback lookup key when the id is absent or stale:
+    /// `mcp:<integration_id>:<env_var>` or `watcher:<integration_id>:<env_var>`.
     pub source_credential_name: String,
 }
 
@@ -343,40 +261,30 @@ fn default_http_method() -> String {
 }
 
 /// Configuration for an http_poll watcher (see [`WatcherConfig::http_poll`]).
-/// All credentialed I/O happens in-process via reqwest; the only shell that
-/// runs (`post_process`) is fed the response on stdin and receives NO
-/// credential, which is what closes the bot-token-in-`ps`/`environ` leak.
+/// Credentialed I/O happens in-process; the `post_process` shell gets the
+/// response on stdin and NO credential — closes the token-in-`ps`/environ leak.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpPollConfig {
     /// The credentialed request Saturn performs in-process each poll.
     pub request: WatcherRequest,
-    /// Non-credentialed shell, fed the response body on stdin. Must emit a
-    /// single JSON object on stdout:
-    /// `{ "fire": "<agent-facing payload or empty>", "cursor"?: "<next>", "ack"?: [ {..} ] }`.
-    /// `fire` non-empty ⇒ the watcher fires with that payload; `cursor` ⇒
-    /// Saturn persists it as the next `{{cursor}}`; each `ack` item ⇒ Saturn
-    /// issues `ack_request` for it. The shell sees no credential in its env or
-    /// argv — the leak fix.
+    /// Non-credentialed shell fed the response on stdin. Emits one JSON
+    /// object: `{ "fire": "<payload or empty>", "cursor"?: "<next>", "ack"?: [ {..} ] }`
+    /// — non-empty `fire` fires; `cursor` becomes the next `{{cursor}}`;
+    /// each `ack` item triggers `ack_request`.
     pub post_process: String,
-    /// Optional credentialed follow-up Saturn issues once per `ack` item
-    /// emitted by `post_process` (e.g. Telegram `sendChatAction`). Each
-    /// ack item's string fields are templated into the request as `{{key}}`,
-    /// alongside `{{$credential}}`.
+    /// Optional credentialed follow-up issued once per `ack` item. Ack string
+    /// fields template into it as `{{key}}`, alongside `{{$credential}}`.
     #[serde(default)]
     pub ack_request: Option<WatcherRequest>,
-    /// Saturn-owned opaque cursor substituted as `{{cursor}}` in `request`
-    /// (and `ack_request`). Seeded from `post_process`'s emitted `cursor`.
-    /// Non-secret — a pagination token (Telegram's getUpdates offset), never
-    /// a credential.
+    /// Saturn-owned opaque cursor substituted as `{{cursor}}`; seeded from
+    /// `post_process` output. A pagination token, never a credential.
     #[serde(default)]
     pub cursor: Option<String>,
 }
 
-/// One HTTP request Saturn performs in-process for an http_poll watcher.
-/// `{{$credential}}` (the watcher's single credential) and `{{cursor}}`
-/// (non-secret) are substituted just before the request fires; the
-/// substituted URL lives only on the request stack frame — never persisted or
-/// logged (the stored config keeps the template).
+/// One in-process HTTP request for an http_poll watcher. `{{$credential}}`
+/// and `{{cursor}}` are substituted just before firing; the substituted URL
+/// is never persisted or logged — the stored config keeps the template.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatcherRequest {
     pub url: String,
@@ -388,16 +296,9 @@ pub struct WatcherRequest {
     pub body: Option<String>,
 }
 
-// =============================================================================
-// Redacted secret newtype
-// =============================================================================
-
 /// Wraps a plaintext credential for transport. `Debug` prints `[REDACTED]` so
-/// the value cannot leak via tracing / panic / `dbg!`. The payload is never
-/// read server-side today — handlers only presence-check it (credential
-/// persistence rejects with 501 until the set flow is wired) — but the field
-/// must exist so the request shape deserializes the secret instead of
-/// silently dropping it.
+/// it can't leak via tracing/panic/`dbg!`. Handlers only presence-check it
+/// today; the field must exist so deserialization doesn't silently drop it.
 #[derive(Deserialize)]
 pub struct PlaintextSecret(#[allow(dead_code)] String);
 
@@ -407,12 +308,7 @@ impl std::fmt::Debug for PlaintextSecret {
     }
 }
 
-// =============================================================================
-// Request bodies
-// =============================================================================
-
-// MCP/Schedule/Webhook variant fields aren't read by the current handlers
-// (those return 422); they'll be consumed once the runtime wiring lands.
+// MCP/Schedule/Webhook variant fields aren't read yet (handlers return 422).
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -425,8 +321,8 @@ pub enum CreateIntegrationRequest {
         headers: HashMap<String, String>,
         body_schema: serde_json::Value,
         auth_kind: HttpAuthKind,
-        /// Plaintext credential — only on create; immediately encrypted
-        /// server-side. Omit if `auth_kind = none`.
+        /// Plaintext credential, create-only; encrypted server-side
+        /// immediately. Omit if `auth_kind = none`.
         #[serde(default)]
         credential_token: Option<PlaintextSecret>,
         tool_name: String,
@@ -467,17 +363,15 @@ pub enum CreateIntegrationRequest {
 pub struct UpdateIntegrationRequest {
     #[serde(default)]
     pub name: Option<String>,
-    /// Typed partial config update — kind-discriminated, validated against
-    /// the existing integration's kind on apply. Server-derived fields
-    /// (auth_kind, credential_status, credential_token) are NOT mutable here.
+    /// Kind-discriminated partial update validated against the existing kind.
+    /// Server-derived fields (auth_kind, credential_status, credential_token)
+    /// aren't mutable here.
     #[serde(default)]
     pub config_patch: Option<UpdateIntegrationConfig>,
 }
 
-/// Per-kind whitelist of mutable config fields. Field absence (`None`) means
-/// "leave alone"; this replaces the previous JSON-merge-with-null-delete model.
-/// `deny_unknown_fields` ensures smuggled fields hard-fail rather than being
-/// silently accepted.
+/// Per-kind whitelist of mutable config fields; `None` = leave alone.
+/// `deny_unknown_fields` makes smuggled fields hard-fail.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UpdateIntegrationConfig {
@@ -495,9 +389,7 @@ pub enum UpdateIntegrationConfig {
         #[serde(default)]
         tool_description: Option<String>,
     },
-    // MCP/Schedule/Webhook patch shapes are not yet defined. Until they are,
-    // an `update` against a non-http integration with one of these kinds is
-    // accepted by the deserializer and rejected by the kind-mismatch check.
+    // Undefined patch shapes: deserializer accepts, kind-mismatch check rejects.
     Mcp {},
     Schedule {},
     Webhook {},
@@ -518,15 +410,11 @@ pub struct TestResponse {
     pub body_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Coarse failure category. Mirrors the SSE-broadcast `reason` so the
-    /// initiator can correlate its 502 envelope with the broadcast event.
+    /// Coarse failure category; mirrors the SSE-broadcast `reason` so the
+    /// initiator can correlate its 502 with the broadcast event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_category: Option<String>,
 }
-
-// =============================================================================
-// Routes
-// =============================================================================
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -583,11 +471,8 @@ fn derive_status(kind: &str, config: &serde_json::Value) -> String {
             Err(_) => "unknown".into(),
         },
         "watcher" => match serde_json::from_value::<WatcherConfig>(config.clone()) {
-            // Status order matters: `disabled` wins over `errors` (an
-            // auto-disabled watcher already exhausted its retries; surface
-            // the terminal state, not the transient one). `idle` is the
-            // never-polled-yet state — distinguished from `enabled` so
-            // the UI can show "warming up" before the first run lands.
+            // Order matters: `disabled` (terminal) wins over `errors`
+            // (transient); `idle` = never polled yet, distinct from `enabled`.
             Ok(c) => {
                 if !c.enabled {
                     "disabled".into()
@@ -605,10 +490,9 @@ fn derive_status(kind: &str, config: &serde_json::Value) -> String {
     }
 }
 
-/// Parse the stored JSON config into a typed `IntegrationConfig`. On parse
-/// failure, logs a warning (mirroring `db::row_to_integration`) and returns
-/// an `Http` variant with an obviously-broken payload so the UI can still
-/// render the envelope and surface the issue.
+/// Parse the stored JSON config into a typed `IntegrationConfig`. On failure,
+/// warns and returns an obviously-broken `Http` placeholder so the UI can
+/// still render the envelope.
 fn parse_config(id: &str, kind: &str, value: &serde_json::Value) -> IntegrationConfig {
     let parsed: Result<IntegrationConfig, _> =
         match kind {
@@ -705,8 +589,8 @@ mod watcher_config_tests {
             "on_fire_message": "fired",
         });
         let parsed: WatcherConfig = serde_json::from_value(bare).expect("defaults fill in");
-        assert_eq!(parsed.timeout_seconds, 60); // default_watcher_timeout
-        assert!(parsed.enabled); // default_true
+        assert_eq!(parsed.timeout_seconds, 60);
+        assert!(parsed.enabled);
         assert!(parsed.last_errors.is_empty());
         assert_eq!(parsed.consecutive_errors, 0);
     }
@@ -737,9 +621,8 @@ mod watcher_config_tests {
 
     #[test]
     fn derive_status_disabled_wins_over_errors() {
-        // Auto-disable after 20 errors flips `enabled=false`. Status must
-        // surface the terminal state, not the transient one — otherwise
-        // a recently-disabled watcher misleadingly shows "errors" forever.
+        // Auto-disable flips `enabled=false`; the terminal `disabled` state
+        // must win or the watcher misleadingly shows "errors" forever.
         let mut w = base_watcher();
         w.enabled = false;
         w.consecutive_errors = 20;

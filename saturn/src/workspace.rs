@@ -1,21 +1,13 @@
-//! Workspace-directory helpers.
-//!
-//! When Saturn runs as root inside a container (so bash can `runuser` down to an
-//! unprivileged `agent` user), directories created by the Saturn process are
-//! owned by root by default. The bash tool then can't write into them — agents
-//! hit things like "fatal: could not add worktree" or "permission denied"
-//! running npm/git in their own workspace.
-//!
-//! Every call site that creates a directory the agent user needs to own
-//! should go through [`ensure_agent_owned_dir`]. If `bash_user` is `None`
-//! (non-container dev), we skip the chown and leave ownership unchanged.
+//! Workspace-directory helpers. Saturn often runs as root in a container
+//! (bash `runuser`s down to `agent`), so directories it creates default to
+//! root-owned — the bash tool can't write into them, causing "permission
+//! denied"/"could not add worktree" errors. Call [`ensure_agent_owned_dir`]
+//! for any dir the agent user must own; skips the chown when `bash_user` is
+//! `None` (non-container dev).
 
 use std::path::Path;
 
-/// Create `path` (idempotent) and chown it recursively to `bash_user` if set.
-///
-/// Shelling out to `chown -R` matches the pattern used in the Dockerfile and
-/// avoids pulling in a Unix-users crate just for UID lookup.
+/// Creates `path` (idempotent); chown -R to `bash_user` via shell, no UID-lookup crate.
 pub fn ensure_agent_owned_dir(path: &Path, bash_user: Option<&str>) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
 

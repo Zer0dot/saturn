@@ -1,10 +1,8 @@
 //! bash tool — execute shell commands for exploration.
 //!
-//! Sandbox + spawn + timeout lives in `super::oneshot`; this module is
-//! the agent-facing wrapper that adds: arg parsing, working-dir validation
-//! against `ProtectedPaths`, GitHub env injection, lossy-decode +
-//! macOS-warning filter + 50K stdout truncation, and the `ToolResult`
-//! envelope.
+//! Sandbox + spawn + timeout live in `super::oneshot`; this wraps that with
+//! arg parsing, working-dir validation, GitHub env injection, and output
+//! decode/filter/truncation into a `ToolResult`.
 
 use super::oneshot::{run_oneshot, OneshotError, OneshotOpts};
 #[cfg(target_os = "macos")]
@@ -59,7 +57,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .unwrap_or(ctx.config.bash.default_timeout_ms)
         .min(ctx.config.bash.max_timeout_ms);
 
-    // Working dir resolution: explicit arg > per-agent workspace > global config.
+    // Working dir order: explicit arg > per-agent workspace > global config.
     let working_dir = args
         .get("working_dir")
         .and_then(|v| v.as_str())
@@ -92,11 +90,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "bash: executing command"
     );
 
-    // Build extra_env. GitHub auth env is injected when a GitHub App is
-    // connected: `gh` CLI picks up `GH_TOKEN` (a repo-scoped installation
-    // token); `git` uses the credential helper configured by `gh auth
-    // setup-git`. Commit identity is set so `git commit` attributes to the
-    // App's `{slug}[bot]` account, not whatever default the agent user has.
+    // GitHub env when an App is connected: GH_TOKEN for `gh`/git creds; commit
+    // identity set so commits attribute to the App's bot, not the agent user.
     let mut extra_env: Vec<(&str, &str)> = Vec::new();
     if let Some(gh) = ctx.github {
         extra_env.push(("GH_TOKEN", gh.token.as_str()));

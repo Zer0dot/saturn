@@ -1,7 +1,3 @@
-// =============================================================================
-// Helpers
-// =============================================================================
-
 use super::{parse_config, IntegrationEnvelope, UserRef};
 use crate::api::{db_error, error_response, AppState};
 use crate::db;
@@ -34,8 +30,7 @@ async fn resolve_creator(
                 }),
                 None,
             )),
-            // Orphaned reference (user deleted). Surface the raw id so the
-            // visualizer can fall back gracefully without 500ing the request.
+            // User deleted: surface raw id so the caller can degrade instead of 500ing.
             Ok(None) => Ok((
                 Some(UserRef {
                     id: id.to_string(),
@@ -54,9 +49,7 @@ async fn resolve_creator(
     }
 }
 
-/// Synchronous variant for the list path where the creator's display_name was
-/// already resolved via the SQL JOIN in `get_integrations_with_creators_for_agent`.
-/// Avoids the N+1 `get_user` per row that `resolve_creator` otherwise does.
+/// Sync variant: display_name pre-resolved via JOIN, avoids N+1 `get_user` calls.
 #[allow(clippy::result_large_err)]
 pub(super) fn resolve_creator_with_name(
     kind: &str,

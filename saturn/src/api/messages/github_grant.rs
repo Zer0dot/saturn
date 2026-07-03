@@ -1,10 +1,8 @@
 //! Approval wiring for the `request_github_repo` tool.
 //!
-//! When a user answers a `purpose = "github_repo_grant"` callback, this runs
-//! before the agent-facing response is framed. On "Approve" it records the repo
-//! in the asking agent's per-agent extras (validated at request time, so no
-//! second GitHub call here). Any other answer is a no-op — the agent still sees
-//! the verbatim answer (these callbacks are NOT redacted, unlike credentials).
+//! On "Approve" for a `github_repo_grant` callback, records the repo in the
+//! asking agent's extras (already validated at request time). Other answers
+//! are no-ops; unlike credential callbacks, these are NOT redacted for the agent.
 
 use crate::api::AppState;
 use crate::db;
@@ -18,16 +16,14 @@ struct GrantRef {
     full_name: String,
 }
 
-/// Apply (or ignore) a repo-grant approval. `agent_id` is the asking agent.
-/// Returns `Err(Response)` only on an internal failure (DB write); an unparseable
-/// `purpose_ref` or a non-approval answer resolves to `Ok(())`.
+/// Apply (or ignore) a repo-grant approval for `agent_id` (the asker).
+/// `Err` only on DB failure; bad/missing payload or non-approval → `Ok(())`.
 pub(super) async fn handle_github_repo_grant(
     state: &AppState,
     agent_id: &str,
     callback: &db::Callback,
     payload: &str,
 ) -> Result<(), Response> {
-    // Only "Approve" grants; Deny / anything else is a no-op.
     if !payload.trim().eq_ignore_ascii_case("approve") {
         return Ok(());
     }

@@ -32,7 +32,7 @@ fn viz_ws_url() -> String {
 const BASE_DELAY_MS: u32 = 1_000;
 const MAX_BACKOFF_MS: u32 = 30_000;
 
-// ── Protocol types (must match viz-server's protocol.rs) ─────────────
+// Protocol types — must match viz-server's protocol.rs.
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -107,8 +107,6 @@ struct ConnectedUser {
     user_id: String,
 }
 
-// ── Public API ───────────────────────────────────────────────────────
-
 /// All context signals needed by WebSocket handlers.
 #[derive(Clone, Copy)]
 pub struct WsSignals {
@@ -144,8 +142,6 @@ pub fn send_message(ws: &Signal<Option<web_sys::WebSocket>>, msg: &ClientMessage
         }
     }
 }
-
-// ── Internal ─────────────────────────────────────────────────────────
 
 fn do_connect(
     ctx: WsSignals,
@@ -242,27 +238,17 @@ fn handle_message(
             // Remember our own id so the PositionUpdate arm can drop the
             // server's rebroadcast of our own moves.
             presence.write().local_user_id = Some(user_id);
-            // Apply server-persisted positions only on the FIRST Welcome.
-            // The WS flaps periodically; on each reconnect a fresh Welcome
-            // re-arrives, but by then the sim has drifted unpinned nodes —
-            // re-applying would snap them back to their stored drop points
-            // (the reconnect rubber-band). `seeded` gates this to once.
-            // Flip `authoritative` every time so GraphLayer renders and
-            // auto-fit can fire (first-time users with no saved positions
-            // still flip the flag — seeded ring positions become canonical).
+            // Apply positions only on first Welcome (`seeded` gate) — reconnects land
+            // after the sim drifts nodes, re-applying would snap them back. Still flip
+            // `authoritative` every time so GraphLayer renders and auto-fit can fire.
             {
                 let g = graph.read();
                 let dragging = ui.peek().dragging_node.clone();
                 let mut pos_w = positions.write();
                 let seeded = pos_w.seeded;
-                // The WS Welcome and the SSE agent.spawned burst race; a first
-                // Welcome can land before any node exists, so every saved
-                // position is skipped (node_in_graph=false). Only mark `seeded`
-                // once we've actually applied a position — otherwise the gate
-                // would burn on an empty graph and, since reconnect Welcomes no
-                // longer re-apply, the user's saved layout would never restore.
-                // An empty `server_positions` (no saved layout) leaves `seeded`
-                // false harmlessly; there is nothing to rubber-band.
+                // Welcome can race the SSE spawn burst and land before any node exists;
+                // mark `seeded` only once a position applies, or the gate burns empty
+                // and the layout never restores.
                 let mut applied_any = false;
                 for pos in server_positions {
                     let in_graph = g.nodes.contains_key(&pos.node_id);
@@ -414,9 +400,8 @@ fn handle_message(
             y,
             pinned,
         } => {
-            // Drop the server's rebroadcast of our own move. After drag-release
-            // the sim advances the node; a late self-echo round-trip would
-            // overwrite that with the stale release coordinates.
+            // Drop rebroadcast of our own move — a late self-echo would overwrite
+            // the sim's post-drag-release position with stale coords.
             if is_self_echo(presence.peek().local_user_id.as_deref(), &user_id) {
                 return;
             }
@@ -435,9 +420,8 @@ fn handle_message(
             let entry = pos_w.positions.entry(node_id).or_default();
             entry.x = x;
             entry.y = y;
-            // Mirror the sender's local pinned state. During live-drag the
-            // sender pins so observers' sims don't fight; on release the
-            // sender unpins so observers' sims resume normal forces.
+            // Mirror the sender's local pinned state: pinned during live-drag so
+            // observers' sims don't fight, unpinned on release to resume normal forces.
             entry.pinned = pinned;
         }
         ServerMessage::Unknown => {}
@@ -451,12 +435,9 @@ fn should_apply_welcome_position(seeded: bool, node_in_graph: bool, is_dragging:
     !seeded && node_in_graph && !is_dragging
 }
 
-/// Replays the first-Welcome seed loop over `positions` (each entry is
-/// `(node_in_graph, is_dragging)`) and returns `(applied_count, new_seeded)`.
-/// `seeded` only flips once at least one position applied, so a Welcome that
-/// races ahead of the SSE graph build (every node still absent) doesn't burn
-/// the gate and lose the user's saved layout. Mirrors the arm in
-/// `handle_message`'s Welcome branch.
+/// Replays the first-Welcome seed loop over `positions` (each entry
+/// `(node_in_graph, is_dragging)`), returning `(applied_count, new_seeded)`.
+/// Mirrors `handle_message`'s Welcome arm; `seeded` flips only once something applies.
 #[cfg(test)]
 fn welcome_seed_outcome(seeded: bool, positions: &[(bool, bool)]) -> (usize, bool) {
     let applied = positions
@@ -517,16 +498,14 @@ mod tests {
     fn welcome_seeds_only_on_first_connect() {
         // First Welcome: node present, not dragged → apply.
         assert!(should_apply_welcome_position(false, true, false));
-        // Reconnect Welcome (already seeded) → never re-apply, even for a
-        // live node. This is the rubber-band fix.
+        // Once seeded, Welcome never re-applies, even to a live node (anti rubber-band).
         assert!(!should_apply_welcome_position(true, true, false));
     }
 
     #[test]
     fn welcome_race_does_not_burn_seed_gate_on_empty_graph() {
-        // First Welcome wins the race vs the SSE graph build: saved positions
-        // exist but no node is in the graph yet → nothing applies, `seeded`
-        // must stay false so the next (reconnect) Welcome can still restore.
+        // Welcome races ahead of the SSE graph build: positions exist, no node
+        // yet, so nothing applies; `seeded` stays false so the next Welcome can restore.
         let (applied, seeded) = welcome_seed_outcome(false, &[(false, false), (false, false)]);
         assert_eq!(applied, 0);
         assert!(!seeded);
@@ -577,10 +556,8 @@ mod tests {
 
     #[test]
     fn schedule_increments_retry_across_close_cycles() {
-        // Mirrors what schedule_reconnect does to the shared cell: each close
-        // reads the current count for its delay, then bumps it. Successive
-        // reconnects therefore back off further (1s, 2s, 4s …) instead of
-        // pinning at the base delay.
+        // Mirrors schedule_reconnect's shared-cell bump: each close reads the
+        // current count for its delay then increments, so backoff grows instead of pinning.
         let retry = Rc::new(Cell::new(0u32));
         let mut delays = Vec::new();
         for _ in 0..4 {

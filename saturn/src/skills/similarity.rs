@@ -1,16 +1,9 @@
 //! Trigram-Jaccard similarity for skill duplicate detection.
 //!
-//! `create_skill` runs a description similarity check before writing so an
-//! agent doesn't author a near-duplicate of an existing skill. We use character
-//! trigrams (sliding 3-char windows over the normalized string) and Jaccard
-//! overlap of the two trigram sets. Cheap and order-insensitive — at current
-//! skill counts (<1000) the all-pairs comparison fits in memory trivially and
-//! runs in microseconds.
-//!
-//! Normalization: lowercase + whitespace-collapse so "File a Bug" and
-//! "file  a   bug" compare identically. Strings shorter than the trigram width
-//! degrade to a single whole-string gram so very short descriptions still
-//! compare meaningfully (and identical short strings score 1.0).
+//! `create_skill` checks description similarity before writing so agents
+//! don't author near-duplicates. Uses character trigrams + Jaccard overlap
+//! over normalized (lowercase, whitespace-collapsed) strings; strings
+//! shorter than the trigram width degrade to one whole-string gram.
 
 use std::collections::HashSet;
 
@@ -47,8 +40,7 @@ pub fn trigrams(s: &str) -> HashSet<String> {
         return set;
     }
     if chars.len() < TRIGRAM_WIDTH {
-        // Too short for a real trigram — use the whole string as one gram so
-        // identical short descriptions still register as identical.
+        // Too short for a real trigram — use the whole string as one gram.
         set.insert(chars.iter().collect());
         return set;
     }
@@ -59,8 +51,7 @@ pub fn trigrams(s: &str) -> HashSet<String> {
 }
 
 /// Jaccard similarity of two strings' trigram sets, in `[0.0, 1.0]`.
-/// Two empty (or whitespace-only) strings score 0.0 — an empty description
-/// must not flag as "similar to everything".
+/// Two empty strings score 0.0, not 1.0 — avoids matching everything.
 pub fn jaccard(a: &str, b: &str) -> f64 {
     jaccard_sets(&trigrams(a), &trigrams(b))
 }
@@ -95,21 +86,18 @@ mod tests {
 
     #[test]
     fn disjoint_strings_score_zero() {
-        // No shared trigrams.
         assert_eq!(jaccard("aaaa", "bbbb"), 0.0);
     }
 
     #[test]
     fn empty_strings_score_zero_not_one() {
-        // An empty description must not match everything.
         assert_eq!(jaccard("", ""), 0.0);
         assert_eq!(jaccard("anything", ""), 0.0);
     }
 
     #[test]
     fn near_duplicates_clear_the_half_threshold() {
-        // The 0.5 create_skill warning threshold should fire for descriptions
-        // that are clearly the same intent reworded slightly.
+        // 0.5 is create_skill's warning threshold; should catch reworded duplicates.
         let s = jaccard(
             "summarize a git diff into release notes",
             "summarize a git diff into release notes for PMs",

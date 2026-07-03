@@ -4,12 +4,9 @@ use super::bubbles::{AgentMessageChip, ChatBubbleAssistant, ChatBubbleHuman, Sys
 use super::tool::{ToolUseBatchRow, ToolUseGroupRow, ToolUseRow};
 use crate::components::card::history::items::DisplayItem;
 
-/// Per-item row component for the history for-loop. Exists so the `for` loop
-/// in `HistoryView` can use the canonical direct-child pattern (without a
-/// wrapping block around `rsx!`), which is required for Dioxus 0.7 to extract
-/// the per-iteration `key` correctly. Block-wrapped for-loop bodies silently
-/// fall back to position-based diffing, which combined with conditional DOM
-/// insertion triggers `HierarchyRequestError` crashes.
+/// Per-item history row, a direct `#[component]` child so Dioxus 0.7 extracts
+/// the per-iteration `key` — block-wrapped rsx falls back to positional
+/// diffing, which crashes (`HierarchyRequestError`) on conditional insertion.
 #[component]
 pub(in crate::components::card::history) fn HistoryItemRow(
     item: DisplayItem,

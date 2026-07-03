@@ -1,5 +1,4 @@
-//! Bottom-right toast stack. Stays visible ~5s, then fades out before it's
-//! removed from the stack; manual × triggers the same fade.
+//! Bottom-right toast stack: visible ~5s, then fades out (also via manual ×).
 
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
@@ -30,14 +29,11 @@ pub fn Toasts() -> Element {
 fn ToastItem(toast: Toast) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let toast_id = toast.id;
-    // Drives the opacity transition: false while visible, true once the
-    // fade-out has begun (set just before the toast leaves the stack).
+    // Opacity-transition flag: false while visible, true once fade begins.
     let mut exiting = use_signal(|| false);
 
-    // Schedule the timed fade-out: flip `exiting` after VISIBLE_MS so the
-    // opacity transition plays, then drop the toast from the stack once the
-    // fade has finished. `try_write` because the item may unmount first (e.g.
-    // the user closed it manually).
+    // Fade at VISIBLE_MS, then remove after the fade finishes. try_write
+    // since the item may already be unmounted (e.g. closed manually).
     use_hook(move || {
         let Some(win) = web_sys::window() else {
             return;
@@ -63,8 +59,7 @@ fn ToastItem(toast: Toast) -> Element {
         remove.forget();
     });
 
-    // Manual close: fade first, then remove after the transition so the × also
-    // animates out instead of snapping away.
+    // Manual close: fade first, remove after transition so × animates out too.
     let dismiss = move |_| {
         exiting.set(true);
         let Some(win) = web_sys::window() else {
@@ -82,9 +77,7 @@ fn ToastItem(toast: Toast) -> Element {
 
     let (bg, border, icon) = match toast.kind {
         ToastKind::Info => ("bg-gray-800", "border-gray-600", "ℹ"),
-        // emerald-800 (not 900) — 900 reads near-black against the Info
-        // toast's gray-800 surface, making the success state hard to
-        // distinguish from a neutral toast at a glance.
+        // emerald-800 (not 900 — too dark against Info's gray-800, reads neutral).
         ToastKind::Success => ("bg-emerald-800", "border-emerald-600", "✓"),
         ToastKind::Error => ("bg-rose-900", "border-rose-600", "✕"),
     };

@@ -4,26 +4,15 @@ use tracing::warn;
 use super::users::SYSTEM_USER_ID;
 use super::{new_id, now};
 
-// =============================================================================
-// BYOK provider keys (system-scoped credentials)
-// =============================================================================
-//
-// Rows are stored in the same `credentials` table owned by the sentinel
-// `SYSTEM_USER_ID` user (seeded by `ensure_system_user`). The `name` column
-// is the canonical lowercase `ProviderName::as_str()` (`anthropic`, `openai`,
-// …). The `(owner_user_id, name)` UNIQUE pair gives exactly one row per
-// provider for the system user — UPSERT replaces in place.
+// BYOK keys live in `credentials` under sentinel SYSTEM_USER_ID; `name` =
+// `ProviderName::as_str()`; (owner_user_id, name) UNIQUE → one row/provider.
 
 use crate::credentials::{decrypt, encrypt, CredentialKey};
 
 use crate::provider_keys::{ProviderKeys, ProviderName};
 
-/// Load every system-scoped provider-key row, decrypt, and assemble into a
-/// fresh `ProviderKeys`. Rows with names that don't map to a known
-/// `ProviderName` are skipped with a WARN (forward-compat: a stale row from
-/// an old build won't crash startup). Rows whose decryption fails (wrong
-/// key, corrupted blob) are skipped with a WARN — caller boots with the
-/// surviving keys; operator re-POSTs the bad one through the UI.
+/// Load, decrypt, and assemble all system provider keys. Unknown providers
+/// and undecryptable rows are WARN-skipped so startup survives stale data.
 pub async fn get_system_provider_keys(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
@@ -55,9 +44,7 @@ pub async fn get_system_provider_keys(
     Ok(keys)
 }
 
-/// Insert-or-update a system-scoped provider key. Caller passes plaintext;
-/// this fn encrypts before writing. The `(SYSTEM_USER_ID, provider.as_str())`
-/// UNIQUE constraint guarantees one row per provider.
+/// Upsert a system provider key; encrypts the given plaintext before writing.
 pub async fn upsert_system_provider_key(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
@@ -68,10 +55,8 @@ pub async fn upsert_system_provider_key(
     let blob = encrypt(credential_key, plaintext);
     let id = new_id();
     let created_at = now();
-    // `excluded.encrypted_value` is SQLite's reference to the would-be-
-    // inserted row's value during UPSERT. `created_at` deliberately stays
-    // the original on update (no `excluded.created_at` on the right) so
-    // the UI can surface "set at <time>" without it bouncing on re-POST.
+    // `created_at` deliberately keeps the original on update so the UI's
+    // "set at <time>" doesn't bounce on re-POST.
     sqlx::query(
         "INSERT INTO credentials (id, owner_user_id, name, encrypted_value, created_at)
          VALUES (?, ?, ?, ?, ?)
@@ -84,14 +69,12 @@ pub async fn upsert_system_provider_key(
     .bind(created_at)
     .execute(pool)
     .await?;
-    // `tracing::debug!` omits the plaintext value deliberately — the only
-    // observable is the provider name.
+    // Log the provider name only — never the plaintext value.
     tracing::debug!(provider = %name, "upsert_system_provider_key");
     Ok(())
 }
 
-/// Delete a system-scoped provider key. Returns `true` if a row was
-/// removed, `false` if no row existed.
+/// Delete a system provider key; `true` if a row was removed.
 pub async fn delete_system_provider_key(
     pool: &SqlitePool,
     provider: ProviderName,

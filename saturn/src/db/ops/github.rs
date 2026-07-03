@@ -3,10 +3,6 @@ use sqlx::SqlitePool;
 
 use super::now;
 
-// =============================================================================
-// GitHub App installation (singleton)
-// =============================================================================
-
 /// Fetch the current GitHub App installation, if any. At most one row exists.
 pub async fn get_github_installation(
     pool: &SqlitePool,
@@ -57,8 +53,7 @@ pub async fn get_github_installation(
     ))
 }
 
-/// Insert or replace the GitHub App installation. Returns the saved row (with
-/// `created_at` set to now).
+/// Insert or replace the GitHub App installation; returns the saved row.
 #[allow(clippy::too_many_arguments)]
 pub async fn save_github_installation(
     pool: &SqlitePool,
@@ -103,9 +98,8 @@ pub async fn save_github_installation(
     })
 }
 
-/// Clear the GitHub App installation, its repo pool, and all per-agent repo
-/// extras. Idempotent. Note this only forgets the installation locally — it
-/// does not uninstall the App on GitHub.
+/// Clears the GitHub App installation, repo pool, and per-agent extras.
+/// Idempotent, local-only — does not uninstall the App on GitHub.
 pub async fn clear_github_installation(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM github_installation WHERE id = 1")
         .execute(pool)
@@ -117,13 +111,8 @@ pub async fn clear_github_installation(pool: &SqlitePool) -> Result<(), sqlx::Er
     Ok(())
 }
 
-// =============================================================================
-// GitHub App registration (singleton) — which App this instance *is*
-// =============================================================================
-
-/// Fetch this instance's GitHub App registration, if provisioned. At most one
-/// row exists. Returns the encrypted blobs verbatim — decryption happens in the
-/// resolution layer where the credential key lives.
+/// Fetches this instance's GitHub App registration (at most one row).
+/// Returns encrypted blobs verbatim; decryption happens elsewhere.
 pub async fn get_github_app(pool: &SqlitePool) -> Result<Option<GithubApp>, sqlx::Error> {
     let row = sqlx::query_as::<
         _,
@@ -174,9 +163,8 @@ pub async fn get_github_app(pool: &SqlitePool) -> Result<Option<GithubApp>, sqlx
     ))
 }
 
-/// Insert or replace this instance's GitHub App registration. The caller passes
-/// already-encrypted blobs (the credential key lives one layer up). Returns the
-/// saved row with `created_at` set to now.
+/// Insert/replace this instance's GitHub App registration; caller passes
+/// already-encrypted blobs.
 #[allow(clippy::too_many_arguments)]
 pub async fn save_github_app(
     pool: &SqlitePool,
@@ -224,8 +212,8 @@ pub async fn save_github_app(
     })
 }
 
-/// Forget this instance's GitHub App registration. Idempotent. Does not delete
-/// the App on GitHub — only drops the locally stored identity + key.
+/// Forgets this instance's GitHub App registration. Idempotent, local-only —
+/// doesn't delete the App on GitHub.
 pub async fn clear_github_app(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM github_app WHERE id = 1")
         .execute(pool)
@@ -233,12 +221,7 @@ pub async fn clear_github_app(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-// =============================================================================
-// Canvas repo pool — curated subset of installed repos (Phase 2)
-// =============================================================================
-
-/// Fetch the canvas repo pool. An empty result means "inherit the full
-/// installation" (every installed repo), not "no repos".
+/// Fetches the canvas repo pool; empty means "inherit full installation", not "no repos".
 pub async fn get_repo_pool(pool: &SqlitePool) -> Result<Vec<GithubRepo>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, String)>(
         "SELECT repo_id, repo_full_name FROM github_repo_pool ORDER BY repo_full_name",
@@ -251,8 +234,8 @@ pub async fn get_repo_pool(pool: &SqlitePool) -> Result<Vec<GithubRepo>, sqlx::E
         .collect())
 }
 
-/// Replace the canvas repo pool with `repos` (atomic). Passing an empty slice
-/// clears the pool, restoring the "inherit full installation" default.
+/// Replaces the canvas repo pool with `repos` (atomic); empty slice restores
+/// the "inherit full installation" default.
 pub async fn set_repo_pool(pool: &SqlitePool, repos: &[GithubRepo]) -> Result<(), sqlx::Error> {
     let added_at = now();
     let mut tx = pool.begin().await?;
@@ -282,12 +265,7 @@ pub async fn clear_repo_pool(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-// =============================================================================
-// Per-agent repo extras (Phase 3)
-// =============================================================================
-
-/// Fetch an agent's repo extras — repositories granted to it on top of the
-/// canvas pool.
+/// Fetches an agent's repo extras — repos granted on top of the canvas pool.
 pub async fn get_agent_repo_extras(
     pool: &SqlitePool,
     agent_id: &str,
@@ -305,10 +283,9 @@ pub async fn get_agent_repo_extras(
         .collect())
 }
 
-/// Drop every per-agent extra whose repo is not in `valid_ids` (the current
-/// installation universe). Self-heal for repos uninstalled after being granted:
-/// a stale extra id would make GitHub reject the agent's scoped token mint and
-/// strand its entire GitHub access. An empty `valid_ids` clears all extras.
+/// Drops per-agent extras not in `valid_ids` (self-heals repos uninstalled
+/// after grant — a stale extra strands the agent's scoped-token mint).
+/// Empty `valid_ids` clears all extras.
 pub async fn prune_agent_extras_to_universe(
     pool: &SqlitePool,
     valid_ids: &[i64],

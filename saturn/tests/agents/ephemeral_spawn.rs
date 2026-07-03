@@ -1,8 +1,5 @@
-//! Tests for `auto_terminate_after_callback`:
-//! - DB flag round-trip and spawn_callback_id pinning
-//! - lifecycle::terminate helper transitions state and emits AgentTerminated
-//! - lifecycle::maybe_auto_terminate_after_callback fires only on the matching
-//!   spawn callback (not unrelated callbacks, not when flag is false)
+//! Tests for `auto_terminate_after_callback`: flag round-trip, `lifecycle::terminate`,
+//! and `maybe_auto_terminate_after_callback` firing only on a matching callback.
 
 use saturn::config::WorkspaceConfig;
 use saturn::db::{self, AgentStatus};
@@ -148,18 +145,8 @@ async fn maybe_auto_terminate_fires_on_matching_spawn_callback() {
 
 #[tokio::test]
 async fn maybe_auto_terminate_is_a_clean_cut() {
-    // End-to-end regression for the user-facing bug: an ephemeral agent
-    // fulfilling its spawn callback must be a clean lifecycle exit, not an
-    // "interruption." Specifically:
-    //   (a) the watch channel is signaled with `Terminated` so the executor
-    //       halts the in-flight turn (without it, the executor keeps running
-    //       through queued tool calls — orphan-spawn risk);
-    //   (b) `Terminated.history_framing()` is `None`, so the executor's
-    //       interrupt-check sites skip writing a "[Turn ..." entry into
-    //       history. The user sees no tombstone line in chat for what was a
-    //       clean completion;
-    //   (c) `AgentStatusChanged: terminated` fires before `AgentTerminated`,
-    //       so persistent-agent UIs flip off "executing" instead of sticking.
+    // Regression: spawn-callback fulfill exits cleanly (not via interrupt) —
+    // terminate signal, no tombstone framing, status_changed before AgentTerminated.
     let pool = test_pool().await;
     let parent = db::create_agent(&pool, "parent", None, None, None, None, None, None, false)
         .await
@@ -188,17 +175,14 @@ async fn maybe_auto_terminate_is_a_clean_cut() {
     .unwrap();
     assert!(fired);
 
-    // (a) — interrupt channel signaled with Terminated.
+    // (a) interrupt channel signaled with Terminated.
     let cause = *interrupt_rx.borrow_and_update();
     assert_eq!(cause, Some(InterruptCause::Terminated));
 
-    // (b) — the cause's framing is None; the executor would NOT write a
-    // history entry. We assert the structural contract here rather than
-    // running a full executor task in-test.
+    // (b) framing is None — asserted structurally, no full executor run.
     assert_eq!(cause.unwrap().history_framing(), None);
 
-    // (c) — event order: status_changed{terminated} before terminated; also
-    // verify NO AgentInterrupted SSE fires (clean cut = no interrupted badge).
+    // (c) status_changed{terminated} before terminated; no AgentInterrupted.
     let mut saw_status_terminated = false;
     let mut saw_agent_terminated = false;
     while let Ok(ev) = events_rx.try_recv() {
@@ -295,7 +279,7 @@ async fn maybe_auto_terminate_noop_when_flag_unset() {
     .await
     .unwrap();
     let cb = create_test_callback(&pool, &parent.id, Some(&child.id), 60).await;
-    // Even with spawn_callback_id pinned, flag=false means no termination.
+    // spawn_callback_id pinned but flag=false — must not terminate.
     db::set_agent_spawn_callback_id(&pool, &child.id, &cb.id)
         .await
         .unwrap();
@@ -319,23 +303,16 @@ async fn maybe_auto_terminate_noop_when_flag_unset() {
     assert_eq!(reread.status, AgentStatus::Idle);
 }
 
-// --- Spawn → callback-ping race regressions ------------------------------
-//
-// A spawned child must read its spawn task before any "unfulfilled callback"
-// system reminder about that very obligation. Two layers guard this:
-//   1. get_next_message ranks `callback_request` ahead of `system`.
-//   2. spawn_agent writes the obligation + task message in one transaction,
-//      so the child is never observable as obligated + empty-inboxed.
+// callback_request outranks system reminders; atomic obligation+task
+// write closes the race window.
 
-/// Precedence: a `callback_request` task outranks a `system` reminder even when
-/// the reminder arrived first. Locks layer 1 independent of timing.
+/// callback_request always outranks a system reminder, regardless of arrival order.
 #[tokio::test]
 async fn get_next_message_prefers_callback_request_over_system_reminder() {
     let pool = test_pool().await;
     let parent = create_test_agent(&pool, "parent", None).await;
     let child = create_test_agent(&pool, "child", None).await;
 
-    // System reminder lands first, then the real spawn task.
     db::create_message(
         &pool,
         &db::MessageSender::System,
@@ -369,9 +346,7 @@ async fn get_next_message_prefers_callback_request_over_system_reminder() {
     assert_eq!(next.payload, "review this PR");
 }
 
-/// A `callback_request` is a guaranteed-delivery obligation: it outranks a
-/// `system` reminder and bypasses the workstream filter (like callback
-/// response/failed), so a workstreamed child still reads its task first.
+/// callback_request also bypasses the workstream filter, unlike a plain reminder.
 #[tokio::test]
 async fn callback_request_outranks_system_even_across_workstreams() {
     let pool = test_pool().await;
@@ -390,7 +365,7 @@ async fn callback_request_outranks_system_even_across_workstreams() {
     )
     .await
     .unwrap();
-    // Task tagged with the parent's workstream; child queried under a different one.
+    // Task tagged parent's workstream; queried under a different one.
     db::create_message(
         &pool,
         &db::MessageSender::Agent(parent.id.clone()),
@@ -411,9 +386,7 @@ async fn callback_request_outranks_system_even_across_workstreams() {
     assert_eq!(next.msg_type, db::MessageType::CallbackRequest);
 }
 
-/// Documents the race the atomic spawn write closes: an obligation with an
-/// empty inbox is exactly the "zombie" state the dispatcher pings. The task
-/// message must accompany the obligation to suppress the premature ping.
+/// Empty-inbox obligation = pingable zombie; task message must ship with it.
 #[tokio::test]
 async fn obligation_without_task_message_is_the_ping_window() {
     let pool = test_pool().await;
@@ -468,17 +441,14 @@ async fn obligation_without_task_message_is_the_ping_window() {
     );
 }
 
-/// Reproduces the full kill chain end-to-end and proves the atomic spawn write
-/// closes it. A child left in the pre-fix window (obligation pinned, inbox
-/// empty) is ping-eligible; when it "answers" that ping by fulfilling its spawn
-/// callback, auto-terminate fires and the task would die unread. Shipping the
-/// task message alongside the obligation keeps the child out of that window.
+/// Full kill chain: obligation pinned + empty inbox → pinged → answers via
+/// spawn callback → auto-terminates with task unread; atomic write closes it.
 #[tokio::test]
 async fn premature_ping_kill_chain_is_closed_by_atomic_spawn_write() {
     let pool = test_pool().await;
     let parent = create_test_agent(&pool, "parent", None).await;
 
-    // (1) Broken state: obligation pinned, NO task message — the race window.
+    // (1) Broken state: obligation pinned, no task message — the race window.
     let windowed = db::create_agent(
         &pool,
         "windowed",
@@ -503,8 +473,7 @@ async fn premature_ping_kill_chain_is_closed_by_atomic_spawn_write() {
         .unwrap();
     assert!(needing.iter().any(|a| a.id == windowed.id));
 
-    // ...and answering that ping by fulfilling the spawn callback auto-terminates
-    // the child — the bug.
+    // ...answering that ping via spawn callback auto-terminates it — the bug.
     let (tx, _rx) = broadcast::channel::<SystemEvent>(8);
     let ws = WorkspaceConfig::default();
     let fired = saturn::lifecycle::maybe_auto_terminate_after_callback(
@@ -524,8 +493,7 @@ async fn premature_ping_kill_chain_is_closed_by_atomic_spawn_write() {
     let reread = db::get_agent(&pool, &windowed.id).await.unwrap().unwrap();
     assert_eq!(reread.status, AgentStatus::Terminated);
 
-    // (2) Fixed state: the atomic write ships the task with the obligation, so
-    // the child is never ping-eligible and never reaches that fulfill path.
+    // (2) Fixed: atomic write ships task with obligation — never ping-eligible.
     let safe = db::create_agent(
         &pool,
         "safe",

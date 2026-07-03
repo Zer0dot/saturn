@@ -1,34 +1,22 @@
 use serde::Deserialize;
 
-/// One entry in Saturn's `GET /models` response. Server-driven model catalog —
-/// supersedes the hardcoded alias table in `helpers/provider_models.rs` for
-/// dropdown population. Built-ins cover floating tier aliases
-/// (`haiku`/`sonnet`/`opus`/`kimi`) and pinned concrete versions
-/// (`claude-opus-4-8`); custom-provider models are enumerated too. Operator
-/// `[models.*]` aliases from `saturn.toml` are NOT enumerated.
+/// One entry in `GET /models` — server-driven catalog of built-in aliases,
+/// pinned versions, and custom-provider models. Operator `[models.*]`
+/// aliases from `saturn.toml` are NOT enumerated.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ModelEntry {
-    /// The value the user selects — a floating alias (`haiku`, `kimi`), a pinned
-    /// version (`claude-opus-4-8`), or a custom-provider genai name. What
-    /// `POST /agents` accepts in the `model` field, and what
-    /// `POST /settings/tier-models` accepts for a tier.
+    /// Selectable value — alias, pinned version, or custom-provider genai
+    /// name; what `POST /agents` / `POST /settings/tier-models` accept.
     pub id: String,
-    /// Fully-resolved genai model string. Visualizer doesn't dispatch on this
-    /// directly today (server resolves alias → genai string at dispatch time),
-    /// but keeping it lets us label the dropdown unambiguously when two
-    /// providers ship aliases with similar display labels.
+    /// Fully-resolved genai model string (server resolves at dispatch time).
     #[allow(dead_code)]
     pub genai_name: String,
-    /// BYOK slot that backs this entry. Same string set as `/provider-keys`.
+    /// BYOK slot that backs this entry; same string set as `/provider-keys`.
     pub provider: String,
     /// Human-readable display label.
     pub label: String,
-    /// Display grouping for the picker — the provider family for built-ins
-    /// (`Anthropic`, `Moonshot (Kimi)`) or the provider's display name for
-    /// custom-provider models (`OpenCode Go`). Drives the `<optgroup>` buckets
-    /// so custom models read as their own provider instead of flat alongside
-    /// built-ins. `#[serde(default)]` tolerates a Saturn build that predates
-    /// the field (empty → a generic bucket).
+    /// Picker `<optgroup>` bucket — provider family for built-ins, provider
+    /// display name for custom models. Empty (older Saturn) → generic bucket.
     #[serde(default)]
     pub group: String,
     /// Server-computed snapshot: `true` iff `provider`'s BYOK slot is set.
@@ -40,8 +28,8 @@ pub struct ModelsResponse {
     pub models: Vec<ModelEntry>,
 }
 
-/// `(group heading, [(model id, display label)])` buckets for a grouped model
-/// `<select>`. Factored out to keep clippy's `type_complexity` lint quiet.
+/// `(group heading, [(model id, display label)])` buckets for a grouped
+/// `<select>`; aliased to keep clippy's `type_complexity` quiet.
 pub type GroupedModels = Vec<(String, Vec<(String, String)>)>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -51,10 +39,7 @@ pub struct ModelsState {
 }
 
 impl ModelsState {
-    /// Aliases (`id` field) for entries that are currently dispatchable —
-    /// i.e. the provider's BYOK slot is populated server-side. Used by the
-    /// tier dropdown to filter to "models the user can actually use right
-    /// now."
+    /// Ids of currently-dispatchable entries (provider's BYOK slot is set).
     pub fn dispatchable_ids(&self) -> Vec<String> {
         self.models
             .iter()
@@ -63,11 +48,8 @@ impl ModelsState {
             .collect()
     }
 
-    /// Dispatchable entries bucketed by `group` (provider family for built-ins,
-    /// provider display name for custom providers) for the picker's
-    /// `<optgroup>`s. First-seen order is preserved, which keeps built-ins
-    /// (returned first by `/models`) above the custom groups. An empty `group`
-    /// (older Saturn) falls back to a generic "Models" bucket.
+    /// Dispatchable entries bucketed by `group` in first-seen order (keeps
+    /// built-ins above custom groups); empty `group` → "Models" bucket.
     pub fn dispatchable_grouped(&self) -> GroupedModels {
         let mut groups: GroupedModels = Vec::new();
         for m in self.models.iter().filter(|m| m.dispatchable) {
@@ -85,9 +67,8 @@ impl ModelsState {
         groups
     }
 
-    /// Display label for a model `id` across the full registry (dispatchable or
-    /// not), so a tier pointing at a now-keyless model still shows its name
-    /// rather than the raw genai id.
+    /// Display label for `id` across the full registry (dispatchable or not),
+    /// so a tier pointing at a now-keyless model still shows its name.
     pub fn label_for(&self, id: &str) -> Option<String> {
         self.models
             .iter()
@@ -106,8 +87,7 @@ mod tests {
             genai_name: format!("{provider}::{id}"),
             provider: provider.into(),
             label: id.into(),
-            // Tests treat the `provider` arg as the display group too — it's
-            // the axis `dispatchable_grouped` buckets on.
+            // Tests reuse `provider` as the display group.
             group: provider.into(),
             dispatchable,
         }

@@ -1,6 +1,5 @@
-//! Rebuilt `GET /agents/{id}/asked-questions` endpoint + callback resolution
-//! metadata (`resolved_at` / `fail_reason`) populated at the status-transition
-//! chokepoints.
+//! `GET /agents/{id}/asked-questions`; callback resolution metadata
+//! (`resolved_at`/`fail_reason`) populated at status-transition chokepoints.
 
 use crate::common::get_req;
 use axum::http::StatusCode;
@@ -15,8 +14,8 @@ async fn fork_of(pool: &sqlx::SqlitePool, parent_id: &str, title: &str) -> db::A
     .expect("create ephemeral fork")
 }
 
-/// Each status-transition chokepoint stamps `resolved_at` and (on failure) the
-/// matching `fail_reason`.
+/// Each status-transition chokepoint stamps `resolved_at` and, on failure,
+/// `fail_reason`.
 #[tokio::test]
 async fn resolution_metadata_populated() {
     let pool = crate::common::test_pool().await;
@@ -78,9 +77,8 @@ async fn resolution_metadata_populated() {
     assert_eq!(g4.fail_reason.as_deref(), Some("asker_terminated"));
 }
 
-/// `get_asked_questions_for_agent` returns every callback whose responder is a
-/// fork of the agent — across all asker kinds — with `target_id` derived to the
-/// persistent parent, and excludes forks of other agents.
+/// `get_asked_questions_for_agent` covers any fork of the agent (any asker
+/// kind), `target_id` derived to the parent; other agents' forks excluded.
 #[tokio::test]
 async fn asked_questions_query_covers_asker_kinds_and_excludes_other_agents() {
     let pool = crate::common::test_pool().await;
@@ -197,7 +195,6 @@ async fn asked_questions_endpoint() {
     .await
     .unwrap();
 
-    // 200 + a one-element array.
     let resp = app
         .clone()
         .oneshot(get_req(
@@ -216,7 +213,6 @@ async fn asked_questions_endpoint() {
         1
     );
 
-    // 404 for an unknown agent.
     let resp = app
         .clone()
         .oneshot(get_req("/api/v1/agents/nope/asked-questions", &cookie))
@@ -224,7 +220,6 @@ async fn asked_questions_endpoint() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // 400 for invalid pagination.
     let resp = app
         .clone()
         .oneshot(get_req(
@@ -236,11 +231,8 @@ async fn asked_questions_endpoint() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-/// The asked-questions filter (`agents.ephemeral_parent_id = ?`) is served by
-/// `idx_agents_ephemeral_parent`, not a full agents scan — fork rows are never
-/// deleted, so an unindexed scan would grow with the canvas's lifetime ask
-/// count. Locks both the migration (index exists) and the planner using it
-/// for the query's join shape.
+/// Fork rows are never deleted, so the ephemeral_parent_id filter must use
+/// `idx_agents_ephemeral_parent`, not a full scan; locks index + planner shape.
 #[tokio::test]
 async fn asked_questions_filter_uses_ephemeral_parent_index() {
     let pool = crate::common::test_pool().await;
@@ -279,8 +271,8 @@ async fn asked_questions_filter_uses_ephemeral_parent_index() {
     );
 }
 
-/// Resolution metadata (status / resolved_at) surfaces through the
-/// asked-questions query, not just on the raw callback row.
+/// Resolution metadata surfaces through the asked-questions query, not just
+/// the raw callback row.
 #[tokio::test]
 async fn asked_questions_surfaces_resolution_fields() {
     let pool = crate::common::test_pool().await;

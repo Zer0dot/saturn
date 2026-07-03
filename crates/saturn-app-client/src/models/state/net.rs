@@ -6,14 +6,12 @@ pub struct ConnectionState {
     pub reconnecting: bool,
 }
 
-/// Saturn dispatcher pause state. Sourced from `GET /dispatcher/status` on SSE
-/// connect and reconciled live by `dispatcher.paused` / `dispatcher.resumed`
-/// events. Pause is in-memory-only Saturn-side, so we re-fetch on every SSE
-/// reconnect — paused state can flip during our disconnect window.
+/// Dispatcher pause state: seeded via `GET /dispatcher/status` on SSE connect,
+/// updated live by `dispatcher.paused`/`resumed`. Re-fetched each reconnect —
+/// pause is Saturn-in-memory-only and can flip during a disconnect.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DispatcherState {
     pub paused: bool,
-    /// Unix seconds. `None` when not paused. Used by the paused banner to
-    /// render a live "paused 4m 12s ago" counter.
+    /// Unix seconds; `None` when not paused. Feeds the paused banner's counter.
     pub paused_since: Option<u64>,
 }

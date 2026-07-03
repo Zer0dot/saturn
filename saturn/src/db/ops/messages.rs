@@ -39,14 +39,8 @@ fn row_to_message(r: MessageRow) -> Message {
 
 const MESSAGE_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments";
 
-// =============================================================================
-// Message Operations
-// =============================================================================
-
-/// Create a message from any sender type to an agent.
-///
-/// Attachments are stored as a JSON array of file paths — the executor resolves
-/// them to binary/text ContentParts at processing time.
+/// Create a message from any sender to an agent. Attachments are stored as a
+/// JSON path array; the executor resolves them at processing time.
 pub async fn create_message<'e, E>(
     executor: E,
     sender: &MessageSender,
@@ -95,25 +89,15 @@ where
     })
 }
 
-/// Get the oldest unprocessed message for an agent.
-///
-/// Priority ordering:
-/// 1. Priority messages (bypass workstream filter, FIFO)
-/// 2. CallbackResponse messages (bypass workstream filter - guaranteed delivery)
-/// 3. CallbackFailed messages (bypass workstream filter - guaranteed delivery)
-/// 4. CallbackRequest messages (a delegated task/question — must outrank a
-///    `system` reminder so a freshly spawned agent reads its spawn task before
-///    any "unfulfilled callback" nudge about that very obligation)
-/// 5. System messages (reminders/nudges)
-/// 6. Regular messages (respects workstream filter, FIFO)
+/// Oldest unprocessed message, priority-ordered: priority, callback_response,
+/// callback_failed, callback_request, system, then standard (only standard
+/// respects the workstream filter); callback_request outranks system so a
+/// fresh agent reads its spawn task before any nudge about it.
 pub async fn get_next_message(
     pool: &SqlitePool,
     agent_id: &str,
     workstream: Option<&str>,
 ) -> Result<Option<Message>, sqlx::Error> {
-    // Consolidated single query using UNION ALL with priority ordering
-    // Priority: priority (1) > callback_response (2) > callback_failed (3) >
-    //           callback_request (4) > system (5) > regular (6)
     let row = match workstream {
         Some(ws) => {
             sqlx::query_as::<_, MessageRow>(&format!(
@@ -182,26 +166,10 @@ pub async fn get_next_message(
     Ok(row.map(row_to_message))
 }
 
-/// Fetch the next eligible message PLUS the other currently-pending messages of
-/// the same user-origin dispatch class, delivered together as one FIFO batch.
-///
-/// The first element is the message `get_next_message` would have returned (same
-/// priority ordering). When that message is a **batchable** class, the rest of
-/// the vec is every other unprocessed message of the *same* class for the agent,
-/// in FIFO (`created_at ASC, id ASC`) order, so rapid user messages collapse
-/// into one turn instead of one-per-turn.
-///
-/// Batchable = user-origin conversational classes only: `Standard` and
-/// `Priority`. Callback classes (`callback_response` / `callback_failed` /
-/// `callback_request`), `system`, and `workstream_invite` are NEVER batched —
-/// each keeps its own turn so callback/system semantics stay intact (e.g. a
-/// `callback_response` is never folded into an unrelated standard batch).
-///
-/// The workstream filter matches `get_next_message`: `Standard` respects the
-/// agent's workstream (only matching-tag messages batch), while `Priority`
-/// bypasses it (priority is source-agnostic and always delivered).
-///
-/// Returns an empty vec when there is no eligible message.
+/// Next eligible message plus pending same-class user messages as one FIFO
+/// batch (rapid user messages collapse into one turn); head matches
+/// `get_next_message` ordering. Only user Standard/Priority batch — Standard
+/// respects the workstream filter, Priority bypasses it; others turn solo.
 pub async fn get_next_message_batch(
     pool: &SqlitePool,
     agent_id: &str,
@@ -212,23 +180,16 @@ pub async fn get_next_message_batch(
         None => return Ok(Vec::new()),
     };
 
-    // Only Standard + Priority batch, and only when the head itself is
-    // user-origin. Agent-to-agent traffic also rides MessageType::Standard, so
-    // gating on msg_type alone would fold an unrelated agent's message into a
-    // user's turn — batching is conversational (rapid user messages collapse),
-    // not a generic same-class merge. Everything else is delivered solo.
+    // Batch only user-origin Standard/Priority: agent-to-agent traffic also
+    // rides Standard, so msg_type alone would wrongly fold it into a user's turn.
     let batch_type = match (&head.sender, &head.msg_type) {
         (MessageSender::User(_), MessageType::Standard) => "standard",
         (MessageSender::User(_), MessageType::Priority) => "priority",
         _ => return Ok(vec![head]),
     };
 
-    // Pull the rest of the same-class pending user-origin messages in FIFO
-    // order. Standard respects the workstream filter; Priority bypasses it
-    // (mirrors get_next_message). `id != ?` excludes the head at the SQL level,
-    // so `rest` never contains it; the explicit push below re-prepends the head
-    // to guarantee it leads even when created_at ties with a sibling (the head
-    // already won the priority-ordered selection).
+    // Same-class pending messages, FIFO order; `id != ?` excludes the head
+    // (re-prepended below) so it leads even on created_at ties.
     let rest: Vec<MessageRow> = match (batch_type, workstream) {
         ("standard", Some(ws)) => {
             sqlx::query_as::<_, MessageRow>(&format!(
@@ -284,11 +245,9 @@ pub async fn mark_message_processed(pool: &SqlitePool, id: &str) -> Result<(), s
     Ok(())
 }
 
-/// Mark every message in `ids` processed in ONE transaction. Used to settle a
-/// batched turn (the head message + its same-class siblings) atomically — either
-/// all batched messages flip to `processed = 1` or none do, so a crash mid-batch
-/// can't leave some siblings re-deliverable on the next dispatch while their
-/// content already landed in the turn. A no-op on an empty slice.
+/// Mark all `ids` processed in one transaction, so a crash mid-batch can't
+/// leave siblings re-deliverable after their content already landed in the
+/// turn. No-op on an empty slice.
 pub async fn mark_messages_processed(pool: &SqlitePool, ids: &[String]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());
@@ -350,7 +309,7 @@ pub async fn get_agent_outbox(
     .map(|rows| rows.into_iter().map(row_to_message).collect())
 }
 
-/// Delete an unprocessed message. Returns true if deleted, false if not found or already processed.
+/// Delete an unprocessed message; false if not found or already processed.
 pub async fn delete_unprocessed_message(
     pool: &SqlitePool,
     msg_id: &str,
@@ -362,16 +321,9 @@ pub async fn delete_unprocessed_message(
     Ok(result.rows_affected() > 0)
 }
 
-/// Delete every unprocessed inbox message that originated from a given
-/// trigger integration (watcher / schedule / webhook). Used by
-/// `delete_watcher` / `delete_schedule` so deleting a trigger also
-/// purges its already-enqueued-but-unread messages — without this the
-/// agent would still process old fires from a deleted watcher on its
-/// next dispatch, which contradicts the user's "kill the watcher"
-/// intent. Match key is the `[trigger:<kind>:<integration_id>]` prefix
-/// the runtime auto-prepends to every fire payload (see
-/// `events::build_trigger_prefix`). Already-processed messages stay
-/// (they're history; the agent already saw them).
+/// Delete unprocessed inbox messages from a trigger integration, matched by
+/// the `[trigger:<kind>:<id>]` payload prefix the runtime prepends to every
+/// fire; already-processed messages stay (they're history already seen).
 pub async fn delete_pending_trigger_messages(
     pool: &SqlitePool,
     kind: &str,
@@ -386,7 +338,7 @@ pub async fn delete_pending_trigger_messages(
     Ok(result.rows_affected())
 }
 
-/// Get a message by ID (for validation in delete).
+/// Get a message by ID.
 pub async fn get_message(pool: &SqlitePool, id: &str) -> Result<Option<Message>, sqlx::Error> {
     sqlx::query_as::<_, MessageRow>(&format!(
         "SELECT {MESSAGE_COLUMNS}

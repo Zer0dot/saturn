@@ -1,16 +1,10 @@
-//! `GET /api/v1/models` — model discovery endpoint behavioral tests.
+//! `GET /api/v1/models` — model discovery contract tests.
 //!
-//! Locks the contract:
-//! - Built-ins only (floating tier aliases + pinned versions); operator
-//!   `[models.*]` invisible. Assertions are containment-based so appending a
-//!   new pinned-version row never breaks them.
-//! - `dispatchable` flips per-entry as BYOK keys are set/removed.
-//! - Response shape: `{id, genai_name, provider, label, is_alias, dispatchable}`.
-//! - Stable ordering matches `BUILTIN_MODELS` declaration order.
-//! - `models.updated` SSE fires alongside `provider_key.updated` on BYOK
-//!   mutations; does NOT fire on tier-settings writes.
-//! - `BUILTIN_MODELS` is the single source-of-truth (no drift with
-//!   `resolve_model` or `builtin_models()`).
+//! Locks: built-ins only (aliases + pinned versions; operator `[models.*]`
+//! invisible); `dispatchable` flips with BYOK keys; response shape
+//! `{id, genai_name, provider, label, is_alias, dispatchable}`; ordering
+//! matches `BUILTIN_MODELS`; `models.updated` SSE fires on BYOK writes only
+//! (not tier-settings); `BUILTIN_MODELS` is the single source of truth.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -66,12 +60,7 @@ async fn delete(app: axum::Router, uri: &str, cookie: &str) -> axum::response::R
     .unwrap()
 }
 
-// ---------------------------------------------------------------------------
-// Response shape + content
-// ---------------------------------------------------------------------------
-
-/// Find a discovery entry by `id`. Containment-based lookup keeps these tests
-/// stable as pinned-version rows are appended to `BUILTIN_MODELS`.
+/// Finds an entry by `id` — containment-based so new pinned rows don't break tests.
 fn entry<'a>(models: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
     models
         .iter()
@@ -99,8 +88,7 @@ async fn get_models_lists_builtins_with_dispatchable_false_when_no_keys() {
     assert_eq!(haiku["is_alias"], true);
     assert_eq!(haiku["dispatchable"], false);
 
-    // Pinned versions: old and new of the same family both surface, flagged
-    // as non-aliases so the picker can offer explicit version choices.
+    // Pinned versions: old+new both surface, flagged non-alias for explicit picks.
     let opus_old = entry(models, "claude-opus-4-7");
     assert_eq!(opus_old["genai_name"], "claude-opus-4-7");
     assert_eq!(opus_old["is_alias"], false);
@@ -115,8 +103,7 @@ async fn get_models_lists_builtins_with_dispatchable_false_when_no_keys() {
     assert_eq!(kimi["genai_name"], "openai::kimi-k2.6");
     assert_eq!(kimi["provider"], "moonshot");
 
-    // kimi-k2.7-code is surfaced as a pinnable concrete version; the `kimi`
-    // alias above stays on k2.6 (pin-only — the coder doesn't float the alias).
+    // kimi-k2.7-code is pinnable; `kimi` alias stays on k2.6 (pin-only, no float).
     let kimi_27 = entry(models, "kimi-k2.7-code");
     assert_eq!(kimi_27["genai_name"], "openai::kimi-k2.7-code");
     assert_eq!(kimi_27["provider"], "moonshot");
@@ -137,8 +124,8 @@ async fn get_models_marks_anthropic_built_ins_dispatchable_when_anthropic_key_se
     let body: serde_json::Value =
         crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
     let models = body["models"].as_array().unwrap();
-    // Every Anthropic entry (alias or pinned) is dispatchable; Moonshot stays
-    // false. Provider-keyed rather than index-keyed so appends don't break it.
+    // Every Anthropic entry is dispatchable, Moonshot stays false;
+    // provider-keyed (not index-keyed) so appends don't break this.
     for m in models {
         let expected = m["provider"] == "anthropic";
         assert_eq!(
@@ -175,9 +162,8 @@ async fn get_models_marks_kimi_dispatchable_when_moonshot_key_set() {
 
 #[tokio::test]
 async fn get_models_ignores_operator_alias_in_saturn_toml() {
-    // v0 scope lock: operator [models.X] entries from saturn.toml MUST
-    // NOT surface in the discovery endpoint. They stay accessible via the
-    // CLI flag + direct POST /agents — just not in the visualizer dropdown.
+    // Scope lock: operator [models.X] entries MUST NOT surface here — still
+    // reachable via CLI flag / direct POST /agents, just not the dropdown.
     let mut cfg = Config::default();
     cfg.models.insert(
         "togetherllama".to_string(),
@@ -250,10 +236,6 @@ async fn get_models_orders_built_ins_in_stable_declaration_order() {
     assert_eq!(response_ids, expected_ids);
 }
 
-// ---------------------------------------------------------------------------
-// Auth gate
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn get_models_requires_session() {
     let (app, _pool) = crate::common::test_app().await;
@@ -269,10 +251,6 @@ async fn get_models_requires_session() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
-
-// ---------------------------------------------------------------------------
-// SSE event emission
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn post_provider_key_emits_models_updated_event() {
@@ -358,15 +336,10 @@ async fn models_updated_does_not_fire_on_tier_settings_write() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Cross-source invariants (BUILTIN_MODELS is single source of truth)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn builtin_models_and_resolve_model_share_one_table() {
     // resolve_model must return BUILTIN_MODELS[X].genai_name for every
-    // built-in alias. If the inline match in resolve_model drifts from
-    // the const, this test fails.
+    // alias — catches the inline match drifting from the const.
     let cfg = Config::default();
     for entry in BUILTIN_MODELS {
         let resolved = cfg.resolve_model(entry.id);
@@ -380,9 +353,8 @@ fn builtin_models_and_resolve_model_share_one_table() {
 
 #[test]
 fn builtin_models_kimi_entry_drives_builtin_modelconfig() {
-    // The kimi entry in BUILTIN_MODELS must materialize into the same
-    // ModelConfig that the resolver / pre-LLM gate consult via
-    // merged_models. Catches drift if someone bumps one source.
+    // kimi's BUILTIN_MODELS entry must materialize into the same ModelConfig
+    // merged_models serves the resolver — catches drift between the sources.
     let cfg = Config::default();
     let merged = cfg.merged_models();
     let kimi_mc = merged.get("kimi").expect("kimi must be in merged_models");

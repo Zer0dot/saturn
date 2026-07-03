@@ -1,17 +1,9 @@
 //! Tail-preserving compaction.
 //!
-//! Coverage groups:
-//!   - `pick_tail_split` returns a usable split index when the history is
-//!     large enough and the pre-tail is meaningful.
-//!   - `pick_tail_split` walks back over `ChatRole::Tool` rows so the tail
-//!     never starts with a tool response orphaned from its `Assistant`
-//!     `ToolCall`.
-//!   - `pick_tail_split` returns `None` when the tail target covers the whole
-//!     history (nothing left to summarize) or when the pre-tail is below the
-//!     min-pretail floor.
-//!   - `replace_history_prefix_with_summary` keeps the tail rows verbatim
-//!     with their original `from_label`/`created_at` and lands the summary at
-//!     the front of the resulting history view.
+//! `pick_tail_split` finds a split point with a meaningful pre-tail, walking
+//! back over `ChatRole::Tool` rows so the tail never starts orphaned (`None`
+//! if nothing's worth summarizing). `replace_history_prefix_with_summary`
+//! keeps tail rows verbatim and puts the summary first.
 
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
 use saturn::context::{
@@ -61,8 +53,7 @@ fn tool_response(call_id: &str, body: &str) -> ChatMessage {
     }
 }
 
-/// Produces ~`approx_tokens` of unique text. `cl100k_base` tokenizes ASCII
-/// words roughly 1 token per word, so repeating a fixed phrase gets us close.
+/// Produces ~`approx_tokens` of text (cl100k_base ~1 token/word for ASCII).
 fn padding(approx_tokens: usize) -> String {
     let word = "lorem ";
     word.repeat(approx_tokens)
@@ -86,16 +77,14 @@ fn pick_tail_split_returns_some_when_pretail_is_summarizable() {
 
 #[test]
 fn pick_tail_split_returns_none_when_history_fits_in_tail() {
-    // Whole history is small — every message in the tail target, nothing to
-    // summarize.
+    // Whole history fits in the tail target — nothing to summarize.
     let history = vec![user_msg("tiny"), assistant_text("tiny answer")];
     assert!(pick_tail_split(&history, 100_000).is_none());
 }
 
 #[test]
 fn pick_tail_split_returns_none_when_pretail_below_floor() {
-    // Pre-tail is below the 4K-token MIN_PRETAIL_TOKENS floor — summarizing
-    // buys nothing.
+    // Pre-tail is below the 4K-token MIN_PRETAIL_TOKENS floor.
     let history = vec![
         user_msg(&padding(500)),
         assistant_text(&padding(500)),
@@ -107,10 +96,8 @@ fn pick_tail_split_returns_none_when_pretail_below_floor() {
 
 #[test]
 fn pick_tail_split_walks_back_over_tool_response() {
-    // Construct: [big_pretail, Assistant(tool_calls), Tool(response), Assistant(text)].
-    // With a small tail target the naive cut lands on the Tool response;
-    // walk-back must pull the boundary back to the Assistant-with-tool_calls
-    // so the tail starts at a complete tool round (Assistant, Tool, ...).
+    // Walk-back must pull the split off a Tool response onto the preceding
+    // Assistant(tool_calls), so the tail doesn't start orphaned.
     let history = vec![
         user_msg(&padding(5_000)),
         assistant_text(&padding(5_000)),
@@ -121,15 +108,12 @@ fn pick_tail_split_walks_back_over_tool_response() {
     ];
 
     let split = pick_tail_split(&history, 50).expect("should split");
-    // The split index points at the first row of the tail. That row must NOT
-    // be a Tool response — otherwise the tool round is split.
+    // Split's first row must not be a Tool response (would split the round).
     assert_ne!(
         history[split].role,
         ChatRole::Tool,
         "tail must not start with a Tool response (orphaned from its ToolCall)"
     );
-    // Confirm the Assistant-with-tool_calls is at-or-before the split, so the
-    // tool round is intact inside the tail.
     let tool_call_idx = history
         .iter()
         .position(|m| {
@@ -147,10 +131,7 @@ fn pick_tail_split_walks_back_over_tool_response() {
 
 #[tokio::test]
 async fn replace_history_prefix_with_summary_keeps_tail_verbatim() {
-    // Lock the DB-op contract: after prefix-replace, the agent's history view
-    // is [summary, ...tail], where each tail row's `from_label` and
-    // `created_at` survive verbatim. This is the persistence half of the
-    // tail-preservation feature; pure logic above tests the picker half.
+    // View becomes [summary, ...tail]; tail rows keep from_label/created_at verbatim.
     let pool = test_pool().await;
     let agent = db::create_agent(
         &pool,
@@ -196,7 +177,6 @@ async fn replace_history_prefix_with_summary_keeps_tail_verbatim() {
         view[0].content.parts().first(),
         Some(ContentPart::Text(t)) if t.contains("summary text")
     ));
-    // Tail rows preserved.
     assert!(matches!(
         view[1].content.parts().first(),
         Some(ContentPart::Text(t)) if t == "a2"
@@ -216,10 +196,7 @@ async fn replace_history_prefix_with_summary_keeps_tail_verbatim() {
     assert_eq!(remaining, 3);
 }
 
-// =============================================================================
-// Strategy + format helpers — these isolate the fork-vs-skip-vs-prefix decision
-// from the LLM call so we can lock the load-bearing behaviors without mocking.
-// =============================================================================
+// Strategy/format helpers isolate fork/skip/prefix picks from the LLM call.
 
 #[test]
 fn strategy_skip_on_empty_history() {
@@ -231,9 +208,7 @@ fn strategy_skip_on_empty_history() {
 
 #[test]
 fn strategy_whole_replace_for_fork_even_with_large_history() {
-    // Forks always whole-replace regardless of tail_tokens — the tail-preserving
-    // path can't reach across the inherited/own boundary safely. Locks the
-    // is_fork short-circuit.
+    // Forks whole-replace: split can't cross the inherited/own history boundary.
     let history = vec![
         user_msg(&padding(10_000)),
         assistant_text(&padding(10_000)),
@@ -248,9 +223,7 @@ fn strategy_whole_replace_for_fork_even_with_large_history() {
 
 #[test]
 fn strategy_whole_replace_when_tail_tokens_zero() {
-    // Operator-disabled tail-preservation must degrade to whole-replace, not
-    // silently skip — otherwise a non-trivial history that trips the threshold
-    // never gets compacted.
+    // tail_tokens=0 must degrade to whole-replace, not silently skip compaction.
     let history = vec![
         user_msg(&padding(10_000)),
         assistant_text(&padding(10_000)),
@@ -264,9 +237,7 @@ fn strategy_whole_replace_when_tail_tokens_zero() {
 
 #[test]
 fn strategy_whole_replace_when_pretail_below_floor() {
-    // History too small for a useful summary → fall through to whole-replace,
-    // not skip. (If the caller invoked compaction the threshold tripped; we
-    // need to free *something*.)
+    // Pre-tail too small → whole-replace, not skip (threshold already tripped).
     let history = vec![
         user_msg(&padding(500)),
         assistant_text(&padding(500)),
@@ -296,9 +267,7 @@ fn strategy_prefix_keep_tail_for_persistent_summarizable_history() {
 
 #[test]
 fn summary_banner_carries_pretail_token_count() {
-    // Banner must reflect only the prefix that was summarized, not the full
-    // pre-compaction history — otherwise the agent reads its own history and
-    // gets the wrong number for how much was actually compressed.
+    // Banner names only the summarized prefix's token count, not full history.
     let msg = format_summary_message(12_345, "summary body here");
     let text = match msg.content.parts().first() {
         Some(ContentPart::Text(t)) => t.clone(),
@@ -313,11 +282,8 @@ fn summary_banner_carries_pretail_token_count() {
 
 #[tokio::test]
 async fn summary_sorts_before_tail_under_created_at_order() {
-    // The public `GET /agents/:id/history` endpoint orders by `created_at`,
-    // not rowid. Tail rows preserve their original timestamps; if the summary
-    // got `now()` it would sort AFTER the tail under ASC and the API view
-    // would put the summary at the end of history. Lock the fix: summary's
-    // created_at is min(tail.created_at) - 1.
+    // Ordered by created_at, not rowid — naive now() would sort summary after
+    // tail under ASC, so it's pinned to min(tail)-1.
     let pool = test_pool().await;
     let agent = db::create_agent(&pool, "ts-order", None, None, None, None, None, None, false)
         .await
@@ -379,8 +345,7 @@ async fn summary_sorts_before_tail_under_created_at_order() {
 
 #[tokio::test]
 async fn replace_history_prefix_rejects_non_positive_rowid() {
-    // Caller bugs that produce a non-existent rowid would otherwise silently
-    // degrade to whole-replace or "do nothing"; surface them.
+    // Bad rowids must error, not silently degrade to whole-replace/no-op.
     let pool = test_pool().await;
     let agent = db::create_agent(
         &pool,

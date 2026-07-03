@@ -1,21 +1,13 @@
-//! Skill edit/delete authorization (orphan-rule A).
-//!
-//! A skill is attributed to its creator (`created_by_agent_id`). The agent
-//! tools `update_skill`/`delete_skill` are owner-gated, with release paths so
-//! a skill never becomes permanently un-editable:
-//!   - **No owner** (operator-imported, `created_by_agent_id IS NULL`) → any
-//!     agent may edit/delete.
-//!   - **Terminated owner** → any agent may edit/delete (the author is gone;
-//!     attribution stays for the audit trail, but the artifact stays live).
-//!   - **Owner row vanished** (agent hard-deleted) → any agent may edit/delete.
-//!
-//! REST operators bypass this entirely — `PUT`/`DELETE /skills/{name}` always
-//! succeed. This gate only governs the agent-tool path.
+//! Skill edit/delete authorization (orphan-rule A) for the agent tools
+//! `update_skill`/`delete_skill`, gated by `created_by_agent_id`. A skill
+//! must never be permanently un-editable: no owner, a terminated owner, or
+//! a hard-deleted owner row all open edit/delete to any agent (attribution
+//! stays for audit; the artifact stays live). REST `PUT`/`DELETE
+//! /skills/{name}` bypasses this gate entirely.
 
 use crate::db::{self, AgentStatus, Skill, SqlitePool};
 
-/// True iff `caller_id` may edit or delete `skill` via the agent tools.
-/// Errors only on a DB failure looking up the owner's status.
+/// True iff caller may edit/delete `skill`; errors only on owner-lookup failure.
 pub async fn can_edit(
     pool: &SqlitePool,
     skill: &Skill,

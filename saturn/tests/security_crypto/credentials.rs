@@ -1,9 +1,5 @@
-//! Tests for the credentials primitive (Stream 1 of the integrations work).
-//!
-//! Covers encryption round-trip, nonce randomization, AEAD tampering detection,
-//! Debug redaction, and the credentials CRUD ops at the DB layer. The REST
-//! surface for credentials does not exist in Stream 1 — those tests land with
-//! Stream 3 (the `/agents/{id}/integrations` endpoint family).
+//! Credential primitive tests: encryption round-trip, nonce randomization,
+//! AEAD tampering detection, Debug redaction, and DB CRUD.
 
 use crate::common::*;
 use saturn::credentials::{decrypt, encrypt, CredentialKey, CryptoError};
@@ -32,7 +28,6 @@ fn encrypt_produces_different_ciphertext_for_same_plaintext() {
     let blob2 = encrypt(&key, plaintext);
     // Random nonce → different ciphertext for the same plaintext+key.
     assert_ne!(blob1, blob2);
-    // Both still decrypt to the same plaintext.
     assert_eq!(decrypt(&key, &blob1).unwrap(), plaintext);
     assert_eq!(decrypt(&key, &blob2).unwrap(), plaintext);
 }
@@ -111,7 +106,7 @@ async fn credential_crud_round_trip() {
         .unwrap();
     assert_eq!(listed.len(), 1);
 
-    // Round-trip the value through decrypt to confirm DB storage doesn't mangle bytes.
+    // Decrypt confirms DB storage doesn't mangle the ciphertext bytes.
     let recovered = decrypt(&key, &listed[0].encrypted_value).unwrap();
     assert_eq!(recovered, "my-token-value");
 

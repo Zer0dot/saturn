@@ -1,10 +1,7 @@
-//! Load-bearing test for the runtime forbidden-header skip in
-//! `send_guarded_request`: a stored integration config carrying a forbidden
-//! header (a row written before the create/update gate existed) must NOT have
-//! that header forwarded on the outbound request, while benign headers still
-//! go through. Lives in its own test binary because it needs the wiremock
-//! loopback escape hatch (`SATURN_TEST_ALLOW_LOOPBACK_SSRF`), and env
-//! mutation must not race parallel tests.
+//! Pins `send_guarded_request`'s forbidden-header skip: even a stored config
+//! that already contains a forbidden header must not forward it; benign
+//! headers still pass. Own binary — needs the wiremock loopback escape hatch
+//! (`SATURN_TEST_ALLOW_LOOPBACK_SSRF`); env mutation can't race parallel tests.
 
 use saturn::tools::ToolResult;
 use wiremock::matchers::{header, method, path};
@@ -14,15 +11,13 @@ use crate::common::test_app_authed;
 
 #[tokio::test]
 async fn runtime_skips_forbidden_headers_from_stored_config() {
-    // SAFETY: env mutation in a test. This is the only test in this binary,
-    // so there's no parallel-test env race.
+    // SAFETY: env mutation; only test in this binary, so no parallel-test race.
     unsafe {
         std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
     }
 
     let upstream = MockServer::start().await;
-    // Match on the benign header so the mock only fires when X-Custom made it
-    // through; the forbidden-header assertion happens on received_requests.
+    // Mock gates on X-Custom; forbidden-header check is via received_requests.
     Mock::given(method("GET"))
         .and(path("/hook"))
         .and(header("X-Custom", "yes"))
@@ -39,8 +34,7 @@ async fn runtime_skips_forbidden_headers_from_stored_config() {
         .unwrap()
         .id;
 
-    // Seed the row directly — bypassing the create-time gate — to model a
-    // config stored before the gate existed.
+    // Seed the row directly (bypassing the create-time gate) to model pre-gate data.
     let int = saturn::db::create_integration(
         &pool,
         "http",

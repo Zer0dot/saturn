@@ -1,17 +1,14 @@
-//! The declarative tutorial script. EDIT THIS FILE to change copy, prompts,
-//! chips, ordering, anchors, or timings — the engine (`mod.rs`) and advance
-//! logic (`advance.rs`) render whatever this array says and never need touching.
+//! Declarative tutorial script — edit this file to change copy, prompts,
+//! chips, ordering, anchors, or timings. The engine (`mod.rs`) renders
+//! whatever this array says; never touch it for content changes.
 //!
-//! A step is just a Spotlight config + a body + an advance rule. The Spotlight
-//! types (`Anchor`, `Backdrop`, `DismissMode`, `ActionStyle`) are reused
-//! directly, so the script speaks the same vocabulary as the primitive.
+//! A step = a Spotlight config + body + advance rule, reusing Spotlight's
+//! `Anchor`/`Backdrop`/`DismissMode`/`ActionStyle` types directly.
 
 use crate::components::shell::spotlight::{ActionStyle, Anchor, Backdrop, Corner, DismissMode};
 
-/// System prompt set on the tutorial orchestrator at spawn (`POST /agents`).
-/// Validated live 2026-05-30 — produces a real bounded peer-debate (agents
-/// `send_message` each other, callback their verdicts) with no terminate junk.
-/// Rides on existing Saturn primitives; no runtime change needed.
+/// Orchestrator's spawn-time system prompt: drives a bounded peer-debate
+/// via `send_message` + callbacks, using existing primitives only.
 pub const ORCHESTRATOR_SYSTEM_PROMPT: &str = r#"You convene short debates between AI agents and report the result.
 When asked to gather perspectives or have figures/roles debate a question:
 
@@ -43,10 +40,8 @@ pub struct GoalChip {
 pub enum Body {
     /// Plain copy. `\n` is honored (rendered `white-space: pre-line`).
     Text(&'static str),
-    /// Step 2: preset goals (title + full-prompt preview) the user picks from,
-    /// plus a "Something else" option that reveals a text box, then a spawn
-    /// button (the button lives in the body, see `goal_picker.rs`). The prefill
-    /// is `chips[0]`, pre-selected.
+    /// Step 2: preset goals (title + prompt preview) plus "Something else" free
+    /// text and a spawn button (`goal_picker.rs`); `chips[0]` is prefilled.
     GoalPicker { chips: &'static [GoalChip] },
 }
 
@@ -54,8 +49,7 @@ pub enum Body {
 pub enum Placement {
     /// Centered modal.
     Center,
-    /// Floating in a viewport corner — non-blocking, for "watch" steps that
-    /// must stay clear of the swarm they narrate.
+    /// Floating in a viewport corner — non-blocking, clear of the swarm it narrates.
     Corner { corner: Corner },
     /// Pinned beside a DOM element (cutout hole when the backdrop is `Dim`).
     Anchored {
@@ -72,28 +66,20 @@ pub enum Advance {
     /// Step 2: the goal-picker renders its own spawn button (and BYOK/model
     /// gate); committing fires `POST /agents`. No Spotlight action row.
     Spawn,
-    /// Auto-advance when `when` fires, or after `fallback_ms` as a backstop so
-    /// the step can never stall. `action` is an optional manual button shown
-    /// alongside.
+    /// Auto-advance when `when` fires, or after `fallback_ms` as a backstop
+    /// so the step never stalls; `action` is an optional manual button too.
     Auto {
         when: AdvanceWhen,
         fallback_ms: u32,
         action: Option<StepAction>,
     },
-    /// Graduation: completes the tutorial the moment the user arms agent
-    /// creation (clicks the canvas +), handing them straight to the native
-    /// placement flow. `actions` are the alternative exit for users who'd
-    /// rather just finish without trying it.
+    /// Graduation: completes the tutorial when the user arms agent creation
+    /// (clicks canvas +); `actions` are the alternative exit without trying it.
     GraduateOnCreate(&'static [StepAction]),
 }
 
-/// Conditions the engine watches to auto-advance. See `advance.rs`.
-///
-/// Deliberately only "the team has assembled" — we do NOT gate steps on the
-/// debate progressing or a verdict landing. Those are unreliable to time, and a
-/// step whose copy asserts a swarm state we can't confirm reads as a lie. Steps
-/// past assembly are manual (the user reads + clicks) and say things that are
-/// true regardless of where the swarm is.
+/// Auto-advance conditions (see `advance.rs`). Deliberately only "team
+/// assembled" — debate progress can't be timed reliably or asserted honestly.
 #[derive(Clone, Copy, PartialEq)]
 pub enum AdvanceWhen {
     /// Graph has at least N nodes (orchestrator + sub-agents).
@@ -116,27 +102,19 @@ pub enum ActionKind {
     Url(&'static str),
 }
 
-// ── Action shorthands ───────────────────────────────────────────────────────
 const fn act(label: &'static str, style: ActionStyle, kind: ActionKind) -> StepAction {
     StepAction { label, style, kind }
 }
 
-// ── Goal-picker options ─────────────────────────────────────────────────────
-// The prefill MUST be one of the chips so the user can always get back to it
-// (clicking that chip restores it; it highlights on open). Otherwise the
-// default is unrecoverable once a chip is clicked.
+// The prefill MUST be one of the chips (clicking it restores/highlights it);
+// otherwise the default becomes unrecoverable once a chip is clicked.
 const GOAL_PRODUCT: &str = "Spawn three critics — a designer, an engineer, and a marketer — to debate the most beautifully-designed product of the past 5 years. Argue it out, then pick a winner.";
 const GOAL_FOCUS: &str = "Spawn three agents — a stoic, a strategist, and a meditator — to debate what I should focus on today. Return their verdict.";
 const GOAL_STARTUP: &str = "Spawn three agents — a builder, an investor, and a skeptic — to come up with the best AI-era startup idea. Argue it out, return the winning pitch.";
 
-// ── The script ──────────────────────────────────────────────────────────────
-// Past assembly (step 3) the flow is manual: we never gate copy on the debate
-// progressing or a verdict landing — those can't be timed, and a step that
-// asserts an unconfirmed swarm state reads as a lie. The swarm narrates itself
-// (moving particles, talking nodes); the tutorial spends the wait teaching the
-// one affordance friends found unintuitive — the canvas + button.
+// Past assembly the flow is manual — never gated on debate/verdict progress.
+// The wait is spent teaching the canvas + button (the one non-obvious affordance).
 pub const STEPS: &[Step] = &[
-    // 1 ── Hook ──────────────────────────────────────────────────────────────
     Step {
         body: Body::Text(
             "Saturn agents don't work alone. They spawn collaborators when they need them, debate amongst themselves, and only tap you when they need you.\n\nThey work together. They evolve together.\n\nLet's make some — 30 seconds.",
@@ -149,7 +127,6 @@ pub const STEPS: &[Step] = &[
             act("Show me \u{2192}", ActionStyle::Primary, ActionKind::Next),
         ]),
     },
-    // 2 ── Pick a goal (+ BYOK/model gate) ───────────────────────────────────────
     Step {
         body: Body::GoalPicker {
             chips: &[
@@ -163,7 +140,6 @@ pub const STEPS: &[Step] = &[
         dismiss: DismissMode::Required,
         advance: Advance::Spawn,
     },
-    // 3 ── Watch the team assemble ──────────────────────────────────────────────
     // The only auto-advance left: fires once the collaborators are on the canvas.
     Step {
         body: Body::Text(
@@ -178,22 +154,16 @@ pub const STEPS: &[Step] = &[
             action: None,
         },
     },
-    // 4 ── Your turn: the + (graduation) ──────────────────────────────────────────
-    // Hands-on finale. Point at the canvas +
-    // and invite the click. Clicking it arms creation → `GraduateOnCreate`
-    // completes the tutorial and hands the user to the native placement flow
-    // (canvas tooltip + a one-time naming toast) — graduating users skip the
-    // outro, which is correct: they're creating, not the moment to ask feedback.
-    // `[Not now →]` advances to the outro for users who'd rather just finish.
+    // Hands-on finale: invites a click on the canvas +. Clicking arms creation →
+    // `GraduateOnCreate`, skipping the outro (not the moment to ask for feedback).
     Step {
         body: Body::Text(
             "Your turn — this + is yours.\n\nClick it to drop an agent of your own on the canvas, anytime.",
         ),
         placement: Placement::Anchored {
             target: "tutorial-create-button",
-            // RightTop, not Right: the + sits at the top-left of the screen, so a
-            // vertically-centered card would clip under the top bar. Top-aligned
-            // puts the + at the card's top-left and hangs the card downward.
+            // RightTop, not Right: the + sits top-left, so a vertically-centered
+            // card would clip under the top bar; top-aligned hangs it downward.
             anchor: Anchor::RightTop,
             pad: 12.0,
         },
@@ -205,9 +175,7 @@ pub const STEPS: &[Step] = &[
             ActionKind::Next,
         )]),
     },
-    // 5 ── Outro ──────────────────────────────────────────────────────────────────
-    // The true end — so the feedback CTA lands after the user has been through
-    // the whole thing, never before the hands-on +.
+    // Feedback CTA lands last, after the hands-on + — never before it.
     Step {
         body: Body::Text(
             "That's the idea — you ask, they assemble. Their verdict lands in the chat when they're done.\n\nYour council can do far more than debate: ask it to spawn more agents, set up schedules, or connect to Telegram, Slack, and your tools.\n\nShortcuts: D · N · M · F · Esc",

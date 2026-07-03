@@ -3,8 +3,7 @@ use serde::Deserialize;
 use super::{api_call, get, post, BASE_URL};
 use crate::models::{AskedQuestion, AskedQuestionStatus, Asker};
 
-/// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`
-/// per `docs/api/models.md` → Callback.
+/// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`.
 #[derive(Debug, Deserialize)]
 pub struct AskerRef {
     pub kind: String,
@@ -12,9 +11,7 @@ pub struct AskerRef {
     pub id: Option<String>,
 }
 
-/// Pending user-facing callbacks from `GET /callbacks/pending`. Shape matches
-/// the `Callback` model — only the fields the visualizer consumes are listed
-/// (serde ignores unknown fields by default).
+/// Pending callbacks from `GET /callbacks/pending`; only fields the UI uses.
 #[derive(Debug, Deserialize)]
 pub struct PendingCallback {
     pub id: String,
@@ -26,9 +23,7 @@ pub struct PendingCallback {
     pub question: Option<String>,
     #[serde(default)]
     pub options: Option<Vec<String>>,
-    /// Batched ask: 2+ questions answered as one unit. Absent/empty for a
-    /// single-question ask. Lets the pending-callback prepopulate restore a
-    /// batched ask intact after reload/reconnect.
+    /// Batched ask (2+ questions as one unit); lets it restore intact after reload.
     #[serde(default)]
     pub sub_questions: Option<Vec<crate::models::SubQuestion>>,
     #[serde(default)]
@@ -45,15 +40,12 @@ pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
     .await
 }
 
-/// One of the current user's outbound ephemeral asks from `POST /agents/{id}/ask`.
-/// Returned by `GET /callbacks/asked`. Pending entries have `response_payload = None`;
-/// fulfilled entries carry the fork's reply inline.
+/// Outbound ephemeral ask (`GET /callbacks/asked`); no response_payload = pending.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AskedCallback {
     pub id: String,
-    /// The fork that's answering. Persistent target is reachable via the
-    /// fork's `ephemeral_parent_id`.
+    /// The fork that's answering; persistent target via `ephemeral_parent_id`.
     pub to_agent: String,
     pub created_at: i64,
     #[serde(default)]
@@ -64,7 +56,7 @@ pub struct AskedCallback {
     pub response_payload: Option<String>,
 }
 
-#[allow(dead_code)] // bootstrap surface for the asked-questions panel — pending follow-up
+#[allow(dead_code)] // bootstrap surface for the asked-questions panel
 pub async fn fetch_asked_callbacks() -> Result<Vec<AskedCallback>, String> {
     api_call(
         get(&format!("{BASE_URL}/callbacks/asked")),
@@ -82,8 +74,7 @@ pub struct AskAgentResponse {
     pub callback_id: String,
 }
 
-/// Fork the target agent into a one-turn ephemeral responder.
-/// `POST /agents/{id}/ask` — see docs/api/http.md.
+/// Fork the target agent into a one-turn ephemeral responder (`POST /agents/{id}/ask`).
 pub async fn ask_agent(
     target_id: &str,
     question: &str,
@@ -102,16 +93,12 @@ pub async fn ask_agent(
     .await
 }
 
-/// One row from `GET /agents/{id}/asked-questions` — the `Callback` shape,
-/// limited to the fields the Asked tab consumes (serde ignores the rest). All
-/// nullable fields are `#[serde(default)]` so an older Saturn that predates
-/// `resolved_at`/`fail_reason` still parses (resolution time then falls back to
-/// `created_at`).
+/// Row from `GET /agents/{id}/asked-questions`; missing fields default (old rows).
 #[derive(Debug, Deserialize)]
 pub struct AskedQuestionRow {
     pub id: String,
     pub asker: AskerRef,
-    /// The answering ephemeral fork. The persistent target is the route param.
+    /// The answering ephemeral fork; persistent target is the route param.
     pub to_agent: String,
     pub created_at: i64,
     pub status: String,
@@ -135,9 +122,7 @@ impl From<AskedQuestionRow> for AskedQuestion {
             _ => Asker::System,
         };
         let options = row.options.unwrap_or_default();
-        // SSE timestamps are `Date::now()` millis (net/sse.rs); server seconds
-        // × 1000 keeps hydrated and live rows on the same scale. `resolved_at`
-        // falls back to `created_at` when absent.
+        // SSE timestamps are millis; ×1000 keeps hydrated rows on the same scale.
         let resolved_at_ms = row.resolved_at.unwrap_or(row.created_at) as f64 * 1000.0;
         let status = match row.status.as_str() {
             "fulfilled" => AskedQuestionStatus::Resolved {
@@ -163,8 +148,7 @@ impl From<AskedQuestionRow> for AskedQuestion {
     }
 }
 
-/// Every question asked of an agent (all asker kinds), newest first, paginated.
-/// Canvas-shared: `GET /agents/{id}/asked-questions?limit=&offset=`.
+/// Every question asked of an agent, newest first, paginated.
 pub async fn fetch_asked_questions(
     agent_id: &str,
     limit: u32,

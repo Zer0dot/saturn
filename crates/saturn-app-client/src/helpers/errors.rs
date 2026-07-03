@@ -1,22 +1,13 @@
-//! Centralized API-error surfacing. Replaces the prior
-//! `web_sys::console::warn_1(&format!("{name} failed: {e}").into())` pattern
-//! at REST-call sites. Posts an error toast AND mirrors to the console so the
-//! debugging signal isn't lost.
-//!
-//! Use this anywhere a `Result<_, String>` from `net::api` is being inspected.
-//! Don't use it for expected non-errors (e.g. 401 on bootstrap when the user
-//! isn't logged in yet — those have their own flow paths).
+//! Centralized API-error surfacing: posts an error toast and mirrors to
+//! `console.warn`. Use for `Result<_, String>` from `net::api`; skip for
+//! expected non-errors (e.g. bootstrap 401 when logged out).
 
 use dioxus::prelude::*;
 
 use crate::models::{ToastKind, ToastState};
 
-/// Push an error toast with `"{context}: {err}"` and write the same string to
-/// `console.warn`. Caller passes the `ToastState` signal (captured from
-/// context). `context` is the human-readable operation name — usually the
-/// `net::api` function name without the prefix, e.g. `"Load chat history"`.
-/// `err` is anything that `Display`s: the `String` returned by `net::api::*`
-/// helpers, an `AuthError`, or whatever other `Error` type a call surface.
+/// Push an error toast `"{context}: {err}"` and mirror to `console.warn`.
+/// `context` is the human-readable operation name; `err` is anything `Display`.
 pub fn report_api_error<E: std::fmt::Display>(
     toasts: &mut Signal<ToastState>,
     context: &str,

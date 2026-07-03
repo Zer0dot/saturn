@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 
-/// Physical state of a node on the canvas. Lives in its own signal
-/// (`NodePositions`) so that drag + sim writes at 60Hz don't invalidate
-/// subscribers of the topology-only `GraphState` signal (AgentPanel,
-/// HistoryView). See the position-signal split in CLAUDE.md.
+/// Physical node state. Lives in its own signal (`NodePositions`) so 60Hz
+/// drag/sim writes don't invalidate topology-only `GraphState` subscribers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Position {
     pub x: f64,
@@ -28,8 +26,7 @@ impl Default for Position {
 }
 
 impl Position {
-    /// Fresh position at (x, y) with default physics. Use for placing new
-    /// nodes via drag-from-sidebar or bootstrap fallback.
+    /// Fresh position at (x, y) with default physics.
     pub fn at(x: f64, y: f64) -> Self {
         Self {
             x,
@@ -43,23 +40,17 @@ impl Position {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NodePositions {
     pub positions: HashMap<String, Position>,
-    /// True once we've received the viz-server `Welcome` snapshot (or the
-    /// fallback bootstrap timeout has fired). Until then, the entries in
-    /// `positions` are seeded ring fallbacks from `initial_position_for()`,
-    /// not the user's saved layout. The auto-fit effect gates on this.
+    /// True once the WS `Welcome` snapshot (or bootstrap fallback timeout)
+    /// arrived; before that, positions are seeded ring fallbacks, not the
+    /// saved layout. The auto-fit effect gates on this.
     pub authoritative: bool,
-    /// True once the first WS `Welcome` has applied server-persisted
-    /// positions. Distinct from `authoritative`, which the bootstrap fallback
-    /// timeout flips on its own even when no Welcome ever arrives — so it
-    /// can't gate the seed. Reconnect Welcomes check this to avoid snapping
-    /// sim-drifted nodes back to their stored drop points (the reconnect
-    /// rubber-band).
+    /// True once the first WS `Welcome` applied server-persisted positions.
+    /// Distinct from `authoritative` (which the fallback timeout also flips);
+    /// reconnect Welcomes check this so sim-drifted nodes don't snap back.
     pub seeded: bool,
-    /// True after the auto-fit effect has written its initial camera. Until
-    /// then GraphLayer must stay empty — otherwise nodes paint once at the
-    /// default camera transform and then snap again when fit lands, which
-    /// the user sees as "nodes appear in the middle, then jump." Set in the
-    /// same write as the camera so the next paint sees both at once.
+    /// True after auto-fit wrote its initial camera. GraphLayer stays empty
+    /// until then, or nodes paint at the default transform and visibly jump.
+    /// Set in the same write as the camera so one paint sees both.
     pub display_ready: bool,
 }
 
@@ -68,10 +59,8 @@ impl NodePositions {
         self.positions.get(id).map(|p| (p.x, p.y))
     }
 
-    /// Upsert a position. Preserves existing velocity/mass/pinned if the
-    /// entry already exists; only x/y are overwritten. Used by SSE handlers
-    /// where a spawn event shouldn't clobber whatever drift the sim has
-    /// since.
+    /// Upsert x/y only, preserving velocity/mass/pinned so SSE spawn events
+    /// don't clobber sim drift.
     pub fn upsert_xy(&mut self, id: String, x: f64, y: f64) {
         self.positions
             .entry(id)

@@ -1,15 +1,10 @@
 //! Locks the tool-definition shape every provider sees.
 //!
-//! 1. genai's Anthropic adapter special-cases certain tool *names* (currently
-//!    just `web_search`): it stamps `type: web_search_20250305` and DROPS the
-//!    `input_schema`. The result is a tool that strict gateways (MiniMax via
-//!    OpenCode) reject with "function name or parameters is empty (2013)", and
-//!    that on real Claude silently routes to Anthropic's native web search
-//!    instead of Saturn's own handler. No builtin tool may use such a name —
-//!    this is why the web-search tool is registered as `search_web`.
-//! 2. genai serializes `Tool.schema` verbatim into `input_schema`, so every
-//!    builtin must carry `Some(object)`; a missing schema also trips 2013 on
-//!    strict providers.
+//! genai's Anthropic adapter special-cases tool name `web_search`, stamping a
+//! native builtin and dropping `input_schema` — this 400s on strict gateways
+//! and bypasses Saturn's handler, so no builtin may use that name (ours is
+//! `search_web`); genai also serializes `Tool.schema` verbatim, so every
+//! builtin needs `Some(object)` or strict providers reject it too.
 
 use saturn::tools::get_tool_definitions;
 

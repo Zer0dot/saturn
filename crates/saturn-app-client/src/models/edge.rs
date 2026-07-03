@@ -9,20 +9,11 @@ pub struct Edge {
     pub message_count: u32,
     pub last_message_at: Option<f64>,
     pub pending_callbacks: HashSet<String>,
-    /// True when this edge represents a parent→child spawn relationship,
-    /// set by SSE `agent.spawned` and by bootstrap reconstruction from
-    /// `node.parent_id`. Spawn edges persist regardless of message recency
-    /// so hierarchical topology stays visible after reloads and idle periods.
+    /// Parent→child spawn edge (agent.spawned or parent_id); persists past TTL.
     pub is_spawn: bool,
-    /// Messages on this edge still in the recipient's inbox (processed=0).
-    /// Sourced from `/graph` on bootstrap. Keeps the edge rendered past TTL
-    /// when there's queued work so "there are inbox messages" and "there's a
-    /// visible connection" never disagree.
+    /// Unprocessed inbox count (from `/graph`); edge rendered past TTL while queued.
     pub unprocessed_count: u32,
-    /// Agent-to-agent callbacks from `from` → `to` with status `pending`.
-    /// Sourced from `/graph` on bootstrap. Bypasses TTL like `unprocessed_count`.
-    /// User-facing callbacks (`ask_user`) are tracked separately in AskUserState
-    /// and not counted here.
+    /// Pending agent callbacks (from/to); bypasses TTL, excludes `ask_user`.
     pub pending_callback_count: u32,
 }
 
@@ -49,10 +40,7 @@ impl Edge {
         1.0 + (1.0 + self.message_count as f64).ln()
     }
 
-    /// Whether this edge has anything worth rendering at all. Returns false
-    /// only for empty / never-used edges (no spawn flag, no messages, no
-    /// queued work). Visual fade is handled separately via `opacity()` — this
-    /// check is purely "does the edge represent a real relationship."
+    /// True unless empty (no spawn/messages/queued work); fade lives in `opacity()`.
     pub fn should_render(&self) -> bool {
         self.is_spawn
             || self.message_count > 0
@@ -61,10 +49,8 @@ impl Edge {
             || self.last_message_at.is_some()
     }
 
-    /// Render opacity at `now` (seconds since epoch). Spawn edges and live
-    /// edges (unprocessed / pending callback) stay at 1.0. Historical edges
-    /// fade linearly from 1.0 at their last message down to `min_opacity`
-    /// over `fade_duration_secs`, then stay at the floor indefinitely.
+    /// Opacity at `now`: spawn/live edges (unprocessed/pending) stay 1.0; others
+    /// fade linearly to `min_opacity` over `fade_duration_secs`, then hold floor.
     pub fn opacity(&self, now: f64, fade_duration_secs: f64, min_opacity: f64) -> f64 {
         if self.is_spawn || self.unprocessed_count > 0 || self.pending_callback_count > 0 {
             return 1.0;

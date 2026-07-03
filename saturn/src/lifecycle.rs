@@ -1,11 +1,10 @@
 //! Shared agent-termination path.
 //!
-//! Used by both the HTTP `POST /agents/:id/terminate` endpoint and the
-//! auto-termination triggered when an ephemeral agent fulfills its spawn
-//! callback. Fails pending obligations (cascades CallbackFailed to children
-//! that were awaiting this agent), fails any user-facing callbacks this agent
-//! was waiting on, atomically transitions status to Terminated, cleans up the
-//! per-agent workspace, and emits AgentTerminated.
+//! Used by the HTTP terminate endpoint and ephemeral auto-termination on
+//! spawn-callback fulfillment. Fails pending obligations (cascading
+//! CallbackFailed to waiting children), fails user-facing callbacks,
+//! atomically transitions status to Terminated, cleans the workspace, emits
+//! AgentTerminated.
 
 use crate::config::WorkspaceConfig;
 use crate::db::{self, AgentStatus};
@@ -26,24 +25,20 @@ pub struct TerminateOutcome {
     /// User-facing callbacks the agent was awaiting; each was marked failed
     /// with reason `asker_terminated`.
     pub user_callbacks_failed: usize,
-    /// Agent-targeted callbacks this agent was awaiting (from=self, to=other agent).
-    /// Only populated when the dying agent is ephemeral — this is the downward
-    /// cascade trigger for nested ephemeral forks. Each callback's `to_agent`
-    /// is fed to `maybe_auto_terminate_after_callback` so downstream forks
-    /// unwind without orphans. Always 0 for persistent agents.
+    /// Agent-targeted callbacks this dying agent was awaiting; only populated
+    /// when it's ephemeral — cascades via `maybe_auto_terminate_after_callback`
+    /// so nested ephemeral forks unwind without orphans. Always 0 for persistent agents.
     pub outgoing_asks_failed: usize,
 }
 
-/// Shared per-callback core of the `fail_*_and_emit` paths: emits
-/// `CallbackFailed`, then — when `cascade` carries a target — fires the
-/// `auto_terminate_after_callback` hook for it, warning (not failing) on
-/// cascade errors so one bad fork can't abort the rest of the teardown.
-/// `cascade` bundles the workspace + interrupt-map context with the target
-/// agent id because the user-callback path has neither a cascade nor access
-/// to that context.
+/// Shared core of the `fail_*_and_emit` paths: emits `CallbackFailed`, then —
+/// if `cascade` has a target — fires `auto_terminate_after_callback`,
+/// warning (not failing) on cascade errors so one bad fork can't abort the
+/// rest of the teardown. `cascade` bundles workspace/interrupt-map/target id
+/// (the user-callback path has neither).
 ///
-/// Box::pin breaks the cycle in the async-fn type graph (terminate →
-/// fail_*_and_emit → maybe_auto_terminate_after_callback → terminate).
+/// `Box::pin` breaks the async-fn type cycle: terminate → fail_*_and_emit →
+/// maybe_auto_terminate_after_callback → terminate.
 async fn emit_callback_failed_and_cascade(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -87,15 +82,11 @@ async fn fail_obligations_and_emit(
 ) -> Result<usize, sqlx::Error> {
     let obligations = db::fail_pending_obligations(pool, agent_id, reason).await?;
     for cb in &obligations {
-        // Cascade auto-termination to agent-askers whose spawn_callback is
-        // this just-failed callback. Without this hook, an ephemeral fork
-        // waiting for the responder's answer lingers Idle until its
-        // idle_timeout — fine for persistent agents (they survive the
-        // failure and process the `callback_failed` inbox message normally),
-        // but ephemeral forks have nothing else to do. The hook is a
-        // no-op for agents without `auto_terminate_after_callback` set or
-        // whose spawn_callback doesn't match this id, so it's safe to fire
-        // unconditionally for every agent-asker.
+        // Cascades auto-termination to agent-askers whose spawn_callback matches
+        // this failed callback — without it, an ephemeral fork with nothing
+        // else to do would linger Idle until idle_timeout. No-op (safe to call
+        // unconditionally) when auto_terminate_after_callback isn't set or the
+        // spawn_callback doesn't match.
         let cascade = match &cb.asker {
             db::MessageSender::Agent(asker_agent) => {
                 Some((workspace, interrupt_map, asker_agent.as_str()))
@@ -104,12 +95,9 @@ async fn fail_obligations_and_emit(
         };
         emit_callback_failed_and_cascade(pool, events_tx, &cb.id, reason.as_str(), cascade).await;
 
-        // User-asker callbacks also need a `UserCallbackFailed` SSE so the
-        // asking user's UI can clear the pending question. `fail_pending_obligations`
-        // skips the inbox-message-insert for these (users have no inbox); SSE
-        // is the only delivery channel. Agent/system askers don't need a
-        // second event (the agent's inbox already got a `callback_failed`
-        // message; system askers have nothing listening).
+        // User-asker callbacks need a `UserCallbackFailed` SSE too — users have
+        // no inbox, so `fail_pending_obligations` skips the insert and SSE is
+        // the only delivery channel. Agent/system askers don't need a second event.
         if let db::MessageSender::User(asker_user) = &cb.asker {
             events::emit(
                 events_tx,
@@ -147,21 +135,10 @@ pub(crate) async fn fail_user_callbacks_and_emit(
     }
 }
 
-/// Downward-cascade step for ephemeral agents. Fails callbacks where the dying
-/// agent was the asker (agent-asker rows matching the dying agent's id), emits
-/// `CallbackFailed` events, and fires the `auto_terminate_after_callback` hook
-/// for each callback's `to_agent` — which is how a chain of nested ephemeral
-/// forks unwinds.
-///
-/// Only called from `terminate` when the dying agent is ephemeral
-/// (`ephemeral_parent_id IS NOT NULL`). For persistent agents, outgoing asks
-/// are left pending — the responder can still answer (the response message
-/// just lands in the now-terminated asker's inbox).
-///
-/// **Async recursion**: this function calls `maybe_auto_terminate_after_callback`
-/// which calls `terminate` which calls this function for the next-deeper fork.
-/// The recursive call is `Box::pin`-wrapped to bound the future size; depth is
-/// bounded by the actual ephemeral chain depth (in practice 2-3 hops).
+/// Downward-cascade for ephemeral agents: fails callbacks where the dying
+/// agent was the asker and cascades `auto_terminate_after_callback` to
+/// unwind nested forks (persistent agents skip this — asks stay pending).
+/// Recurses via `terminate`; `Box::pin`-wrapped to bound the future size.
 pub(crate) async fn fail_outgoing_asks_and_emit(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -187,22 +164,10 @@ async fn cleanup_workspace_and_emit_terminated(
     agent_id: &str,
     reason: &str,
 ) {
-    // Emit BEFORE the workspace cleanup awaits. `terminate` signaled the
-    // interrupt watch immediately before calling this function; when the
-    // caller is the executor's tool loop (auto-terminate-after-callback path
-    // via `send_message`), the `tokio::select!` racing `interrupt_rx.changed()`
-    // will drop this future at the first `.await` below. The two
-    // `events::emit` calls are synchronous (`broadcast::Sender::send`), so
-    // putting them above the workspace cleanup guarantees they land in the
-    // broadcast channel before any yield point — otherwise the SSE clients
-    // never learn the agent terminated and render it as "executing" forever.
-    // Orphaned workspace dirs on cancellation are an acceptable lesser harm.
-    //
-    // Also: `transition_agent_status` writes the DB row but doesn't broadcast,
-    // and the dispatcher's post-turn Executing→Idle attempt fails silently
-    // once the row is already Terminated — so without these events,
-    // persistent-agent UIs render forever-stuck in their last-seen
-    // pre-terminate status.
+    // Emit before the workspace-cleanup await: a racing `tokio::select!` can
+    // drop this future there, and these are the only SSE signals of
+    // termination (`transition_agent_status` never broadcasts) — skipping
+    // them strands persistent-agent UIs on "executing" forever.
     events::emit(
         events_tx,
         SystemEvent::AgentStatusChanged {
@@ -236,14 +201,11 @@ async fn cleanup_workspace_and_emit_terminated(
     }
 }
 
-/// Terminate an agent. The `cause` is propagated to the executor's interrupt
-/// channel so the history framing for any mid-turn LLM round matches *why*
-/// the agent is being torn down. Always signals `InterruptCause::Terminated`
-/// on the agent's interrupt channel — the executor uses that to halt any
-/// in-flight LLM round without writing a misleading "[Turn ..." entry into
-/// the (now-final) history. The `reason` is the granular wire string carried
-/// on the `AgentTerminated` SSE event ("forced", "expired",
-/// "ephemeral_completed", "ephemeral_setup_failed").
+/// Terminate an agent. Always signals `InterruptCause::Terminated` on the
+/// agent's interrupt channel so the executor halts any in-flight LLM round
+/// without writing a misleading "[Turn ..." entry into the now-final history.
+/// `reason` is the granular wire string on the `AgentTerminated` SSE event
+/// ("forced", "expired", "ephemeral_completed", "ephemeral_setup_failed").
 pub async fn terminate(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -303,30 +265,25 @@ pub async fn terminate(
 /// the interrupt channel is signaled so any mid-turn LLM round yields.
 #[derive(Debug)]
 pub struct StopOutcome {
-    /// Whether the agent was in `Executing` status when stop fired. Visualizer
-    /// uses this to decide whether to expect a follow-on `agent.interrupted`
-    /// event.
+    /// Whether the agent was `Executing` when stop fired — visualizer uses
+    /// this to decide whether to expect a follow-on `agent.interrupted` event.
     pub was_executing: bool,
     /// Callbacks this agent was obliged to fulfill; each was marked failed
     /// with reason `responder_stopped`.
     pub obligations_failed: usize,
 }
 
-/// Halt a single agent's current activity without terminating it. Fails this
-/// agent's pending inbound obligations (so askers — agents/users/ephemeral
-/// forks — get unblocked instead of waiting on a halted responder), signals
-/// the interrupt channel so any mid-turn LLM round yields with a
-/// `[Turn stopped by operator...]` history entry, and emits `AgentStopped`.
+/// Halt an agent's current activity without terminating it: fails its
+/// pending inbound obligations (askers get unblocked instead of waiting on a
+/// halted responder), signals the interrupt channel so any mid-turn LLM
+/// round yields with a `[Turn stopped by operator...]` entry, and emits
+/// `AgentStopped`.
 ///
-/// Does NOT transition status — `post_turn_cleanup` flips Executing→Idle
-/// naturally when the interrupted turn returns. Does NOT clean up the
-/// workspace. Does NOT fail this agent's outgoing asks (other agents'
-/// obligations to this one stay valid; their response just lands in this
-/// agent's inbox for later).
+/// Does NOT transition status (`post_turn_cleanup` flips Executing→Idle when
+/// the interrupted turn returns), clean up the workspace, or fail outgoing
+/// asks (other agents' obligations to this one stay valid).
 ///
-/// Returns `Err(StopError::AlreadyTerminated)` when the target is terminated;
-/// the API handler maps that to a 409. A missing agent returns
-/// `Err(StopError::NotFound)` → 404.
+/// Errors: `AlreadyTerminated` → 409, `NotFound` → 404.
 pub async fn stop_agent(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -400,10 +357,9 @@ impl std::fmt::Display for StopError {
 
 impl std::error::Error for StopError {}
 
-/// Called after an agent fulfills a callback. If that agent was spawned with
-/// `auto_terminate_after_callback=true` and the callback being fulfilled is
-/// the one created at its spawn, terminate the agent. No-op otherwise.
-/// Returns true if termination was triggered.
+/// Called after an agent fulfills a callback. If it was spawned with
+/// `auto_terminate_after_callback=true` and this is its spawn callback,
+/// terminate it (no-op otherwise). Returns true if termination triggered.
 pub async fn maybe_auto_terminate_after_callback(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,

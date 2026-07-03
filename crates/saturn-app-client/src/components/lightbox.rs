@@ -3,10 +3,8 @@ use dioxus::prelude::*;
 use crate::components::shell::ModalBackdrop;
 use crate::models::LightboxState;
 
-/// Full-screen image viewer. Mounted at the App root; renders nothing when
-/// `LightboxState.url` is `None`. Click on backdrop or Esc closes (Esc is
-/// inherited from `ModalBackdrop`); click on the image itself does nothing
-/// (so accidental clicks don't dismiss it).
+/// Full-screen image viewer, mounted at App root; empty when no URL is set.
+/// Backdrop click or Esc closes; clicks on the image itself don't dismiss.
 #[component]
 pub fn Lightbox() -> Element {
     let mut lightbox = use_context::<Signal<LightboxState>>();

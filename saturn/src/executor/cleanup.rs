@@ -7,16 +7,14 @@ use super::setup::BatchItem;
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
-    /// Step 5: Mark every batched message processed (atomically), emit a
-    /// `MessageProcessed` event per message, and run post-turn compaction.
+    /// Step 5: mark batch processed, emit MessageProcessed events, run post-turn compaction.
     pub(super) async fn post_turn_cleanup(
         &self,
         agent: &Agent,
         batch: &[BatchItem],
         interrupted: bool,
     ) -> Result<(), ExecutorError> {
-        // All-or-nothing: a crash mid-batch must not leave some siblings
-        // re-deliverable while their content already landed in this turn.
+        // All-or-nothing: a crash mid-batch must not re-deliver already-landed siblings.
         let ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
         db::mark_messages_processed(&self.pool, &ids).await?;
         for id in &ids {
@@ -40,7 +38,7 @@ impl ExecutorContext {
             agent.id, batch_len
         );
 
-        // Post-turn compaction — compact now so the NEXT message doesn't wait
+        // Compact now so the next message doesn't wait.
         let (history, token_count) =
             context::get_history_with_token_count(&self.pool, &agent.id).await?;
         if token_count >= self.context_config.compact_threshold {
@@ -74,18 +72,13 @@ impl ExecutorContext {
             }
         }
 
-        // Skill scout: opportunistically review recent work and maybe author a
-        // skill. Runs AFTER compaction so the scout's snapshot reflects the
-        // compacted history. Persistent agents only; the spawn is a few DB
-        // inserts — the scout fork itself runs later via the dispatcher.
+        // After compaction so the scout snapshot reflects compacted history.
         self.maybe_fire_skill_scout(agent).await;
 
         Ok(())
     }
 
-    /// Activity-gated skill-scout fire. No-op unless: persistent agent,
-    /// skills + scout enabled, interval reached with substantive work since
-    /// the last fire, and no scout already live for this parent (overlap-skip).
+    /// Activity-gated skill-scout fire; no-op unless enabled, due, and none live.
     async fn maybe_fire_skill_scout(&self, agent: &Agent) {
         if agent.ephemeral_parent_id.is_some() {
             return; // no scout-of-fork
@@ -127,12 +120,7 @@ impl ExecutorContext {
         }
     }
 
-    /// The concrete model string to store on the scout fork: per-agent
-    /// `skill_scout_model` override → `config.skills.scout.default_model`, with a
-    /// tier keyword resolved through the tier table here. A raw-alias override is
-    /// honored (passed through for the dispatcher to resolve); a tier-keyword
-    /// default is resolved now, because the dispatcher's `resolve_agent_model`
-    /// does not understand tier keywords and would hand the bare keyword to genai.
+    /// Scout model: per-agent override → `scout.default_model`; tiers resolve here.
     async fn resolve_scout_model(&self, agent: &Agent) -> Option<String> {
         let per_agent = match db::get_skill_scout_model(&self.pool, &agent.id).await {
             Ok(m) => m,

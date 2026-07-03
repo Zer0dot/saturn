@@ -16,36 +16,34 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
 
-    // Parse flags
     let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
 
-    // Track which arg indices are consumed by flags so we can find positional args by exclusion
+    // Indices consumed by flags, used to find positional args by exclusion.
     let mut consumed_indices = std::collections::HashSet::new();
     consumed_indices.insert(0); // binary name
 
-    // Parse default model flag: --default-model cheap|normal|powerful
+    // --default-model cheap|normal|powerful
     let default_model_arg = args
         .windows(2)
         .enumerate()
         .find(|(_, w)| w[0] == "--default-model")
         .map(|(i, w)| {
-            consumed_indices.insert(i); // the flag
-            consumed_indices.insert(i + 1); // the value
+            consumed_indices.insert(i);
+            consumed_indices.insert(i + 1);
             w[1].as_str()
         });
 
-    // Parse port flag: -p PORT
+    // -p / --port PORT
     let port_arg = args
         .windows(2)
         .enumerate()
         .find(|(_, w)| w[0] == "-p" || w[0] == "--port")
         .map(|(i, w)| {
-            consumed_indices.insert(i); // the flag
-            consumed_indices.insert(i + 1); // the value
+            consumed_indices.insert(i);
+            consumed_indices.insert(i + 1);
             w[1].as_str()
         });
 
-    // Mark single-char flags
     for (i, a) in args.iter().enumerate() {
         if a == "-q" || a == "--quiet" {
             consumed_indices.insert(i);
@@ -59,7 +57,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(_, s)| s.as_str())
         .find(|a| !a.starts_with('-'));
 
-    // Help flag
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "Usage: {} [-q|--quiet] [--default-model tier] [-p port] [message]",
@@ -83,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(0);
     }
 
-    // Initialize logging (RUST_LOG takes precedence if set)
+    // RUST_LOG takes precedence over the quiet-flag default filter.
     let filter = if env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
     } else {
@@ -92,11 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    // SSRF guard bypass is test-only. If the env var is set in production
-    // (e.g. somebody copy-pasted it from a CI script into a Dockerfile),
-    // every HTTP integration will silently accept loopback / RFC1918 / cloud
-    // metadata URLs — exactly the bypass the guard exists to close. Log
-    // loudly so operators see it on startup.
+    // SSRF-guard bypass is test-only; in prod it would let HTTP integrations
+    // reach loopback/RFC1918/cloud metadata — warn loudly at startup.
     if std::env::var_os(saturn::tools::ssrf_guard::TEST_BYPASS_ENV).is_some() {
         tracing::warn!(
             "{} is set — SSRF guard is disabled. This env var is for tests only; \
@@ -105,24 +99,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Load configuration (file + env vars)
     let mut config = Config::load().unwrap_or_else(|e| {
         tracing::warn!("Failed to load config, using defaults: {}", e);
         Config::default()
     });
 
-    // CLI override for default model tier
     if let Some(tier) = default_model_arg {
         config.dispatcher.default_model = tier.to_string();
     }
 
-    // Session secret is required — there is no default. The visualizer's
-    // collaboration layer will share this same secret to authenticate
-    // WebSocket connections from the same cookie. Fail loudly if missing
-    // or too short (axum-extra's `Key::derive_from` requires ≥32 bytes).
+    // Required, no default; shared with the visualizer collab layer for the
+    // same session cookie. Must be ≥32 bytes or fail loudly.
     let session_secret = match config.session.secret.as_deref() {
         Some(s) if s.len() >= 32 => s.to_string(),
-        // Non-empty but too short → length-specific message.
         Some(s) if !s.is_empty() => {
             eprintln!(
                 "FATAL: SATURN_SESSION__SECRET must be at least 32 bytes. Generate one with:\n  \
@@ -130,7 +119,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             std::process::exit(1);
         }
-        // Empty string OR None — same operator action either way.
         _ => {
             eprintln!(
                 "FATAL: SATURN_SESSION__SECRET is not set. Generate one with:\n  \
@@ -141,20 +129,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     };
-    // Expand the secret into the 64 bytes that `cookie::Key::from` requires.
-    // SHA-512 of the secret is deterministic, uniform, and exactly 64 bytes.
+    // SHA-512 expands the secret to the exact 64 bytes `cookie::Key::from` needs.
     let session_key = {
         use sha2::{Digest, Sha512};
-        // SHA-512 (not a KDF) for the same reason as credentials.rs: input is
-        // a high-entropy operator-supplied secret, not a password.
+        // Not a KDF: input is a high-entropy operator secret, not a password.
         let digest = Sha512::digest(session_secret.as_bytes());
         axum_extra::extract::cookie::Key::from(&digest)
     };
 
-    // Credential encryption key — used to encrypt-at-rest the values in the
-    // `credentials` table (integration bearer tokens, API keys, webhook
-    // shared secrets). Must be set explicitly. Same loud-fail idiom as the
-    // session secret above.
+    // Encrypts-at-rest the `credentials` table; required, same loud-fail idiom.
     let credential_key = match config.credentials.key.as_deref() {
         Some(s) if s.len() >= 32 => Arc::new(CredentialKey::from_secret(s)),
         Some(s) if !s.is_empty() => {
@@ -175,15 +158,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Scrub `SATURN_*` from this process's `/proc/<pid>/environ`. Both secrets
-    // above have been read into in-memory structs (CredentialKey, session
-    // signing key) at this point, so libc-getenv lookups for them won't
-    // happen again. Closes the residual Crit #4 sub-vector where an agent
-    // that escalates to root inside the container (e.g. via a malicious
-    // dpkg postinst — the package-manager-hook bypass that survives the
-    // sudoers scope-down) reads /proc/<saturn-pid>/environ to recover keys.
-    // MUST run before any thread is spawned: the scrub mutates memory
-    // shared with libc's `environ` pointer array.
+    // Scrub SATURN_* from /proc/self/environ so a root-escalated agent can't
+    // recover secrets from environ. MUST run before any thread spawns —
+    // mutates memory shared with libc's `environ` array.
     match saturn::env_scrub::scrub_env_block_by_prefix(&["SATURN_"]) {
         Ok(n) if n > 0 => {
             tracing::info!(
@@ -192,8 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Ok(_) => {
-            // Probably running under `cargo run` with secrets in saturn.toml
-            // rather than env. No-op is fine.
+            // No entries — secrets likely came from saturn.toml, not env.
         }
         Err(e) => {
             tracing::warn!(
@@ -203,16 +179,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Sanity check tier shape from saturn.toml before touching the DB —
-    // catches an invalid `dispatcher.default_model` before any other side
-    // effect. The real `ResolvedTiers` is built below (after pool init)
-    // because it overlays DB-stored settings on top of saturn.toml defaults.
+    // Validate tier shape before any side effect; the real ResolvedTiers is
+    // built after pool init (it overlays DB-stored settings).
     if let Err(e) = config.resolve_tiers() {
         eprintln!("Invalid tier configuration: {}", e);
         std::process::exit(1);
     }
 
-    // CLI port override
     if let Some(port_str) = port_arg {
         config.api.port = port_str.parse().unwrap_or_else(|_| {
             eprintln!("Invalid port '{}'. Must be a number.", port_str);
@@ -220,21 +193,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Ensure data directory exists (based on config path)
     if let Some(parent) = std::path::Path::new(&config.database.path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
 
-    // Ensure upload directory exists
     if config.uploads.enabled {
         std::fs::create_dir_all(&config.uploads.dir)?;
     }
 
-    // Create workspace directory structure if isolation is enabled.
-    // chown to the configured bash.user so agents (which run as that user
-    // via runuser) can git worktree / npm install / etc. without sudo.
+    // chown to bash.user so agents (which run as that user via runuser)
+    // can git worktree / npm install / etc. without sudo.
     if config.workspace.enabled {
         let root = &config.workspace.root;
         let shared_dir = std::path::Path::new(root).join("shared");
@@ -255,19 +225,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Loaded staged canvas import into the runtime database");
     }
 
-    // Create database pool
     let pool = saturn::create_pool(&config.database).await?;
     saturn::run_migrations(&pool).await?;
 
-    // Seed sentinel system user. Owns BYOK provider-key rows in the
-    // credentials table via the existing owner_user_id FK; filtered from
-    // GET /users so it never appears as an assignable canvas participant.
+    // Seed sentinel system user: owns BYOK provider-key rows (owner_user_id
+    // FK), filtered from GET /users so it's never an assignable participant.
     saturn::db::ensure_system_user(&pool).await?;
 
-    // Reindex skills from disk into the DB. Operator edits outside the API
-    // (drop a Claude Skills directory into config.skills.dir) reconcile here.
-    // Errors are logged + non-fatal — startup must not abort because one
-    // SKILL.md is malformed.
+    // Reindex skills from disk (reconciles operator edits outside the API);
+    // errors are non-fatal so a malformed SKILL.md can't abort startup.
     if config.skills.enabled {
         if let Err(e) =
             saturn::skills::index::reindex_skills(&pool, std::path::Path::new(&config.skills.dir))
@@ -286,19 +252,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Reject misconfigured `[models.*]` entries before anything depends on
-    // them (e.g. `api_key_env` and `byok_provider` are mutually exclusive).
-    // Built-in aliases are trusted compiled literals — only operator entries
-    // are validated.
+    // Reject misconfigured `[models.*]` entries (e.g. mutually exclusive
+    // `api_key_env`/`byok_provider`) before anything depends on them; only
+    // operator entries are validated — built-ins are trusted literals.
     if let Err(msg) = config.validate_models() {
         return Err(format!("Invalid model configuration: {msg}").into());
     }
 
-    // Tier-model overrides from the `settings` table (set via
-    // POST/DELETE /api/v1/settings/tier-models + /settings/models/default).
-    // Falls back per-key to saturn.toml `[tiers]` / compile defaults on
-    // miss. Wrapped in Arc<RwLock> so settings-API mutations are visible
-    // to the dispatcher on the very next turn.
+    // Tier-model overrides from `settings` (falls back per-key to
+    // saturn.toml `[tiers]` / compile defaults). Arc<RwLock> so settings-API
+    // mutations are visible to the dispatcher on the very next turn.
     let initial_tiers = saturn::db::get_tier_settings(&pool, &config).await?;
     tracing::info!(
         "Tiers: cheap={} (={}), normal={} (={}), powerful={} (={}), default={} (={})",
@@ -314,11 +277,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default_model_for_cli = initial_tiers.default_model.clone();
     let resolved_tiers = std::sync::Arc::new(std::sync::RwLock::new(initial_tiers));
 
-    // Create broadcast channel for SSE events
     let (events_tx, _) = broadcast::channel::<SystemEvent>(4096);
 
-    // If an init message was provided, create a fresh agent and send the message.
-    // Otherwise, start in server-only mode — agents are spawned via API/visualizer.
+    // CLI arg spawns a fresh agent and sends the message; else server-only mode.
     if let Some(message) = init_message {
         // CLI messages need a real User sender (not System) so they appear in
         // history with a proper from_label. Create-or-get a persistent "CLI" user.
@@ -378,7 +339,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Server-only mode (no initial message). Send messages via API.");
     }
 
-    // Build sandbox policy
     let sandbox_policy = Arc::new(
         SandboxPolicy::from_config(&config.tools.sandbox).unwrap_or_else(|e| {
             tracing::error!("Failed to initialize sandbox: {}", e);
@@ -386,11 +346,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
-    // Build protected paths (deny-list for agent file tools, independent
-    // of the in-process sandbox). `protected_paths_resolved` merges the
-    // operator config with auto-derived entries for the SQLite DB and its
-    // WAL/SHM sidecars so credential blobs are unreachable by file tools
-    // even on default-dev configs.
+    // Deny-list for agent file tools, independent of the in-process sandbox.
+    // `protected_paths_resolved` merges operator config with auto-derived
+    // SQLite DB + WAL/SHM entries so credential blobs stay unreachable.
     let protected_paths = Arc::new(ProtectedPaths::from_config(
         &config.protected_paths_resolved(),
     ));
@@ -404,7 +362,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sandbox_policy.allowed_roots
         );
 
-        // Validate bash working_dir against sandbox policy
         if let Some(ref dir) = config.tools.bash.working_dir {
             if let Err(e) = sandbox_policy.validate_path(std::path::Path::new(dir)) {
                 tracing::error!(
@@ -438,68 +395,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // BYOK provider keys: load every system-scoped credential row at
-    // startup, decrypt into the in-memory store. Wrapped in Arc<RwLock>
-    // because the genai resolver reads it on every LLM dispatch and the
-    // /api/v1/provider-keys API writes to it on operator POST/DELETE.
-    // MUST land before `build_client` — the resolver closure captures the
-    // Arc<RwLock> at construction.
+    // BYOK provider keys: decrypt every system-scoped row into an in-memory
+    // Arc<RwLock> (genai resolver reads it per dispatch, provider-keys API
+    // writes it). MUST land before `build_client` — its closure captures the Arc.
     let provider_keys = saturn::db::get_system_provider_keys(&pool, &credential_key).await?;
     let provider_keys = std::sync::Arc::new(std::sync::RwLock::new(provider_keys));
 
-    // Build the per-dispatch overrides map ONCE from the MERGED models map
-    // (built-in `kimi` alias + operator `[models.*]` entries). Shared by the
-    // genai resolver and the executor's pre-LLM gate so they see the same
-    // alias-level routing — otherwise the gate would false-halt e.g. the
-    // built-in kimi alias on instances that haven't set an OpenAI BYOK key.
-    // Wrapped in Arc<RwLock> so the custom-provider registry CRUD handlers
-    // can rewrite it at runtime (no restart) and the genai resolver + pre-LLM
-    // gate see the change on the next dispatch — same live-read pattern as
-    // `provider_keys`.
-    // DB-backed custom-provider models are folded on top of the built-in /
-    // operator entries at startup.
+    // Merged-models overrides map, shared (same alias routing) by the genai
+    // resolver and pre-LLM gate — else the gate could false-halt a built-in
+    // alias like `kimi`. Arc<RwLock>: custom-provider CRUD rewrites it live.
     let merged_models = config.merged_models();
     let mut overrides_map = saturn::config::build_models_overrides(&merged_models);
     // Built-in/operator entries win a genai-name collision — a custom model
-    // must not silently shadow a built-in alias (e.g. `kimi`). Same precedence
-    // as the runtime rebuild via the shared helper.
+    // can't shadow a built-in alias (e.g. `kimi`).
     let custom_models = saturn::db::list_custom_model_overrides(&pool, &credential_key).await?;
     saturn::config::overlay_custom_models(&mut overrides_map, custom_models);
     let models_overrides = std::sync::Arc::new(std::sync::RwLock::new(overrides_map));
 
-    // Build shared LLM client with service target resolver. Resolver swaps
-    // in BYOK-captured keys (built-in adapters) or custom-model env reads
-    // on every dispatch. The Arc<RwLock> is shared with AppState so
-    // POST /api/v1/provider-keys mutations are visible to the resolver on
-    // the very next dispatch.
+    // Resolver swaps in BYOK-captured keys or custom-model env reads per
+    // dispatch; Arc<RwLock> shared with AppState so provider-keys API
+    // mutations are visible on the very next dispatch.
     let client = build_client(models_overrides.clone(), provider_keys.clone());
 
     let config = Arc::new(config);
 
-    // Create interrupt map for priority message interruption
     let interrupt_map: saturn::InterruptMap =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
-    // MCP supervisor. One per process / canvas. Holds the long-lived
-    // child-process handles for each registered MCP integration. Threaded
-    // into the dispatcher (so per-agent ToolContext can dispatch mcp_* tool
-    // calls) and into AppState (so HTTP handlers and the registration tool
-    // can register new integrations).
-    // Spawn hardening for MCP children: clone the same sandbox policy
-    // bash subshells use, and reuse `bash.user` (the unprivileged UID
-    // agents drop to for shell commands) as the MCP child's UID. Closes
-    // the env-inheritance exfil vector — without this, a malicious MCP
-    // server could `printenv` SATURN_CREDENTIALS__KEY.
+    // MCP supervisor: one per canvas, holds long-lived child-process handles,
+    // shared by the dispatcher (mcp_* dispatch) and AppState. Spawns MCP
+    // children under bash.user's UID to close a SATURN_CREDENTIALS__KEY leak.
     let mcp_spawn_config = saturn::mcp::McpSpawnConfig {
         sandbox: (*sandbox_policy).clone(),
         run_as_user: config.tools.bash.user.clone(),
     };
     let mcp = saturn::mcp::McpSupervisor::new(pool.clone(), mcp_spawn_config);
 
-    // Startup replay: bring previously-credentialed MCP integrations back
-    // online. Spawned in the background so a slow MCP server doesn't block
-    // Saturn startup; integrations not yet ready will surface in agent turns
-    // when they're queried via list_tools.
+    // Replay credentialed MCP integrations in the background so a slow
+    // server doesn't block startup; not-yet-ready ones surface via list_tools.
     let replay_pool = pool.clone();
     let replay_supervisor = mcp.clone();
     let replay_credential_key = credential_key.clone();
@@ -518,14 +451,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         saturn::api::DispatcherControl::default(),
     ));
 
-    // Reap skill-execution forks orphaned by a previous process. A synchronous
-    // `use_skill` caller's in-memory wait does not survive a restart, and the
-    // fork's trigger message was already consumed, so its spawn callback would
-    // stay pending forever — a permanent zombie, since a pending obligation
-    // blocks auto-termination. Terminating the fork fails the callback cleanly;
-    // background/async skill forks orphaned the same way then surface as
-    // CallbackFailed rather than silent stalls. Runs before the dispatcher
-    // starts polling, so there's no race with re-dispatch.
+    // Reap skill forks orphaned by a restart: the synchronous `use_skill`
+    // caller's wait is lost, so their spawn callback would stay pending
+    // forever (blocking auto-termination) unless failed here.
     match saturn::db::pending_skill_fork_ids(&pool).await {
         Ok(fork_ids) if !fork_ids.is_empty() => {
             tracing::info!(
@@ -551,9 +479,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::warn!(error = %e, "failed to query orphaned skill forks"),
     }
 
-    // Spawn dispatcher as background task. One WatcherRuntime instance, shared
-    // (cloned — Arc-backed) between the dispatcher loop that spawns polls and
-    // the AppState that cancels a deleted watcher's in-flight poll on REST delete.
+    // One Arc-backed WatcherRuntime shared between the dispatcher loop (spawns
+    // polls) and AppState (cancels an in-flight poll on REST delete).
     let watcher = saturn::watcher::WatcherRuntime::new();
     let dispatcher_deps = saturn::dispatcher::DispatcherDeps {
         pool: pool.clone(),

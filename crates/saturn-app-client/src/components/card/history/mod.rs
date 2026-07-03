@@ -40,15 +40,14 @@ pub fn HistoryView(agent_id: String) -> Element {
     let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
-    // Two-buffer typewriter model: `stream_target` holds the full accumulated
-    // SSE text; `stream_visible_len` (in chars) drives what the bubble renders.
-    // `typewriter_anim_id` is the generation-counter cancellation token for
-    // the rAF loop in `helpers::typewriter`.
+    // Two-buffer typewriter: `stream_target` = full SSE text so far,
+    // `stream_visible_len` (chars) = what's rendered; `typewriter_anim_id` is
+    // the rAF loop's cancellation token.
     let mut stream_target = use_signal(|| Option::<String>::None);
     let mut stream_visible_len = use_signal(|| 0usize);
     let mut typewriter_anim_id = use_signal(|| Option::<u64>::None);
     let mut last_pending_count = use_signal(|| 0usize);
-    // Track which entries are expanded (tool calls, tool responses, agent messages)
+    // Expanded entries (tool calls/responses, agent messages).
     let mut expanded_set = use_signal(std::collections::HashSet::<String>::new);
 
     let tick = use_tick(10_000);
@@ -72,8 +71,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
         reset_view_state();
-        // Baseline the invalidation counter so we don't refetch-loop on a
-        // pre-existing bump that belongs to the old agent.
+        // Baseline invalidation counter so an old agent's bump doesn't refetch-loop.
         last_invalidation.set(
             history_stream
                 .read()
@@ -84,8 +82,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         );
     }
 
-    // Watch for structural history rewrites (compaction today). On bump,
-    // reset and let `use_resource` below re-fetch fresh history from REST.
+    // On a structural rewrite bump (e.g. compaction), reset + re-fetch via REST.
     let aid_invalidation = agent_id.clone();
     use_effect(move || {
         let current = history_stream
@@ -104,8 +101,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let _initial = use_resource(move || {
         let id = current_agent.read().clone();
         async move {
-            // Local drafts have no server-side history; skip the fetch (a draft
-            // can now reach the Chat tab before it's persisted).
+            // Local drafts have no server-side history yet; skip the fetch.
             if id.is_empty() || id.starts_with("local-") || initial_loaded() {
                 return;
             }
@@ -115,20 +111,17 @@ pub fn HistoryView(agent_id: String) -> Element {
                     if (batch.len() as u32) < batch_size {
                         all_loaded.set(true);
                     }
-                    // Backfill pass: atomically drain any SSE entries that
-                    // arrived for this agent while REST was in flight. Drop
-                    // duplicates that REST already returned. This closes the
-                    // race where tab-switch + return would lose entries whose
-                    // SSE event outran their REST persistence.
+                    // Drain SSE entries that arrived while REST was in flight
+                    // (dedup vs REST) — closes the race where an SSE event
+                    // outraces its own REST persistence.
                     let pending = history_stream.write().take(&id);
                     for entry in pending {
                         if !batch.contains(&entry) {
                             batch.push(entry);
                         }
                     }
-                    // Scan fetched entries for file markers and populate the
-                    // global FilesState. The SSE path handles live entries;
-                    // this covers pre-session history when the card is opened.
+                    // Populate FilesState from fetched entries; SSE covers live
+                    // entries, this covers pre-session history on card open.
                     {
                         let mut fs = files_state.write();
                         for entry in &batch {
@@ -151,9 +144,8 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     });
 
-    // Scroll to bottom after browser layout via requestAnimationFrame.
-    // use_effect fires after Dioxus's vdom commit but before browser layout,
-    // so scrollHeight isn't accurate yet. rAF defers to after layout/paint.
+    // use_effect fires before browser layout, so scrollHeight isn't accurate
+    // yet; rAF defers the scroll until after layout/paint.
     let scroll_id_effect = scroll_id.clone();
     use_effect(move || {
         if needs_scroll_bottom() {
@@ -168,10 +160,9 @@ pub fn HistoryView(agent_id: String) -> Element {
         }
     });
 
-    // Watch for a scroll-to-entry request from the Files panel (or elsewhere).
-    // When `ui.scroll_target` matches this agent AND the entry is in the currently
-    // loaded batch, scroll the entry into view via its DOM id. The entry rendering
-    // below tags each wrapper with `history-entry-{ts}`.
+    // Scroll-to-entry request (e.g. from Files panel): if `ui.scroll_target`
+    // matches this agent and is in the loaded batch, scroll it into view via
+    // its `history-entry-{ts}` DOM id (set on each entry wrapper below).
     let aid_scroll_target = agent_id.clone();
     use_effect(move || {
         let target = ui.read().scroll_target.clone();
@@ -187,8 +178,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             .iter()
             .any(|e| (e.created_at as i64) == tgt_ts_i64);
         if !has {
-            // Not in the loaded batch — clear the target and give up for now
-            // (deferred: fetch-backward loop until found).
+            // Not in the loaded batch — clear the target and give up for now.
             ui.write().scroll_target = None;
             return;
         }
@@ -197,11 +187,8 @@ pub fn HistoryView(agent_id: String) -> Element {
             if let Some(win) = web_sys::window() {
                 if let Some(doc) = win.document() {
                     if let Some(el) = doc.get_element_by_id(&element_id) {
-                        // Align to bottom — chat scrolls top→down newest-last,
-                        // and a "Jump to message" lands on the file-attachment
-                        // marker which is naturally at the bottom of its
-                        // message bubble. Aligning to top would push the
-                        // marker below the visible window.
+                        // Align to bottom: the file-attachment marker sits at
+                        // the bottom of its bubble; top-align would hide it.
                         el.scroll_into_view_with_bool(false);
                     }
                 }
@@ -215,13 +202,9 @@ pub fn HistoryView(agent_id: String) -> Element {
         ui.write().scroll_target = None;
     });
 
-    // Consolidated stream/drain/scroll effect. Three operations share this
-    // effect because all three converge on the same outputs (entries +
-    // local_stream_text + needs_scroll_bottom). Each branch is a no-op when
-    // its own input hasn't changed, so re-firing on any subscribed signal is
-    // harmless. The drain branch's clears of local_stream_text/last_stream_len
-    // happen *before* the stream-shadow branch reads `streaming.streams` so a
-    // stream_end + history_appended pair swaps atomically without a flash.
+    // Stream/drain/scroll share one effect (each branch no-ops if its input
+    // is unchanged). Drain must run before the stream-shadow branch reads
+    // `streaming.streams`, so stream_end + history_appended swap atomically.
     let aid_effect = agent_id.clone();
     use_effect(move || {
         // Drain branch: SSE buffer → entries.
@@ -246,8 +229,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                     entries.write().extend(fresh);
                     offset.set(offset() + new_count);
                     // Atomic swap: finalized entry replaces the streaming
-                    // bubble. Clearing `typewriter_anim_id` here cancels any
-                    // in-flight rAF loop on its next tick.
+                    // bubble; clearing `typewriter_anim_id` cancels the rAF loop.
                     stream_target.set(None);
                     stream_visible_len.set(0);
                     typewriter_anim_id.set(None);
@@ -258,10 +240,8 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
         }
 
-        // Stream-shadow branch: global streaming text → local target. We track
-        // the *target* (full accumulated text); the typewriter rAF loop
-        // controls how fast `stream_visible_len` chases it. Snap mode (toggle
-        // off) is handled by jumping `visible_len` straight to the end.
+        // Stream-shadow: global streaming text → local target; typewriter rAF
+        // loop paces `stream_visible_len` toward it (snap mode jumps straight).
         let text = streaming.read().streams.get(&aid_effect).cloned();
         if let Some(ref t) = text {
             let new_total_chars = t.chars().count();
@@ -279,8 +259,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                         needs_scroll_bottom.set(true);
                     }
                 } else if typewriter_anim_id.read().is_none() {
-                    // No loop running — kick one off. The loop self-bails on
-                    // catch-up or when `typewriter_anim_id` flips to None.
+                    // No loop running — kick one off; it self-bails on catch-up.
                     start_typewriter(
                         TypewriterSignals {
                             streaming,
@@ -294,15 +273,12 @@ pub fn HistoryView(agent_id: String) -> Element {
                         aid_effect.clone(),
                     );
                 }
-                // If a loop is already running, it picks up the new target
-                // length on its next tick — nothing else to do here.
+                // If a loop is already running, it picks up the new target next tick.
             }
         }
 
-        // Pending-sends branch: scroll only on a *change* in pending count
-        // for this agent. Without the tracker, every consolidated re-fire
-        // (e.g. each streaming chunk) would re-write `needs_scroll_bottom`,
-        // self-triggering against the scroll effect.
+        // Scroll only on a *change* in pending count; without the tracker,
+        // every consolidated re-fire would self-trigger the scroll effect.
         let pending_count = pending_sends
             .read()
             .messages
@@ -321,7 +297,6 @@ pub fn HistoryView(agent_id: String) -> Element {
     let aid2 = agent_id.clone();
     let scroll_id_scroll = scroll_id.clone();
     let onscroll = move |_evt: Event<ScrollData>| {
-        // Check scroll position
         let window = web_sys::window().unwrap();
         let document = window.document().unwrap();
         if let Some(el) = document.get_element_by_id(&scroll_id_scroll) {
@@ -361,7 +336,6 @@ pub fn HistoryView(agent_id: String) -> Element {
                                 }
                             }
                             let new_count = batch.len() as u32;
-                            // Prepend older entries
                             let mut combined = batch;
                             combined.extend(entries.read().iter().cloned());
                             entries.set(combined);
@@ -391,15 +365,12 @@ pub fn HistoryView(agent_id: String) -> Element {
     };
 
     let entry_list = entries.read().clone();
-    // Read pending sends at the top level so reactivity tracking subscribes
-    // the component to `pending_sends`. Reading this inside a block-wrapped
-    // rsx in the body silently fails to track (see MEMORY.md: block-wrapped
-    // rsx kills reactivity) — the optimistic "Sending…" bubble would only
-    // appear when something *else* re-rendered the component.
+    // Read at the top level, not inside block-wrapped rsx below, or reactivity
+    // tracking silently fails and the "Sending…" bubble only updates on
+    // unrelated re-renders.
     let pending_for_agent: Vec<PendingSend> = pending_sends.read().for_agent(&agent_id);
-    // Char-cursor slice of the target. `char_indices().nth(n)` gives the byte
-    // boundary at the start of char `n`, keeping the slice safe across
-    // multi-byte UTF-8 (emoji, accents). `None` here = no active stream.
+    // `char_indices().nth(n)` gives a UTF-8-safe byte boundary at char `n`.
+    // `None` = no active stream.
     let stream_text = {
         let target_read = stream_target.read();
         let n = stream_visible_len();
@@ -408,9 +379,8 @@ pub fn HistoryView(agent_id: String) -> Element {
             t[..cut].to_string()
         })
     };
-    // Live reasoning (raw, no typewriter) — shown as an auto-expanded "Thinking"
-    // block in the streaming preview until the turn finalizes and the collapsed
-    // history disclosure takes over.
+    // Live reasoning (raw, no typewriter): auto-expanded "Thinking" block until
+    // the turn finalizes and the collapsed history disclosure takes over.
     let stream_reasoning = streaming.read().reasoning.get(&agent_id).cloned();
     let has_stream_text = stream_text.as_ref().is_some_and(|t| !t.is_empty());
     let has_stream_reasoning = stream_reasoning.as_ref().is_some_and(|r| !r.is_empty());
@@ -431,8 +401,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             },
             None => SenderInfo {
                 default_name: "User".to_string(),
-                // Saturn sky tone — fallback when current_user signal is
-                // empty (rare; bootstrap window only).
+                // Saturn sky tone — fallback during the bootstrap window.
                 default_color: "#7a92b0".to_string(),
                 current_user_id: None,
             },
@@ -446,17 +415,14 @@ pub fn HistoryView(agent_id: String) -> Element {
         agent_node.is_some_and(|n| matches!(n.status, crate::models::AgentStatus::Executing));
     let agent_compacting = agent_node.is_some_and(|n| n.compacting);
 
-    // Pre-process entries into display items, merging consecutive ToolCall + ToolResponse pairs.
+    // Merges consecutive ToolCall + ToolResponse pairs into display items.
     let display_items = build_display_items(&entry_list, &graph_read, &sender_info);
 
-    // Optimistic sends are always the current user — resolve the same
-    // name+color the finalized self-sent entry will, so the SSE swap is seamless.
+    // Resolve the same name+color the finalized self-sent entry will use.
     let (optimistic_name, optimistic_color) = optimistic_sender(&sender_info);
 
-    // Dioxus 0.7 VDOM workaround: always-render these status banners with
-    // display:none toggle. Conditional `if` blocks that insert/remove elements
-    // during the data-arrival render cascade trigger HierarchyRequestError
-    // crashes. Remove on Dioxus 0.8+.
+    // Always-render + display:none toggle: conditional insert/remove during
+    // the data-arrival cascade triggers HierarchyRequestError crashes.
     let initial_loading_display = if loading() && !initial_loaded() {
         ""
     } else {
@@ -516,12 +482,9 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Optimistic sends — rendered immediately as normal "sent" bubbles
-            // (no "Sending…" wait; they're reconciled away when the finalized
-            // history row arrives). A send whose POST failed flips to an inline
-            // error so the failure stays visible in place. The filtered list is
-            // computed at the top level (above this rsx) so reactivity tracking
-            // works; rendering inline here as a flat `for` loop.
+            // Optimistic sends render as normal "sent" bubbles, reconciled away
+            // when the finalized history row arrives; a failed POST flips to
+            // an inline error instead.
             for send in pending_for_agent.iter() {
                 PendingSendBubble {
                     key: "pending-{send.id}",
@@ -531,9 +494,8 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Activity indicator. Compacting takes priority over generic
-            // executing (and generic executing hides while StreamingPreview
-            // is taking over). Amber matches the compaction ring on the node.
+            // Compacting takes priority over generic executing; amber matches
+            // the compaction ring on the node.
             if agent_compacting {
                 div {
                     class: "flex justify-start",
@@ -562,8 +524,7 @@ pub fn HistoryView(agent_id: String) -> Element {
             }
         }
 
-        // Jump-to-latest pill, centered above the bottom of the chat. Visible
-        // only when the user has scrolled up past the at-bottom threshold.
+        // Visible only when the user has scrolled up past the at-bottom threshold.
         if show_jump {
             button {
                 class: "absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 bg-gray-800/95 hover:bg-gray-700 border border-gold/50 rounded-full shadow-lg text-[11px] text-cream flex items-center gap-1.5 backdrop-blur z-10",
@@ -586,14 +547,9 @@ fn scroll_to_bottom(id: &str) {
     }
 }
 
-/// One optimistic-send bubble. A live send renders immediately as a normal
-/// self-sent "sent" bubble — same chrome as `ChatBubbleHuman` (is_me): the
-/// sender's presence-color outline + username header + right-aligned blue
-/// bubble — so it stays visually identical when the finalized history row
-/// swaps in. A send whose POST failed instead shows an inline error with a
-/// Dismiss control — failed bubbles have no reconcile path (no history entry
-/// ever arrives for them), so Dismiss is the only way to clear one short of a
-/// page reload.
+/// One optimistic-send bubble: renders as a normal self-sent bubble (matching
+/// `ChatBubbleHuman`/is_me chrome) until the finalized history row swaps in.
+/// A failed POST shows an inline error with Dismiss instead.
 #[component]
 fn PendingSendBubble(send: PendingSend, sender_name: String, sender_color: String) -> Element {
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
@@ -628,9 +584,8 @@ fn PendingSendBubble(send: PendingSend, sender_name: String, sender_color: Strin
                         "{sender_name}"
                     }
                     div { class: "text-gray-200 break-words", "{send.payload}" }
-                    // Send time ("0s ago"); matches the finalized entry's footer
-                    // so the bottom edge doesn't shift on swap. Short-lived (the
-                    // bubble reconciles away on SSE), so it never goes stale.
+                    // Matches the finalized entry's footer so the bottom edge
+                    // doesn't shift on swap; never goes stale since it's short-lived.
                     div {
                         class: "text-right mt-1",
                         span {

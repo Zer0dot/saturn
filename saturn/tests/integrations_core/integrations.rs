@@ -1,6 +1,5 @@
-//! Tests for the `/agents/{id}/integrations` REST surface (Stream 3).
-//! HTTP integrations are exercised end-to-end; MCP/Schedule/Webhook are
-//! exercised only at the validation boundary (`POST` returns 501).
+//! Tests for the `/agents/{id}/integrations` REST surface. HTTP integrations
+//! run end-to-end; MCP/Schedule/Webhook are validated only at the 501 boundary.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -10,10 +9,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::common::{body_json, make_test_cookie, test_app_authed, test_app_with_events};
 
-/// Spawn a fresh authed app + agent, return everything tests need.
-/// Seed a kind='http' integration carrying a `credential_lookup_name`
-/// pointing at the given credential name. Used for the
-/// upgrade-companion-on-credential-land tests below.
+/// Seed an http integration carrying a `credential_lookup_name` for tests.
 async fn seed_http_with_lookup_name(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
@@ -53,10 +49,6 @@ async fn seed_http_with_lookup_name(
 
 #[tokio::test]
 async fn upgrade_companion_http_flips_missing_to_set_when_credential_lands() {
-    // Regression: catalog telegram install creates HTTP integration with
-    // credential_lookup_name="watcher:<id>:TELEGRAM_BOT_TOKEN" and
-    // credential_status="missing". Once the watcher's credential is
-    // collected, the helper must flip the HTTP integration's status.
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "T", None).await;
     let lookup = "watcher:fake-watcher-id:TELEGRAM_BOT_TOKEN";
@@ -92,9 +84,7 @@ async fn upgrade_companion_http_is_noop_when_nothing_matches() {
 
 #[tokio::test]
 async fn upgrade_companion_http_skips_already_set_rows() {
-    // Defense against double-emit on credential re-collection: an HTTP
-    // integration already marked "set" shouldn't be returned as
-    // newly-upgraded (the visualizer would render a redundant toast).
+    // Already-set rows must not re-appear (would double-toast the UI).
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "T", None).await;
     let lookup = "watcher:w-1:T";
@@ -140,7 +130,6 @@ async fn post_http_integration(
 async fn http_integration_full_crud_round_trip() {
     let (app, _pool, cookie, agent_id) = setup_with_agent().await;
 
-    // CREATE
     let resp = post_http_integration(
         &app,
         &cookie,
@@ -159,7 +148,6 @@ async fn http_integration_full_crud_round_trip() {
     assert_eq!(created["config"]["kind"], "http");
     assert_eq!(created["config"]["credential_status"], "n_a"); // auth_kind=none
 
-    // LIST
     let resp = app
         .clone()
         .oneshot(
@@ -180,7 +168,6 @@ async fn http_integration_full_crud_round_trip() {
     // Summary form has no `config` field.
     assert!(list[0].get("config").is_none());
 
-    // GET DETAIL
     let resp = app
         .clone()
         .oneshot(
@@ -202,7 +189,6 @@ async fn http_integration_full_crud_round_trip() {
     assert_eq!(detail["config"]["kind"], "http");
     assert_eq!(detail["config"]["url"], "https://example.com/api");
 
-    // PUT (rename)
     let resp = app
         .clone()
         .oneshot(
@@ -225,7 +211,6 @@ async fn http_integration_full_crud_round_trip() {
     let updated = body_json(resp).await;
     assert_eq!(updated["name"], "renamed_thing");
 
-    // DELETE
     let resp = app
         .clone()
         .oneshot(
@@ -243,7 +228,6 @@ async fn http_integration_full_crud_round_trip() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
-    // Confirm deletion
     let resp = app
         .clone()
         .oneshot(
@@ -312,8 +296,7 @@ async fn create_mcp_returns_422() {
     let resp = post_http_integration(&app, &cookie, &agent_id, body).await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let err = body_json(resp).await;
-    // Stream 4d shipped — REST POST stays 422 but the message now points at
-    // the agent tool (visualizer-driven creation is a follow-on stream).
+    // REST POST stays 422 but the message points at the agent tool instead.
     assert_eq!(err["code"], "use_agent_tool");
 }
 
@@ -343,9 +326,7 @@ async fn create_webhook_returns_422() {
 
 #[tokio::test]
 async fn create_watcher_returns_422() {
-    // Mirrors the mcp/schedule/webhook 422 contract. Watcher integrations
-    // are created via the `create_watcher` agent tool (Stream watchers),
-    // not REST.
+    // Same 422 contract as mcp/schedule/webhook — watchers use create_watcher.
     let (app, _pool, cookie, agent_id) = setup_with_agent().await;
     let body = serde_json::json!({
         "kind": "watcher",
@@ -381,8 +362,7 @@ async fn integration_created_event_is_emitted() {
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // Consume events until we find the one we care about. (Other events like
-    // user.logged_in might fire ahead of this one — drain through.)
+    // Drain until IntegrationCreated arrives — other events may fire first.
     let event = tokio::time::timeout(std::time::Duration::from_millis(200), async {
         loop {
             match events_rx.recv().await {
@@ -456,9 +436,7 @@ async fn integration_deleted_event_is_emitted() {
 
 #[tokio::test]
 async fn test_endpoint_hits_real_server_and_returns_status() {
-    // wiremock binds to 127.0.0.1, which the SSRF guard normally rejects.
-    // The test-only env hatch in `validate_url_for_ssrf` lets loopback through
-    // while the production binary keeps the guard enabled.
+    // Test-only var allows loopback SSRF so wiremock (127.0.0.1) works.
     std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
 
     let mock = MockServer::start().await;
@@ -506,9 +484,7 @@ async fn test_endpoint_hits_real_server_and_returns_status() {
 
 #[tokio::test]
 async fn test_endpoint_emits_event_on_failure() {
-    // See `test_endpoint_hits_real_server_and_returns_status` for why this is
-    // required — wiremock listens on 127.0.0.1 and the SSRF guard would
-    // otherwise reject the upstream URL before any HTTP call is made.
+    // Same loopback-SSRF hatch as above (wiremock needs it).
     std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
 
     let mock = MockServer::start().await;
@@ -547,8 +523,7 @@ async fn test_endpoint_emits_event_on_failure() {
         )
         .await
         .unwrap();
-    // Failure now returns 502 with a `{ok, status, ...}` envelope; the prior
-    // contract was 200 + `{ok: false}`. The body shape remained the same.
+    // Failure returns 502 with the same {ok,status,...} envelope shape.
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     let result = body_json(resp).await;
     assert_eq!(result["ok"], false);
@@ -578,8 +553,7 @@ async fn test_endpoint_emits_event_on_failure() {
 
 #[tokio::test]
 async fn test_endpoint_rejects_non_http_kind() {
-    // To exercise this path we need a non-HTTP integration in the DB. Insert
-    // one directly via the db layer (the API doesn't accept these yet).
+    // Insert a non-HTTP integration directly (API doesn't accept these yet).
     let (app, pool, cookie, agent_id) = setup_with_agent().await;
     let int = saturn::db::create_integration(
         &pool,
@@ -666,9 +640,7 @@ async fn put_partial_config_patch_merges() {
 
 #[tokio::test]
 async fn post_rejects_forbidden_headers() {
-    // Authorization/Cookie/Host/Proxy-* must never enter stored config —
-    // secrets go through the credential flow, and Host would re-route past
-    // the SSRF guard's URL-host validation.
+    // Forbidden headers must never persist (Host could bypass the SSRF check).
     let (app, _pool, cookie, agent_id) = setup_with_agent().await;
 
     let mut body = crate::common::http_create_body("sneaky", "https://example.com/api");
@@ -681,8 +653,7 @@ async fn post_rejects_forbidden_headers() {
 
 #[tokio::test]
 async fn put_rejects_forbidden_headers() {
-    // Update must not be the create-benign-then-edit-malicious loophole for
-    // headers, same as the existing SSRF gate on URL updates.
+    // PUT also blocks forbidden headers — same create-then-edit loophole as SSRF.
     let (app, _pool, cookie, agent_id) = setup_with_agent().await;
     let resp = post_http_integration(
         &app,
@@ -721,26 +692,20 @@ async fn put_rejects_forbidden_headers() {
 
 #[tokio::test]
 async fn put_tool_name_collision_with_sibling_rejected() {
-    // PUT must run the same per-agent tool_name uniqueness check the POST path
-    // runs via `validate_http_integration_tool_name`. Without it, two HTTP
-    // integrations on one agent could end up sharing a tool_name and the
-    // second would silently shadow the first in the LLM dispatch table.
+    // PUT must enforce tool_name uniqueness or a collision shadows a tool.
     let (app, _pool, cookie, agent_id) = setup_with_agent().await;
 
-    // Create A with tool_name "foo_a".
     let mut body_a = crate::common::http_create_body("a", "https://example.com/a");
     body_a["tool_name"] = serde_json::json!("foo_a");
     let resp = post_http_integration(&app, &cookie, &agent_id, body_a).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // Create B with tool_name "foo_b".
     let mut body_b = crate::common::http_create_body("b", "https://example.com/b");
     body_b["tool_name"] = serde_json::json!("foo_b");
     let resp = post_http_integration(&app, &cookie, &agent_id, body_b).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let b_id = body_json(resp).await["id"].as_str().unwrap().to_string();
 
-    // PUT B with tool_name "foo_a" → must be rejected.
     let resp = app
         .clone()
         .oneshot(
@@ -766,9 +731,7 @@ async fn put_tool_name_collision_with_sibling_rejected() {
 
 #[tokio::test]
 async fn put_tool_name_unchanged_is_accepted() {
-    // Regression: re-PUTting an integration's own current tool_name must not
-    // be falsely flagged as a self-collision. The per-agent uniqueness check
-    // only applies when the value actually changes.
+    // Regression: re-PUTting its own tool_name must not self-collide.
     let (app, _pool, cookie, agent_id) = setup_with_agent().await;
 
     let resp = post_http_integration(
@@ -804,11 +767,8 @@ async fn put_tool_name_unchanged_is_accepted() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-/// The REST `DELETE` of a watcher integration must cancel its in-flight poll so
-/// the subprocess tree is reaped now, not after `timeout_seconds`. Proves the
-/// `AppState.watcher` the handler cancels on is the SAME runtime the poll was
-/// spawned on (shared Arc maps), and that the delete handler actually invokes
-/// `cancel`.
+/// DELETE of a watcher must cancel its in-flight poll immediately (not wait
+/// for timeout_seconds) via the shared AppState.watcher runtime.
 #[cfg(unix)]
 #[tokio::test]
 async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
@@ -891,7 +851,6 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
         .await
         .expect("tick");
 
-    // Wait for the poll subprocess to start.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if pidfile.exists()
@@ -914,7 +873,6 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
         "poll subprocess must be alive before DELETE"
     );
 
-    // DELETE the watcher via REST — the wiring under test.
     let resp = app
         .clone()
         .oneshot(
@@ -932,7 +890,7 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
-    // The subprocess must be reaped (cancel → abort → drop → group-kill).
+    // Subprocess must be reaped: cancel → abort → drop → group-kill.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline && crate::common::pid_alive(pid) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

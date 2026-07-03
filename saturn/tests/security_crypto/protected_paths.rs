@@ -1,15 +1,9 @@
-//! Integration coverage for `Bundle B` (file-tool path hardening):
-//!
-//! - Builtin deny of `/proc /sys /dev` runs even when operator
-//!   `protected_paths` is empty (Crit #2).
-//! - `Config::protected_paths_resolved` auto-derives the SQLite DB + WAL/SHM
-//!   sidecars from `database.path` (Crit #3).
-//! - Operator entries merge with derived entries.
-//! - In-memory DB paths skip derivation.
-//! - Symlink traversal is caught via canonicalize-before-match.
-//!
-//! Unit coverage of `is_builtin_denied` itself lives in `src/tools/protected.rs`
-//! under `#[cfg(test)] mod tests`.
+//! Integration coverage for file-tool path hardening: builtin `/proc /sys
+//! /dev` deny fires even with empty operator `protected_paths`;
+//! `protected_paths_resolved` auto-derives + merges DB/WAL/SHM sidecar paths
+//! with operator entries; in-memory DB paths skip derivation; symlink
+//! traversal is caught via canonicalize-before-match. Unit coverage of
+//! `is_builtin_denied` lives in `src/tools/protected.rs`.
 
 use saturn::config::Config;
 use saturn::tools::protected::ProtectedPaths;
@@ -17,10 +11,8 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn default_config_blocks_proc_self_environ() {
-    // The load-bearing invariant for Crit #2: default-dev install
-    // (`protected_paths = []`) must still refuse /proc/self/environ. This
-    // is what stops a single read_file call from exfiltrating
-    // SATURN_CREDENTIALS__KEY.
+    // Empty protected_paths must still block /proc/self/environ — otherwise
+    // read_file could exfiltrate SATURN_CREDENTIALS__KEY.
     let cfg = Config::default();
     let protected = ProtectedPaths::from_config(&cfg.protected_paths_resolved());
     assert!(protected.is_protected(Path::new("/proc/self/environ")));
@@ -43,9 +35,8 @@ fn default_config_allows_typical_workspace_paths() {
 fn database_path_and_sidecars_auto_protected() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("canvas.db");
-    // Touch the DB file so canonicalize succeeds for the main entry.
-    // Sidecars (-wal, -shm) intentionally don't exist — safe_canonicalize
-    // falls back to parent-canonicalize for them.
+    // Touch the DB file so canonicalize succeeds; sidecars (-wal/-shm)
+    // intentionally don't exist — safe_canonicalize falls back to parent.
     std::fs::write(&db_path, b"").unwrap();
 
     let mut cfg = Config::default();
@@ -68,7 +59,6 @@ fn database_path_and_sidecars_auto_protected() {
         resolved
     );
 
-    // And the ProtectedPaths actually catches accesses to all three.
     let protected = ProtectedPaths::from_config(&resolved);
     let canonical_db = std::fs::canonicalize(&db_path).unwrap();
     assert!(protected.is_protected(&canonical_db));
@@ -97,10 +87,8 @@ fn operator_paths_merge_with_derived_db_paths() {
     cfg.tools.protected_paths = vec![extra_file.to_string_lossy().to_string()];
 
     let protected = ProtectedPaths::from_config(&cfg.protected_paths_resolved());
-    // Both the operator entry AND the derived DB path are protected.
     assert!(protected.is_protected(&std::fs::canonicalize(&extra_file).unwrap()));
     assert!(protected.is_protected(&std::fs::canonicalize(&db_path).unwrap()));
-    // And builtin denies still fire on top:
     assert!(protected.is_protected(Path::new("/proc/self/environ")));
 }
 
@@ -115,8 +103,7 @@ fn in_memory_database_skips_derivation() {
         let mut cfg = Config::default();
         cfg.database.path = in_memory.to_string();
         let resolved = cfg.protected_paths_resolved();
-        // No DB-derived entries in the resolved list (operator paths are
-        // empty in default config, so resolved should also be empty).
+        // No DB-derived entries; operator paths are empty too, so resolved is empty.
         assert!(
             resolved.is_empty(),
             "in-memory variant '{}' produced derived entries: {:?}",
@@ -125,8 +112,7 @@ fn in_memory_database_skips_derivation() {
         );
     }
 
-    // Builtin deny still fires regardless — the empty-resolved list
-    // doesn't disable BUILTIN_DENY.
+    // Builtin deny still fires — an empty resolved list doesn't disable it.
     let mut cfg = Config::default();
     cfg.database.path = ":memory:".to_string();
     let protected = ProtectedPaths::from_config(&cfg.protected_paths_resolved());
@@ -152,9 +138,8 @@ fn in_memory_predicate_does_not_false_match_pathological_paths() {
 #[test]
 #[cfg(unix)]
 fn symlink_to_proc_caught_by_canonicalize() {
-    // The "agent puts a symlink to /proc inside its workspace then reads
-    // through it" attack. Canonicalize-before-match resolves the symlink,
-    // and the BUILTIN_DENY check catches the resolved /proc path.
+    // Symlink-to-/proc attack: canonicalize-before-match resolves the link,
+    // so BUILTIN_DENY catches the resolved path.
     let dir = tempfile::tempdir().unwrap();
     let escape = dir.path().join("escape");
     std::os::unix::fs::symlink("/proc", &escape).unwrap();

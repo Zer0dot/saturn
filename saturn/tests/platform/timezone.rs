@@ -23,7 +23,6 @@ async fn users_timezone_round_trip_and_invalid_rejected() {
     let reloaded = db::get_user(&pool, &alice.id).await.unwrap().unwrap();
     assert_eq!(reloaded.timezone.as_deref(), Some("America/New_York"));
 
-    // Clearing
     db::set_user_timezone(&pool, &alice.id, None).await.unwrap();
     let cleared = db::get_user(&pool, &alice.id).await.unwrap().unwrap();
     assert!(cleared.timezone.is_none());
@@ -87,7 +86,6 @@ async fn put_me_timezone_happy_invalid_unauth() {
         .unwrap()
         .id;
 
-    // Happy: valid IANA, returns 204, persists.
     let body = serde_json::json!({ "timezone": "Asia/Tokyo" });
     let resp = app
         .clone()
@@ -106,7 +104,6 @@ async fn put_me_timezone_happy_invalid_unauth() {
     let after = db::get_user(&pool, &alice_id).await.unwrap().unwrap();
     assert_eq!(after.timezone.as_deref(), Some("Asia/Tokyo"));
 
-    // Invalid: returns 400.
     let body = serde_json::json!({ "timezone": "Mars/Olympus" });
     let resp = app
         .clone()
@@ -122,11 +119,9 @@ async fn put_me_timezone_happy_invalid_unauth() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    // Persisted value unchanged.
     let still = db::get_user(&pool, &alice_id).await.unwrap().unwrap();
     assert_eq!(still.timezone.as_deref(), Some("Asia/Tokyo"));
 
-    // Unauth: no cookie → 401.
     let body = serde_json::json!({ "timezone": "America/Los_Angeles" });
     let resp = app
         .clone()
@@ -205,10 +200,7 @@ fn schedule_tool_descriptions_point_at_get_timezone() {
     }
 }
 
-/// `chrono-tz` resolves DST automatically. Spring-forward in the US East zone
-/// happens around 2024-03-10. Pick two timestamps on either side of that
-/// boundary and verify the offset differs by 60 minutes — guards against
-/// regressions where someone replaces chrono-tz with a fixed-offset shortcut.
+/// Pins chrono-tz DST: NY must be UTC-5 in winter, UTC-4 in summer (60min swing).
 #[test]
 fn chrono_tz_dst_offset_changes_across_spring_forward() {
     use chrono::{Offset, TimeZone};

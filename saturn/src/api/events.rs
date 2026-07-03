@@ -16,13 +16,9 @@ async fn sse_handler(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
     let rx = state.events.subscribe();
-    // On `Lagged(n)`, terminate the SSE stream. The client's reconnect logic
-    // (exponential backoff, then bootstrap via `/graph`) reconciles state
-    // cleanly. Silently dropping the lagged events would leave the client
-    // with stale truth — e.g. a missed `agent.terminated` leaves an
-    // ephemeral node forever-rendered as "executing" until the user
-    // refreshes. Forcing reconnect is cheap (one HTTP round-trip + one
-    // `/graph` fetch) and the alternative is silent state drift.
+    // On `Lagged(n)`, terminate the stream so the client reconnects and
+    // resyncs via `/graph` — silently dropping events risks stale state
+    // (e.g. a missed `agent.terminated` renders a node forever "executing").
     let stream = BroadcastStream::new(rx)
         .map_while(|result| match result {
             Ok(event) => Some(event),

@@ -11,15 +11,9 @@ pub const INBOX_BUFFER_HIGH: usize = 200;
 /// Inbox buffer low watermark: drain down to this many.
 pub const INBOX_BUFFER_LOW: usize = 100;
 
-/// Per-agent SSE history buffer. Partitioned so a chatty agent can't evict
-/// entries belonging to an agent whose chat panel is currently closed — on
-/// re-open, the `HistoryView` drains its own bucket alongside the REST refetch
-/// (see the backfill pass in `card/history.rs`).
-///
-/// `invalidations` is a monotonic counter per agent bumped whenever Saturn
-/// structurally rewrites that agent's history (compaction today; generalizes
-/// to any future "history_replaced" event). `HistoryView` watches its own
-/// agent's counter and triggers a fresh REST refetch when it advances.
+/// Per-agent SSE history buffer; partitioned so a chatty agent can't evict
+/// another's queued entries. `invalidations` counts structural rewrites
+/// (e.g. compaction) that `HistoryView` refetches on, and drains on reopen.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HistoryStreamState {
     pub buffers: HashMap<String, Vec<HistoryEntry>>,
@@ -37,8 +31,7 @@ impl HistoryStreamState {
         }
     }
 
-    /// Remove and return all queued entries for an agent. Returns an empty Vec
-    /// when the bucket is missing or empty.
+    /// Remove and return all queued entries for an agent (empty Vec if none).
     pub fn take(&mut self, agent_id: &str) -> Vec<HistoryEntry> {
         self.buffers
             .get_mut(agent_id)
@@ -51,9 +44,8 @@ impl HistoryStreamState {
         self.buffers.get(agent_id).is_some_and(|v| !v.is_empty())
     }
 
-    /// Mark an agent's cached history as stale. Clears any queued SSE entries
-    /// (they'd be pre-rewrite and pollute the fresh REST view) and bumps the
-    /// invalidation counter so any mounted `HistoryView` re-fetches.
+    /// Marks an agent's cached history stale: clears queued SSE entries (would
+    /// be pre-rewrite garbage) and bumps the counter so HistoryView refetches.
     pub fn invalidate(&mut self, agent_id: &str) {
         self.buffers.remove(agent_id);
         let counter = self.invalidations.entry(agent_id.to_string()).or_insert(0);
@@ -67,10 +59,8 @@ pub struct StreamingState {
     pub reasoning: HashMap<String, String>, // agent_id → accumulated live reasoning
 }
 
-/// Per-agent SSE inbox buffer. Mirrors `HistoryStreamState`: per-agent
-/// partitioning isolates chatty agents from quiet ones, and an
-/// `invalidations` counter lets `AgentPanel` subscribe only to its own
-/// agent's bumps instead of the global buffer.
+/// Per-agent SSE inbox buffer; mirrors HistoryStreamState's partitioning.
+/// `invalidations` lets AgentPanel subscribe to just its own bumps.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InboxStreamState {
     pub new_messages: HashMap<String, Vec<InboxMessage>>,

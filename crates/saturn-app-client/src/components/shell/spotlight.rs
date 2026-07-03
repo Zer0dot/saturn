@@ -1,16 +1,9 @@
-//! Reusable attention-directing overlay. One `Spotlight` renders a single
-//! glass card over the whole UI, optionally dimming everything else and/or
-//! cutting a hole around a DOM element to keep it visible + interactive.
+//! Reusable attention-directing overlay: a `Spotlight` renders a glass card,
+//! optionally dimming the UI and/or cutting a click-through hole around a DOM
+//! target. Mount directly as an overlay child — no central registry.
 //!
-//! Two consumers in mind: the onboarding tutorial (one Spotlight per step) and
-//! future blocking gates / feature callouts. The render tree is the stack —
-//! mount one directly as a top-level overlay child; no central registry.
-//!
-//! - `SpotlightKind::Modal` — centered card, no target.
-//! - `SpotlightKind::Anchored` — card pinned beside a `target_dom_id`, with a
-//!   click-through hole cut out of the dim layer around it. Target geometry is
-//!   polled via rAF so the hole tracks camera pans, force-sim node movement,
-//!   resize, and scroll without any signal-subscription bookkeeping.
+//! `Modal`/`Corner` float with no target; `Anchored` pins beside
+//! `target_dom_id` with a rAF-polled hole tracking pan/resize/scroll.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -26,8 +19,7 @@ use crate::helpers::dom::{add_listener, ListenerHandle};
 pub enum SpotlightKind {
     /// Centered in the viewport, no DOM target.
     Modal,
-    /// Floating in a viewport corner, no DOM target — for non-blocking "watch"
-    /// steps where the card must stay clear of the action it's narrating.
+    /// Floating corner card, no target — for non-blocking "watch" steps.
     Corner { corner: Corner },
     /// Pinned beside a DOM element, which is cut out of the dim layer.
     Anchored {
@@ -45,10 +37,8 @@ pub enum Anchor {
     Below,
     Left,
     Right,
-    /// Card on the target's right, but **top-aligned** to it (hangs downward)
-    /// rather than vertically centered like `Right`. The target lands at the
-    /// card's top-left corner. Use for targets near the top edge, where the
-    /// centered `Right` would push the card off the top of the viewport.
+    /// Right of target but top-aligned (not vertically centered); target's
+    /// top lands at the card's top-left. Use near the viewport top edge.
     RightTop,
 }
 
@@ -141,9 +131,8 @@ impl SpotlightAction {
     }
 }
 
-/// Viewport-space geometry of an anchored target + the viewport itself.
-/// PartialEq-gated so the rAF poll only writes (→ re-renders) when something
-/// actually moved.
+/// Viewport-space geometry of an anchored target + viewport. PartialEq so
+/// the rAF poll only writes (re-renders) when something moved.
 #[derive(Clone, Copy, PartialEq)]
 struct Geom {
     x: f64,
@@ -171,9 +160,8 @@ pub fn Spotlight(
     {
         let listeners_for_effect = listeners.clone();
         use_effect(move || {
-            // Drop any previously-registered listener first, so this effect is
-            // idempotent across reruns AND a dismiss-mode change that removes
-            // Esc also removes its handler (not just stops adding new ones).
+            // Clear the old listener first so reruns stay idempotent and a
+            // dismiss-mode change that drops Esc also removes its handler.
             listeners_for_effect.borrow_mut().clear();
             if !dismiss.has_esc() {
                 return;
@@ -202,18 +190,14 @@ pub fn Spotlight(
 
     match &kind {
         SpotlightKind::Modal => rsx! {
-            // Wrapper is click-through; only the dim layer (if any) and the card
-            // opt back in. Without this, an empty-area click anywhere in the
-            // viewport is swallowed even with `Backdrop::None` — contradicting
-            // the "floats over the live UI" contract.
+            // Wrapper is click-through; only the dim layer and card opt back in.
+            // Otherwise `Backdrop::None` would still swallow empty-area clicks.
             div {
                 class: "fixed inset-0 z-[60] flex items-center justify-center",
                 style: "pointer-events: none;",
                 if let Backdrop::Dim { intensity } = backdrop {
-                    // Dim swallows clicks behind it — a dimmed modal is meant to
-                    // block the UI underneath. intensity clamped so a stray
-                    // negative never yields an invalid color (→ rule dropped →
-                    // no dim at all, e.g. an undismissable `Required` trap).
+                    // Dim swallows clicks. intensity clamped: an invalid rgba
+                    // drops the whole rule → no dim (a `Required` trap).
                     div {
                         class: "absolute inset-0",
                         style: "background-color: rgba(0,0,0,{intensity.clamp(0.0, 1.0)}); pointer-events: auto;",
@@ -223,8 +207,7 @@ pub fn Spotlight(
             }
         },
         SpotlightKind::Corner { corner } => {
-            // Same click-through + dim semantics as Modal; only the flex
-            // alignment changes so the card hugs a corner with a margin.
+            // Same click-through + dim semantics as Modal; only alignment differs.
             let align = match corner {
                 Corner::TopLeft => "items-start justify-start",
                 Corner::TopRight => "items-start justify-end",
@@ -264,8 +247,8 @@ pub fn Spotlight(
     }
 }
 
-/// Anchored variant: tracks the target's viewport rect every frame, renders the
-/// four-rect cutout dim around it, and pins the card to the chosen side.
+/// Anchored variant: tracks the target rect per frame, renders the four-rect
+/// cutout dim around it, and pins the card to the chosen side.
 #[component]
 fn AnchoredSpotlight(
     target_dom_id: String,
@@ -279,10 +262,8 @@ fn AnchoredSpotlight(
 ) -> Element {
     let mut geom = use_signal(|| None::<Geom>);
 
-    // Poll the target rect via rAF. Covers camera pan, force-sim movement,
-    // resize, and scroll in one stroke — no per-source subscription. Writes
-    // only on change (Geom: PartialEq), so a static target costs zero
-    // re-renders after the first frame.
+    // rAF-poll the target rect (covers pan/sim/resize/scroll, no subscriptions).
+    // Writes only on change (Geom: PartialEq), so a static target is free.
     let cb: RafCallback = use_hook(|| Rc::new(RefCell::new(None)));
     let raf_id = use_hook(|| Rc::new(Cell::new(0i32)));
     use_drop({
@@ -342,25 +323,20 @@ fn AnchoredSpotlight(
     });
 
     let g = geom();
-    // Card position derives from the live rect; recomputed each render.
     let card_style = g.map(|g| card_position_style(&g, anchor, pad));
 
     rsx! {
         div {
             class: "fixed inset-0 z-[60]",
-            // pointer-events on the wrapper itself off, so the hole is
-            // click-through. The dim rects below opt back in to swallow clicks.
+            // Wrapper is click-through so the hole works; dim rects opt back in.
             style: "pointer-events: none;",
             if let (Backdrop::Dim { intensity }, Some(g)) = (backdrop, g) {
                 {dim_rects(&g, pad, intensity)}
             }
             if let Some(g) = g {
-                // Gold attention ring on the padded hole. Sibling AFTER the dim
-                // rects so it paints on top of them. pointer-events:none is
-                // load-bearing: the tutorial's GraduateOnCreate needs the click
-                // to reach the real element through the hole — the ring must
-                // not intercept it. Off-screen targets collapse hole_bounds to
-                // zero area, so the ring renders nothing.
+                // Gold ring on the padded hole, AFTER the dim rects so it paints
+                // on top. pointer-events:none is load-bearing — clicks must reach
+                // the real element through the hole. Off-screen → zero area.
                 {ring(&g, pad)}
             }
             if let Some(style) = card_style {
@@ -374,8 +350,7 @@ fn AnchoredSpotlight(
     }
 }
 
-/// The glass card chrome shared by both kinds. Corner brackets + gold border,
-/// optional ✕, body, and a bottom-right action row.
+/// Shared glass card chrome: corner brackets, optional ✕, body, action row.
 #[component]
 fn SpotlightCard(
     dismiss: DismissMode,
@@ -385,9 +360,8 @@ fn SpotlightCard(
 ) -> Element {
     rsx! {
         div {
-            // max-h + scrolling body so a tall body can't push the action row
-            // off-screen. pointer-events:auto re-enables the card over the
-            // click-through Modal/Anchored wrapper.
+            // max-h + scrolling body keeps the action row on-screen;
+            // pointer-events:auto re-enables the card over click-through wrappers.
             class: "relative shadow-2xl max-w-[440px] max-h-[85vh] flex flex-col",
             style: "background-color: rgba(20,26,36,0.92); backdrop-filter: blur(10px); \
                     border: 1px solid rgba(212,168,87,0.55); border-radius: 2px; pointer-events: auto;",
@@ -407,9 +381,8 @@ fn SpotlightCard(
                 }
             }
             div {
-                // overflow-x-hidden is deliberate: `overflow-y-auto` alone forces
-                // the x-axis from `visible` to `auto` (CSS spec), so any slightly-
-                // too-wide child spawns a horizontal scrollbar. Clip x instead.
+                // overflow-y-auto alone forces x from `visible` to `auto` (CSS
+                // spec) → stray horizontal scrollbars; clip x instead.
                 class: "p-5 text-sm text-cream/90 leading-relaxed overflow-y-auto overflow-x-hidden min-h-0",
                 {children}
             }
@@ -452,11 +425,9 @@ fn SpotlightActionButton(action: SpotlightAction) -> Element {
     }
 }
 
-/// Viewport-clamped edges of the padded hole. Invariant:
-/// `0 ≤ left ≤ right ≤ vw` and `0 ≤ top ≤ bottom ≤ vh`, so every dim rect
-/// derived from it has a non-negative offset and dimension regardless of where
-/// (or whether) the target sits on screen. A fully off-screen target collapses
-/// the hole to zero area → full dim coverage.
+/// Viewport-clamped hole edges. Invariant: `0 ≤ left ≤ right ≤ vw`,
+/// `0 ≤ top ≤ bottom ≤ vh` — every derived dim rect is non-negative;
+/// a fully off-screen target collapses to zero area (full dim).
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct HoleBounds {
     left: f64,
@@ -471,17 +442,15 @@ fn hole_bounds(g: &Geom) -> HoleBounds {
     HoleBounds {
         left,
         top,
-        // `.clamp(left, vw)` (not `.min(vw)`) so a target off-screen to the left
-        // yields right == left == 0 rather than a negative right edge.
+        // `.clamp(left, vw)` (not `.min`) so an off-screen-left target gives
+        // right == left == 0, never a negative right edge.
         right: (g.x + g.w).clamp(left, g.vw),
         bottom: (g.y + g.h).clamp(top, g.vh),
     }
 }
 
-/// Grow a `Geom` by `pad` px on every side (viewport dims unchanged). Shared by
-/// `dim_rects` and the attention ring so both derive byte-identical padded-
-/// clamped bounds via `hole_bounds` — no pixel drift between the cutout and the
-/// outline drawn over it.
+/// Grow a `Geom` by `pad` px per side (viewport unchanged). Shared by
+/// `dim_rects` and `ring` so cutout and outline derive identical bounds.
 fn padded_geom(g: &Geom, pad: f64) -> Geom {
     Geom {
         x: g.x - pad,
@@ -493,12 +462,11 @@ fn padded_geom(g: &Geom, pad: f64) -> Geom {
     }
 }
 
-/// Four absolutely-positioned dim rects forming the inverse-hole around the
-/// padded target. No CSS `clip-path` — the four-rect approach has zero browser
-/// quirks across the WASM target. Each rect swallows clicks; the hole doesn't.
+/// Four dim rects forming the inverse-hole around the padded target (no CSS
+/// `clip-path` — four rects avoid browser quirks). Rects swallow clicks; the
+/// hole doesn't.
 fn dim_rects(g: &Geom, pad: f64, intensity: f32) -> Element {
-    // Apply pad into the Geom before clamping so the hole keeps its breathing
-    // room but the result still respects the viewport invariant.
+    // Pad before clamping so the hole keeps its breathing room within bounds.
     let HoleBounds {
         left,
         top,
@@ -519,11 +487,9 @@ fn dim_rects(g: &Geom, pad: f64, intensity: f32) -> Element {
     }
 }
 
-/// A single bordered rect tracing the padded hole — a positive gold outline so
-/// the anchored target pops against the dark UI instead of being signalled only
-/// by absence of dim. Derives its rect from the SAME `padded_geom`/`hole_bounds`
-/// path as `dim_rects`, so the outline sits flush on the cutout edge.
-/// `pointer-events: none` so clicks pass through to the real element below.
+/// Gold outline tracing the padded hole. Uses the SAME `padded_geom`/
+/// `hole_bounds` path as `dim_rects` so it sits flush on the cutout edge;
+/// `pointer-events: none` so clicks pass through to the element below.
 fn ring(g: &Geom, pad: f64) -> Element {
     let HoleBounds {
         left,
@@ -545,7 +511,7 @@ fn ring(g: &Geom, pad: f64) -> Element {
     }
 }
 
-/// Inline `left/top/transform` to pin the card beside the target with an 12px gap.
+/// Inline `left/top/transform` pinning the card beside the target, 12px gap.
 fn card_position_style(g: &Geom, anchor: Anchor, pad: f64) -> String {
     let gap = 12.0 + pad;
     let cx = g.x + g.w / 2.0;
@@ -575,9 +541,8 @@ fn card_position_style(g: &Geom, anchor: Anchor, pad: f64) -> String {
                 g.x - gap
             )
         }
-        // Top-aligned right: card's top edge level with the target's top, so a
-        // top-edge target (e.g. the canvas + button) doesn't push the card off
-        // the top of the viewport. No vertical translate.
+        // Top-aligned (no vertical translate) so top-edge targets don't push
+        // the card off the top of the viewport.
         Anchor::RightTop => format!("left:{}px; top:{}px;", g.x + g.w + gap, g.y),
     }
 }
@@ -688,16 +653,14 @@ mod tests {
         assert_invariant(b, 1000.0, 800.0);
     }
 
-    /// The ring's positioned rect: pad applied via `padded_geom` BEFORE
-    /// `hole_bounds`, mirroring the real `ring`/`dim_rects` geometry path.
+    /// Ring rect: pad via `padded_geom` BEFORE `hole_bounds`, as in `ring`.
     fn ring_bounds(g: &Geom, pad: f64) -> HoleBounds {
         hole_bounds(&padded_geom(g, pad))
     }
 
     #[test]
     fn ring_on_screen_target_matches_padded_bounds() {
-        // pad=8 grows the 50x40 target on every side; the ring rect must equal
-        // the padded-clamped hole, identical to what dim_rects derives.
+        // Ring rect must equal the padded-clamped hole dim_rects derives.
         let g = geom(100.0, 200.0, 50.0, 40.0);
         let b = ring_bounds(&g, 8.0);
         assert_eq!(
@@ -709,7 +672,7 @@ mod tests {
                 bottom: 248.0, // 240 + 8
             }
         );
-        // width/height the rsx feeds to the div are non-negative and exact.
+        // width/height fed to the div are non-negative and exact.
         assert_eq!(b.right - b.left, 66.0);
         assert_eq!(b.bottom - b.top, 56.0);
         assert_invariant(b, 1000.0, 800.0);
@@ -717,8 +680,7 @@ mod tests {
 
     #[test]
     fn ring_off_screen_target_collapses_to_zero_area() {
-        // Entirely left of the viewport: even with pad the ring collapses to
-        // zero width → a zero-area div renders nothing, which is correct.
+        // Off-screen left: even with pad, zero width → the div renders nothing.
         let b = ring_bounds(&geom(-300.0, 200.0, 50.0, 40.0), 8.0);
         assert_eq!(b.left, 0.0);
         assert_eq!(b.right, 0.0);

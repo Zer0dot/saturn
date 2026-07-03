@@ -1,12 +1,10 @@
-//! Browser IANA timezone detection. Used at login + bootstrap to keep the
-//! Saturn-side stored timezone in sync with where the user actually is, so the
-//! `get_timezone` agent tool resolves "9am Monday" without an `ask_user`.
+//! Browser IANA timezone detection; syncs Saturn's stored timezone at
+//! login + bootstrap so the `get_timezone` agent tool resolves local times.
 
 use wasm_bindgen::JsCast;
 
-/// Read the browser's IANA timezone name (e.g. `"America/New_York"`) via
-/// `Intl.DateTimeFormat().resolvedOptions().timeZone`. Returns `None` only
-/// in the rare case `Intl` isn't available — server stays as-is.
+/// Browser's IANA timezone name (e.g. `"America/New_York"`) via Intl;
+/// `None` if `Intl` is unavailable — server value stays as-is.
 pub fn browser_timezone() -> Option<String> {
     let result = js_sys::eval("Intl.DateTimeFormat().resolvedOptions().timeZone").ok()?;
     let s = result.dyn_into::<js_sys::JsString>().ok()?;

@@ -1,5 +1,4 @@
-//! Persisted UI/dev/sim settings: localStorage keys + the serde shapes that
-//! back them. Loaded once on App mount and re-saved by effects on change.
+//! Persisted UI/dev/sim settings: localStorage keys + backing serde shapes.
 
 use crate::models::SimParams;
 
@@ -50,9 +49,7 @@ mod tests {
 
     #[test]
     fn ui_settings_without_hotkey_hints_field_loads_as_none() {
-        // An existing persisted blob predating `show_hotkey_hints` must still
-        // deserialize; the absent field is `None`, which the loader treats as
-        // "keep the default" (hidden).
+        // Blobs predating `show_hotkey_hints` must deserialize; None = keep default.
         let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
         let parsed: UiSettings = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.show_hotkey_hints, None);
@@ -67,9 +64,7 @@ mod tests {
 
     #[test]
     fn ui_settings_without_overlay_fields_load_as_none() {
-        // A blob predating the xyzoom/minimap toggles must still deserialize;
-        // absent fields are `None`, which the loader treats as "keep the
-        // default" (both overlays hidden).
+        // Blobs predating xyzoom/minimap toggles must deserialize; None = keep default.
         let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
         let parsed: UiSettings = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.show_xyzoom, None);

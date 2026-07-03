@@ -32,7 +32,7 @@ pub fn TutorialOverlay() -> Element {
     // Guards against a double-spawn during the create_agent round-trip.
     let spawning = use_signal(|| false);
 
-    // Auto-launch once /me has resolved to a logged-in user and the gate is open.
+    // Auto-launch once /me resolves to a logged-in user and the gate is open.
     use_effect(move || {
         let ready = {
             let cu = current_user.read();
@@ -47,8 +47,7 @@ pub fn TutorialOverlay() -> Element {
         }
     });
 
-    // Condition watch — re-runs when the graph changes; advances an `Auto` step
-    // the moment its condition is met. Reads the step's `when` fresh each time.
+    // Re-runs on graph change; advances an Auto step once its `when` condition holds.
     use_effect(move || {
         let (active, idx) = {
             let t = tutorial.read();
@@ -68,11 +67,8 @@ pub fn TutorialOverlay() -> Element {
         }
     });
 
-    // Graduation watch — on a `GraduateOnCreate` step, the moment the user arms
-    // agent creation (clicks the canvas +, flipping `creating_node` to Some) we
-    // finish the tutorial and hand them to the native placement flow, with a
-    // one-time toast for the part the canvas tooltip doesn't cover (name +
-    // Enter). Reliable user-action trigger, not a swarm-timing guess.
+    // Graduation watch: creating_node -> Some is a reliable user-action trigger;
+    // completes the tutorial, hands off to native placement, toast covers name+Enter.
     use_effect(move || {
         let (active, idx) = {
             let t = tutorial.read();
@@ -95,8 +91,7 @@ pub fn TutorialOverlay() -> Element {
         }
     });
 
-    // Fallback timer — re-armed whenever the step changes so an `Auto` step can
-    // never stall. Cancels the prior timeout each run; cleaned up on unmount.
+    // Fallback timer: re-armed per step so Auto never stalls; cleared on unmount.
     let timeout_id = use_hook(|| Rc::new(Cell::new(0i32)));
     let timer_cb = use_hook(|| Rc::new(RefCell::new(None::<Closure<dyn FnMut()>>)));
     use_drop({
@@ -153,7 +148,6 @@ pub fn TutorialOverlay() -> Element {
         }
     });
 
-    // Render gate.
     let (launched, completed, idx) = {
         let t = tutorial.read();
         (t.launched, t.completed, t.step_index)
@@ -162,8 +156,7 @@ pub fn TutorialOverlay() -> Element {
         return rsx! {};
     }
     let Some(step) = STEPS.get(idx) else {
-        // Past the last step (shouldn't happen via normal flow — step 6 ends on
-        // Complete). Render nothing; never write a signal during render.
+        // Shouldn't happen — step 6 ends on Complete; never write a signal in render.
         return rsx! {};
     };
 
@@ -202,13 +195,9 @@ pub fn TutorialOverlay() -> Element {
                 .iter()
                 .map(|c| (c.title.to_string(), c.prompt.to_string()))
                 .collect();
-            // Real spawn: optionally pin the picked model across all tiers, create
-            // the orchestrator with the debate directive, deliver the
-            // (possibly-edited) prompt, then advance — selecting the node +
-            // opening its panel so step 5 has something to anchor to.
-            //
-            // `model` is Some(alias) when the gate just had the user pick one;
-            // None when a key already existed and we keep the default tier.
+            // Optionally pins the picked model across tiers, creates the orchestrator,
+            // sends the prompt, then selects+opens its panel so step 5 has an anchor.
+            // `model` is Some only when the gate just had the user pick one.
             let on_spawn = Callback::new(move |req: SpawnRequest| {
                 let SpawnRequest {
                     prompt: prompt_text,
@@ -219,21 +208,16 @@ pub fn TutorialOverlay() -> Element {
                     return;
                 }
                 spawning.set(true);
-                // Titles are globally unique among active agents, so a replay
-                // (old orchestrator still alive) can't reuse "Tutorial
-                // orchestrator". Pick the first free variant from the live graph.
+                // Titles are unique among active agents; a replay (old orchestrator
+                // still alive) picks the first free "Tutorial orchestrator N" variant.
                 let title = unique_orchestrator_title(&graph.read());
                 wasm_bindgen_futures::spawn_local(async move {
                     let mut tutorial = tutorial;
                     let mut ui = ui;
                     let mut toasts = toasts;
                     let mut spawning = spawning;
-                    // Pin every tier to the picked model FIRST, so by the time
-                    // the orchestrator runs its turn and `spawn_agent`s the
-                    // sub-agents (each at the default tier), they all resolve to
-                    // a model backed by the key the user just entered. Best-effort
-                    // — a hiccup here shouldn't block the spawn (the orchestrator
-                    // still gets `model` directly below).
+                    // Pin tiers to the picked model FIRST so tier-default sub-agents
+                    // resolve to it; best-effort, a hiccup here shouldn't block the spawn.
                     if let Some(ref m) = model {
                         let m = m.as_str();
                         if let Err(e) =
@@ -252,11 +236,8 @@ pub fn TutorialOverlay() -> Element {
                     {
                         Ok(resp) => {
                             let oid = resp.id;
-                            // Priority, not plain inbox: a freshly-spawned agent
-                            // with no active turn won't process an inbox message
-                            // until something dispatches it. Priority signals the
-                            // interrupt channel so it runs the prompt immediately
-                            // (same default as the chat composer).
+                            // Priority not inbox: a fresh agent won't process a plain inbox
+                            // message until dispatched; priority interrupts it to run now.
                             match crate::net::api::send_priority_message(
                                 &oid,
                                 &prompt_text,
@@ -304,9 +285,8 @@ pub fn TutorialOverlay() -> Element {
     }
 }
 
-/// First "Tutorial orchestrator[ N]" title not currently held by an active
-/// node. Terminated agents free their title (the uniqueness index is on active
-/// agents), so they're correctly ignored — the graph only carries active nodes.
+/// First "Tutorial orchestrator[ N]" title not held by an active node.
+/// Terminated agents free their title — the graph only carries active nodes.
 fn unique_orchestrator_title(graph: &GraphState) -> String {
     let base = "Tutorial orchestrator";
     let taken = |t: &str| graph.nodes.values().any(|n| n.title == t);

@@ -1,11 +1,6 @@
-//! Tests for the curated MCP catalog — `list_common_integrations`,
-//! `install_common_integration`, and the post-credential-completion
-//! seed hook that wakes catalog-installed watchers.
-//!
-//! As with other tool tests in this crate, we exercise underlying
-//! primitives (catalog data, db ops, watcher seed helper) rather than
-//! constructing full `ToolContext` for `exec`. The exec wiring is a thin
-//! wrapper.
+//! Tests for the curated MCP catalog: `list_common_integrations`,
+//! `install_common_integration`, and the post-credential-completion seed
+//! hook that wakes catalog-installed watchers.
 
 use saturn::api::integrations::WatcherConfig;
 use saturn::db;
@@ -32,10 +27,8 @@ fn catalog_tools_are_registered() {
     }
 }
 
-// Locks the connect_effect/search_effects → attach_integration/search_integrations
-// rename: agents see only the new names, never the legacy ones. Without this
-// assertion a future revert (or accidental re-registration) would silently
-// re-expose the legacy surface.
+// Locks the connect_effect/search_effects rename to attach_integration/
+// search_integrations — a revert must not silently re-expose legacy names.
 #[test]
 fn integration_attach_tools_use_post_rename_names() {
     let names = saturn::tools::builtin_tool_names();
@@ -76,10 +69,7 @@ fn list_common_integrations_description_steers_agents_at_catalog_first() {
         .find(|t| t.name.as_str() == "list_common_integrations")
         .expect("list_common_integrations must be registered");
     let desc = list.description.as_deref().unwrap_or_default();
-    // Lock the load-bearing claim that the agent should try this first
-    // before manual create_mcp_integration. Without this phrase the
-    // tool's documentation is just describing the catalog rather than
-    // asserting where it sits in the decision tree.
+    // Pins the load-bearing "try before create_mcp_integration" claim in the desc.
     assert!(
         desc.contains("BEFORE") || desc.contains("before"),
         "list_common_integrations must position itself as a first-try step"
@@ -128,11 +118,8 @@ fn telegram_entry_is_shaped_correctly() {
 
 #[test]
 fn telegram_send_message_warns_chat_id_must_be_numeric() {
-    // The Bot API rejects @username for bot-initiated sendMessage. Agents
-    // were silently passing the username from inbound watcher fires and
-    // getting opaque API errors. Lock the warning in both the tool
-    // description (where the LLM reads it before calling) and the chat_id
-    // schema property (where structured arg-shape inspection happens).
+    // Bot API rejects @username for sendMessage; the numeric-chat_id warning
+    // must appear both in the tool description and the chat_id schema property.
     let entry = find_by_slug("telegram").expect("telegram must exist in catalog");
     let http = entry
         .http_integration
@@ -170,8 +157,7 @@ fn telegram_send_message_warns_chat_id_must_be_numeric() {
 
 #[test]
 fn every_catalog_entry_has_at_least_one_half() {
-    // A catalog entry with neither MCP nor watcher half is meaningless —
-    // install_common_integration has nothing to do. Lock as invariant.
+    // Catalog entries need an MCP or watcher half, else nothing to install.
     for entry in catalog() {
         assert!(
             entry.mcp.is_some() || entry.watcher.is_some(),
@@ -183,9 +169,8 @@ fn every_catalog_entry_has_at_least_one_half() {
 
 #[test]
 fn every_catalog_entry_with_reuse_strategy_has_companion_mcp() {
-    // ReuseFromCompanionMcp without an mcp half is unrecoverable at
-    // install time — guard at the catalog data level so misconfigured
-    // entries never make it to runtime.
+    // ReuseFromCompanionMcp without an mcp half is unrecoverable at install
+    // time; guard at the catalog-data level so misconfigured entries never ship.
     for entry in catalog() {
         let Some(watcher) = entry.watcher.as_ref() else {
             continue;
@@ -203,13 +188,8 @@ fn every_catalog_entry_with_reuse_strategy_has_companion_mcp() {
     }
 }
 
-// =============================================================================
-// Seed-hook tests — the post-credential-completion mechanism
-// =============================================================================
-
-/// Build a minimal kind=watcher integration row with one
-/// credential_ref pointing at the given mcp_id+env_var. `next_fire_at`
-/// stays NULL so we can observe seed behavior.
+/// Builds a minimal kind=watcher row with one credential_ref pointing at
+/// mcp_id+env_var; `next_fire_at` stays NULL so seed behavior is observable.
 async fn seed_watcher_with_mcp_ref(
     pool: &db::SqlitePool,
     creator_agent_id: &str,
@@ -329,9 +309,8 @@ async fn watchers_dependent_on_mcp_finds_pending_watchers() {
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
 
-    // Watcher 1 depends on mcp-A; Watcher 2 depends on mcp-B; Watcher 3
-    // depends on mcp-A but is already seeded. Query for mcp-A should
-    // return ONLY watcher 1.
+    // w1 + w3 depend on mcp-A (w3 already seeded), w2 on mcp-B; query for
+    // mcp-A must return only the still-pending w1.
     let w1 = seed_watcher_with_mcp_ref(&pool, &alice.id, "mcp-A", "TOKEN").await;
     let _w2 = seed_watcher_with_mcp_ref(&pool, &alice.id, "mcp-B", "TOKEN").await;
     let w3 = seed_watcher_with_mcp_ref(&pool, &alice.id, "mcp-A", "TOKEN").await;
@@ -353,9 +332,8 @@ async fn watchers_dependent_on_mcp_excludes_unrelated_kinds() {
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
 
-    // A schedule that happens to have "mcp:foo:" in its config (it
-    // wouldn't, but defense-in-depth: the SQL filter must reject by
-    // kind, not just by the json_each match).
+    // Decoy schedule with "mcp:foo:" in its config: defense-in-depth check
+    // that the SQL filter rejects by kind, not just the json_each match.
     let schedule_cfg = serde_json::json!({
         "kind": "schedule",
         "cron": "0 0 * * * *",

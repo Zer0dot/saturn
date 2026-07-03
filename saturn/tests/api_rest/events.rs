@@ -73,14 +73,10 @@ async fn sse_receives_message_sent() {
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
     let agent = create_test_agent(&pool, "SSE Agent", None).await;
 
-    // We need to send the event after starting the SSE connection.
-    // Clone the app for SSE and use another clone for the POST.
     let app_post = app;
 
-    // Subscribe to events before connecting
     let mut rx = events_tx.subscribe();
 
-    // POST a message to trigger MessageSent event
     let resp = app_post
         .oneshot(
             Request::builder()
@@ -96,7 +92,6 @@ async fn sse_receives_message_sent() {
 
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // Verify event was broadcast
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .expect("timeout waiting for event")
@@ -131,8 +126,7 @@ async fn sse_receives_agent_terminated() {
 
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // terminate emits status_changed (so persistent-agent visualizer state
-    // flips off "executing") followed by agent.terminated.
+    // terminate emits status_changed("terminated") before agent.terminated.
     let first = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .expect("timeout")
@@ -153,14 +147,9 @@ async fn sse_receives_agent_terminated() {
     assert_eq!(second_json["reason"], "forced");
 }
 
-/// Broadcast-pathway round-trip for the SSE `agent.ask_user` event's `purpose`
-/// field. The 5 unit tests in `src/events.rs::tests` lock the JSON
-/// serialization shape; rustc's exhaustive-struct-init constraint forces every
-/// emission site to declare `purpose`. This test plugs the remaining
-/// hypothetical gap: a future `events::emit` wrapper or hand-rolled serializer
-/// that silently strips fields would still pass the unit tests but fail here,
-/// since we subscribe to the actual `events_tx` channel and read the typed
-/// event back out.
+/// Round-trips `agent.ask_user`'s `purpose` field through the real broadcast
+/// channel — catches an emit-time field-stripping bug the JSON-shape unit
+/// tests (in `src/events.rs`) can't, since those never read the channel back.
 #[tokio::test]
 async fn agent_ask_user_purpose_round_trips_through_broadcast_channel() {
     let (_app, _pool, events_tx) = test_app_with_events().await;
@@ -197,18 +186,15 @@ async fn agent_ask_user_purpose_round_trips_through_broadcast_channel() {
     }
 }
 
-/// Locks the wire shape on the agent-side `CallbackFulfilled` event: it must
-/// carry the fork's `response` + the original `options` list so visualizers
-/// can render the answer inline alongside `UserCallbackFulfilled`. Without
-/// this, the visualizer's "asked" tab on the agent panel can only show
-/// timing, not content.
+/// Locks `CallbackFulfilled`'s wire shape: must carry `response` + the
+/// original `options` so the visualizer's Asked tab can render the answer,
+/// not just timing.
 #[tokio::test]
 async fn callback_fulfilled_carries_response_and_options() {
     let (app, pool, events_tx) = test_app_with_events().await;
     let mut rx = events_tx.subscribe();
 
-    // Log in to obtain a session cookie (mirrors the test_app_authed flow
-    // since we need events_tx access AND an authed handle in the same test).
+    // Manual login: need both events_tx and an authed cookie in one test.
     let login = app
         .clone()
         .oneshot(
@@ -236,8 +222,7 @@ async fn callback_fulfilled_carries_response_and_options() {
         .await
         .unwrap();
 
-    // Build an ask_user-shaped callback (to_agent = None, options set) so
-    // we can confirm the options field round-trips on the wire.
+    // to_agent=None + options: ask_user-shaped callback for the round-trip check.
     let cb = saturn::db::create_callback(
         &pool,
         &saturn::db::MessageSender::Agent(agent.id.clone()),
@@ -268,8 +253,7 @@ async fn callback_fulfilled_carries_response_and_options() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // Drain events until we see CallbackFulfilled for our callback. Assert
-    // the new fields carry the answer + options.
+    // Drain until CallbackFulfilled for our callback; assert response + options.
     let mut saw = false;
     while let Ok(ev) = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
     {
@@ -311,7 +295,6 @@ async fn sse_multiple_clients() {
     let mut rx1 = events_tx.subscribe();
     let mut rx2 = events_tx.subscribe();
 
-    // Emit an event directly
     saturn::events::emit(
         &events_tx,
         saturn::events::SystemEvent::AgentSpawned {
@@ -343,7 +326,6 @@ async fn sse_stream_delivers_events() {
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
     let agent = create_test_agent(&pool, "Stream Agent", None).await;
 
-    // Start SSE connection
     let resp = app
         .clone()
         .oneshot(
@@ -357,7 +339,6 @@ async fn sse_stream_delivers_events() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Emit an event
     saturn::events::emit(
         &events_tx,
         saturn::events::SystemEvent::AgentSpawned {
@@ -369,12 +350,9 @@ async fn sse_stream_delivers_events() {
         },
     );
 
-    // Read from the SSE body stream with a timeout
-    // The body is a streaming response, collect a frame
     let mut body = resp.into_body();
     let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame()).await;
 
-    // We should get a frame (either data or error from timeout)
     assert!(frame.is_ok(), "Should receive SSE frame within timeout");
     let frame = frame.unwrap();
     assert!(frame.is_some(), "Frame should not be None");
@@ -419,9 +397,8 @@ async fn sse_priority_message_event() {
     assert_eq!(json["msg_type"], "priority");
 }
 
-/// Terminating an agent with pending obligations should fire a `callback.failed`
-/// SSE event per obligation — the visualizer needs to see the state flip in
-/// real time, not only via the resulting `callback_failed` message.
+/// Terminating an agent with obligations fires `callback.failed` SSE per
+/// obligation, so the visualizer sees the flip live, not just via the message.
 #[tokio::test]
 async fn terminate_emits_callback_failed_sse_for_obligations() {
     let (app, pool, events_tx) = test_app_with_events().await;
@@ -448,7 +425,7 @@ async fn terminate_emits_callback_failed_sse_for_obligations() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Drain events until we find a callback.failed for our callback, or time out.
+    // Drain until callback.failed for our callback, or time out.
     let mut saw_failed = false;
     for _ in 0..8 {
         match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
@@ -471,9 +448,8 @@ async fn terminate_emits_callback_failed_sse_for_obligations() {
     );
 }
 
-/// Terminating an agent that has outstanding user-facing (ask_user) callbacks
-/// should emit `callback.failed` with reason `asker_terminated` so waiting users
-/// see their question die.
+/// Terminating an agent with outstanding ask_user callbacks emits
+/// `callback.failed` (reason `asker_terminated`) so waiting users see it die.
 #[tokio::test]
 async fn terminate_emits_callback_failed_sse_for_user_callbacks() {
     let (app, pool, events_tx) = test_app_with_events().await;
@@ -532,9 +508,8 @@ async fn terminate_emits_callback_failed_sse_for_user_callbacks() {
     );
 }
 
-/// `DELETE /agents/{id}/inbox/{msg_id}` emits `message.deleted` with
-/// `reason: "user_deleted"`. Locks the wire shape the visualizer relies on
-/// to remove the inbox bubble without polling.
+/// `DELETE /inbox/{msg_id}` emits `message.deleted{reason:"user_deleted"}` —
+/// the shape the visualizer needs to drop the bubble without polling.
 #[tokio::test]
 async fn message_deleted_event_fires_on_single_delete_with_user_deleted_reason() {
     let (app, pool, events_tx) = test_app_with_events().await;
@@ -575,9 +550,8 @@ async fn message_deleted_event_fires_on_single_delete_with_user_deleted_reason()
     );
 }
 
-/// `POST /agents/{id}/inbox/clear` emits one `message.deleted` per drained
-/// row, each carrying `reason: "cleared"`. No separate aggregate event; the
-/// response body already carries the count.
+/// `POST /inbox/clear` emits one `message.deleted{reason:"cleared"}` per
+/// drained row — no aggregate event; the response body carries the count.
 #[tokio::test]
 async fn message_deleted_event_fires_per_row_on_bulk_clear_with_cleared_reason() {
     let (app, pool, events_tx) = test_app_with_events().await;

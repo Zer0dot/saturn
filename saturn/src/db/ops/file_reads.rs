@@ -3,12 +3,7 @@ use sqlx::SqlitePool;
 
 use super::now;
 
-// =============================================================================
-// File Reads Operations (for optimistic concurrency)
-// =============================================================================
-
-/// Record or update a file read for an agent.
-/// Uses INSERT OR REPLACE to update the hash if the agent reads the same file again.
+/// Record or update a file read for an agent (upserts the hash on re-read).
 pub async fn upsert_file_read(
     pool: &SqlitePool,
     agent_id: &str,
@@ -36,8 +31,7 @@ pub async fn upsert_file_read(
     })
 }
 
-/// Get the last read of a file by an agent.
-/// Returns None if the agent has never read this file.
+/// Get the last read of a file by an agent, or `None` if never read.
 pub async fn get_file_read(
     pool: &SqlitePool,
     agent_id: &str,

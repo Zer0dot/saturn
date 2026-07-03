@@ -1,12 +1,9 @@
 //! Tests for HTTP integration CRUD agent tools — `list_http_integrations`,
-//! `update_http_integration`, `delete_http_integration` (Stream 4a CRUD
-//! follow-on).
+//! `update_http_integration`, `delete_http_integration`.
 //!
-//! Following the pattern from `tools_schedule_crud.rs` / `tools_watcher_crud.rs`:
-//! exercise the underlying primitives (DB ops + the `credential_is_referenced`
-//! refcount helper + `maybe_delete_credential` decision function) rather than
-//! constructing a full `ToolContext`. The exec wrappers are thin enough that
-//! testing the primitives gives meaningful coverage.
+//! Exercises the underlying primitives (DB ops + `credential_is_referenced` +
+//! `maybe_delete_credential`) rather than a full `ToolContext` — the exec
+//! wrappers are thin enough that primitive coverage is meaningful.
 
 use saturn::db::{self, DetachOutcome};
 use saturn::tools::delete_http_integration::{maybe_delete_credential, CredentialOutcome};
@@ -67,8 +64,6 @@ async fn seed_credential(pool: &sqlx::SqlitePool, user_id: &str, name: &str) -> 
     cred.id
 }
 
-// ---- Test 1: registration ----
-
 #[test]
 fn crud_tools_are_registered() {
     let names = saturn::tools::builtin_tool_names();
@@ -96,8 +91,6 @@ fn crud_tools_are_registered() {
         );
     }
 }
-
-// ---- Tests 2-3: list visibility (creator + attached) ----
 
 #[tokio::test]
 async fn list_returns_creator_owned_and_attached_http_integrations() {
@@ -191,13 +184,10 @@ async fn list_kind_filter_excludes_non_http_integrations() {
     assert_eq!(http_visible[0].id, http_id);
 }
 
-// ---- Test 4: tool-name collision check is wired ----
-
 #[tokio::test]
 async fn tool_name_collision_detected_by_validate_helper() {
-    // The shared helper is what update_http_integration calls when tool_name
-    // is being changed. Lock that it rejects builtin names so a future
-    // refactor that bypasses the helper would fail this test.
+    // update_http_integration calls this helper when tool_name changes; lock
+    // that it rejects builtin names so a refactor bypassing it fails here.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let _ = seed_http_integration(
@@ -223,8 +213,6 @@ async fn tool_name_collision_detected_by_validate_helper() {
         "must reject re-use of an existing per-agent tool_name"
     );
 }
-
-// ---- Tests 5-7: auth helper allows creator + attached, rejects others ----
 
 #[tokio::test]
 async fn auth_allows_creator_and_attached_rejects_others_for_http() {
@@ -252,8 +240,6 @@ async fn auth_allows_creator_and_attached_rejects_others_for_http() {
         .expect_err("unrelated must be rejected");
     assert!(err.contains("not authorized"));
 }
-
-// ---- Tests 8-10: detach-vs-delete outcome semantics ----
 
 #[tokio::test]
 async fn detach_when_others_attached_keeps_integration() {
@@ -309,38 +295,29 @@ async fn detach_when_last_attached_deletes_integration() {
 
 #[tokio::test]
 async fn creator_can_force_delete_unattached_orphan() {
-    // Mirrors the delete_schedule "creator + NotAttached" branch — when the
-    // integration has zero attachments and the caller is the creator, the
-    // tool falls through to delete_integration. We test that primitive
-    // here; the tool-level wrapping is a thin shim.
+    // Zero attachments + caller is creator ⇒ the tool falls through to
+    // delete_integration directly; we test that primitive (tool wrap is thin).
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     // Created but not attached
     let id = seed_http_integration(&pool, &alice.id, None, "h", "h_tool", "none", None).await;
 
-    // detach_or_delete returns NotAttached
     let outcome = db::detach_or_delete_integration(&pool, &alice.id, &id)
         .await
         .unwrap();
     assert_eq!(outcome, DetachOutcome::NotAttached);
-    // The tool then calls delete_integration directly
     assert!(db::delete_integration(&pool, &id).await.unwrap());
     assert!(db::get_integration(&pool, &id).await.unwrap().is_none());
 }
 
-// ---- Test 11: HTTP integrations don't queue inbox messages ----
-//
-// Schedules and watchers call purge_pending_trigger_messages on delete.
-// HTTP integrations don't queue messages at all (they're called
-// synchronously by the agent), so there's nothing to purge. This test
-// locks that contract — if a future change starts queueing trigger-style
-// messages for HTTP integrations, this asserts the cleanup story needs to
-// be rebuilt.
+// Schedules/watchers call purge_pending_trigger_messages on delete; HTTP
+// integrations queue nothing (called synchronously), so there's nothing to
+// purge. Locks that contract for future changes.
 
 #[tokio::test]
 async fn http_integration_kind_is_not_in_trigger_message_purge_path() {
-    // Just verify the helper accepts a "schedule" kind cleanly and that an
-    // HTTP integration's deletion path doesn't cross-contaminate.
+    // Sanity: the helper accepts a "schedule" kind without cross-contaminating
+    // HTTP integration's deletion path.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let id = seed_http_integration(
@@ -354,7 +331,6 @@ async fn http_integration_kind_is_not_in_trigger_message_purge_path() {
     )
     .await;
 
-    // No trigger messages get queued for HTTP integrations
     let n = db::delete_pending_trigger_messages(&pool, "http", &id)
         .await
         .unwrap();
@@ -364,11 +340,8 @@ async fn http_integration_kind_is_not_in_trigger_message_purge_path() {
     );
 }
 
-// ---- Test 12: events emit with correct kind ----
-//
-// Cross-cutting check: every IntegrationUpdated/Detached/Deleted emitted by
-// the new tools carries `kind: "http"`. Tested directly: build an event and
-// confirm the kind threads through serialization.
+// Every IntegrationUpdated/Detached/Deleted emitted by these tools carries
+// kind: "http" — built directly here and checked through serialization.
 
 #[test]
 fn integration_events_for_http_carry_kind_http() {
@@ -384,8 +357,6 @@ fn integration_events_for_http_carry_kind_http() {
     assert!(s.contains("\"kind\":\"http\""));
     assert!(s.contains("\"fields_changed\":[\"url\"]"));
 }
-
-// ---- Tests 13-17: credential refcount integration tests ----
 
 #[tokio::test]
 async fn delete_default_does_not_touch_credential_when_flag_false() {
@@ -493,9 +464,8 @@ async fn delete_with_flag_keeps_credential_referenced_by_fk() {
 
 #[tokio::test]
 async fn delete_with_flag_keeps_credential_referenced_by_lookup_name() {
-    // The catalog β shape: integration A holds the FK, integration B has
-    // credential_lookup_name = cred.name. Delete A; B still uses the
-    // credential by name lookup, so it must remain.
+    // Catalog β shape: A holds the FK, B has credential_lookup_name = cred.name.
+    // Delete A; B still resolves the credential by name, so it must remain.
     let pool = crate::common::test_pool().await;
     let user = db::create_or_get_user_by_name(&pool, "alice")
         .await
@@ -553,8 +523,6 @@ async fn delete_with_flag_no_credential_id_is_noop() {
     .await;
     assert_eq!(outcome, CredentialOutcome::NotApplicable);
 }
-
-// ---- Test 18: credential_is_referenced unit test ----
 
 #[tokio::test]
 async fn credential_is_referenced_covers_fk_and_name_lookup_branches() {
@@ -629,13 +597,10 @@ async fn credential_is_referenced_covers_fk_and_name_lookup_branches() {
     );
 }
 
-// ---- http_integration::exec credential resolution (id-first) ----
-
 #[tokio::test]
 async fn http_exec_resolves_fk_id_over_lookup_name() {
-    // FK → a real credential; lookup_name → a name that does NOT exist.
-    // id-first resolution must use the FK and never reach the name-resolution
-    // error (the request then fails on DNS, but resolution succeeded).
+    // FK points to a real credential; lookup_name points to a nonexistent one.
+    // id-first resolution must use the FK, never reach the name-resolution error.
     let pool = crate::common::test_pool().await;
     let user = db::create_or_get_user_by_name(&pool, "alice")
         .await

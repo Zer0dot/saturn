@@ -2,9 +2,7 @@
 //! grows bigger than ~30 LOC or accumulates non-trivial state, it
 //! probably wants its own module.
 
-/// Truncate a string at a UTF-8 character boundary, appending `…` if cut.
-/// Used in log previews and SSE event payloads to bound output without
-/// risking mid-character splits.
+/// Truncate at a UTF-8 char boundary (never mid-character), appending `…` if cut.
 pub fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         return s.to_string();

@@ -1,8 +1,5 @@
-//! Provider-agnostic types + dispatch for web search.
-//!
-//! Adding a new provider means: (a) a module with a `search(...)` fn that
-//! returns a `SearchResponse`, (b) a new variant in `SearchProvider`, (c) a
-//! `from_str` arm. No hand-rolled dispatch elsewhere.
+//! Provider-agnostic types + dispatch for web search. New provider = module
+//! with a `search()` fn, a `SearchProvider` variant, and a `from_str` arm.
 
 use serde::Serialize;
 
@@ -28,8 +25,7 @@ impl std::str::FromStr for SearchProvider {
 }
 
 impl SearchProvider {
-    /// Execute a search against this provider's production endpoint with the
-    /// configured tuning parameters.
+    /// Search this provider's production endpoint with configured tuning.
     pub async fn search(
         &self,
         api_key: &str,

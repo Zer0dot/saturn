@@ -1,43 +1,15 @@
-//! SSRF guard for outbound HTTP requests fired on behalf of agent-controlled
-//! URLs.
+//! SSRF guard for outbound HTTP requests to agent-controlled URLs: rejects
+//! non-http(s) schemes and any resolved address that's loopback, RFC1918,
+//! link-local (incl. cloud metadata), CGNAT, multicast, broadcast, ULA, etc.
 //!
-//! **Threat**: an agent points a `create_http_integration` (or watcher, or
-//! `update_http_integration`, or the runtime invocation of an injected HTTP
-//! tool) at a non-public address — most commonly `169.254.169.254` (cloud
-//! metadata: AWS/GCP/Azure all expose IAM-equivalent credentials at this
-//! address over plain HTTP). The response body is then returned verbatim into
-//! the agent's context.
-//!
-//! **What this validates**: scheme is `http` or `https`, host resolves via DNS,
-//! and every resolved A/AAAA record passes `is_public_ip`. Rejects loopback
-//! (`127/8`, `::1`), RFC1918 private (`10/8`, `172.16/12`, `192.168/16`),
-//! link-local (`169.254/16`, `fe80::/10`), CGNAT (`100.64/10`), multicast,
-//! broadcast, unspecified, IPv6 unique-local (`fc00::/7`), and IPv4-mapped IPv6
-//! that resolves to any of the above.
-//!
-//! **What this does NOT close**:
-//! - **DNS rebinding**: this resolver runs at validate time; reqwest runs its
-//!   own resolver at TCP-connect time. An attacker-controlled DNS can answer
-//!   public on the first lookup and private on the second. Closing this
-//!   requires a custom hyper `Connector` and is tracked as a separate spec.
-//! - **Public hosts that proxy to private resources**: out of scope. The
-//!   public host's misconfiguration, not Saturn's.
-//! - **Outbound exfiltration to public attacker-controlled URLs**: out of
-//!   scope. Agents need legitimate internet access; this guard is about reach
-//!   into private spaces, not preventing outbound.
-//!
-//! Pair with `reqwest::redirect::Policy::none()` on the request client —
-//! otherwise a 3xx from a public URL to a private destination silently bypasses
-//! the up-front validation.
+//! Out of scope: DNS rebinding (resolved again at connect time by reqwest)
+//! and public-host-proxies-to-private. Must pair with
+//! `reqwest::redirect::Policy::none()` — redirects to private hosts bypass this.
 
 use std::net::IpAddr;
 
-/// Test-only escape hatch: when `SATURN_TEST_ALLOW_LOOPBACK_SSRF` is set, skip
-/// the non-public-address check so wiremock-backed integration tests can
-/// exercise the happy path against `127.0.0.1`. The variable is intended
-/// strictly for tests; production deployments must never set it. Saturn startup
-/// emits a `WARN` log when this var is observed to make accidental
-/// production use loud.
+/// Test-only bypass for the non-public-address check (wiremock tests hit
+/// `127.0.0.1`). Never set in production — startup logs a WARN if observed.
 pub const TEST_BYPASS_ENV: &str = "SATURN_TEST_ALLOW_LOOPBACK_SSRF";
 
 /// Validate that `raw` is a URL we're willing to make outbound requests to.
@@ -77,10 +49,8 @@ fn resolve_host(host: &str) -> std::io::Result<Vec<IpAddr>> {
     Ok(v)
 }
 
-/// True if the address is considered public (routable + not link-local /
-/// loopback / private / multicast / unspecified). Conservative: anything
-/// unrecognized errs on the side of "public" only when no special-purpose
-/// range matches.
+/// True if `ip` is public (not loopback/private/link-local/multicast/
+/// unspecified/CGNAT/ULA). Unrecognized addresses default to public.
 pub fn is_public_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -143,14 +113,9 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
     }
 }
 
-/// Headers a caller is NOT allowed to set on agent-controlled outbound
-/// requests. They're either credential-bearing (`Authorization`, `Cookie`) —
-/// secrets belong in the encrypted credential store, where they get
-/// encryption at rest and transcript redaction, not in cleartext integration
-/// config — or routing-sensitive (`Host`, `Proxy-*`): the SSRF guard
-/// validates the URL's host, and a divergent `Host` header re-routes the
-/// request past that check on name-routed infrastructure. Comparison is
-/// case-insensitive.
+/// Forbidden on agent outbound requests: credential-bearing (Authorization/
+/// Cookie) and routing-sensitive (Host/Proxy-* — a divergent Host header can
+/// route past the SSRF check). Case-insensitive.
 pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["proxy-"];
 pub const FORBIDDEN_HEADERS: &[&str] = &["authorization", "cookie", "host"];
 
@@ -164,9 +129,8 @@ pub fn is_forbidden_header(name: &str) -> bool {
         .any(|p| lower.starts_with(p))
 }
 
-/// Validate caller-supplied header names at integration create/update time.
-/// Write paths reject (rather than silently strip) so a stored config never
-/// carries a header the runtime would refuse to send.
+/// Validate header names at integration create/update time; rejects (not
+/// strips) so stored config never carries a header the runtime would refuse.
 pub fn validate_header_names<'a, I>(names: I) -> Result<(), String>
 where
     I: IntoIterator<Item = &'a str>,
@@ -273,8 +237,7 @@ mod tests {
 
     #[test]
     fn ipv6_public_address_allowed() {
-        // 2001:db8::/32 is documentation prefix but not specifically denied;
-        // pick a plausibly-public address.
+        // Documentation prefix isn't denied; use a plausibly-public address instead.
         assert!(is_public_ip(&IpAddr::V6(
             "2606:4700:4700::1111".parse().unwrap()
         )));
@@ -295,35 +258,19 @@ mod tests {
         assert!(validate_url_for_ssrf("http://").is_err());
     }
 
-    // Note: tests that exercise `validate_url_for_ssrf` with bypass-OFF
-    // behavior live inside `rejection_paths_and_bypass_round_trip` below.
-    // They can't be standalone `#[test]`s because the bypass env var is
-    // process-global and the round-trip test toggles it; parallel
-    // execution would let the bypass leak into a rejection assertion's
-    // run window and silently turn it green.
-
-    /// Combined rejection + bypass test, run serially. Lives in a single
-    /// `#[test]` because the bypass env var is process-global; if we split
-    /// the rejection assertions across multiple tests, Rust's default
-    /// parallel test execution can race: one test sets the var, others run
-    /// concurrently and observe the bypass, their rejection assertions
-    /// silently turn green for the wrong reason. Single serial test = no
-    /// race, no flaky pass.
+    /// Rejection + bypass assertions combined in one serial test: the bypass
+    /// env var is process-global, so splitting across parallel `#[test]`s
+    /// would race and let the bypass leak into other assertions.
     #[test]
     fn rejection_paths_and_bypass_round_trip() {
-        // SAFETY: env mutation in tests. Guard with a process-local mutex
-        // in case another test binary somehow runs in the same process
-        // (cargo test runs each tests/*.rs as a separate process, but
-        // unit tests inside the same lib binary share the process).
+        // SAFETY: env mutation; mutex guards unit tests sharing this process.
         static SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = SERIALIZE.lock().unwrap();
 
-        // Ensure bypass is OFF for the rejection assertions.
         unsafe {
             std::env::remove_var(TEST_BYPASS_ENV);
         }
 
-        // AWS / GCP / Azure metadata.
         let err = validate_url_for_ssrf("http://169.254.169.254/latest/meta-data/")
             .expect_err("AWS metadata URL must be rejected");
         assert!(
@@ -331,15 +278,12 @@ mod tests {
             "metadata URL error should explain rejection: {}",
             err
         );
-        // Loopback.
         assert!(validate_url_for_ssrf("http://127.0.0.1:3000/api/v1/agents").is_err());
-        // RFC1918.
         assert!(validate_url_for_ssrf("http://10.0.0.1/").is_err());
         assert!(validate_url_for_ssrf("http://192.168.1.1/").is_err());
 
-        // Non-decimal IPv4 forms — historical SSRF bypass class. Each
-        // must reject (via IP-classification, parse-rejection, or DNS
-        // failure; the uniform Err outcome is what matters).
+        // Non-decimal IPv4 forms (known SSRF bypass class) — all must
+        // reject regardless of which check catches them.
         assert!(
             validate_url_for_ssrf("http://0/").is_err(),
             "short-form `0` (→0.0.0.0) must be rejected"
@@ -357,10 +301,8 @@ mod tests {
             "octal IPv4 `0177.0.0.1` must not reach 127.0.0.1"
         );
 
-        // IPv6 bracketed literals — currently rejected via DNS-failure
-        // path. Locking the rejection so a future refactor to
-        // `parsed.host()` (which would yield a parsed IpAddr for these)
-        // doesn't silently open a bypass past the IP-classification.
+        // IPv6 bracketed literals reject via DNS failure; locks the behavior so a
+        // future `parsed.host()` refactor can't silently skip IP classification.
         assert!(
             validate_url_for_ssrf("http://[::1]/").is_err(),
             "IPv6 loopback literal must be rejected"
@@ -378,16 +320,14 @@ mod tests {
             "IPv6 link-local literal must be rejected"
         );
 
-        // Trailing-dot DNS form. `url::Url::parse` preserves it;
-        // `getaddrinfo` resolves identically to the no-dot form. The
-        // per-address loop must catch.
+        // Trailing-dot DNS form resolves identically to no-dot; must still
+        // be caught by the per-address loop.
         assert!(
             validate_url_for_ssrf("http://169.254.169.254./latest/meta-data/").is_err(),
             "trailing-dot form of cloud metadata must be rejected"
         );
 
-        // Now flip the bypass on and confirm loopback passes (the hatch
-        // existing wiremock-backed integration tests rely on).
+        // Loopback should now pass — wiremock tests rely on this bypass.
         unsafe {
             std::env::set_var(TEST_BYPASS_ENV, "1");
         }
@@ -398,7 +338,6 @@ mod tests {
             bypassed
         );
 
-        // Restore cleared state for any subsequent tests.
         unsafe {
             std::env::remove_var(TEST_BYPASS_ENV);
         }

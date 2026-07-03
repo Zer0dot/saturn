@@ -34,8 +34,7 @@ pub fn DevPanel() -> Element {
     let btn_text = if is_running { "Pause" } else { "Wake" };
 
     rsx! {
-        // Transparent full-screen catcher: click-out + Esc dismiss the panel,
-        // matching the other overlays, without dimming the canvas behind it.
+        // Transparent catcher: click-out + Esc dismiss without dimming the canvas.
         ModalBackdrop {
             backdrop_class: "fixed inset-0 z-50".to_string(),
             on_close: move |_| {
@@ -76,9 +75,8 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            // Tutorial walk-through — replay from step 0 or step manually
-            // through the flow (works without Saturn; advance conditions are
-            // wired but inert until the swarm exists).
+            // Step/replay the tutorial without Saturn; advance conditions are
+            // wired but inert until the swarm exists.
             div {
                 class: "flex items-center justify-between mb-3 pb-3 border-b border-gray-800",
                 div {
@@ -132,7 +130,6 @@ pub fn DevPanel() -> Element {
             ParamSlider { label: "Max Velocity", value: params.max_velocity, min: 1.0, max: 20.0, field: "max_velocity" }
             ParamSlider { label: "Sleep Velocity", value: params.equilibrium_threshold, min: 0.001, max: 1.0, field: "equilibrium_threshold" }
 
-            // History batch size (integer slider)
             div {
                 class: "mb-2",
                 div {
@@ -155,7 +152,7 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            // Edge fade duration (minutes, stored as seconds)
+            // Displayed in minutes; stored as seconds.
             {
                 let fade_mins = params.edge_fade_duration_secs / 60.0;
                 let mut sim_inner = sim;
@@ -184,7 +181,6 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            // Edge min opacity (displayed as percent)
             {
                 let min_pct = (params.edge_min_opacity * 100.0).round() as i32;
                 let mut sim_inner = sim;
@@ -213,7 +209,6 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            // Panel font scale
             {
                 let pct = (font_scale * 100.0).round() as i32;
                 rsx! {
@@ -241,7 +236,6 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            // Streaming preview (typewriter)
             div {
                 class: "mt-3 pt-3 border-t border-gray-700",
                 div {
@@ -259,7 +253,7 @@ pub fn DevPanel() -> Element {
                     }
                 }
 
-                // Rate slider (gated visually by enabled state but still operable)
+                // Operable even when visually gated by the disabled-looking state.
                 {
                     let rate_pct = typewriter_rate.round() as i32;
                     rsx! {
@@ -287,7 +281,7 @@ pub fn DevPanel() -> Element {
                     }
                 }
 
-                // Drain speedup (post-stream_end multiplier)
+                // Multiplier applied after stream_end.
                 {
                     let drain_tenths = (typewriter_drain * 10.0).round() as i32;
                     let drain_display = format!("{:.1}x", typewriter_drain);
@@ -317,7 +311,6 @@ pub fn DevPanel() -> Element {
                 }
             }
 
-            // Auth section
             div {
                 class: "mt-4 pt-3 border-t border-gray-700 flex items-center justify-between",
                 div {

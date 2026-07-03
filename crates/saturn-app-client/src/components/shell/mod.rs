@@ -18,8 +18,6 @@ pub use spotlight_demo::{demo_enabled, SpotlightDemo};
 pub use toasts::*;
 pub use toolbar::*;
 
-/// DOM id of the toolbar's questions-panel trigger button. Used by
-/// `questions_panel.rs` to restore focus to the anchor on close. The
-/// panel itself uses the matching constant `PANEL_ID` (private to
-/// `questions_panel.rs`) and `popovertarget` for native toggle.
+/// DOM id of the toolbar's questions-panel trigger button; used to restore
+/// focus to the anchor on close and as the `popovertarget` for native toggle.
 pub const QUESTIONS_PANEL_ANCHOR_ID: &str = "questions-panel-anchor";

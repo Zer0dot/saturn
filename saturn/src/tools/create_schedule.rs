@@ -1,11 +1,9 @@
 //! `create_schedule` agent tool.
 //!
-//! Lets an agent register a recurring schedule. The schedule is persisted as
-//! an integration with `kind = 'schedule'`, attached to a target agent (the
-//! caller by default), and fired by the dispatcher's per-loop scheduler tick.
-//!
-//! Unlike HTTP integrations, schedules don't expose a tool the agent calls —
-//! they trigger inbound messages on a cadence, so there is no `tool_name`.
+//! Registers a schedule as a `kind = 'schedule'` integration attached to a
+//! target agent (caller by default), fired by the dispatcher's scheduler
+//! tick. Unlike HTTP integrations, schedules trigger inbound messages on a
+//! cadence rather than exposing a callable tool — no `tool_name`.
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -84,11 +82,8 @@ pub fn tool() -> Tool {
         }))
 }
 
-/// Resolved fire spec for a `create_schedule` invocation. Either a recurring
-/// cron expression with its computed next-fire, or a one-shot epoch second.
-/// One-shot variants (raw `fire_at` epoch, or `fire_at_local`+`timezone`)
-/// collapse to the same `Oneshot` after parsing — downstream code (DB write,
-/// scheduler tick) doesn't need to know how the epoch was derived.
+/// Resolved fire spec: recurring cron with computed next-fire, or a
+/// one-shot epoch (fire_at and fire_at_local+timezone both collapse here).
 #[derive(Debug, PartialEq, Eq)]
 pub enum FireSpec {
     Recurring {
@@ -97,28 +92,17 @@ pub enum FireSpec {
     },
     Oneshot {
         fire_at: i64,
-        /// `Some((local_str, iana_zone))` when the agent passed
-        /// `fire_at_local`+`timezone` — used to round-trip a human-readable
-        /// fire time in the response so agents can spot-check that
-        /// `chrono-tz` decoded the input the way they meant. `None` when
-        /// the agent passed raw `fire_at` (no local form to echo back).
+        /// Set when the agent passed `fire_at_local`+`timezone`; echoed
+        /// back in the response so the agent can spot-check the conversion.
         local: Option<(String, String)>,
     },
 }
 
-/// Parse and validate the cron / fire_at / fire_at_local+timezone portion
-/// of `create_schedule` args. Pulled out as a pure function so the
-/// validation rules are unit-testable without building a full
-/// `ToolContext`.
+/// Parses and validates the cron / fire_at / fire_at_local+timezone args;
+/// pure function so validation is unit-testable without a full ToolContext.
 ///
-/// **Why `fire_at_local`+`timezone` exists**: LLMs are reliably bad at
-/// epoch arithmetic, especially around timezone offsets. Observed
-/// 2026-05-05: an agent calling `get_timezone` and reading
-/// `utc_offset_minutes: -240` (EDT) still computed a `fire_at` epoch 3
-/// hours late by applying a UTC-7 (Pacific) offset — training-data bias.
-/// Accepting a naive local datetime + IANA zone lets `chrono-tz` do the
-/// conversion server-side via bundled tzdata; no LLM arithmetic, no
-/// dependence on the Saturn server's `TZ` env var.
+/// fire_at_local+timezone exists because LLMs are bad at epoch/timezone math;
+/// a naive local datetime + IANA zone lets chrono-tz convert server-side.
 pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> {
     let cron = args
         .get("cron")
@@ -204,12 +188,9 @@ pub fn parse_fire_spec(args: &Value, now_secs: i64) -> Result<FireSpec, String> 
     })
 }
 
-/// Convert a naive local datetime in the given IANA zone to a UTC epoch
-/// second. Pure helper so timezone-conversion failure modes (invalid
-/// zone, bad format, DST ambiguity, DST gap) get unit-test coverage
-/// independent of the broader `parse_fire_spec` flow.
-///
-/// Accepted local formats: `YYYY-MM-DD HH:MM` or `YYYY-MM-DD HH:MM:SS`.
+/// Converts a naive local datetime in the given IANA zone to a UTC epoch
+/// second; pure helper so DST/format edge cases are unit-testable in
+/// isolation. Accepts `YYYY-MM-DD HH:MM` or `YYYY-MM-DD HH:MM:SS`.
 fn local_to_utc_epoch(local_str: &str, tz_str: &str) -> Result<i64, String> {
     use chrono::NaiveDateTime;
     use std::str::FromStr;
@@ -234,11 +215,9 @@ fn local_to_utc_epoch(local_str: &str, tz_str: &str) -> Result<i64, String> {
             )
         })?;
 
-    // chrono-tz returns MappedLocalTime which surfaces DST edge cases
-    // explicitly. We reject Ambiguous (fall-back overlap, e.g. 01:30 on
-    // the night clocks fall back) and None (spring-forward gap, e.g.
-    // 02:30 on the night clocks spring forward) — agents in those cases
-    // should pass raw `fire_at` epoch.
+    // chrono-tz's MappedLocalTime surfaces DST edge cases: reject Ambiguous
+    // (fall-back overlap) and None (spring-forward gap) — agents should
+    // pass raw `fire_at` epoch in those cases instead.
     use chrono::offset::LocalResult;
     use chrono::TimeZone;
     match tz.from_local_datetime(&naive) {
@@ -266,7 +245,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         _ => return ToolResult::Error("Missing or empty 'message'".into()),
     };
 
-    // Resolve cron vs. fire_at — mutually exclusive, exactly one required.
     let now_secs = chrono::Utc::now().timestamp();
     let fire_spec = match parse_fire_spec(args, now_secs) {
         Ok(s) => s,
@@ -277,7 +255,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         FireSpec::Oneshot { fire_at, .. } => *fire_at,
     };
 
-    // Resolve target. Default to caller. Validate existence + non-terminated.
+    // Default target to caller; validate it exists and isn't terminated.
     let target_agent_id = args
         .get("target_agent_id")
         .and_then(|v| v.as_str())
@@ -324,7 +302,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
 
-    // Persist the integration row.
     let integration = match db::create_integration(
         ctx.pool,
         "schedule",
@@ -342,9 +319,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to create schedule: {}", e)),
     };
 
-    // Set the initial next_fire_at — separate UPDATE since create_integration
-    // is kind-agnostic and we want to keep its NULL-defaulting behaviour for
-    // the non-schedule kinds.
+    // Separate UPDATE: create_integration is kind-agnostic and defaults
+    // next_fire_at to NULL for non-schedule kinds.
     if let Err(e) = db::set_integration_next_fire_at(ctx.pool, &integration.id, next_fire_at).await
     {
         return ToolResult::Error(format!(
@@ -353,7 +329,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // Connect to the target agent so the scheduler tick can find the recipient.
+    // Link to target agent so the scheduler tick can find the recipient.
     if let Err(e) = db::create_agent_integration(ctx.pool, target_agent_id, &integration.id).await {
         return ToolResult::Error(format!(
             "Schedule row created but failed to attach to target agent: {}",
@@ -381,13 +357,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "create_schedule: registered"
     );
 
-    // Round-trip the local form into the response when the agent used
-    // `fire_at_local`+`timezone` — this lets the agent self-verify that
-    // the conversion matched their intent. Closes the silent off-by-N
-    // failure mode where the agent computes the wrong epoch and only
-    // sees an opaque integer in the response. Raw-`fire_at` callers
-    // see the original UTC-only note since Saturn doesn't know what local
-    // time they had in mind.
+    // Round-trip the local form when fire_at_local+timezone was used so the
+    // agent can self-verify; raw-`fire_at` callers get a UTC-only note instead.
     let local_form = if let FireSpec::Oneshot {
         local: Some((local_str, tz_str)),
         ..

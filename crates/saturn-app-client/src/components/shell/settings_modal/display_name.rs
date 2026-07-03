@@ -2,11 +2,7 @@ use dioxus::prelude::*;
 
 use crate::models::{CurrentUserState, ToastKind, ToastState, UsersState};
 
-// ============================================================================
-// Display name rename — for users who landed with the Saturn-side
-// `user-<8hex>` fallback (cookie value collided with an existing user/agent
-// title at first sign-in) and want a real name.
-// ============================================================================
+// Lets users with a collision fallback name (`user-<8hex>`) pick a real one.
 
 #[component]
 pub fn DisplayNameSection() -> Element {
@@ -25,10 +21,8 @@ pub fn DisplayNameSection() -> Element {
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
 
-    // Track the current user's name in a signal so we can detect external
-    // changes (another tab renamed; or the initial /me fetch landed after
-    // first render) and reseed the input. Without this, the input freezes
-    // on its first value forever.
+    // Reseed input when the live name changes externally (other tab renamed,
+    // late /me fetch) — else it freezes on its first value forever.
     let mut seeded_for = use_signal(|| None::<String>);
     let live_name = current_user
         .read()
@@ -68,11 +62,8 @@ pub fn DisplayNameSection() -> Element {
                 Ok(user) => {
                     let new_name = user.display_name.clone();
                     let user_id = user.id.clone();
-                    // Mirror into UsersState so anything resolving by id
-                    // (sender attribution, asked-questions panel) sees the
-                    // new name without a reload. There's no SSE event for
-                    // display-name updates today; other users' views go
-                    // stale until they refetch /users.
+                    // Mirror into UsersState so id-UI updates live; no SSE
+                    // for renames, so other users stay stale until refetch.
                     if let Ok(mut us) = users.try_write() {
                         us.users.insert(user_id, user.clone());
                     }
@@ -145,9 +136,7 @@ fn friendly_rename_error(err: &crate::net::api::AuthError) -> String {
     match err {
         AuthError::Unauthorized => "Session expired — refresh the page and sign in again.".into(),
         AuthError::InvalidDisplayName(msg) => {
-            // Saturn returns the structured error body; surface it verbatim
-            // (it's already user-readable per docs/api/http.md). Catches
-            // both `invalid_display_name` (400) and `name_collision` (409).
+            // Server error body is already user-readable; surface verbatim.
             msg.clone()
         }
         AuthError::Network(_) => "Couldn't save — try again.".into(),

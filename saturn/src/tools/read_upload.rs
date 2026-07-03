@@ -51,7 +51,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     parts,
                 )
             } else {
-                // Text file — extract content from the single Text part
                 let text = parts
                     .into_iter()
                     .find_map(|p| match p {

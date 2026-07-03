@@ -1,9 +1,7 @@
 //! `list_watchers` agent tool.
 //!
-//! Returns the watcher integrations visible to the caller — ones the
-//! caller created plus ones the caller is currently attached to. Useful
-//! for picking the right `integration_id` for `update_watcher` /
-//! `delete_watcher`, and for auditing what watchers will wake the agent.
+//! Lists watchers visible to the caller (created or attached); used to pick
+//! the right `integration_id` for updates, or audit what will wake the agent.
 
 use super::{ToolContext, ToolResult};
 use crate::api::integrations::WatcherConfig;
@@ -60,8 +58,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             continue;
         }
 
-        // Parse config; on parse failure, surface a placeholder so the
-        // caller can still see the row exists and call delete_watcher.
+        // On parse failure, still surface a placeholder row so delete_watcher works.
         let cfg: WatcherConfig = match serde_json::from_value(w.config.clone()) {
             Ok(c) => c,
             Err(e) => {
@@ -89,12 +86,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     ToolResult::Success(json!({ "watchers": out, "count": count }))
 }
 
-/// Build the per-watcher JSON the tool returns. Pure (no `ToolContext`) so the
-/// mode-specific shaping is directly unit-testable. Branches on `http_poll`:
-/// an http_poll watcher's `poll_command` is empty by design, so surfacing it
-/// reads as "broken" — instead we emit `mode: "http_poll"` and an `http_poll`
-/// summary (the stored request carries the `{{$credential}}` placeholder, never
-/// a resolved token, so it's safe to show).
+/// Builds the per-watcher JSON; pure (no `ToolContext`) for unit-testing.
+/// http_poll watchers have empty `poll_command` by design (mode is
+/// `"http_poll"` instead); shown request keeps `{{$credential}}`, never resolved.
 fn watcher_summary(
     id: &str,
     name: &str,
@@ -103,8 +97,7 @@ fn watcher_summary(
     cfg: &WatcherConfig,
     is_creator: bool,
 ) -> Value {
-    // One-word status mirroring api/integrations::derive_status for
-    // kind=watcher (terminal-state-wins ordering).
+    // Mirrors derive_status for kind=watcher (terminal-state-wins ordering).
     let status = if !cfg.enabled {
         "disabled"
     } else if cfg.consecutive_errors > 0 {
@@ -194,10 +187,6 @@ mod tests {
 
     #[test]
     fn http_poll_watcher_reports_mode_and_request_not_empty_poll_command() {
-        // The regression this locks: an http_poll watcher's poll_command is
-        // empty by design, and surfacing it bare reads as "broken" to the
-        // installing agent. Instead it must report `mode: http_poll` + a
-        // request summary, and NOT a misleading empty poll_command.
         let mut cfg = base_cfg();
         cfg.http_poll = Some(Box::new(HttpPollConfig {
             request: WatcherRequest {

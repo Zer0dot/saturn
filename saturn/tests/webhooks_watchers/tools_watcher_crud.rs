@@ -1,10 +1,5 @@
-//! Tests for watcher CRUD agent tools — Phase 4 of the watcher stream.
-//!
-//! Same pattern as `tools_schedule_crud.rs`: exercise the underlying
-//! primitives (DB ops + reused auth helper) plus the tool-registration
-//! invariants. Building a full `ToolContext` is heavy and the tool-exec
-//! bodies are thin wrappers — the runtime contract is already covered by
-//! `tests/watcher_runtime.rs`.
+//! Watcher CRUD tool tests: DB primitives + auth helper + registration
+//! invariants (tool bodies are thin wrappers; runtime is covered elsewhere).
 
 use saturn::api::integrations::WatcherConfig;
 use saturn::db::{self, DetachOutcome};
@@ -12,8 +7,7 @@ use saturn::tools::integration_auth::{
     integration_target_for_event, require_integration_owner_or_attached,
 };
 
-/// Seed a watcher integration and attach `target` to it. Returns the
-/// integration ID. `creator_agent_id` becomes `created_by_id`.
+/// Seed a watcher (creator = `created_by_id`), attach `target_agent`; return id.
 async fn seed_watcher(
     pool: &sqlx::SqlitePool,
     creator_agent_id: &str,
@@ -90,12 +84,8 @@ fn watcher_crud_tools_are_registered() {
 
 #[test]
 fn create_watcher_description_carries_load_bearing_phrases() {
-    // Phrases that must live on this tool's description specifically (vs
-    // the NORMS prefix, which carries the cross-tool discriminators —
-    // schedule-vs-watcher-vs-webhook routing — and the global credential
-    // security claim "agent never sees the value"). What's locked here is
-    // the watcher-specific cost model + arg-shape, which would be lost if
-    // the description got hollowed out by a future trim pass.
+    // Locks the watcher-specific cost model + arg-shape on THIS description
+    // (cross-tool routing lives in the shared NORMS prefix, not asserted here).
     let defs = saturn::tools::get_tool_definitions();
     let create = defs
         .iter()
@@ -125,12 +115,8 @@ async fn list_watchers_visible_to_agent_returns_creator_and_target() {
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let bob = crate::common::create_test_agent(&pool, "bob", None).await;
 
-    // alice creates a watcher targeting herself
     let alice_self = seed_watcher(&pool, &alice.id, &alice, "alice_tg", "true", 30).await;
-    // bob creates a watcher targeting alice
     let bob_for_alice = seed_watcher(&pool, &bob.id, &alice, "bob_external", "true", 30).await;
-    // alice creates a watcher for bob (alice should NOT see this — she's
-    // neither creator-target nor attached)
     let _alice_for_bob = seed_watcher(&pool, &alice.id, &bob, "alice_for_bob", "true", 30).await;
 
     let alice_visible = db::list_integrations_of_kind_visible_to_agent(&pool, "watcher", &alice.id)
@@ -145,8 +131,7 @@ async fn list_watchers_visible_to_agent_returns_creator_and_target() {
         ids.contains(&&bob_for_alice),
         "alice must see bob's watcher targeting her"
     );
-    // The watcher alice created targeting bob: alice IS the creator, so
-    // it appears in her view too. (Mirrors schedule behavior.)
+    // Creator sees watchers targeting others too (mirrors schedule behavior).
     assert_eq!(
         alice_visible.len(),
         3,
@@ -156,14 +141,12 @@ async fn list_watchers_visible_to_agent_returns_creator_and_target() {
 
 #[tokio::test]
 async fn list_watchers_visible_to_agent_filters_kind() {
-    // Make sure the SQL filter `kind = 'watcher'` is honored — a schedule
-    // attached to the same agent must not appear in list_watchers output.
+    // A schedule attached to the same agent must not leak into kind='watcher'.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
 
     seed_watcher(&pool, &alice.id, &alice, "real_watcher", "true", 30).await;
 
-    // Seed a schedule too — should NOT appear.
     let schedule_cfg = serde_json::json!({
         "kind": "schedule",
         "cron": "0 0 9 * * *",
@@ -201,9 +184,7 @@ async fn list_watchers_visible_to_agent_filters_kind() {
 
 #[tokio::test]
 async fn require_integration_owner_or_attached_reused_for_watcher_creator() {
-    // The watcher tools reuse `require_integration_owner_or_attached`
-    // (kind-agnostic — checks creator OR currently-attached). Lock that
-    // the creator path works for kind=watcher rows.
+    // Locks the kind-agnostic auth helper (creator OR attached) for watchers.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let bob = crate::common::create_test_agent(&pool, "bob", None).await;
@@ -227,9 +208,8 @@ async fn require_integration_owner_or_attached_reused_for_watcher_creator() {
 
 #[tokio::test]
 async fn delete_watcher_path_detaches_and_deletes_when_last_attached() {
-    // The delete_watcher tool delegates to db::detach_or_delete_integration.
-    // Lock that the cascade path works for kind=watcher (DetachedAndDeleted
-    // when the caller is the only attachment).
+    // detach_or_delete_integration must cascade-delete when caller is the
+    // only attachment (kind=watcher).
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
 
@@ -263,7 +243,6 @@ async fn delete_watcher_path_only_detaches_when_others_remain() {
         .unwrap();
     assert_eq!(outcome, DetachOutcome::Detached);
 
-    // Row still exists; bob still attached.
     let after = db::get_integration(&pool, &id).await.unwrap();
     assert!(after.is_some());
     let agents = db::get_agents_for_integration(&pool, &id).await.unwrap();
@@ -273,15 +252,11 @@ async fn delete_watcher_path_only_detaches_when_others_remain() {
 
 #[tokio::test]
 async fn update_integration_preserves_kind_watcher_after_config_patch() {
-    // Smoke-test that updating a watcher's config via the same db op the
-    // update_watcher tool calls doesn't accidentally clobber the row's
-    // kind column. (Regression guard: a careless UPDATE that touched kind
-    // would silently break list_due_watchers' filter.)
+    // A config patch clobbering `kind` would silently break list_due_watchers.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let id = seed_watcher(&pool, &alice.id, &alice, "w", "true", 30).await;
 
-    // Apply a config patch — flip enabled to false.
     let mut integration = db::get_integration(&pool, &id).await.unwrap().unwrap();
     let mut cfg: WatcherConfig = serde_json::from_value(integration.config.clone()).unwrap();
     cfg.enabled = false;
@@ -310,20 +285,13 @@ async fn integration_target_for_event_picks_caller_when_attached() {
 
 #[tokio::test]
 async fn create_watcher_handle_callback_response_appends_credential_ref() {
-    // Phase 4.5 contract: when a `watcher_credential` callback is
-    // answered, the answer should be encrypted under
-    // `watcher:<id>:<env_var>` and the watcher's `credential_refs`
-    // should grow to include a reference to the new credential.
-    //
-    // We exercise this end-to-end by simulating what
-    // `handle_callback_response` does (encrypt + store + json_set on
-    // config) and asserting the resulting WatcherConfig.
+    // Simulates handle_callback_response's write path: encrypt under
+    // `watcher:<id>:<env_var>` and append to credential_refs.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     let user = saturn::db::create_user(&pool, "alice").await.unwrap();
     let watcher_id = seed_watcher(&pool, &alice.id, &alice, "tg", "echo $TG_TOKEN", 0).await;
 
-    // Mimic the new arm of handle_callback_response.
     let cred_key = crate::common::test_credential_key();
     let env_var = "TG_TOKEN";
     let plaintext = "secret-bot-token";
@@ -353,7 +321,6 @@ async fn create_watcher_handle_callback_response_appends_credential_ref() {
     .await
     .unwrap();
 
-    // Verify the watcher's config picked up the ref.
     let integration = saturn::db::get_integration(&pool, &watcher_id)
         .await
         .unwrap()
@@ -368,7 +335,6 @@ async fn create_watcher_handle_callback_response_appends_credential_ref() {
         "the appended ref must carry the stable credential id (forward id-linkage)"
     );
 
-    // And the credentials table holds the encrypted blob.
     let blob = saturn::db::get_encrypted_credential_by_name(&pool, &cred_name)
         .await
         .unwrap()
@@ -379,10 +345,7 @@ async fn create_watcher_handle_callback_response_appends_credential_ref() {
 
 #[tokio::test]
 async fn watchers_appear_in_get_integrations_for_agent() {
-    // Phase 2 unit tests cover derive_status; this is the round-trip
-    // through the generic per-agent integrations query that the visualizer
-    // uses to populate the right-side panel. Locks that watcher rows
-    // surface alongside http/mcp/schedule/webhook attachments.
+    // Watcher rows must surface in the generic per-agent integrations query too.
     let pool = crate::common::test_pool().await;
     let alice = crate::common::create_test_agent(&pool, "alice", None).await;
     seed_watcher(&pool, &alice.id, &alice, "vis_test", "true", 30).await;

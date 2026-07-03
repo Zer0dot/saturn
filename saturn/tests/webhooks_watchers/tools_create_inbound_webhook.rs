@@ -1,19 +1,11 @@
-//! Tests for Stream 4c — `create_inbound_webhook` agent tool + the public
-//! `POST /webhooks/{token}` receiver path.
-//!
-//! Mirrors the Stream 4b layout: light-touch tool registration + description
-//! checks, then the meat of the behaviour exercised against the receiver via
-//! `oneshot()` (no LLM in the loop, just HTTP + DB observable state).
+//! Tests for `create_inbound_webhook` agent tool + the public
+//! `POST /webhooks/{token}` receiver path, exercised via `oneshot()` (no LLM).
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use saturn::db;
 use saturn::events::SystemEvent;
 use tower::ServiceExt;
-
-// =============================================================================
-// Tool surface: registration + description
-// =============================================================================
 
 #[test]
 fn tool_is_registered_in_definitions_and_builtin_names() {
@@ -30,9 +22,7 @@ fn tool_is_registered_in_definitions_and_builtin_names() {
     );
 }
 
-/// The tool description is what stops agents from inventing creative misuses
-/// of webhooks. Guard the load-bearing phrases so a future refactor that
-/// rewrites the description doesn't silently strip them.
+/// Pins load-bearing phrases in the description that prevent webhook misuse.
 #[test]
 fn tool_description_warns_url_is_secret() {
     let defs = saturn::tools::get_tool_definitions();
@@ -50,10 +40,6 @@ fn tool_description_warns_url_is_secret() {
         "description must point at rotation as the leak response: {desc}"
     );
 }
-
-// =============================================================================
-// Config helper: webhook_base()
-// =============================================================================
 
 fn cfg_with(host: &str, external: Option<&str>, port: u16) -> saturn::config::ApiConfig {
     saturn::config::ApiConfig {
@@ -97,10 +83,6 @@ fn webhook_base_rejects_empty_external_url() {
     assert!(cfg.webhook_base().is_err());
 }
 
-// =============================================================================
-// DB-layer round trip: token write + lookup + last_received_at
-// =============================================================================
-
 #[tokio::test]
 async fn webhook_db_round_trip_token_and_last_received() {
     let pool = crate::common::test_pool().await;
@@ -130,20 +112,17 @@ async fn webhook_db_round_trip_token_and_last_received() {
         .await
         .unwrap();
 
-    // Lookup-by-token finds it.
     let found = db::get_webhook_integration_by_token(&pool, "seed-token-abc")
         .await
         .unwrap()
         .expect("integration must be findable by token");
     assert_eq!(found.id, int.id);
 
-    // Wrong token misses (kind filter doesn't matter here, the token is unique).
     assert!(db::get_webhook_integration_by_token(&pool, "no-such-token")
         .await
         .unwrap()
         .is_none());
 
-    // last_received_at update via json_set works.
     db::update_webhook_last_received(&pool, &int.id, 1_700_000_000)
         .await
         .unwrap();
@@ -158,9 +137,7 @@ async fn webhook_db_round_trip_token_and_last_received() {
     );
 }
 
-/// Lookup is restricted to `kind = 'webhook'` so a hypothetical future feature
-/// reusing `webhook_token` on a different kind row can't accidentally let
-/// inbound webhooks fire it.
+/// Restricted to kind='webhook': a reused token can't fire from elsewhere.
 #[tokio::test]
 async fn webhook_lookup_kind_filter_excludes_non_webhook_rows() {
     let pool = crate::common::test_pool().await;
@@ -179,8 +156,7 @@ async fn webhook_lookup_kind_filter_excludes_non_webhook_rows() {
     )
     .await
     .unwrap();
-    // Manually plant a token on a non-webhook row (DB allows it; only the
-    // partial unique index applies). Then prove the lookup ignores it.
+    // DB allows a token on non-webhook rows — only a partial unique index applies.
     sqlx::query("UPDATE integrations SET webhook_token = ? WHERE id = ?")
         .bind("smuggled-token")
         .bind(&int.id)
@@ -197,12 +173,7 @@ async fn webhook_lookup_kind_filter_excludes_non_webhook_rows() {
     );
 }
 
-// =============================================================================
-// Receiver: HTTP-level behaviour
-// =============================================================================
-
-/// Helper: create a webhook integration with a known token and attach the
-/// listed agents. Returns the integration id and the token.
+/// Create a webhook integration with a known token, attach `attached_agents`.
 async fn seed_webhook(
     pool: &sqlx::SqlitePool,
     creator_agent: &str,
@@ -271,7 +242,7 @@ async fn receiver_valid_token_enqueues_message_and_updates_last_received() {
         .payload
         .contains(&format!("[trigger:webhook:{}]", int_id)));
     assert!(msg.payload.contains("\"event\":\"thing.happened\""));
-    // `User-Agent` is not stripped — sender identity is useful debugging info.
+    // User-Agent is not stripped — useful debugging info, not sensitive.
     assert!(msg.payload.contains("user-agent: stripe-test/1.0"));
 
     let after = db::get_integration(&pool, &int_id).await.unwrap().unwrap();
@@ -289,7 +260,6 @@ async fn receiver_valid_token_enqueues_message_and_updates_last_received() {
 async fn receiver_unknown_token_returns_202_without_oracle_leak() {
     let (app, pool) = crate::common::test_app().await;
     let target = crate::common::create_test_agent(&pool, "target", None).await;
-    // Don't seed any webhooks; this token is purely fictional.
 
     let resp = app
         .clone()
@@ -407,7 +377,6 @@ async fn receiver_fanouts_to_all_live_attached_skips_terminated() {
     let charlie = crate::common::create_test_agent(&pool, "charlie", None).await;
     let (_int_id, token) =
         seed_webhook(&pool, &alice.id, &[&alice.id, &bob.id, &charlie.id], None).await;
-    // Charlie is dead.
     db::transition_agent_status(
         &pool,
         &charlie.id,
@@ -499,8 +468,7 @@ async fn receiver_rejects_oversize_body() {
     let target = crate::common::create_test_agent(&pool, "target", None).await;
     let (_int_id, token) = seed_webhook(&pool, &target.id, &[&target.id], None).await;
 
-    // 65KB > 64KB cap.
-    let big = vec![b'x'; 65 * 1024];
+    let big = vec![b'x'; 65 * 1024]; // 65KB > 64KB cap
     let resp = app
         .clone()
         .oneshot(
@@ -549,8 +517,7 @@ async fn receiver_handles_empty_body() {
         .iter()
         .find(|m| m.payload.contains("[trigger:webhook:"))
         .expect("empty-body POST must still enqueue");
-    // Body section renders the explicit empty marker, not nothing — agents
-    // should be able to tell "fired with no body" from "fired with body=null".
+    // Explicit (empty) marker distinguishes "fired with no body" from body=null.
     assert!(
         msg.payload.contains("Body:\n(empty)"),
         "empty body must render the explicit (empty) marker, got: {}",
@@ -558,10 +525,8 @@ async fn receiver_handles_empty_body() {
     );
 }
 
-/// HTTP header names are case-insensitive (RFC 7230). Sanity-check that the
-/// stripper handles uppercase + mixed-case variants — the production code
-/// lowercases before matching, but a regression that reaches `.contains(name)`
-/// directly would only fail with non-lowercase inputs.
+/// Header stripping must handle uppercase/mixed-case (RFC 7230). A regression
+/// skipping lowercase-before-match would only fail on non-lowercase input.
 #[tokio::test]
 async fn receiver_strips_uppercase_and_mixed_case_sensitive_headers() {
     let (app, pool) = crate::common::test_app().await;
@@ -594,11 +559,8 @@ async fn receiver_strips_uppercase_and_mixed_case_sensitive_headers() {
     assert!(!msg.payload.contains("DO-NOT-ECHO-MIXED"));
 }
 
-/// When the integration exists but every attached agent is terminated, the
-/// receiver returns 202 and updates `last_received_at` (operator can see the
-/// URL fired) but does NOT emit `TriggerFired` — subscribers rely on
-/// `TriggerFired` meaning "at least one agent saw this." Documented in
-/// docs/api/sse.md.
+/// All-attached-terminated: receiver still 202s + stamps last_received_at, but
+/// must NOT emit TriggerFired (consumers treat it as "≥1 agent saw this").
 #[tokio::test]
 async fn receiver_suppresses_trigger_fired_when_zero_live_recipients() {
     let (app, pool, events_tx) = crate::common::test_app_with_events().await;
@@ -627,7 +589,7 @@ async fn receiver_suppresses_trigger_fired_when_zero_live_recipients() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
-    // Drain events for a short window — must not see a TriggerFired for this id.
+    // Drain events briefly; must not see a TriggerFired for this id.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
     while std::time::Instant::now() < deadline {
         match tokio::time::timeout(std::time::Duration::from_millis(20), events_rx.recv()).await {
@@ -641,7 +603,6 @@ async fn receiver_suppresses_trigger_fired_when_zero_live_recipients() {
         }
     }
 
-    // last_received_at IS still stamped — operator wants visibility into URL fires.
     let after = db::get_integration(&pool, &int_id).await.unwrap().unwrap();
     assert!(
         after
@@ -652,10 +613,6 @@ async fn receiver_suppresses_trigger_fired_when_zero_live_recipients() {
         "last_received_at must still be stamped — URL fired even if nobody listened"
     );
 }
-
-// =============================================================================
-// External base URL validation
-// =============================================================================
 
 #[test]
 fn webhook_base_rejects_javascript_scheme() {
@@ -699,9 +656,8 @@ fn webhook_base_accepts_https_with_port() {
     );
 }
 
-/// The default `/api/v1` body cap is 1MB. A 70KB POST to a /api/v1 endpoint
-/// must still succeed (or fail for other reasons), proving the 64KB cap is
-/// scoped to /webhooks/* and didn't accidentally tighten the rest of the API.
+/// /api/v1's body cap is 1MB; a 70KB POST there must not 413, proving the
+/// 64KB /webhooks/* cap didn't leak onto the rest of the API.
 #[tokio::test]
 async fn webhook_body_cap_does_not_leak_to_api_v1() {
     let (app, _pool, _events) = crate::common::test_app_with_events().await;
@@ -722,8 +678,7 @@ async fn webhook_body_cap_does_not_leak_to_api_v1() {
         )
         .await
         .unwrap();
-    // Success-or-validation-error is fine; 413 would mean we accidentally
-    // applied the webhook cap globally.
+    // Success or validation-error is fine; 413 would mean the cap leaked globally.
     assert_ne!(
         resp.status(),
         StatusCode::PAYLOAD_TOO_LARGE,

@@ -110,26 +110,16 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
     ]
 }
 
-/// True if `name` is a builtin tool that ephemeral forks must NOT execute.
-/// The advertised tool list still includes these so the prompt-cache prefix
-/// stays stable between persistent and ephemeral callers — `get_tool_definitions`
-/// returns the same set regardless. The actual gate is here, applied in
-/// `execute_tool`: if a fork's LLM picks a disabled tool, dispatch refuses with
-/// an explanation rather than running it. NORMS guidance plus the fork-marker
-/// row in agent_history shape the LLM away from these in the first place; this
-/// is the safety net for the rare misroute.
-///
-/// Gated tools are those that mutate canvas state (write_file, edit_file,
-/// integration/schedule/watcher CRUD, workstream membership) or hand work to
-/// the user (ask_user — the fork won't survive to use the answer).
+/// True if `name` is a builtin tool ephemeral forks must NOT execute (still
+/// advertised, to keep the prompt-cache prefix stable — `execute_tool` is
+/// the safety net). Gates state-mutating tools plus ask_user.
 pub fn is_ephemeral_disabled(name: &str) -> bool {
     matches!(
         name,
         "write_file"
             | "edit_file"
             | "ask_user"
-            // Creates an approval obligation a one-turn fork would never see
-            // answered; the persistent agent requests grants.
+            // Approval obligation a one-turn fork would never see answered.
             | "request_github_repo"
             | "enter_workstream"
             | "exit_workstream"
@@ -152,25 +142,17 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "update_watcher"
             | "delete_watcher"
             | "list_watchers"
-            // A skill-execution fork must not invoke another skill — no
-            // fork-of-fork. Mirrors ask_agent rejecting ephemeral targets.
-            // browse_skills / read_skill stay available (read-only).
+            // No fork-of-fork (mirrors ask_agent); browse/read_skill stay available.
             | "use_skill"
-            // Skill authoring mutates canvas state — the persistent agent
-            // authors/edits/deletes, not a one-turn fork.
             | "create_skill"
             | "update_skill"
             | "delete_skill"
     )
 }
 
-/// Whether `name` is denied to the current caller given its ephemeral status.
-/// Forks are denied state-mutating tools (`is_ephemeral_disabled`) with ONE
-/// carve-out: a skill-scout fork MAY `create_skill` — it authors on its
-/// parent's behalf, which is its whole purpose. Every other gated tool,
-/// including `update_skill`/`delete_skill`, stays denied even for scouts; a
-/// cheap-tier autonomous fork editing or deleting others' skills is too risky.
-/// Persistent agents (`is_ephemeral == false`) are never denied here.
+/// Whether `name` is denied given ephemeral status. Forks are denied gated
+/// tools except a skill-scout fork may `create_skill`; update/delete_skill
+/// stay denied even for scouts. Persistent agents are never denied here.
 pub fn ephemeral_tool_denied(name: &str, is_ephemeral: bool, is_skill_scout: bool) -> bool {
     if !is_ephemeral || !is_ephemeral_disabled(name) {
         return false;
@@ -182,10 +164,7 @@ pub fn ephemeral_tool_denied(name: &str, is_ephemeral: bool, is_skill_scout: boo
 mod tests {
     use super::is_ephemeral_disabled;
 
-    // Lock the gated list. Adding a state-mutating tool means adding it to
-    // is_ephemeral_disabled in the same diff — otherwise an ephemeral fork
-    // could call it, violating the "answer-only, no canvas state changes"
-    // contract.
+    // Locks the gated list — new state-mutating tools must be added here too.
 
     #[test]
     fn gated_tools_are_disabled() {
@@ -229,9 +208,6 @@ mod tests {
 
     #[test]
     fn read_and_messaging_tools_are_allowed() {
-        // Tools forks DO need: send the callback response, ask other agents,
-        // spawn helpers (forced ephemeral by spawn_agent), read state and
-        // poke the filesystem in read-only ways.
         for name in [
             "send_message",
             "ask_agent",
@@ -255,28 +231,21 @@ mod tests {
     #[test]
     fn skill_scout_carve_out_is_create_only() {
         use super::ephemeral_tool_denied;
-        // A skill-scout fork may create_skill — its whole job.
         assert!(!ephemeral_tool_denied("create_skill", true, true));
-        // ...but NOT update/delete others' skills, nor any other mutation.
         assert!(ephemeral_tool_denied("update_skill", true, true));
         assert!(ephemeral_tool_denied("delete_skill", true, true));
         assert!(ephemeral_tool_denied("write_file", true, true));
-        // A non-scout fork is still denied create_skill.
         assert!(ephemeral_tool_denied("create_skill", true, false));
-        // Persistent agents (not ephemeral) are never denied by this gate,
-        // scout flag notwithstanding.
+        // Persistent agents are never denied, regardless of scout flag.
         assert!(!ephemeral_tool_denied("create_skill", false, false));
         assert!(!ephemeral_tool_denied("write_file", false, false));
-        // Read-only tools are fine for any fork.
         assert!(!ephemeral_tool_denied("read_file", true, true));
         assert!(!ephemeral_tool_denied("read_file", true, false));
     }
 
     #[test]
     fn unknown_tool_name_is_not_disabled() {
-        // The gate is a deny-list, not an allow-list. Unknown tool names
-        // (e.g., MCP-injected `mcp_*` tools or HTTP integration tools)
-        // pass through the gate unchanged and dispatch to their handler.
+        // Deny-list, not allow-list: unknown/MCP-injected names pass through.
         assert!(!is_ephemeral_disabled("mcp_github_create_issue"));
         assert!(!is_ephemeral_disabled("slack_send_message"));
         assert!(!is_ephemeral_disabled(""));

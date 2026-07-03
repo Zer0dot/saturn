@@ -18,40 +18,24 @@ use crate::models::{
 const PANEL_ID: &str = "questions-panel";
 const ANCHOR_ID: &str = "questions-panel-anchor";
 
-/// Dropdown panel anchored below the toolbar badge. Lists all pending
-/// `ask_user` questions with reply UI (or read-only for targeted questions).
+/// Dropdown panel below the toolbar badge: pending `ask_user` questions with
+/// reply UI (read-only for targeted questions).
 ///
-/// Uses the native HTML Popover API (`popover="auto"`): the browser handles
-/// outside-click dismiss, Esc-to-close, and top-layer painting natively. The
-/// toolbar badge uses `popovertarget` for free toggle. We keep
-/// `ui.questions_panel_open: bool` as the source of truth and bidirectionally
-/// sync — `use_effect` drives `showPopover()` / `hidePopover()` on Signal
-/// change, and a `toggle` event listener mirrors browser-driven dismissal
-/// back into the Signal.
+/// Native `popover="auto"` (browser handles outside-click/Esc/top-layer);
+/// `ui.questions_panel_open` syncs both ways: effect writes show/hidePopover,
+/// `toggle` listener writes the Signal back.
 #[component]
 pub fn QuestionsPanel() -> Element {
     let ask_user = use_context::<Signal<AskUserState>>();
     let mut ui = use_context::<Signal<UiState>>();
 
-    // The toggle listener is registered once on mount and removed on drop.
-    // We use the popover element's own `toggle` event rather than a
-    // window-level mousedown — the browser tells us when light-dismiss /
-    // Esc has happened, no closest-selector dance needed.
+    // Uses the popover's toggle event, not window mousedown (handles light-dismiss/Esc).
     let listeners: Rc<RefCell<Vec<ListenerHandle>>> =
         use_hook(|| Rc::new(RefCell::new(Vec::new())));
     let listeners_for_drop = listeners.clone();
 
-    // Hide-only sync: when external code (e.g. GitHub-badge click in the
-    // toolbar) writes `questions_panel_open = false`, call `hidePopover()`.
-    //
-    // **No show branch.** The panel opens only via the toolbar badge's
-    // native `popovertarget` — there's no programmatic-open path. A show
-    // branch here would race with native light-dismiss: when a canvas
-    // click triggers light-dismiss, the toggle event fires and the canvas
-    // `onmousedown` writes `ui` (panning). Those two writes can leave the
-    // effect observing `signal=true, popover=closed` in a transient
-    // window, and a show branch reopens the popover. Hide-only sidesteps
-    // it entirely.
+    // Hide-only: Signal can force hidePopover() but never show (popovertarget owns open).
+    // A show branch would race light-dismiss (mousedown may desync signal from popover).
     use_effect(move || {
         let signal_open = ui.read().questions_panel_open;
         if signal_open {
@@ -72,9 +56,7 @@ pub fn QuestionsPanel() -> Element {
         let _ = js_sys::Reflect::get(&html, &"hidePopover".into())
             .and_then(|f| f.dyn_into::<js_sys::Function>())
             .and_then(|f| f.call0(&html));
-        // Restore focus to the toolbar anchor only when focus still sits
-        // inside the panel (closed by Send / programmatic close). Clicks
-        // elsewhere already moved focus — don't yank it back.
+        // Restores focus to the anchor only on programmatic close; clicks already moved it.
         if let Some(active) = doc.active_element() {
             if matches!(active.closest(&format!("#{PANEL_ID}")), Ok(Some(_))) {
                 if let Some(anchor) = doc.get_element_by_id(ANCHOR_ID) {
@@ -86,8 +68,7 @@ pub fn QuestionsPanel() -> Element {
         }
     });
 
-    // Attach the toggle listener once. Deferred to rAF so the popover
-    // element exists by the time we look it up.
+    // Attach the toggle listener once, deferred to rAF so the popover element exists.
     let listeners_for_init = listeners.clone();
     use_hook(move || {
         let Some(window) = web_sys::window() else {
@@ -102,9 +83,7 @@ pub fn QuestionsPanel() -> Element {
             };
             let target: web_sys::EventTarget = elem.into();
             let handle = add_listener(&target, "toggle", move |evt| {
-                // ToggleEvent.newState = "open" | "closed". Sync Signal both
-                // directions so external code can react to / drive the
-                // panel state via the Signal.
+                // ToggleEvent.newState is "open"/"closed"; syncs Signal outward too.
                 let new_state = js_sys::Reflect::get(&evt, &"newState".into())
                     .ok()
                     .and_then(|v| v.as_string())
@@ -115,8 +94,7 @@ pub fn QuestionsPanel() -> Element {
                         u.questions_panel_open = true;
                     }
                     drop(u);
-                    // Auto-focus the first reply textarea. rAF-deferred so
-                    // the popover is actually painted before we focus.
+                    // Auto-focuses first reply textarea; rAF-deferred until popover paints.
                     if let Some(window) = web_sys::window() {
                         let cb = Closure::wrap(Box::new(move || {
                             let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
@@ -153,11 +131,8 @@ pub fn QuestionsPanel() -> Element {
     });
 
     let pending = ask_user.read().pending.clone();
-    // Same font-scale knob the AgentPanel obeys (`agent_panel_font_scale`,
-    // adjustable via the dev panel). Without this the QuestionsPanel stays
-    // at 1.0× while the agent panel scales — visually desynced. Applied on
-    // a wrapper inside the popover root so the popover's anchor + width
-    // calculations stay in unscaled pixels; only the visible content scales.
+    // Same agent_panel_font_scale knob as AgentPanel; applied to an inner wrapper so
+    // popover anchor/width math stays in unscaled pixels.
     let font_scale = ui.read().agent_panel_font_scale;
 
     rsx! {
@@ -165,15 +140,7 @@ pub fn QuestionsPanel() -> Element {
             id: PANEL_ID,
             popover: "auto",
             class: "fixed top-14 right-4 z-50 shadow-2xl m-0 overflow-hidden",
-            // Saturn glass + hot-gold border (this popover is "active" by
-            // definition — only shown when there are pending questions).
-            // Aligned with files_panel (top-14, 400px wide) so swapping
-            // between them doesn't shift the user's eye. `overflow-hidden`
-            // on the root suppresses unwanted scrollbars; the inner body
-            // has its own overflow-y-auto.
-            // bottom/left explicitly cleared — native popover UA stylesheet
-            // sets `inset: 0`, which combined with our fixed width pins the
-            // box to the top-left in LTR (left: 0 wins over right: 1rem).
+            // bottom/left cleared: UA `inset:0` else left:0 beats right:1rem (top-left).
             style: "width: 400px; max-width: calc(100vw - 2rem); max-height: calc(100vh - 6rem); bottom: auto; left: auto; background-color: rgba(20,26,36,0.85); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
             span { class: "brk tl" }
             span { class: "brk tr" }
@@ -183,7 +150,6 @@ pub fn QuestionsPanel() -> Element {
             div {
                 style: "zoom: {font_scale};",
 
-            // Header
             div {
                 class: "flex items-center justify-between px-3 py-2 border-b border-gray-700/50",
                 div {
@@ -197,7 +163,6 @@ pub fn QuestionsPanel() -> Element {
                 }
             }
 
-            // Scrollable body
             div {
                 class: "overflow-y-auto p-2 flex flex-col gap-2",
                 style: "max-height: calc(100vh - 8rem);",
@@ -265,12 +230,9 @@ fn QuestionCard(
         div {
             class: "bg-gray-800/80 border border-gray-700/50 rounded-lg p-3",
 
-            // Header
             div {
                 class: "flex items-center gap-2 mb-2 pb-2 border-b border-gray-700/50",
-                // Saturn amber for the "ask" identity — matches the canvas
-                // pending-question ring + amber-edge convention. Explicit
-                // tokens (not the purple-* remap) since purple is now sky.
+                // Amber matches canvas question ring; purple-* remaps to sky otherwise.
                 span { class: "text-amber text-xs", "?" }
                 span {
                     class: "text-amber font-medium text-xs cursor-pointer hover:text-gold transition-colors",
@@ -287,9 +249,7 @@ fn QuestionCard(
                     }
                 }
                 if is_credential {
-                    // Visual reinforcement of the masked-input affordance —
-                    // user sees the lock before they paste, so the secret
-                    // identity of the field is unambiguous.
+                    // Signals the input will be masked before the user pastes.
                     span {
                         class: "text-amber text-xs",
                         title: "Credential ask — input will be masked",
@@ -320,8 +280,7 @@ fn QuestionCard(
                 }
             }
 
-            // Single-question body. A batch renders its questions inside the
-            // grouped form below, so skip this for batches.
+            // Single-question body; batches use the grouped form below instead.
             if !is_batch {
                 div {
                     class: "text-gray-200 text-xs mb-3 break-words",

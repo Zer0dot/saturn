@@ -14,11 +14,7 @@ pub fn CameraHud() -> Element {
     }
     let cam = ui.read().camera.clone();
 
-    // World-space coordinates of the viewport center. The naive `-cam.x` /
-    // `-cam.y` would be the world coord of the viewport top-left (and scaled
-    // wrong) — accurate but misleading for a label users would read as "where
-    // am I looking." The canvas-rect read keeps this honest on resize; the
-    // (1000, 700) fallback is only used on the first paint before layout.
+    // Viewport-center world coords, not top-left; 1000×700 is pre-paint fallback.
     let (canvas_w, canvas_h) = web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.get_element_by_id("canvas"))
@@ -32,10 +28,8 @@ pub fn CameraHud() -> Element {
 
     rsx! {
         div {
-            // pointer-events: none — read-only chip, shouldn't block panning
-            // when the user drags from on top of it.
-            // `hidden md:flex` — collapses below ~768px so it doesn't stomp
-            // the bottom-right Thumbnail on narrow viewports.
+            // pointer-events:none — read-only, doesn't block canvas panning.
+            // hidden md:flex — hides below ~768px to avoid the Thumbnail overlap.
             class: "absolute pointer-events-none hidden md:flex items-center gap-3 px-3 py-1.5",
             style: "bottom: 16px; left: 16px; height: 24px; \
                     background-color: rgba(20,26,36,0.72); backdrop-filter: blur(8px); \

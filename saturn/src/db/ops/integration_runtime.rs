@@ -4,22 +4,11 @@ use sqlx::SqlitePool;
 use super::integrations::{row_to_integration, INTEGRATION_COLUMNS};
 use super::now;
 
-// =============================================================================
-// Integration Runtime-State Operations
-//
-// Fire/poll/status state writes and due queries used by the dispatcher loop,
-// scheduler, watcher runtime, MCP supervisor, and webhook receiver. CRUD,
-// visibility, and attach-pair operations live in the sibling `integrations`
-// module.
-// =============================================================================
+// Integration runtime state: fire/poll/status writes + due queries. CRUD,
+// visibility, and attach-pair ops live in the sibling `integrations` module.
 
-/// Persist a credential FK on an integration row and flip the embedded
-/// `config.credential_status` from "missing" → "set". Single transaction so
-/// readers don't observe an integration with credential_id set but config
-/// still saying missing (or vice versa).
-///
-/// Used by `handle_callback_response` after the user supplies a credential
-/// value via `ask_user`.
+/// Persist a credential FK and flip `config.credential_status` "missing" →
+/// "set" in one transaction, so readers never see the two out of sync.
 pub async fn set_integration_credential(
     pool: &SqlitePool,
     integration_id: &str,
@@ -27,7 +16,6 @@ pub async fn set_integration_credential(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
 
-    // Read current config JSON so we can patch it.
     let row: Option<(String,)> = sqlx::query_as("SELECT config FROM integrations WHERE id = ?")
         .bind(integration_id)
         .fetch_optional(&mut *tx)
@@ -36,9 +24,8 @@ pub async fn set_integration_credential(
         return Err(sqlx::Error::RowNotFound);
     };
 
-    // Best-effort patch: if the config doesn't deserialize, log and persist
-    // the credential_id anyway — the FK is the source of truth; config status
-    // is informational and can be re-derived.
+    // Best-effort: if config doesn't deserialize, still persist credential_id
+    // (the FK is authoritative; config status is informational, re-derivable).
     let patched_config = match serde_json::from_str::<serde_json::Value>(&config_str) {
         Ok(mut v) => {
             if let Some(obj) = v.as_object_mut() {
@@ -75,9 +62,7 @@ pub async fn set_integration_credential(
 }
 
 /// Set `next_fire_at` for a trigger-kind integration (schedule/watcher).
-/// The value is computed by the caller (scheduler::compute_next_fire_at
-/// for schedules, `now()` for watchers seeding their first poll) so the
-/// DB layer stays cron-agnostic.
+/// Value is computed by the caller so the DB layer stays cron-agnostic.
 pub async fn set_integration_next_fire_at(
     pool: &SqlitePool,
     integration_id: &str,
@@ -93,8 +78,7 @@ pub async fn set_integration_next_fire_at(
     Ok(())
 }
 
-/// Schedule-only: after a fire, advance both timestamps atomically.
-/// Called from `scheduler::tick` once the trigger message has been enqueued.
+/// Schedule-only: after a fire, advance last_fire_at and next_fire_at atomically.
 pub async fn advance_schedule_fire(
     pool: &SqlitePool,
     integration_id: &str,
@@ -114,11 +98,9 @@ pub async fn advance_schedule_fire(
     Ok(())
 }
 
-/// Webhook-only: write the URL-as-capability token onto an integration row.
-/// Called immediately after `create_integration` from `create_inbound_webhook`.
-/// Plaintext at rest — same precedent as `github_connection.access_token`,
-/// protected by filesystem permissions on `data/`. Never returned in API
-/// responses (the token is shown to the agent once, on creation).
+/// Webhook-only: writes the URL-as-capability token. Plaintext at rest
+/// (protected by `data/` fs perms, like `github_connection.access_token`);
+/// never returned in API responses — shown to the agent once, on creation.
 pub async fn set_webhook_token(
     pool: &SqlitePool,
     integration_id: &str,
@@ -133,10 +115,8 @@ pub async fn set_webhook_token(
     Ok(())
 }
 
-/// Webhook receiver lookup. Resolves a URL token to its integration row.
-/// Restricted to `kind = 'webhook'` so a stray token-shaped string can't
-/// resolve a different kind (defense in depth — partial unique index already
-/// constrains `webhook_token` writes to webhook rows in practice).
+/// Webhook receiver lookup: resolves a URL token to its row, restricted to
+/// `kind = 'webhook'` as defense-in-depth against a stray token match.
 pub async fn get_webhook_integration_by_token(
     pool: &SqlitePool,
     token: &str,
@@ -152,11 +132,8 @@ pub async fn get_webhook_integration_by_token(
         .map(|opt| opt.map(row_to_integration))
 }
 
-/// MCP-only: write a status transition into `config.status`, optionally
-/// stamping `config.last_error` when transitioning to an error state.
-/// Uses SQLite's `json_set` so we don't round-trip the whole JSON shape.
-/// Pass `last_error: Some(None)` to clear an existing error on a clean
-/// transition (e.g. error → connected on retry success).
+/// MCP-only: writes a status transition into `config.status`, optionally
+/// stamping `config.last_error`. `Some(None)` clears an existing error.
 pub async fn set_mcp_status(
     pool: &SqlitePool,
     integration_id: &str,
@@ -165,7 +142,6 @@ pub async fn set_mcp_status(
 ) -> Result<(), sqlx::Error> {
     let ts = now();
     match last_error {
-        // Update both status and last_error (set or clear).
         Some(err_opt) => {
             sqlx::query(
                 "UPDATE integrations \
@@ -180,7 +156,6 @@ pub async fn set_mcp_status(
             .execute(pool)
             .await?;
         }
-        // Status only — leave last_error untouched.
         None => {
             sqlx::query(
                 "UPDATE integrations \
@@ -197,9 +172,8 @@ pub async fn set_mcp_status(
     Ok(())
 }
 
-/// Webhook-only: stamp `config.last_received_at` on a webhook integration row.
-/// Uses SQLite's `json_set` so we don't have to round-trip the whole JSON to
-/// Rust just to update one field.
+/// Webhook-only: stamp `config.last_received_at` via `json_set` (no round-trip
+/// through Rust for a single field).
 pub async fn update_webhook_last_received(
     pool: &SqlitePool,
     integration_id: &str,
@@ -218,13 +192,8 @@ pub async fn update_webhook_last_received(
     Ok(())
 }
 
-/// Schedule-only: list schedule integrations whose `next_fire_at` has elapsed.
-/// Caller filters out `enabled=false` rows in code (kept in JSON config) and
-/// resolves the target agent via `agent_integrations`.
-///
-/// Filters on `kind = 'schedule'` AND `next_fire_at <= now`. The partial index
-/// on `next_fire_at IS NOT NULL` keeps this O(due) rather than O(all
-/// integrations).
+/// Schedule-only: lists schedules whose `next_fire_at` elapsed. Caller filters
+/// `enabled=false`; partial index on `next_fire_at IS NOT NULL` keeps this O(due).
 pub async fn list_due_schedules(
     pool: &SqlitePool,
     now_secs: i64,
@@ -241,13 +210,8 @@ pub async fn list_due_schedules(
         .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
-/// Watcher-only: list watcher integrations whose `next_fire_at` has elapsed.
-/// Filters out disabled watchers at the SQL level via `json_extract` so the
-/// runtime tick fn never sees them.
-///
-/// Reuses the `next_fire_at` column + partial index that schedules use —
-/// the column is generic ("when this trigger should next fire"), so
-/// watchers piggyback on the same index without growing the schema.
+/// Watcher-only: lists watchers whose `next_fire_at` elapsed; disabled ones are
+/// filtered via `json_extract`. Reuses the schedules' column + partial index.
 pub async fn list_due_watchers(
     pool: &SqlitePool,
     now_secs: i64,
@@ -267,40 +231,22 @@ pub async fn list_due_watchers(
         .map(|rows| rows.into_iter().map(row_to_integration).collect())
 }
 
-/// Watcher-only: write the post-poll state in one atomic UPDATE.
-///
-/// Touches three top-level columns (`next_fire_at`, `last_fire_at`,
-/// `updated_at`) and three JSON config fields (`last_polled_at`,
-/// `consecutive_errors`, `last_errors`). `last_fire_at` is only advanced
-/// when the poll fired (caller passes `Some(now)`); on no-fire it's
-/// omitted from the SET so a never-fired watcher's column stays NULL.
-///
-/// `last_errors` is the ring buffer of recent stderr entries; passed in
-/// fully overwritten (caller manages the bounded-size append).
-///
-/// `set_enabled: Option<bool>`. When `Some(false)`, the watcher's
-/// `enabled` JSON field also flips to false in the same atomic UPDATE —
-/// used by the auto-disable-at-20-errors path so the runtime can't pick
-/// up the watcher between the UPDATE and a separate disable call.
-/// `Some(true)` is allowed but currently unused. `None` leaves `enabled`
-/// unchanged.
-/// Per-poll diagnostic data persisted alongside the existing watcher state.
-/// Captured for every poll outcome (fire / no-fire / error / timeout / skip)
-/// so agents calling `list_watchers` can self-diagnose silent-stall cases
-/// without needing access to the container logs.
+/// Per-poll diagnostics persisted with watcher state on every outcome, so
+/// agents can self-diagnose stalls via `list_watchers` without container logs.
 #[derive(Debug, Clone, Default)]
 pub struct WatcherPollDiag<'a> {
     /// One of: "fired", "no_fire", "error", "timeout", "skipped_no_target",
     /// "config_error", "credential_error".
     pub outcome: &'a str,
-    /// Truncated stdout from the poll command (typically last ~2KB). None
-    /// for outcomes where no command was run (skip / config error).
+    /// Truncated stdout from the poll command; None when no command ran.
     pub output: Option<&'a str>,
-    /// Wall-clock duration of the poll command, milliseconds. None for
-    /// outcomes where no command was run.
+    /// Poll command wall-clock ms; None when no command ran.
     pub duration_ms: Option<i64>,
 }
 
+/// Watcher-only: writes post-poll state in one atomic UPDATE; `last_fire_at`
+/// omitted on no-fire so a never-fired watcher stays NULL. `set_enabled` flips
+/// `$.enabled` in the same UPDATE so auto-disable can't race the runtime tick.
 pub async fn update_watcher_after_poll(
     pool: &SqlitePool,
     integration_id: &str,
@@ -314,13 +260,8 @@ pub async fn update_watcher_after_poll(
 ) -> Result<(), sqlx::Error> {
     let ts = now();
     let last_errors_str = last_errors.to_string();
-    // Bake the bool as a SQL literal rather than a binding because
-    // sqlx encodes Rust `bool` as integer 0/1, which `json_set` then
-    // stores as a JSON integer (`0`/`1`) — and serde deserializes
-    // `enabled: bool` as a strict JSON boolean, panicking on the
-    // integer. The bool is a closed-set value (no injection risk) so
-    // direct interpolation is safe; `json('true')` / `json('false')`
-    // forces SQLite to treat the value as a JSON boolean.
+    // Baked as SQL literal: sqlx binds bool as int 0/1, which json_set stores as
+    // JSON int (serde then fails on strict `enabled: bool`); closed-set, no injection.
     let enabled_clause = match set_enabled {
         Some(true) => ", '$.enabled', json('true')",
         Some(false) => ", '$.enabled', json('false')",
@@ -377,11 +318,8 @@ pub async fn update_watcher_after_poll(
     Ok(())
 }
 
-/// Persist the http_poll cursor for a watcher. Uses `json_set` so only the
-/// `$.http_poll.cursor` key is touched — the surrounding config (request,
-/// post_process, diagnostics) is left intact. No-op-safe on a config without
-/// an `$.http_poll` object (json_set silently won't create the nested path),
-/// but in practice this is only called for watchers that have one.
+/// Persists a watcher's http_poll cursor (`$.http_poll.cursor` only). Silent
+/// no-op if config lacks `$.http_poll` (json_set won't create the nested path).
 pub async fn set_watcher_poll_cursor(
     pool: &SqlitePool,
     integration_id: &str,

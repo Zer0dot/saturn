@@ -1,6 +1,5 @@
-//! Parse `[File: filename (mime/type)]` placeholders from a history entry's
-//! content into structured `FileRef` records. Used by the Files panel to
-//! aggregate attachments across all agents without coupling to rendering.
+//! Parse `[File: filename (mime/type)]` placeholders from history-entry
+//! content into `FileRef` records for the Files panel.
 
 use serde_json::Value;
 
@@ -13,9 +12,8 @@ pub enum FileMarkerToken<'a> {
     File { filename: String, mime: String },
 }
 
-/// Walk `text` and yield interleaved `Text` segments and parsed `File` markers.
-/// Malformed markers (missing close `]`, missing ` (mime)` split) fall back to
-/// `Text` covering the offending region so callers can render it as plain text.
+/// Yield interleaved `Text` segments and parsed `File` markers; malformed
+/// markers fall back to `Text` over the offending region.
 pub fn parse_file_markers(text: &str) -> Vec<FileMarkerToken<'_>> {
     let mut out: Vec<FileMarkerToken<'_>> = Vec::new();
     let mut cursor = 0usize;
@@ -52,9 +50,8 @@ pub fn parse_file_markers(text: &str) -> Vec<FileMarkerToken<'_>> {
     out
 }
 
-/// Scan a history entry's content for `[File: filename (mime/type)]` markers
-/// and return a vector of `FileRef` records tagged with the owning agent.
-/// Walks string, object (Text), and array (Content parts) shapes.
+/// Scan a history entry's content (string, object, or array shapes) for file
+/// markers, returning `FileRef`s tagged with the owning agent.
 pub fn parse_file_refs(entry: &HistoryEntry, agent_id: &str) -> Vec<FileRef> {
     let mut out = Vec::new();
     collect_from_value(&entry.content, agent_id, entry.created_at, &mut out);

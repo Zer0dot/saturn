@@ -2,49 +2,40 @@ use std::collections::HashMap;
 
 use crate::models::Camera;
 
-/// Pointer tracking split out from `UiState` so that 60Hz mousemove writes
-/// during drag/pan don't invalidate subscribers of the larger UI signal
-/// (AgentPanel, HistoryView, etc.). Read by canvas (delta math) and graph
-/// layer (ghost-preview + connection-drag position). Writes happen in the
-/// Canvas mouse handlers.
+/// Split out from `UiState` so 60Hz mousemove writes during drag/pan don't
+/// invalidate subscribers of the larger UI signal (AgentPanel, HistoryView).
+/// Read by canvas (delta math) and graph layer (ghost-preview / connection-drag).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PointerState {
     pub last_mouse_x: f64,
     pub last_mouse_y: f64,
 }
 
-/// Right chat drawer width, split out of `UiState` for the same reason as
-/// `PointerState`: a resize drag writes it every frame, and routing that
-/// through the large UI signal would re-render every `UiState` subscriber
-/// (canvas, all nodes, overlays) each frame. Read by the drawer slide wrapper
-/// (off-screen-park geometry), the agent panel (its own width), and the Files
-/// panel (jump-camera math). `None` until the user first resizes — callers
-/// fall back to a viewport-relative default.
+/// Right chat drawer width, split out of `UiState` like `PointerState`: a
+/// resize drag writes it every frame, which would otherwise re-render every
+/// `UiState` subscriber. Read by the drawer wrapper, agent panel, and Files
+/// panel (jump-camera math). `None` until first resize — callers fall back
+/// to a viewport-relative default.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct AgentPanelWidth(pub Option<f64>);
 
-/// Per-agent persistent UI state for the docked agent panel. Carries the
-/// active tab and a transient "just saved" marker used to flash the config
-/// Save button on a local draft's first save — the marker survives the
-/// local-N → UUID card migration that unmounts and re-seeds ConfigView, so
-/// the reused panel can still show "Saved!" once.
+/// Per-agent persistent UI state for the docked agent panel: active tab plus
+/// a transient "just saved" marker that survives the local-N → UUID card
+/// migration (unmount/re-seed of ConfigView) so it can still flash once.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CardState {
     pub tab: Option<String>,
-    /// Set true when `perform_save` re-keys a local draft to its server UUID,
-    /// keyed by the new UUID. The re-seeded ConfigView consumes it once to
-    /// show "Saved!", then clears it so re-opening the agent later doesn't
-    /// re-flash. `bool` (not a timestamp) because the auto-clear timer owns
-    /// the revert, not a wall-clock comparison.
+    /// Set when `perform_save` re-keys a local draft to its server UUID; the
+    /// re-seeded ConfigView consumes it once (shows "Saved!") then clears it.
+    /// `bool` not timestamp — an auto-clear timer owns the revert.
     pub just_saved: bool,
 }
 
-/// A terminated agent armed for restore-placement. Set when the user clicks
-/// "Restore" in the agents panel; the canvas's next click places the agent at
-/// that world coordinate and fires `POST /agents/{id}/restore`. Carries the
-/// display fields so the node can render immediately (optimistically) before
-/// the `agent.restored` SSE echo arrives. Mutually exclusive with
-/// `creating_node` — arming either cancels the other.
+/// A terminated agent armed for restore-placement. Set on "Restore" click;
+/// the canvas's next click places it at that world coordinate and fires
+/// `POST /agents/{id}/restore`. Carries display fields so the node renders
+/// optimistically before the `agent.restored` SSE echo. Mutually exclusive
+/// with `creating_node` — arming either cancels the other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestoreDraft {
     pub id: String,
@@ -64,7 +55,6 @@ pub struct UiState {
     pub mouse_down_x: f64,
     pub mouse_down_y: f64,
 
-    // Sidebar + node creation
     pub sidebar_open: bool,
     pub creating_node: Option<&'static str>,
     /// Set while a terminated agent is armed for restore-placement (see
@@ -72,49 +62,39 @@ pub struct UiState {
     pub restoring_agent: Option<RestoreDraft>,
     pub next_node_number: u32,
 
-    // Files panel
     pub files_panel_open: bool,
 
-    // Questions inbox panel
     pub questions_panel_open: bool,
 
-    // Ctrl+E agent launcher
     pub agent_launcher_open: bool,
 
-    // Right sidebar panel
     pub agent_panel_open: bool,
-    /// Agent id whose card-header name editor should open in edit mode +
-    /// focus on the next render. Set when a draft is placed (canvas drop) so
-    /// it lands on Chat with the cursor in the name; `CardHeader` consumes it
-    /// once and clears it. User-placed agents only — SSE spawns don't focus.
+    /// Agent id whose card-header name editor opens in edit mode + focuses on
+    /// the next render. Set on draft placement (canvas drop); `CardHeader`
+    /// consumes it once. User-placed agents only — SSE spawns don't focus.
     pub focus_name_edit: Option<String>,
-    /// Agent id whose chat composer should grab focus on the next render. Set
-    /// when a draft is named + saved (header editor → Enter) so the just-enabled
-    /// composer is focused and the user can type immediately; `MessageInput`
-    /// consumes it once and clears it.
+    /// Agent id whose chat composer grabs focus on the next render. Set when a
+    /// draft is named + saved (header editor → Enter); `MessageInput` consumes
+    /// it once and clears it.
     pub focus_composer: Option<String>,
     /// Zoom factor applied to the right agent panel (chat/config/inbox).
     /// 1.0 = default, 0.7..=1.6 is the dev-panel slider range.
     pub agent_panel_font_scale: f64,
-    /// Set by the Files panel (or other sources) to request a scroll-to-entry in
-    /// the specified agent's history view. (agent_id, created_at).
-    /// Cleared by HistoryView after it scrolls.
+    /// Set (e.g. by the Files panel) to request scroll-to-entry `(agent_id,
+    /// created_at)` in that agent's history view; cleared by HistoryView after.
     pub scroll_target: Option<(String, f64)>,
 
-    /// Position snapshot captured at the start of a local drag. Used after
-    /// drag-end to diff every node's current position against this snapshot
-    /// and broadcast `PositionUpdate` for tethered neighbors the force sim
-    /// pushed while the user was dragging. `None` outside of an active drag.
+    /// Position snapshot at drag-start. After drag-end, diffed against
+    /// current positions to broadcast `PositionUpdate` for tethered neighbors
+    /// the force sim pushed during the drag. `None` outside an active drag.
     pub drag_snapshot: Option<HashMap<String, (f64, f64)>>,
     /// True between drag-end and the first sim-settle (or the 3s safety
     /// timeout) — whichever fires first runs the diff-and-broadcast.
     pub pending_settle_broadcast: bool,
-    /// Generation counter for in-flight camera animations. `Some(id)` while a
-    /// `helpers::camera_anim::animate_camera_to` task is running; the task
-    /// re-reads this each rAF and bails if the value no longer matches its
-    /// own id. Any direct camera write must clear this to `None` to cancel
-    /// the animation cleanly (otherwise the next animation tick would
-    /// overwrite the new value).
+    /// Generation counter for in-flight camera animations. `Some(id)` while
+    /// `animate_camera_to` runs; it re-reads this each rAF and bails if the
+    /// value no longer matches. Any direct camera write must clear this to
+    /// `None` or the next animation tick overwrites it.
     pub camera_anim_id: Option<u64>,
 
     /// Master toggle for the per-character typewriter rendering of the LLM
@@ -123,15 +103,12 @@ pub struct UiState {
     /// Target chars-per-second for the typewriter loop while the stream is
     /// still live (i.e. `agent.stream_chunk` events are arriving).
     pub typewriter_rate_cps: f64,
-    /// Multiplier applied to `typewriter_rate_cps` after `agent.stream_end`
-    /// fires but the visible cursor hasn't caught up to the target yet.
-    /// Drains the backlog quickly so the bubble settles before the
-    /// finalized history entry arrives.
+    /// Multiplier on `typewriter_rate_cps` after `agent.stream_end` fires but
+    /// the cursor hasn't caught up — drains the backlog before the finalized entry arrives.
     pub typewriter_drain_multiplier: f64,
 
-    /// When true, the toolbar renders the keyboard-shortcut hint chips
-    /// (D/N/M/F-style). Off by default so the top bar stays uncluttered;
-    /// users opt in from the Settings modal. Persisted.
+    /// When true, toolbar renders keyboard-shortcut hint chips (D/N/M/F-style).
+    /// Off by default; users opt in from Settings. Persisted.
     pub show_hotkey_hints: bool,
 
     /// When true, the bottom-left coordinate/zoom readout overlay renders. Off
@@ -142,26 +119,20 @@ pub struct UiState {
     /// keep the canvas clean; users opt in from Settings. Persisted.
     pub show_minimap: bool,
 
-    /// Toolbar gear icon + the spawn-gate (CreateButton with no provider keys
-    /// set) both flip this. Lifted out of Toolbar's local `use_signal` so
-    /// CreateButton can open the modal without a separate provider-router.
+    /// Toolbar gear icon + the BYOK spawn-gate both flip this. Lifted out of
+    /// Toolbar's local `use_signal` so CreateButton can open it without a router.
     pub settings_modal_open: bool,
 
-    /// Confirm-modal gates for the canvas-wide Stop-all / Clear-all actions.
-    /// The trigger buttons live in the Settings modal's Canvas Controls
-    /// section; the confirm modals render at the toolbar root, so these flags
-    /// bridge the two. Transient — not persisted.
+    /// Confirm-modal gates for canvas-wide Stop-all / Clear-all: trigger
+    /// buttons live in Settings, modals render at the toolbar root. Transient.
     pub confirm_stop_all: bool,
     pub confirm_clear_all: bool,
 
-    /// Parallax tracker for the viewport-anchored chart backdrop (ring band +
-    /// starfield). Mirrors `camera.{x,y}` for pan operations but is **not
-    /// updated by zoom-around-cursor** — so the rings/stars don't shift when
-    /// the user zooms. Programmatic camera moves (fit-to-viewport, agent
-    /// launcher, animate_camera_to) sync this to the new camera position so
-    /// "pan to L" and "snap to L via F" give the same parallax offset.
-    /// Default matches initial camera so the backdrop is in position before
-    /// auto-fit fires.
+    /// Parallax tracker for the viewport-anchored backdrop (ring band +
+    /// starfield). Mirrors `camera.{x,y}` on pan but NOT on zoom-around-cursor
+    /// (so rings/stars don't shift when zooming); programmatic camera moves
+    /// (fit-to-viewport, launcher, animate_camera_to) sync it so "pan to L" and
+    /// "snap to L via F" give the same offset. Defaults to match initial camera.
     pub parallax_pan: (f64, f64),
 }
 
@@ -170,7 +141,7 @@ impl Default for UiState {
         Self {
             selected_node: None,
             cards: HashMap::new(),
-            // Start with camera centered so (0,0) world is in the middle of a typical viewport
+            // Center camera so (0,0) world sits mid-viewport by default
             camera: Camera {
                 x: 500.0,
                 y: 350.0,
@@ -318,8 +289,7 @@ mod tests {
 
     #[test]
     fn default_hides_hotkey_hints() {
-        // Off by default so the toolbar's hint chips are hidden until the user
-        // opts in from Settings.
+        // Off by default; hint chips hidden until the user opts in from Settings.
         assert!(!UiState::default().show_hotkey_hints);
     }
 
@@ -349,7 +319,6 @@ mod tests {
 
     #[test]
     fn agent_panel_toggle_close_always_allowed() {
-        // Closing works regardless of selection.
         assert_eq!(
             resolve_agent_panel_toggle(true, false),
             AgentPanelToggle::Toggle

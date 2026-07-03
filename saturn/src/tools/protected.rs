@@ -1,45 +1,21 @@
-//! Protected paths — a simple deny-list for agent file tools.
-//!
-//! Resolves configured paths to absolute, canonical form at startup, then
-//! answers `is_protected(path)` at tool-invocation time. Used by read_file,
-//! write_file, edit_file, and the bash tool's working_dir validation to
-//! carve out areas (notably Saturn's own `data/` directory) that agents must
-//! not touch, even when the process sandbox is disabled.
-//!
-//! Path traversal and symlink escapes are handled by canonicalizing the
-//! target path before comparison (see `safe_canonicalize`). bash shell
-//! commands can't be validated this way — filesystem permissions
-//! (`[tools.bash] user = "..."`) are the enforcement mechanism there.
-//
-// Why two layers (sandbox + protected_paths)?
-// - SandboxPolicy is OS-level (Landlock on Linux, sandbox-exec on macOS):
-//   it constrains every process the agent spawns, including bash subshells,
-//   and is the primary defense.
-// - ProtectedPaths is a tool-layer overlay: it only runs inside the tool
-//   dispatcher and exists so Docker deployments — where filesystem perms
-//   already protect `/app/data` from the agent UID — still have an
-//   in-process check, and so test/dev configs with `sandbox.enabled = false`
-//   aren't left unguarded.
-// Both call `safe_canonicalize` independently; the redundant resolution is
-// intentional — neither layer should trust the other to have done it.
+//! Protected paths — deny-list for agent file tools (read/write/edit + bash
+//! working_dir), enforced even when the process sandbox is disabled. Both
+//! sides canonicalize (`safe_canonicalize`) so symlink/`..` traversal can't
+//! bypass it. bash itself isn't checked here — `[tools.bash] user` perms
+//! cover that. Two layers by design: SandboxPolicy is the OS-level primary
+//! defense, this is the in-process overlay; neither trusts the other.
 
 use crate::tools::sandbox::safe_canonicalize;
 use crate::tools::sandbox::SandboxPolicy;
 use std::path::{Path, PathBuf};
 
-/// Filesystem roots that are denied to file tools unconditionally, regardless
-/// of operator config. `/proc/self/environ` leaks `SATURN_CREDENTIALS__KEY` and
-/// `SATURN_SESSION__SECRET` to in-process file tools (which run as the Saturn UID,
-/// outside any Landlock policy); `/sys` and `/dev` are the same family of
-/// kernel-backed paths. Agents legitimately needing `/dev/urandom` or
-/// `/proc/cpuinfo` can route through bash, which drops to `bash.user` and is
-/// sandboxed properly.
+/// Roots denied to file tools unconditionally — `/proc/self/environ` leaks
+/// SATURN_* secrets outside Landlock (`/sys`/`/dev` likewise); legit access
+/// is via sandboxed bash (drops to `bash.user`).
 const BUILTIN_DENY: &[&str] = &["/proc", "/sys", "/dev"];
 
-/// True if `canonical` falls under any `BUILTIN_DENY` root. Caller is
-/// responsible for canonicalizing first — the prefix match is component-based
-/// (`PathBuf::starts_with`), so symlink traversal must be resolved before this
-/// runs to be effective.
+/// True if `canonical` is under a `BUILTIN_DENY` root (component-prefix
+/// match); caller MUST canonicalize first or symlinks bypass this.
 pub(crate) fn is_builtin_denied(canonical: &Path) -> bool {
     BUILTIN_DENY.iter().any(|root| canonical.starts_with(root))
 }
@@ -51,11 +27,9 @@ pub struct ProtectedPaths {
 }
 
 impl ProtectedPaths {
-    /// Build from a list of (possibly relative) path strings. Each entry is
-    /// canonicalized via `safe_canonicalize`, which falls back to canonicalizing
-    /// the parent directory and appending the filename when the path itself
-    /// doesn't exist yet (e.g. SQLite WAL/SHM sidecars before the first write).
-    /// Entries that still fail (parent also missing) are logged and skipped.
+    /// Build from path strings; `safe_canonicalize` falls back to
+    /// parent+filename for not-yet-existing paths (e.g. SQLite WAL/SHM);
+    /// failures are logged and skipped.
     pub fn from_config(paths: &[String]) -> Self {
         let mut canonical = Vec::with_capacity(paths.len());
         for p in paths {
@@ -81,15 +55,12 @@ impl ProtectedPaths {
         &self.paths
     }
 
-    /// Return true if `path` is denied — either by the unconditional
-    /// `BUILTIN_DENY` list (`/proc`, `/sys`, `/dev`) or by a configured
-    /// protected root. Uses `safe_canonicalize` so symlink and `..` traversal
-    /// resolve before matching.
+    /// True if `path` is denied by `BUILTIN_DENY` or a configured root;
+    /// canonicalizes first so symlink/`..` traversal can't bypass the match.
     pub fn is_protected(&self, path: &Path) -> bool {
         let canonical = match safe_canonicalize(path) {
             Ok(p) => p,
-            // If we can't canonicalize (parent missing too), deny by
-            // default — safer than letting a weird path slip through.
+            // Un-canonicalizable (parent missing too) → deny by default.
             Err(_) => return true,
         };
         if is_builtin_denied(&canonical) {
@@ -99,14 +70,9 @@ impl ProtectedPaths {
     }
 }
 
-/// Run both validation layers (sandbox + protected_paths) for a tool-supplied
-/// path and produce a ready-to-surface error string on failure. `verb` is the
-/// past-participle the tool uses in its protected-path message
-/// ("accessed", "edited", "written") so callers stay distinguishable.
-///
-/// `path` should already be the absolute, resolve_path-d form the caller
-/// will use as a DB key — we deliberately do not return a canonicalized
-/// PathBuf here so file_reads keys remain stable across reads/edits/writes.
+/// Runs both layers (sandbox + protected_paths) on a tool path; `verb` names
+/// the caller in the error. Returns no canonicalized path — `path` is the
+/// stable file_reads DB key.
 pub(crate) fn validate_tool_path(
     sandbox: &SandboxPolicy,
     protected: &ProtectedPaths,
@@ -163,9 +129,7 @@ mod tests {
 
     #[test]
     fn empty_protected_still_blocks_builtin_deny() {
-        // Critical: the default-dev config (`protected_paths = []`) must
-        // still refuse /proc/self/environ. This is the load-bearing
-        // invariant for Crit #2.
+        // Empty protected_paths must still refuse /proc/self/environ.
         let protected = ProtectedPaths::from_config(&[]);
         assert!(protected.is_protected(Path::new("/proc/self/environ")));
         assert!(protected.is_protected(Path::new("/sys/kernel/hostname")));
@@ -175,17 +139,13 @@ mod tests {
     #[test]
     fn empty_protected_allows_non_builtin_paths() {
         let protected = ProtectedPaths::from_config(&[]);
-        // Use a path we know exists so canonicalize succeeds and the
-        // builtin-deny check is the only thing in play.
+        // Existing paths canonicalize fine; only builtin-deny is in play here.
         assert!(!protected.is_protected(Path::new("/etc")));
         assert!(!protected.is_protected(Path::new("/tmp")));
     }
 
-    /// `validate_tool_path` is what `read_file`/`edit_file`/`write_file`
-    /// call. Lock the load-bearing property that all three verbs land on
-    /// the deny when the path resolves to `/proc/self/environ` — even
-    /// with an empty operator config (the Crit #2 default-dev case).
-    /// Also assert the error message itself does NOT leak file contents.
+    /// All three file-tool verbs must deny /proc/self/environ even with an
+    /// empty operator config, and the error must not leak file contents.
     #[test]
     fn validate_tool_path_blocks_proc_self_environ_for_all_verbs() {
         let sandbox = SandboxPolicy::default();
@@ -206,9 +166,7 @@ mod tests {
                 verb,
                 err
             );
-            // Critical: error must not include file contents. The path is
-            // intentionally included for diagnosis, but env-var bodies are
-            // exactly what the deny exists to keep out of agent context.
+            // Path in the error is fine; env-var bodies are what the deny keeps out.
             assert!(
                 !err.contains("HOME=")
                     && !err.contains("PATH=")
@@ -219,11 +177,8 @@ mod tests {
         }
     }
 
-    /// Source-level regression lock for Crit #2: `read_file`, `edit_file`,
-    /// and `write_file` must each route through `validate_tool_path`
-    /// before touching the filesystem. A future refactor that accidentally
-    /// drops that call from one of the three tools would silently re-open
-    /// the `/proc/self/environ` exfil path; this assertion catches it.
+    /// Source-level lock: read_file/edit_file/write_file must each call
+    /// `validate_tool_path` — dropping it reopens the /proc/self/environ exfil.
     #[test]
     fn file_tools_invoke_validate_tool_path() {
         let read_src = include_str!("read_file.rs");

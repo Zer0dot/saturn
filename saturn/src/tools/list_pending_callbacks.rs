@@ -1,10 +1,7 @@
-//! list_pending_callbacks tool — show callbacks the caller owes or is waiting on.
+//! `list_pending_callbacks` tool — callbacks the caller owes or awaits.
 //!
-//! Surfaces both directions symmetrically so the tool result matches the ping
-//! payload (`src/dispatcher/ping.rs`): outbound (you're waiting on these) +
-//! inbound (you owe responses for these). Agents read the ping and expect this
-//! tool to show the same shape — making it outbound-only created the appearance
-//! of "missing" callbacks.
+//! Must mirror the ping payload shape (`src/dispatcher/ping.rs`): outbound
+//! (you're waiting) + inbound (you owe a response).
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -50,9 +47,7 @@ pub async fn exec(ctx: &ToolContext<'_>, _args: &Value) -> ToolResult {
             } else {
                 "waiting"
             };
-            // A batched ask_user stores its questions in `sub_questions` (scalar
-            // `question` is NULL); surface them so the asker sees its own batch
-            // instead of `question: null`.
+            // Batched ask_user uses `sub_questions` (question is NULL) — surface it too.
             let sub_questions = c
                 .sub_questions
                 .as_ref()

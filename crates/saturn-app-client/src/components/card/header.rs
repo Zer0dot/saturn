@@ -18,10 +18,7 @@ pub fn CardHeader(
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut ui = use_context::<Signal<UiState>>();
 
-    // Saturn status pill — color-tinted text + faint matching border + low-op
-    // bg. Replaces the previous full-saturation bg with white text (which
-    // looked illegible with the cream `idle` color after the Phase 2 palette
-    // shift — `bg: cream + text: white` had ~1.0:1 contrast).
+    // Status pill: tinted text + faint matching border + low-opacity bg.
     let (status_text_col, status_border_col, status_bg_col) = match status {
         AgentStatus::Idle => (
             "#ede4c8",
@@ -46,24 +43,20 @@ pub fn CardHeader(
     let restoring = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
 
-    // Inline name-editor state — the header is the canonical name editor; the
-    // Config tab's Name field was removed in favor of this.
+    // Inline name-editor state — the header is the canonical name editor.
     let mut editing_name = use_signal(|| false);
     let mut draft_name = use_signal(String::new);
     let mut did_consume_focus = use_signal(|| false);
     let mut current_header_agent = use_signal(String::new);
-    // Reset edit state on agent switch (component reuse). The panel also
-    // re-keys on a draft's first save — tracking explicitly keeps a stale
-    // editor from carrying across either transition.
+    // Reset edit state on agent switch (Dioxus reuses component instances);
+    // also covers the panel re-key on a draft's first save.
     if *current_header_agent.read() != agent_id {
         current_header_agent.set(agent_id.clone());
         editing_name.set(false);
         did_consume_focus.set(false);
     }
-    // Consume a one-shot placement focus request: open the inline name editor
-    // focused so a freshly-placed draft lands on Chat with the cursor in the
-    // name. `peek` (not `read`) so the header doesn't subscribe to all of
-    // UiState's churn; the flag is set in the same write that mounts us.
+    // One-shot focus request: `peek` (not `read`) avoids subscribing to
+    // UiState churn; the flag is set in the same write that mounts us.
     let wants_name_focus = ui.peek().focus_name_edit.as_deref() == Some(agent_id.as_str());
     if !did_consume_focus() && wants_name_focus {
         did_consume_focus.set(true);
@@ -76,10 +69,7 @@ pub fn CardHeader(
     }
 
     let is_terminated = matches!(status, AgentStatus::Terminated);
-    // Errored agents are halted but recoverable via the Retry banner — Stop
-    // would just toast "Already idle" since `was_executing` is false; hide it
-    // so the user reaches for Retry instead. Ephemeral forks are one-turn
-    // answer-only; Stop on a fork would fail its spawn callback unexpectedly.
+    // Hide Stop on errored (Retry recovers) or ephemeral (would fail its spawn callback).
     let stop_visible = !is_terminated && !is_ephemeral && !matches!(status, AgentStatus::Errored);
 
     let delete_id = agent_id.clone();
@@ -98,12 +88,10 @@ pub fn CardHeader(
         div {
             class: "px-4 py-3 border-b border-gray-700",
 
-            // Row 1 — avatar + agent title + status pill on the right.
             div {
                 class: "flex items-center justify-between gap-2 mb-1.5",
                 div {
                     class: "flex items-center gap-2.5 min-w-0",
-                    // Cream avatar dot — Saturn brief: 28px circle next to name.
                     span {
                         class: "shrink-0 inline-block w-2.5 h-2.5 bg-cream",
                         style: "border-radius: 50%;",
@@ -134,10 +122,8 @@ pub fn CardHeader(
                                 commit_name(editing_name, draft_name, graph, ui, toasts, name_blur_id.clone());
                             },
                         }
-                        // Click-target for the mouse-inclined — same path as
-                        // Enter. `onmousedown` preventDefault keeps the input
-                        // focused so its `onblur` doesn't commit first and yank
-                        // this button out of the DOM mid-click.
+                        // preventDefault on mousedown keeps focus so onblur can't fire
+                        // first and remove this button mid-click.
                         button {
                             class: "shrink-0 font-mono text-[10px] font-bold px-2 py-1 border border-gold/50 text-gold hover:bg-gold/10 transition-colors",
                             style: "letter-spacing: 0.18em; border-radius: 2px;",
@@ -173,15 +159,12 @@ pub fn CardHeader(
                 }
                 div {
                     class: "flex items-center gap-1.5 shrink-0",
-                    // Saturn status pill.
                     span {
                         class: "px-2 py-0.5 font-mono text-[10px] font-bold border",
                         style: "letter-spacing: 0.18em; border-radius: 2px; {status_style}",
                         "{status_label}"
                     }
-                    // Visible close affordance — non-technical users can't be
-                    // expected to know the M/Esc hotkey. Mirrors the hotkey
-                    // close: just drops the agent-panel flag, no deselect.
+                    // Mirrors M/Esc: drops agent-panel flag only, no deselect.
                     button {
                         class: "text-lg font-bold leading-none px-2.5 py-1.5 border border-gray-700 text-mute hover:text-cream transition-colors",
                         style: "border-radius: 2px;",
@@ -192,9 +175,7 @@ pub fn CardHeader(
                         },
                         "×"
                     }
-                    // Interrupted / compacting badges — Saturn pills, always
-                    // rendered with display:none toggling (Dioxus 0.7 VDOM
-                    // workaround per existing comments).
+                    // Badges always render; toggled via display:none (Dioxus VDOM quirk).
                     span {
                         class: "px-2 py-0.5 font-mono text-[10px] font-bold border",
                         style: if interrupted {
@@ -212,13 +193,11 @@ pub fn CardHeader(
                 }
             }
 
-            // Row 2 — ask/delete actions.
             div {
                 class: "flex items-center justify-end gap-2",
                 div {
                     class: "flex items-center gap-1.5 shrink-0",
-                    // Ephemeral forks are answer-only — POST /agents/{id}/ask
-                    // rejects them. Hide the affordance.
+                    // Ephemeral forks are answer-only; POST /agents/{id}/ask rejects them.
                     if !is_terminated && !is_ephemeral {
                         button {
                             class: "font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute hover:text-gold hover:border-gold/50 transition-colors",
@@ -233,11 +212,7 @@ pub fn CardHeader(
                         }
                     }
 
-                    // Stop button — halts current turn without terminating.
-                    // Hidden on terminated / errored / ephemeral agents (see
-                    // `stop_visible` above for why). Single-click (no confirm)
-                    // — unlike terminate, stop is recoverable. Saturn-styled
-                    // to match the ASK button's mono-caps ghost voice.
+                    // Stop halts the turn only; single-click, no confirm (recoverable).
                     if stop_visible {
                         button {
                             class: "font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute hover:text-amber hover:border-amber/50 transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
@@ -250,13 +225,7 @@ pub fn CardHeader(
                                 let id = stop_id.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
                                     let result = api::stop_agent(&id).await;
-                                    // `try_write` instead of `.set()`: if the
-                                    // CardHeader unmounted while the await was
-                                    // pending (user closed the agent panel
-                                    // via M, terminated the agent, etc.) the
-                                    // signal storage is gone and `.set()` would
-                                    // panic. Toast still fires either way —
-                                    // it's wired to an app-lifetime context.
+                                    // try_write: unmount drops signal; toasts stay safe.
                                     if let Ok(mut s) = stopping.try_write() {
                                         *s = false;
                                     }
@@ -289,10 +258,8 @@ pub fn CardHeader(
                         }
                     }
 
-                    // Delete button — unified destructive action. For a persisted
-                    // agent it terminates server-side (failing pending callbacks);
-                    // for a never-saved `local-` draft it just drops the node from
-                    // client state, since no server agent exists yet.
+                    // Delete: persisted agent terminates server-side (fails pending
+                    // callbacks); local draft drops client-only.
                     if !is_terminated {
                         if confirming_delete() {
                             div {
@@ -308,10 +275,7 @@ pub fn CardHeader(
                                     onclick: move |_| {
                                         let id = delete_id.clone();
                                         if is_local {
-                                            // Never persisted — drop the draft from
-                                            // client state only (the reverse of
-                                            // `replace_node_id`'s save-time insert);
-                                            // no server call, the id isn't a real agent.
+                                            // Local-only id; drop from client state only.
                                             graph.write().nodes.remove(&id);
                                             positions.write().positions.remove(&id);
                                             let mut ui_w = ui.write();
@@ -360,9 +324,7 @@ pub fn CardHeader(
                             }
                         }
                     } else {
-                        // In-session terminated agent (still in the graph): the
-                        // destructive Delete is replaced by an in-place Restore
-                        // that un-terminates back to idle without re-placement.
+                        // Terminated agent: Delete is replaced by in-place Restore to idle.
                         button {
                             class: "font-mono text-[10px] font-bold px-2 py-1 border border-gold/50 text-gold hover:bg-gold/10 transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
                             style: "letter-spacing: 0.18em; border-radius: 2px;",
@@ -384,10 +346,8 @@ pub fn CardHeader(
     }
 }
 
-/// Persist the inline-edited name. Reads the draft, writes it to the graph
-/// node, then routes through [`config::save_agent`] (create for a local draft,
-/// update otherwise). Empty drafts are discarded without a call. Guarded so a
-/// blur firing right after Enter doesn't double-save.
+/// Persist the edited name via `save_agent` (create for a local draft, else
+/// update); empty names discarded. Guarded against blur-after-Enter double-save.
 fn commit_name(
     mut editing_name: Signal<bool>,
     draft_name: Signal<String>,
@@ -401,8 +361,7 @@ fn commit_name(
     }
     editing_name.set(false);
     let name = draft_name.read().trim().to_string();
-    // Empty edit (e.g. a never-named draft blurred away) → keep the existing
-    // title; don't persist a blank name.
+    // Empty edit → keep the existing title; don't persist a blank name.
     if name.is_empty() {
         return;
     }
@@ -411,8 +370,7 @@ fn commit_name(
     }
     wasm_bindgen_futures::spawn_local(async move {
         match crate::components::card::config::save_agent(graph, ui, id).await {
-            // A draft was just created — focus the now-enabled chat composer so
-            // the user can start typing immediately after naming it.
+            // Draft just created — focus the now-enabled chat composer.
             Ok(Some(new_id)) => {
                 if let Ok(mut u) = ui.try_write() {
                     u.focus_composer = Some(new_id);
@@ -421,24 +379,16 @@ fn commit_name(
             // Rename of an existing agent — nothing to focus.
             Ok(None) => {}
             Err(msg) => {
-                // The header may have unmounted on a local→UUID re-key; the
-                // toast context is app-lifetime, so this is safe regardless.
+                // Header may unmount on local→UUID re-key; toasts are app-lifetime-safe.
                 toasts.write().push(ToastKind::Error, msg);
             }
         }
     });
 }
 
-/// Un-terminate an in-session agent in place. Posts the restore and lets the
-/// resulting `agent.restored` / `status_changed{idle}` SSE drive the node back
-/// to idle — no optimistic local flip. Mirrors the errored-Retry path: an
-/// optimistic-then-rollback flow could clobber a server-side success when the
-/// response is lost after the server already restored (the SSE still arrives,
-/// sets the node idle, then the error branch would roll it back to terminated —
-/// a non-self-correcting divergence). The node keeps its canvas position, so no
-/// re-placement is needed. `restoring` guards a double-click and is cleared via
-/// `try_write` (and only on error) since the control may unmount mid-request;
-/// on success the SSE-driven idle flip unmounts the restore control itself.
+/// Un-terminate in place; SSE drives the node to idle — no optimistic flip
+/// (a lost response after server success would wrongly roll back a real
+/// restore). `restoring` clears via `try_write` on error only; success unmounts it.
 pub(crate) fn restore_agent_in_place(
     agent_id: String,
     mut toasts: Signal<ToastState>,
@@ -458,21 +408,15 @@ pub(crate) fn restore_agent_in_place(
     });
 }
 
-/// A client-only draft (created by clicking **+**, not yet saved). Its id is a
-/// `local-N` placeholder, never a server UUID — deleting it is a pure
-/// client-side drop with no server call.
+/// Client-only draft: a `local-N` placeholder id, never a server UUID —
+/// deletion is a pure client-side drop, no server call.
 fn is_local_draft(agent_id: &str) -> bool {
     agent_id.starts_with("local-")
 }
 
-/// rAF-deferred focus + select-all of an `<input>` by id. Render runs before
-/// browser paint, so focusing must wait a frame for the element to mount.
-///
-/// Focus with `preventScroll` so the browser doesn't scroll-into-view: on a
-/// fresh-drop placement the name input lives in the drawer while it's still
-/// mid-slide (parked off the right edge), and a default `focus()` would scroll
-/// the overflow-hidden root to reveal it — shifting the whole screen left, then
-/// snapping back as the slide completes and the overflow clears.
+/// rAF-deferred focus+select of an `<input>` by id (render precedes paint;
+/// wait a frame). `preventScroll` avoids a scroll-shift + snap-back while
+/// the drawer is mid-slide.
 fn focus_and_select(input_id: String) {
     let cb = wasm_bindgen::closure::Closure::once(move || {
         if let Some(el) = web_sys::window()
@@ -499,8 +443,7 @@ mod tests {
 
     #[test]
     fn local_draft_id_routes_to_client_drop() {
-        // `local-N` ids are unsaved drafts → DELETE drops them client-side, no
-        // server call.
+        // local-N ids are unsaved drafts; DELETE drops them client-side only.
         assert!(is_local_draft("local-0"));
         assert!(is_local_draft("local-42"));
     }

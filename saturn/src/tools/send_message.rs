@@ -58,7 +58,6 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    // Extract args
     let to_agent = args.get("to_agent").and_then(|v| v.as_str());
     let Some(payload) = args.get("payload").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'payload'".into());
@@ -70,7 +69,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .unwrap_or(false);
     let callback_id = args.get("callback_id").and_then(|v| v.as_str());
 
-    // Attachments (optional): array of file paths under the uploads dir.
     let attachments: Vec<String> = match args.get("attachments") {
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
@@ -95,7 +93,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // Get sender's current workstream for auto-tagging
     let sender_workstream = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(agent)) => agent.workstream,
         Ok(None) => None,
@@ -109,12 +106,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "send_message: workstream resolution"
     );
 
-    // Auto-tag with sender's workstream if in one (can be overridden by explicit workstream)
+    // Explicit workstream overrides the sender's auto-tag.
     let workstream = explicit_workstream.map(String::from).or(sender_workstream);
 
-    // Determine message type, resolve recipient, and handle callbacks
     let (to_id, msg_type, cb_id) = if let Some(cb_id) = callback_id {
-        // Responding to a callback — recipient is derived from callback record
+        // Callback response — recipient derived from the callback record.
         let callback = match db::get_callback(ctx.pool, cb_id).await {
             Ok(Some(cb)) => cb,
             Ok(None) => return ToolResult::Error(format!("Callback {} not found", cb_id)),
@@ -128,10 +124,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             return ToolResult::Error(format!("Callback already {:?}", callback.status));
         }
 
-        // Branch on the callback's asker: user/system askers have no inbox,
-        // so the response is signal-only (CallbackFulfilled SSE + a kind-
-        // specific event for users). Only agent-askers receive an inbox
-        // message via the messages table.
+        // User/system askers have no inbox (SSE-only); agent-askers get inbox delivery.
         let asker_agent = match &callback.asker {
             MessageSender::User(asker_user_id) => {
                 if let Err(err) = fulfill_callback_with_payload(
@@ -158,10 +151,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 }));
             }
             MessageSender::System => {
-                // System-asker (ephemeral-schedule fork spawn callback): no
-                // inbox to deliver to. Fulfilling the callback is the signal —
-                // `auto_terminate_after_callback` reaps the fork. Persist the
-                // summary on the callback row for visualizer backfill.
+                // No inbox: the fulfill is the signal; auto-terminate reaps the fork.
                 if let Err(err) = fulfill_callback_with_payload(
                     ctx,
                     cb_id,
@@ -183,7 +173,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             MessageSender::Agent(id) => id.as_str(),
         };
 
-        // If to_agent was also provided, warn if it doesn't match (but use the callback's value)
+        // to_agent is ignored for callback responses; the asker wins.
         if let Some(explicit_to) = to_agent {
             if explicit_to != asker_agent {
                 debug!(
@@ -197,13 +187,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
         let to = asker_agent.to_string();
 
-        // Persist on the callback row so a future backfill endpoint
-        // (visualizer's "asked" tab v2) can recover the answer without
-        // joining through messages. Mirrors the user-asker + system-asker
-        // paths above. Auto-terminate is NOT run here: the sync_parked
-        // branch below handles it for parked skill callbacks, and the
-        // ordinary agent-asker path defers it until after the inbox
-        // CallbackResponse message is durable.
+        // Persists the answer; auto-terminate is deferred — sync_parked handles
+        // parked skill callbacks, others wait until the inbox response is durable.
         if let Err(err) = fulfill_callback_with_payload(
             ctx,
             cb_id,
@@ -217,13 +202,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             return err;
         }
 
-        // If a synchronous `use_skill` caller is parked on this exact callback,
-        // it reads `response_payload` directly — suppress the redundant inbox
-        // CallbackResponse so the result isn't also delivered as a message a
-        // turn later. Keyed on the specific callback id, so an unrelated
-        // ask_agent reply arriving while the caller is parked still delivers
-        // normally. The fork still reaps via the auto-terminate hook (same as
-        // the User/System no-inbox branches above).
+        // A sync use_skill caller reads response_payload directly, so suppress
+        // inbox delivery here (keyed per-callback; unrelated replies still deliver).
         if crate::skills::sync_wait::is_awaited(ctx.sync_parked, cb_id) {
             debug!(
                 callback_id = %cb_id,
@@ -254,16 +234,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
         (to, MessageType::CallbackResponse, Some(cb_id.to_string()))
     } else {
-        // Non-callback message — to_agent is required
+        // Non-callback message — to_agent is required.
         let Some(to_agent) = to_agent else {
             return ToolResult::Error(
                 "Missing 'to_agent'. Only callback responses can omit it.".into(),
             );
         };
 
-        // Resolve recipient by name. Names are globally unique across active
-        // persistent agents (partial index `idx_agents_title_active`), so the
-        // lookup is deterministic.
+        // Titles are unique among active persistent agents — lookup is deterministic.
         let resolved = match db::get_agent_by_title(ctx.pool, to_agent).await {
             Ok(Some(agent)) => agent,
             Ok(None) => {
@@ -326,7 +304,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "send_message: sending"
     );
 
-    // Create the message
     let sender = db::MessageSender::Agent(ctx.agent_id.to_string());
     let attachments_opt: Option<Vec<String>> = if attachments.is_empty() {
         None
@@ -360,10 +337,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 },
             );
 
-            // Auto-terminate ephemeral agents: if this was a response to the
-            // spawn callback of an agent flagged auto_terminate_after_callback,
-            // terminate now. The response message is already durable above, so
-            // the parent is guaranteed to see it.
+            // Terminate now — response is durable, so the parent will see it.
             if msg_type == MessageType::CallbackResponse {
                 if let Some(ref fulfilled_cb) = cb_id {
                     if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
@@ -398,14 +372,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
-/// Shared callback-fulfillment path: persist the response payload on the
-/// callback row, flip the callback to fulfilled, and emit `CallbackFulfilled`
-/// (followed by `follow_up_event` when given — order matters, SSE consumers
-/// see `CallbackFulfilled` first). When `auto_terminate_warn` is set, the
-/// ephemeral auto-terminate hook runs last; its failure is downgraded to a
-/// warn with that context string because the response is already durable
-/// and must not surface as a tool failure. Returns the error `ToolResult`
-/// on persistence failure so call sites can return it directly.
+/// Persists payload, flips to fulfilled, emits `CallbackFulfilled` before
+/// `follow_up_event` (SSE order-dependent); `auto_terminate_warn` failure just warns.
 async fn fulfill_callback_with_payload(
     ctx: &ToolContext<'_>,
     cb_id: &str,
@@ -414,10 +382,8 @@ async fn fulfill_callback_with_payload(
     follow_up_event: Option<SystemEvent>,
     auto_terminate_warn: Option<&'static str>,
 ) -> Result<(), ToolResult> {
-    // Atomically claim the callback first (compare-and-swap on `pending`). The
-    // status guard at the call sites rejects the sequential re-fulfill; this CAS
-    // is the race backstop, so a lost claim means another path already resolved
-    // this callback and owns delivery — bail without persisting or emitting.
+    // CAS-claim on `pending` backstops races — a lost claim means another path
+    // already owns delivery; bail without persisting or emitting.
     match db::fulfill_callback(ctx.pool, cb_id).await {
         Ok(true) => {}
         Ok(false) => {
@@ -431,10 +397,8 @@ async fn fulfill_callback_with_payload(
         }
     }
     if let Err(e) = db::set_callback_response_payload(ctx.pool, cb_id, payload).await {
-        // This write runs immediately after the CAS claim, before any event emit
-        // or inbox delivery. Revert the claim to pending so the lost response is
-        // retryable — a retry re-claims cleanly instead of hitting the CAS reject.
-        // Single-delivery still holds: nothing was delivered before this revert.
+        // Nothing delivered yet — revert claim to pending; a retry re-claims
+        // cleanly and single-delivery still holds.
         let _ = db::reopen_callback(ctx.pool, cb_id).await;
         return Err(ToolResult::Error(format!(
             "Failed to store response: {}",
@@ -473,12 +437,7 @@ async fn fulfill_callback_with_payload(
 mod tests {
     use super::*;
 
-    /// Locks the lead-with-cost framing on `send_message`'s description.
-    /// The 2026-05-20 routing pass moved the inbox-queue / one-per-turn /
-    /// permanent-history cost statement to the lead, plus an explicit
-    /// redirect-to-`ask_agent` for read-only queries. The Tester transcript
-    /// that prompted this pass showed `send_message` × 4 fired in parallel
-    /// against one target — the cost wasn't visible at decision time.
+    /// Locks the description's lead-with-cost framing + ask_agent redirect.
     #[test]
     fn description_leads_with_cost_and_redirects_to_ask_agent() {
         let desc = tool().description.unwrap_or_default();

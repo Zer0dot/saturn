@@ -8,17 +8,9 @@ use crate::github_app::GithubAuth;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
 use tracing::{debug, warn};
 
-/// Build the Level 1 SKILLS disclosure appended to the system prompt: a capped
-/// list of skill name + description so the agent knows what's invocable without
-/// a `browse_skills` round-trip. Returns `None` when there are no skills (no
-/// point showing an empty section). `cap` bounds how many are inlined; the rest
-/// are summarized as a count with a pointer to `browse_skills`.
-///
-/// Owner info is deliberately omitted here to keep the per-turn build to a
-/// single `list_skills` query (no N+1 owner lookups every turn) — owners are
-/// available on demand via `browse_skills`. The section also carries the
-/// authoring nudge (write a skill at the second repetition of a non-trivial
-/// task) so agents grow the shared library as they work.
+/// Builds the SKILLS section: capped list of skill name + description, plus
+/// an overflow count and an authoring nudge. Owner info is omitted to keep
+/// the per-turn build to a single `list_skills` query (no N+1 lookups).
 pub(super) fn build_skills_section(skills: &[Skill], cap: usize) -> Option<String> {
     if skills.is_empty() {
         return None;
@@ -54,12 +46,9 @@ pub(super) fn build_skills_section(skills: &[Skill], cap: usize) -> Option<Strin
     Some(s)
 }
 
-/// NORMS bullet list shared by both legacy and workspace prompts.
-///
-/// The single source of truth for the NORMS block; both prompts used to carry
-/// verbatim copies that drifted on every edit. `workdir_phrase` is the only
-/// legitimate variant — legacy mode references the shared "working directory",
-/// workspace-isolated mode references the "shared workspace".
+/// NORMS bullet list shared by both legacy and workspace prompts. Single
+/// source so the two can't drift; `workdir_phrase` is the only variant
+/// ("working directory" vs "shared workspace").
 fn build_norms_section(workdir_phrase: &str) -> String {
     format!(
         r#"NORMS:
@@ -96,13 +85,11 @@ Callbacks are async. When you send a message or spawn an agent with request_call
 If you owe a callback response but are still waiting on children you spawned to help with it: send the asker a plain status update (`send_message` to the asker WITHOUT `callback_id`). That keeps the callback open, signals liveness, and prevents ping reminders. Do not redo work you've delegated."#
 }
 
-/// Shared FILES block — single source. Workspace mode was already shorter than
-/// legacy (no marker example); use that as canonical.
+/// Shared FILES block — single source for both prompt modes.
 ///
-/// `uploads_dir` is the absolute, deployment-specific path Saturn actually
-/// serves uploads from — templated in so the prompt's "write here" instruction
-/// matches reality on every deployment, not just the standalone Docker image
-/// (where it happens to be `/app/uploads`).
+/// `uploads_dir` is the deployment-specific absolute path Saturn serves
+/// uploads from — templated in so "write here" matches reality on every
+/// deployment (not hard-coded to the Docker image's `/app/uploads`).
 fn files_block(uploads_dir: &str) -> String {
     format!(
         r#"FILES:
@@ -172,12 +159,10 @@ Tools available:
 
 /// Environment awareness with workspace isolation enabled.
 ///
-/// The workspace prompt always includes the prescriptive `GIT FLOW`, `REVIEW`,
-/// and `DO NOT` blocks. There's no "soft" variant — whenever isolation is on,
-/// the worktree-per-agent + PR + dedicated-reviewer flow is the required
-/// shape for any code work that ends up in a git repository. Doing this
-/// unconditionally avoids racy detection (e.g. repo cloned after an agent's
-/// prompt was built) and keeps agent behavior consistent across canvases.
+/// Always includes the prescriptive `GIT FLOW`/`REVIEW`/`DO NOT` blocks —
+/// no "soft" variant, since detecting whether a repo is present at prompt-
+/// build time is racy (it could be cloned after). Keeps agent behavior
+/// consistent across canvases.
 fn shared_environment_section_workspace(
     _agent_id: &str,
     workspace_dir: &std::path::Path,
@@ -255,9 +240,7 @@ For anything else: you have passwordless sudo. Install with `sudo apt-get update
         callbacks = callbacks_block(),
         files = files_block(uploads_dir),
         parallelization = parallelization_block(),
-        // NORMS bullets are extracted to `build_norms_section` so legacy and
-        // workspace prompts can't drift. Workspace mode passes "shared workspace"
-        // because agents in isolation each have their own private workspace.
+        // "shared workspace" — each isolated agent has its own private workspace.
         norms = build_norms_section("shared workspace"),
     )
 }
@@ -289,12 +272,9 @@ You were created by another agent to help with a task. You have the same capabil
 
 /// Build the system prompt that tells the LLM who it is.
 ///
-/// `uploads_dir` is the absolute path Saturn actually serves uploads from on
-/// this deployment — templated into the FILES block so the prompt's "write
-/// here" instruction matches reality on every deployment, not just the
-/// standalone Docker image (where it happens to be `/app/uploads`). Caller
-/// is responsible for canonicalization; the dispatcher does this once at
-/// executor construction.
+/// `uploads_dir` must be the absolute, deployment-specific uploads path
+/// (templated into FILES — see `files_block`); caller canonicalizes once
+/// at executor construction.
 pub(super) fn build_system_prompt(
     agent: &Agent,
     workspace_dir: Option<&std::path::Path>,
@@ -321,9 +301,8 @@ pub(super) fn build_system_prompt(
         uploads_dir,
     ));
 
-    // GITHUB section appears when workspace isolation is on (agents have
-    // private worktrees where they'd run gh/git commands). Tells them who
-    // they're authenticated as, or directs them to ask the user to connect.
+    // GITHUB section only appears in workspace mode (private worktrees run
+    // gh/git); tells the agent who it's authenticated as, or to connect.
     if workspace_dir.is_some() {
         prompt.push_str(&github_section(github));
     }
@@ -340,9 +319,8 @@ pub(super) fn build_system_prompt(
 fn github_section(github: Option<&GithubAuth>) -> String {
     match github {
         Some(c) => {
-            // Disclose the agent's effective scope: either the full installation
-            // or the restricted set (canvas pool ∪ this agent's extras), plus how
-            // to request more.
+            // Disclose effective scope: full installation, or the restricted
+            // set (canvas pool ∪ agent's extras) plus how to request more.
             let scope_line = match &c.effective_repos {
                 None => "- Access covers every repository the App is installed on.".to_string(),
                 Some(repos) if repos.is_empty() => {
@@ -391,7 +369,6 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
         MessageSender::System => "From: SYSTEM".to_string(),
     };
 
-    // Format timestamp in local time
     let timestamp = Local
         .timestamp_opt(message.created_at, 0)
         .single()
@@ -431,9 +408,8 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
         }
         MessageType::Standard | MessageType::System => {}
         MessageType::Priority => {
-            // Source-agnostic header — Priority is emitted by user POSTs and
-            // schedule fires alike. The `From: ...` line above already names
-            // the sender, so we don't duplicate the origin here.
+            // Source-agnostic: Priority comes from user POSTs and schedule
+            // fires alike; `From:` above already names the sender.
             text.push_str("*** PRIORITY MESSAGE ***\n");
         }
         MessageType::WorkstreamInvite => {
@@ -444,13 +420,11 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
 
     text.push_str(&format!("\n{}", message.payload));
 
-    // Resolve structured attachments
     let attachments = message.attachments.as_deref().unwrap_or(&[]);
     if attachments.is_empty() {
         return vec![ContentPart::Text(text)];
     }
 
-    // Check if payload has [attachment:N] markers
     let has_markers =
         (1..=attachments.len()).any(|i| text.contains(&format!("[attachment:{}]", i)));
 
@@ -464,12 +438,11 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
                 if let Some(end) = text[abs_start..].find(']') {
                     let marker = &text[abs_start..abs_start + end + 1];
                     let n: usize = marker[12..marker.len() - 1].parse().unwrap_or(0);
-                    // Push text before marker
                     let before = &text[pos..abs_start];
                     if !before.trim().is_empty() {
                         result_parts.push(ContentPart::Text(before.to_string()));
                     }
-                    // Push attachment (1-indexed)
+                    // Markers are 1-indexed.
                     if n >= 1 && n <= attachments.len() {
                         result_parts.extend(resolve_attachment(&attachments[n - 1]));
                     }
@@ -478,7 +451,7 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
                     pos += 1;
                 }
             } else {
-                // No more markers — push remaining text
+                // No more markers.
                 let remaining = &text[pos..];
                 if !remaining.trim().is_empty() {
                     result_parts.push(ContentPart::Text(remaining.to_string()));
@@ -499,9 +472,8 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
 
 /// Resolve an attachment path to LLM-ready content parts.
 ///
-/// Returns an empty `Vec` on read failure (logged at `warn` level) so callers
-/// can extend their accumulator unconditionally without breaking the rest of
-/// the message assembly.
+/// Empty `Vec` on read failure (logged at `warn`) so callers can extend
+/// their accumulator unconditionally without breaking message assembly.
 fn resolve_attachment(path_str: &str) -> Vec<ContentPart> {
     let path = std::path::Path::new(path_str);
     match crate::tools::read_file::read_as_content_parts(path) {
@@ -531,10 +503,9 @@ pub(super) fn build_assistant_message_with_tools_and_reasoning(
         .with_reasoning_content(reasoning_content)
 }
 
-/// Create a copy of a ChatMessage with Binary content parts replaced by text placeholders.
-/// Used to avoid storing base64-encoded files in the database or broadcasting them over SSE.
-/// `paths` provides file paths for each binary part (positionally matched); falls back to
-/// `binary.name` if paths is empty or exhausted.
+/// Replace Binary content parts with text placeholders (avoids storing
+/// base64 files in the DB or broadcasting them over SSE). `paths` gives
+/// each binary's file path positionally; falls back to `binary.name`.
 pub(super) fn strip_binary_parts(msg: &ChatMessage, paths: &[String]) -> ChatMessage {
     let mut path_idx = 0;
     let stripped_parts: Vec<ContentPart> = msg
@@ -564,16 +535,13 @@ pub(super) fn strip_binary_parts(msg: &ChatMessage, paths: &[String]) -> ChatMes
     }
 }
 
-/// Build the two `ChatMessage`s a binary-bearing user turn needs: the copy
-/// persisted to history (binaries → filename placeholders, never base64) and the
-/// copy sent to the model (binaries kept for adapters that accept them, else
-/// degraded to a path + extraction reference). Centralizing the split keeps the
-/// two live-binary call sites (uploaded attachments, tool-returned binaries) from
-/// drifting — a regression that degraded before stripping, or persisted the
-/// degraded copy, would corrupt history reload. `strip_labels` positionally
-/// labels the history placeholders; `source_paths` positionally gives each
-/// binary's real on-disk path for the outgoing reference (see
-/// `degrade_unsupported_binaries`).
+/// Build the two `ChatMessage`s a binary-bearing user turn needs: history
+/// (binaries → filename placeholders, never base64) and outgoing (kept for
+/// adapters that accept them, else degraded via `degrade_unsupported_binaries`).
+/// Centralizes both live-binary call sites so they can't drift — degrading
+/// before stripping, or persisting the degraded copy, would corrupt history
+/// reload. `strip_labels`/`source_paths` positionally match history labels
+/// and each binary's on-disk path.
 pub(super) fn split_binary_message(
     parts: Vec<ContentPart>,
     model: &str,
@@ -594,30 +562,18 @@ pub(super) fn split_binary_message(
     (history, outgoing)
 }
 
-/// Replace document-type binary parts with a bash-extraction reference for
-/// target models that can't ingest them, leaving the message intact for those
-/// that can.
+/// Replace document-type binary parts with a bash-extraction text reference
+/// for models that can't ingest them; images/audio and Anthropic/Gemini
+/// targets pass everything through untouched.
 ///
-/// genai's OpenAI-compatible adapters (OpenAI proper, Moonshot/Kimi, Groq, xAI,
-/// DeepSeek, Together, …) serialize a non-image, non-audio `Binary` as an OpenAI
-/// `{"type":"file"}` content block. Most of those providers reject that part type
-/// outright (`invalid part type: file`), which 400s the entire turn. Only the
-/// Anthropic and Gemini adapters inline arbitrary documents natively, so for any
-/// other target we swap document binaries for a text reference that names the
-/// file, gives its absolute on-disk path, and tells the agent to pull the text
-/// out with its shell (`pdftotext` for PDFs). The upload still lands, the turn
-/// completes, and the model can actually read the content. We deliberately do
-/// NOT point at `read_upload`: it hands the bytes back as a `Binary`, which would
-/// re-degrade to this same reference — an infinite loop on a model that can't see
-/// file parts. Images and audio always pass through: they serialize to valid
-/// `image_url` / `input_audio` blocks across adapters.
+/// genai's OpenAI-compatible adapters (OpenAI, Kimi, Groq, xAI, etc.) reject
+/// non-image/audio `Binary` parts with a 400 (only Anthropic/Gemini inline
+/// natively); degrade to text elsewhere, never via `read_upload` (loops).
 ///
-/// `source_paths` positionally gives the real on-disk path of each `Binary` part
-/// (in part order, image/audio binaries included). A caller that knows the path
-/// — e.g. the file a `read_file` tool was handed — passes it so the reference
-/// points at the actual file rather than a same-named one reconstructed under
-/// `uploads_dir`. Pass `&[]` to resolve every binary by name under `uploads_dir`
-/// (correct for uploads, whose stored names are unique).
+/// `source_paths` positionally gives each `Binary`'s on-disk path (image/
+/// audio included in the count). A caller-known path (e.g. a `read_file`
+/// target) wins over reconstructing under `uploads_dir` by name; pass
+/// `&[]` to always resolve by name (uploads' stored names are unique).
 pub(super) fn degrade_unsupported_binaries(
     parts: Vec<ContentPart>,
     model: &str,
@@ -653,22 +609,19 @@ pub(super) fn degrade_unsupported_binaries(
         .collect()
 }
 
-/// Build the text stand-in for a document binary the target can't ingest: name,
-/// content type, the file's absolute path (so a shell launched from the agent's
-/// workspace cwd can still reach it), and an extraction hint matched to the type.
-/// Prefers the caller-supplied `source_path` (the file's known location); falls
-/// back to resolving the name under `uploads_dir`, then to the bare name.
+/// Build the document-binary text stand-in: name, content type, absolute
+/// path (reachable from the agent's workspace cwd), and a type-matched
+/// extraction hint. Prefers `source_path`, then `uploads_dir`, then the
+/// bare name.
 fn unsupported_binary_reference(
     binary: &genai::chat::Binary,
     uploads_dir: &str,
     source_path: Option<&str>,
 ) -> String {
     let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
-    // Resolve to an absolute path so the hint's shell command works from any cwd.
-    // A known source path (e.g. a read_file target outside uploads) wins; else
-    // the upload sits in `uploads_dir` under its stored name. Both can miss disk
-    // (already-deleted file, binary minted from bytes) — fall back to the name so
-    // the reference is still meaningful.
+    // Absolute path so the hint's shell command works from any cwd. Known
+    // source path wins; else uploads_dir by stored name; both can miss disk
+    // (deleted file, binary minted from bytes) — fall back to bare name.
     let path = source_path
         .and_then(|p| std::fs::canonicalize(p).ok())
         .or_else(|| std::fs::canonicalize(std::path::Path::new(uploads_dir).join(&name)).ok())
@@ -688,10 +641,8 @@ fn unsupported_binary_reference(
     )
 }
 
-/// POSIX single-quote a string for safe inclusion in a shell-command hint. A `'`
-/// in the value is emitted as `'\''` (close quote, escaped quote, reopen) so a
-/// filename containing a quote can't break — or inject into — the command the
-/// agent is told to run.
+/// POSIX single-quote for a shell-command hint. A `'` becomes `'\''`
+/// (close, escaped quote, reopen) so a quoted filename can't break/inject.
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -752,9 +703,8 @@ mod tests {
         assert!(s.contains("No GitHub App is connected"));
     }
 
-    /// Docker-shape uploads dir for prompt-building tests. Short, fixed
-    /// length so the token-budget ceilings stay stable regardless of where
-    /// the test runs (a dev's home-directory path would push them around).
+    /// Docker-shape uploads dir for prompt tests — fixed length so token-
+    /// budget ceilings stay stable regardless of where the test runs.
     const TEST_UPLOADS_DIR: &str = "/data/uploads";
 
     fn stub_agent() -> Agent {
@@ -780,22 +730,17 @@ mod tests {
         }
     }
 
-    /// Ephemeral forks must produce a byte-identical system prompt to the
-    /// target they were forked from — that's the prompt-cache guarantee
-    /// (Anthropic prefix cache hits across the parent's recent turns AND
-    /// across sibling forks of the same parent). The cache breaks the moment
-    /// any fork-specific suffix lands in the prompt; the fork-specific
-    /// guidance lives as a `from_label='system'` row in the fork's
-    /// agent_history instead. This test locks the contract — if a future
-    /// edit appends a fork-only block (or makes any agent field used by
-    /// build_system_prompt diverge between fork and target), it fails.
+    /// Ephemeral forks must produce a byte-identical system prompt to their
+    /// target — the prompt-cache guarantee (Anthropic prefix cache hits
+    /// across recent turns and sibling forks). Fork-specific guidance lives
+    /// as a `from_label='system'` history row instead. Locks the contract:
+    /// fails if a future edit appends a fork-only block or diverges any
+    /// agent field `build_system_prompt` reads.
     #[test]
     fn build_system_prompt_is_byte_identical_for_fork_vs_target() {
         let target = stub_agent();
-        // Fork inherits all identity fields used by build_system_prompt:
-        // title, role, workstream, system_prompt(_addendum), parent_id status.
-        // ephemeral_parent_id and auto_terminate_after_callback differ but are
-        // NOT consumed by build_system_prompt.
+        // Fork inherits all identity fields build_system_prompt reads; the
+        // ephemeral-only fields that differ aren't consumed by it.
         let fork = Agent {
             id: "fork-distinct-id".into(),
             title: target.title.clone(),
@@ -817,14 +762,12 @@ mod tests {
             is_skill_scout: false,
         };
 
-        // Legacy mode (no workspace dir)
         assert_eq!(
             build_system_prompt(&target, None, None, None, TEST_UPLOADS_DIR),
             build_system_prompt(&fork, None, None, None, TEST_UPLOADS_DIR),
             "legacy-mode system prompt must be byte-identical for fork and target — prompt cache depends on this"
         );
 
-        // Workspace mode
         let ws = Path::new("/workspace/agents/x");
         let sd = Path::new("/workspace/shared");
         assert_eq!(
@@ -834,11 +777,9 @@ mod tests {
         );
     }
 
-    /// FILES block must template the configured uploads dir, not a hard-coded
-    /// literal. Locks the bug surfaced on the Fly tenant: prompt named
-    /// `/app/uploads`, deployment served from `/data/uploads`, every
-    /// agent-generated file ended up in the wrong place and was invisible to
-    /// the user.
+    /// FILES block must template the configured uploads dir, not hard-code
+    /// one — a mismatch between the prompt's claimed dir and the actual
+    /// serving dir makes every agent-generated file invisible to the user.
     #[test]
     fn prompt_files_block_names_configured_uploads_dir() {
         let a = stub_agent();
@@ -862,8 +803,7 @@ mod tests {
                 prompt.contains(custom),
                 "FILES block must name the configured uploads dir ({custom}); got:\n{prompt}"
             );
-            // Regression lock on the literal we removed. Any future edit that
-            // re-introduces a hard-coded path fails here.
+            // Regression lock: a re-introduced hard-coded path fails here.
             assert!(
                 !prompt.contains("/app/uploads"),
                 "FILES block must not hard-code `/app/uploads` when the configured \
@@ -902,10 +842,10 @@ mod tests {
         assert!(workspace.contains("Ship end-to-end"));
     }
 
-    /// Agents have no terminate tool, so NORMS must (a) say they can't terminate
-    /// agents and (b) give cap-hit recovery paths other than asking agents to
-    /// exit — otherwise an orchestrator at the cap loops asking peers to die
-    /// (the 2026-05-31 tutorial incident). Locks both halves in both modes.
+    /// Agents have no terminate tool, so NORMS must say they can't terminate
+    /// others AND give cap-hit recovery paths besides asking peers to exit
+    /// (else an orchestrator at the cap loops asking peers to die). Locks
+    /// both halves in both modes.
     #[test]
     fn prompt_states_no_self_terminate_and_cap_recovery() {
         let a = stub_agent();
@@ -925,14 +865,11 @@ mod tests {
         }
     }
 
-    /// The ask_agent-vs-send_message routing distinction is a load-bearing
-    /// piece of NORMS — without it, agents default to send_message for
-    /// queries, polluting target inboxes and bloating context. The phrasing
-    /// names both tools AND the discriminator ("question answered" /
-    /// "state must retain") so a future edit can't weaken either side. The
-    /// fan-out anti-pattern ("serialize one-per-turn", "ask_agent × N") was
-    /// added after a 2026-05-20 tester transcript where the model defaulted
-    /// to send_message × 4 for parallel queries.
+    /// ask_agent-vs-send_message routing is load-bearing NORMS content —
+    /// without it agents default to send_message for queries, polluting
+    /// inboxes and bloating context. Locks both tool names, the
+    /// discriminator phrasing, and the fan-out anti-pattern guidance
+    /// (serialize one-per-turn → use `ask_agent` × N).
     #[test]
     fn prompt_routes_queries_to_ask_agent_in_both_modes() {
         let a = stub_agent();
@@ -1040,17 +977,11 @@ mod tests {
         );
     }
 
-    /// The receiving agent's chat-text-is-not-a-reply rule. Trains against
-    /// the observed failure mode: agent B receives a `send_message` from A
-    /// (no callback), writes a reply in plain text, never calls
-    /// `send_message` back — A never sees the reply because chat output
-    /// lands in B's own history, not in A's inbox.
-    ///
-    /// Two reinforcing surfaces:
-    /// 1. NORMS audience-model bullet: "recorded in YOUR OWN history —
-    ///    visible to human users (via the canvas) but NOT to other agents."
-    /// 2. CALLBACKS extension: explicit instruction for the no-callback
-    ///    case ("if you do want to reply, you MUST call send_message").
+    /// Chat-text-is-not-a-reply: agent B receives a `send_message` from A
+    /// (no callback), replies in plain text, never calls `send_message`
+    /// back — A never sees it since chat lands in B's own history, not A's
+    /// inbox. Locks two reinforcing surfaces: the NORMS audience-model
+    /// bullet and the CALLBACKS no-callback-ID instruction.
     #[test]
     fn prompt_clarifies_chat_audience_and_no_callback_reply_path() {
         let a = stub_agent();
@@ -1120,16 +1051,13 @@ mod tests {
                 prompt.contains("create_watcher"),
                 "NORMS must direct agents at create_watcher for poll-based wake triggers"
             );
-            // Continuous-mode hint is the load-bearing claim — without
-            // this agents will pick interval_seconds > 0 for chat-style
-            // triggers and burn LLM tokens or hit latency walls.
+            // Load-bearing: without it agents pick interval_seconds > 0 for
+            // chat-style triggers, burning LLM tokens or hitting latency walls.
             assert!(
                 prompt.contains("interval_seconds=0"),
                 "NORMS must surface the continuous-mode (interval_seconds=0) hint"
             );
-            // The corrected credential guidance must be in the watcher
-            // bullet — without it agents will ask the user to paste
-            // tokens in chat (observed regression 2026-05-03).
+            // Without this, agents ask the user to paste tokens in chat.
             assert!(
                 prompt.contains("env_credentials_to_collect"),
                 "NORMS must point at env_credentials_to_collect, not workspace files"
@@ -1148,13 +1076,10 @@ mod tests {
 
     #[test]
     fn prompt_explains_watcher_fire_outbound_tool_path() {
-        // Regression guard for the 2026-05-03 observed bug: agent
-        // received a watcher fire and replied via assistant text,
-        // which went to the Saturn log rather than back to Telegram. The
-        // NORMS bullet must explicitly explain that:
-        //   1. the trigger message names the right outbound tool
-        //   2. assistant text replies land in Saturn, not the external service
-        //   3. watcher-triggered turns end with at most a one-word ack
+        // Regression guard: a watcher fire answered via assistant text
+        // lands in the Saturn log, not back to the external service. NORMS
+        // must cover: (1) trigger message names the outbound tool, (2)
+        // assistant text isn't delivery, (3) end with a one-word ack.
         let a = stub_agent();
         for prompt in [
             build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
@@ -1183,11 +1108,9 @@ mod tests {
 
     #[test]
     fn prompt_directs_at_catalog_first_for_third_party_services() {
-        // Catalog (`list_common_integrations` / `install_common_integration`)
-        // is the headline path for service integration; manual
-        // `create_mcp_integration` is fallback. Without this nudge agents
-        // skip the catalog and burn turns guessing npm package names —
-        // exactly the failure mode the catalog exists to prevent.
+        // Catalog (`list_common_integrations`/`install_common_integration`)
+        // is the headline path; manual `create_mcp_integration` is fallback
+        // only — without the nudge agents burn turns guessing npm names.
         let a = stub_agent();
         for prompt in [
             build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
@@ -1217,10 +1140,8 @@ mod tests {
 
     #[test]
     fn prompt_forbids_collecting_secrets_in_chat_in_both_modes() {
-        // Top-level credential-hygiene rule. Without this an agent in a
-        // long conversation can rationalize "I'll just ask for the token
-        // in chat and pass it to the tool" — exactly the leak surface
-        // the credentials primitive was built to prevent.
+        // Credential-hygiene rule — without it a long conversation can
+        // rationalize asking for a token in chat, the exact leak surface.
         let a = stub_agent();
         for prompt in [
             build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
@@ -1272,13 +1193,10 @@ mod tests {
         );
     }
 
-    /// Bundle A regression: Docker sudoers no longer grants blanket `sudo`,
-    /// so the old NORMS bullet about `sudo rm /app/data` was both
-    /// unreachable (sudo can't `rm` anymore) and misleading (would suggest
-    /// agents had broader root than they actually have). The endgame-gate
-    /// bullet must NOT mention `sudo rm`; the canvas-wide-destructive
-    /// shape that bullet was guarding (rm -rf against shared state)
-    /// stays expressed without the dead sudo language.
+    /// Docker sudoers no longer grant blanket `sudo`, so `sudo rm` is
+    /// unreachable and misleading in NORMS. The endgame-gate bullet must
+    /// drop that phrasing while still guarding the underlying shape
+    /// (rm -rf against shared state).
     #[test]
     fn workspace_prompt_endgame_gate_drops_dead_sudo_rm_bullet() {
         let a = stub_agent();
@@ -1291,10 +1209,8 @@ mod tests {
             "NORMS endgame gate must not mention `sudo rm` — the sudoers \
              scope-down (Crit #4) removes rm from the allowlist"
         );
-        // The canvas-wide-destructive class still needs guarding. Lock
-        // both the destructive verb AND the target framing (so a half-
-        // edit that swaps `rm -rf` → `rm -fr` still passes but a deletion
-        // of the whole bullet is caught).
+        // Lock both the destructive verb and the target framing so a
+        // partial edit (rm -rf → rm -fr) passes but bullet deletion fails.
         assert!(
             prompt.contains("rm -rf") || prompt.contains("rm -fr"),
             "NORMS endgame gate must still call out a recursive rm as a \
@@ -1309,17 +1225,10 @@ mod tests {
 
     #[test]
     fn workspace_prompt_teaches_bash_default_cwd_and_no_cd_prefix() {
-        // Regression guard for the agent-cwd-prefix UX issue: agents were
-        // prefixing every `bash` call with `cd /workspace/agents/<id> &&`
-        // because (1) the bash tool description claimed the default was
-        // "repository root" (it's not — it's the per-agent workspace) and
-        // (2) the workspace prompt didn't say bash defaults to the
-        // private workspace. Result: every turn ate tokens on a redundant
-        // `cd` prefix, and agents that forgot the prefix landed in `/`.
-        //
-        // Lock the affirmative claim in the WORKSPACE section so a future
-        // prompt edit can't silently revert; the negation phrase ("do NOT
-        // prefix") makes the directive unambiguous.
+        // Regression guard: agents prefixed every `bash` call with
+        // `cd /workspace/agents/<id> &&` because the tool description
+        // wrongly claimed "repository root" as the default. Locks the
+        // affirmative claim plus an explicit "do NOT prefix".
         let a = stub_agent();
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
@@ -1341,14 +1250,10 @@ mod tests {
 
     #[test]
     fn bash_tool_description_does_not_claim_repository_root_default() {
-        // Regression guard paired with the workspace-prompt test above.
-        // The original `bash` tool description said the working_dir
-        // default was "repository root" — wrong, and the source of the
-        // `cd <workspace> &&` prefix anti-pattern. Lock both directions:
-        // the wrong claim must not return, and the corrected guidance
-        // (each call spawns a fresh shell, no `cd` persistence) must
-        // remain so a future trim can't drop the explanation that makes
-        // the working_dir param the obvious choice.
+        // Paired with the test above: the `bash` tool description wrongly
+        // claimed "repository root" as the working_dir default, causing
+        // the `cd <workspace> &&` anti-pattern. Locks the wrong claim's
+        // absence and the fresh-shell/no-`cd`-persistence explanation.
         let defs = crate::tools::get_tool_definitions();
         let tool = defs
             .iter()
@@ -1377,9 +1282,8 @@ mod tests {
         );
     }
 
-    // Anti-regression ceilings on the static prompt prefix the LLM re-reads
-    // every turn. Raise deliberately, not as a side effect of a "while I'm
-    // here" edit.
+    // Anti-regression ceilings on the static prompt prefix re-read every
+    // turn — raise deliberately, not as a side effect of an unrelated edit.
 
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_440;
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_315;
@@ -1476,8 +1380,7 @@ mod tests {
         assert!(section.contains("## SKILLS"));
         assert!(section.contains("`release-notes` — Generate release notes."));
         assert!(section.contains("use_skill"));
-        // The authoring nudge points agents at create_skill at the second
-        // repetition of a non-trivial task.
+        // Authoring nudge: create_skill at the second repetition of a task.
         assert!(section.contains("create_skill"));
         assert!(section.contains("second"));
     }
@@ -1509,9 +1412,9 @@ mod tests {
 
     #[test]
     fn openai_adapter_degrades_pdf_to_bash_extraction_reference() {
-        // Moonshot/Kimi (genai OpenAI adapter) rejects the `{"type":"file"}` part
-        // a PDF Binary serializes to — so it must become a text reference that
-        // hands the agent the absolute path + a pdftotext hint, not a file part.
+        // Moonshot/Kimi (OpenAI adapter) rejects the `{"type":"file"}` part a
+        // PDF Binary serializes to — must degrade to a text reference with
+        // the absolute path + a pdftotext hint.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("report.pdf"), b"%PDF-1.4 fake").unwrap();
         let abs = std::fs::canonicalize(dir.path().join("report.pdf")).unwrap();
@@ -1562,11 +1465,9 @@ mod tests {
 
     #[test]
     fn source_paths_stay_aligned_when_an_image_precedes_a_document() {
-        // `bin_idx` must advance on EVERY binary (image included), so a passed-
-        // through image doesn't shift the document's source-path index. A
-        // regression that only advanced on degraded parts would attribute the
-        // image's path to the PDF. Both candidate files exist on disk so the
-        // wrong one would canonicalize and surface — making this a real trap.
+        // `bin_idx` must advance on EVERY binary (image included) so a
+        // passed-through image doesn't shift the doc's source-path index —
+        // a regression here would attribute the image's path to the PDF.
         let imgdir = tempfile::tempdir().unwrap();
         std::fs::write(imgdir.path().join("shot.png"), b"PNG").unwrap();
         let img_abs = std::fs::canonicalize(imgdir.path().join("shot.png")).unwrap();

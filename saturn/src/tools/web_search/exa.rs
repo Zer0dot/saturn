@@ -1,11 +1,5 @@
-//! Exa search provider.
-//!
-//! Exa is a neural/keyword search API. Auth is `x-api-key` (not bearer). Result
-//! snippets are OPT-IN via `contents.text: true`; without that flag, results
-//! carry only `title`/`url`. Exa exposes a separate `/answer` endpoint for
-//! AI-generated summaries; we don't hit it here — agents still get per-result
-//! text which is sufficient for research. Adding `/answer` is a future
-//! enhancement if agents start asking for summaries from Exa.
+//! Exa search provider. Auth is `x-api-key` (not bearer); result snippets are
+//! opt-in via `contents.text: true` (without it results carry only title/url).
 
 use super::types::{SearchRequest, SearchResponse, SearchResult};
 use crate::config::ExaConfig;
@@ -36,16 +30,15 @@ struct ExaResponse {
 
 #[derive(Deserialize)]
 struct ExaResult {
-    // Exa occasionally returns null titles for pages without a <title> tag.
+    // Null for pages without a <title> tag.
     title: Option<String>,
     url: String,
-    // Present only because we asked for it via `contents.text: true`.
+    // Present only when requested via `contents.text: true`.
     text: Option<String>,
     score: Option<f64>,
 }
 
-/// Execute a search against an Exa-compatible endpoint. `url` is the prod API
-/// URL in production; tests pass a mock server's URL.
+/// Search an Exa-compatible endpoint; tests pass a mock server's `url`.
 pub async fn search(
     api_key: &str,
     url: &str,

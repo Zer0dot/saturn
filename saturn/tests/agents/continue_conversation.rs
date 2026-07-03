@@ -1,11 +1,9 @@
 //! Tests for `POST /agents/{fork_id}/continue` — forking an ephemeral ask into
 //! a brand-new persistent agent that inherits the ask's full conversation.
 //!
-//! The new agent is independent: its own id, its own owned history rows (source
-//! history up to the ask snapshot + the question and answer, but NOT the
-//! ephemeral-guidance marker), `ephemeral_parent_id = NULL`, no auto-terminate.
-//! It works even on a terminated fork (forks auto-terminate after answering;
-//! the soft-deleted row keeps its snapshot + history).
+//! New agent is independent: own id/history rows (source history up to the ask
+//! snapshot + Q&A, minus the guidance marker), `ephemeral_parent_id = NULL`, no
+//! auto-terminate. Works even on a terminated fork (row keeps its snapshot).
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -28,9 +26,8 @@ fn config_with_cap(max: usize, enabled: bool) -> Config {
     cfg
 }
 
-/// The exact ephemeral-guidance text Saturn injects as the fork's first
-/// `system` history row. A continuation must NOT copy it — it tells the model
-/// "you will terminate after responding", false for the persistent agent.
+/// The fork's first `system` history row. A continuation must NOT copy it — it
+/// says "you will terminate after responding", which is false once promoted.
 const FORK_GUIDANCE: &str = "You are an ephemeral fork answering one question via callback. Answer directly from what you know. You will terminate after responding; any agents you spawn cascade-terminate with you. Only spawn or ask helpers if you genuinely can't answer alone.";
 
 fn continue_req(fork_id: &str, cookie: &str, body: serde_json::Value) -> Request<Body> {
@@ -60,9 +57,8 @@ async fn append(
         .unwrap();
 }
 
-/// Seed a persistent source agent with two settled history rows and an
-/// ephemeral fork of it whose own rows are [guidance marker, question, answer].
-/// Returns `(source_id, fork_id)`.
+/// Seed a persistent source agent with two history rows and an ephemeral fork
+/// with rows [guidance marker, question, answer]. Returns `(source_id, fork_id)`.
 async fn seed_source_and_fork(pool: &sqlx::SqlitePool) -> (String, String) {
     let source = crate::common::create_test_agent(pool, "Cartographer", Some("mapper")).await;
     append(
@@ -94,8 +90,7 @@ async fn seed_source_and_fork(pool: &sqlx::SqlitePool) -> (String, String) {
     .await
     .unwrap();
 
-    // Fork's own rows: the ephemeral-guidance marker, then the asked question,
-    // then the fork's answer — the shape a resolved ask leaves behind.
+    // Fork's own rows: guidance marker, asked question, fork's answer.
     append(pool, &fork.id, ChatRole::System, FORK_GUIDANCE, "system").await;
     append(
         pool,
@@ -117,8 +112,7 @@ async fn seed_source_and_fork(pool: &sqlx::SqlitePool) -> (String, String) {
     (source.id, fork.id)
 }
 
-/// Concatenate a continued agent's history into one searchable string of
-/// `"<from>|<json>"` lines, oldest first.
+/// Concatenate an agent's history into `"<from>|<json>"` lines, oldest first.
 async fn history_blob(pool: &sqlx::SqlitePool, agent_id: &str) -> String {
     let entries = db::get_history_entries(pool, agent_id, 1000, 0, HistoryOrder::Asc)
         .await
@@ -152,8 +146,7 @@ async fn continue_materializes_independent_persistent_agent() {
     let new_id = body["id"].as_str().unwrap().to_string();
     assert_ne!(new_id, fork_id, "continuation must be a brand-new agent");
     assert_eq!(body["status"], "idle");
-    // Independent persistent citizen: no ephemeral lineage, no auto-terminate,
-    // parent_id records the source for visual lineage.
+    // Independent citizen: no ephemeral lineage; parent_id keeps visual lineage.
     assert!(body["ephemeral_parent_id"].is_null());
     assert_eq!(body["auto_terminate_after_callback"], false);
     assert_eq!(body["parent_id"].as_str(), Some(source_id.as_str()));
@@ -171,12 +164,12 @@ async fn continue_materializes_independent_persistent_agent() {
         blob.contains("what color is the sky?"),
         "the asked question must carry over"
     );
-    // Provenance is kept (the original ephemeral marker stays in history)...
+    // Provenance kept: original ephemeral marker stays in history.
     assert!(
         blob.contains("ephemeral fork answering one question"),
         "fork provenance (the original guidance marker) should be preserved: {blob}"
     );
-    // ...but corrected by an appended continuation notice as the final row.
+    // Corrected by an appended continuation notice as the final row.
     assert!(
         blob.contains("promoted to a standalone, persistent agent"),
         "a continuation notice must announce the promotion: {blob}"
@@ -289,9 +282,8 @@ async fn continue_explicit_title_collision_is_409() {
 
 #[tokio::test]
 async fn continue_preserves_a_compacted_forks_conversation() {
-    // A fork that compacts mid-turn collapses ALL its own rows (marker +
-    // question + answer) into one `from_label='system'` summary. Materialization
-    // copies own rows verbatim, so the summary must carry over intact.
+    // A mid-turn compaction collapses the fork's own rows into one summary row;
+    // materialization copies own rows verbatim, so it must survive intact.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let (_source_id, fork_id) = seed_source_and_fork(&pool).await;
 
@@ -348,8 +340,7 @@ async fn continue_accepts_an_explicit_title() {
 
 #[tokio::test]
 async fn continue_respects_persistent_agent_cap() {
-    // The source persistent agent already occupies the only slot (max = 1), so
-    // minting a continuation must be rejected with 429.
+    // Source already occupies the only slot (max=1); continuation must 429.
     let (app, pool) = crate::common::test_app_with_config(config_with_cap(1, true)).await;
     let cookie = crate::common::make_test_cookie(&app, "test_user")
         .await
@@ -369,9 +360,8 @@ async fn continue_respects_persistent_agent_cap() {
 
 #[tokio::test]
 async fn continue_truncates_a_long_multibyte_title_on_a_char_boundary() {
-    // A 60-byte (20-char) multibyte source title + the auto-suffix would exceed
-    // the 64-byte cap. `continued_title` must truncate on a char boundary (no
-    // mid-codepoint panic) and persist a valid title.
+    // A 60-byte multibyte title + auto-suffix exceeds the 64-byte cap;
+    // `continued_title` must truncate on a char boundary (no mid-codepoint panic).
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let long_title: String = "あ".repeat(20); // 60 bytes
     let source = crate::common::create_test_agent(&pool, &long_title, None).await;
@@ -404,9 +394,8 @@ async fn continue_truncates_a_long_multibyte_title_on_a_char_boundary() {
         serde_json::from_slice(&bytes).unwrap()
     };
     let title = body["title"].as_str().unwrap();
-    // 17 codepoints survive truncation (51 bytes, the largest 3-byte-boundary
-    // ≤ the 52-byte budget) + " (continued)" (12 bytes) = 63. Exact assertion
-    // locks both the char-boundary back-off and full suffix preservation.
+    // 17 codepoints (51 bytes, largest 3-byte boundary ≤ 52-byte budget) +
+    // " (continued)" (12 bytes) = 63; locks char-boundary back-off + full suffix.
     assert_eq!(
         title.len(),
         63,
@@ -414,15 +403,13 @@ async fn continue_truncates_a_long_multibyte_title_on_a_char_boundary() {
         title.len()
     );
     assert!(title.ends_with(" (continued)"));
-    // Round-trips as valid UTF-8 (serde would have failed otherwise) — proves no
-    // mid-codepoint slice.
+    // Round-trips as valid UTF-8 (serde would fail otherwise): no mid-codepoint slice.
 }
 
 #[tokio::test]
 async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
-    // The user sets / changes the addendum AFTER asking, so the fork's snapshot
-    // is stale. Continuing must reflect the source's CURRENT config, not the
-    // fork's ask-time copy.
+    // Addendum changes AFTER asking; continuing must use the source's CURRENT
+    // config, not the fork's stale ask-time snapshot.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     // Source starts with no addendum; the fork inherits that (None).
     let source = crate::common::create_test_agent(&pool, "Mutable", None).await;
@@ -448,7 +435,6 @@ async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
         "precondition: fork snapshot has no addendum"
     );
 
-    // NOW the user adds an addendum + sets a model on the source.
     db::update_agent(
         &pool,
         &source.id,
@@ -486,9 +472,8 @@ async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
 
 #[tokio::test]
 async fn continue_after_real_ask_keeps_the_addendum() {
-    // End-to-end through the real `POST /ask` fork-creation path (not a
-    // hand-built fork): the source's per-agent addendum must reach the
-    // continued agent.
+    // End-to-end via the real `POST /ask` path (not a hand-built fork): the
+    // source's addendum must reach the continued agent.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = db::create_agent(
         &pool,
@@ -540,8 +525,6 @@ async fn continue_after_real_ask_keeps_the_addendum() {
 
 #[tokio::test]
 async fn continue_preserves_the_per_agent_system_prompt() {
-    // The continued agent must carry the source's per-agent system-prompt
-    // addendum (the fork inherits it byte-identically; materialize copies it).
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = db::create_agent(
         &pool,
@@ -606,9 +589,8 @@ async fn continue_preserves_the_per_agent_system_prompt() {
 
 #[tokio::test]
 async fn continue_works_on_a_failed_ask() {
-    // The button also renders on a FAILED ask (the fork answered nothing — its
-    // callback failed/terminated). Continuing must still work and carry the
-    // question over, even with no answer row.
+    // The button also renders on a FAILED ask (no answer row); continuing must
+    // still work and carry the question over.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = crate::common::create_test_agent(&pool, "Inquirer", None).await;
     append(
@@ -692,9 +674,8 @@ async fn continue_rejects_an_invalid_explicit_title() {
 
 #[tokio::test]
 async fn continue_keeps_schedule_provenance_and_appends_notice_last() {
-    // A schedule fork's distinct marker is kept as provenance (not just the ASK
-    // variant), and the continuation notice is appended as the FINAL row so the
-    // model reads the correction most recently.
+    // A schedule fork's distinct marker is kept as provenance, and the
+    // continuation notice is appended as the FINAL row (read most recently).
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let source = crate::common::create_test_agent(&pool, "Timekeeper", None).await;
     append(
@@ -798,8 +779,7 @@ async fn continue_emits_agent_spawned() {
     };
     let (id, parent_id, ephemeral_parent_id) = evt;
     assert_ne!(id, fork_id);
-    // Spawned as a normal canvas citizen (not an orbiting fork), with lineage
-    // back to the source agent.
+    // Spawned as a normal canvas citizen, with lineage back to the source.
     assert!(ephemeral_parent_id.is_none());
     assert_eq!(parent_id.as_deref(), Some(source_id.as_str()));
 }

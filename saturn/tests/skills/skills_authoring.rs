@@ -1,13 +1,8 @@
 //! Agent skill authoring — `create_skill` / `update_skill` / `delete_skill`,
-//! the ownership ACL (orphan-rule A), and multi-file staging into the
-//! execution fork's workspace.
-//!
-//! Per the established convention (see `skills_use.rs` / `tools_schedule_crud.rs`),
-//! tools whose `exec()` needs a full `ToolContext` are exercised through their
-//! load-bearing building blocks — the ownership helper, the storage + index
-//! round-trip, and `spawn_skill_fork` (the real shared path the tools call) —
-//! rather than by constructing the heavy context. Pure helpers (similarity,
-//! seed/note) are unit-tested in their modules.
+//! the ownership ACL, and multi-file staging into the execution fork's
+//! workspace. Tools needing a full `ToolContext` are exercised through their
+//! load-bearing building blocks instead: the ownership helper, storage/index
+//! round-trip, and `spawn_skill_fork` (the real shared path the tools call).
 
 use saturn::db::{self, AgentStatus, MessageSender, Skill};
 use saturn::skills::run::{spawn_skill_fork, SkillForkParams};
@@ -182,7 +177,6 @@ async fn skill_fork_stages_supporting_files_into_workspace() {
     let pool = test_pool().await;
     let host = crate::common::create_test_agent(&pool, "host", None).await;
 
-    // Author a skill with a supporting file on disk.
     let skills_tmp = TempDir::new().unwrap();
     let sroot = skills_tmp.path();
     skills::storage::ensure_root(sroot).unwrap();
@@ -252,9 +246,8 @@ async fn skill_fork_stages_supporting_files_into_workspace() {
 
 #[tokio::test]
 async fn skill_fork_with_files_but_workspace_off_degrades() {
-    // Workspace isolation disabled (workspace_root: None): a multi-file skill
-    // can't stage its files, so the fork still spawns but the seed tells it the
-    // files are unavailable — it degrades to body-only.
+    // Workspace off (workspace_root: None): a multi-file skill can't stage its
+    // files, so the fork spawns anyway but the seed says they're unavailable.
     let pool = test_pool().await;
     let host = crate::common::create_test_agent(&pool, "host", None).await;
 

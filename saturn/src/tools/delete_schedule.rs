@@ -1,9 +1,7 @@
 //! `delete_schedule` agent tool.
 //!
-//! Detaches the caller from a schedule. If no other agents remain attached,
-//! the integration row is also removed (matching the standard
-//! detach-vs-delete semantics). Auth: caller must be the creator OR
-//! currently attached.
+//! Detaches the caller; if no agents remain attached, deletes the
+//! integration row too. Auth: creator or currently-attached only.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, DetachOutcome};
@@ -57,8 +55,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(msg);
     }
 
-    // Compute the event's agent_id BEFORE the detach so we still have it
-    // when the row is gone.
+    // Compute the event's agent_id BEFORE detach — the row may be gone after.
     let event_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
 
     let outcome =
@@ -69,8 +66,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
 
-    // Caller wasn't attached but is the creator — go through the full delete
-    // path so creators can clean up schedules they targeted at someone else.
+    // Creator-but-not-attached: still runs full delete for owner cleanup.
     if outcome == DetachOutcome::NotAttached {
         if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
             match db::delete_integration(ctx.pool, integration_id).await {

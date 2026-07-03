@@ -15,24 +15,16 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
     let t = use_tick(10_000);
     let mut show_clear_modal = use_signal(|| false);
 
-    // Component-reuse / stale-hooks guard: Dioxus 0.7 reuses MessageList
-    // across agent switches when only props change (see CLAUDE.md "Component
-    // Reuse & Stale Hooks"). Without this reset, opening the modal for agent
-    // A then switching to agent B would leave the modal open against B — the
-    // user could fire Clear on the wrong inbox. Compare the prop to a tracker
-    // signal and force-close on change.
+    // Dioxus reuses this instance across agent switches; without resetting,
+    // agent A's open modal would carry over and Clear the wrong inbox.
     let mut current_agent = use_signal(String::new);
     if *current_agent.read() != agent_id {
         current_agent.set(agent_id.clone());
         show_clear_modal.set(false);
     }
 
-    // Local-best-effort cascade preview from the loaded inbox. Saturn-side
-    // truth lands in the response toast — these counts may be slightly off
-    // if a row processes between render and click. Acceptable: the modal
-    // re-renders on parent re-render (messages prop changes when SSE drains),
-    // so the displayed numbers track the latest snapshot, and the response
-    // toast carries the authoritative final counts either way.
+    // Best-effort preview; may go stale if a row processes before the click —
+    // the response toast always carries the authoritative final counts.
     let (unprocessed_count, callback_request_count) = {
         let mut unprocessed = 0u32;
         let mut callbacks = 0u32;
@@ -51,16 +43,13 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
     rsx! {
         div {
             class: "flex flex-col h-full",
-            // Header strip — hidden when nothing to clear. Shows the count so
-            // operators know the blast radius before opening the modal.
+            // Header strip hidden when nothing to clear; count shows blast radius upfront.
             if unprocessed_count > 0 {
                 div {
                     class: "shrink-0 flex items-center justify-between px-2 py-1.5 border-b border-gray-700 bg-gray-800/50",
                     span {
                         class: "text-[10px] text-gray-400 uppercase tracking-wide",
-                        // Show pending-vs-total so the "N pending" badge
-                        // doesn't appear to disagree with the visible row
-                        // count (processed messages stay rendered greyed-out).
+                        // Show pending/total: processed messages stay rendered, greyed out.
                         if total_count > unprocessed_count {
                             "{unprocessed_count} pending of {total_count}"
                         } else {
@@ -101,11 +90,9 @@ pub fn MessageList(messages: Vec<InboxMessage>, agent_id: String) -> Element {
     }
 }
 
-/// Confirm modal for "Clear all" on an agent's inbox. Stays open + spins
-/// during the API call. Cancel/Esc/backdrop dismissal gated against
-/// `clearing()` so the modal can't unmount mid-cascade. Toast carries the
-/// authoritative cascade counts from the response; rows drop out of the
-/// list via the existing `message.deleted` SSE drain.
+/// Confirm modal for "Clear all"; spins during the API call. Dismissal
+/// (Cancel/Esc/backdrop) is gated on `clearing()` so it can't unmount mid-cascade.
+/// Toast carries the authoritative counts; rows drop via SSE `message.deleted`.
 #[component]
 fn ClearInboxModal(
     agent_id: String,
@@ -132,9 +119,7 @@ fn ClearInboxModal(
                 p {
                     class: "text-sm text-gray-300 mb-3",
                     "This deletes "
-                    // Fold the plural `s` into the styled span so the whole
-                    // noun phrase inherits the same color — otherwise the "s"
-                    // renders grey while "N pending message" is white.
+                    // Plural "s" must be inside the styled span or it renders grey.
                     span {
                         class: "text-white font-medium",
                         "{unprocessed_count} pending message"
@@ -175,9 +160,8 @@ fn ClearInboxModal(
                             let id = agent_id.clone();
                             wasm_bindgen_futures::spawn_local(async move {
                                 let result = api::clear_inbox(&id).await;
-                                // `try_write` in case the modal unmounted via
-                                // a parent agent switch before the response
-                                // arrived (signal storage would be gone).
+                                // try_write: modal may have unmounted via an agent switch
+                                // before the response arrived.
                                 if let Ok(mut c) = clearing.try_write() {
                                     *c = false;
                                 }
@@ -230,23 +214,18 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     let mut expanded = use_signal(|| false);
     let _ = tick; // triggers re-render so relative_time recomputes
 
-    // Resolve sender label: look up the sender id in UsersState first
-    // (covers human users), fall back to the raw id (covers agents), then
-    // to the current user's name as a last resort.
+    // Sender label: UsersState (users) → raw id (agents) → current user (fallback).
     let current_user = use_context::<Signal<CurrentUserState>>();
     let users_state = use_context::<Signal<UsersState>>();
     let graph = use_context::<Signal<crate::models::GraphState>>();
     let from_label = match msg.sender_id() {
-        Some(id) => {
-            // Check users first (human senders), then agents (graph nodes)
-            users_state
-                .read()
-                .users
-                .get(id)
-                .map(|u| u.display_name.clone())
-                .or_else(|| graph.read().nodes.get(id).map(|n| n.title.clone()))
-                .unwrap_or_else(|| id[..8.min(id.len())].to_string())
-        }
+        Some(id) => users_state
+            .read()
+            .users
+            .get(id)
+            .map(|u| u.display_name.clone())
+            .or_else(|| graph.read().nodes.get(id).map(|n| n.title.clone()))
+            .unwrap_or_else(|| id[..8.min(id.len())].to_string()),
         None => current_user
             .read()
             .user
@@ -269,9 +248,8 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     let aid = agent_id.clone();
 
     let mut toasts = use_context::<Signal<ToastState>>();
-    // Per-row in-flight delete state. Disables the button + shows a spinner
-    // until the SSE event drains the row out (Ok path) or the API errors
-    // and we restore the clickable state (Err path).
+    // Per-row delete state: disabled+spinning until SSE drains the row,
+    // or restored to clickable if the API call errors.
     let mut deleting = use_signal(|| false);
     let is_callback_req = matches!(msg.msg_type, MessageType::CallbackRequest);
     let delete_title = if is_callback_req {
@@ -283,7 +261,6 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
     rsx! {
         div {
             class: "mb-2 p-2 bg-gray-800 rounded text-xs",
-            // Header row
             div {
                 class: "flex items-center justify-between mb-1",
                 div {
@@ -298,10 +275,8 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                 div {
                     class: "flex items-center gap-2",
                     span { class: "text-gray-500", "{time_str}" }
-                    // Delete button for unprocessed messages. Disabled +
-                    // spinning while the API call is in-flight so a frantic
-                    // double-click can't issue a second DELETE that 404s
-                    // after the first one already removed the row server-side.
+                    // Disabled+spinning in-flight so a double-click can't fire a second
+                    // DELETE that 404s once the row is already gone server-side.
                     if !msg.processed {
                         button {
                             class: "text-gray-400 hover:text-red-500 hover:bg-gray-700 rounded px-1.5 py-0.5 leading-none transition-colors text-sm disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-400",
@@ -317,19 +292,13 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                                 let agent = aid.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Err(e) = api::delete_message(&agent, &id).await {
-                                        // Restore clickable state so the user
-                                        // can retry. Success path: SSE
-                                        // `message.deleted` arrives → drain
-                                        // removes the whole row → this signal
-                                        // is dropped with the component.
+                                        // Reset for retry; success drops row via SSE.
                                         deleting.set(false);
                                         report_api_error(&mut toasts, "Delete message", e);
                                     }
                                 });
                             },
-                            // animate-spin needs a block-level child to rotate
-                            // around its center. Inline-block on a span keeps
-                            // the glyph compact.
+                            // animate-spin needs a block child to rotate on center.
                             if deleting() {
                                 span { class: "inline-block animate-spin", "⟳" }
                             } else {
@@ -339,7 +308,6 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                     }
                 }
             }
-            // Content
             p {
                 class: "text-gray-400 break-words",
                 onclick: move |_| {

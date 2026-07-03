@@ -1,13 +1,9 @@
 //! Behavioral coverage for `POST /agents/{id}/stop` and `/agents/stop-all`.
 //!
-//! Locks the contract:
-//! - Stop fails inbound obligations with `responder_stopped`, leaves outbound
-//!   asks and awaiting-user callbacks alone.
-//! - Stop signals the interrupt channel with `InterruptCause::OperatorStop`
-//!   only if the agent is currently bound (executing).
+//! - Stop fails inbound obligations (`responder_stopped`); outbound/user asks untouched.
+//! - Stop signals `InterruptCause::OperatorStop` only if the agent is executing.
 //! - Stop does NOT terminate the agent.
-//! - `stop-all` fans out across all non-terminated agents, emits one
-//!   `AgentsStoppedAll` event, skips already-terminated rows.
+//! - `stop-all` fans out across non-terminated agents, emits one `AgentsStoppedAll`.
 
 use saturn::config::WorkspaceConfig;
 use saturn::db::{self, AgentStatus, MessageSender, MessageType};
@@ -43,7 +39,7 @@ async fn stop_idle_agent_fails_obligations_no_interrupt() {
     assert!(!outcome.was_executing, "idle agent: was_executing=false");
     assert_eq!(outcome.obligations_failed, 1);
 
-    // Asker's inbox carries the cascade `callback_failed` with the stopped-flavor payload.
+    // Asker's inbox carries the cascade callback_failed with the stopped payload.
     let inbox = db::get_agent_inbox(&pool, &asker.id, true).await.unwrap();
     let cascade = inbox
         .iter()
@@ -147,12 +143,8 @@ async fn stop_returns_404_for_nonexistent_agent() {
 
 #[tokio::test]
 async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
-    // Ephemeral fork A is awaiting persistent B's response (A's
-    // spawn_callback points at the callback B owes). Operator stops B → B's
-    // pending obligation fails with `responder_stopped` → cascade fires
-    // `maybe_auto_terminate_after_callback` on A → A terminates because its
-    // spawn_callback matches the just-failed callback. Locks the fix for the
-    // gap audited 2026-05-21 (forks were lingering Idle until idle_timeout).
+    // Fork's spawn_callback = responder's callback; stopping the responder
+    // must fail it and cascade-terminate the fork (else it lingers idle).
     let pool = crate::common::test_pool().await;
     let parent = crate::common::create_test_agent(&pool, "parent", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -187,8 +179,7 @@ async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
     .await
     .unwrap();
 
-    // Pin the fork's spawn_callback to this ask so the auto-terminate hook
-    // recognizes this callback as the fork's reason-to-live.
+    // Pin spawn_callback: hook sees this callback as fork's reason-to-live.
     db::set_agent_spawn_callback_id(&pool, &fork.id, &cb.id)
         .await
         .unwrap();
@@ -200,11 +191,9 @@ async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
         .await
         .unwrap();
 
-    // Callback row marked failed.
     let row = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
     assert_eq!(row.status, db::CallbackStatus::Failed);
 
-    // CallbackFailed SSE carries responder_stopped.
     let mut reason_seen = false;
     let mut fork_terminated_seen = false;
     while let Ok(ev) = events_rx.try_recv() {
@@ -228,9 +217,7 @@ async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
         "fork must emit AgentTerminated via cascade auto-terminate"
     );
 
-    // Fork's inbox still got the cascade callback_failed message before
-    // termination (cascade inserts the message in step 1 of
-    // fail_pending_obligations, BEFORE the auto-terminate hook fires).
+    // Cascade delivers callback_failed before auto-terminate fires.
     let inbox = db::get_agent_inbox(&pool, &fork.id, true).await.unwrap();
     assert!(
         inbox
@@ -240,35 +227,20 @@ async fn stop_cascade_auto_terminates_ephemeral_fork_asker() {
         "fork should receive callback_failed cascade message"
     );
 
-    // Fork is now Terminated — was Idle before stop fired, auto-terminated
-    // by the cascade.
     let fork_row = db::get_agent(&pool, &fork.id).await.unwrap().unwrap();
     assert_eq!(fork_row.status, AgentStatus::Terminated);
 }
 
 #[tokio::test]
 async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
-    // Boundary lock against the cascade auto-terminate path: the hook only
-    // fires when a callback transitions to FAILED (via fail_pending_obligations),
-    // not when the callback is merely pending. Specifically: if agent A is
-    // stopped mid-ask_agent (interrupt-during-tool dropped the future before
-    // create_callback ran to completion), the pending callback CB exists
-    // but no fail_pending_obligations call ran for it — so the cascade must
-    // NOT fire and the fork awaiting CB stays alive.
-    //
-    // Modeled here without driving the executor: set up fork F awaiting
-    // persistent A's response via a pending callback CB; stop A. The
-    // callback is OUTGOING for A (A is asker), not inbound — so stop's
-    // fail_pending_obligations finds nothing to fail. The cascade must not
-    // fire spuriously.
+    // Auto-terminate only fires on FAILED callbacks, not merely pending;
+    // stopping an unrelated agent must not fail/cascade-terminate this one.
     let pool = crate::common::test_pool().await;
     let parent = crate::common::create_test_agent(&pool, "parent", None).await;
     let a = crate::common::create_test_agent(&pool, "a", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
 
-    // Fork F is awaiting `responder`'s answer (F is asker, responder is
-    // to_agent). Setting F's spawn_callback to CB pins the auto-terminate
-    // contract: if CB fails, F terminates.
+    // Fork awaits `responder`; spawn_callback=CB → F terminates if CB fails.
     let fork = db::create_ephemeral_agent(
         &pool,
         "fork",
@@ -304,14 +276,11 @@ async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
     let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(64);
     let imap = crate::common::empty_interrupt_map();
 
-    // Stop `a` (not responder). `a` has no obligations involving CB, so
-    // fail_pending_obligations turns up nothing and the cascade hook never
-    // fires for CB.
+    // Stop `a` (not responder): no obligations involve CB, so no cascade.
     lifecycle::stop_agent(&pool, &events_tx, &test_workspace(), &imap, &a.id)
         .await
         .unwrap();
 
-    // Callback still pending — not failed by an unrelated stop.
     let cb_row = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
     assert_eq!(
         cb_row.status,
@@ -319,7 +288,6 @@ async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
         "pending callback must NOT transition to failed when an unrelated agent is stopped"
     );
 
-    // Fork stays alive — cascade didn't spuriously fire.
     let fork_row = db::get_agent(&pool, &fork.id).await.unwrap().unwrap();
     assert_ne!(
         fork_row.status,
@@ -327,7 +295,6 @@ async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
         "fork must NOT auto-terminate when its responder is untouched (callback still pending)"
     );
 
-    // No CallbackFailed / AgentTerminated SSE for `cb` or `fork`.
     while let Ok(ev) = events_rx.try_recv() {
         match &ev {
             SystemEvent::CallbackFailed { id, .. } => {
@@ -346,9 +313,7 @@ async fn stop_does_not_cascade_terminate_fork_on_pending_callback() {
 
 #[tokio::test]
 async fn terminate_cascade_auto_terminates_ephemeral_fork_asker() {
-    // Same shape as the stop test above, but via `lifecycle::terminate`. The
-    // gap was symmetric across stop + terminate (both call
-    // fail_obligations_and_emit which now fires the auto-terminate hook).
+    // Same cascade as the stop-agent test, via `lifecycle::terminate`.
     let pool = crate::common::test_pool().await;
     let parent = crate::common::create_test_agent(&pool, "parent", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -413,11 +378,8 @@ async fn terminate_cascade_auto_terminates_ephemeral_fork_asker() {
 
 #[tokio::test]
 async fn terminate_cascade_isolates_cause_per_agent() {
-    // Cause must not leak across the cascade: an operator-driven terminate of
-    // the responder fires `OperatorStop` to the responder's interrupt channel,
-    // but the cascade-triggered auto-terminate of the asker fork must fire
-    // `AutoTerminated` (not the parent's OperatorStop) so the fork's history
-    // framing reflects its real reason for ending.
+    // Cause must not leak across the cascade: fork's interrupt cause is its
+    // own, not the responder's.
     let pool = crate::common::test_pool().await;
     let parent = crate::common::create_test_agent(&pool, "parent", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -452,8 +414,7 @@ async fn terminate_cascade_isolates_cause_per_agent() {
     db::set_agent_spawn_callback_id(&pool, &fork.id, &cb.id)
         .await
         .unwrap();
-    // Both must be Executing for the signal call to be observable (the
-    // interrupt map only carries entries for currently-bound executors).
+    // Both must be Executing: the interrupt map only carries bound executors.
     db::transition_agent_status(
         &pool,
         &responder.id,
@@ -484,10 +445,8 @@ async fn terminate_cascade_isolates_cause_per_agent() {
     .await
     .unwrap();
 
-    // Both the operator-targeted agent and the cascade-terminated fork get
-    // `Terminated` — `terminate()` always signals Terminated. The distinction
-    // between operator vs auto lives in the `reason` string on `AgentTerminated`,
-    // not the interrupt cause.
+    // Both get `Terminated`; operator-vs-auto lives in `AgentTerminated`'s
+    // `reason` string, not the interrupt cause.
     assert_eq!(
         *resp_rx.borrow_and_update(),
         Some(InterruptCause::Terminated),
@@ -500,14 +459,11 @@ async fn terminate_cascade_isolates_cause_per_agent() {
 
 #[tokio::test]
 async fn stop_user_asker_emits_user_callback_failed_sse() {
-    // User asks responder via ask_user (creates a callback with MessageSender::User).
-    // Stop responder → asker user gets UserCallbackFailed{reason: responder_stopped}.
+    // User-asker callback: stop must emit UserCallbackFailed (no user inbox).
     let pool = crate::common::test_pool().await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
 
-    // Seed a user row so the FK on target_user_id (if any) is consistent —
-    // create_callback with a user-asker doesn't actually FK to users, so a
-    // raw ID is fine.
+    // create_callback with a user-asker doesn't FK to users; a raw ID is fine.
     let user_id = "alice-user-id";
 
     let cb = db::create_callback(
@@ -603,8 +559,7 @@ async fn stop_all_fans_out_to_every_non_terminated_agent() {
     let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(64);
     let imap = crate::common::empty_interrupt_map();
 
-    // Mirror the handler's loop directly to keep this an integration test of
-    // the lifecycle primitive (no need to spin up the HTTP layer here).
+    // Mirror the handler's loop to test the lifecycle primitive without HTTP.
     let agents = db::list_agents(&pool, None, false).await.unwrap();
     let mut stopped = 0usize;
     for ag in &agents {
@@ -674,11 +629,8 @@ async fn stop_all_empty_canvas_returns_zero() {
 
 #[tokio::test]
 async fn operator_stop_signal_wins_over_subsequent_priority_message_signal() {
-    // Race: operator-stop and priority-message signal in close succession.
-    // A bare watch channel would let the later signal clobber the earlier
-    // value; `interrupt::signal` keeps OperatorStop sticky once it's been
-    // sent, because the lifecycle side has already committed obligation-fail
-    // events at that point and the executor's history framing must match.
+    // Race: a bare watch channel would let PriorityMessage clobber
+    // OperatorStop; `interrupt::signal` keeps OperatorStop sticky.
     let imap = crate::common::empty_interrupt_map();
     let agent_id = "race-target";
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
@@ -696,9 +648,7 @@ async fn operator_stop_signal_wins_over_subsequent_priority_message_signal() {
 
 #[tokio::test]
 async fn terminated_signal_wins_over_subsequent_priority_message_signal() {
-    // Same precedence rule as OperatorStop: Terminated is terminal, and a
-    // later PriorityMessage must not clobber it. Locks the `is_terminal()`
-    // helper — if someone removes the Terminated arm, this test catches it.
+    // Terminated is terminal too: locks the `is_terminal()` Terminated arm.
     let imap = crate::common::empty_interrupt_map();
     let agent_id = "race-target-auto";
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
@@ -716,9 +666,7 @@ async fn terminated_signal_wins_over_subsequent_priority_message_signal() {
 
 #[tokio::test]
 async fn priority_then_operator_stop_signal_lands_operator_stop() {
-    // The complementary direction: priority arrives first, operator stop
-    // races in just after. Stop wins (later signal of higher-priority cause
-    // replaces earlier priority message in the watch slot).
+    // Complementary direction: priority first, stop after — stop wins.
     let imap = crate::common::empty_interrupt_map();
     let agent_id = "race-target-b";
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
@@ -732,21 +680,16 @@ async fn priority_then_operator_stop_signal_lands_operator_stop() {
 
 #[tokio::test]
 async fn interrupt_cause_variants_have_correct_framing_and_wire_strings() {
-    // Only an operator stop carries framing — the model reads that notice next
-    // turn, and it shows as an INTERRUPTED badge.
+    // Only OperatorStop carries framing (next-turn notice + INTERRUPTED badge).
     let stop = InterruptCause::OperatorStop.history_framing();
     assert!(stop.is_some_and(|s| s.contains("stopped by operator")));
 
-    // A priority message is a silent merge: no framing row, no badge. The
-    // executor keeps any partial answer as a real assistant turn and the next
-    // turn folds the new message in.
+    // PriorityMessage is a silent merge: no framing/badge; still a real turn.
     assert_eq!(InterruptCause::PriorityMessage.history_framing(), None);
     assert!(InterruptCause::PriorityMessage.is_silent_merge());
     assert!(!InterruptCause::OperatorStop.is_silent_merge());
 
-    // Terminations are a clean cut: no framing, since the agent is dying and
-    // the model won't read this history again. The executor uses this `None`
-    // to skip the history-write + `AgentInterrupted` SSE emit.
+    // Terminated: `None` framing skips the history-write + `AgentInterrupted` SSE emit.
     assert_eq!(InterruptCause::Terminated.history_framing(), None);
     assert!(!InterruptCause::Terminated.is_silent_merge());
 
@@ -757,9 +700,7 @@ async fn interrupt_cause_variants_have_correct_framing_and_wire_strings() {
 
 #[tokio::test]
 async fn stop_does_not_fail_outgoing_asks_or_user_awaits() {
-    // Sanity: stop only fails INBOUND obligations (this agent is responder).
-    // Outgoing asks (this agent is asker, awaiting another responder) MUST
-    // stay pending so the responder can still fulfill them.
+    // Stop fails only inbound obligations — outgoing asks stay pending.
     let pool = crate::common::test_pool().await;
     let me = crate::common::create_test_agent(&pool, "me", None).await;
     let other = crate::common::create_test_agent(&pool, "other", None).await;
@@ -821,7 +762,6 @@ async fn http_stop_endpoint_round_trip() {
     assert_eq!(body["was_executing"], false);
     assert_eq!(body["obligations_failed"], 0);
 
-    // 404 on missing.
     let resp = app
         .clone()
         .oneshot(
@@ -836,7 +776,6 @@ async fn http_stop_endpoint_round_trip() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // 409 once the agent is terminated.
     db::transition_agent_status(&pool, &agent.id, AgentStatus::Idle, AgentStatus::Terminated)
         .await
         .unwrap();
@@ -866,9 +805,7 @@ async fn http_stop_all_round_trip() {
     let a = crate::common::create_test_agent(&pool, "a", None).await;
     let b = crate::common::create_test_agent(&pool, "b", None).await;
 
-    // Seed an inbound obligation so `obligations_failed_total` has something
-    // to count — otherwise that field is structurally present but never
-    // exercised by a behavioral test (audit gap).
+    // Seed an obligation so obligations_failed_total is actually exercised.
     let _cb = crate::common::create_test_callback(&pool, &a.id, Some(&b.id), 30).await;
 
     let resp = app
@@ -899,9 +836,7 @@ async fn http_stop_all_empty_canvas_returns_zero() {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    // End-to-end zero-response coverage through the HTTP layer (the
-    // primitive-level `stop_all_empty_canvas_returns_zero` only exercises the
-    // event-emit half).
+    // HTTP-layer zero coverage; the primitive test only covers event-emit.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let dead = crate::common::create_test_agent(&pool, "ghost", None).await;
     db::transition_agent_status(&pool, &dead.id, AgentStatus::Idle, AgentStatus::Terminated)

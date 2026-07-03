@@ -1,11 +1,8 @@
 //! Schedule integration detail modal — read-only.
 //!
-//! Saturn REST `PUT /agents/{id}/integrations/{int_id}` only accepts
-//! `config_patch` for `kind=http` today. Schedule edits go through the
-//! agent tools (`update_schedule` / `delete_schedule`). The modal
-//! shows the schedule's pre-filled fields with a hint to ask the agent
-//! for changes. Removal still works (DELETE handles both detach and
-//! hard-delete).
+//! PUT config_patch only supports `kind=http`; schedule edits go through
+//! the agent tools (`update_schedule` / `delete_schedule`) — the modal just
+//! shows fields with a hint to ask the agent. Removal still works via DELETE.
 
 use dioxus::prelude::*;
 
@@ -71,9 +68,8 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
     };
 
     let cron_str = cfg.cron.clone().unwrap_or_default();
-    // Envelope-side next_fire_at is the documented shape; config-side is the
-    // observed shape. Prefer envelope, fall back to config — either populates
-    // the local-timezone renderer.
+    // Envelope next_fire_at is the documented shape, config's is observed in
+    // practice; prefer envelope, fall back to config.
     let next_fire_at = integration.next_fire_at.or(cfg.next_fire_at);
     let last_fire_at = integration.last_fire_at.or(cfg.last_fire_at);
     let cron_human = if is_oneshot {

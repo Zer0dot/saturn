@@ -1,22 +1,16 @@
-//! Provider display table for the BYOK settings UI.
-//!
-//! Saturn's `GET /provider-keys` returns booleans only; the visualizer pairs
-//! those booleans with `PROVIDERS` (id → display label) to render the dropdown
-//! and per-row pills. Dispatchable model aliases now come from Saturn's
-//! `GET /models` registry (see `models::ModelsState`); the previous hardcoded
-//! per-provider alias table was retired once Saturn shipped the endpoint.
+//! Provider display table for the BYOK settings UI. `GET /provider-keys`
+//! returns booleans only; `PROVIDERS` maps id → display label. Model aliases
+//! come from `GET /models` (`models::ModelsState`).
 
 use crate::models::ProviderKeysSummary;
 
-/// One of the 8 Saturn `ProviderName` enum values that `POST /provider-keys`
-/// accepts.
+/// One of the 8 `ProviderName` values accepted by `POST /provider-keys`.
 pub struct ProviderDef {
     pub id: &'static str,
     pub label: &'static str,
 }
 
-/// 8 providers in display order. Moonshot featured first because
-/// onboarding routes through it (cheapest + the documented Baymax-flow target).
+/// 8 providers in display order; Moonshot first — onboarding routes through it.
 pub const PROVIDERS: &[ProviderDef] = &[
     ProviderDef {
         id: "moonshot",
@@ -74,15 +68,8 @@ fn provider_id_static_fallback(id: &str) -> &'static str {
     }
 }
 
-/// "Tier prefill" heuristic from the user's onboarding spec:
-/// - Moonshot key set → all three tiers default to `kimi`.
-/// - Anthropic key set → cheap=haiku, normal=sonnet, powerful=opus.
-/// - Both → Anthropic wins (more granularity).
-/// - Neither (other providers only, no aliases) → `None` for all three.
-///
-/// Returned tuple is `(cheap, normal, powerful)`. Each entry is the alias
-/// string to POST to `/settings/tier-models`, or `None` if no prefill makes
-/// sense for this summary.
+/// Tier-prefill for `/settings/tier-models`: Anthropic → haiku/sonnet/opus
+/// (wins over Moonshot); Moonshot → kimi×3; otherwise all `None`.
 pub fn prefill_tiers(
     summary: &ProviderKeysSummary,
 ) -> (
@@ -141,7 +128,7 @@ mod tests {
 
     #[test]
     fn prefill_other_providers_only_yields_no_aliases() {
-        // No built-in aliases for openai/groq/gemini/cohere/xai/deepseek in v0.
+        // No built-in aliases for the other six providers.
         let s = summary_with(|s| {
             s.openai = true;
             s.groq = true;
@@ -163,15 +150,13 @@ mod tests {
 
     #[test]
     fn providers_list_exactly_eight() {
-        // Drift-guard: contract says exactly 8 providers. If someone adds/
-        // removes one without updating the contract, this test catches it.
+        // Drift-guard: contract says exactly 8 providers.
         assert_eq!(PROVIDERS.len(), 8);
     }
 
     #[test]
     fn moonshot_is_featured_first() {
-        // Onboarding flow expects Moonshot to be the default dropdown entry
-        // (Kimi). Lock this against accidental reorders.
+        // Onboarding expects Moonshot as the default dropdown entry.
         assert_eq!(PROVIDERS[0].id, "moonshot");
     }
 
@@ -179,8 +164,6 @@ mod tests {
     fn label_for_known_and_unknown() {
         assert_eq!(label_for("moonshot"), "Moonshot (Kimi)");
         assert_eq!(label_for("anthropic"), "Anthropic");
-        // Unknown id falls through to the static fallback (covers wire-shape
-        // additions Saturn might ship before visualizer is updated).
         assert_eq!(label_for("nonexistent"), "Unknown");
     }
 }

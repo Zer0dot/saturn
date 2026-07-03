@@ -1,17 +1,9 @@
 //! Smooth camera tweening via `requestAnimationFrame`.
 //!
-//! `animate_camera_to(ui, target, duration_ms)` lerps `UiState.camera` from
-//! its current value to `target` over `duration_ms`, easing with
-//! `ease_in_out_cubic`. Cancellation is generation-based: each call mints a
-//! fresh `anim_id`, writes it to `UiState.camera_anim_id`, and bails on each
-//! tick if the field has been changed by anyone else (a later animation, a
-//! pan, a zoom). Direct camera writers MUST clear `camera_anim_id` to `None`
-//! so they don't fight an in-flight animation frame-by-frame.
-//!
-//! Caller: `components/files_panel.rs::on_jump` for the Jump-to-message pan.
-//! The cancel hooks in `canvas.rs`, `main.rs`, and `agent_launcher.rs` clear
-//! `camera_anim_id` on any direct camera write (user pan, fit-to-view, agent
-//! launcher) so user gestures pre-empt the in-flight tween cleanly.
+//! Cancellation is generation-based: each call mints a fresh `anim_id` into
+//! `UiState.camera_anim_id`; a tick bails if the id no longer matches. Direct
+//! camera writers MUST clear `camera_anim_id` to `None` or they'll fight an
+//! in-flight tween.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -47,9 +39,7 @@ fn lerp(from: &Camera, to: &Camera, t: f64) -> Camera {
 }
 
 fn now_ms() -> f64 {
-    // `Date::now()` is millisecond-resolution and not strictly monotonic, but
-    // for sub-second animations the difference vs. `performance.now()` is
-    // imperceptible and we avoid pulling in the `Performance` web-sys feature.
+    // Not strictly monotonic, but fine for sub-second tweens; avoids web-sys Performance.
     js_sys::Date::now()
 }
 
@@ -68,8 +58,7 @@ pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f
     if duration_ms <= 0.0 {
         let mut ui_w = ui.write();
         ui_w.camera = target;
-        // Programmatic camera move — keep the parallax tracker in lock-step
-        // so the backdrop ends up at the right offset for the new view.
+        // Keep the parallax tracker in lock-step with the camera write.
         ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
         ui_w.camera_anim_id = None;
         return;
@@ -83,16 +72,13 @@ pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f
         ui_w.camera.clone()
     };
 
-    // Self-referential closure: the closure captures `cb_inner` (a clone of
-    // `cb`), which holds the closure itself. The cycle keeps the Closure alive
-    // across rAF ticks; we break it on terminate by `take()`-ing the cell.
+    // cb_inner clones cb into the closure it holds; break the Rc cycle by
+    // take()-ing the cell on terminate.
     let cb: RafCallback = Rc::new(RefCell::new(None));
     let cb_inner = cb.clone();
 
     *cb.borrow_mut() = Some(Closure::new(move |_ts: f64| {
-        // Use `performance.now()` directly rather than the rAF arg so the time
-        // base matches `start` (the rAF arg is also DOMHighResTimeStamp on
-        // modern browsers, but reading the same source twice is robust).
+        // Ignore rAF's ts arg; reuse now_ms() so the time base matches `start`.
         let elapsed = now_ms() - start;
         let t = (elapsed / duration_ms).clamp(0.0, 1.0);
         let eased = ease_in_out_cubic(t);
@@ -105,8 +91,7 @@ pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f
             return;
         }
         ui_w.camera = lerp(&from, &target, eased);
-        // Sync parallax tracker per frame so the backdrop rides the lerp
-        // smoothly instead of snapping at end-of-animation.
+        // Sync parallax per frame so backdrop rides the lerp, not snaps at the end.
         ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
 
         if t >= 1.0 {
@@ -120,8 +105,6 @@ pub fn animate_camera_to(mut ui: Signal<UiState>, target: Camera, duration_ms: f
     }));
 
     schedule_next(&cb);
-    // Local `cb` Rc drops here. The only remaining strong ref is `cb_inner`
-    // captured by the closure, plus the JS-side ref the browser holds while
-    // the rAF is pending. Browser drops its ref after each callback fires;
-    // we drop our self-ref by `take()`-ing the cell on the terminating tick.
+    // Local cb Rc drops here; cb_inner + the pending rAF ref keep it alive
+    // until take()-ing the cell on the terminating tick.
 }

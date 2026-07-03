@@ -1,23 +1,15 @@
 use crate::db::models::*;
 use sqlx::SqlitePool;
 
-// =============================================================================
-// Skills (Phase 1 — storage + REST scaffolding)
-// =============================================================================
-
-/// Column list constant for SELECT statements. Mirrors the desloppify-2026-05-25
-/// pattern (`AGENT_COLUMNS_A`/`MESSAGE_COLUMNS`/`CALLBACK_COLUMNS`) — closes
-/// silent column-drift when the schema gains a new field but a SELECT * stale
-/// query keeps deserializing into a struct that's missing the new column.
+/// Explicit column list for SELECTs, closing silent drift when the schema
+/// gains a field but a stale `SELECT *` keeps deserializing without it.
 const SKILL_COLUMNS: &str =
     "name, description, when_to_use, argument_hint, allowed_tools_json, source_dir, \
      disable_model_invocation, user_invocable, model, effort, created_by_agent_id, \
      created_at, updated_at";
 
-/// INSERT-or-REPLACE a skill row. Filesystem write is the source-of-truth;
-/// this row is the index used for fast list/browse. Called by API handlers
-/// after the filesystem write succeeds, and by `skills::index::reindex_skills`
-/// at startup to reconcile drift from operator-edited files.
+/// Upsert a skill row. Filesystem is the source of truth; this is a fast
+/// list/browse index, kept in sync by API handlers and startup reindex.
 pub async fn upsert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO skills (name, description, when_to_use, argument_hint, \
@@ -64,18 +56,14 @@ pub async fn get_skill(pool: &SqlitePool, name: &str) -> Result<Option<Skill>, s
     Ok(row.map(Into::into))
 }
 
-/// List all skills ordered alphabetically by name. The system-prompt
-/// Level 1 injection caps to `config.skills.max_in_system_prompt` at the
-/// caller; this returns the full set so the caller can also implement
-/// "recent invocation count" ordering once that's wired up (phase 2).
+/// List all skills alphabetically; caller applies the system-prompt cap.
 pub async fn list_skills(pool: &SqlitePool) -> Result<Vec<Skill>, sqlx::Error> {
     let query = format!("SELECT {} FROM skills ORDER BY name ASC", SKILL_COLUMNS);
     let rows: Vec<SkillRow> = sqlx::query_as(&query).fetch_all(pool).await?;
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-/// Names-only list — used by `reindex_skills` to compute the
-/// "in DB but missing on disk" set without paying for the full deserialize.
+/// Names-only list, for `reindex_skills` to find rows missing on disk.
 pub async fn list_skill_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(String,)> = sqlx::query_as("SELECT name FROM skills ORDER BY name ASC")
         .fetch_all(pool)
@@ -83,10 +71,8 @@ pub async fn list_skill_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Er
     Ok(rows.into_iter().map(|(n,)| n).collect())
 }
 
-/// Hard-delete a row from the index. Caller is responsible for moving the
-/// filesystem directory to `_archived/` (or whatever cleanup is appropriate)
-/// *before* this — DB delete after disk move keeps the system in a consistent
-/// "if it's in the DB, it exists on disk" invariant.
+/// Hard-delete a skill row. Caller must move/delete the on-disk dir first,
+/// to preserve the "in DB implies exists on disk" invariant.
 pub async fn delete_skill(pool: &SqlitePool, name: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM skills WHERE name = ?")
         .bind(name)

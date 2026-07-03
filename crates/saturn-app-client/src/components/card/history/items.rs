@@ -1,7 +1,6 @@
-//! Data-prep tier for the chat history tab: classifies raw `HistoryEntry`
-//! rows and folds them into keyed [`DisplayItem`]s — merging tool call +
-//! response pairs, splitting parallel tool calls, and coalescing tool runs —
-//! ready for the rendering components in the parent module.
+//! Data-prep tier for chat history: classifies raw `HistoryEntry` rows and
+//! folds them into keyed [`DisplayItem`]s (merging/splitting tool calls,
+//! coalescing tool runs) for the parent module's renderers.
 
 use serde_json::Value;
 
@@ -14,20 +13,17 @@ enum MessageKind {
     User,
     Assistant,
     AgentToAgent(String), // agent title or UUID fallback
-    ToolUse,              // tool call (Assistant role) or tool result (Tool role)
+    ToolUse,              // tool call (Assistant) or tool result (Tool)
     System,
-    /// Synthetic entries Saturn injects for LLM-context plumbing (notably
-    /// `role=User + from=self` messages carrying binary tool results so the
-    /// multimodal LLM can see them). They are not real conversation — the
-    /// originating tool call already appears in history, and rendering these
-    /// as user bubbles misattributes agent-read images to the current user.
+    /// Synthetic entries Saturn injects for LLM-context plumbing (binary tool
+    /// results re-injected as `role=User + from=self`). Not real conversation
+    /// — rendering as a user bubble would misattribute agent-read images.
     SelfInternal,
 }
 
 fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
-    // System-originated messages (rename notices, callback pings, dispatcher
-    // reminders) arrive with role="User" and from="system" — the LLM expects
-    // them in the user role, but we should display them as system messages.
+    // role="User"+from="system" (rename/callback/dispatcher notices) render
+    // as system messages, not user bubbles, despite the LLM-facing role.
     if matches!(entry.from.as_deref(), Some("system")) {
         return MessageKind::System;
     }
@@ -47,11 +43,8 @@ fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
                 if from.starts_with("user:") || from == "user" {
                     return MessageKind::User;
                 }
-                // "self" → synthetic entry Saturn injected for LLM-context plumbing.
-                // For role=User these are binary-content re-injections (images
-                // returned by tools like read_file). Skip — the tool call row
-                // already shows the file, rendering as a user bubble misattributes
-                // it to the human.
+                // "self" → synthetic LLM-context entry (e.g. tool-returned
+                // images); skip, the tool-call row already renders it.
                 if from == "self" {
                     return MessageKind::SelfInternal;
                 }
@@ -69,15 +62,9 @@ fn has_tool_calls(content: &Value) -> bool {
     get_tool_call(content).is_some()
 }
 
-/// For an Assistant entry whose content is a mixed array of text parts and
-/// tool_call parts, return an Array value containing only the non-empty text
-/// parts. Returns None if there's no text content worth rendering.
-///
-/// This is used to split mixed Assistant+ToolCall entries into two display
-/// items: the text/reasoning portion becomes a chat bubble, then the tool call
-/// follows as a ToolUseRow. Without this, the "thinking out loud" text *and* the
-/// captured `ReasoningContent` an agent emits before calling a tool would be
-/// silently dropped (the bubble renders both — see `ChatBubbleAssistant`).
+/// Non-empty text/reasoning parts from a mixed Assistant content array, for
+/// splitting "thinking out loud" text into a bubble ahead of the tool call.
+/// `None` if there's no text content worth rendering.
 fn extract_text_parts(content: &Value) -> Option<Value> {
     let arr = content.as_array()?;
     let is_reasoning = |item: &Value| {
@@ -100,9 +87,8 @@ fn extract_text_parts(content: &Value) -> Option<Value> {
     }
 }
 
-/// Join any `ReasoningContent` parts (genai normalizes extended-thinking /
-/// `reasoning_content` from Anthropic, Kimi, DeepSeek, etc. into this variant)
-/// from an assistant entry's content array. `None` when there's no reasoning.
+/// Join `ReasoningContent` parts (genai's normalized extended-thinking) from
+/// an assistant entry's content array. `None` when there's no reasoning.
 pub(super) fn extract_reasoning(content: &Value) -> Option<String> {
     let arr = content.as_array()?;
     let mut out = String::new();
@@ -124,7 +110,6 @@ pub(super) fn extract_reasoning(content: &Value) -> Option<String> {
 /// Parse the `from` field which may be `"<agent_id>:<title>"` or just a UUID.
 /// Returns the agent title, falling back to graph lookup or truncated ID.
 fn parse_agent_from(from: &str, graph: &GraphState) -> String {
-    // Format: "<agent_id>:<title>" — extract the title after the colon
     if let Some((_id, title)) = from.split_once(':') {
         return title.to_string();
     }
@@ -136,9 +121,8 @@ fn parse_agent_from(from: &str, graph: &GraphState) -> String {
         .unwrap_or_else(|| truncate_text(from, 12).to_string())
 }
 
-/// Strip the Saturn envelope header from message content.
-/// Multi-line format: `[timestamp]\nFrom: LABEL (id)\nType: type\n\n<body>`
-/// The agent sees this metadata but the visualizer should display only the body.
+/// Strip the Saturn envelope header (`[timestamp]\nFrom:...\nType:...\n\n<body>`)
+/// so the visualizer displays only the body, not the LLM-facing metadata.
 pub(super) fn strip_envelope(text: &str) -> &str {
     if !text.starts_with('[') {
         return text;
@@ -156,10 +140,9 @@ pub(super) fn strip_envelope(text: &str) -> &str {
     text
 }
 
-/// Extract the Saturn-assigned `call_id` (e.g. `"bash:0"`) from a tool call or
-/// tool response entry's content. Used as the stable unique key for merged
-/// ToolUse display items — necessary because timestamp-only keys collide
-/// whenever an agent calls multiple tools in the same second.
+/// Extract the Saturn-assigned `call_id` (e.g. `"bash:0"`), used as the
+/// stable key for merged ToolUse items since timestamp-only keys collide
+/// when an agent calls multiple tools in the same second.
 fn extract_call_id(content: &Value) -> Option<String> {
     if let Some(id) = get_tool_call(content)
         .and_then(|v| v.get("call_id"))
@@ -178,9 +161,8 @@ const CALL_NAME_FIELDS: &[&str] = &["fn_name", "name", "function", "function_nam
 /// Name fields probed on tool-response parts, in priority order.
 const RESPONSE_NAME_FIELDS: &[&str] = &["fn_name", "name", "tool_name"];
 
-/// Resolve a tool name from a single part: try the field cascade in order,
-/// then fall back to the `call_id` prefix (`"bash:0"` → `"bash"`). `None`
-/// when neither a name field nor a `call_id` is present.
+/// Resolve a tool name via the field cascade, falling back to the call_id
+/// prefix (`"bash:0"` → `"bash"`). `None` if neither is present.
 fn tool_name_from_fields(part: &Value, fields: &[&str]) -> Option<String> {
     if let Some(n) = fields
         .iter()
@@ -241,10 +223,8 @@ fn resolve_user_sender(from: &Option<String>, sender_info: &SenderInfo) -> (Stri
     )
 }
 
-/// Display name + accent color for an optimistic ("just sent") bubble. The
-/// sender is always the current user, so this mirrors the attribution the
-/// finalized self-sent history entry resolves to (`resolve_user_sender`'s
-/// default path) — keeping the pre-/post-SSE render visually identical.
+/// Name + color for an optimistic "just sent" bubble — mirrors
+/// `resolve_user_sender`'s default path so pre-/post-SSE render matches.
 pub(super) fn optimistic_sender(sender_info: &SenderInfo) -> (String, String) {
     (
         sender_info.default_name.clone(),
@@ -252,7 +232,7 @@ pub(super) fn optimistic_sender(sender_info: &SenderInfo) -> (String, String) {
     )
 }
 
-/// A display-level item that may merge multiple history entries (e.g. ToolCall + ToolResponse).
+/// Display-level item, may merge multiple history entries (e.g. tool call + response).
 #[derive(Clone, PartialEq)]
 pub(super) enum DisplayItem {
     UserMsg {
@@ -268,22 +248,17 @@ pub(super) enum DisplayItem {
         call_entry: Option<HistoryEntry>,
         result_entry: Option<HistoryEntry>,
     },
-    /// Run of N≥2 consecutive `ToolUse` items with the same `tool_name`.
-    /// Collapsed into one row so iterative agent exploration (Bash×8 etc.)
-    /// doesn't push the conversation off-screen. See `coalesce_tool_runs`.
-    /// Each child keeps its own per-call key so per-child expand state
-    /// piggybacks on the same `expanded_set` the batch row uses for itself.
+    /// Run of N≥2 consecutive same-named `ToolUse` items, collapsed into one
+    /// row (see `coalesce_tool_runs`). Each child keeps its own key so
+    /// per-child expand state piggybacks on the batch's `expanded_set`.
     ToolUseBatch {
         key: String,
         tool_name: String,
         items: Vec<ToolBatchItem>,
     },
-    /// Saturn brief: consecutive *different-named* singleton tool calls
-    /// collapse into one muted `· N tool calls · show` summary row. Same-name
-    /// runs are already folded into `ToolUseBatch`; this catches the mixed
-    /// case so a chain of `bash → read → grep → write` doesn't push the
-    /// conversation off-screen either. Produced by
-    /// `coalesce_singleton_tool_runs` as a second pass.
+    /// Consecutive *different-named* singleton tool calls collapsed into one
+    /// muted "· N tool calls · show" row (second pass; same-name runs became
+    /// `ToolUseBatch`). Produced by `coalesce_singleton_tool_runs`.
     ToolUseGroup {
         key: String,
         items: Vec<DisplayItem>, // each is a ToolUse singleton
@@ -341,12 +316,9 @@ impl DisplayItem {
     }
 }
 
-/// Pre-process history entries into display items, merging consecutive
-/// ToolCall (Assistant) + ToolResponse (Tool) entries into a single ToolUse
-/// item. Returns each item paired with a unique key suitable for Dioxus's
-/// keyed-diff (two items at the same second-precision timestamp would
-/// otherwise collide and trip the `keyed siblings must each have a unique
-/// key` assertion).
+/// Pre-process history entries into keyed display items, merging ToolCall +
+/// ToolResponse pairs into one ToolUse. Keys must be unique for Dioxus's
+/// keyed diff — same-second timestamps would otherwise collide.
 pub(super) fn build_display_items(
     entries: &[HistoryEntry],
     graph: &GraphState,
@@ -354,14 +326,11 @@ pub(super) fn build_display_items(
 ) -> Vec<(String, DisplayItem)> {
     let raw = build_display_items_raw(entries, graph, sender_info);
     let coalesced = coalesce_tool_runs(raw);
-    // Saturn brief: also fold any remaining run of N≥2 *singleton* tool
-    // calls (different names) into one muted `· N tool calls · show`
-    // summary. Same-name runs were already folded into ToolUseBatch above.
+    // Also fold remaining runs of N≥2 different-named singleton tool calls
+    // into a muted summary row (same-name runs already became ToolUseBatch).
     let coalesced = coalesce_singleton_tool_runs(coalesced);
-    // Dedupe keys by suffixing collisions with an incrementing counter. We
-    // intentionally keep the first occurrence un-suffixed so that the common
-    // case (no collision) produces the same key as before, preserving any
-    // expand/collapse state the user had toggled.
+    // Suffix key collisions with a counter; keep first occurrence unsuffixed
+    // so the no-collision case preserves any expand/collapse state.
     let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     coalesced
         .into_iter()
@@ -394,20 +363,16 @@ fn build_display_items_raw(
                 let ts_i64 = entry.created_at as i64;
                 let is_call = entry.role == "Assistant";
                 if is_call {
-                    // Mixed-content check: if the Assistant entry also contains
-                    // leading text parts (the "thinking out loud" that LLMs emit
-                    // before calling a tool), emit those first as a chat bubble.
-                    // Without this, that text is silently dropped.
+                    // Leading text before a tool call ("thinking out loud") is emitted
+                    // first as a chat bubble, or it would be silently dropped.
                     if let Some(text_content) = extract_text_parts(&entry.content) {
                         let mut text_entry = entry.clone();
                         text_entry.content = text_content;
                         items.push(DisplayItem::AssistantMsg(text_entry));
                     }
 
-                    // Parallel tool calls: one Assistant entry can carry N
-                    // `ToolCall` parts; the matching Tool entry carries N
-                    // `ToolResponse` parts. Emit one display row per call,
-                    // pairing by `call_id`.
+                    // Parallel tool calls: one Assistant entry may carry N ToolCall parts,
+                    // paired with the Tool entry's N ToolResponse parts by call_id.
                     let calls = iter_tool_calls(&entry.content);
                     let next = entries.get(i + 1);
                     let has_result = next.is_some_and(|n| n.role == "Tool");
@@ -426,9 +391,8 @@ fn build_display_items_raw(
                         .collect();
 
                     if calls.is_empty() {
-                        // Defensive: classify said ToolUse but iter found no
-                        // tool_call parts. Fall back to old behavior so the
-                        // entry isn't dropped.
+                        // Defensive fallback: classified as ToolUse but no
+                        // tool_call parts found; don't drop the entry.
                         let tool_name = extract_tool_name(&entry.content);
                         let call_id = extract_call_id(&entry.content)
                             .unwrap_or_else(|| format!("ts{ts_i64}-{i}"));
@@ -449,8 +413,7 @@ fn build_display_items_raw(
                             let unique_key = format!("tool-{call_id}-{ts_i64}");
                             let tool_name = tool_name_from_part(call_part);
 
-                            // Match by call_id; fall back to positional pairing
-                            // if call_id isn't present on the response.
+                            // Match by call_id, falling back to positional pairing.
                             let matched = response_by_id
                                 .get(&call_id)
                                 .copied()
@@ -479,9 +442,8 @@ fn build_display_items_raw(
                         continue;
                     }
                 } else {
-                    // Standalone Tool entry without preceding Assistant call
-                    // (orphaned — shouldn't happen often). Could itself carry
-                    // multiple `tool_response` parts; emit one row per.
+                    // Orphaned standalone Tool entry (no preceding Assistant
+                    // call); may carry multiple tool_response parts.
                     let responses = iter_tool_responses(&entry.content);
                     if responses.is_empty() {
                         let tool_name = extract_tool_name(&entry.content);
@@ -541,19 +503,16 @@ fn build_display_items_raw(
             MessageKind::AgentToAgent(name) => {
                 items.push(DisplayItem::AgentMsg(entry.clone(), name))
             }
-            MessageKind::SelfInternal => {} // dropped — see MessageKind::SelfInternal docs
+            MessageKind::SelfInternal => {} // dropped — synthetic, not real conversation
         }
         i += 1;
     }
     items
 }
 
-/// Collapse runs of N≥2 consecutive `ToolUse` items with the same `tool_name`
-/// into a single `ToolUseBatch`. In-flight items (no `result_entry` yet) join
-/// the batch immediately — there's no per-tool live indicator to preserve
-/// (the bottom-of-chat "Processing…" pulse handles that), and excluding the
-/// tail caused a one-frame flash where a newly-arriving call renders as a
-/// singleton before snapping into the batch on result arrival.
+/// Collapse N≥2 consecutive same-named `ToolUse` items into one
+/// `ToolUseBatch`. In-flight items (no result yet) join immediately to
+/// avoid a one-frame flash before snapping into the batch.
 fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
     let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
     let mut i = 0;
@@ -603,10 +562,8 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
             }
         }
 
-        // Key off the first item's stable per-call key (call_id + ts, set
-        // once when Saturn emits the entry). Including last_ts here would shift
-        // the batch's identity every time a new tool joins, collapsing any
-        // expand state the user had set on the row.
+        // Key off the first item's stable call_id+ts key; including the last
+        // timestamp would shift identity as new tools join, losing expand state.
         let batch_key = batch_items
             .first()
             .map(|x| format!("batch-{run_name}-{}", x.key))
@@ -623,16 +580,9 @@ fn coalesce_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
     out
 }
 
-/// Second-pass coalesce: any remaining run of N≥2 *singleton* `ToolUse`
-/// items (different names — same-name runs already became `ToolUseBatch`)
-/// gets wrapped in a `ToolUseGroup`. Saturn brief: a chain of mixed tools
-/// should fold into one `· N tool calls · show` summary so the conversation
-/// stays readable.
-///
-/// `ToolUseBatch` items are *not* swept into groups — each batch already
-/// represents a structurally interesting cluster (e.g. "Bash×8"), and
-/// wrapping it in another collapse layer would force two clicks to see
-/// any individual call.
+/// Second pass: wraps remaining runs of N≥2 differently-named singleton
+/// `ToolUse` items into a `ToolUseGroup` summary. `ToolUseBatch` items are
+/// excluded to avoid forcing two clicks to see an individual call.
 fn coalesce_singleton_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
     let mut out: Vec<DisplayItem> = Vec::with_capacity(items.len());
     let mut i = 0;
@@ -657,8 +607,7 @@ fn coalesce_singleton_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
         }
 
         let group_items: Vec<DisplayItem> = items[i..=run_end].to_vec();
-        // Key off the first child's key so the group's expand state survives
-        // a new sibling joining the tail (same reasoning as ToolUseBatch).
+        // Key off the first child so expand state survives new siblings joining.
         let group_key = format!("group-{}", group_items[0].key());
 
         out.push(DisplayItem::ToolUseGroup {
@@ -671,8 +620,6 @@ fn coalesce_singleton_tool_runs(items: Vec<DisplayItem>) -> Vec<DisplayItem> {
     out
 }
 
-// ── Content-part lookups ────────────────────────────────────────────────
-
 pub(super) fn get_text(value: &Value) -> Option<&str> {
     match value {
         Value::String(s) => Some(s.as_str()),
@@ -681,9 +628,8 @@ pub(super) fn get_text(value: &Value) -> Option<&str> {
     }
 }
 
-/// Dual-case content-part lookup: genai serializes part keys as PascalCase
-/// (`ToolCall`) while older snapshots use snake_case (`tool_call`); both must
-/// resolve. Returns every matching part, in order, for Object or Array content.
+/// Dual-case part lookup: genai serializes PascalCase (`ToolCall`) while
+/// older snapshots use snake_case; returns every matching part, in order.
 fn iter_parts<'a>(value: &'a Value, pascal: &str, snake: &str) -> Vec<&'a Value> {
     match value {
         Value::Object(map) => map
@@ -702,9 +648,7 @@ fn iter_parts<'a>(value: &'a Value, pascal: &str, snake: &str) -> Vec<&'a Value>
     }
 }
 
-/// First `ToolCall` part only — one Assistant entry can carry multiple when
-/// the LLM does parallel tool calls; use `iter_tool_calls` where every part
-/// matters.
+/// First `ToolCall` part only; use `iter_tool_calls` when parallel calls matter.
 pub(super) fn get_tool_call(value: &Value) -> Option<&Value> {
     iter_parts(value, "ToolCall", "tool_call")
         .into_iter()
@@ -718,9 +662,8 @@ pub(super) fn get_tool_response(value: &Value) -> Option<&Value> {
         .next()
 }
 
-/// All `ToolCall` parts, in order. One Assistant entry can carry multiple
-/// when the LLM does parallel tool calls (Claude Sonnet/Opus 4+ routinely);
-/// `build_display_items_raw` uses this to emit one row per call.
+/// All `ToolCall` parts, in order — one Assistant entry may carry several on
+/// parallel tool calls; `build_display_items_raw` emits one row per call.
 fn iter_tool_calls(value: &Value) -> Vec<&Value> {
     iter_parts(value, "ToolCall", "tool_call")
 }
@@ -729,10 +672,8 @@ fn iter_tool_responses(value: &Value) -> Vec<&Value> {
     iter_parts(value, "ToolResponse", "tool_response")
 }
 
-/// Build a synthetic single-part content array wrapping one `ToolCall` or
-/// `ToolResponse` part, so existing renderers (which already handle Array
-/// content via `get_tool_call` / `get_tool_response`) Just Work after a
-/// parallel-call entry has been split into per-call display items.
+/// Wrap one ToolCall/ToolResponse part as a synthetic single-part content
+/// array so existing Array-content renderers work on split parallel calls.
 fn wrap_single_part(key: &str, part: &Value) -> Value {
     let mut m = serde_json::Map::new();
     m.insert(key.to_string(), part.clone());
@@ -743,12 +684,9 @@ fn wrap_single_part(key: &str, part: &Value) -> Value {
 mod tests {
     use super::*;
 
-    /// Locks the seamless-swap invariant: an optimistic "just sent" bubble must
-    /// derive the same (name, color) as the same user's finalized self-sent
-    /// history entry, so replacing one with the other on SSE arrival doesn't
-    /// restyle. Covers the multi-user `user:<id>:<name>` format and the legacy
-    /// `user` / missing-`from` fallbacks. (The bubble's class-string parity with
-    /// `ChatBubbleHuman` is enforced by the rendering code, not this test.)
+    /// Locks the seamless-swap invariant: optimistic "just sent" bubble and
+    /// finalized self-sent entry must resolve to the same (name, color), so
+    /// SSE replacement doesn't restyle. Covers multi-user and legacy formats.
     #[test]
     fn optimistic_sender_matches_finalized_self_sent_attribution() {
         let info = SenderInfo {

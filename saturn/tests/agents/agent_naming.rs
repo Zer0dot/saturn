@@ -1,19 +1,12 @@
 //! Tests for name-based agent addressing + global name uniqueness.
 //!
-//! Locks the contract:
-//! - `agents.title` is globally unique across active non-fork agents
-//!   (partial index `idx_agents_title_active`).
-//! - Agent titles must not collide with `users.display_name` (app-level
-//!   cross-namespace check in `db::check_agent_name_available` /
-//!   `db::check_user_name_available`).
-//! - Terminated agents free up their names.
-//! - Ephemeral forks share their parent's title without colliding with the
-//!   partial index (excluded by `ephemeral_parent_id IS NULL`).
-//! - `validate_agent_title` rejects empty, oversize, and control-char titles.
+//! - `agents.title` is globally unique among active non-fork agents.
+//! - Titles can't collide with `users.display_name`.
+//! - Terminated agents free their name; forks share the parent's title
+//!   without colliding (excluded via `ephemeral_parent_id IS NULL`).
+//! - `validate_agent_title` rejects empty, oversize, control-char titles.
 
 use saturn::db::{self, AgentStatus};
-
-// ---- Pure title validation ----
 
 #[test]
 fn validate_agent_title_rejects_empty_and_whitespace_only() {
@@ -65,8 +58,6 @@ fn validate_agent_title_accepts_at_max_length() {
     assert!(db::validate_agent_title(&max).is_ok());
 }
 
-// ---- Uniqueness via the partial index ----
-
 #[tokio::test]
 async fn duplicate_active_agent_title_rejected_at_db_layer() {
     let pool = crate::common::test_pool().await;
@@ -87,11 +78,9 @@ async fn duplicate_active_agent_title_rejected_at_db_layer() {
 async fn terminated_agent_frees_up_its_name() {
     let pool = crate::common::test_pool().await;
     let first = crate::common::create_test_agent(&pool, "Helper", None).await;
-    // Terminate the first one — its title becomes available.
     db::transition_agent_status(&pool, &first.id, AgentStatus::Idle, AgentStatus::Terminated)
         .await
         .unwrap();
-    // New agent with the same name now works.
     let second = db::create_agent(&pool, "Helper", None, None, None, None, None, None, false)
         .await
         .expect("name should be reusable after terminate");
@@ -100,10 +89,8 @@ async fn terminated_agent_frees_up_its_name() {
 
 #[tokio::test]
 async fn ephemeral_fork_with_parent_title_does_not_collide() {
-    // Forks inherit the parent's title byte-identically (prompt-cache
-    // invariant). The partial index excludes them via the
-    // `ephemeral_parent_id IS NULL` clause, so they can coexist with their
-    // parent in the active set.
+    // Forks inherit the parent's title byte-identically (prompt-cache invariant)
+    // but are excluded from the unique index via `ephemeral_parent_id IS NULL`.
     let pool = crate::common::test_pool().await;
     let parent = crate::common::create_test_agent(&pool, "Researcher", None).await;
     let fork = db::create_ephemeral_agent(
@@ -126,8 +113,6 @@ async fn ephemeral_fork_with_parent_title_does_not_collide() {
         Some(parent.id.as_str())
     );
 }
-
-// ---- check_agent_name_available (cross-namespace) ----
 
 #[tokio::test]
 async fn check_agent_name_blocked_by_existing_active_agent() {
@@ -167,19 +152,13 @@ async fn check_agent_name_unblocked_when_namesake_agent_terminated() {
 
 #[tokio::test]
 async fn check_agent_name_unblocked_when_namesake_is_a_fork() {
-    // Forks share the parent's title but DON'T block a new agent from using
-    // a totally different title that happens to match the fork's. Conversely,
-    // a fork's title (= parent's title) is still blocked by the parent's
-    // presence — but that's the parent's reservation, not the fork's.
+    // A fork's title collision is the parent's reservation, not the fork's own.
     let pool = crate::common::test_pool().await;
     let _parent = crate::common::create_test_agent(&pool, "Researcher", None).await;
-    // Sanity check: querying for an unrelated name is free.
     db::check_agent_name_available(&pool, "TotallyDifferentName")
         .await
         .expect("unused name should be free");
 }
-
-// ---- check_user_name_available (cross-namespace, reverse direction) ----
 
 #[tokio::test]
 async fn check_user_name_blocked_by_existing_active_agent() {
@@ -206,8 +185,6 @@ async fn check_user_name_unblocked_when_agent_namesake_terminated() {
         .await
         .expect("terminated agent name should free up the user namespace too");
 }
-
-// ---- get_agent_by_title is deterministic ----
 
 #[tokio::test]
 async fn get_agent_by_title_returns_option_single_match() {

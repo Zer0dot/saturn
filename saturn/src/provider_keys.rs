@@ -1,35 +1,17 @@
-//! BYOK provider API keys — in-memory store loaded at startup from the
-//! `credentials` table (sentinel `system` user owns the rows) and updated
-//! through `POST/DELETE /api/v1/provider-keys`. Read on every LLM dispatch
-//! by `build_service_target_resolver` to substitute `AuthData::from_single`
-//! for the captured value.
+//! BYOK provider API keys: in-memory store loaded from `credentials`
+//! (sentinel `system` user), updated via POST/DELETE /api/v1/provider-keys,
+//! read on every LLM dispatch by `build_service_target_resolver`.
 //!
-//! Why a typed enum (instead of a free-form `HashMap<String, String>`):
-//! the resolver matches on `AdapterKind` and the API rejects unknown
-//! provider names at the boundary — rustc's exhaustive match catches any
-//! variant added here that misses a corresponding case downstream.
+//! Typed enum (not `HashMap<String,String>`) so rustc's exhaustive match
+//! catches any new variant missing a downstream case.
 
 use genai::adapter::AdapterKind;
 use serde::Deserialize;
 use std::collections::HashMap;
 
-/// The set of LLM providers the BYOK UI manages.
-///
-/// Most variants map 1:1 to a genai `AdapterKind` and are routed by
-/// `from_adapter_kind` at dispatch time. `Moonshot` is the exception — it
-/// runs through `AdapterKind::OpenAI` with a Moonshot endpoint (the `kimi`
-/// model alias), so the disambiguation between "real OpenAI" and
-/// "Moonshot-via-OpenAI" happens at the model-alias layer via
-/// `ModelConfig.byok_provider`, not via `from_adapter_kind`. Returning
-/// `Some(Moonshot)` from `from_adapter_kind` would route every real OpenAI
-/// dispatch through the Moonshot BYOK slot.
-///
-/// Adding a variant requires:
-/// 1. New `Option<String>` field on `ProviderKeys` (and the matching
-///    `get`/`set`/`remove` match arms — rustc enforces).
-/// 2. New row in `all()` so the API summary surface lists it.
-/// 3. Decide: native genai adapter → arm in `from_adapter_kind`; or alias-
-///    routed (like Moonshot) → built-in alias with `byok_provider` set instead.
+/// LLM providers the BYOK UI manages, mostly 1:1 with a genai `AdapterKind`.
+/// `Moonshot` never maps there (would steal real-OpenAI dispatches) — it
+/// routes via `byok_provider`; new variants must also join `all()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderName {
@@ -44,10 +26,8 @@ pub enum ProviderName {
 }
 
 impl ProviderName {
-    /// Stable, lowercase canonical name. Used as the `credentials.name`
-    /// column value for sentinel-owned rows and as the wire-shape on the
-    /// API surface (`POST /api/v1/provider-keys` `provider` field,
-    /// `GET /api/v1/provider-keys` summary keys).
+    /// Lowercase canonical name: the `credentials.name` value and the
+    /// provider-keys API wire field.
     pub fn as_str(&self) -> &'static str {
         match self {
             ProviderName::Anthropic => "anthropic",
@@ -61,8 +41,7 @@ impl ProviderName {
         }
     }
 
-    /// Parse from the wire-shape lowercase name. `None` for any unknown
-    /// string — handlers return 400; loader skips with a warn.
+    /// Parse the wire-shape name; `None` on unknown (handlers 400, loader warns).
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "anthropic" => Some(ProviderName::Anthropic),
@@ -77,21 +56,13 @@ impl ProviderName {
         }
     }
 
-    /// Map a genai `AdapterKind` to the matching `ProviderName`, if one
-    /// exists. `None` for adapters we don't BYOK-support yet (Ollama —
-    /// no key required; Together/Fireworks/etc. — possible follow-on).
-    ///
-    /// Moonshot deliberately does NOT have an arm here. It runs through
-    /// `AdapterKind::OpenAI` with a Moonshot endpoint; if it appeared here
-    /// every real-OpenAI dispatch (gpt-4o, etc.) would steal the Moonshot key
-    /// instead of the user's actual OpenAI key. Moonshot routing is done at the
-    /// model-alias layer via `ModelConfig.byok_provider`, picked up by
-    /// `resolve_byok_auth` before this adapter mapping fires.
+    /// Maps a genai `AdapterKind` to its `ProviderName`; `None` for unsupported
+    /// adapters (e.g. Ollama). No arm for Moonshot — it routes via
+    /// `ModelConfig.byok_provider` first.
     pub fn from_adapter_kind(kind: AdapterKind) -> Option<Self> {
         match kind {
             AdapterKind::Anthropic => Some(ProviderName::Anthropic),
-            // Both OpenAI Chat Completions and OpenAI Responses share the
-            // same API key, so the same captured value covers both.
+            // Chat Completions and Responses share the same API key.
             AdapterKind::OpenAI | AdapterKind::OpenAIResp => Some(ProviderName::OpenAI),
             AdapterKind::Groq => Some(ProviderName::Groq),
             AdapterKind::Gemini => Some(ProviderName::Gemini),
@@ -102,8 +73,7 @@ impl ProviderName {
         }
     }
 
-    /// Iterate every variant. Used by `status_summary` so adding a
-    /// variant automatically extends the API response shape.
+    /// Iterate every variant; extends `status_summary`'s shape automatically.
     pub fn all() -> &'static [ProviderName] {
         &[
             ProviderName::Anthropic,
@@ -118,9 +88,8 @@ impl ProviderName {
     }
 }
 
-/// In-memory store of captured BYOK provider key values. Always wrapped in
-/// `Arc<RwLock<…>>` at the application layer — read on every LLM dispatch,
-/// written rarely on operator POST/DELETE.
+/// In-memory captured BYOK key values; wrapped in `Arc<RwLock<…>>` at the
+/// app layer, read every dispatch, written rarely on operator POST/DELETE.
 #[derive(Default, Clone)]
 pub struct ProviderKeys {
     anthropic: Option<String>,
@@ -153,8 +122,7 @@ impl ProviderKeys {
         }
     }
 
-    /// Convenience: look up by adapter kind in one call. Returns `None`
-    /// when the adapter isn't BYOK-mapped (e.g. Ollama).
+    /// Look up by adapter kind; `None` if unmapped (e.g. Ollama).
     pub fn get_by_adapter(&self, kind: AdapterKind) -> Option<&str> {
         ProviderName::from_adapter_kind(kind).and_then(|p| self.get(p))
     }
@@ -185,9 +153,7 @@ impl ProviderKeys {
         }
     }
 
-    /// Wire-shape summary: `{provider_name: is_set, ...}`. Never includes
-    /// the captured values — this is what `GET /api/v1/provider-keys`
-    /// returns.
+    /// `{provider: is_set}` for GET /api/v1/provider-keys; never the raw value.
     pub fn status_summary(&self) -> HashMap<&'static str, bool> {
         ProviderName::all()
             .iter()
@@ -196,8 +162,7 @@ impl ProviderKeys {
     }
 }
 
-/// Manual `Debug` impl — prints `set` / `unset` per field, never the
-/// captured bytes. Mirrors `CredentialKey`'s `[REDACTED]` convention.
+/// Manual `Debug` — prints set/unset per field only, never the value.
 impl std::fmt::Debug for ProviderKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut dbg = f.debug_struct("ProviderKeys");
@@ -243,13 +208,12 @@ mod tests {
             ProviderName::from_adapter_kind(AdapterKind::OpenAI),
             Some(ProviderName::OpenAI)
         );
-        // OpenAI Responses API uses the same key as OpenAI Chat Completions.
+        // Responses API shares the same key as Chat Completions.
         assert_eq!(
             ProviderName::from_adapter_kind(AdapterKind::OpenAIResp),
             Some(ProviderName::OpenAI)
         );
-        // Unmapped adapter → None; resolver falls through to genai default
-        // (which after env-scrub is also empty, but tests don't run the scrub).
+        // Unmapped adapter → None; resolver falls through to the genai default.
         assert_eq!(ProviderName::from_adapter_kind(AdapterKind::Ollama), None);
     }
 
@@ -269,7 +233,6 @@ mod tests {
             "openai value leaked into Debug output: {}",
             dbg
         );
-        // Sanity: the Debug impl reports the set/unset state.
         assert!(dbg.contains("anthropic"));
         assert!(dbg.contains("set"));
         assert!(dbg.contains("unset"));

@@ -3,7 +3,6 @@ use serde::Deserialize;
 use super::HistoryEntry;
 
 /// Typed sender identity from Saturn `message.sent` SSE events.
-/// See `docs/api/models.md` → MessageSender.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageSender {
     pub kind: String,
@@ -11,9 +10,8 @@ pub struct MessageSender {
     pub id: Option<String>,
 }
 
-/// One question within a batched `ask_user`. A single ask may carry N of these
-/// on the `sub_questions` field; the user answers the whole batch at once and
-/// the agent receives one combined response. Mirrors the runtime `SubQuestion`.
+/// One question within a batched `ask_user`; the batch is answered as one
+/// combined response.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SubQuestion {
     pub question: String,
@@ -21,10 +19,7 @@ pub struct SubQuestion {
     pub options: Vec<String>,
 }
 
-/// Wire events from Saturn. Many variants carry hint fields the visualizer
-/// doesn't act on yet (`fork_id`, `callback_id` on user-asker events, etc.);
-/// `#[allow(dead_code)]` suppresses the rustc-dead-code chatter without
-/// dropping the fields from the parsed wire shape.
+/// Wire events from Saturn; some fields unused today but kept for wire shape.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
@@ -63,7 +58,7 @@ pub enum SseEvent {
         msg_type: String,
         payload: String,
         created_at: i64,
-        // Deserialized from SSE but unused — workstream tracked on the agent node instead.
+        // Unused: workstream is tracked on the agent node instead.
         #[allow(dead_code)]
         workstream: Option<String>,
         #[serde(default)]
@@ -73,10 +68,8 @@ pub enum SseEvent {
     #[serde(rename = "message_processed")]
     MessageProcessed { id: String, agent_id: String },
 
-    /// Inbox row removed before processing — user click on the trash button,
-    /// bulk `inbox/clear`, or future cascade reasons (`schedule_deleted` etc.).
-    /// Treat `reason` as an open enum; visualizer currently only uses it for
-    /// debug logging.
+    /// Inbox row removed before processing (trash/clear/cascade); `reason`
+    /// is open, debug-only.
     #[serde(rename = "message_deleted")]
     MessageDeleted {
         id: String,
@@ -117,19 +110,15 @@ pub enum SseEvent {
     #[serde(rename = "agent_status_changed")]
     AgentStatusChanged { id: String, status: String },
 
-    /// Fires alongside `agent.status_changed { status: "errored" }` when the
-    /// dispatcher catches a genai error (rate limit / 5xx / auth / schema-
-    /// reject). Carries the raw error text for an inline banner. Agent stays
-    /// halted until `POST /agents/{id}/retry`.
+    /// Fires with `agent.status_changed{status:"errored"}` on a genai error
+    /// (rate limit/5xx/auth/schema-reject); halted until `POST /agents/{id}/retry`.
     #[serde(rename = "agent_errored")]
     AgentErrored { id: String, error_message: String },
 
     #[serde(rename = "workstream_dissolved")]
     WorkstreamDissolved { workstream: String },
 
-    // Saturn sends `"type": "compaction_started"` / `"compaction_completed"` —
-    // the only events that don't carry the `agent_` prefix per docs/api/sse.md.
-    // Easy to mistakenly normalize them here; don't.
+    // compaction_started/completed lack the `agent_` prefix — don't normalize.
     #[serde(rename = "compaction_started")]
     AgentCompactionStarted { agent_id: String },
 
@@ -148,16 +137,12 @@ pub enum SseEvent {
     #[serde(rename = "agent_interrupted")]
     AgentInterrupted {
         id: String,
-        // Saturn also sends `cause` (priority_message / operator_stop / terminated)
-        // but the visualizer doesn't differentiate today — `interrupted` badge
-        // looks identical regardless. Re-add typed field if/when UX wants
-        // cause-specific copy.
+        // Saturn also sends `cause`; visualizer doesn't differentiate, same badge.
     },
 
-    /// Operator stopped the agent (POST /agents/{id}/stop or /stop-all).
-    /// `was_executing` predicts whether an `agent.interrupted` event will
-    /// follow. Status is NOT flipped by Saturn — the executor's post-turn cleanup
-    /// handles Executing→Idle when the interrupted turn unwinds.
+    /// Operator stop (`/stop`/`/stop-all`); `was_executing` predicts a following
+    /// `agent.interrupted`. Status isn't flipped here — executor's post-turn
+    /// cleanup handles Executing→Idle.
     #[serde(rename = "agent_stopped")]
     AgentStopped {
         id: String,
@@ -173,8 +158,7 @@ pub enum SseEvent {
         question: String,
         #[serde(default)]
         options: Vec<String>,
-        /// Batched ask: 2+ questions answered as one unit. Empty for a
-        /// single-question ask (use `question`/`options`).
+        /// Batched ask (2+ questions, one answer); empty for single-question asks.
         #[serde(default)]
         sub_questions: Vec<SubQuestion>,
         #[serde(default)]
@@ -251,32 +235,26 @@ pub enum SseEvent {
     #[serde(rename = "integration_test_failed")]
     IntegrationTestFailed { reason: String },
 
-    /// A schedule, webhook, or watcher fired and queued a system message
-    /// into the agent's inbox. Used to invalidate the integrations summary
-    /// cache so the row body shows fresh `last_polled_at` / `last_fire_at`.
+    /// Schedule/webhook/watcher fired into the inbox; invalidates the
+    /// integrations-summary cache for fresh timestamps.
     #[serde(rename = "trigger_fired")]
     TriggerFired {
         agent_id: String,
-        // integration_id, kind, at, message_preview also arrive but the
-        // visualizer only needs agent_id to drive the invalidation. Add
-        // explicit fields if v2 needs to render fire toasts.
+        // Other wire fields (integration_id, kind, at, message_preview) unused.
     },
 
-    /// Operator froze the dispatcher via `POST /dispatcher/pause`. Fires only
-    /// on actual state flip — repeated pause calls don't re-emit. `paused_since`
-    /// drives the live "paused 4m 12s" counter in the banner.
+    /// Fires only on actual pause flip (`POST /dispatcher/pause`);
+    /// `paused_since` drives the live "paused Xm Ys" counter.
     #[serde(rename = "dispatcher_paused")]
     DispatcherPaused { paused_since: u64 },
 
-    /// Operator unfroze the dispatcher via `POST /dispatcher/resume`. Fires
-    /// only on actual state flip. Schedules that became due during the pause
-    /// fire in a single sweep on the next tick (no double-fires).
+    /// Fires only on actual resume flip; schedules due during the pause
+    /// fire once on the next tick.
     #[serde(rename = "dispatcher_resumed")]
     DispatcherResumed,
 
-    /// A BYOK provider key was set or removed via `POST/DELETE /provider-keys`.
-    /// The key value is never on the wire — visualizer only flips the relevant
-    /// `ProviderKeysSummary` boolean inline.
+    /// BYOK key set/removed; value never on the wire, visualizer flips the
+    /// boolean inline.
     #[serde(rename = "provider_key_updated")]
     ProviderKeyUpdated {
         provider: String,
@@ -285,10 +263,8 @@ pub enum SseEvent {
         set_by_user_id: String,
     },
 
-    /// One tier alias changed via `POST/DELETE /settings/tier-models`. `model`
-    /// is `Some` on POST (new alias), `None` on DELETE (revert to compile
-    /// default — visualizer should re-fetch the GET shape to get the new
-    /// effective value).
+    /// Tier alias changed; `model` is `Some` on POST, `None` on DELETE
+    /// (revert to default — refetch GET).
     #[serde(rename = "tier_models_updated")]
     TierModelsUpdated {
         tier: String,
@@ -306,7 +282,7 @@ pub enum SseEvent {
         set_by_user_id: String,
     },
 
-    /// Global default reasoning effort changed via `POST /settings/reasoning-effort`.
+    /// Global default reasoning effort changed via `/settings/reasoning-effort`.
     #[serde(rename = "reasoning_effort_updated")]
     ReasoningEffortUpdated {
         #[serde(default)]
@@ -315,10 +291,8 @@ pub enum SseEvent {
         set_by_user_id: String,
     },
 
-    /// Server-side model registry's `dispatchable` set may have shifted —
-    /// fires alongside `provider_key.updated` on every BYOK POST/DELETE.
-    /// `provider` names the slot that mutated; visualizer refetches
-    /// `GET /models` to pick up the new dispatchability bits.
+    /// Dispatchable model set may have shifted (fires alongside
+    /// `provider_key.updated`); refetch `GET /models`.
     #[serde(rename = "models_updated")]
     ModelsUpdated {
         #[serde(default)]

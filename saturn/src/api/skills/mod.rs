@@ -1,10 +1,7 @@
-//! REST endpoints for the skill system. Phase 1 — storage + scaffolding;
-//! agent tools (`use_skill`, `create_skill`, …) ship in Phase 2.
+//! REST endpoints for the skill system.
 //!
-//! All routes session-gated by the parent router. Skills are global on the
-//! canvas — any authenticated user can read/write any skill (operator
-//! override). Per-agent ACL enforcement comes in Phase 3 with the agent
-//! tools; the REST surface is intentionally operator-omnipotent.
+//! All routes session-gated. Skills are global on the canvas — any
+//! authenticated user can read/write any skill; no per-agent ACL yet.
 
 mod crud;
 mod import;

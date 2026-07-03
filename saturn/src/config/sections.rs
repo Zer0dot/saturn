@@ -1,9 +1,7 @@
 //! Per-subsystem configuration sections embedded in [`Config`](super::Config).
 //!
-//! Every sub-config struct lives here together with the `default_*`
-//! functions named by its `#[serde(default = "...")]` attributes — serde
-//! resolves those paths relative to the defining module, so a struct and
-//! its default fns must stay co-located.
+//! Sub-config structs and their `#[serde(default = "...")]` fns live here
+//! together — serde resolves default-fn paths relative to this module.
 
 use crate::provider_keys::ProviderName;
 use serde::Deserialize;
@@ -23,11 +21,9 @@ pub struct ModelConfig {
     /// Mutually exclusive with `byok_provider` — validated at config-load.
     #[serde(default)]
     pub api_key_env: Option<String>,
-    /// BYOK provider this alias dispatches against. When set, the resolver
-    /// substitutes `provider_keys.get(p)` instead of the adapter-derived
-    /// BYOK slot — required for Moonshot-via-OpenAI-adapter (and any future
-    /// OpenAI-compatible provider we want first-class) so a real-OpenAI
-    /// dispatch doesn't steal the Moonshot key.
+    /// BYOK provider this alias dispatches against, overriding the adapter-
+    /// derived slot — e.g. Moonshot via the OpenAI adapter needs its own
+    /// key, not real OpenAI's.
     #[serde(default)]
     pub byok_provider: Option<ProviderName>,
 }
@@ -47,14 +43,10 @@ pub struct DatabaseConfig {
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
 
-    /// Path to the visualizer (saturn-app-server) SQLite file holding node
-    /// positions. When set, canvas export/import bundles it alongside the
-    /// runtime DB so layout survives a restore; when unset, positions are
-    /// omitted and the canvas re-derives layout via auto-fit. The runtime
-    /// treats this as an opaque file (snapshot on export, stage-on-disk on
-    /// import) — it never reads the positions schema. On hosted tenants this
-    /// is the sibling `/data/state/viz.db`; local dev must set it explicitly
-    /// (the visualizer's default `viz-server.db` lives in a different cwd).
+    /// Visualizer SQLite file (node positions), opaque to the runtime —
+    /// never parsed, just bundled on export/import so layout survives a
+    /// restore; unset falls back to auto-fit. Hosted tenants default to
+    /// `/data/state/viz.db`; local dev must set this explicitly.
     #[serde(default)]
     pub viz_path: Option<String>,
 
@@ -76,21 +68,19 @@ pub struct DispatcherConfig {
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
 
-    /// Default model tier for agents that don't specify one ("cheap", "normal", "powerful").
+    /// Default model tier when unspecified: "cheap"/"normal"/"powerful".
     #[serde(default = "default_default_model")]
     pub default_model: String,
 
-    /// Idle timeout for auto-termination (seconds).
-    /// Agents are terminated if they have no pending callbacks,
-    /// no inbox messages, and haven't been active for this duration.
+    /// Idle timeout (seconds): terminate when no pending callbacks, no
+    /// inbox messages, and inactive this long.
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,
 }
 
-/// Model tier configuration. Maps tier names to model aliases.
-/// Values are resolved through `Config::resolve_model()` (supports built-in
-/// aliases like "haiku"/"sonnet"/"opus", custom aliases from [models.*], and
-/// raw genai model names).
+/// Model tier configuration — maps tier names to model aliases, resolved
+/// via `Config::resolve_model()` (built-in aliases like "haiku"/"sonnet"/
+/// "opus", custom `[models.*]` aliases, or raw genai model names).
 #[derive(Debug, Clone, Deserialize)]
 pub struct TiersConfig {
     #[serde(default = "default_tier_cheap")]
@@ -99,9 +89,8 @@ pub struct TiersConfig {
     pub normal: String,
     #[serde(default = "default_tier_powerful")]
     pub powerful: String,
-    /// Global default reasoning effort applied to agents that don't pin one.
-    /// One of `off`/`low`/`medium`/`high`. Model-agnostic: genai no-ops it for
-    /// models that can't reason.
+    /// Global default reasoning effort (off/low/medium/high) for agents
+    /// that don't pin one; genai no-ops it for models that can't reason.
     #[serde(default = "default_reasoning_effort")]
     pub default_reasoning_effort: String,
 }
@@ -129,17 +118,15 @@ pub struct ToolsConfig {
     #[serde(default)]
     pub sandbox: SandboxConfig,
 
-    /// Paths that are off-limits to agent file tools (read_file, write_file,
-    /// edit_file) and to the bash tool's working_dir. Entries are resolved to
-    /// absolute paths at startup. Typically used to protect Saturn's own data
-    /// directory (DB + uploads) in container deployments where the in-process
-    /// sandbox is disabled. read_upload is exempt — it's the designated
-    /// reader for the uploads subdirectory.
+    /// Paths off-limits to agent file tools and bash's working_dir;
+    /// resolved to absolute paths at startup. Protects Saturn's data dir
+    /// when the in-process sandbox is off. `read_upload` is exempt (it's
+    /// the designated uploads-subdirectory reader).
     #[serde(default)]
     pub protected_paths: Vec<String>,
 
-    /// Interval (seconds) used as both the floor for agent-provided `expected_wait_secs`
-    /// and the repeat interval between subsequent callback pings.
+    /// Interval (seconds): floor for `expected_wait_secs` and the repeat
+    /// interval between callback pings.
     #[serde(default = "default_callback_ping_interval")]
     pub callback_ping_interval_secs: u64,
 
@@ -147,10 +134,9 @@ pub struct ToolsConfig {
     #[serde(default = "default_max_tool_rounds")]
     pub max_tool_rounds: u32,
 
-    /// Per-turn cap on duplicate `send_message` calls to the same target.
-    /// Closes the runaway-loop attractor where the LLM repeatedly fires
-    /// `send_message` to one inbox across multiple rounds within a single
-    /// turn.
+    /// Per-turn cap on duplicate `send_message` calls to one target —
+    /// closes the runaway-loop attractor of repeatedly firing to the same
+    /// inbox within a single turn.
     #[serde(default = "default_max_same_target_send_messages_per_turn")]
     pub max_same_target_send_messages_per_turn: u32,
 }
@@ -170,10 +156,9 @@ pub struct BashConfig {
     #[serde(default)]
     pub working_dir: Option<String>,
 
-    /// If set, commands are executed as this user via `runuser`. The Saturn
-    /// process must have permission to drop privileges (typically means
-    /// running as root). Used in container deployments where filesystem
-    /// permissions are the enforcement mechanism for protected paths.
+    /// If set, commands run as this user via `runuser` (Saturn process
+    /// needs privilege to drop, typically root) — used where filesystem
+    /// perms, not the in-process sandbox, enforce protected paths.
     #[serde(default)]
     pub user: Option<String>,
 }
@@ -197,10 +182,9 @@ pub struct WebSearchConfig {
     #[serde(default = "default_web_search_provider")]
     pub provider: String,
 
-    /// Per-provider API keys. Populated from `[tools.web_search.keys]` in TOML
-    /// or from `SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>` env vars. Operators
-    /// can configure multiple providers simultaneously and switch by changing
-    /// only the `provider` field.
+    /// Per-provider API keys, from `[tools.web_search.keys]` TOML or
+    /// `SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>` env vars — switch the
+    /// active provider by changing just the `provider` field.
     #[serde(default)]
     pub keys: HashMap<String, String>,
 
@@ -312,17 +296,10 @@ pub struct UploadsConfig {
     pub max_file_size_bytes: usize,
 }
 
-/// Session / auth configuration.
-///
-/// The secret is used to HMAC-sign the `saturn_session` cookie that carries
-/// the authenticated user id. **It must be set explicitly** — there is no
-/// default. Startup fails loudly if this is missing.
-///
-/// The same secret is shared with the visualizer's collaboration layer so
-/// that WebSocket connections can authenticate users from the same cookie.
-///
-/// `Debug` is custom — secret is redacted so structured logs of the parent
-/// `Config` don't dump the cookie key.
+/// Session / auth configuration. HMAC-signs the `saturn_session` cookie
+/// (must be set explicitly — startup fails loudly otherwise); shared with
+/// the visualizer's collab layer so WebSocket connections authenticate
+/// from the same cookie. `Debug` is custom, redacting the secret.
 #[derive(Clone, Default, Deserialize)]
 pub struct SessionConfig {
     /// Secret used to sign session cookies. Set via `SATURN_SESSION__SECRET`.
@@ -339,15 +316,10 @@ impl std::fmt::Debug for SessionConfig {
     }
 }
 
-/// Credential encryption configuration.
-///
-/// `key` derives the symmetric key used to encrypt-at-rest the values in the
-/// `credentials` table (integration bearer tokens, API keys, webhook shared
-/// secrets). **Must be set explicitly** — startup fails loudly if missing or
-/// shorter than 32 bytes. Set via `SATURN_CREDENTIALS__KEY`.
-///
-/// `Debug` is custom — secret is redacted so structured logs of the parent
-/// `Config` don't dump the encryption key.
+/// Credential encryption configuration. `key` derives the symmetric key
+/// that encrypts-at-rest `credentials` table values; must be set via
+/// `SATURN_CREDENTIALS__KEY` (startup fails loudly if missing/<32 bytes).
+/// `Debug` is custom, redacting the secret.
 #[derive(Clone, Default, Deserialize)]
 pub struct CredentialsConfig {
     /// Secret used to derive the credential encryption key. Hashed via
@@ -364,16 +336,11 @@ impl std::fmt::Debug for CredentialsConfig {
     }
 }
 
-/// GitHub App configuration.
-///
-/// The canvas authenticates as a GitHub App: agents receive installation
-/// access tokens minted scoped to exactly the repositories the App is
-/// installed on (not an OAuth App's all-or-nothing `repo` scope). Enabled iff
-/// `app_id`, `app_slug`, `private_key`, `callback_url`, and `post_auth_redirect`
-/// are all set. In hosted multi-deployment setups, each deployment registers
-/// its own App + setup (callback) URL.
-///
-/// `private_key` is redacted in `Debug` output — do not log this struct directly.
+/// GitHub App configuration. Agents get installation tokens scoped to
+/// exactly the App's installed repos (not an OAuth App's all-or-nothing
+/// `repo` scope). Enabled iff `app_id`/`app_slug`/`private_key`/
+/// `callback_url`/`post_auth_redirect` are all set. `private_key` is
+/// redacted in `Debug` — never log this struct directly.
 #[derive(Clone, Deserialize)]
 pub struct GithubConfig {
     /// Numeric App id, used as the `iss` of the App JWT. Public; safe to ship.
@@ -402,11 +369,10 @@ pub struct GithubConfig {
 }
 
 impl GithubConfig {
-    /// Returns true iff the redirect URLs needed to run the browser install flow
-    /// are present. This is the *URL* half of "configured"; the App identity +
-    /// key (the other half) is resolved separately via
-    /// `github_app::resolve_app_credentials`, since it may come from the
-    /// encrypted DB registration rather than this config.
+    /// True iff the redirect URLs for the browser install flow are present —
+    /// the *URL* half of "configured"; App identity/key is resolved
+    /// separately via `github_app::resolve_app_credentials` (may live in
+    /// the encrypted DB registration).
     pub fn url_configured(&self) -> bool {
         self.callback_url.is_some() && self.post_auth_redirect.is_some()
     }
@@ -427,18 +393,16 @@ impl std::fmt::Debug for GithubConfig {
     }
 }
 
-/// MCP integration policy. Today: command allowlist for the agent-callable
-/// `create_mcp_integration` tool. Closes the persistent-RCE vector where an
-/// agent registers `command="/usr/bin/bash"` and the supervisor re-spawns it
-/// on every canvas boot. Catalog-driven `install_common_integration` bypasses
-/// the allowlist (its entries are pre-vetted) by calling `db::create_integration`
-/// directly, so out-of-the-box installs continue to work.
+/// MCP integration policy: command allowlist for agent-callable
+/// `create_mcp_integration`, closing the RCE vector of an agent
+/// registering `command="/usr/bin/bash"` re-spawned every boot.
+/// `install_common_integration` bypasses it via pre-vetted catalog entries.
 #[derive(Debug, Clone, Deserialize)]
 pub struct McpConfig {
-    /// Absolute paths that the agent-supplied `command` must canonicalize to.
-    /// An empty Vec blocks every agent-direct creation (catalog still works).
-    /// Default seeds the two binaries Saturn supports natively (npx for Node MCP
-    /// servers, uvx for Python). Operators can extend or restrict.
+    /// Absolute paths the agent-supplied `command` must canonicalize to;
+    /// empty blocks all agent-direct creation (catalog still works).
+    /// Defaults to npx/uvx (Node/Python MCP servers); operators can extend
+    /// or restrict.
     #[serde(default = "default_mcp_command_allowlist")]
     pub command_allowlist: Vec<String>,
 }
@@ -455,17 +419,12 @@ impl Default for McpConfig {
     }
 }
 
-/// Skill system configuration. Key constraints:
-/// - `dir` is the server-internal storage root for skill directories. Users
-///   never see it; all access goes through the REST API.
-/// - `max_in_system_prompt` caps how many skills' metadata get injected at
-///   Level 1 disclosure. Beyond the cap, agents discover via `browse_skills`.
-/// - `allowed_file_extensions` is the allowlist for supporting
-///   files. Operators can widen after a security pass on script execution.
+/// Skill system configuration — server-internal storage, prompt-injection
+/// cap, and file-extension allowlist (see field docs).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillsConfig {
-    /// Master switch — when false, the skill REST surface returns 503 and
-    /// agent tools (added in phase 2) are absent from the schema.
+    /// Master switch — false returns 503 on the skill REST surface and
+    /// drops agent skill tools from the schema.
     #[serde(default = "default_skills_enabled")]
     pub enabled: bool,
     /// Server-internal storage root. Default `data/skills`. Skills live under
@@ -476,12 +435,10 @@ pub struct SkillsConfig {
     /// Cap on skills surfaced in the Level 1 system-prompt injection.
     #[serde(default = "default_skills_max_in_system_prompt")]
     pub max_in_system_prompt: usize,
-    /// Turns before the frozen Level-1 SKILLS section is rebuilt from the live
-    /// skill set. The section is frozen between refreshes (and on compaction)
-    /// so authoring a skill doesn't bust every agent's cached prompt prefix;
-    /// this bounds how long a newly-authored skill stays absent from the
-    /// passive list (agents can always `browse_skills` for the live set). `0`
-    /// disables the freeze (rebuild every turn).
+    /// Turns before the frozen Level-1 SKILLS section rebuilds from the live
+    /// skill set. Frozen between refreshes (and across compaction) so a new
+    /// skill doesn't bust every agent's cached prompt prefix — `browse_skills`
+    /// covers the gap. `0` disables the freeze (rebuild every turn).
     #[serde(default = "default_skills_section_refresh_turns")]
     pub section_refresh_turns: u32,
     /// Total per-skill directory size cap. Safeguard against an
@@ -492,37 +449,32 @@ pub struct SkillsConfig {
     /// by default — explicitly no executables until scripts get a security pass.
     #[serde(default = "default_skills_allowed_extensions")]
     pub allowed_file_extensions: Vec<String>,
-    /// Backstop timeout for a synchronous `use_skill` call. A blocking caller
-    /// parks until its skill fork resolves; if the fork is still pending after
-    /// this many seconds it is force-terminated and the call errors. Generous
-    /// by default — the primary control for a long skill is the `background`
-    /// flag (and operator interrupt), not this ceiling.
+    /// Backstop timeout for a synchronous `use_skill` call — the blocking
+    /// caller's fork is force-terminated (call errors) if still pending
+    /// past this many seconds. Generous; the real control is `background`.
     #[serde(default = "default_skills_sync_timeout_secs")]
     pub sync_timeout_secs: u64,
-    /// How often a blocking `use_skill` caller polls its fork's spawn callback
-    /// for completion. Bounds completion latency; the per-poll cost is one
-    /// indexed primary-key read.
+    /// Poll interval for a blocking `use_skill` caller checking its fork's
+    /// spawn callback — bounds latency; each poll is one indexed PK read.
     #[serde(default = "default_skills_sync_poll_interval_ms")]
     pub sync_poll_interval_ms: u64,
-    /// Skill-scout sub-config — the meta-agent that periodically reviews
-    /// recent activity and proposes new skills. Phase 4. Stored under
-    /// `[skills.scout]` in TOML.
+    /// Skill-scout sub-config: the meta-agent that periodically reviews
+    /// recent activity and proposes new skills. Stored under `[skills.scout]`.
     #[serde(default)]
     pub scout: SkillsScoutConfig,
 }
 
-/// Skill-scout configuration. Implementation lands in Phase 4; the config
-/// shape is locked in Phase 1 so saturn.toml is forward-compatible.
+/// Skill-scout configuration; the shape is locked ahead of implementation
+/// so saturn.toml stays forward-compatible.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SkillsScoutConfig {
     /// Master switch for the meta-extraction agent. When false, no scout
     /// forks ever spawn regardless of `interval_turns`.
     #[serde(default = "default_scout_enabled")]
     pub enabled: bool,
-    /// Default model (tier or alias) for the scout fork when an agent has
-    /// no per-agent `skill_scout_model` override. Resolved via
-    /// `Config::resolve_model` at fork time. Defaults to the cheap tier
-    /// because the scout fires often and shouldn't burn the agent's budget.
+    /// Default model (tier or alias) for the scout fork absent a per-agent
+    /// `skill_scout_model` override; resolved via `Config::resolve_model`
+    /// at fork time. Defaults to the cheap tier since the scout fires often.
     #[serde(default = "default_scout_model")]
     pub default_model: String,
     /// Fire the scout after every N completed turns per agent. Higher values
@@ -531,21 +483,19 @@ pub struct SkillsScoutConfig {
     pub interval_turns: u32,
 }
 
-/// Canvas-wide resource caps. Currently only `max_persistent_agents` —
-/// terminate-old-to-create-new pressure protects against runaway spawning
-/// (compromised agent, broken loop, operator pasted a prompt that recurses).
-/// `enabled = false` disables the gate entirely for operators
-/// who want the rail off.
+/// Canvas-wide resource caps (currently just `max_persistent_agents`) —
+/// terminate-old-to-create-new pressure guards against runaway spawning
+/// (compromised agent, broken loop, recursive prompt). `enabled = false`
+/// disables the gate entirely.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LimitsConfig {
     /// Master switch for limit enforcement. When false, all caps in this
     /// struct are ignored regardless of value.
     #[serde(default = "default_limits_enabled")]
     pub enabled: bool,
-    /// Maximum number of *persistent* agents (non-ephemeral, non-terminated)
-    /// that can exist on the canvas at once. Ephemeral forks (`ask_agent` /
-    /// schedule fires / `ask_user`) don't count — they're short-lived and
-    /// would make the cap unpredictable.
+    /// Max *persistent* (non-ephemeral, non-terminated) agents on the
+    /// canvas at once. Ephemeral forks (`ask_agent`/schedule fires/
+    /// `ask_user`) don't count — they're short-lived and unpredictable.
     #[serde(default = "default_max_persistent_agents")]
     pub max_persistent_agents: usize,
 }
@@ -553,7 +503,7 @@ pub struct LimitsConfig {
 /// Per-agent workspace isolation configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkspaceConfig {
-    /// Enable per-agent workspace isolation. When false, agents share one directory (legacy).
+    /// Enable per-agent workspace isolation; false shares one directory.
     #[serde(default = "default_workspace_enabled")]
     pub enabled: bool,
     /// Root directory for all workspaces.
@@ -572,24 +522,18 @@ pub struct ApiConfig {
     #[serde(default = "default_api_host")]
     pub host: String,
 
-    /// Public-facing base URL (no trailing slash), e.g. `https://saturn.example.com`.
-    /// Required for `create_inbound_webhook` to mint a paste-ready URL when
-    /// Saturn is not bound to loopback. When unset and `host` is loopback, the
-    /// webhook tool falls back to `http://localhost:<port>` for dev ergonomics.
-    /// Set via `SATURN_API__EXTERNAL_BASE_URL` or `[api] external_base_url` in saturn.toml.
+    /// Public base URL (no trailing slash, e.g. `https://saturn.example.com`).
+    /// Required for `create_inbound_webhook` when not bound to loopback;
+    /// unset + loopback `host` falls back to `http://localhost:<port>`.
     #[serde(default)]
     pub external_base_url: Option<String>,
 }
 
 impl ApiConfig {
-    /// Resolve the base URL the webhook receiver is publicly reachable at.
-    /// Returns `Err(&'static str)` with operator-readable guidance when no
-    /// usable URL can be derived. Validates scheme (`http`/`https` only) and
-    /// rejects embedded paths so `/webhooks/<token>` always lands at the
-    /// receiver — without these guards an operator typo like
-    /// `external_base_url = "javascript:..."` or `https://saturn.example.com/v1`
-    /// would mint URLs that 404 (or worse, smuggle non-http schemes into the
-    /// agent's tool response, where they get pasted into external systems).
+    /// Resolves the reachable base URL (operator-readable error if none exists).
+    /// Validates scheme (http/https only, rejects e.g. `javascript:`) and
+    /// rejects embedded paths so `/webhooks/<token>` always lands correctly
+    /// instead of 404ing or leaking a non-http scheme into agent tool output.
     pub fn webhook_base(&self) -> Result<String, &'static str> {
         if let Some(raw) = self.external_base_url.as_deref() {
             let trimmed = raw.trim().trim_end_matches('/');
@@ -598,15 +542,14 @@ impl ApiConfig {
                     "[api] external_base_url is set but empty; either remove it or supply a value like 'https://saturn.example.com'",
                 );
             }
-            // Scheme whitelist. Reject `javascript:`, `data:`, scheme-less
-            // values, etc. Comparison is case-insensitive (RFC 3986).
+            // Scheme whitelist (case-insensitive, RFC 3986): reject
+            // `javascript:`, `data:`, and scheme-less values.
             let lower = trimmed.to_ascii_lowercase();
             if !lower.starts_with("http://") && !lower.starts_with("https://") {
                 return Err("[api] external_base_url must start with 'http://' or 'https://'");
             }
-            // Embedded-path check: split off scheme, find the first '/' in the
-            // authority+ portion. Trailing slash was already stripped above,
-            // so any remaining slash means the operator put a path on it.
+            // Embedded-path check: any '/' after the scheme (trailing slash
+            // already stripped) means the operator embedded a path.
             let after_scheme = trimmed
                 .split_once("://")
                 .map(|(_, rest)| rest)
@@ -629,14 +572,13 @@ impl ApiConfig {
     }
 }
 
-/// Context management configuration for auto-compaction.
+/// Context management for auto-compaction.
 ///
-/// **Sizing invariant** (tracked by the executor's mid-turn guard):
+/// **Sizing invariant** (executor's mid-turn guard):
 /// `(history + system_prompt + tools_def) < compact_threshold < max_tokens`.
-/// One round of tool calls can grow the prompt by roughly
-/// `(N_tools_per_round × MAX_TOOL_RESPONSE_CHARS) / 4`. Pick
-/// `max_tokens - compact_threshold` ≥ that worst case so a single tool round
-/// can't blow the model max even when the threshold check trips.
+/// A tool round can grow the prompt by ~`(N_tools × MAX_TOOL_RESPONSE_CHARS)
+/// / 4`; pick `max_tokens - compact_threshold` ≥ that worst case so one
+/// round can't blow the model max even when the threshold trips.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ContextConfig {
     /// Model's maximum context window in tokens.
@@ -649,23 +591,16 @@ pub struct ContextConfig {
     #[serde(default = "default_compact_threshold")]
     pub compact_threshold: usize,
 
-    /// When compaction runs, keep this many tokens of the most recent history
-    /// verbatim and summarize only what came before. Preserves the agent's
-    /// active train of thought across compaction. Set to 0 to disable
-    /// tail-preservation entirely — compaction then falls back to summarizing
-    /// the whole history into one row (the pre-tail-preservation behavior).
+    /// Tokens of most-recent history kept verbatim across compaction (rest
+    /// is summarized), preserving the agent's active train of thought. `0`
+    /// disables tail-preservation — falls back to summarizing all history.
     ///
-    /// Rule of thumb: leave ≥ 80K of headroom under `compact_threshold` so
-    /// `summary + tail + system_prompt + tools_def` still fits the model on
-    /// the next turn. At default (`compact_threshold=160K`, `max_tokens=200K`),
-    /// 30K tail leaves ~130K for the summarized prefix + overhead.
+    /// Rule of thumb: leave ≥80K headroom under `compact_threshold` so
+    /// `summary + tail + system_prompt + tools_def` fits next turn (default
+    /// 160K/200K leaves ~130K for the summary at a 30K tail).
     #[serde(default = "default_compact_tail_tokens")]
     pub compact_tail_tokens: usize,
 }
-
-// =============================================================================
-// Default value functions
-// =============================================================================
 
 fn default_db_path() -> String {
     "data/saturn.db".into()
@@ -800,9 +735,8 @@ fn default_skills_section_refresh_turns() -> u32 {
 }
 
 fn default_skills_max_size_bytes() -> u64 {
-    // 1 MiB per skill directory. Safeguard against accidental
-    // giant skills (e.g. a paste of a long file into the body). Operator
-    // can raise once usage patterns are known.
+    // 1 MiB per skill dir — safeguard against accidental giant
+    // skills (e.g. pasting a long file into the body).
     1_048_576
 }
 
@@ -879,24 +813,18 @@ fn default_max_tokens() -> usize {
 }
 
 fn default_compact_threshold() -> usize {
-    // 160K leaves a 40K-token margin under the 200K default max — enough for
-    // ~5 tool calls × 30K-char responses (≈7.5K tokens each) plus a few K of
-    // assistant text. Match `saturn.docker.toml`. Bumping this past ~170K
-    // re-opens the death-loop the mid-turn guard is supposed to prevent.
+    // 160K leaves 40K margin under the 200K default max (~5 tool calls ×
+    // 30K-char responses). Must match `saturn.docker.toml`; bumping past
+    // ~170K re-opens the death-loop the mid-turn guard prevents.
     160_000
 }
 
 fn default_compact_tail_tokens() -> usize {
-    // 30K keeps the last few turns intact (≈10–20 messages depending on
-    // tool-result size) so the agent's active train of thought survives
-    // compaction. Pre-tail budget is ~130K under the 160K trigger — enough
-    // for a meaningful summary without flirting with the model max.
+    // 30K keeps the last ~10-20 messages intact so active train of thought
+    // survives compaction; leaves ~130K under the 160K trigger for a
+    // meaningful summary.
     30_000
 }
-
-// =============================================================================
-// Default implementations
-// =============================================================================
 
 impl Default for DatabaseConfig {
     fn default() -> Self {

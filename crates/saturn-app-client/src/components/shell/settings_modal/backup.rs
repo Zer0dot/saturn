@@ -13,9 +13,7 @@ pub fn BackupSection() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut importing = use_signal(|| false);
 
-    // Read the chosen file out of the hidden input, confirm the destructive
-    // replace, then upload. On success Saturn restarts; we reload once it's
-    // likely back so the imported state renders cleanly.
+    // On success Saturn restarts; reload once it's likely back up.
     let on_file_change = move |_evt: Event<FormData>| {
         if importing() {
             return;
@@ -56,9 +54,8 @@ pub fn BackupSection() -> Element {
                     toasts
                         .write()
                         .push(ToastKind::Error, format!("Import failed: {e}"));
-                    // `importing` is a local `use_signal` — its storage is gone
-                    // if the modal was closed mid-upload. `try_write` avoids the
-                    // post-await unmount panic; `toasts` is app-lifetime context.
+                    // `importing`'s storage may be gone if the modal closed
+                    // mid-upload; `try_write` avoids the post-await unmount panic.
                     if let Ok(mut flag) = importing.try_write() {
                         *flag = false;
                     }

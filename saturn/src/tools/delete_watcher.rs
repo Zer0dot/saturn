@@ -1,16 +1,9 @@
 //! `delete_watcher` agent tool.
 //!
-//! Detaches the caller from a watcher; if no other agents remain attached,
-//! the integration row itself is removed. Mirrors `delete_schedule` —
-//! since v1 watchers are `self_only` the detach + delete usually happen
-//! together, but the same path supports future shared-scope rollout.
-//!
-//! An in-flight poll at delete time is cancelled (`WatcherRuntime::cancel`) so
-//! its subprocess tree is reaped immediately. Otherwise the spawned task would
-//! run its (possibly long-poll) command to completion, hit
-//! `update_watcher_after_poll` against a now-deleted row, and only then clear
-//! the in-memory slot — leaving the subprocess alive for up to
-//! `timeout_seconds` after the user deleted the watcher.
+//! Detaches the caller; if no agents remain attached, deletes the
+//! integration row too (mirrors `delete_schedule`). An in-flight poll is
+//! cancelled (`WatcherRuntime::cancel`) so its subprocess tree is reaped
+//! immediately, rather than staying alive up to `timeout_seconds`.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, DetachOutcome};
@@ -65,8 +58,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(msg);
     }
 
-    // Compute the event's agent_id BEFORE the detach so we still have it
-    // when the row is gone.
+    // Compute the event's agent_id BEFORE detach — the row may be gone after.
     let event_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
 
     let outcome =
@@ -77,8 +69,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
 
-    // Caller wasn't attached but is the creator — fall through to the full
-    // delete so creators can clean up watchers attached to someone else.
+    // Creator-but-not-attached: still runs full delete for owner cleanup.
     if outcome == DetachOutcome::NotAttached {
         if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
             match db::delete_integration(ctx.pool, integration_id).await {
@@ -154,14 +145,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
-/// Best-effort post-delete cleanup beyond the shared pending-message purge:
-/// cancel the in-flight poll, then remove the overflow file at
-/// `<workspace_dir>/.watcher/<integration_id>.last_output` if present.
-/// Failures log + continue — the DB row removal already committed and is the
-/// source of truth.
+/// Best-effort post-delete cleanup: cancels poll, purges pending messages, removes
+/// overflow file. Failures log+continue -- DB row removal is the source of truth.
 async fn cleanup_after_delete(ctx: &ToolContext<'_>, integration_id: &str) {
-    // Cancel the in-flight poll (if any) so its subprocess tree is reaped now,
-    // not after timeout_seconds. No-op when nothing is in flight.
     ctx.watcher_runtime.cancel(integration_id);
 
     purge_pending_trigger_messages(ctx.pool, "watcher", integration_id).await;

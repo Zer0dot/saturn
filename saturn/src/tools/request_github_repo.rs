@@ -12,9 +12,8 @@ use genai::chat::Tool;
 use serde_json::{json, Value};
 use tracing::info;
 
-/// Wire value persisted in `callbacks.purpose`; matched by the callback-response
-/// handler to run the grant on approval. Stable — changing it is a breaking
-/// migration.
+/// Persisted in `callbacks.purpose`; matched on callback-response to run the
+/// grant. Stable — changing it is a breaking migration.
 pub const PURPOSE: &str = "github_repo_grant";
 
 pub fn tool() -> Tool {
@@ -53,7 +52,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
     let reason = args.get("reason").and_then(|v| v.as_str());
 
-    // Must be connected.
     let inst = match db::get_github_installation(ctx.pool).await {
         Ok(Some(i)) => i,
         Ok(None) => {
@@ -65,8 +63,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to read GitHub installation: {e}")),
     };
 
-    // If the canvas pool is unrestricted (empty), every installed repo is
-    // already in scope — nothing to request.
+    // Empty pool = unrestricted canvas: every installed repo already in scope.
     let pool = db::get_repo_pool(ctx.pool).await.unwrap_or_default();
     if pool.is_empty() {
         return ToolResult::Success(json!({
@@ -75,8 +72,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }));
     }
 
-    // Resolve the App credentials (DB registration or config/env) before the
-    // listing call.
     let creds =
         match github_app::resolve_app_credentials(ctx.pool, ctx.github_config, ctx.credential_key)
             .await
@@ -95,7 +90,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }
         };
 
-    // Validate the repo is part of the installation, resolving its stable id.
     let universe = match github_app::list_installation_repositories(
         &creds,
         inst.installation_id,
@@ -116,7 +110,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     };
 
-    // Already accessible? (in the canvas pool, or already granted to this agent.)
     let in_pool = pool.iter().any(|r| r.id == found.id);
     let already_extra = db::get_agent_repo_extras(ctx.pool, ctx.agent_id)
         .await
@@ -131,8 +124,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }));
     }
 
-    // purpose_ref carries the validated id + name so the approval handler just
-    // records the grant (no second GitHub call).
+    // Carries validated id+name so approval skips a second GitHub call.
     let purpose_ref = json!({ "repo_id": found.id, "full_name": found.full_name }).to_string();
     let question = match reason {
         Some(r) if !r.trim().is_empty() => format!(

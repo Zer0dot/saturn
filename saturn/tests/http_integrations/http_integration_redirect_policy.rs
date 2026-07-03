@@ -1,13 +1,8 @@
-//! Load-bearing test for the runtime client's `Policy::none()`: a wiremock-
-//! served URL that 302s to a second wiremock must NOT cause Saturn to follow
-//! the redirect. Without this, a public URL that 302s to `http://127.0.0.1/`
-//! silently bypasses the SSRF gate.
-//!
-//! This test is in its own file (= its own cargo-test binary = its own process)
-//! because it sets `SATURN_TEST_ALLOW_LOOPBACK_SSRF`. Parallel tests inside the
-//! same binary share env state; isolating to a separate binary keeps the
-//! bypass env var from contaminating the rejection tests in
-//! `tests/http_integration_ssrf.rs`.
+//! Pins the runtime client's `Policy::none()`: a wiremock URL that 302s to a
+//! second wiremock must not be followed — otherwise a public URL redirecting
+//! to `http://127.0.0.1/` would silently bypass the SSRF gate. Own binary
+//! (own process) because it sets `SATURN_TEST_ALLOW_LOOPBACK_SSRF`, which
+//! must not contaminate the rejection tests in `tests/http_integration_ssrf.rs`.
 
 use crate::common::*;
 use saturn::tools::ToolResult;
@@ -16,8 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
 async fn runtime_does_not_follow_redirects() {
-    // SAFETY: env mutation in a test. This is the only test in this binary,
-    // so there's no parallel-test env race.
+    // SAFETY: env mutation; only test in this binary, so no parallel-test race.
     unsafe {
         std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
     }
@@ -31,9 +25,7 @@ async fn runtime_does_not_follow_redirects() {
         .respond_with(ResponseTemplate::new(302).insert_header("location", redirect_url.as_str()))
         .mount(&upstream)
         .await;
-    // The redirect target must NEVER receive a request — if it does, the
-    // runtime client followed the 302 and that's the bypass we're guarding
-    // against.
+    // Must never receive a request — would mean the 302 was followed.
     Mock::given(method("GET"))
         .and(path("/secret"))
         .respond_with(ResponseTemplate::new(200).set_body_string("FOLLOWED-REDIRECT"))

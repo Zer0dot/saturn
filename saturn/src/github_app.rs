@@ -1,23 +1,11 @@
 //! GitHub App authentication.
 //!
-//! The canvas connects to GitHub by installing a GitHub App on a chosen set of
-//! repositories. Unlike an OAuth App's `repo` scope (all-or-nothing across
-//! every repo the account can reach), a GitHub App's *installation access
-//! tokens* are minted scoped to exactly the installed repositories — so the
-//! token an agent's `bash` receives can never touch a repo outside the
-//! installation.
-//!
-//! Two GitHub calls authenticate as the App, both bearing a short-lived
-//! RS256-signed **App JWT** (issued from the App id + private key):
-//! - `GET /app/installations/{id}` — installation metadata (account, slug).
-//! - `POST /app/installations/{id}/access_tokens` — mint an installation token
-//!   (optionally restricted to a `repositories` subset; Phase 1 mints the full
-//!   installation).
-//!
-//! Installation tokens last ~1h; [`GithubTokenCache`] holds the current one in
-//! process memory and re-mints near expiry. The only durable secret is the App
-//! private key, resolved per call into [`AppCreds`] — either from the encrypted
-//! `github_app` registration row (manifest-provisioned) or from config/env.
+//! Installation tokens are minted scoped to exactly the installed repos
+//! (unlike OAuth's all-or-nothing `repo` scope), so agent `bash` can't reach
+//! a repo outside the installation. Minted via a short-lived RS256 App JWT;
+//! [`GithubTokenCache`] caches the ~1h token, re-minting near expiry, from
+//! [`AppCreds`] resolved per call from the encrypted `github_app` DB row or
+//! config/env.
 
 use crate::config::GithubConfig;
 use crate::credentials::CredentialKey;
@@ -28,9 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// The App identity + signing key this instance authenticates as, assembled at
-/// resolve time from whichever source provisioned the App. The decrypted PEM
-/// lives only here — redacted in `Debug`, never copied into `GithubConfig`.
+/// App identity + signing key this instance authenticates as; decrypted PEM
+/// lives only here, redacted in `Debug`, never copied into `GithubConfig`.
 #[derive(Clone)]
 pub struct AppCreds {
     /// Numeric App id (the JWT `iss`), as a string for signing.
@@ -61,20 +48,15 @@ impl std::fmt::Debug for AppCreds {
 pub enum Resolve {
     /// Usable App credentials (from the DB registration or from config/env).
     Resolved(AppCreds),
-    /// A `github_app` row exists but its private key won't decrypt with this
-    /// instance's credential key (rotated key, restored-elsewhere DB, DB read
-    /// error). A hard stop: we deliberately do NOT fall back to config, which
-    /// could silently mint tokens as a *different* App.
+    /// `github_app` row exists but its key won't decrypt. Hard stop — never
+    /// falls back to config, which could mint tokens as a different App.
     Unreadable,
     /// No App provisioned anywhere — the feature is simply off.
     NotProvisioned,
 }
 
-/// Resolve the App credentials for this instance. The encrypted `github_app`
-/// registration row (manifest flow) takes precedence; absent it, the config/env
-/// App credentials are used; absent those, the feature is off. A row whose key
-/// won't decrypt is a hard stop ([`Resolve::Unreadable`]), never a config
-/// fallback.
+/// Resolve App credentials: DB `github_app` row takes precedence over
+/// config/env; an undecryptable row hard stops instead of falling back.
 pub async fn resolve_app_credentials(
     pool: &SqlitePool,
     cfg: &GithubConfig,
@@ -101,8 +83,7 @@ pub async fn resolve_app_credentials(
             }),
             _ => Resolve::NotProvisioned,
         },
-        // Fail closed: a DB read error must not silently fall back to config and
-        // mint as the wrong App. Surface as Unreadable.
+        // Fail closed: DB read error must not fall back to config (wrong App).
         Err(e) => {
             tracing::error!(error = %e, "failed to read github_app registration");
             Resolve::Unreadable
@@ -110,9 +91,8 @@ pub async fn resolve_app_credentials(
     }
 }
 
-/// An App captured from the manifest-conversion response, ready to persist.
-/// The private key (and optional secrets) are plaintext here only at the moment
-/// of capture; [`store_captured_app`] encrypts them before they touch the DB.
+/// App captured from the manifest-conversion response; plaintext secrets live
+/// here only until [`store_captured_app`] encrypts them for the DB.
 pub struct CapturedApp {
     pub app_id: i64,
     pub slug: String,
@@ -123,21 +103,13 @@ pub struct CapturedApp {
     pub owner_login: Option<String>,
 }
 
-/// Build the GitHub App manifest (server-authoritative, so permissions/URLs
-/// can't be tampered client-side). `install_callback_url` is the configured
-/// install Setup/OAuth callback (`…/auth/github/callback`); the manifest's own
-/// redirect target is the sibling `…/auth/github/app/callback`. `app_url` is the
-/// post-auth redirect, used as the App's homepage URL.
-///
-/// Permissions are the minimum the canvas needs: write to contents/PRs/issues
-/// for agent work, `metadata:read` (mandatory; it's what lets us list the
-/// installation's repos). `hook_attributes` is omitted entirely — no inbound
-/// webhooks — which GitHub allows (the object is optional).
+/// Build the GitHub App manifest server-side, so permissions/URLs can't be
+/// tampered client-side. Permissions are the canvas minimum (contents/PRs/
+/// issues write + `metadata:read`); `hook_attributes` omitted — no webhooks.
 pub fn build_app_manifest(install_callback_url: &str, app_url: &str) -> serde_json::Value {
     let redirect_url =
         install_callback_url.replace("/auth/github/callback", "/auth/github/app/callback");
-    // Host (with explicit port) for a human-readable App name; falls back to a
-    // generic label if the configured URL doesn't parse.
+    // Host+port for a human-readable App name; falls back if URL doesn't parse.
     let host = url::Url::parse(install_callback_url)
         .ok()
         .and_then(|u| {
@@ -184,15 +156,12 @@ struct ConversionOwner {
     login: String,
 }
 
-/// Exchange a single-use manifest `code` for the freshly-created App's
-/// credentials (id/slug/pem/secrets). The `code` IS the authorization — this is
-/// an **unauthenticated** POST; do NOT attach an App JWT (GitHub rejects it).
+/// Exchange a single-use manifest `code` for the new App's credentials.
+/// `code` IS the auth — unauthenticated POST, no App JWT.
 ///
-/// SECURITY: the `code` is a short-lived bearer capability and the response body
-/// carries the **private key**. Never log either. On any failure the returned
-/// error string carries the HTTP **status only** — the underlying `reqwest`
-/// error is dropped (its `Display` embeds the request URL, which contains the
-/// `code`), and the response body is never read into an error.
+/// SECURITY: never log `code` or the response (carries the private key).
+/// Errors surface HTTP status only — not `reqwest`'s error `Display` (embeds
+/// the code in the URL) nor the response body.
 pub async fn exchange_manifest_code(api_base: &str, code: &str) -> Result<CapturedApp, String> {
     let url = format!("{api_base}/app-manifests/{code}/conversions");
     let resp = reqwest::Client::new()
@@ -221,9 +190,8 @@ pub async fn exchange_manifest_code(api_base: &str, code: &str) -> Result<Captur
     })
 }
 
-/// Encrypt and persist a captured App as this instance's registration. Called
-/// by the manifest-callback handler (Phase 4b); `source` records provenance
-/// (e.g. `"manifest"`).
+/// Encrypt and persist a captured App as this instance's registration;
+/// `source` records provenance (e.g. `"manifest"`).
 pub async fn store_captured_app(
     pool: &SqlitePool,
     key: &CredentialKey,
@@ -256,11 +224,8 @@ pub async fn store_captured_app(
     Ok(())
 }
 
-/// Resolved GitHub auth handed to the bash tool and the system prompt. Carries
-/// a freshly-minted installation access token plus the bot identity used for
-/// commit attribution.
-///
-/// `token` is a bearer credential: redacted in `Debug`, never serialized.
+/// Resolved GitHub auth for the bash tool + system prompt: installation token
+/// plus bot commit identity. `token` is redacted in `Debug`, never serialized.
 #[derive(Clone)]
 pub struct GithubAuth {
     /// Installation access token (short-lived). Injected as `GH_TOKEN`.
@@ -271,9 +236,8 @@ pub struct GithubAuth {
     pub bot_login: String,
     /// `noreply` commit email for the bot account.
     pub bot_email: String,
-    /// The repos this agent can act on, for the system-prompt disclosure.
-    /// `None` = the full installation (no canvas restriction); `Some` = the
-    /// restricted effective set (canvas pool ∪ this agent's extras).
+    /// Repos this agent can act on: `None` = full installation,
+    /// `Some` = restricted set (canvas pool ∪ this agent's extras).
     pub effective_repos: Option<Vec<String>>,
 }
 
@@ -300,8 +264,7 @@ pub struct InstallationMeta {
     pub bot_user_id: Option<i64>,
 }
 
-/// Current epoch seconds. Isolated so token-minting can be reasoned about with
-/// an injected `now` in tests while production reads the system clock.
+/// Current epoch seconds; isolated so tests can inject `now`.
 pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -316,10 +279,8 @@ struct AppClaims {
     iss: String,
 }
 
-/// Mint a short-lived RS256 App JWT from the App id and PEM private key.
-///
-/// `iat` is backdated 60s to tolerate clock skew between us and GitHub (per
-/// GitHub's guidance); `exp` is 9 minutes out (GitHub rejects > 10).
+/// Mint a short-lived RS256 App JWT. `iat` is backdated 60s for clock skew;
+/// `exp` is 9 minutes out (GitHub rejects > 10).
 pub fn mk_app_jwt(app_id: &str, private_key_pem: &str, now: i64) -> Result<String, String> {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     let claims = AppClaims {
@@ -340,12 +301,9 @@ struct InstallationTokenResp {
     expires_at: String,
 }
 
-/// Mint an installation access token. When `repository_ids` is `Some`, the
-/// token is restricted to those repositories (by GitHub's stable numeric id);
-/// when `None`, it covers the full installation. Ids (not names) are used so a
-/// repo rename doesn't silently drop it from the scoped token.
-///
-/// Returns `(token, expires_at_epoch_secs)`.
+/// Mint an installation access token, restricted to `repository_ids` when
+/// `Some` (numeric ids, so a rename can't drop a repo from scope), full
+/// installation when `None`. Returns `(token, expires_at_epoch_secs)`.
 pub async fn mint_installation_token(
     creds: &AppCreds,
     installation_id: i64,
@@ -408,9 +366,8 @@ struct BotUser {
     id: i64,
 }
 
-/// Fetch installation metadata, then resolve the `{slug}[bot]` account id so a
-/// `noreply` commit email can be stored at connect time (keeping the per-turn
-/// auth resolver free of extra GitHub calls).
+/// Fetch installation metadata + the `{slug}[bot]` account id at connect time,
+/// keeping the per-turn auth resolver free of extra GitHub calls.
 pub async fn fetch_installation(
     creds: &AppCreds,
     installation_id: i64,
@@ -439,8 +396,7 @@ pub async fn fetch_installation(
         .await
         .map_err(|e| format!("decode failed: {e}"))?;
 
-    // Best-effort bot id lookup; a failure just falls back to a slug-only
-    // commit email at resolve time, so we don't fail the whole connect.
+    // Best-effort: failure falls back to a slug-only email, not a failed connect.
     let bot_login = format!("{}[bot]", inst.app_slug);
     let bot_user_id = fetch_bot_user_id(creds, &jwt, &bot_login).await;
 
@@ -483,9 +439,8 @@ struct CachedToken {
     expires_at: i64,
 }
 
-/// Stable signature of a repo-id set: `"ALL"` for the full installation (empty
-/// slice), else the sorted, deduped ids joined by `,`. Order-independent so the
-/// same pool always maps to one cache entry.
+/// Stable repo-set cache key: `"ALL"` for empty, else sorted deduped ids —
+/// order-independent so the same pool maps to one entry.
 fn repos_key(repository_ids: &[i64]) -> String {
     if repository_ids.is_empty() {
         return "ALL".to_string();
@@ -499,11 +454,9 @@ fn repos_key(repository_ids: &[i64]) -> String {
         .join(",")
 }
 
-/// Process-lifetime cache for the canvas installation token. Shared (cloned —
-/// `Arc`-backed) across every agent turn so concurrent agents reuse one token
-/// rather than each minting their own. Re-mints when absent, when the
-/// installation changed (reconnect), when the repo scope changed (pool edit),
-/// or within 60s of expiry.
+/// Process-lifetime installation-token cache, `Arc`-shared across agent turns
+/// so concurrent agents reuse one token. Re-mints when absent, on installation
+/// or repo-scope change, or within 60s of expiry.
 #[derive(Clone, Default)]
 pub struct GithubTokenCache {
     inner: Arc<Mutex<HashMap<String, CachedToken>>>,
@@ -514,10 +467,9 @@ impl GithubTokenCache {
         Self::default()
     }
 
-    /// Return a valid installation token for `installation_id` scoped to
-    /// `repository_ids` (empty = full installation), minting and caching a
-    /// fresh one if needed. The lock is held across the mint so a burst of
-    /// concurrent turns with the same scope collapses to a single token request.
+    /// Return a valid token for `installation_id` scoped to `repository_ids`
+    /// (empty = full installation), minting if needed. The lock is held across
+    /// the mint so a concurrent burst collapses to one token request.
     pub async fn get_or_mint(
         &self,
         creds: &AppCreds,
@@ -539,8 +491,7 @@ impl GithubTokenCache {
         };
         let (token, expires_at) =
             mint_installation_token(creds, installation_id, scope, now).await?;
-        // Drop entries for a reconnected installation or already expired so the
-        // map can't grow without bound across reconnects / scope churn.
+        // Evict stale/other-installation entries so the map stays bounded.
         guard.retain(|_, c| c.installation_id == installation_id && c.expires_at - now > 60);
         guard.insert(
             key,
@@ -554,8 +505,7 @@ impl GithubTokenCache {
     }
 }
 
-/// A repository the App is installed on — the "universe" the canvas pool draws
-/// from. Returned by [`list_installation_repositories`].
+/// A repository the App is installed on — the universe the canvas pool draws from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoInfo {
     pub id: i64,
@@ -573,10 +523,9 @@ struct RepoEntry {
     full_name: String,
 }
 
-/// List every repository the App is installed on (the universe), paging through
-/// GitHub's 100-per-page responses. Mints its own full-scope installation token
-/// directly (not via the shared per-turn cache, so a settings-page listing
-/// doesn't evict the agents' pool-scoped token).
+/// List every repository the App is installed on, paging 100/page. Mints its
+/// own full-scope token (bypassing the shared cache, so a settings-page
+/// listing can't evict the agents' pool-scoped token).
 pub async fn list_installation_repositories(
     creds: &AppCreds,
     installation_id: i64,
@@ -585,9 +534,7 @@ pub async fn list_installation_repositories(
     let (token, _) = mint_installation_token(creds, installation_id, None, now).await?;
     let client = reqwest::Client::new();
     let mut out = Vec::new();
-    // GitHub caps at 100/page; loop until a short page. Bounded at 50 pages
-    // (5000 repos) as a runaway guard; `truncated` flags hitting that bound on
-    // a still-full page so the cap isn't a silent omission.
+    // 50-page cap guards runaway pagination; `truncated` flags a silent cutoff.
     let mut truncated = true;
     for page in 1..=50 {
         let url = format!(
@@ -728,7 +675,6 @@ X008IIZD51/mmlfr6+6FKQeB\n\
         // 2026-06-17T01:00:00Z == 1781658000
         assert_eq!(expires_at, 1_781_658_000);
 
-        // Verify a real Bearer App JWT was sent (RS256, our app id).
         let reqs = server.received_requests().await.unwrap();
         let auth = reqs[0]
             .headers
@@ -924,10 +870,6 @@ X008IIZD51/mmlfr6+6FKQeB\n\
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Credential resolution (DB registration vs config/env)
-    // -------------------------------------------------------------------------
-
     async fn empty_pool() -> (tempfile::TempDir, SqlitePool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
@@ -981,18 +923,13 @@ X008IIZD51/mmlfr6+6FKQeB\n\
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Manifest builder + conversions exchange
-    // -------------------------------------------------------------------------
-
     #[test]
     fn manifest_has_minimal_write_permissions_and_app_callback_redirect() {
         let m = build_app_manifest(
             "https://saturn.example.com/api/v1/auth/github/callback",
             "https://saturn.example.com/",
         );
-        // Redirect target is the sibling app/callback; install callback is reused
-        // for callback_urls + setup_url.
+        // Redirect is the sibling app/callback; install callback fills the rest.
         assert_eq!(
             m["redirect_url"],
             "https://saturn.example.com/api/v1/auth/github/app/callback"
@@ -1059,9 +996,7 @@ X008IIZD51/mmlfr6+6FKQeB\n\
     #[tokio::test]
     async fn exchange_manifest_code_error_is_status_only_no_leak() {
         let server = MockServer::start().await;
-        // The error body echoes the code + a fake secret; the returned Err must
-        // contain NEITHER (the code is a bearer capability; the body can carry
-        // secrets).
+        // Body echoes the code + a fake secret; the returned Err must contain neither.
         Mock::given(method("POST"))
             .and(path("/app-manifests/supersecretcode/conversions"))
             .respond_with(
@@ -1070,8 +1005,7 @@ X008IIZD51/mmlfr6+6FKQeB\n\
             )
             .mount(&server)
             .await;
-        // `unwrap_err` would require CapturedApp: Debug — which it deliberately
-        // lacks (it carries the plaintext PEM). Match instead.
+        // Match, not unwrap_err: CapturedApp deliberately lacks Debug (plaintext PEM).
         let err = match exchange_manifest_code(&server.uri(), "supersecretcode").await {
             Err(e) => e,
             Ok(_) => panic!("expected conversion error"),
@@ -1174,8 +1108,7 @@ X008IIZD51/mmlfr6+6FKQeB\n\
         store_captured_app(&pool, &cred_key(), &captured(1, "s"), "manifest", None)
             .await
             .unwrap();
-        // Resolve with a DIFFERENT credential key. The decrypt fails — this must
-        // hard-stop as Unreadable, NOT silently fall back to the config App.
+        // Wrong key: must hard-stop as Unreadable, not fall back to the config App.
         let other = CredentialKey::from_secret("a-totally-different-credential-key-here");
         let r = resolve_app_credentials(&pool, &config_with_app(), &other).await;
         assert!(

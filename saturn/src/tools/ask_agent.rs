@@ -1,15 +1,9 @@
 //! ask_agent tool - ephemerally ask another agent a question.
 //!
-//! Forks the target agent into a one-turn ephemeral responder that inherits
-//! the target's history (via `ephemeral_history_snapshot_rowid`), answers the
-//! question via a callback, and then auto-terminates. The target's permanent
-//! history is untouched. Multiple parallel ask_agents against the same target
-//! run as concurrent forks — no serialization on the target's inbox.
-//!
-//! Forks see a reduced toolset (no write_file, no integration CRUD, etc.) to
-//! keep them aligned with their query-only contract. `spawn_agent` and
-//! recursive `ask_agent` are allowed but anything they spawn is forced
-//! ephemeral and cascade-terminates when this fork does.
+//! Forks the target into a one-turn ephemeral responder that inherits its
+//! history via `ephemeral_history_snapshot_rowid`, answers via callback, then
+//! auto-terminates — history stays untouched; parallel asks run as concurrent,
+//! non-serializing forks with a reduced toolset whose spawns cascade ephemeral.
 
 use super::{ToolContext, ToolResult};
 use crate::db::{self, MessageSender, MessageType};
@@ -18,14 +12,9 @@ use genai::chat::{ChatMessage, ChatRole, MessageContent, Tool};
 use serde_json::{json, Value};
 use tracing::info;
 
-/// The fork-specific guidance message injected into the fork's history at
-/// creation time. Lives as a `from_label='system'` row in the fork's
-/// `agent_history` (NOT as a system-prompt suffix) so the parent's
-/// system prompt stays byte-identical and the Anthropic prefix cache keeps
-/// hitting across the parent's recent turns AND across sibling ephemeral
-/// forks of the same parent. The cost trade-off is one extra row per fork;
-/// the benefit is many cached turns. Text is canonical in `fork_guidance` so
-/// the materialize-fork path can recognize and strip it.
+/// Injected into the fork's history as a `from_label='system'` row (not a
+/// system-prompt suffix) so the parent's prompt stays byte-identical for
+/// prefix-cache hits; canonical here so materialize-fork can strip it.
 const FORK_GUIDANCE: &str = crate::fork_guidance::ASK_FORK_GUIDANCE;
 
 pub fn tool() -> Tool {
@@ -81,8 +70,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         })
         .unwrap_or_default();
 
-    // Resolve name → agent. `get_agent_by_title` is deterministic now that
-    // the partial unique index enforces active-non-fork uniqueness.
+    // Deterministic: unique index enforces active-non-fork title uniqueness.
     let target = match db::get_agent_by_title(ctx.pool, target_name).await {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -109,10 +97,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // Forks are answer-only, not askable. Allowing this would make the
-    // parent-chain semantics fuzzy: whose snapshot? whose history? whose
-    // spawn callback? Cleanest rule: ephemeral targets are rejected at the
-    // boundary.
+    // Forks are answer-only — ask-a-fork would make ownership chains ambiguous.
     if target.ephemeral_parent_id.is_some() {
         return ToolResult::Error(format!(
             "Target agent '{}' is itself an ephemeral fork — forks are answer-only. \
@@ -121,25 +106,17 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    // Snapshot bound for inherited history. Snapshots just before the target's
-    // in-flight turn so a fork created mid-reply starts from the last settled
-    // turn rather than inheriting the target's half-finished one. NOTE: this
-    // read + the `create_ephemeral_agent` insert are not transactional — a
-    // parent-write between the two will land at rowid > snapshot and be
-    // invisible to the fork. Acceptable: ephemeral asks are best-effort, the
-    // fork still gets a consistent prefix.
+    // Snapshot taken pre-inflight so a mid-reply fork starts from the last
+    // settled turn; not transactional with the insert below, but the race is
+    // invisible and acceptable since asks are best-effort.
     let snapshot_rowid = match db::get_pre_inflight_snapshot_rowid(ctx.pool, &target.id).await {
         Ok(r) => r,
         Err(e) => return ToolResult::Error(format!("Failed to read parent snapshot: {}", e)),
     };
 
-    // Fork inherits target's identity verbatim — same title, role, workstream,
-    // system_prompt, model. Critical for prompt-cache hits: `build_system_prompt`
-    // is a pure function of these fields, so cache-stable across sibling forks
-    // AND the target's recent turns. The graph relationship lives in
-    // `ephemeral_parent_id`; fork's `parent_id` mirrors target's so the
-    // "spawned-vs-top-level" branch in build_system_prompt produces the same
-    // text. The asker is identifiable via the spawn callback's `asker` field.
+    // Fork inherits target's identity verbatim (title/role/workstream/
+    // system_prompt/model) so build_system_prompt stays cache-stable; parent_id
+    // mirrors target's (not asker's); fork/target link is ephemeral_parent_id.
     let fork = match db::create_ephemeral_agent(
         ctx.pool,
         &target.title,
@@ -158,24 +135,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to create ephemeral fork: {}", e)),
     };
 
-    // Post-creation setup. Each step here can fail independently and we don't
-    // have a unified transaction (the underlying db ops take `&SqlitePool`, not
-    // `&mut Transaction`). If any step fails, the fork exists with
-    // `idle_timeout_secs = 0` (immortal) and would never auto-terminate via
-    // idle — and partial state (e.g., callback created but message insert
-    // failed) would let the dispatcher wake the fork without the question
-    // context. Best-effort cleanup: on any error after fork creation, terminate
-    // the fork. lifecycle::terminate handles the partial-callback case (fails
-    // pending obligations + cleanup).
+    // No unified transaction (db ops take &SqlitePool, not &mut Transaction);
+    // mid-setup failure leaves an immortal fork (idle_timeout_secs=0) with
+    // partial state, so errors here terminate the fork via lifecycle::terminate.
     let setup_result = setup_fork(ctx, &fork, &target, question, &options, args).await;
     match setup_result {
         Ok((callback, msg)) => {
             emit_and_return(ctx, &fork, &target, &callback, &msg, question, options)
         }
         Err(err_msg) => {
-            // Best-effort: rollback the fork creation by terminating it.
-            // Errors from cleanup are logged but don't override the original
-            // error (which is more informative for the caller).
+            // Rollback via terminate; cleanup errors are logged, not surfaced.
             if let Err(e) = crate::lifecycle::terminate(
                 ctx.pool,
                 ctx.events,
@@ -197,10 +166,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
-/// Setup steps that run AFTER `create_ephemeral_agent`. Returns the callback
-/// and queued message on success, or an error string for the caller to
-/// propagate. On error, the caller terminates the fork to prevent an immortal
-/// orphan with partial state.
+/// Post-`create_ephemeral_agent` setup. Returns the callback + queued
+/// message, or an error for the caller to propagate (and terminate the fork).
 async fn setup_fork(
     ctx: &ToolContext<'_>,
     fork: &db::Agent,
@@ -209,9 +176,8 @@ async fn setup_fork(
     options: &[String],
     args: &Value,
 ) -> Result<(db::Callback, db::Message), String> {
-    // System-marker row in the fork's history. Lives as `from_label='system'`
-    // so it survives the trailing-non-self trim. Gets sorted after the
-    // inherited rows (higher rowid) and before the incoming question.
+    // System marker row (from_label='system') survives the trailing-non-self
+    // trim; sorts after inherited rows, before the incoming question.
     let marker = ChatMessage {
         role: ChatRole::System,
         content: MessageContent::from_text(FORK_GUIDANCE),
@@ -221,8 +187,7 @@ async fn setup_fork(
         .await
         .map_err(|e| format!("Failed to insert fork system marker: {}", e))?;
 
-    // Spawn callback: asker → fork. Fork's auto_terminate_after_callback hook
-    // fires when this callback resolves (fulfilled OR failed).
+    // Callback asker→fork; resolving it (either way) auto-terminates the fork.
     let expected_wait = args
         .get("expected_wait_secs")
         .and_then(|v| v.as_u64())
@@ -253,8 +218,7 @@ async fn setup_fork(
         .await
         .map_err(|e| format!("Failed to pin spawn callback: {}", e))?;
 
-    // Queue the question as a CallbackRequest message in the fork's inbox.
-    // The dispatcher picks the fork up on its next tick.
+    // Queue the question as a CallbackRequest; dispatcher picks it up next tick.
     let sender = MessageSender::Agent(ctx.agent_id.to_string());
     let msg = db::create_message(
         ctx.pool,
@@ -272,8 +236,8 @@ async fn setup_fork(
     Ok((callback, msg))
 }
 
-/// Emit the four SSE events and return success. Split from `exec` so the
-/// cleanup-on-error branch above doesn't have to thread these through.
+/// Emit the four SSE events and return success (split from `exec` so the
+/// error branch doesn't need to thread these through).
 fn emit_and_return(
     ctx: &ToolContext<'_>,
     fork: &db::Agent,
@@ -289,10 +253,7 @@ fn emit_and_return(
         ctx.events,
         SystemEvent::AgentSpawned {
             id: fork.id.clone(),
-            // Match the DB row — fork's `parent_id` is inherited from the
-            // target (for prompt-cache byte-identity in build_system_prompt),
-            // NOT the asker. The asker is identifiable via the spawn
-            // callback's `asker` field and via `AgentAskAgent`'s `asker_id`.
+            // parent_id inherited from target (not asker) — keeps prompt cache-stable.
             parent_id: fork.parent_id.clone(),
             title: fork.title.clone(),
             role: fork.role.clone(),
@@ -352,12 +313,8 @@ fn emit_and_return(
 mod tests {
     use super::*;
 
-    /// Locks the lead-with-value-props framing on `ask_agent`'s description.
-    /// The 2026-05-20 routing pass moved parallelism + zero-target-history to
-    /// the lead of the description because agents were defaulting to
-    /// `send_message` for read-only queries. If a future copy-edit weakens
-    /// any of these substrings, the discriminator language vs `send_message`
-    /// erodes and the default flip-flops.
+    /// Pins description framing (parallelism + zero-target-history) so edits
+    /// don't erode routing vs `send_message`.
     #[test]
     fn description_leads_with_parallelism_and_history_untouched() {
         let desc = tool().description.unwrap_or_default();

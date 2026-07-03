@@ -80,11 +80,8 @@ pub(super) fn handle_agent_spawned(
         let spawn_x = base_x + angle.cos() * offset;
         let spawn_y = base_y + angle.sin() * offset;
 
-        // Ephemerals: skip spawn edge entirely (their parent_id mirrors the
-        // *target's* parent, not the asker — drawing a spawn line would be
-        // misleading). The orbit relationship + asked-edge convey the actual
-        // semantic. For initial placement, anchor at the target so the orbit
-        // step's next frame lands the fork in the right ring.
+        // Ephemerals get no spawn edge (parent_id mirrors the target's parent,
+        // not the asker); anchor placement at the target so orbit lands the fork right.
         let is_ephemeral = node.ephemeral_parent_id.is_some();
         let (init_x, init_y) = if let Some(ref eph_pid) = node.ephemeral_parent_id {
             positions.read().xy(eph_pid).unwrap_or((spawn_x, spawn_y))
@@ -93,11 +90,8 @@ pub(super) fn handle_agent_spawned(
         };
         if !is_ephemeral {
             if let Some(ref pid) = parent_id {
-                // Mark it a spawn edge so it renders immediately. Without the
-                // flag `should_render()`/`opacity()` keep a traffic-free edge
-                // invisible until a reload rebuilds the graph from `/graph`
-                // (where `bootstrap` sets it) — the force sim, which ignores the
-                // flag, still applies the spring, so the line is felt but unseen.
+                // Mark spawn edge so it renders immediately — without the flag a
+                // traffic-free edge stays invisible while the sim still springs it.
                 g.ensure_edge(pid.clone(), id.clone()).is_spawn = true;
             }
         }
@@ -113,16 +107,9 @@ pub(super) fn handle_agent_spawned(
     sim.write().running = true;
 }
 
-/// A terminated persistent agent came back to life via `POST
-/// /agents/{id}/restore`. Idempotent + position-preserving:
-/// - Node still present (a lingering "DEAD" render from an in-session
-///   terminate, or one the restoring client placed optimistically): just flip
-///   it back to idle. Leave its position alone so the user's placement — or its
-///   pre-death spot — survives.
-/// - Node absent (it terminated before this session, or another client did the
-///   restore): add it fresh at a deterministic fallback position. The restoring
-///   client overwrites that with the click position right after this runs, so
-///   placement still wins on the client that initiated the restore.
+/// Agent restored via `POST /agents/{id}/restore`. Idempotent + position-
+/// preserving: node present → flip idle, keep position; absent → add at a
+/// fallback position (restoring client overwrites with the click position).
 pub(super) fn handle_agent_restored(
     ctx: SseSignals,
     id: String,
@@ -168,22 +155,16 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
         ..
     } = ctx;
 
-    // Defensive cleanup: drop any in-flight streaming preview for this
-    // agent. Termination is a clean cut — there will be no `stream_end`
-    // event to flush this naturally. Without this, an agent that
-    // terminates mid-stream leaves a pulsing "streaming" bubble in chat
-    // until the next session.
+    // Drop in-flight streaming preview: no `stream_end` follows termination,
+    // so a mid-stream terminate would leave a stale pulsing bubble in chat.
     {
         let mut st = streaming.write();
         st.streams.remove(&id);
         st.reasoning.remove(&id);
     }
 
-    // Detect ephemeral + snapshot color BEFORE mutating status. The dust
-    // matches the orbit ring the user just saw: workstream color if any,
-    // else the pre-terminated status stroke. Position is captured separately
-    // — if it's missing (race between spawn and terminate), we still remove
-    // the node but skip the burst rather than leaking a phantom node.
+    // Snapshot color BEFORE mutating status (dust matches the ring just seen);
+    // missing position (spawn/terminate race) removes the node, skips only the burst.
     let ephemeral_data: Option<(Option<(f64, f64)>, String)> = {
         let g = graph.read();
         match g.nodes.get(&id) {
@@ -201,9 +182,8 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
     };
 
     if let Some((pos, color)) = ephemeral_data {
-        // Ephemeral fork: dissolve, then remove the node so there isn't a
-        // static dead dot left behind. `sync_agent_ids` in the orbit step
-        // drops the stale id from `ephemeral_ids` on the next tick.
+        // Ephemeral fork: remove the node (no dead dot); orbit step's
+        // `sync_agent_ids` drops the stale id next tick.
         crate::trace!(
             "[status] terminate id={} path=ephemeral pos={:?} (remove node)",
             id,
@@ -235,10 +215,7 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
                 burst_count
             );
 
-            // Keep the rAF awake so the expiry sweep runs once the burst
-            // ends. The wake condition already covers
-            // `!particles.is_empty()`; this is belt-and-suspenders against
-            // any edge case where the rAF was already deep-idle.
+            // Keep the rAF awake so the expiry sweep runs after the burst.
             sim.write().running = true;
         } else {
             crate::trace_warn!(
@@ -247,8 +224,7 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
             );
         }
     } else {
-        // Persistent agent: existing behavior. Stay on canvas at the
-        // terminated rendering so users can see who died.
+        // Persistent agent: stays on canvas rendered as terminated.
         let ws_to_cleanup = {
             let mut g = graph.write();
             let prev_status = g.nodes.get(&id).map(|n| n.status.label()).unwrap_or("?");
@@ -282,10 +258,8 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
     }
     drop(ui_w);
 
-    // Clean asked-edge entries pointing to/from this agent. Normally the edge
-    // is removed when its callback resolves, but if SSE delivers
-    // `agent.terminated` ahead of the matching `callback.fulfilled` /
-    // `callback.failed` (e.g. cascade termination), the entry would leak.
+    // Clean asked-edges for this agent: if `agent.terminated` arrives ahead of
+    // the matching `callback.fulfilled`/`failed` (cascade), the entry leaks.
     asked_edges
         .write()
         .by_callback
@@ -305,22 +279,17 @@ pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String)
         "terminated" => AgentStatus::Terminated,
         _ => AgentStatus::Idle,
     };
-    // Drop any in-flight streaming preview when the agent leaves Executing.
-    // Same reason as the matching cleanup in `handle_agent_terminated`: a
-    // status transition off Executing means no further chunks will arrive
-    // for the current stream, so any lingering preview is stale.
+    // Leaving Executing means no more chunks arrive — drop stale preview.
     let leaves_executing = new_status != AgentStatus::Executing;
 
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         let prev = node.status.label();
-        // Keep `interrupted` set across the post-interruption idle tick so the
-        // indicator stays visible until the agent resumes work.
+        // Keep `interrupted` through the post-interrupt idle tick; clear on resume.
         if new_status == AgentStatus::Executing {
             node.interrupted = false;
         }
-        // Mirror Saturn's atomic clear: leaving errored (typically via /retry
-        // → status_changed{idle}) drops the banner alongside the status flip.
+        // Mirror Saturn's atomic clear: leaving errored drops the banner too.
         if new_status != AgentStatus::Errored {
             node.error_message = None;
         }
@@ -352,9 +321,7 @@ pub(super) fn handle_agent_errored(ctx: SseSignals, id: String, error_message: S
     let mut g = graph.write();
     if let Some(node) = g.nodes.get_mut(&id) {
         let prev = node.status.label();
-        // Both fields set here — the paired `agent.status_changed{errored}`
-        // event is idempotent on status. Setting both keeps us correct under
-        // either arrival order.
+        // Set both regardless of arrival order vs the paired status_changed{errored}.
         node.status = AgentStatus::Errored;
         node.error_message = Some(error_message);
         crate::trace!("[status] errored id={} {} -> errored", id, prev);
@@ -383,9 +350,8 @@ pub(super) fn handle_compaction_completed(ctx: SseSignals, agent_id: String) {
             node.compacting = false;
         }
     }
-    // Saturn rewrote this agent's history (N entries → 1 summary row); invalidate
-    // our cached view so the SSE buffer doesn't merge stale pre-compaction
-    // entries back in.
+    // History was rewritten (N entries → 1 summary); invalidate the cached view
+    // so stale pre-compaction entries don't merge back in.
     history_stream.write().invalidate(&agent_id);
 }
 
@@ -398,11 +364,8 @@ pub(super) fn handle_agent_interrupted(ctx: SseSignals, id: String) {
 }
 
 pub(super) fn handle_agent_stopped(ctx: SseSignals, id: String, was_executing: bool) {
-    // Saturn does NOT flip status here — the executor's post-turn cleanup handles
-    // Executing→Idle when the interrupted turn unwinds. We mirror the existing
-    // interrupted badge if a turn was actually in flight; otherwise (no-op stop
-    // on an idle agent) there's nothing to surface from the SSE side. The
-    // button's onclick handles toast feedback for the operator who pressed it.
+    // Saturn doesn't flip status here (post-turn cleanup handles Executing→Idle).
+    // Badge shows only if a turn was in flight; no-op stops surface nothing here.
     if !was_executing {
         return;
     }

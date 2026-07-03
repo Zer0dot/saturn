@@ -10,10 +10,6 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-// =============================================================================
-// Helpers
-// =============================================================================
-
 // Throwaway 2048-bit RSA key, generated solely for these tests.
 const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDAN+c2EN/RD7Vg\n\
@@ -127,10 +123,6 @@ fn extract_state_param(url: &str) -> Option<String> {
     None
 }
 
-// =============================================================================
-// Start endpoint
-// =============================================================================
-
 #[tokio::test]
 async fn start_requires_auth() {
     let mock = MockServer::start().await;
@@ -210,10 +202,6 @@ async fn start_redirects_to_install_page_and_sets_state_cookie() {
         "state cookie must be set"
     );
 }
-
-// =============================================================================
-// Callback endpoint
-// =============================================================================
 
 /// Assert a callback response redirects back to the visualizer with
 /// `github_auth=<status>` and (optionally) `code=<code>` query params appended.
@@ -540,10 +528,9 @@ async fn callback_success_writes_row_and_emits_event() {
     }
 }
 
-/// GitHub doesn't reliably echo the `state` nonce back to the Setup URL on a
-/// fresh install. With a valid state cookie + matching session, the callback
-/// must still succeed even when the `state` query param is absent — the cookie
-/// (uid binding), not the query nonce, is the required protection.
+/// GitHub doesn't reliably echo `state` back to a fresh-install Setup URL;
+/// the callback must still succeed via the state cookie (uid binding) alone,
+/// without the query param.
 #[tokio::test]
 async fn callback_succeeds_without_state_param() {
     let mock = MockServer::start().await;
@@ -586,10 +573,9 @@ async fn callback_succeeds_without_state_param() {
     );
 }
 
-/// A stale session cookie (pointing at a user row that no longer exists, e.g.
-/// after a DB wipe mid-debug) must redirect with `code=session_lost` — NOT
-/// return raw 401 JSON. The callback is a public route precisely so the auth
-/// middleware can't short-circuit this UX.
+/// A stale session cookie (user row deleted, e.g. DB wipe) must redirect with
+/// `code=session_lost`, not raw 401 JSON — the callback is a public route so
+/// auth middleware can't short-circuit this UX.
 #[tokio::test]
 async fn callback_stale_session_redirects_with_session_lost() {
     let mock = MockServer::start().await;
@@ -681,10 +667,6 @@ async fn callback_without_session_redirects_with_session_lost() {
 
     assert_callback_redirect(&resp, "error", Some("session_lost"));
 }
-
-// =============================================================================
-// Status endpoint
-// =============================================================================
 
 #[tokio::test]
 async fn status_requires_auth() {
@@ -790,11 +772,9 @@ async fn status_connected_reports_installation() {
     assert_eq!(body["connected_by"]["display_name"], "alice");
 }
 
-/// A stored App registration whose private key won't decrypt with this
-/// instance's credential key (garbage ciphertext) must surface as `key_error`
-/// — even when valid config/env App credentials are ALSO present. The stored
-/// row hard-stops; it must never silently fall back to the config App (which
-/// would mint tokens as a different App).
+/// A stored App registration whose key won't decrypt must surface as
+/// `key_error`, even with valid config/env credentials also present — it
+/// hard-stops rather than silently falling back to the config App.
 #[tokio::test]
 async fn status_reports_key_error_when_stored_key_unreadable() {
     let mock = MockServer::start().await;
@@ -835,9 +815,8 @@ async fn status_reports_key_error_when_stored_key_unreadable() {
     assert_eq!(body["configured"], serde_json::Value::Bool(false));
 }
 
-/// The authed `/repositories` endpoint must reject with a distinct
-/// `github_key_error` (503) when the stored App key is unreadable — fail closed
-/// at the HTTP boundary, never minting via the config App.
+/// `/repositories` must reject with `github_key_error` (503) when the stored
+/// App key is unreadable — fail closed, never minting via the config App.
 #[tokio::test]
 async fn repositories_returns_key_error_when_stored_key_unreadable() {
     let mock = MockServer::start().await;
@@ -876,10 +855,6 @@ async fn repositories_returns_key_error_when_stored_key_unreadable() {
     // The config App must NOT have been used — no GitHub call was made.
     assert!(mock.received_requests().await.unwrap().is_empty());
 }
-
-// =============================================================================
-// Repo pool endpoints (Phase 2)
-// =============================================================================
 
 /// Mount the token-mint + installation-repositories endpoints used by the
 /// `/repositories` and `/pool` handlers.
@@ -1270,10 +1245,6 @@ async fn disconnect_clears_agent_extras() {
     );
 }
 
-// =============================================================================
-// Disconnect endpoint
-// =============================================================================
-
 #[tokio::test]
 async fn disconnect_requires_auth() {
     let (app, _) = test_app_with_config(unconfigured_github_config()).await;
@@ -1338,10 +1309,6 @@ async fn disconnect_clears_row_and_emits_event() {
         other => panic!("unexpected event: {:?}", other),
     }
 }
-
-// =============================================================================
-// Manifest provisioning endpoints (Phase 4b)
-// =============================================================================
 
 /// Read a response body as text (HTML form).
 async fn body_text(resp: axum::response::Response) -> String {

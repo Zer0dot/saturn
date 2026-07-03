@@ -1,14 +1,8 @@
 //! `create_http_integration` agent tool.
 //!
-//! Lets an agent register a new HTTP integration for itself. When
-//! `auth_kind != "none"`, the tool triggers the existing `ask_user` flow to
-//! collect the credential from the user; persistence happens in
-//! `src/api/messages.rs::handle_callback_response` once the user answers
-//! (looking for `callback.purpose == "integration_credential"`).
-//!
-//! On success the integration row is written immediately. The actual tool
-//! the agent will call (with name `tool_name`) becomes available on the next
-//! turn via the existing executor tool-injection path.
+//! Registers an HTTP integration; if `auth_kind != "none"`, asks the user for
+//! the credential via `ask_user` (persisted in `handle_callback_response` on
+//! answer). Row is written immediately; the tool becomes callable next turn.
 
 use super::{ToolContext, ToolResult};
 use crate::api::integrations::{http_credential_status, CredentialStatus, HttpAuthKind};
@@ -70,7 +64,6 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    // -- Argument extraction & validation --
     let name = match args.get("name").and_then(|v| v.as_str()) {
         Some(n) if !n.is_empty() => n,
         _ => return ToolResult::Error("Missing or empty 'name'".into()),
@@ -79,13 +72,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Some(u) if !u.is_empty() => u,
         _ => return ToolResult::Error("Missing or empty 'url'".into()),
     };
-    // SSRF guard: reject URLs that resolve to non-public addresses (cloud
-    // metadata, loopback, RFC1918, link-local, etc.) at create time. Catches
-    // the obvious case with a clear agent-visible error. Note: URLs with
-    // `{{placeholder}}` in the path/query are fine — the host stays static
-    // and gets validated. URLs that template the *host itself* are rejected
-    // here because they fail DNS resolution (intentional — host-templating
-    // would be its own SSRF vector at runtime).
+    // SSRF guard: rejects non-public targets (metadata/loopback/RFC1918/link-local);
+    // {{placeholder}} host templating intentionally fails DNS (SSRF vector).
     if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(url) {
         return ToolResult::Error(format!("URL rejected: {}", reason));
     }
@@ -125,28 +113,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    // Format + builtin collision + per-agent collision are now in a
-    // single helper shared with the REST POST path so the two entry
-    // points stay in lockstep.
+    // Shared with the REST POST path so both entry points enforce the same rules.
     if let Err(msg) =
         super::validate_http_integration_tool_name(ctx.pool, ctx.agent_id, tool_name).await
     {
         return ToolResult::Error(msg);
     }
 
-    // headers — accept object, default to empty
     let headers_json = args.get("headers").cloned().unwrap_or_else(|| json!({}));
-    // Forbidden-header gate: Authorization/Cookie/Host/Proxy-* never enter
-    // stored config — auth goes through the credential flow, and the runtime
-    // refuses to send these (see `ssrf_guard::validate_header_names`).
+    // Auth headers (Authorization/Cookie/Host/Proxy-*) barred — use the credential flow.
     if let Some(obj) = headers_json.as_object() {
         if let Err(msg) = super::ssrf_guard::validate_header_names(obj.keys().map(String::as_str)) {
             return ToolResult::Error(msg);
         }
     }
 
-    // -- Build config (matching the API-side HttpIntegrationConfig shape so
-    // the visualizer can read from either entry point) --
+    // Mirrors API-side HttpIntegrationConfig so visualizer reads both entry points alike.
     let auth_kind_enum = match auth_kind.as_str() {
         "none" => HttpAuthKind::None,
         "bearer" => HttpAuthKind::Bearer,
@@ -175,7 +157,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("Failed to serialize config: {}", e)),
     };
 
-    // -- Persist the integration row & connect it to this agent --
     let integration = match db::create_integration(
         ctx.pool,
         "http",
@@ -210,7 +191,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // -- If no auth required, we're done --
     if auth_kind == "none" {
         info!(
             agent_id = %ctx.agent_id,
@@ -228,7 +208,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }));
     }
 
-    // -- Otherwise create a callback to ask the user for the credential --
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a.title,
         _ => ctx.agent_id.to_string(),

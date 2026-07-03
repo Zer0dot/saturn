@@ -8,10 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use genai::chat::{ChatMessage, ChatRole, MessageContent};
 
-/// Fork-specific guidance injected into the fork's history at creation time.
-/// Shares `ask_agent`'s marker text (one source of truth in `fork_guidance`) —
-/// the user-asker path produces an identical fork shape so the LLM sees the
-/// same context regardless of who asked.
+/// Fork-guidance marker text, shared with `ask_agent` so user-asked forks
+/// produce an identical fork shape to agent-asked ones.
 const USER_ASK_FORK_GUIDANCE: &str = crate::fork_guidance::ASK_FORK_GUIDANCE;
 
 #[derive(serde::Deserialize)]
@@ -28,18 +26,15 @@ struct AskAgentResponse {
     callback_id: String,
 }
 
-/// `POST /agents/{id}/ask` — user-asks-agent endpoint. Mirrors the
-/// `ask_agent` tool's `exec` but constructs the callback with
-/// `MessageSender::User(...)` so the callback chain is rooted at the user.
+/// `POST /agents/{id}/ask` — mirrors the `ask_agent` tool but roots the
+/// callback chain at `MessageSender::User(...)`.
 pub(super) async fn ask_agent_as_user(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(target_id): Path<String>,
     Json(body): Json<AskAgentRequest>,
 ) -> Response {
-    // Validate target: must exist, not be terminated, and not itself be a
-    // fork (forks are answer-only; rejecting ephemeral targets at the
-    // boundary mirrors the agent-side `ask_agent` tool).
+    // Target must exist, live, and be persistent — forks are answer-only.
     let target = match require_live_persistent_agent(
         &state.pool,
         &target_id,
@@ -54,9 +49,7 @@ pub(super) async fn ask_agent_as_user(
         Err(resp) => return resp,
     };
 
-    // Snapshot just before the target's in-flight turn so a fork created while
-    // the target is mid-reply starts from its last settled turn, not the
-    // half-finished one.
+    // Snapshot pre-inflight so the fork starts from the target's last settled turn.
     let snapshot_rowid = match db::get_pre_inflight_snapshot_rowid(&state.pool, &target_id).await {
         Ok(r) => r,
         Err(e) => return db_error(e),
@@ -80,9 +73,7 @@ pub(super) async fn ask_agent_as_user(
         Err(e) => return db_error(e),
     };
 
-    // Post-creation setup: marker row, callback, pin, queued question. On
-    // any failure, terminate the fork to roll back (matches ask_agent tool's
-    // cleanup contract — no immortal orphans with partial state).
+    // On failure below, the fork is terminated to roll back this setup.
     let setup = async {
         let marker = ChatMessage {
             role: ChatRole::System,
@@ -203,9 +194,8 @@ pub(super) async fn ask_agent_as_user(
         },
     );
 
-    // 202 Accepted: the fork is created synchronously, but its answer arrives
-    // asynchronously (SSE + persisted `response_payload`). `Location` points at
-    // the callback so a client can poll `GET /callbacks/{id}` for the result.
+    // 202: fork created sync; answer arrives async (SSE + `response_payload`).
+    // Location points at the callback for polling `GET /callbacks/{id}`.
     let location = format!("/api/v1/callbacks/{}", callback.id);
     (
         StatusCode::ACCEPTED,
@@ -223,18 +213,13 @@ pub(super) struct UseSkillRequest {
     name: String,
     #[serde(default)]
     inputs: serde_json::Value,
-    /// "contextual" (default) | "isolated". "inline" is rejected — there's no
-    /// user turn to run a procedure inline in.
+    /// "contextual" (default) | "isolated" — "inline" needs a caller turn.
     mode: Option<String>,
 }
 
-/// `POST /agents/{id}/use_skill` — user invokes a skill, hosted on agent
-/// `{id}`. This is the legitimate channel for skills marked
-/// `disable-model-invocation` (which the agent-side `use_skill` tool refuses):
-/// the human is the actor, not the model. The host agent supplies the fork's
-/// lineage + model default and, in `contextual` mode, the inherited history.
-/// The result returns to the user via the callback's user-asker fulfillment
-/// path (`response_payload` + `UserCallbackFulfilled` SSE).
+/// `POST /agents/{id}/use_skill` — user invokes a skill hosted on agent `{id}`.
+/// Legitimate channel for `disable-model-invocation` skills (agent tool refuses them).
+/// Result returns via the callback's user-asker path (`response_payload` + SSE).
 pub(super) async fn use_skill_as_user(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
@@ -286,9 +271,7 @@ pub(super) async fn use_skill_as_user(
         Err(resp) => return resp,
     };
 
-    // Resolve the skill. User invocation honors `user_invocable` (the inverse
-    // of the agent gate) but NOT `disable_model_invocation` — that's the whole
-    // point of this endpoint.
+    // Honors user_invocable, not disable_model_invocation — that's the point.
     let skill = match db::get_skill(&state.pool, &body.name).await {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -341,8 +324,7 @@ pub(super) async fn use_skill_as_user(
     };
 
     let snapshot = if mode == "contextual" {
-        // Start from the host's last settled turn — exclude any turn it's
-        // currently mid-way through processing.
+        // Start from host's last settled turn, excluding any in-flight turn.
         match db::get_pre_inflight_snapshot_rowid(&state.pool, &host_id).await {
             Ok(r) => r,
             Err(e) => return db_error(e),

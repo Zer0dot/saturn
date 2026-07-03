@@ -3,10 +3,6 @@ use serde::Deserialize;
 use super::{get, post, put, AuthError, BASE_URL};
 use crate::models::User;
 
-// ============================================================================
-// Auth endpoints — see docs/api/http.md → Auth, docs/api/models.md → User
-// ============================================================================
-
 #[derive(Debug, Deserialize)]
 struct ApiErrorBody {
     #[serde(default)]
@@ -16,11 +12,8 @@ struct ApiErrorBody {
     code: String,
 }
 
-/// `POST /login {display_name, timezone?}` — creates or fetches the user,
-/// sets the `saturn_session` cookie. The browser handles cookie storage
-/// automatically. `timezone` is the browser's IANA zone name; if `None`,
-/// the field is omitted from the body (server keeps any previously-stored
-/// value rather than clearing it).
+/// `POST /login {display_name, timezone?}` — creates/fetches the user, sets the
+/// session cookie. `timezone` omitted → server keeps any previously-stored value.
 pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, AuthError> {
     let mut body = serde_json::json!({ "display_name": display_name });
     if let Some(tz) = timezone {
@@ -41,7 +34,6 @@ pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, A
             .map_err(|e| AuthError::Network(format!("login parse failed: {e}")));
     }
     if status == 400 {
-        // Try to parse the structured error body for the user-facing message.
         let msg = resp
             .json::<ApiErrorBody>()
             .await
@@ -54,11 +46,8 @@ pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, A
     )))
 }
 
-/// `PUT /me/display-name {display_name}` — rename the current user. Primary
-/// use case: edge-OAuth onboarding where Saturn auto-provisioned the row
-/// with a `user-<8hex>` fallback (name collision) and the user wants a real
-/// name. Trimmed + 64-char cap + reserved `"system"` rejected server-side;
-/// collisions with existing users / active agent titles return 409.
+/// `PUT /me/display-name {display_name}` — rename current user (e.g. an OAuth
+/// fallback `user-<8hex>`). Rejects >64 chars, `"system"`, name collisions (409).
 pub async fn set_display_name(display_name: &str) -> Result<User, AuthError> {
     let body = serde_json::json!({ "display_name": display_name });
     let resp = put(&format!("{BASE_URL}/me/display-name"))
@@ -95,8 +84,7 @@ pub async fn set_display_name(display_name: &str) -> Result<User, AuthError> {
     )))
 }
 
-/// `PUT /me/timezone {timezone}` — set, change, or clear the stored zone.
-/// `Some(tz)` writes; `None` sends JSON null to clear.
+/// `PUT /me/timezone {timezone}` — `Some(tz)` writes, `None` clears (JSON null).
 pub async fn set_timezone(timezone: Option<&str>) -> Result<(), AuthError> {
     let body = serde_json::json!({
         "timezone": timezone.map_or(serde_json::Value::Null, |s| s.into()),
@@ -120,8 +108,7 @@ pub async fn set_timezone(timezone: Option<&str>) -> Result<(), AuthError> {
     )))
 }
 
-/// `POST /logout` — clears the session cookie. Best-effort: callers usually
-/// ignore the result and clear local state regardless.
+/// `POST /logout` — clears cookie; best-effort, caller clears state regardless.
 pub async fn logout() -> Result<(), AuthError> {
     let resp = post(&format!("{BASE_URL}/logout"))
         .send()
@@ -139,8 +126,7 @@ pub async fn logout() -> Result<(), AuthError> {
     }
 }
 
-/// `GET /me` — returns the current user, or `Unauthorized` if there's no
-/// valid session cookie. Used for the initial bootstrap probe.
+/// `GET /me` — current user, or `Unauthorized`; used for the bootstrap probe.
 pub async fn fetch_me() -> Result<User, AuthError> {
     let resp = get(&format!("{BASE_URL}/me"))
         .send()
@@ -161,8 +147,7 @@ pub async fn fetch_me() -> Result<User, AuthError> {
     )))
 }
 
-/// `GET /users` — full list of users who've ever logged in. Used to resolve
-/// sender display names for multi-user message attribution. Not called in the
+/// `GET /users` — all users ever logged in; resolves sender names for attribution.
 pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
     let resp = get(&format!("{BASE_URL}/users"))
         .send()

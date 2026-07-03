@@ -1,14 +1,9 @@
-//! `attach_integration` tool — let agents attach themselves to an existing
-//! integration (HTTP / MCP / schedule / webhook). Behavior is integration-
-//! kind-aware:
-//! - **http**: requires `config.tool_name`; collision-checked against
-//!   builtins + the agent's existing HTTP tool names.
-//! - **mcp**: namespace is `mcp_<integration_title>_<tool>`.
-//!   Collision-checked against the agent's existing MCP integrations'
-//!   titles. Tool catalog surfaces on the next turn (no re-register —
-//!   the supervisor's handle is canvas-wide).
-//! - **schedule** / **webhook**: trigger-shaped, no tool namespace —
-//!   attaching just adds the agent to the trigger's fanout list.
+//! `attach_integration` tool — attach an agent to an existing integration
+//! (HTTP / MCP / schedule / webhook); kind-aware:
+//! - **http**: needs `config.tool_name`; checked vs builtins + agent's other HTTP tools.
+//! - **mcp**: namespaced `mcp_<title>_<tool>`; checked vs the agent's other MCP titles;
+//!   no re-register — tools surface next turn.
+//! - **schedule**/**webhook**: no namespace — just joins the trigger's fanout list.
 
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -41,7 +36,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'integration_id'".into());
     };
 
-    // Validate integration exists.
     let integration = match db::get_integration(ctx.pool, integration_id).await {
         Ok(Some(i)) => i,
         Ok(None) => {
@@ -109,9 +103,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     ));
                 }
             }
-            // Surface the supervisor's current view of the integration so the
-            // agent knows whether tools are ready on next turn or whether the
-            // upstream creator is still collecting credentials.
+            // Surface status: tools ready now, or upstream still collecting credentials.
             let status = integration
                 .config
                 .get("status")
@@ -167,8 +159,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             })
         }
         "schedule" | "webhook" => {
-            // Triggers don't expose tools to the agent — attaching just adds
-            // them to the trigger's fanout. No tool-namespace collision.
+            // Triggers just add the agent to the fanout list — no tool namespace/collision.
             let kind_label = if integration.kind == "schedule" {
                 "schedule"
             } else {
@@ -192,7 +183,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     };
 
-    // Insert the agent_integrations row.
     if let Err(e) = db::create_agent_integration(ctx.pool, ctx.agent_id, integration_id).await {
         return ToolResult::Error(format!("Failed to attach: {}", e));
     }

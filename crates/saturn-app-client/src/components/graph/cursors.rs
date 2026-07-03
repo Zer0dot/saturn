@@ -2,9 +2,8 @@ use dioxus::prelude::*;
 
 use crate::models::{CurrentUserState, PresenceState};
 
-/// Renders remote users' cursors as colored dots with name labels in the
-/// SVG graph layer. Each cursor is positioned at world coordinates (the
-/// parent `<g>` already applies the camera transform).
+/// Renders remote users' cursors as colored dots with name labels, in world
+/// coordinates (parent `<g>` already applies the camera transform).
 #[component]
 pub fn RemoteCursors() -> Element {
     let presence = use_context::<Signal<PresenceState>>();
@@ -29,10 +28,10 @@ pub fn RemoteCursors() -> Element {
             g {
                 key: "{cursor.user_id}",
                 pointer_events: "none",
-                // CSS transition smooths the 30Hz position updates
+                // CSS transition smooths 30Hz position updates
                 style: "transition: transform 50ms linear;",
                 transform: "translate({cursor.world_x}, {cursor.world_y})",
-                // Arrow cursor shape — tip at origin, angled like a default pointer
+                // Arrow shape, tip at origin
                 path {
                     d: "M 0 0 L 4 14 L 7 10 L 12 12 L 5.5 7.5 L 10 5.5 Z",
                     fill: "{cursor.color}",
@@ -40,7 +39,6 @@ pub fn RemoteCursors() -> Element {
                     stroke_width: "1",
                     opacity: "0.9",
                 }
-                // Name label
                 text {
                     x: "14",
                     y: "16",

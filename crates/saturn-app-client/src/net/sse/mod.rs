@@ -79,12 +79,9 @@ const EVENT_NAMES: &[&str] = &[
     "agent.compaction_completed",
     "agent.interrupted",
     "agent.stopped",
-    // `agents.stopped_all` + `agents.inboxes_cleared` are deliberately NOT
-    // registered. The per-agent companions (`agent.stopped` + per-row
-    // `message.deleted { reason: "cleared" }`) drive node visual state; the
-    // aggregate events are operator-toast-only and each toolbar handler uses
-    // the HTTP response body directly. Add handlers here if multiplayer wants
-    // other viewers to see "operator wiped everything" feedback.
+    // agents.stopped_all / inboxes_cleared aren't registered: per-agent
+    // agent.stopped + message.deleted{reason:cleared} drive node visuals;
+    // aggregates are toast-only (toolbar reads the HTTP response directly).
     "agent.stream_chunk",
     "agent.reasoning_chunk",
     "agent.stream_end",
@@ -132,10 +129,8 @@ pub fn connect_sse(ctx: SseSignals) {
         c.reconnect_attempts = 0;
         c.reconnecting = false;
         drop(c);
-        // Dispatcher pause is in-memory only Saturn-side, so the state can flip
-        // during our disconnect window. Re-fetch on every (re)connect so the
-        // banner reflects truth instead of relying on whatever the last
-        // observed SSE event said.
+        // Dispatcher pause is in-memory-only Saturn-side and can flip during a
+        // disconnect; refetch on every (re)connect instead of trusting stale SSE.
         wasm_bindgen_futures::spawn_local(async move {
             if let Ok(status) = crate::net::api::fetch_dispatcher_status().await {
                 if let Ok(mut d) = dispatcher_bootstrap.try_write() {
@@ -144,10 +139,8 @@ pub fn connect_sse(ctx: SseSignals) {
                 }
             }
         });
-        // Re-backfill the open agent's Asked tab: asks created (or resolved)
-        // during the disconnect window never arrived via SSE. Cursor-preserving
-        // (`merge_refresh`) so scroll pagination is undisturbed; the upsert
-        // dedups against rows already shown.
+        // Backfills the open agent's Asked tab: asks (created/resolved) during the
+        // disconnect window missed SSE; merge_refresh dedups, preserves scroll pos.
         if let Some(id) = ui_open.read().selected_node.clone() {
             if !id.is_empty() && !id.starts_with("local-") {
                 wasm_bindgen_futures::spawn_local(async move {
@@ -179,9 +172,7 @@ pub fn connect_sse(ctx: SseSignals) {
     es_rc.set_onerror(Some(on_error.as_ref().unchecked_ref()));
     on_error.forget();
 
-    // One named listener per event for browser-side filtering, but each
-    // listener parses the payload once and forwards the typed variant to
-    // the central dispatch.
+    // One listener per event; parses once, forwards to central dispatch.
     for name in EVENT_NAMES {
         register_event(&es_rc, name, ctx);
     }
@@ -367,9 +358,8 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
                 },
             );
         }
-        // No asked-edge for user-asker: no user node to anchor to. The fork
-        // orbiting the target already conveys "something is happening at that
-        // target". Asker provenance + Q&A history lives in the Asked tab.
+        // No asked-edge for user-asker (no user node to anchor to) — the orbiting
+        // fork conveys activity; provenance + Q&A live in the Asked tab.
         SseEvent::UserAskAgent {
             user_id,
             target_id,

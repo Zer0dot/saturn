@@ -13,10 +13,7 @@ pub fn human_readable_schedule(integration: &Integration) -> String {
         return String::new();
     };
 
-    // Saturn publishes next_fire_at/last_fire_at on the envelope per the
-    // contract docs, but live responses also place them inside `config`.
-    // Prefer envelope; fall back to config so the timezone-aware renderer
-    // gets a real value either way.
+    // next_fire_at is on both envelope (contract) and config; prefer envelope.
     let next_fire_at = integration.next_fire_at.or(cfg.next_fire_at);
 
     if cfg.oneshot {
@@ -28,8 +25,7 @@ pub fn human_readable_schedule(integration: &Integration) -> String {
     }
 
     let cron_str = cfg.cron.as_deref().unwrap_or("");
-    // Pass next_fire_at so the cron renders in the user's local timezone
-    // (Saturn evaluates in UTC; the literal cron fields would otherwise lie).
+    // next_fire_at makes the cron render in local tz (Saturn evaluates in UTC).
     let when =
         human_readable_cron(cron_str, next_fire_at).unwrap_or_else(|| format!("Cron: {cron_str}"));
 

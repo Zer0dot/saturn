@@ -1,8 +1,7 @@
 use super::{post, BASE_URL};
 
-/// Upload a canvas export archive. On success the runtime stages it and
-/// restarts to apply — the caller should surface a "reconnecting" state and
-/// reload once the server is back.
+/// Upload a canvas export archive; runtime stages it and restarts to apply.
+/// Caller should surface a "reconnecting" state and reload once back.
 pub async fn import_canvas(file: &web_sys::File) -> Result<(), String> {
     let form_data = web_sys::FormData::new().map_err(|e| format!("FormData::new failed: {e:?}"))?;
     form_data

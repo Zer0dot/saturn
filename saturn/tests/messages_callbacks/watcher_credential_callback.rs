@@ -1,9 +1,8 @@
-//! Real-handler lock: answering a `watcher_credential` callback through the API
-//! must append a `credential_refs` entry carrying the new credential's stable
-//! id (`source_credential_id`), not just its name. The hand-simulated test in
-//! `tools_watcher_crud.rs` mimics the SQL; this drives the actual
-//! `handle_callback_response`, so a regression in `messages.rs` (dropping the
-//! id from the appended ref) is caught here.
+//! Drives the real `handle_callback_response`, not the hand-simulated SQL in
+//! `tools_watcher_crud.rs`: answering a `watcher_credential` callback must
+//! append a `credential_refs` entry with the credential's stable id
+//! (`source_credential_id`), not just its name — pins against a
+//! `messages.rs` regression that drops the id.
 
 use crate::common::{create_test_agent, test_app_authed};
 use axum::body::Body;

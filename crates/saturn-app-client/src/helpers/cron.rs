@@ -1,24 +1,14 @@
-//! Render 6-field cron expressions (sec min hour dom month dow) as English
-//! for the schedule UI. Saturn uses the `cron` 0.12 flavor — 6 or 7 fields,
-//! NOT 5-field POSIX. We match a small set of common shapes; anything
-//! unrecognized falls back to the raw expression.
-//!
-//! Saturn evaluates cron in UTC. To render in the user's local timezone, the
-//! caller passes the next-fire epoch second; we extract local hour/minute/
-//! day-of-week from it via the browser's locale-aware Date object. Without
-//! a `next_fire_at`, we fall back to the cron's literal numeric fields
-//! (which are UTC and may mislead users not in UTC).
+//! Render 6-field cron expressions (sec min hour dom month dow, NOT 5-field
+//! POSIX) as English for the schedule UI; unrecognized shapes fall back to
+//! the raw expression. Saturn evaluates cron in UTC; passing `next_fire_at`
+//! (epoch secs) renders local time via the browser's Date, else falls back
+//! to the cron's literal UTC fields.
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 
-/// Convert a cron expression to a human-readable description.
-/// `next_fire_at` (epoch seconds, UTC) drives local-timezone rendering for
-/// patterns where time-of-day matters; pass `None` to fall back to the
-/// cron's literal UTC fields.
-///
-/// Returns `None` if we can't recognize the pattern — caller should fall
-/// back to displaying the raw cron string.
+/// Convert a cron expression to a human-readable description; `None` if
+/// unrecognized, so the caller can fall back to the raw cron string.
 pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<String> {
     let parts: Vec<&str> = cron.split_whitespace().collect();
     if parts.len() < 6 || parts.len() > 7 {
@@ -33,8 +23,7 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
     let dom_any = matches!(dom, "*" | "?");
     let dow_any = matches!(dow, "*" | "?");
 
-    // Every N minutes: 0 */N * ? * * (or * for ?/dom/dow). No time-of-day,
-    // no tz issue.
+    // Every N minutes: 0 */N * ? * * — no time-of-day, no tz issue.
     if let Some(n) = step_after_star(min) {
         if hour == "*" && dom_any && dow_any {
             return Some(if n == 1 {
@@ -63,12 +52,8 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
         }
     }
 
-    // Daily/weekly/monthly with time-of-day. Cron is UTC; convert to the
-    // user's local hour/minute. Prefer `next_fire_at` (DST-correct for the
-    // specific firing) when available; otherwise shift by the browser's
-    // current tz offset (good enough for daily / monthly patterns; weekly
-    // DOW may be off by a day across midnight wraps until next_fire_at
-    // is wired up — known v1 gap).
+    // Time-of-day fields (UTC): prefer next_fire_at (DST-correct) over tz-shift
+    // — tz-shift can land weekly DOW on the wrong day across midnight wraps.
     let local = next_fire_at.and_then(local_components);
     let (h, m) = match (local, parse_int(min), parse_int(hour)) {
         (Some(c), _, _) => (c.hour, c.minute),
@@ -80,8 +65,7 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
         return Some(format!("Every day at {}", fmt_time(h, m)));
     }
     if dom_any {
-        // Weekly. Prefer local DOW; the cron's UTC day can be a different
-        // weekday after timezone shift.
+        // Weekly: prefer local DOW — cron's UTC day can shift to a different weekday.
         if let Some(c) = local {
             if let Some(name) = local_dow_name(c.day_of_week) {
                 return Some(format!("Every {name} at {}", fmt_time(h, m)));
@@ -98,8 +82,8 @@ pub fn human_readable_cron(cron: &str, next_fire_at: Option<i64>) -> Option<Stri
     None
 }
 
-/// Convert a UTC (hour, minute) to local using the browser's current
-/// timezone offset. Wraps across midnight. Native target is a no-op.
+/// Convert UTC (hour, minute) to local via the browser's tz offset (wraps
+/// across midnight); no-op on the native target.
 #[cfg(target_arch = "wasm32")]
 fn utc_to_local_hm(hour: u32, minute: u32) -> (u32, u32) {
     let offset_min = js_sys::Date::new_0().get_timezone_offset() as i32;
@@ -133,8 +117,7 @@ fn local_components(epoch_secs: i64) -> Option<LocalTime> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn local_components(_epoch_secs: i64) -> Option<LocalTime> {
-    // Native test target — fall back to cron's literal fields. The wasm
-    // target uses the browser's tz database via js_sys::Date.
+    // Native tests fall back to cron's literal fields; wasm uses js_sys::Date.
     None
 }
 
@@ -175,8 +158,7 @@ fn fmt_time(hour: u32, min: u32) -> String {
     }
 }
 
-/// Render a day-of-week field as English. Recognizes single days
-/// (numeric or named) and the MON-FRI weekday range.
+/// Render a day-of-week field as English (single days, numeric/named, or MON-FRI).
 fn day_of_week_label(dow: &str) -> Option<String> {
     let upper = dow.to_uppercase();
     if upper == "MON-FRI" || upper == "1-5" {
@@ -202,9 +184,7 @@ fn day_of_week_label(dow: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    // Native tests pass `None` for next_fire_at, so the cron's literal
-    // fields drive the output (matches old behavior). Wasm-target rendering
-    // with a real next_fire_at uses local hour/minute/dow from js_sys::Date.
+    // Tests pass None for next_fire_at; cron's literal fields drive the output.
 
     #[test]
     fn common_patterns() {

@@ -1,20 +1,7 @@
-//! Tests for Stream 4d — `create_mcp_integration` agent tool + the
-//! credential-collection-driven `supervisor.register()` path it triggers
-//! through `handle_callback_response`.
-//!
-//! Strategy: skip ToolContext construction (heavy) and test via the same
-//! surfaces used in production:
-//! - **Lib-level**: tool registration + description guards + the
-//!   `validate_tool_name` reservation.
-//! - **DB-level**: helper queries (`list_mcp_credentials_for_integration`,
-//!   `count_pending_mcp_credential_callbacks`).
-//! - **HTTP-level**: post a callback answer through the existing inbox API
-//!   and assert the side effects (credential row created, IntegrationUpdated
-//!   emitted, status mirrored). The `mcp_credential` purpose is wired into
-//!   `handle_callback_response`; this is the load-bearing path.
-//! - **Supervisor success/failure paths** are covered in
-//!   `tests/mcp_supervisor.rs` against the in-process fake server, so we
-//!   don't repeat that work here.
+//! Tests for `create_mcp_integration` + the credential-collection-driven
+//! `supervisor.register()` path through `handle_callback_response`.
+//! Exercised via lib/DB/HTTP surfaces (no heavy ToolContext); supervisor
+//! success/failure paths live in `tests/mcp_supervisor.rs`.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -22,10 +9,6 @@ use saturn::db;
 use saturn::events::SystemEvent;
 use serde_json::json;
 use tower::ServiceExt;
-
-// =============================================================================
-// Tool surface: registration + description
-// =============================================================================
 
 #[test]
 fn tool_is_registered_in_definitions_and_builtin_names() {
@@ -50,14 +33,8 @@ fn tool_description_carries_load_bearing_phrases() {
         .find(|t| t.name.as_str() == "create_mcp_integration")
         .expect("create_mcp_integration must be registered");
     let desc = t.description.as_deref().unwrap_or("");
-    // The agent has to know:
-    //   - tools become available NEXT TURN, so end the current one
-    //   - tools are namespaced under `mcp_<name>_` so they can predict names
-    //   - the user is asked via ask_user (not asked-in-text)
-    //   - VERIFY THE PACKAGE EXISTS before calling — observed failure mode
-    //     where agents guess npm package names that don't exist, hit
-    //     handshake failure, and only then realize the package was made up
-    //   - `npm view` is the cheap-and-cheap verification primitive
+    // Pins next-turn availability, tool namespacing, ask_user flow, and the
+    // package-exists check (agents invent npm names, only caught at handshake).
     for phrase in [
         "mcp_<name>_",
         "next turn",
@@ -74,13 +51,7 @@ fn tool_description_carries_load_bearing_phrases() {
     }
 }
 
-// =============================================================================
-// Reserved prefix in validate_tool_name (HTTP-side guard)
-// =============================================================================
-
-/// HTTP integrations must NOT mint a tool starting with `mcp_` — that prefix
-/// is owned by the MCP dispatch path. Verified via the public REST POST
-/// path which calls `tools::validate_tool_name`.
+/// HTTP integrations must not mint mcp_-prefixed tools (reserved for MCP).
 #[tokio::test]
 async fn http_integration_tool_name_with_mcp_prefix_is_rejected_at_rest() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
@@ -120,10 +91,6 @@ async fn http_integration_tool_name_with_mcp_prefix_is_rejected_at_rest() {
     );
 }
 
-// =============================================================================
-// REST POST returns 422 with "use_agent_tool" message
-// =============================================================================
-
 #[tokio::test]
 async fn rest_post_for_kind_mcp_returns_422_pointing_at_agent_tool() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
@@ -157,16 +124,11 @@ async fn rest_post_for_kind_mcp_returns_422_pointing_at_agent_tool() {
         .contains("create_mcp_integration"));
 }
 
-// =============================================================================
-// DB helpers: deterministic-name credential layout + pending counter
-// =============================================================================
-
 #[tokio::test]
 async fn list_mcp_credentials_returns_env_var_pairs_stripped_of_prefix() {
     let pool = crate::common::test_pool().await;
     let user = db::create_user(&pool, "alice").await.unwrap();
     let int_id = "int-test-list";
-    // Two credentials under the deterministic naming convention.
     db::create_credential(
         &pool,
         &user.id,
@@ -183,7 +145,7 @@ async fn list_mcp_credentials_returns_env_var_pairs_stripped_of_prefix() {
     )
     .await
     .unwrap();
-    // A different integration's credential should NOT show up.
+    // Another integration's credential must not show up.
     db::create_credential(
         &pool,
         &user.id,
@@ -221,7 +183,6 @@ async fn count_pending_mcp_credential_callbacks_decrements_on_fulfill() {
     let agent = crate::common::create_test_agent(&pool, "asker", None).await;
     let int_id = "int-counter";
 
-    // Two pending mcp_credential callbacks for this integration.
     let cb1 = db::create_callback(
         &pool,
         &db::MessageSender::Agent(agent.id.clone()),
@@ -250,7 +211,7 @@ async fn count_pending_mcp_credential_callbacks_decrements_on_fulfill() {
     )
     .await
     .unwrap();
-    // A non-mcp_credential callback for the same integration must NOT count.
+    // A non-mcp_credential callback for the same integration must not count.
     let _cb3 = db::create_callback(
         &pool,
         &db::MessageSender::Agent(agent.id.clone()),
@@ -281,16 +242,8 @@ async fn count_pending_mcp_credential_callbacks_decrements_on_fulfill() {
     );
 }
 
-// =============================================================================
-// End-to-end credential collection: callback handler path
-// =============================================================================
-
-/// Seed an MCP integration row + 2 mcp_credential callbacks. Answer the FIRST
-/// callback. Verify:
-/// - credential row written under deterministic name
-/// - remaining pending count decremented to 1
-/// - IntegrationUpdated emitted
-/// - integration status NOT changed (still pending_credentials)
+/// First of two credential answers stores + emits IntegrationUpdated, but
+/// must NOT register yet (status stays pending).
 #[tokio::test]
 async fn first_credential_answer_stores_and_emits_but_does_not_register() {
     let (app, pool, events_tx) = crate::common::test_app_with_events().await;
@@ -366,7 +319,6 @@ async fn first_credential_answer_stores_and_emits_but_does_not_register() {
 
     let mut events_rx = events_tx.subscribe();
 
-    // Answer the first callback.
     let body = json!({ "payload": "TOKEN-VALUE-A", "callback_id": cb_a.id });
     let resp = app
         .clone()
@@ -387,20 +339,17 @@ async fn first_credential_answer_stores_and_emits_but_does_not_register() {
         resp.status()
     );
 
-    // 1. Credential row written under `mcp:{int_id}:TOK_A`.
     let stored = db::get_credential_by_name(&pool, &alice.id, &format!("mcp:{}:TOK_A", int.id))
         .await
         .unwrap()
         .expect("credential row must exist after answer");
     assert!(!stored.encrypted_value.is_empty());
 
-    // 2. Pending count decremented.
     let remaining = db::count_pending_mcp_credential_callbacks(&pool, &int.id)
         .await
         .unwrap();
     assert_eq!(remaining, 1, "one credential still pending");
 
-    // 3. IntegrationUpdated emitted with kind=mcp.
     let mut saw_updated = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
     while std::time::Instant::now() < deadline && !saw_updated {
@@ -419,7 +368,6 @@ async fn first_credential_answer_stores_and_emits_but_does_not_register() {
         "IntegrationUpdated must fire on credential collected"
     );
 
-    // 4. Integration status unchanged — register did NOT fire.
     let after = db::get_integration(&pool, &int.id).await.unwrap().unwrap();
     assert_eq!(
         after.config.get("status").and_then(|v| v.as_str()),
@@ -428,11 +376,8 @@ async fn first_credential_answer_stores_and_emits_but_does_not_register() {
     );
 }
 
-/// When the LAST mcp_credential callback fulfills, register fires. We use
-/// `command = "/bin/false"` which exits immediately, so the handshake fails
-/// and the supervisor flips `config.status = "error"`. This proves the
-/// register path is exercised end-to-end without requiring an actual
-/// MCP server in CI.
+/// LAST credential answer fires register; /bin/false fails the handshake,
+/// proving the register path end-to-end without a real MCP server.
 #[tokio::test]
 async fn last_credential_answer_triggers_register_and_status_flips() {
     let (app, pool, _events_tx) = crate::common::test_app_with_events().await;
@@ -508,10 +453,8 @@ async fn last_credential_answer_triggers_register_and_status_flips() {
         resp.status()
     );
 
-    // Status must have flipped to either `error` (handshake fail — most
-    // likely) or `connecting` (still in flight — extremely unlikely on `/bin/false`)
-    // — the key invariant is that `pending_credentials` is gone, meaning
-    // register was attempted.
+    // Key invariant: pending_credentials must be gone (register attempted);
+    // exact status may be error or, rarely, still-in-flight connecting.
     let after = db::get_integration(&pool, &int.id).await.unwrap().unwrap();
     let status = after
         .config
@@ -522,8 +465,7 @@ async fn last_credential_answer_triggers_register_and_status_flips() {
         status, "pending_credentials",
         "after the last credential, status must NOT remain pending_credentials (register fired)"
     );
-    // /bin/false exits immediately; rmcp handshake will fail. last_error
-    // should be populated.
+    // /bin/false exits immediately → handshake fails → last_error populated.
     assert!(
         after
             .config
@@ -535,14 +477,7 @@ async fn last_credential_answer_triggers_register_and_status_flips() {
     );
 }
 
-// =============================================================================
-// Negative path: malformed callback question
-// =============================================================================
-
-/// If a `mcp_credential` callback's question text doesn't carry the
-/// backtick-bracketed env var marker, `handle_callback_response` 500s rather
-/// than silently storing under a wrong name. Guard against future refactors
-/// of the question format.
+/// Missing the backtick env-var marker must 500, not silently mis-store.
 #[tokio::test]
 async fn malformed_mcp_credential_question_returns_500() {
     let (app, pool, _events) = crate::common::test_app_with_events().await;
@@ -605,20 +540,13 @@ async fn malformed_mcp_credential_question_returns_500() {
     assert_eq!(body_json["code"], "callback_question_unparseable");
 }
 
-// =============================================================================
-// Replay: skip-pending-credentials integrations
-// =============================================================================
-
-/// `replay_existing_integrations` must NOT spawn child processes for MCP
-/// integrations whose status is `pending_credentials` — those rows still
-/// need user input and would error otherwise.
+/// Replay must NOT spawn processes for pending_credentials integrations
+/// (still need user input).
 #[tokio::test]
 async fn replay_skips_pending_credentials_integrations() {
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "owner", None).await;
-    // pending integration with a deliberately broken command — if replay
-    // tried to spawn it, status would flip to `error`, which is what we
-    // assert AGAINST.
+    // Broken command: if replay spawned it, status would flip to `error`.
     let int_cfg = json!({
         "kind": "mcp", "server_target": "x", "server_kind": "stdio",
         "available_tools": [],
@@ -657,10 +585,8 @@ async fn replay_skips_pending_credentials_integrations() {
     assert_eq!(supervisor.registered_count().await, 0);
 }
 
-/// Replay attempts to register integrations that aren't in
-/// `pending_credentials`. With a broken command the register fails and the
-/// status flips to `error` — this proves the replay path actually fires
-/// `supervisor.register()`.
+/// Non-pending integrations DO register on replay; a broken command flips
+/// status to error, proving supervisor.register() actually fired.
 #[tokio::test]
 async fn replay_attempts_register_for_non_pending_integrations() {
     let pool = crate::common::test_pool().await;

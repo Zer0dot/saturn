@@ -1,56 +1,36 @@
-//! Synchronous `use_skill` support: a caller can block its own turn until a
-//! skill-execution fork resolves, returning the fork's result as the tool
-//! result (the "traditional skill" shape) instead of receiving it later as a
-//! CallbackResponse inbox message.
-//!
-//! Two pieces:
-//! - [`SyncParked`] — an in-memory set of the spawn-callback ids currently
-//!   being awaited synchronously. The dispatcher subtracts its length from the
-//!   executing-agent count so a parked caller (which is sleeping, not
-//!   computing) doesn't consume a `max_concurrent` slot its own fork needs —
-//!   otherwise enough concurrent sync skills would starve their forks of
-//!   dispatch slots and deadlock. `send_message` consults the same set via
-//!   [`is_awaited`] to suppress the redundant inbox delivery when a sync caller
-//!   is already waiting on this specific callback.
-//! - [`block_for_skill_result`] — polls the callback row until it reaches a
-//!   terminal state or a backstop timeout fires. Polling (vs an in-memory
-//!   signal) is crash-robust (no state to lose) and idiomatic to the
-//!   dispatcher's polling design; completion latency is bounded by the poll
-//!   interval, negligible for skills that run seconds-to-minutes.
+//! Synchronous `use_skill`: blocks the caller's turn until its skill fork
+//! resolves, returning the result directly instead of an inbox message.
+//! [`SyncParked`] frees the caller's `max_concurrent` slot for the awaited
+//! fork — without it, concurrent sync skills could starve their own forks
+//! and deadlock. [`is_awaited`] skips the redundant inbox send;
+//! [`block_for_skill_result`] polls to terminal/timeout (crash-robust, costs latency).
 
 use crate::db::{self, CallbackStatus, SqlitePool};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Spawn-callback ids currently awaited by a blocking `use_skill` caller.
-/// One entry per parked caller (a turn's tool loop is sequential, so a caller
-/// blocks on at most one skill at a time).
+/// Spawn-callback ids awaited by blocking `use_skill` callers — one entry
+/// per caller (a turn's tool loop is sequential, so at most one skill at a time).
 pub type SyncParked = Arc<Mutex<HashSet<String>>>;
 
-/// Construct an empty parked-set. Created once per process in the dispatcher,
-/// cloned into each `ExecutorContext`/`ToolContext`. In-memory by design —
-/// resets on restart, which is correct (blocked turns don't survive a crash).
+/// Empty parked-set, created once in the dispatcher and cloned into every
+/// `ExecutorContext`/`ToolContext`. In-memory by design: resetting on
+/// restart is correct since blocked turns don't survive a crash anyway.
 pub fn new_parked() -> SyncParked {
     Arc::new(Mutex::new(HashSet::new()))
 }
 
-/// Whether a synchronous `use_skill` caller is currently awaiting this exact
-/// callback. `send_message`'s callback-fulfill path uses this to suppress the
-/// redundant inbox CallbackResponse (the caller reads `response_payload`
-/// directly). Keyed on the specific callback id, so an unrelated reply
-/// arriving while a caller is parked is unaffected. Poison-tolerant: on a
-/// poisoned lock it reports "not awaited", degrading to normal inbox delivery
-/// (at worst a redundant message) rather than panicking the sender.
+/// Whether a sync `use_skill` caller awaits this exact callback. `send_message`
+/// uses it to suppress the redundant inbox response (caller reads
+/// `response_payload` directly). Poisoned lock degrades to "not awaited".
 pub fn is_awaited(set: &SyncParked, callback_id: &str) -> bool {
     set.lock().map(|s| s.contains(callback_id)).unwrap_or(false)
 }
 
-/// RAII membership in the parked-set. Inserts `callback_id` on construction,
-/// removes it on drop. `Drop` is synchronous (lock + `HashSet::remove`), so it
-/// fires correctly on every `use_skill` exit path — normal return, backstop
-/// timeout, and the executor dropping the tool future on an operator-stop /
-/// priority interrupt (no async cleanup needed).
+/// RAII membership in the parked-set: inserts on construction, removes on
+/// drop. `Drop` is synchronous, so it fires on every exit path — normal
+/// return, backstop timeout, or the tool future being dropped on interrupt.
 pub struct ParkGuard {
     set: SyncParked,
     callback_id: String,
@@ -65,8 +45,7 @@ impl ParkGuard {
 
 impl Drop for ParkGuard {
     fn drop(&mut self) {
-        // Defensive against a poisoned lock during unwind: never double-panic
-        // from a destructor.
+        // Guard a poisoned lock during unwind — a destructor must never double-panic.
         if let Ok(mut s) = self.set.lock() {
             s.remove(&self.callback_id);
         }
@@ -88,10 +67,9 @@ pub enum SkillBlockOutcome {
     DbError(String),
 }
 
-/// Poll `callback_id` every `poll_interval` until it is fulfilled/failed or
-/// `timeout` elapses. The whole poll loop is wrapped in a single
-/// `tokio::time::timeout`, so the backstop fires regardless of where in the
-/// cycle we are.
+/// Polls `callback_id` every `poll_interval` until fulfilled/failed or
+/// `timeout` elapses; the loop runs inside one `tokio::time::timeout`, so
+/// the backstop fires regardless of where in the poll cycle we are.
 pub async fn block_for_skill_result(
     pool: &SqlitePool,
     callback_id: &str,
@@ -150,7 +128,7 @@ mod tests {
 
     #[test]
     fn is_awaited_tracks_park_membership() {
-        // The exact gate send_message uses to suppress the inbox CallbackResponse.
+        // The exact gate send_message uses to suppress the inbox response.
         let set = new_parked();
         assert!(!is_awaited(&set, "cb-1"));
         let g = ParkGuard::new(set.clone(), "cb-1".into());

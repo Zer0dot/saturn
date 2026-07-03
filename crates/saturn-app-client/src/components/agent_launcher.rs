@@ -9,10 +9,8 @@ use crate::models::{GraphState, NodePositions, UiState};
 
 const LAUNCHER_INPUT_ID: &str = "agent-launcher-input";
 
-/// Outer component — observes `agent_launcher_open` and conditionally renders
-/// the inner launcher UI. Using a separate component for the inner UI ensures
-/// the hooks (query signal, focus effect) get fresh state each time the
-/// launcher is opened.
+/// Renders `LauncherInner` only when open, as a separate component so its
+/// hooks reset fresh on each open.
 #[component]
 pub fn AgentLauncher() -> Element {
     let ui = use_context::<Signal<UiState>>();
@@ -154,9 +152,7 @@ fn LauncherInner() -> Element {
                     for (i, (id, title)) in matches.iter().enumerate() {
                         {
                             let is_selected = i == idx;
-                            // Saturn voice: selected row gets a faint gold wash
-                            // matching the Saturn primary accent; hover stays
-                            // neutral so the active state stays dominant.
+                            // Selected row gets a faint gold wash; hover stays neutral.
                             let row_class = if is_selected {
                                 "px-4 py-2 flex items-center gap-3 cursor-pointer bg-gold/10 border-l-2 border-gold"
                             } else {

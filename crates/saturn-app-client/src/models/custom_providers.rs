@@ -1,8 +1,8 @@
 use serde::Deserialize;
 
-/// A user-registered OpenAI-compatible provider (OpenCode Zen/Go, OpenRouter, a
-/// cloud Ollama, …). Mirrors Saturn's `GET /custom-providers` response. The key
-/// is never returned — `has_key` is the only signal that one is stored.
+/// A user-registered OpenAI-compatible provider (OpenRouter, cloud Ollama, …).
+/// Mirrors `GET /custom-providers`; key is never returned, `has_key` is the
+/// only signal one is stored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CustomProvider {
     pub id: String,
@@ -32,9 +32,9 @@ pub struct CustomModel {
     pub created_at: i64,
 }
 
-/// Result of `POST /custom-providers/test` — a connection check that doubles as
-/// model discovery. A non-200 / non-standard `/models` is reported, not fatal:
-/// `ok = false` with `error` set still permits manual model entry.
+/// Result of `POST /custom-providers/test` (connection check + model
+/// discovery). Failure is non-fatal: `ok = false` with `error` set still
+/// permits manual model entry.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TestResult {
     pub ok: bool,

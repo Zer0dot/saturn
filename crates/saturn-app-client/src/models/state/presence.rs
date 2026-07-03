@@ -27,8 +27,7 @@ pub struct PresenceState {
     pub connected: bool,
     /// agent_id → user_id → typing info (with expiry timestamp).
     pub typing: HashMap<String, HashMap<String, TypingInfo>>,
-    /// Our own user id, learned from the WS `Welcome`. Used to drop the
-    /// server's rebroadcast of our own `PositionUpdate` (the self-echo),
-    /// which arrives stale and would fight sim-advanced positions.
+    /// Own user id from WS `Welcome`; drops server's stale self-echo of
+    /// our own `PositionUpdate`, which would fight sim-advanced positions.
     pub local_user_id: Option<String>,
 }

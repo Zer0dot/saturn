@@ -5,10 +5,6 @@ use http_body_util::BodyExt;
 use saturn::config::Config;
 use tower::ServiceExt;
 
-// =============================================================================
-// Agents
-// =============================================================================
-
 #[tokio::test]
 async fn list_agents_empty() {
     let (app, _pool, cookie) = test_app_authed().await;
@@ -34,7 +30,6 @@ async fn list_agents_filters() {
     let a1 = create_test_agent(&pool, "Agent A", None).await;
     let a2 = create_test_agent(&pool, "Agent B", None).await;
 
-    // Terminate a2
     saturn::db::transition_agent_status(
         &pool,
         &a2.id,
@@ -192,10 +187,6 @@ async fn terminate_not_found() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-// =============================================================================
-// Messages — Inbox
-// =============================================================================
-
 #[tokio::test]
 async fn get_inbox_empty() {
     let (app, pool, cookie) = test_app_authed().await;
@@ -242,9 +233,7 @@ async fn get_inbox_with_messages() {
 
 #[tokio::test]
 async fn get_inbox_wire_shape_excludes_legacy_from_agent() {
-    // Locks the wire-shape contract: clients read `sender = {kind, id}`,
-    // not the dropped `from_agent` column. A future serde rename or
-    // projection bug would break the visualizer silently otherwise.
+    // Wire-shape pin: clients read `sender = {kind,id}`; no legacy `from_agent`.
     let (app, pool, cookie) = test_app_authed().await;
     let agent = create_test_agent(&pool, "Inbox Agent", None).await;
     create_test_message(&pool, &agent.id, "hi").await;
@@ -371,10 +360,6 @@ async fn post_inbox_terminated() {
     assert_eq!(body["code"], "agent_terminated");
 }
 
-// =============================================================================
-// Messages — Priority
-// =============================================================================
-
 #[tokio::test]
 async fn post_priority_success() {
     let (app, pool, cookie) = test_app_authed().await;
@@ -399,35 +384,24 @@ async fn post_priority_success() {
     assert_eq!(body["payload"], "urgent!");
 }
 
-/// Priority messages must bypass workstream filtering — a workstreamed agent
-/// must be discovered by `list_ready_agents` when a Priority message lands
-/// even though the message doesn't carry the agent's workstream tag.
-///
-/// Regression target: the SQL literal `'priority'` in `list_ready_agents`'s
-/// IN-clause (`src/db/ops.rs:375`). If that string drifts (left as
-/// `'user_priority'` post-rename, or any future typo), the workstreamed
-/// agent silently never wakes up on Priority traffic. The `post_priority`
-/// happy-path test above only asserts the response shape; it doesn't
-/// exercise the dispatch-discovery query.
+/// Pins the `'priority'` literal in `list_ready_agents`'s IN-clause: if it
+/// drifts, workstreamed agents silently never wake on Priority traffic.
 #[tokio::test]
 async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
     let pool = crate::common::test_pool().await;
 
-    // Workstreamed idle agent. `create_agent` hardcodes workstream=NULL;
-    // use the dedicated `set_agent_workstream` op to set the tag.
+    // `create_agent` hardcodes workstream=NULL; set the tag explicitly.
     let agent = create_test_agent(&pool, "WorkstreamedAgent", None).await;
     saturn::db::set_agent_workstream(&pool, &agent.id, Some("alpha"))
         .await
         .unwrap();
 
-    // Sanity: a Standard message with no matching workstream tag should NOT
-    // make the agent ready (locks the bypass logic from the other direction).
     saturn::db::create_message(
         &pool,
         &saturn::db::MessageSender::System,
         &agent.id,
         saturn::db::MessageType::Standard,
-        None, // workstream tag missing → does NOT match 'alpha'
+        None, // no workstream tag → does not match 'alpha'
         "standard out-of-stream",
         None,
         None,
@@ -440,8 +414,6 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
         "Standard out-of-workstream message must NOT make a workstreamed agent ready"
     );
 
-    // Now drop in a Priority message with no workstream — the bypass IN-clause
-    // is the ONLY path that lets this agent qualify.
     saturn::db::create_message(
         &pool,
         &saturn::db::MessageSender::System,
@@ -461,17 +433,12 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
     );
 }
 
-// =============================================================================
-// Messages — Outbox
-// =============================================================================
-
 #[tokio::test]
 async fn get_outbox() {
     let (app, pool, cookie) = test_app_authed().await;
     let sender = create_test_agent(&pool, "Sender", None).await;
     let receiver = create_test_agent(&pool, "Receiver", None).await;
 
-    // Create messages from sender to receiver
     saturn::db::create_message(
         &pool,
         &saturn::db::MessageSender::Agent(sender.id.clone()),
@@ -513,10 +480,6 @@ async fn get_outbox() {
     assert_eq!(body.as_array().unwrap().len(), 2);
 }
 
-// =============================================================================
-// Messages — Delete
-// =============================================================================
-
 #[tokio::test]
 async fn delete_message_success() {
     let (app, pool, cookie) = test_app_authed().await;
@@ -547,7 +510,6 @@ async fn delete_message_wrong_agent() {
     let agent_b = create_test_agent(&pool, "Agent B", None).await;
     let msg = create_test_message(&pool, &agent_a.id, "belongs to A").await;
 
-    // Try to delete via agent_b's URL
     let resp = app
         .oneshot(
             Request::builder()
@@ -591,10 +553,6 @@ async fn delete_message_already_processed() {
     assert_eq!(body["code"], "already_processed");
 }
 
-// =============================================================================
-// Callbacks
-// =============================================================================
-
 #[tokio::test]
 async fn get_callbacks_empty() {
     let (app, pool, cookie) = test_app_authed().await;
@@ -623,10 +581,9 @@ async fn get_callbacks_with_data() {
     let requester = create_test_agent(&pool, "Requester", None).await;
     let responder = create_test_agent(&pool, "Responder", None).await;
 
-    // Create a callback: requester waits, responder must fulfill
+    // Requester waits; responder must fulfill.
     create_test_callback(&pool, &requester.id, Some(&responder.id), 120).await;
 
-    // Check responder's obligations
     let resp = app
         .oneshot(
             Request::builder()
@@ -644,20 +601,13 @@ async fn get_callbacks_with_data() {
     assert_eq!(body["awaiting"], serde_json::json!([]));
 }
 
-/// `GET /agents/{id}/callbacks` returns the same `Callback` shape as
-/// `/callbacks/pending`. Both surfaces should carry `purpose` so the visualizer
-/// can branch identically whether it bootstraps via the per-agent obligations
-/// endpoint or the per-user pending endpoint. Locks the parallel REST surface
-/// against a future custom serializer or projection struct silently dropping
-/// the field on this endpoint only.
+/// Per-agent callbacks must carry `purpose`, same shape as `/callbacks/pending`.
 #[tokio::test]
 async fn get_callbacks_endpoint_carries_purpose_for_credential_callbacks() {
     let (app, pool, cookie) = test_app_authed().await;
     let requester = create_test_agent(&pool, "Requester", None).await;
 
-    // User-facing credential callback (to_agent = None, purpose set). The
-    // requester sees this in its `awaiting` array — the visualizer reads
-    // that to render mid-flight asks the user logged in to fulfill.
+    // User-facing credential callback (to_agent=None, purpose set) → awaiting.
     saturn::db::create_callback(
         &pool,
         &saturn::db::MessageSender::Agent(requester.id.clone()),
@@ -698,9 +648,7 @@ async fn get_callbacks_endpoint_carries_purpose_for_credential_callbacks() {
         "purpose key must always be present on the Callback wire shape"
     );
 
-    // Locks the typed-asker wire shape: clients must read `asker = {kind, id}`,
-    // not the legacy `from_agent`/`from_user_id` siblings. A future serde
-    // rename or projection bug would break the visualizer silently otherwise.
+    // Wire-shape pin: `asker = {kind,id}` only; no legacy from_agent/from_user_id.
     assert_eq!(awaiting[0]["asker"]["kind"], "agent");
     assert_eq!(awaiting[0]["asker"]["id"], requester.id);
     assert!(
@@ -733,10 +681,6 @@ async fn get_callbacks_not_found() {
 
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
-
-// =============================================================================
-// Workstreams
-// =============================================================================
 
 #[tokio::test]
 async fn list_workstreams_empty() {
@@ -810,10 +754,6 @@ async fn get_workstream_agents() {
     assert_eq!(agents[0]["id"], agent.id);
 }
 
-// =============================================================================
-// Graph
-// =============================================================================
-
 #[tokio::test]
 async fn graph_empty() {
     let (app, _pool, cookie) = test_app_authed().await;
@@ -840,7 +780,6 @@ async fn graph_with_agents() {
     let a1 = create_test_agent(&pool, "Node A", None).await;
     let a2 = create_test_agent(&pool, "Node B", None).await;
 
-    // Create messages between them to form edges
     saturn::db::create_message(
         &pool,
         &saturn::db::MessageSender::Agent(a1.id.clone()),
@@ -1033,10 +972,6 @@ async fn graph_ignores_user_facing_callbacks() {
     }
 }
 
-// =============================================================================
-// Files (serving)
-// =============================================================================
-
 #[tokio::test]
 async fn serve_file_success() {
     let dir = tempfile::tempdir().unwrap();
@@ -1122,20 +1057,14 @@ async fn serve_file_path_traversal() {
         .await
         .unwrap();
 
-    // Should be 403 (path resolved outside upload dir) or 404
     assert!(
         resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::NOT_FOUND,
         "expected 403 or 404, got {}",
         resp.status()
     );
 
-    // Cleanup
     let _ = std::fs::remove_file(outside_file);
 }
-
-// =============================================================================
-// Ask User (callback response via API)
-// =============================================================================
 
 #[tokio::test]
 async fn ask_user_callback_response() {
@@ -1169,7 +1098,6 @@ async fn ask_user_callback_response() {
     assert_eq!(msg["payload"], "Option A");
     assert_eq!(msg["callback_id"], callback.id);
 
-    // Verify callback is fulfilled
     let cb = saturn::db::get_callback(&pool, &callback.id)
         .await
         .unwrap()
@@ -1177,10 +1105,9 @@ async fn ask_user_callback_response() {
     assert_eq!(cb.status, saturn::db::CallbackStatus::Fulfilled);
 }
 
-/// User responses to `ask_user` callbacks with a stored question must be
-/// framed with the original question (and options) so the agent doesn't have
-/// to rely on prior-turn tool_call history (which compaction can erase) to
-/// disambiguate which of N outstanding asks was just answered.
+/// A user's answer to an `ask_user` callback must be framed with the
+/// original question/options — the agent shouldn't need prior tool_call
+/// history (which compaction can erase) to know which ask was answered.
 #[tokio::test]
 async fn ask_user_response_is_framed_with_question_and_options() {
     let (app, pool, cookie) = test_app_authed().await;
@@ -1231,10 +1158,9 @@ async fn ask_user_response_is_framed_with_question_and_options() {
     );
 }
 
-/// A batched `ask_user` (2+ questions on ONE callback) is answered all at once:
-/// the user's single JSON payload `[{question,answer}, …]` is framed into ONE
-/// CallbackResponse message pairing every question to its answer, with
-/// per-question options preserved.
+/// A batched `ask_user` (2+ questions on one callback) is answered at once:
+/// the user's single JSON array payload is framed into ONE CallbackResponse
+/// pairing every question to its answer, with per-question options preserved.
 #[tokio::test]
 async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
     let (app, pool, cookie) = test_app_authed().await;
@@ -1390,7 +1316,6 @@ async fn ask_user_callback_wrong_agent() {
         "callback_id": callback.id
     });
 
-    // Try to respond via agent B's inbox
     let resp = app
         .oneshot(
             Request::builder()
@@ -1421,7 +1346,7 @@ async fn ask_user_callback_not_user_facing() {
         "callback_id": callback.id
     });
 
-    // Try to use the API to respond — should fail because it's not user-facing
+    // Must fail — the callback isn't user-facing.
     let resp = app
         .oneshot(
             Request::builder()
@@ -1437,10 +1362,6 @@ async fn ask_user_callback_not_user_facing() {
 
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
-
-// =============================================================================
-// Agent Creation & Update
-// =============================================================================
 
 #[tokio::test]
 async fn create_agent_via_api() {
@@ -1531,10 +1452,6 @@ async fn update_terminated_agent_rejected() {
     let body = body_json(resp).await;
     assert_eq!(body["code"], "agent_terminated");
 }
-
-// =============================================================================
-// Auth (Phase 0.2)
-// =============================================================================
 
 #[tokio::test]
 async fn login_creates_new_user() {
@@ -1762,7 +1679,6 @@ async fn logout_clears_cookie() {
 #[tokio::test]
 async fn list_users_returns_all_users() {
     let (app, _pool) = test_app().await;
-    // Log in three users
     for name in ["alice", "bob", "carol"] {
         let body = format!(r#"{{"display_name":"{}"}}"#, name);
         let _ = app
@@ -1778,7 +1694,6 @@ async fn list_users_returns_all_users() {
             .await
             .unwrap();
     }
-    // Log in once more to get a cookie we can use
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
@@ -1803,15 +1718,10 @@ async fn list_users_returns_all_users() {
     assert!(names.contains(&"carol"));
 }
 
-// =============================================================================
-// ask_user targeting (Phase 1)
-// =============================================================================
-
 #[tokio::test]
 async fn ask_user_callback_targeted_user_can_answer() {
     let (app, pool) = test_app().await;
     let alice_cookie = make_test_cookie(&app, "alice").await.unwrap();
-    // Get alice's user ID from /me
     let me_resp = app
         .clone()
         .oneshot(
@@ -1866,7 +1776,6 @@ async fn ask_user_callback_wrong_user_rejected() {
     let alice_cookie = make_test_cookie(&app, "alice").await.unwrap();
     let bob_cookie = make_test_cookie(&app, "bob").await.unwrap();
 
-    // Get alice's user ID
     let me_resp = app
         .clone()
         .oneshot(
@@ -1898,7 +1807,6 @@ async fn ask_user_callback_wrong_user_rejected() {
     .await
     .unwrap();
 
-    // Bob tries to answer → 403
     let body = serde_json::json!({ "payload": "bob's answer", "callback_id": callback.id });
     let resp = app
         .oneshot(
@@ -1928,7 +1836,6 @@ async fn ask_user_callback_untargeted_any_user_can_answer() {
     // Create callback with no target (any user)
     let callback = create_test_callback(&pool, &agent.id, None, 3600).await;
 
-    // Bob answers even though he wasn't specifically targeted → 201
     let body = serde_json::json!({ "payload": "bob answers", "callback_id": callback.id });
     let resp = app
         .oneshot(
@@ -1951,7 +1858,6 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
     let (app, pool) = test_app().await;
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
-    // Get alice's user ID
     let me_resp = app
         .clone()
         .oneshot(
@@ -1984,7 +1890,6 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
     .unwrap();
     assert_eq!(callback.target_user_id.as_deref(), Some(alice_id.as_str()));
 
-    // Terminate the agent
     let resp = app
         .oneshot(
             Request::builder()
@@ -1998,17 +1903,12 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Verify the targeted callback was failed
     let cb = saturn::db::get_callback(&pool, &callback.id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(cb.status, saturn::db::CallbackStatus::Failed);
 }
-
-// =============================================================================
-// GET /callbacks/pending
-// =============================================================================
 
 #[tokio::test]
 async fn get_pending_callbacks_returns_untargeted() {
@@ -2085,7 +1985,6 @@ async fn get_pending_callbacks_targeted_for_current_user() {
     .await
     .unwrap();
 
-    // Alice sees it
     let resp = app
         .clone()
         .oneshot(
@@ -2104,7 +2003,6 @@ async fn get_pending_callbacks_targeted_for_current_user() {
     assert_eq!(cbs[0]["question"], "Alice only?");
     assert_eq!(cbs[0]["options"], serde_json::json!(["yes", "no"]));
 
-    // Bob does NOT see it
     let resp = app
         .oneshot(
             Request::builder()
@@ -2221,12 +2119,9 @@ async fn get_pending_callbacks_includes_sub_questions() {
     );
 }
 
-/// `/callbacks/pending` must surface the callback's `purpose` so a visualizer
-/// bootstrapping mid-flow knows whether an ask is credential-collection
-/// (masked input + lock affordance) without needing the live SSE event. The
-/// `Callback` shape's serde derive already includes `purpose`; this test
-/// locks the wire surface against accidental `skip_serializing` or struct
-/// changes.
+/// `/callbacks/pending` must surface `purpose` so a visualizer bootstrapping
+/// mid-flow can detect credential-collection asks without the live SSE event;
+/// locks the wire shape against an accidental `skip_serializing`.
 #[tokio::test]
 async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
     let (app, pool) = test_app().await;
@@ -2247,9 +2142,8 @@ async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
     )
     .await
     .unwrap();
-    // Companion plain ask_user — should round-trip as `purpose: null` so the
-    // visualizer's "ends-with `_credential`" branch falls through to plain
-    // text input.
+    // Companion plain ask_user: purpose round-trips as null so the
+    // visualizer's "ends-with _credential" branch falls through to plain text.
     saturn::db::create_callback(
         &pool,
         &saturn::db::MessageSender::Agent(agent.id.clone()),
@@ -2289,10 +2183,6 @@ async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
         "purpose key must be present (even as null) so visualizers can branch on it"
     );
 }
-
-// =============================================================================
-// Pagination validation
-// =============================================================================
 
 #[tokio::test]
 async fn history_rejects_negative_offset() {
@@ -2357,12 +2247,7 @@ async fn history_rejects_oversized_limit() {
     assert_eq!(body["code"], "invalid_query_param");
 }
 
-// =============================================================================
-// History order param
-// =============================================================================
-
-/// Seed N history entries for an agent with monotonically increasing timestamps
-/// (10, 20, 30, ...). Returns the entries' message strings in insertion order.
+/// Seeds N history entries with increasing timestamps; returns their content.
 async fn seed_history_with_timestamps(
     pool: &sqlx::SqlitePool,
     agent_id: &str,
@@ -2496,9 +2381,8 @@ async fn history_order_invalid_returns_400() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    // Note: the body shape here is axum's default Query rejection (plain text),
-    // not our usual {error, code} JSON shape. The trade-off was accepted to
-    // keep the handler simple via the HistoryOrder enum.
+    // Body here is axum's default Query rejection (plain text), not our
+    // usual {error, code} JSON shape — kept simple via the HistoryOrder enum.
 }
 
 #[tokio::test]

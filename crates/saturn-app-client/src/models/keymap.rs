@@ -1,6 +1,5 @@
-//! Pure, web-sys-free keymap model: actions, key bindings, and the Escape
-//! cascade. Kept free of browser APIs so the resolution logic is unit-testable
-//! on the host target.
+//! Keymap model: actions, bindings, Escape cascade. Web-sys-free so
+//! resolution logic is unit-testable on the host target.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -41,8 +40,8 @@ impl Action {
     }
 }
 
-/// A single key chord. `ctrl` means ctrl-OR-meta (Cmd) to match the existing
-/// `kb.ctrl_key() || kb.meta_key()` handling in the window listener.
+/// A single key chord. `ctrl` means ctrl-OR-meta (Cmd), matching the window
+/// listener's `ctrl_key() || meta_key()` handling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyBinding {
     pub key: String,
@@ -54,8 +53,7 @@ pub struct KeyBinding {
 impl KeyBinding {
     pub fn new(key: impl Into<String>, ctrl: bool, shift: bool, alt: bool) -> Self {
         let key = key.into();
-        // Lowercase single alphabetic keys so 'D' and 'd' bind identically;
-        // named keys ("Escape", "Enter", ...) are kept verbatim.
+        // Lowercase single alpha keys ('D'=='d'); named keys kept verbatim.
         let key = if key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic()) {
             key.to_ascii_lowercase()
         } else {
@@ -145,9 +143,8 @@ impl Keymap {
         map
     }
 
-    /// Overlay persisted overrides onto the current map; any action absent from
-    /// `stored` keeps its existing (default) binding — forward-compat with
-    /// actions added after a user's overrides were last written.
+    /// Overlay persisted overrides; actions absent from `stored` keep their
+    /// defaults (forward-compat with actions added after overrides were saved).
     pub fn merge(&mut self, stored: HashMap<Action, KeyBinding>) {
         for (action, binding) in stored {
             self.bindings.insert(action, binding);
@@ -168,8 +165,7 @@ impl Keymap {
             .unwrap_or_else(|| Self::defaults().bindings.remove(&action).unwrap())
     }
 
-    /// Rebind `action` to `kb`. Errors with the conflicting action if `kb` is
-    /// already bound to a different action.
+    /// Rebind `action` to `kb`; errors with the conflicting action if taken.
     pub fn rebind(&mut self, action: Action, kb: KeyBinding) -> Result<(), Action> {
         if let Some(other) = self.lookup(&kb) {
             if other != action {
@@ -215,8 +211,7 @@ pub struct OverlayFlags {
 }
 
 pub fn resolve_escape(f: &OverlayFlags) -> EscapeOutcome {
-    // Modal-like overlays own their own Esc handling (ModalBackdrop / Spotlight);
-    // returning anything else here would fight their dismissal.
+    // Modal overlays (ModalBackdrop/Spotlight) own their own Esc handling.
     if f.settings_open || f.lightbox_open || f.tutorial_launched {
         return EscapeOutcome::Ignore;
     }
@@ -357,7 +352,7 @@ mod tests {
     #[test]
     fn rebind_rejects_duplicate_accepts_free_and_reset_restores() {
         let mut km = Keymap::defaults();
-        // 'n' is already ToggleNodesSidebar; rebinding ToggleDevPanel to 'n' conflicts.
+        // 'n' is already ToggleNodesSidebar; binding ToggleDevPanel to it conflicts.
         let conflict = KeyBinding::new("n", false, false, false);
         assert_eq!(
             km.rebind(Action::ToggleDevPanel, conflict),
@@ -379,8 +374,7 @@ mod tests {
     #[test]
     fn merge_overlays_partial_map_and_keeps_defaults_for_absent_actions() {
         let mut km = Keymap::defaults();
-        // A persisted map that overrides only one action and omits the rest —
-        // e.g. saved before EscapeOrSettings (or any action) existed.
+        // Persisted map overriding one action and omitting the rest.
         let mut stored = HashMap::new();
         let rebound = KeyBinding::new("g", false, false, false);
         stored.insert(Action::ToggleDevPanel, rebound.clone());

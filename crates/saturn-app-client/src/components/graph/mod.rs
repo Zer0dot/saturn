@@ -35,17 +35,9 @@ pub fn GraphLayer() -> Element {
     let presence = use_context::<Signal<PresenceState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
 
-    // Don't render any nodes/edges/hulls until positions AND the initial
-    // camera fit are both settled. `display_ready` flips in the same write
-    // as the auto-fit's camera update, so the first paint with nodes shows
-    // them at their final position with the final camera — no seeded-layout
-    // flash, no nodes-then-jump. The chart backdrop sits above this in
-    // canvas.rs and keeps rendering throughout.
-    //
-    // Exception: while placing a node, fall through and render — on an empty
-    // canvas `display_ready` is never true (no nodes → no fit), so this guard
-    // would otherwise suppress the placement ghost for the very first agent.
-    // With no nodes there's nothing to flash, so the carve-out is safe.
+    // Gate render until display_ready (positions + auto-fit both settled) to
+    // avoid a seeded-layout flash. Empty canvas never sets display_ready, so
+    // placement still falls through — nothing to flash yet.
     if !positions.read().display_ready
         && ui.read().creating_node.is_none()
         && ui.read().restoring_agent.is_none()
@@ -57,15 +49,12 @@ pub fn GraphLayer() -> Element {
     let _positions_read = positions.read();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
-    // Placement ghost shows for both a fresh-agent placement (`creating_node`)
-    // and a terminated-agent restore (`restoring_agent`) — both arm the canvas's
-    // next click to drop a node at the cursor.
+    // creating_node or restoring_agent arms click-to-place → ghost shows for both.
     let placing = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
     let camera = ui_read.camera.clone();
     drop(ui_read);
 
-    // Derived per-node state computed once at the parent so a single AskUser /
-    // Presence / CurrentUser write doesn't re-render every node in the graph.
+    // Hoisted out of the loop so per-signal writes don't re-render every node.
     let pending_questions: HashSet<String> = ask_user
         .read()
         .pending
@@ -87,10 +76,7 @@ pub fn GraphLayer() -> Element {
         .user
         .as_ref()
         .map(|u| user_color(&u.id).to_string());
-    // Resolve the placement ghost's world position only while a placement is
-    // armed. Reading `pointer` solely under `placing` keeps the graph layer from
-    // subscribing to the 60Hz global pointer tracker when nothing is being
-    // placed — otherwise every idle mouse move would re-render the whole graph.
+    // Read `pointer` only while placing, else it re-renders on every mouse move.
     let (ghost_gx, ghost_gy) = if placing {
         let (lx, ly) = {
             let p = pointer.read();
@@ -110,11 +96,7 @@ pub fn GraphLayer() -> Element {
     let now = js_sys::Date::now() / 1000.0;
 
     rsx! {
-        // Arrowhead marker. With Saturn nodes at r=3.5, the default
-        // marker_units (strokeWidth) leaves the arrow tip floating well
-        // away from the node; switch to userSpaceOnUse so ref_x is in
-        // world units and the tip lands just outside the visible node.
-        // Phase 3 will repaint the arrow to gold edge color.
+        // userSpaceOnUse keeps ref_x in world units so the arrow tip clears the node.
         defs {
             marker {
                 id: "arrowhead",
@@ -124,8 +106,7 @@ pub fn GraphLayer() -> Element {
                 ref_x: "18",
                 ref_y: "3.5",
                 orient: "auto",
-                // Match edge whisper tone — arrowheads sit at slightly higher
-                // opacity than the line so direction stays readable.
+                // Slightly higher opacity than the edge line so direction stays readable.
                 fill: "rgba(212,168,87,0.65)",
                 polygon {
                     points: "0 0, 10 3.5, 0 7",
@@ -133,10 +114,8 @@ pub fn GraphLayer() -> Element {
             }
         }
 
-        // Workstream hulls (behind everything)
         WorkstreamHulls {}
 
-        // Edges
         for edge in graph_read.edges.values().filter(|e| e.should_render()) {
             EdgeLine {
                 key: "{edge.from}-{edge.to}",
@@ -148,7 +127,7 @@ pub fn GraphLayer() -> Element {
             }
         }
 
-        // Asked edges (dotted blue) — agent-asker → target while a fork answers.
+        // Asked edges: agent-asker -> target while a fork answers.
         for (cb_id, ask) in asked_edges.read().by_callback.iter() {
             AskedEdgeLine {
                 key: "{cb_id}",
@@ -157,10 +136,8 @@ pub fn GraphLayer() -> Element {
             }
         }
 
-        // Particles (animated messages)
         ParticleLayer {}
 
-        // Nodes
         for node in graph_read.nodes.values() {
             NodeCircle {
                 key: "{node.id}",
@@ -179,17 +156,14 @@ pub fn GraphLayer() -> Element {
             }
         }
 
-        // Remote user cursors (above nodes, below DOM card overlays)
+        // Cursors render above nodes, below DOM card overlays.
         cursors::RemoteCursors {}
 
-        // Ghost preview when dragging a new agent from the sidebar.
-        // Always rendered, hidden via opacity — Dioxus 0.7 VDOM workaround.
+        // Always rendered, hidden via opacity (Dioxus 0.7 VDOM workaround).
         {
             let ghost_opacity = if placing { "0.6" } else { "0" };
             let (gx, gy) = (ghost_gx, ghost_gy);
-            // Ghost: a slightly larger amber dashed ring telegraphs placement
-            // before commit. Sized bigger than NODE_RADIUS so it reads as an
-            // affordance, not a real node about to render in place.
+            // Ring sized bigger than NODE_RADIUS so it reads as an affordance.
             let label_y = gy + 18.0;
             rsx! {
                 circle {
@@ -229,10 +203,8 @@ pub fn GraphLayer() -> Element {
     }
 }
 
-/// Screen-space anchor for the placement ghost: the live pointer position,
-/// falling back to the viewport center when the pointer has never moved (its
-/// origin `(0, 0)`). Arming placement before the first mouse move then centers
-/// the ghost rather than pinning it to the canvas's top-left corner.
+/// Placement ghost anchor: live pointer position, or viewport center if the
+/// pointer has never moved (origin `(0, 0)`) — avoids pinning to the corner.
 fn ghost_screen_anchor(last_x: f64, last_y: f64, viewport_w: f64, viewport_h: f64) -> (f64, f64) {
     if last_x == 0.0 && last_y == 0.0 {
         (viewport_w / 2.0, viewport_h / 2.0)
@@ -267,8 +239,6 @@ mod tests {
 
     #[test]
     fn ghost_anchor_uses_live_pointer_position() {
-        // A real pointer position passes through untouched — no stale or hidden
-        // state between the tracked cursor and the ghost.
         assert_eq!(
             ghost_screen_anchor(120.0, 80.0, 1000.0, 700.0),
             (120.0, 80.0)
@@ -277,16 +247,11 @@ mod tests {
 
     #[test]
     fn ghost_anchor_falls_back_to_viewport_center_before_first_move() {
-        // Origin (0,0) means the pointer tracker has never fired; center the
-        // ghost instead of pinning it to the canvas corner.
         assert_eq!(ghost_screen_anchor(0.0, 0.0, 1000.0, 700.0), (500.0, 350.0));
     }
 
     #[test]
     fn ghost_world_position_derives_from_anchor_through_camera() {
-        // Arming with a known pointer position places the ghost at exactly that
-        // point transformed into world space — the property the global tracker
-        // guarantees on arm (no first-move wait).
         let camera = Camera {
             x: 100.0,
             y: 50.0,

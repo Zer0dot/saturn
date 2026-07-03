@@ -1,25 +1,9 @@
-//! Canvas export / import — back up and restore the runtime DB (plus the
-//! visualizer's node positions) as a single portable `.tar.gz`.
-//!
-//! **Export.** `VACUUM INTO` produces a clean single-file snapshot of the
-//! runtime DB — consistent under the live pool, no WAL sidecars. The two
-//! plaintext secrets are then scrubbed (the GitHub OAuth token row is dropped;
-//! webhook tokens are nulled) so the artifact is safe to move or share.
-//! Encrypted-at-rest secrets (`credentials`, `custom_providers`) ride along
-//! untouched — they only decrypt on the instance whose `SATURN_CREDENTIALS__KEY`
-//! produced them, so they're inert anywhere else and restore working on the
-//! same instance. The positions DB (owned by saturn-app-server) is snapshotted
-//! as an opaque file when its path is configured.
-//!
-//! **Import.** Extract, validate each member (SQLite integrity check + a
-//! schema-version ceiling so a newer export can't be force-loaded into an older
-//! binary), then stage the validated files next to their live counterparts as
-//! `*.import`. The caller exits the process; the next boot swaps the staged
-//! files in *before* opening the pool (see [`apply_staged`]) — there is no live
-//! hot-swap of an open SQLite pool. In Docker, the entrypoint supervisor sees
-//! the exit-75 signal and relaunches the stack in-place (so it works even for a
-//! bare `docker run` with no restart policy); on Fly the non-zero exit also
-//! restarts the Machine. Outside Docker the operator restarts.
+//! Canvas export/import: back up/restore the runtime DB (+ visualizer
+//! positions) as a `.tar.gz`. Export: `VACUUM INTO` snapshot, scrub plaintext
+//! secrets (GitHub token row dropped, webhook tokens nulled); encrypted
+//! secrets ride along inert. Import: validate (integrity + schema ceiling),
+//! stage as `*.import`; [`apply_staged`] swaps it in at next boot — no live
+//! pool hot-swap.
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -56,15 +40,13 @@ pub async fn export_bundle(
 ) -> Result<Vec<u8>, BackupError> {
     let work = TempDir::new_beside(db_path)?;
 
-    // Runtime DB: consistent single-file snapshot, then scrub the plaintext
-    // secrets in the copy (never the live DB).
+    // Snapshot to a copy, then scrub secrets there — never touch the live DB.
     let runtime_snapshot = work.path().join(RUNTIME_DB_MEMBER);
     vacuum_into(pool, &runtime_snapshot).await?;
     scrub_plaintext_secrets(&runtime_snapshot).await?;
 
-    // Positions DB: opaque snapshot if configured and present. Opened
-    // read-only so we never mutate the visualizer's journal mode or contend
-    // with its writes.
+    // Opaque snapshot if configured; read-only so we don't mutate viz's
+    // journal mode or contend with its writes.
     let mut viz_snapshot: Option<PathBuf> = None;
     if let Some(viz) = viz_path {
         if Path::new(viz).exists() {
@@ -82,9 +64,7 @@ pub async fn export_bundle(
 }
 
 /// Validate an uploaded archive and stage its members for the next boot.
-///
-/// Returns `true` if a positions DB was staged (false = runtime DB only).
-/// Errors leave nothing staged.
+/// Returns `true` if a positions DB was staged; errors leave nothing staged.
 pub async fn stage_import(
     archive_bytes: &[u8],
     db_path: &str,
@@ -101,8 +81,7 @@ pub async fn stage_import(
         validate_integrity(v).await?;
     }
 
-    // Stage atomically (rename within the same directory). The `.import`
-    // sibling is what `apply_staged` consumes at boot.
+    // Atomic rename (same dir); apply_staged consumes the .import sibling at boot.
     std::fs::rename(&runtime_tmp, import_path(db_path))?;
     let mut staged_viz = false;
     if let (Some(v), Some(viz)) = (viz_tmp.as_ref(), viz_path) {
@@ -135,10 +114,6 @@ fn import_path(path: &str) -> String {
     format!("{path}.import")
 }
 
-// =============================================================================
-// Snapshot + scrub
-// =============================================================================
-
 /// `VACUUM INTO` from the live pool: a consistent snapshot (WAL included) into
 /// a fresh file with no sidecars. The destination must not already exist.
 async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> Result<(), BackupError> {
@@ -146,9 +121,8 @@ async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> Result<(), BackupError> 
     Ok(())
 }
 
-/// Snapshot a DB we don't own (the visualizer's positions file) via a
-/// short-lived read-only connection — no journal-mode mutation, no write
-/// contention with the owning process.
+/// Snapshot a DB we don't own via a short-lived read-only connection — no
+/// journal-mode mutation, no contention with the owning process.
 async fn vacuum_into_readonly(src: &str, dest: &Path) -> Result<(), BackupError> {
     let opts = SqliteConnectOptions::new()
         .filename(src)
@@ -164,26 +138,20 @@ async fn vacuum_into_readonly(src: &str, dest: &Path) -> Result<(), BackupError>
     Ok(())
 }
 
-/// `VACUUM INTO '<dest>'`. The path is server-controlled (a temp dir), but
-/// single-quotes are doubled defensively — `VACUUM INTO` takes a string
-/// literal, not a bind parameter.
+/// `VACUUM INTO '<dest>'`. Path is server-controlled but quotes are doubled
+/// defensively — `VACUUM INTO` takes a string literal, not a bind parameter.
 fn vacuum_into_sql(dest: &Path) -> String {
     let escaped = dest.to_string_lossy().replace('\'', "''");
     format!("VACUUM INTO '{escaped}'")
 }
 
-/// Strip the structural plaintext secrets from the snapshot so the exported
-/// file is safe to move/share. Opened in rollback (`DELETE`) journal mode so
-/// writes land in the main file directly — no `-wal` sidecar to fold back
-/// before we pack the single file.
+/// Scrubs plaintext secrets from the snapshot (rollback journal mode, so no
+/// `-wal` sidecar remains to fold back before packing).
 ///
-/// Covers: the GitHub OAuth token row, and webhook tokens — which live in BOTH
-/// `integrations.webhook_token` AND the URL embedded in `integrations.config`
-/// (`$.url = /webhooks/<token>`), so both must be cleared. NOTE: this cannot
-/// reach secrets a user/agent hand-authored into free-form integration config
-/// (e.g. a literal `Authorization` header value) — those aren't distinguishable
-/// from non-secret config and ride along. The encrypted `credentials` table is
-/// the only safe place for secrets; that's documented on the export endpoint.
+/// Clears the GitHub OAuth token row and webhook tokens — stored in BOTH
+/// `integrations.webhook_token` and the URL in `integrations.config` (`$.url`),
+/// so both must be cleared. Can't reach secrets hand-authored into free-form
+/// config; only encrypted `credentials` is safe for secrets.
 async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
     let opts = SqliteConnectOptions::new()
         .filename(snapshot)
@@ -194,12 +162,9 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
         .connect_with(opts)
         .await?;
     let result = async {
-        // GitHub App installation: the installation id ties this canvas to a
-        // specific App on a specific account, meaningless once restored
-        // elsewhere. Drop it so the canvas restores as "GitHub not connected" —
-        // re-installing is one click. No bearer token lives here; installation
-        // tokens are minted on demand. The curated canvas repo pool is scoped
-        // to that installation, so it goes too.
+        // Installation id ties the canvas to one GitHub App account —
+        // meaningless elsewhere. Drop it (re-install is one click; no bearer
+        // token lives here) along with the installation-scoped repo pool.
         sqlx::query("DELETE FROM github_installation")
             .execute(&conn)
             .await?;
@@ -210,15 +175,11 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
         sqlx::query("DELETE FROM github_agent_repo")
             .execute(&conn)
             .await?;
-        // The GitHub App registration holds the encrypted App private key —
-        // full control of the App. It's instance-specific (tied to this
-        // instance's credential key) and meaningless once restored elsewhere,
-        // so drop it; the instance re-provisions its App on next setup.
+        // Encrypted App private key = full App control, tied to this
+        // instance's credential key — drop; it re-provisions on next setup.
         sqlx::query("DELETE FROM github_app").execute(&conn).await?;
-        // Inbound webhook tokens are URL-as-capability secrets (plaintext).
-        // Null the column AND remove the same token from the config URL
-        // (`$.url`); the integration row survives (context_prefix etc.) and can
-        // be re-minted. Both writes must land or the token leaks via config.
+        // Webhook tokens are URL-as-capability secrets: null the column AND
+        // strip it from config.url, or the token leaks via config; row survives.
         sqlx::query("UPDATE integrations SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
             .execute(&conn)
             .await?;
@@ -235,18 +196,13 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
-// =============================================================================
-// Validation
-// =============================================================================
-
 /// Full validation of an uploaded runtime DB: integrity + schema-version
 /// ceiling + presence of the core `agents` table.
 async fn validate_runtime_db(path: &Path) -> Result<(), BackupError> {
     let conn = open_readonly(path).await?;
     let result = async {
         integrity_check(&conn).await?;
-        // Schema-version ceiling. A missing `schema_migrations` (max NULL → 0)
-        // is fine — migrations run forward on boot.
+        // Missing schema_migrations (NULL→0) is fine; migrations run forward at boot.
         let found: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM schema_migrations")
             .fetch_one(&conn)
             .await
@@ -298,10 +254,6 @@ async fn integrity_check(conn: &SqlitePool) -> Result<(), BackupError> {
     }
     Ok(())
 }
-
-// =============================================================================
-// tar.gz pack / unpack
-// =============================================================================
 
 fn pack_tar_gz(members: &[(&Path, &str)]) -> Result<Vec<u8>, BackupError> {
     use flate2::write::GzEncoder;
@@ -387,13 +339,8 @@ fn unpack_members(
     Ok((runtime_db, viz_db))
 }
 
-// =============================================================================
-// Temp dir (RAII)
-// =============================================================================
-
-/// A scratch directory created beside the runtime DB (same filesystem, so
-/// the final stage rename is atomic) and removed on drop. Kept beside the DB
-/// rather than `/tmp` to stay on the data volume.
+/// Scratch dir beside the runtime DB (same filesystem, so the stage rename is
+/// atomic); removed on drop. Not `/tmp` — stays on the data volume.
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -447,8 +394,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // A GitHub App registration carrying an (opaque) encrypted private key —
-        // must be scrubbed on export.
+        // GitHub App reg carries an opaque encrypted key; must be scrubbed on export.
         crate::db::save_github_app(
             &pool,
             4082501,
@@ -466,8 +412,7 @@ mod tests {
         crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
             .await
             .unwrap();
-        // A webhook integration carrying a plaintext token in BOTH the column
-        // and the config URL (as `create_inbound_webhook` writes it).
+        // Webhook integration: plaintext token lives in both column and config URL.
         sqlx::query(
             "INSERT INTO integrations \
              (id, kind, node_type, title, config, created_by_kind, created_by_id, webhook_token, created_at, updated_at) \
@@ -491,13 +436,11 @@ mod tests {
         let bytes = export_bundle(&pool, db_str, None).await.unwrap();
         assert!(!bytes.is_empty());
 
-        // Unpack the snapshot and open it.
         let out = tempfile::TempDir::new().unwrap();
         let (runtime, viz) = unpack_members(&bytes, out.path(), 64 * 1024 * 1024).unwrap();
         assert!(viz.is_none(), "no viz_path configured → no viz member");
         let snap = open_readonly(&runtime.unwrap()).await.unwrap();
 
-        // Agent survived; integrity holds.
         integrity_check(&snap).await.unwrap();
         let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
             .fetch_one(&snap)
@@ -505,7 +448,6 @@ mod tests {
             .unwrap();
         assert_eq!(agents, 1);
 
-        // GitHub installation row dropped; webhook token nulled.
         let gh: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_installation")
             .fetch_one(&snap)
             .await
@@ -522,8 +464,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(live_tokens, 0, "webhook tokens must be nulled");
-        // The token must NOT survive anywhere in config either — it's embedded
-        // in `config.url` (`/webhooks/<token>`). This is the regression for the
+        // Token must not survive in config.url either — regression for the
         // column-only-scrub leak.
         let leaked: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM integrations WHERE config LIKE '%whsec_plaintext%'",
@@ -535,8 +476,6 @@ mod tests {
             leaked, 0,
             "webhook token must not leak via integrations.config"
         );
-        // The integration row itself survives (re-mintable); non-secret config
-        // (context_prefix) is preserved.
         let ints: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM integrations")
             .fetch_one(&snap)
             .await
@@ -562,7 +501,7 @@ mod tests {
         let db_str = db.to_str().unwrap();
         let pool = seed_runtime_db(db_str).await;
 
-        // A minimal positions DB, as saturn-app-server would create it.
+        // Minimal positions DB, as saturn-app-server would create it.
         let viz = tmp.path().join("viz.db");
         let viz_str = viz.to_str().unwrap();
         let viz_pool = SqlitePoolOptions::new()
@@ -610,7 +549,6 @@ mod tests {
         let bytes = export_bundle(&pool, db_str, None).await.unwrap();
         pool.close().await;
 
-        // Import into a fresh location.
         let dest_dir = tempfile::TempDir::new().unwrap();
         let dest = dest_dir.path().join("saturn.db");
         let dest_str = dest.to_str().unwrap();
@@ -621,13 +559,11 @@ mod tests {
         assert!(Path::new(&import_path(dest_str)).exists());
         assert!(!dest.exists(), "live DB not touched until apply");
 
-        // Boot swap.
         let applied = apply_staged(dest_str).unwrap();
         assert!(applied);
         assert!(dest.exists());
         assert!(!Path::new(&import_path(dest_str)).exists());
 
-        // Reopened DB has the agent.
         let cfg = DatabaseConfig {
             path: dest_str.to_string(),
             ..Default::default()
@@ -708,9 +644,8 @@ mod tests {
 
     #[test]
     fn apply_staged_removes_wal_and_shm_sidecars() {
-        // A stale live DB + its WAL/SHM sidecars must be deleted before the
-        // imported file is renamed in, or SQLite would replay the old WAL over
-        // the new DB on next open.
+        // Stale WAL/SHM sidecars must be removed before the import is renamed
+        // in, or SQLite replays the old WAL over the new DB on next open.
         let tmp = tempfile::TempDir::new().unwrap();
         let db = tmp.path().join("saturn.db");
         let db_str = db.to_str().unwrap();
@@ -760,13 +695,11 @@ mod tests {
         let bytes = export_bundle(&pool, db_str, Some(viz_str)).await.unwrap();
         pool.close().await;
 
-        // Import into fresh runtime + viz locations.
         let dest = tempfile::TempDir::new().unwrap();
         let dest_db = dest.path().join("saturn.db");
         let dest_db_str = dest_db.to_str().unwrap();
         let dest_viz = dest.path().join("viz.db");
         let dest_viz_str = dest_viz.to_str().unwrap();
-
         let staged_viz = stage_import(&bytes, dest_db_str, Some(dest_viz_str), 64 * 1024 * 1024)
             .await
             .unwrap();
@@ -779,7 +712,6 @@ mod tests {
         assert!(apply_staged(dest_db_str).unwrap());
         assert!(apply_staged(dest_viz_str).unwrap());
 
-        // Positions survived the full round trip.
         let viz_reopened = open_readonly(&dest_viz).await.unwrap();
         let xy: (f64, f64) = sqlx::query_as("SELECT x, y FROM positions WHERE node_id = 'n1'")
             .fetch_one(&viz_reopened)

@@ -5,18 +5,10 @@ use tracing::warn;
 
 use super::{new_id, now};
 
-// =============================================================================
-// Custom providers / models (end-user-defined OpenAI-compatible providers)
-// =============================================================================
-//
-// End users register hosted OpenAI-compatible providers (OpenCode Zen,
-// OpenRouter, …) at runtime via /api/v1/custom-providers. The API key is
-// encrypted on the `custom_providers` row (same ChaCha20-Poly1305 scheme as
-// the `credentials` table); models are folded into the live override map by
-// `list_custom_model_overrides` at startup and on every registry mutation.
+// User-registered OpenAI-compatible providers; key encrypted like credentials.
+// Models fold into the live override map at startup and on every mutation.
 
-/// Insert a custom provider. `api_key` is encrypted before write (NULL if
-/// absent). Returns the new provider id.
+/// Inserts a custom provider; encrypts `api_key`. Returns the new id.
 pub async fn insert_custom_provider(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
@@ -42,9 +34,8 @@ pub async fn insert_custom_provider(
     Ok(id)
 }
 
-/// Update a custom provider's non-secret fields. The key is re-encrypted only
-/// when `api_key` is `Some` (so a metadata-only edit doesn't require resending
-/// the secret). Returns true if a row was updated.
+/// Update a custom provider; key rewritten only when `api_key` is `Some` so
+/// metadata-only edits don't resend the secret. Returns true if updated.
 pub async fn update_custom_provider(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
@@ -102,8 +93,7 @@ pub async fn get_custom_provider(
     .await
 }
 
-/// List every custom provider with a `has_key` flag (true when an encrypted
-/// key is stored). The key bytes never leave the DB layer.
+/// List providers with a `has_key` flag; key bytes stay in the DB layer.
 pub async fn list_custom_providers_with_key_status(
     pool: &SqlitePool,
 ) -> Result<Vec<(CustomProvider, bool)>, sqlx::Error> {
@@ -132,9 +122,8 @@ pub async fn list_custom_providers_with_key_status(
         .collect())
 }
 
-/// Insert a model under a provider. A duplicate `(provider_id, model_id)`
-/// violates the UNIQUE constraint (surfaced as a sqlx error the handler maps
-/// to 409). Returns the new model id.
+/// Insert a model under a provider. Duplicate `(provider_id, model_id)`
+/// surfaces as a UNIQUE sqlx error (handler maps to 409). Returns the id.
 pub async fn insert_custom_model(
     pool: &SqlitePool,
     provider_id: &str,
@@ -181,13 +170,9 @@ pub async fn list_custom_models(
     .await
 }
 
-/// Load every custom-provider model as a `(genai_name, ModelOverride)` pair to
-/// fold into the live override map. `genai_name` is `<wire_protocol>::<model_id>`
-/// so genai pins the adapter (never name-inference); the override carries the
-/// provider `base_url` (normalized) as the endpoint and the decrypted key as
-/// `resolved_key`. Models whose provider has no key, or whose key fails to
-/// decrypt, are skipped with a WARN — one bad row never breaks startup, and a
-/// keyless custom model never falls through to a BYOK adapter slot.
+/// Loads `(genai_name, ModelOverride)` pairs for the override map;
+/// `genai_name` = `<wire_protocol>::<model_id>` pins the genai adapter. Bad
+/// rows (no key/undecryptable) skip with a WARN — never fall through to BYOK.
 pub async fn list_custom_model_overrides(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
@@ -225,11 +210,9 @@ pub async fn list_custom_model_overrides(
     Ok(out)
 }
 
-/// List every custom model for `GET /models`: `(group_display_name, has_key,
-/// genai_name, label, tier_hint)`. `genai_name` is `<wire_protocol>::<model_id>`
-/// — the value an agent's `model` field is set to (custom models dispatch by
-/// full genai name; short-alias / tier selection is deferred). `has_key` drives
-/// the entry's `dispatchable` flag.
+/// Custom models for `GET /models`: `(group, has_key, genai_name, label,
+/// tier_hint)`. `genai_name` (`<wire_protocol>::<model_id>`) is what an
+/// agent's `model` field is set to; `has_key` drives `dispatchable`.
 pub async fn list_custom_models_for_discovery(
     pool: &SqlitePool,
 ) -> Result<Vec<(String, bool, String, String, Option<String>)>, sqlx::Error> {

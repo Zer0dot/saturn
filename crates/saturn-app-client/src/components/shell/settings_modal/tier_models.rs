@@ -17,38 +17,25 @@ pub fn TierModelsSection() -> Element {
     let mut just_saved = use_signal(|| false);
 
     let summary = provider_keys.read().summary.clone();
-    // Dispatchable set comes from Saturn's `/models` registry now —
-    // server-computed snapshot against the live BYOK state. Used to be
-    // hardcoded in `provider_models.rs`; switched once Saturn shipped the
-    // endpoint so new aliases (operator [models.*] entries, future
-    // built-ins) surface without a visualizer release.
+    // Dispatchable set: Saturn's /models registry, a live BYOK-state snapshot.
     let aliases = models_registry.read().dispatchable_ids();
     let state = tier_models.read().clone();
 
     let (pf_cheap, pf_normal, pf_powerful) = prefill_tiers(&summary);
     let prefill_available = pf_cheap.is_some() || pf_normal.is_some() || pf_powerful.is_some();
 
-    // Did the prefill actually differ from current state? Don't show the button
-    // when current tiers already match the recommendation.
+    // Hide the button when current tiers already match the recommendation.
     let prefill_would_change = (pf_cheap.is_some_and(|v| v != state.tiers.cheap))
         || (pf_normal.is_some_and(|v| v != state.tiers.normal))
         || (pf_powerful.is_some_and(|v| v != state.tiers.powerful));
 
-    // If a prefill recommendation references an alias the server doesn't
-    // consider dispatchable right now (e.g. user has Anthropic-key but the
-    // `/models` registry hasn't loaded yet), skip the button — the
-    // recommendation could just confuse the user.
+    // Skip if a recommended alias isn't dispatchable yet (registry not loaded).
     let prefill_aliases_dispatchable = [pf_cheap, pf_normal, pf_powerful]
         .iter()
         .flatten()
         .all(|alias| aliases.iter().any(|a| a == alias));
 
-    // Which tiers point at an alias that isn't currently dispatchable. Drives
-    // the warning banner — common case is the user reshuffled BYOK keys
-    // after running Auto-prefill once, leaving tier-models pointed at a
-    // provider they no longer have a key for. Saturn errors at dispatch
-    // ("no provider key for {provider}") but the visualizer can surface
-    // the mismatch up-front.
+    // Removed-key tiers drive the warning banner instead of a dispatch-time error.
     let broken_tiers: Vec<&'static str> = [
         ("Cheap", &state.tiers.cheap),
         ("Normal", &state.tiers.normal),
@@ -70,9 +57,7 @@ pub fn TierModelsSection() -> Element {
             let mut ok = false;
             match api::set_tier_models(pf_cheap, pf_normal, pf_powerful).await {
                 Ok(()) => {
-                    // Wait for Saturn to confirm via refetch — no optimistic
-                    // write. SSE handler skips its refetch while
-                    // tier_models_pending > 0, so this refetch is canonical.
+                    // canonical write; SSE skips refetch while pending>0
                     match api::fetch_tier_models().await {
                         Ok(fresh) => {
                             {
@@ -165,10 +150,8 @@ pub fn TierModelsSection() -> Element {
                     "No dispatchable models yet — add an Anthropic or Moonshot key above."
                 }
             } else if !broken_tiers.is_empty() {
-                // Tier-config drift after a BYOK change. The Auto-prefill
-                // button above is the one-click fix when the heuristic
-                // resolves; otherwise the user has to pick a new alias for
-                // each broken tier manually.
+                // Tier-config drift after a BYOK change; Auto-prefill above
+                // is the one-click fix when the heuristic resolves.
                 div {
                     class: "text-[11px] text-amber-400/80 bg-amber-950/30 border border-amber-700/40 rounded px-2 py-1.5",
                     "{broken_tiers_list} point at a model whose provider has no key set. "
@@ -195,11 +178,7 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
     let mut just_saved = use_signal(|| false);
-    // Local pending value lets the dropdown visually retain the user's pick
-    // while the POST + refetch round-trip is in flight. NOT an optimistic
-    // write to `TierModelsState` — only this dropdown reads it; other
-    // components (per-agent dropdown, default-tier button) keep seeing the
-    // canonical cached value until the refetch lands.
+    // Local pick while posting; kept out of TierModelsState so others see cache.
     let mut pending: Signal<Option<String>> = use_signal(|| None);
 
     let tier_label = match tier {
@@ -210,15 +189,10 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
 
     let pending_val = pending.read().clone();
     let displayed = pending_val.clone().unwrap_or_else(|| current.clone());
-    // `displayed` may not be in the dispatchable-aliases list (e.g. provider
-    // key was removed but the tier still points at it). Surface it as a
-    // disabled option so the dropdown reflects reality.
+    // `displayed` may be missing from the list (key removed) — show as disabled.
     let current_in_list = aliases.iter().any(|a| a == &displayed);
     let displayed_for_handler = displayed.clone();
-    // Grouped dispatchable entries + a label for the currently-stored value so
-    // the dropdown reads as friendly labels under provider headings rather than
-    // raw genai ids (e.g. `openai::minimax-m2.7`). Value stays the id, so the
-    // save/validation path below is unchanged.
+    // Labels are friendly names; option `value` stays the raw genai id.
     let (grouped, displayed_label) = {
         let reg = models_registry.read();
         (
@@ -249,10 +223,7 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
             match res {
                 Ok(()) => match api::fetch_tier_models().await {
                     Ok(fresh) => {
-                        // Diagnostic: warn if Saturn didn't actually persist
-                        // what we just POSTed. Common cause is a Saturn-side
-                        // persistence bug — the POST returns 204 but the row
-                        // doesn't update.
+                        // Warn if Saturn 204'd but didn't actually persist it.
                         let actual = match tier {
                             TierName::Cheap => fresh.cheap.clone(),
                             TierName::Normal => fresh.normal.clone(),
@@ -322,10 +293,7 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
         wasm_bindgen_futures::spawn_local(async move {
             let mut ok = false;
             match api::delete_tier_model(tier).await {
-                // Success toast — the visible result (dropdown swap) only fires
-                // if the compile default differs from the previous value, so a
-                // silent success leaves the user wondering whether the click
-                // registered. Toast gives unconditional feedback.
+                // Unconditional toast — dropdown only visibly changes when default differs.
                 Ok(()) => {
                     toasts.write().push(
                         ToastKind::Info,
@@ -338,8 +306,7 @@ fn TierRow(tier: TierName, current: String, aliases: Vec<String>) -> Element {
                             }
                         ),
                     );
-                    // Explicit refetch because the SSE handler skips its refetch
-                    // while `tier_models_pending` is non-zero.
+                    // Explicit refetch — SSE handler skips it while pending > 0.
                     match api::fetch_tier_models().await {
                         Ok(fresh) => {
                             {

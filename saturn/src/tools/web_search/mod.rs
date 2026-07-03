@@ -12,12 +12,9 @@ use tracing::debug;
 use types::{SearchProvider, SearchRequest};
 
 pub fn tool() -> Tool {
-    // Name is deliberately NOT "web_search": genai's Anthropic adapter
-    // special-cases that exact name as its native web-search builtin, stamping
-    // `type: web_search_20250305` and dropping the input_schema — which strict
-    // providers (MiniMax via OpenCode) reject with error 2013, and which on
-    // real Claude silently routes to Anthropic's native search instead of this
-    // handler. `tests/tool_schemas.rs` locks the no-collision invariant.
+    // Deliberately NOT "web_search": genai's Anthropic adapter treats that
+    // name as its native builtin (drops schema, bypasses this handler), and
+    // other providers hard-reject the stamped type. `tool_schemas.rs` pins this.
     Tool::new("search_web")
         .with_description(
             "Search the web for information. Returns a list of results with titles, \

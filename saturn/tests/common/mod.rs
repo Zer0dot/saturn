@@ -1,7 +1,4 @@
-// Many of the helpers below are used by some test binaries but not others.
-// Cargo treats each integration test as its own crate, so the unused-in-this-binary
-// helpers trip dead_code warnings even though every helper is used somewhere.
-// Suppress at module level — these helpers are intentionally shared.
+// Unused per test binary (each test is its own crate); allow dead_code module-wide.
 #![allow(dead_code)]
 
 use axum::body::Body;
@@ -22,8 +19,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
-/// `kill -0 <pid>` exits 0 while the process exists (signalable), nonzero once
-/// it's gone. Portable liveness probe without a `libc` dev-dependency.
+/// `kill -0 <pid>` probes liveness (0 = alive) without a `libc` dev-dependency.
 pub fn pid_alive(pid: i32) -> bool {
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -32,8 +28,7 @@ pub fn pid_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
-/// Standard create-payload for an `http` integration used by the integrations
-/// REST suites.
+/// Standard `http`-integration create payload for REST test suites.
 pub fn http_create_body(name: &str, url: &str) -> serde_json::Value {
     serde_json::json!({
         "kind": "http",
@@ -48,13 +43,11 @@ pub fn http_create_body(name: &str, url: &str) -> serde_json::Value {
     })
 }
 
-/// Fake session secret used by test helpers. 64 chars; content is irrelevant
-/// since tests build their own keyed AppState anyway.
+/// Fake session secret; tests build their own keyed AppState.
 const TEST_SESSION_SECRET: &str =
     "test_secret_test_secret_test_secret_test_secret_test_secret_0000";
 
-/// Fake credential-encryption secret used by test helpers. 64 chars; content
-/// is irrelevant since tests build their own keyed AppState.
+/// Fake credential-encryption secret; tests build their own keyed AppState.
 pub const TEST_CREDENTIAL_KEY: &str =
     "test_cred_key_test_cred_key_test_cred_key_test_cred_key_00000000";
 
@@ -66,8 +59,7 @@ pub fn test_credential_key() -> Arc<CredentialKey> {
     Arc::new(CredentialKey::from_secret(TEST_CREDENTIAL_KEY))
 }
 
-/// Empty `InterruptMap` for tests that exercise `scheduler::tick` or any
-/// other path that takes an interrupt map but doesn't need it populated.
+/// Empty `InterruptMap` for tests that need one but don't need it populated.
 pub fn empty_interrupt_map() -> saturn::InterruptMap {
     Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -96,8 +88,7 @@ pub async fn test_pool() -> SqlitePool {
         .await
         .expect("failed to run migrations");
 
-    // Seed the sentinel `system` user so BYOK DB ops work in tests that
-    // touch only the pool. Idempotent; matches production startup order.
+    // Seed the sentinel `system` user so BYOK ops work in pool-only tests.
     db::ensure_system_user(&pool)
         .await
         .expect("failed to ensure_system_user");
@@ -105,12 +96,8 @@ pub async fn test_pool() -> SqlitePool {
     pool
 }
 
-/// Internal: build the AppState-backed router and return everything callers
-/// might want. The five public `test_app*` fns are thin projections over this.
-///
-/// If `config` is `None`, a default test config is used. Otherwise the supplied
-/// config is taken as-is, but missing session/credential secrets are filled in
-/// with test defaults so the API stays functional.
+/// Builds the AppState-backed router; the `test_app*` fns wrap this. `None`
+/// uses test defaults; a supplied config gets missing secrets backfilled.
 async fn build_app(
     config: Option<Config>,
 ) -> (
@@ -166,10 +153,8 @@ pub async fn test_app_with_events() -> (Router, SqlitePool, broadcast::Sender<Sy
     (router, pool, events)
 }
 
-/// Build the API router + the `WatcherRuntime` instance its `AppState` holds, so
-/// a test can `tick` that runtime (spawning a real poll) and then assert the
-/// REST delete path cancels it. The router and the returned runtime share the
-/// same Arc-backed maps.
+/// Build the API router + `WatcherRuntime`, so a test can `tick()` and
+/// assert REST delete cancels it.
 pub async fn test_app_with_watcher() -> (Router, SqlitePool, saturn::watcher::WatcherRuntime) {
     let (router, pool, _, watcher) = build_app(None).await;
     (router, pool, watcher)
@@ -181,8 +166,7 @@ pub async fn test_app_with_config(config: Config) -> (Router, SqlitePool) {
     (router, pool)
 }
 
-/// Build the API router with a custom config AND return the events broadcaster
-/// so tests can subscribe and assert on emitted SSE events.
+/// Build the API router with a custom config + events broadcaster for SSE.
 pub async fn test_app_with_config_and_events(
     config: Config,
 ) -> (Router, SqlitePool, broadcast::Sender<SystemEvent>) {
@@ -201,9 +185,8 @@ pub async fn body_json(response: axum::response::Response) -> serde_json::Value 
     serde_json::from_slice(&bytes).expect("body is not valid JSON")
 }
 
-/// Build a `GET` request carrying a session cookie. Shared by the HTTP test
-/// binaries (each integration test is its own crate, so this lives here rather
-/// than being copy-pasted per file).
+/// Build a `GET` request carrying a session cookie; shared since each
+/// integration test is its own crate.
 pub fn get_req(uri: &str, cookie: &str) -> Request<Body> {
     Request::builder()
         .method("GET")
@@ -236,13 +219,8 @@ pub async fn create_test_message(pool: &SqlitePool, to: &str, payload: &str) -> 
     .expect("failed to create test message")
 }
 
-/// Insert a basic agent-to-agent (or agent-to-user) callback with no question,
-/// options, purpose, target user, or purpose_ref. The vast majority of tests
-/// don't care about those fields and used to spell `None, None, None, None, None`
-/// inline — this helper folds that boilerplate.
-///
-/// For tests that DO need any of the optional fields, call `db::create_callback`
-/// directly.
+/// Basic callback with no question/options/purpose (folds the 5-`None`
+/// boilerplate); use `db::create_callback` for those.
 pub async fn create_test_callback(
     pool: &SqlitePool,
     from_agent: &str,
@@ -265,11 +243,7 @@ pub async fn create_test_callback(
     .expect("failed to create test callback")
 }
 
-/// Build the API router, log in a default test user via `POST /api/v1/login`,
-/// and return the app, pool, and a ready-to-use `Cookie` header value.
-///
-/// Most authed tests should use this helper and thread the returned cookie
-/// into every request via `.header("Cookie", &cookie)`.
+/// Build the API router, log in a default test user; returns app, pool, cookie.
 pub async fn test_app_authed() -> (Router, SqlitePool, String) {
     let (app, pool) = test_app().await;
     make_test_cookie(&app, "test_user")
@@ -278,14 +252,8 @@ pub async fn test_app_authed() -> (Router, SqlitePool, String) {
         .unwrap()
 }
 
-/// Mint a `Cookie:` header value carrying a signed `saturn_session` cookie
-/// for an arbitrary user id, WITHOUT hitting `POST /login`. Exercises the
-/// `require_auth` auto-create branch: the cookie verifies (HMAC matches the
-/// test session secret) but no `users` row exists for `id` until the
-/// middleware provisions one.
-///
-/// Returns the `saturn_session=<signed-value>` substring suitable for
-/// `.header("Cookie", value)`.
+/// Mint a signed `saturn_session` cookie without `POST /login` — exercises
+/// `require_auth`'s auto-create branch (HMAC verifies, no `users` row yet).
 pub fn mint_signed_session_cookie(id: &str) -> String {
     use cookie::{Cookie, CookieJar};
     let key = test_session_key();
@@ -298,9 +266,8 @@ pub fn mint_signed_session_cookie(id: &str) -> String {
     format!("saturn_session={}", signed.value())
 }
 
-/// Log in a user against an existing router and return the `Cookie` header
-/// value. Useful for tests that need multiple logged-in users against the
-/// same app, or that build the app via `test_app_with_events`.
+/// Log in a user on an existing router; returns the `Cookie` header value
+/// (multi-user tests / routers built via `test_app_with_events`).
 pub async fn make_test_cookie(app: &Router, display_name: &str) -> Result<String, String> {
     let body = format!(r#"{{"display_name":"{}"}}"#, display_name);
     let resp = app

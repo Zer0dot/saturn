@@ -1,6 +1,5 @@
-//! Pure bootstrap/layout helpers pulled out of `App`: camera auto-fit, the
-//! offline mock graph, and the GitHub OAuth error-code → toast mapping. None
-//! touch context-provider scope — they operate on signals passed in by `App`.
+//! Bootstrap/layout helpers for `App`: camera auto-fit, offline mock graph,
+//! GitHub OAuth error-code → toast mapping. Operate on signals passed in.
 
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -88,8 +87,7 @@ pub fn fit_to_viewport(positions: &Signal<NodePositions>, ui: &mut Signal<UiStat
     ui_w.camera.zoom = zoom;
     ui_w.camera.x = vw / 2.0 - cx * zoom;
     ui_w.camera.y = vh / 2.0 - cy * zoom;
-    // Programmatic move — sync parallax tracker to the new camera position
-    // so the backdrop snaps into the right parallax offset for this view.
+    // Sync parallax tracker so the backdrop snaps to the new camera offset.
     ui_w.parallax_pan = (ui_w.camera.x, ui_w.camera.y);
     ui_w.camera_anim_id = None;
 }
@@ -222,10 +220,8 @@ pub fn mock_graph() -> (GraphState, NodePositions) {
         GraphState { nodes, edges },
         NodePositions {
             positions: pos_map,
-            // Mock graph is offline-only fallback (no Saturn, no viz-server),
-            // so these positions ARE the canonical layout — render immediately.
+            // Offline-only fallback: these positions are canonical, render immediately.
             authoritative: true,
-            // No viz-server means no Welcome ever lands; value is moot offline.
             seeded: false,
             display_ready: true,
         },
@@ -246,9 +242,7 @@ mod tests {
                 "{label} should be Info"
             );
         }
-        // Real failures (both flows) surface as errors. Covers every label the
-        // runtime actually emits (saturn/src/api/auth_github.rs) that maps to a
-        // non-fallback arm.
+        // Real failures (both flows) surface as errors.
         for label in [
             "invalid_state",
             "missing_installation",
@@ -264,10 +258,7 @@ mod tests {
                 matches!(github_error_toast(label), (ToastKind::Error, _)),
                 "{label} should be Error"
             );
-            // ...and must use its explicit friendly message, NOT the generic
-            // fallback (which echoes the raw code). The fallback is also `Error`,
-            // so the kind check alone can't catch a label silently dropped from
-            // its arm — this assertion does.
+            // Check the friendly message, not fallback (same Error kind either way).
             let (_, msg) = github_error_toast(label);
             assert!(
                 !msg.contains(label),

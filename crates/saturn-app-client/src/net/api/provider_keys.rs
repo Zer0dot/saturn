@@ -3,11 +3,6 @@ use serde::Deserialize;
 use super::{api_call, api_call_unit, delete, get, post, BASE_URL};
 use crate::models::{CustomProvider, ListProvidersResponse, ProviderKeysSummary, TestResult};
 
-// ============================================================================
-// BYOK provider-keys + tier-model settings — see docs/api/http.md → Provider
-// keys (BYOK) and the 2026-05-25 contract for tier-models endpoints.
-// ============================================================================
-
 pub async fn fetch_provider_keys() -> Result<ProviderKeysSummary, String> {
     api_call(
         get(&format!("{BASE_URL}/provider-keys")),
@@ -39,13 +34,7 @@ pub async fn delete_provider_key(provider: &str) -> Result<(), String> {
     .await
 }
 
-// ============================================================================
-// Custom LLM providers — user-registered OpenAI-compatible endpoints + their
-// models. See docs/api/http.md → Custom providers. Distinct from BYOK keys
-// above: a separate store, never surfaced in `/provider-keys`. The create/add/
-// test calls pass `verbose_error: true` so Saturn's structured 400/409 bodies
-// (`invalid_base_url`, `ssrf_blocked`, `duplicate_model`, …) reach the user.
-// ============================================================================
+// Separate key store from provider-keys; verbose_error surfaces 400/409 detail.
 
 #[derive(Deserialize)]
 struct IdResponse {
@@ -124,10 +113,8 @@ pub async fn delete_custom_model(model_id: &str) -> Result<(), String> {
     .await
 }
 
-/// Validate a base_url + key and discover models in one call. Reaches Saturn,
-/// which proxies `GET {base}models`. Never fatal on a bad `/models` response —
-/// `TestResult.ok = false` with `error` set still lets the user add models by
-/// hand.
+/// Validate base_url + key and discover models (Saturn proxies `GET {base}models`).
+/// Bad `/models` response is non-fatal: `ok=false` still lets manual model add.
 pub async fn test_custom_provider(base_url: &str, api_key: &str) -> Result<TestResult, String> {
     let body = serde_json::json!({ "base_url": base_url, "api_key": api_key });
     api_call(

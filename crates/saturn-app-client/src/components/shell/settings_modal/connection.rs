@@ -3,14 +3,7 @@ use dioxus::prelude::*;
 use crate::helpers::format::{connection_dot_color, connection_status_label, last_event_label};
 use crate::models::{Action, ConnectionState, GraphState, Keymap, UiState};
 
-// ============================================================================
-// SSE connection status — diagnostic, not user-facing-critical, so it lives at
-// the bottom of Settings rather than a persistent status bar. Presentation
-// only; reads the shared ConnectionState signal written by the SSE handlers.
-// The agents-panel toggle shares this section: a status/control row that both
-// shows the live agent count and opens/closes the nodes panel (mirroring the
-// N hotkey), keeping the top toolbar uncluttered.
-// ============================================================================
+// Connection status display plus the agents-panel toggle (mirrors N hotkey).
 
 #[component]
 pub fn ConnectionSection() -> Element {

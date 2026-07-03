@@ -1,19 +1,6 @@
-//! Tools available to agents.
-//!
-//! Each tool is implemented in its own module:
-//! - spawn_agent: Create a new agent
-//! - send_message: Queue a message to another agent
-//! - search_agents: Find agents by title/role
-//! - workstream: Enter, exit, and invite to workstreams
-//! - bash: Execute shell commands
-//! - read_file: Read files with hash tracking
-//! - edit_file: Surgical find-and-replace with optimistic concurrency
-//! - write_file: Create or overwrite files with optimistic concurrency
-//! - search_web: Search the web via configurable providers
-//!
-//! The shared machinery lives in two sibling modules: `registry` (the
-//! LLM-visible tool surface + ephemeral gating) and `dispatch` (the
-//! `execute_tool` router, name validation, per-path file locks).
+//! Tools available to agents, one module per tool. Shared machinery:
+//! `registry` (LLM-visible surface + ephemeral gating) and `dispatch`
+//! (`execute_tool` router, name validation, per-path file locks).
 
 mod ask_agent;
 mod ask_user;
@@ -85,90 +72,64 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use tokio::sync::broadcast;
 
-/// Context passed to every tool handler. Built per-turn by the executor and
-/// threaded through `execute_tool`.
+/// Context passed to every tool handler; built per-turn by the executor.
 pub struct ToolContext<'a> {
     pub pool: &'a SqlitePool,
     pub agent_id: &'a str,
     pub config: &'a ToolsConfig,
     pub workspace: &'a crate::config::WorkspaceConfig,
-    /// Canvas-wide caps. `spawn_agent` consults `max_persistent_agents` when
-    /// `enabled = true` to refuse new spawns past the ceiling. Other tools
-    /// don't need this today but it's plumbed through ToolContext anyway —
-    /// future caps (max integrations, max watchers) live in the same struct.
+    /// Canvas-wide caps; spawn_agent checks max_persistent_agents if enabled.
     pub limits: &'a crate::config::LimitsConfig,
-    /// Skill system config — `use_skill` / `browse_skills` / `read_skill`
-    /// read the storage dir + caps from here. `enabled = false` makes those
-    /// tools refuse.
+    /// Skill system config; skill tools refuse when `enabled = false`.
     pub skills: &'a crate::config::SkillsConfig,
-    /// MCP policy (`command_allowlist`). Threaded so `create_mcp_integration`'s
-    /// validator can consult it without grabbing the full `Config`.
+    /// command_allowlist policy used by create_mcp_integration's validator.
     pub mcp_config: &'a crate::config::McpConfig,
-    /// HTTP API server config — `create_inbound_webhook` reads
-    /// `external_base_url` and `host`/`port` from this to mint
-    /// reachable webhook URLs.
+    /// HTTP API config; create_inbound_webhook mints reachable webhook URLs.
     pub api: &'a crate::config::ApiConfig,
     pub events: &'a broadcast::Sender<SystemEvent>,
     /// Landlock/sandbox-exec policy for filesystem isolation.
     pub sandbox: &'a SandboxPolicy,
-    /// Deny-list for agent file tools (separate from sandbox; used in Docker deployments).
+    /// Deny-list for agent file tools, separate from sandbox; used in Docker.
     pub protected_paths: &'a ProtectedPaths,
-    /// Directory where uploaded files are stored (content-addressed by SHA-256 prefix).
+    /// Directory for uploaded files, content-addressed by SHA-256 prefix.
     pub uploads_dir: &'a str,
-    /// Integrations connected to this agent; `execute_tool` dispatches unknown tool
-    /// names to these as HTTP requests (for `kind = "http"`).
+    /// Integrations attached to this agent; unknown tool names dispatch to these
+    /// as HTTP requests (`kind = "http"`).
     pub injected_integrations: &'a [Integration],
-    /// Resolved model tiers (cheap/normal/powerful) for spawn_agent's `model` param.
+    /// Model tiers (cheap/normal/powerful) for spawn_agent's model arg.
     pub resolved_tiers: &'a ResolvedTiers,
     /// Per-agent workspace directory (None = legacy shared workspace).
     pub workspace_dir: Option<&'a std::path::Path>,
     /// Shared workspace directory (None = legacy).
     pub shared_dir: Option<&'a std::path::Path>,
-    /// Resolved GitHub App auth, if connected. When present, bash gains
-    /// `GH_TOKEN` and `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars.
+    /// GitHub App auth, if connected; when present, bash gains `GH_TOKEN` and
+    /// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env vars.
     pub github: Option<&'a GithubAuth>,
-    /// GitHub App config — `request_github_repo` reads it to validate a
-    /// requested repo against the installation before asking for approval.
+    /// GitHub App config; request_github_repo validates repos against it.
     pub github_config: &'a crate::config::GithubConfig,
-    /// Symmetric encryption key for credential storage. Used by
-    /// `create_http_integration` (to encrypt user-supplied credentials at
-    /// `ask_user` answer time) and `http_integration::exec` (to decrypt and apply
-    /// at request time).
+    /// Credential encryption key: create_http_integration encrypts,
+    /// http_integration::exec decrypts.
     pub credential_key: &'a CredentialKey,
-    /// MCP supervisor — owns the long-lived child processes for each
-    /// `kind='mcp'` integration. `create_mcp_integration` registers new
-    /// servers; the `mcp_*` dispatch branch in `execute_tool` calls
-    /// `supervisor.call_tool(...)`.
+    /// MCP supervisor: one long-lived child process per kind='mcp' integration;
+    /// called via supervisor.call_tool from the mcp_* dispatch branch.
     pub mcp: &'a McpSupervisor,
-    /// Per-turn MCP tool dispatch map: `mcp_{integration_name}_{tool_name}`
-    /// → `(integration_id, original_tool_name)`. Built by the executor at
-    /// turn start from `injected_integrations` filtered to kind='mcp'. The
-    /// executor also injects the namespaced tool defs into `genai`'s tool
-    /// list, so the LLM sees `mcp_telegram_send_message` and the dispatch
-    /// here unpacks it back to a supervisor call.
+    /// Per-turn map: mcp_{integration}_{tool} → (integration_id, tool_name),
+    /// built from injected_integrations to unpack namespaced tool calls.
     pub mcp_namespace_map: &'a HashMap<String, (String, String)>,
-    /// `Some(target_id)` iff this agent is an ephemeral fork. Used by tool
-    /// gating (`is_ephemeral_disabled`) and by the forced cascade flags on
-    /// `spawn_agent`. None for persistent agents.
+    /// `Some(target_id)` iff this is an ephemeral fork; used by tool gating and
+    /// `spawn_agent`'s forced cascade flags.
     pub ephemeral_parent_id: Option<&'a str>,
-    /// True iff this agent is a skill-scout fork. Grants the narrow
-    /// `create_skill` carve-out from the ephemeral deny-list (create only;
-    /// update/delete stay denied). False for every non-scout agent.
+    /// True iff a skill-scout fork; grants a `create_skill`-only carve-out from
+    /// the ephemeral deny-list.
     pub is_skill_scout: bool,
-    /// Interrupt-signaling map. Tools that drive a terminate (auto-term on
-    /// callback fulfillment, ephemeral cascade) signal the dying agent's
-    /// watch channel through this so the executor breaks at the next
-    /// round boundary instead of completing the in-flight batch.
+    /// Interrupt-signaling map: terminate-driving tools (auto-term, ephemeral
+    /// cascade) signal here so the executor breaks at the next round boundary.
     pub interrupt_map: &'a crate::InterruptMap,
-    /// Spawn-callback ids currently awaited by a blocking `use_skill` caller.
-    /// `use_skill` parks the calling agent here for the duration of a
-    /// synchronous skill; `send_message`'s callback-fulfill path checks
-    /// `contains(callback_id)` to skip the now-redundant inbox delivery
-    /// (the caller is reading the result synchronously instead).
+    /// Spawn-callback ids parked by a blocking use_skill caller; send_message's
+    /// fulfill path checks this to skip redundant delivery for synced results.
     pub sync_parked: &'a crate::skills::sync_wait::SyncParked,
-    /// Watcher runtime handle (shared with the dispatcher + `AppState`). Lets
-    /// `delete_watcher` cancel a deleted watcher's in-flight poll so its
-    /// subprocess tree is reaped immediately rather than after `timeout_seconds`.
+    /// Watcher runtime handle; lets `delete_watcher` cancel an in-flight poll so
+    /// its subprocess tree reaps immediately instead of after `timeout_seconds`.
     pub watcher_runtime: &'a crate::watcher::WatcherRuntime,
 }
 

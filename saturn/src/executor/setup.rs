@@ -9,30 +9,17 @@ use tracing::{info, warn};
 use super::message_builder::build_user_content;
 use super::{ExecutorContext, ExecutorError};
 
-/// One delivered message in a turn's batch: the message itself, its prepared LLM
-/// content parts, and the history `from_label` for its user entry. Batched
-/// messages each become their own distinct user turn in the same prompt.
+/// One delivered message: LLM content parts + history `from_label`. Each
+/// batched message becomes its own user turn in the same prompt.
 pub(super) struct BatchItem {
     pub message: Message,
     pub user_parts: Vec<ContentPart>,
     pub from_label: String,
 }
 
-/// Pure check used by the pre-LLM BYOK gate. Extracted from `ExecutorContext`
-/// so unit tests can lock the contract without constructing the full context
-/// (which carries a SQLite pool, a genai `Client`, a sandbox policy, …).
-///
-/// Returns `Some(MissingProviderKey)` when the dispatch routes through a
-/// BYOK slot (per `resolve_required_byok_provider`) and that slot is empty.
-///
-/// Returns `None` (= dispatch proceeds) when:
-///   - the slot is set, OR
-///   - the alias is `api_key_env`-routed (resolver's first branch wins;
-///     genai surfaces unset-env as `NoAuthData` through the Llm path), OR
-///   - the adapter isn't BYOK-mapped (Ollama, Together, Fireworks, Vertex,
-///     etc.) — those reach genai with whatever the resolver set. For non-
-///     BYOK adapters this is either ADC (Vertex), no-auth (Ollama), or an
-///     env read (`default_auth()` on Together/Fireworks/etc.).
+/// Pure BYOK-gate check (no DB/client), for standalone tests.
+/// `Some(MissingProviderKey)` only if the adapter is BYOK-mapped and its
+/// key slot is empty; `None` for env/API-key-routed or non-BYOK adapters.
 pub fn check_provider_key_required(
     model: &str,
     provider_keys: &Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
@@ -40,14 +27,8 @@ pub fn check_provider_key_required(
 ) -> Option<ExecutorError> {
     use genai::adapter::AdapterKind;
     let adapter = AdapterKind::from_model(model).ok()?;
-    // A DB-backed custom-provider model carries its own decrypted key
-    // (`resolved_key`); a custom `api_key_env` reads from the process env.
-    // Either way the dispatch does NOT route through a BYOK slot, so the gate
-    // must not halt on an empty slot. Mirrors the first two branches of
-    // `resolve_byok_auth` — without `resolved_key` here the gate false-halts
-    // custom-provider models (OpenCode Zen/Go, etc.) whose adapter maps to
-    // OpenAI but whose auth is the carried key, with "no provider key set for
-    // 'openai'".
+    // Custom-provider models carry their own key/`api_key_env`, not a BYOK
+    // slot — skip the gate or it false-halts them (e.g. carried-auth models).
     if matches!(
         models_overrides.get(model),
         Some(ovr) if ovr.resolved_key.is_some() || ovr.api_key_env.is_some()
@@ -69,12 +50,9 @@ pub fn check_provider_key_required(
 }
 
 impl ExecutorContext {
-    /// Pre-LLM BYOK gate. Returns `Some(MissingProviderKey)` if the model's
-    /// resolved adapter has no captured key in the in-memory `ProviderKeys`
-    /// store; `None` if the key is set (or the adapter is one we don't
-    /// BYOK-route, like Ollama — auth doesn't apply). Pure check, no DB
-    /// writes; the dispatcher's existing `Llm` error handler does the
-    /// halt-and-emit work after this returns.
+    /// Pre-LLM BYOK gate: `Some(MissingProviderKey)` if the resolved adapter
+    /// has no key in `ProviderKeys` (unless it's not BYOK-routed, e.g. Ollama).
+    /// Pure check — the `Llm` error handler does the halt-and-emit after this.
     pub(super) fn check_provider_key_or_error(&self, agent: &Agent) -> Option<ExecutorError> {
         let overrides_guard = self
             .models_overrides
@@ -93,14 +71,9 @@ impl ExecutorContext {
         result
     }
 
-    /// Step 1: Fetch the next message (and any same-class siblings) and prepare
-    /// the user content parts for each.
-    ///
-    /// Returns one [`BatchItem`] per delivered message, in FIFO order. The first
-    /// is the priority-ordered head; the rest are the other pending messages of
-    /// the same user-origin dispatch class (Standard / Priority) — see
-    /// [`db::get_next_message_batch`]. Non-batchable classes yield a single item.
-    /// Errors with [`ExecutorError::NoMessage`] when the inbox has nothing ready.
+    /// Step 1: fetch next message batch + prepare user content. Returns one
+    /// [`BatchItem`] per message, FIFO (head=priority; rest=same dispatch
+    /// class, see [`db::get_next_message_batch`]). Errors `NoMessage` if empty.
     pub(super) async fn fetch_message_and_setup(
         &self,
         agent: &Agent,
@@ -113,9 +86,7 @@ impl ExecutorContext {
 
         let mut items = Vec::with_capacity(messages.len());
         for message in messages {
-            // Compute sender_title (for LLM "From:" line) and from_label (for
-            // history storage) per message, so each batched user turn keeps its
-            // own attribution even when several senders land in one turn.
+            // sender_title (LLM "From:") + from_label (history) per message.
             let (sender_title, from_label) =
                 resolve_sender_labels(&self.pool, &message.sender).await?;
             info!(
@@ -137,11 +108,9 @@ impl ExecutorContext {
         Ok(items)
     }
 
-    /// Step 2: Compact history if it exceeds the token threshold.
-    /// Takes ownership of the pre-loaded history and returns either the
-    /// compacted summary (when threshold tripped and compaction succeeded)
-    /// or the original history unchanged (under threshold OR compaction
-    /// failed — caller keeps making progress with what we have).
+    /// Step 2: compact history past the token threshold. Returns the
+    /// compacted summary on success, else the original history unchanged
+    /// (under threshold, or compaction failed — caller proceeds regardless).
     pub(super) async fn pre_turn_compaction(
         &self,
         agent_id: &str,
@@ -173,8 +142,7 @@ impl ExecutorContext {
         {
             Ok(compacted) => {
                 info!(agent_id = %agent_id, "Compaction successful");
-                // The prompt prefix is busting anyway — refresh the frozen
-                // SKILLS section for free on this turn.
+                // Prompt prefix already busting — refresh frozen SKILLS section for free.
                 crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, agent_id);
                 Ok(compacted)
             }
@@ -186,12 +154,9 @@ impl ExecutorContext {
     }
 }
 
-/// Resolve a message sender to `(sender_title, from_label)`.
-///
-/// `sender_title` is the human name shown on the LLM "From:" line; `from_label`
-/// is the persisted history attribution: `"system"`, `"user:<id>:<name>"`, or
-/// `"<agent_id>:<title>"`. A deleted user/agent degrades to an `unknown`
-/// variant rather than failing the turn.
+/// Resolve a sender to `(sender_title, from_label)` — title for the LLM
+/// "From:" line, from_label for history (`system`/`user:<id>:<name>`/
+/// `<agent_id>:<title>`). Deleted sender degrades to `unknown`, doesn't fail.
 async fn resolve_sender_labels(
     pool: &sqlx::SqlitePool,
     sender: &db::MessageSender,

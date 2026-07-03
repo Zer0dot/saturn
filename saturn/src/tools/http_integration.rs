@@ -9,18 +9,9 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::time::Duration;
 
-/// Derive a genai Tool definition from an HTTP integration's config.
-///
-/// Returns `None` if the config is missing `tool_name`.
-///
-/// Two config shapes coexist:
-/// - **New** (`create_http_integration`, REST POST): `body_schema`
-///   is a JSON Schema object. Used as the tool's input schema directly,
-///   augmented with any `{{placeholder}}` names from the URL (added as
-///   required string properties — URL templating still works).
-/// - **Legacy** (`/effects` POST): `payload_template` is a string template
-///   with `{{placeholder}}` substitutions. Schema is built by scanning the
-///   URL + template for placeholders.
+/// Derives a genai Tool from an integration config; `None` if no `tool_name`.
+/// New configs use `body_schema` (augmented with URL placeholders); legacy
+/// configs use `payload_template`, scanned for its placeholders.
 pub fn derive_tool(node: &Integration) -> Option<Tool> {
     let tool_name = node.config.get("tool_name")?.as_str()?;
     let description = node
@@ -36,7 +27,6 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
         .unwrap_or("");
     let url_placeholders = extract_placeholders(url_str);
 
-    // Prefer the new `body_schema` shape if present.
     if let Some(body_schema) = node.config.get("body_schema") {
         let schema = augment_schema_with_url_placeholders(body_schema, &url_placeholders);
         return Some(
@@ -46,7 +36,6 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
         );
     }
 
-    // Legacy fallback: scan `payload_template` for placeholders.
     let template = node
         .config
         .get("payload_template")
@@ -67,9 +56,7 @@ pub fn derive_tool(node: &Integration) -> Option<Tool> {
     )
 }
 
-/// Merge URL-template placeholders into a `body_schema` JSON Schema object,
-/// adding any missing ones as required string properties. Returns the
-/// augmented schema.
+/// Merges URL placeholders into `body_schema` as required string properties.
 fn augment_schema_with_url_placeholders(body_schema: &Value, url_placeholders: &[String]) -> Value {
     let mut schema = if body_schema.is_object() {
         body_schema.clone()
@@ -104,33 +91,14 @@ fn augment_schema_with_url_placeholders(body_schema: &Value, url_placeholders: &
     schema
 }
 
-/// Execute an HTTP integration: render the template, make the request, return the response.
-///
-/// Auth model: when `auth_kind != "none"` and `node.credential_id` is `Some`,
-/// Saturn loads the encrypted credential, decrypts it, and applies it via the
-/// shared `credentials::apply_auth` helper. The decrypted plaintext lives only
-/// on this function's stack — never returned, logged, or surfaced to the
-/// agent. When `auth_kind != "none"` but `credential_id` is `None`, the
-/// credential prompt is still pending — bail with a clear error so the agent
-/// doesn't issue an unauthenticated call.
+/// Executes an HTTP integration: render, request, return the response.
+/// Auth: applies credential when `auth_kind != "none"`; else bails (ask_user pending).
 ///
 /// **\[SECURITY\]**
-/// - Decrypted plaintext lives only on this stack frame (in
-///   `credential_value`); it is never returned to the caller, logged, or
-///   surfaced into the agent's tool response — exfiltration would defeat
-///   the whole "Saturn substitutes, agent never sees" model.
-/// - `credential_lookup_name` (name-based catalog credential reuse) wins
-///   over the `credential_id` FK so a catalog-installed sibling can't fall
-///   back to a stale FK row that pre-dates re-collection.
-/// - `auth_kind = url_inline` substitutes `{{$credential}}` into the URL
-///   *before* the request builder is constructed; no `Authorization`
-///   header is added in that path, so URL-inline and header auth are
-///   mutually exclusive at the wire level.
-/// - The caller (catalog installer or REST POST) is trusted to ensure
-///   the URL contains `{{$credential}}` whenever `auth_kind=url_inline`;
-///   we double-check at request time to fail closed if that contract
-///   ever drifts (otherwise the credential would silently never reach
-///   the upstream server).
+/// - Decrypted plaintext never leaves this stack frame (never returned/logged/shown).
+/// - `credential_lookup_name` wins over `credential_id` FK; no stale fallback.
+/// - `url_inline` puts the credential in the URL, not a header; exclusive with header auth.
+/// - `auth_kind=url_inline` requires `{{$credential}}` in the URL; checked at request time.
 pub async fn exec(
     node: &Integration,
     args: &Value,
@@ -149,10 +117,7 @@ pub async fn exec(
         .unwrap_or("POST");
     let url_placeholders = extract_placeholders(url_template);
 
-    // Body shape depends on which config the integration was created with:
-    // - `body_schema` present → body = JSON-serialized args (minus URL
-    //   placeholders, which are consumed by URL templating).
-    // - else → legacy `payload_template`, render as string template.
+    // body_schema: JSON args minus URL placeholders; else legacy payload_template string.
     let (body, body_is_json) = if node.config.get("body_schema").is_some() {
         let mut body_args = serde_json::Map::new();
         if let Some(obj) = args.as_object() {
@@ -173,10 +138,7 @@ pub async fn exec(
         (render_template(template, args), false)
     };
 
-    // Resolve auth_kind. Unknown / missing values default to None — preserves
-    // legacy /effects-created rows that have no auth_kind field.
-    // `url_inline` is the variant where the credential is substituted into
-    // the URL itself (Telegram bot API style) rather than added as a header.
+    // Missing/unknown auth_kind defaults to None (legacy rows lack the field).
     let auth_kind_str = node
         .config
         .get("auth_kind")
@@ -192,15 +154,7 @@ pub async fn exec(
     };
     let needs_credential = is_url_inline || header_auth_kind != AuthKind::None;
 
-    // Decrypt credential if needed. Plaintext lives only on this stack
-    // frame — never returned, logged, or surfaced.
-    //
-    // Resolution is id-first, name-fallback:
-    // - `credential_id` FK set → resolve by id (standard create path, and
-    //   catalog rows once the startup backfill populates the FK).
-    // - else `credential_lookup_name` set → resolve by name (catalog reuse
-    //   before backfill; one credential row shared across siblings).
-    // - else: bail with the standard "credential not yet collected" hint.
+    // Resolution order: credential_id FK, then credential_lookup_name, else bail.
     let credential_value: Option<String> = if needs_credential {
         let by_id: Option<Vec<u8>> = match node.credential_id.as_deref() {
             Some(cred_id) => match db::get_credential(pool, cred_id).await {
@@ -212,8 +166,6 @@ pub async fn exec(
         let blob: Vec<u8> = match by_id {
             Some(b) => b,
             None => {
-                // Name fallback: catalog-reuse rows whose FK isn't backfilled
-                // yet, sharing one credential row across siblings by name.
                 let lookup_name = node
                     .config
                     .get("credential_lookup_name")
@@ -238,10 +190,7 @@ pub async fn exec(
                         }
                     },
                     None => {
-                        // Reaching here means no credential is set at all: a
-                        // set `credential_id` can't resolve to None because the
-                        // FK constraint (foreign_keys=ON) blocks deleting a
-                        // referenced credential, so it never dangles.
+                        // No credential set: FK blocks a dangling credential_id.
                         return ToolResult::Error(format!(
                             "Integration '{}' requires auth but no credential is set yet. \
                              The user has been prompted; once they answer this tool will be ready.",
@@ -264,10 +213,7 @@ pub async fn exec(
         None
     };
 
-    // For UrlInline auth: substitute the decrypted credential into the
-    // URL via the `{{$credential}}` placeholder. Done BEFORE we move
-    // `url` into the request builder so the substituted-URL string lives
-    // only as long as the request itself.
+    // Substitutes credential into the URL just before the request (short-lived plaintext).
     let url = if is_url_inline {
         let Some(plain) = credential_value.as_deref() else {
             return ToolResult::Error(format!(
@@ -287,7 +233,6 @@ pub async fn exec(
         url
     };
 
-    // Collect config headers into owned pairs for the shared sender.
     let header_pairs: Vec<(String, String)> = node
         .config
         .get("headers")
@@ -299,8 +244,7 @@ pub async fn exec(
         })
         .unwrap_or_default();
 
-    // url_inline already carries the credential in the URL → no header auth
-    // (apply_auth would be a no-op for AuthKind::None anyway).
+    // url_inline already carries the credential in the URL — no header auth needed.
     let (header_auth, auth_value) = if is_url_inline {
         (AuthKind::None, None)
     } else {
@@ -324,8 +268,7 @@ pub async fn exec(
     }
 }
 
-/// Truncate an HTTP response body to 10 KiB at a UTF-8 char boundary, with a
-/// byte-count marker so the agent can tell the body was clipped.
+/// Truncates response body to 10 KiB at a UTF-8 boundary, adds a byte marker.
 fn truncate_response_body(body: String) -> String {
     if body.len() > 10_240 {
         let boundary = body.floor_char_boundary(10_240);
@@ -339,15 +282,8 @@ fn truncate_response_body(body: String) -> String {
     }
 }
 
-/// Perform one outbound HTTP request through the SSRF guard with redirects
-/// disabled, returning `(status, truncated_body)`. The single chokepoint for
-/// agent-controlled outbound HTTP — shared by the HTTP-integration tool
-/// dispatch ([`exec`]) and the http_poll watcher so neither can drift from the
-/// other's SSRF + no-redirect guarantees.
-///
-/// `url` must already have any `{{$credential}}` substitution applied — the
-/// caller owns credential resolution; this fn validates the *final* URL. The
-/// returned `Err` is a bare reason; callers prepend their own context.
+/// Chokepoint for agent-controlled outbound HTTP (SSRF guard, no redirects).
+/// `url` must already be fully substituted — this validates the *final* URL.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_guarded_request(
     url: &str,
@@ -359,13 +295,11 @@ pub async fn send_guarded_request(
     body_is_json: bool,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    // SSRF guard on the fully-substituted URL: defense in depth past any
-    // create-time gate, since credential/cursor substitution can move the host.
+    // SSRF guard on final URL — substitution can move host past create-time gates.
     if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(url) {
         return Err(format!("URL rejected at request time: {}", reason));
     }
-    // Disable redirects: a 3xx from a public URL to a private destination would
-    // otherwise silently bypass the validate-before-fire check above.
+    // No redirects: a 3xx to a private host would bypass the SSRF check above.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -380,10 +314,7 @@ pub async fn send_guarded_request(
     };
     // Header-based auth — no-op for AuthKind::None / url-inline.
     req = credentials::apply_auth(req, header_auth, credential);
-    // Caller headers after auth so they can intentionally override
-    // (Content-Type etc.). Forbidden headers are rejected at create/update
-    // time; this runtime skip covers rows stored before that gate existed —
-    // loud, so a legacy config relying on one fails visibly.
+    // Caller headers apply after auth (can override); forbidden headers still blocked here.
     let mut caller_set_content_type = false;
     for (key, value) in headers {
         if super::ssrf_guard::is_forbidden_header(key) {
@@ -398,8 +329,7 @@ pub async fn send_guarded_request(
         }
         req = req.header(key, value);
     }
-    // Attach a body for non-GET methods. body_is_json mode always sends (even
-    // `{}`) so the server gets a valid body; template mode skips an empty body.
+    // Non-GET: body_is_json always sends (even `{}`); template mode skips empty body.
     if method.to_uppercase() != "GET" {
         let should_send = body_is_json || body.as_deref().is_some_and(|b| !b.is_empty());
         if should_send {
@@ -441,8 +371,7 @@ fn extract_placeholders(template: &str) -> Vec<String> {
     placeholders
 }
 
-/// Build a JSON schema from placeholder names.
-/// Each placeholder becomes a required string property.
+/// Build a JSON schema where each placeholder is a required string property.
 fn build_schema_from_placeholders(placeholders: &[String]) -> Value {
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
@@ -465,7 +394,7 @@ fn build_schema_from_placeholders(placeholders: &[String]) -> Value {
     })
 }
 
-/// Replace `{{key}}` placeholders in a template with values from the args object.
+/// Replaces `{{key}}` placeholders in a template with values from args.
 fn render_template(template: &str, args: &Value) -> String {
     let mut result = String::with_capacity(template.len());
     let mut rest = template;

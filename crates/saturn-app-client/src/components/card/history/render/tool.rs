@@ -5,19 +5,10 @@ use super::text::{extract_tool_result_text, render_tool_call_args};
 use crate::components::card::history::items::{DisplayItem, ToolBatchItem};
 use crate::helpers::format::truncate_text;
 
-/// Unified tool use row: merges a ToolCall + ToolResponse pair into one compact row.
-/// Collapsed: "▶ bash [preview]" — Expanded: shows call args and result.
+/// Unified tool row (ToolCall + ToolResponse): collapsed preview, expanded args+result.
 ///
-/// This uses **conditional rendering** (`if expanded { ... }`), not
-/// always-render with display:none. The always-render pattern is needed only
-/// in specific cases where conditional DOM insertion happens during a rapid
-/// re-render cascade (e.g. HistoryView's loading/empty banners flipping
-/// during stream_chunk bursts). Tool row expansion is a discrete user click,
-/// not a rapid cascade — applying always-render here prophylactically broke
-/// rendering (data vanished on expand) because the previous variant stashed
-/// Element variables and toggled nested display:none in ways Dioxus 0.7's
-/// diffing couldn't handle. This is the original working form from commit
-/// 7519c87.
+/// GOTCHA: keep `if expanded` conditional rendering — toggling display:none
+/// on stashed Elements breaks Dioxus 0.7 diffing (data vanishes on expand).
 #[component]
 pub(in crate::components::card::history) fn ToolUseRow(
     tool_name: String,
@@ -36,12 +27,9 @@ pub(in crate::components::card::history) fn ToolUseRow(
     )
 }
 
-/// Group of N≥2 same-named tool calls. Collapsed by default into a single
-/// `▶ Bash ×5 calls` header — click to expand into the tight stacked list
-/// of child rows, each itself click-to-expand for args + result detail.
-/// Two-level toggle: header collapses/expands the whole list; child rows
-/// collapse/expand individual call detail. Both states piggyback on the
-/// shared `expanded_set` from `HistoryView`.
+/// N≥2 same-named tool calls, collapsed to a `▶ Bash ×5 calls` header.
+/// Two-level toggle (header = list, child rows = per-call detail); both
+/// states live in `HistoryView`'s shared `expanded_set`.
 #[component]
 pub(in crate::components::card::history) fn ToolUseBatchRow(
     tool_name: String,
@@ -89,13 +77,9 @@ pub(in crate::components::card::history) fn ToolUseBatchRow(
     }
 }
 
-/// Saturn-brief group row: a mute `· N tool calls · show` summary collapsing
-/// a run of N≥2 different-named singleton tool calls. Click anywhere on the
-/// row to expand; the expanded state delegates each child to a normal
-/// `ToolUseRow`, with per-child expansion driven by the same shared
-/// `child_expanded` set as the batch row above. Two-level toggle: group
-/// header collapses/expands the list; each child independently expands
-/// args + result detail.
+/// Mute `· N tool calls · show` summary collapsing a run of N≥2
+/// different-named singleton tool calls. Expanded children are normal
+/// `ToolUseRow`s driven by the same shared `child_expanded` set.
 #[component]
 pub(in crate::components::card::history) fn ToolUseGroupRow(
     items: Vec<DisplayItem>,
@@ -108,8 +92,6 @@ pub(in crate::components::card::history) fn ToolUseGroupRow(
     rsx! {
         div {
             class: "flex flex-col gap-0.5 my-1",
-            // Mute summary row — Saturn brief: 10.5px mono, 60% opacity,
-            // small dot bullet, `show` link on the right.
             div {
                 class: "flex items-center gap-2 cursor-pointer text-mute hover:text-cream transition-colors px-1 py-0.5 rounded",
                 style: "opacity: 0.6;",
@@ -145,10 +127,8 @@ pub(in crate::components::card::history) fn ToolUseGroupRow(
     }
 }
 
-/// One-line compact tool row for use inside `ToolUseBatchRow`. Tighter than
-/// `ToolUseRow` (no pill background, smaller padding) so a run of N tools
-/// stacks without dominating the chat. Click to expand the args + result
-/// detail inline.
+/// Compact child row for `ToolUseBatchRow` — tighter than `ToolUseRow` so a
+/// run of N tools stacks without dominating the chat.
 #[component]
 fn ToolBatchChildRow(
     tool_name: String,
@@ -167,9 +147,8 @@ fn ToolBatchChildRow(
     )
 }
 
-/// True when the user just drag-selected text. Suppresses click-to-toggle on
-/// expandable rows so a select-and-release inside an expanded body (typical
-/// when copying a tool's args/result) doesn't also collapse the row.
+/// True when the user just drag-selected text — suppresses click-to-toggle so
+/// copying an expanded body doesn't also collapse the row.
 pub(in crate::components::card::history) fn click_during_text_selection() -> bool {
     web_sys::window()
         .and_then(|w| w.get_selection().ok().flatten())

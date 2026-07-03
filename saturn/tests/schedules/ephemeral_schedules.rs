@@ -1,9 +1,6 @@
-//! Behavioral tests for the ephemeral-schedule fire path.
-//!
-//! Ephemeral schedule fires spawn a one-turn fork of each target instead of
-//! waking the target with a Priority message. The target's permanent history
-//! is untouched and no interrupt signal is sent. Mirrors `ask_agent`'s
-//! setup_fork pattern with `asker = MessageSender::System`.
+//! Ephemeral schedule fires spawn a one-turn fork instead of waking the
+//! target with a Priority message; target history untouched, no interrupt
+//! sent. Mirrors `ask_agent`'s setup_fork pattern with `asker = System`.
 
 use saturn::db::{self, AgentStatus, MessageSender, MessageType};
 use saturn::events::SystemEvent;
@@ -11,9 +8,8 @@ use saturn::scheduler::{self, ScheduleView};
 use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 
-/// Seed an ephemeral schedule that's already due. Mirrors
-/// `tools_create_schedule::seed_due_schedule` but with `ephemeral: true`
-/// in the config so `fire_schedule` takes the fork path.
+/// Seed an already-due ephemeral schedule (`ephemeral: true`), forcing
+/// `fire_schedule` onto the fork path.
 async fn seed_due_ephemeral_schedule(
     pool: &SqlitePool,
     cron: &str,
@@ -78,7 +74,6 @@ async fn ephemeral_schedule_fire_spawns_fork() {
     .unwrap();
     assert_eq!(fired, 1);
 
-    // (a) target's history is unchanged.
     let history_after =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_history WHERE agent_id = ?")
             .bind(&target.id)
@@ -90,14 +85,12 @@ async fn ephemeral_schedule_fire_spawns_fork() {
         "ephemeral fire must not append to target's history (got {history_after}, was {history_before})"
     );
 
-    // (b) a new fork exists with ephemeral_parent_id = target.id.
     let fork_id: String = sqlx::query_scalar("SELECT id FROM agents WHERE ephemeral_parent_id = ?")
         .bind(&target.id)
         .fetch_one(&pool)
         .await
         .expect("a fork agent must exist with ephemeral_parent_id pointing at target");
 
-    // (c) fork has a spawn callback with asker = System.
     let row: (String, Option<String>) = sqlx::query_as(
         "SELECT c.sender_kind, c.sender_id
          FROM callbacks c
@@ -114,7 +107,6 @@ async fn ephemeral_schedule_fire_spawns_fork() {
         "system-asker callback must have NULL sender_id"
     );
 
-    // (d) fork's inbox contains the trigger as CallbackRequest.
     let inbox = db::get_agent_inbox(&pool, &fork_id, true).await.unwrap();
     let trigger = inbox
         .iter()
@@ -164,11 +156,8 @@ async fn ephemeral_schedule_does_not_signal_interrupt() {
 
 #[tokio::test]
 async fn ephemeral_schedule_emits_schedule_fire_forked_for_visualizer_agglomeration() {
-    // The visualizer's "asked" tab agglomerates fork-answer SSE events
-    // (agent.ask_agent + user.ask_agent + schedule.fire_forked) under the
-    // target's panel. Without this discovery event, the visualizer would
-    // have to correlate AgentSpawned + CallbackCreated + MessageSent to
-    // recover the (schedule, target, fork, callback, message) tuple.
+    // Groups fork-answer SSE under the target's panel; without it, correlating
+    // (schedule, target, fork, callback, message) needs 3 separate events.
     let pool = crate::common::test_pool().await;
     let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(64);
     let target = crate::common::create_test_agent(&pool, "target_b", None).await;
@@ -187,9 +176,6 @@ async fn ephemeral_schedule_emits_schedule_fire_forked_for_visualizer_agglomerat
     .unwrap();
     assert_eq!(fired, 1);
 
-    // Drain events looking for ScheduleFireForked. Must carry the right
-    // (schedule_id, target_id, message) tuple and a non-empty fork_id /
-    // callback_id.
     let mut got = None;
     while let Ok(ev) = events_rx.try_recv() {
         if let SystemEvent::ScheduleFireForked {
@@ -223,7 +209,7 @@ async fn ephemeral_schedule_multi_target_fan_out() {
     let c = crate::common::create_test_agent(&pool, "charlie", None).await;
 
     let past = chrono::Utc::now().timestamp() - 60;
-    // Seed against `a` then attach b and c so all three are targets of one schedule.
+    // Seed against `a`, then attach b/c so all three target one schedule.
     let int_id = seed_due_ephemeral_schedule(&pool, "0 * * * * *", "fan out", &a.id, past).await;
     db::create_agent_integration(&pool, &b.id, &int_id)
         .await
@@ -256,23 +242,12 @@ async fn ephemeral_schedule_multi_target_fan_out() {
 
 #[tokio::test]
 async fn fork_inherits_target_integrations_for_outbound_work() {
-    // The schedule-fork "killer use case": daily report fires on an
-    // ephemeral fork that needs to call the target's attached telegram
-    // (or other HTTP / MCP) integration to deliver the report.
-    //
-    // The fork itself has zero rows in `agent_integrations`
-    // (`create_ephemeral_agent` deliberately doesn't copy them). The
-    // runtime lookup must instead resolve via `ephemeral_parent_id` —
-    // otherwise the fork has an empty tool surface and the schedule's
-    // intent silently breaks.
-    //
-    // Also locks the symmetric ask_agent case: a fork answering an
-    // ask_agent question can use the target's HTTP / MCP tools.
+    // Forks own zero agent_integrations rows; runtime resolves tools via
+    // ephemeral_parent_id instead, else forks get a silently empty tool surface.
     let pool = crate::common::test_pool().await;
     let parent = crate::common::create_test_agent(&pool, "parent_with_tools", None).await;
 
-    // Seed an HTTP integration attached to the parent. Shape mirrors what
-    // create_http_integration / install_common_integration produces.
+    // Shape mirrors create_http_integration / install_common_integration output.
     let config = serde_json::json!({
         "url": "https://example.test/send",
         "method": "POST",
@@ -302,8 +277,7 @@ async fn fork_inherits_target_integrations_for_outbound_work() {
         .await
         .unwrap();
 
-    // Create an ephemeral fork pointing at the parent — same primitive
-    // ask_agent and the schedule path use.
+    // Same fork-creation primitive ask_agent and the schedule path use.
     let fork = db::create_ephemeral_agent(
         &pool,
         &parent.title,
@@ -319,11 +293,6 @@ async fn fork_inherits_target_integrations_for_outbound_work() {
     .await
     .unwrap();
 
-    // Direct attachment: the fork has zero `agent_integrations` rows of
-    // its own. (Locks the create_ephemeral_agent contract — if a future
-    // change starts copying rows on fork creation, this test surfaces
-    // the divergence so the executor-side resolver fallback can be
-    // re-evaluated.)
     let own = db::get_integrations_for_agent(&pool, &fork.id)
         .await
         .unwrap();
@@ -332,9 +301,8 @@ async fn fork_inherits_target_integrations_for_outbound_work() {
         "ephemeral forks should not have `agent_integrations` rows of their own"
     );
 
-    // Runtime lookup path: when `ephemeral_parent_id` is set, the
-    // executor reads integrations from the parent. Mirrors what
-    // `build_tool_artifacts` now does at line 467.
+    // executor resolves integrations via ephemeral_parent_id when set —
+    // mirrors build_tool_artifacts's lookup.
     let parent_id = fork.ephemeral_parent_id.as_deref().unwrap_or(&fork.id);
     let inherited = db::get_integrations_for_agent(&pool, parent_id)
         .await
@@ -350,12 +318,7 @@ async fn fork_inherits_target_integrations_for_outbound_work() {
 
 #[test]
 fn build_tool_artifacts_resolves_integrations_via_ephemeral_parent_id() {
-    // Defense-in-depth source-level lock: the integration-resolver inside
-    // `build_tool_artifacts` must consult `ephemeral_parent_id` so forks
-    // inherit the parent's tool surface. Mirrors the existing
-    // `build_tool_artifacts_dedupes_tool_names` source-grep pattern; a
-    // future refactor that drops the `ephemeral_parent_id` branch fails
-    // here before the behavioral test even runs.
+    // Source-grep lock catches a dropped ephemeral_parent_id branch pre-test-run.
     let src = include_str!("../../src/executor/streaming.rs");
     let fn_start = src
         .find("async fn build_tool_artifacts(")
@@ -415,8 +378,7 @@ async fn ephemeral_schedule_skips_terminated_targets() {
 
 #[tokio::test]
 async fn schedule_view_from_config_defaults_ephemeral_true() {
-    // Config without `ephemeral` parses with `ephemeral == true`. This is
-    // the spec's "default true; opt out is the deliberate choice" semantic.
+    // Absent `ephemeral` defaults true — opt-out is the deliberate choice.
     let cfg = serde_json::json!({
         "kind": "schedule",
         "cron": "0 * * * * *",

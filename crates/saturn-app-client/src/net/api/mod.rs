@@ -15,10 +15,7 @@ mod messages;
 mod provider_keys;
 mod settings;
 
-// Glob re-exports keep every `net::api::*` path stable across the split. Some
-// response types (e.g. `DispatcherStatus`) are reached only through the public
-// fns that return them; the globs preserve their bare paths without tripping
-// the bin-crate `unused_imports` lint that per-name re-exports would.
+// Glob re-exports avoid the bin-crate unused_imports lint per-name re-exports trip.
 pub use agents::*;
 pub use auth::*;
 pub use backup::*;
@@ -34,14 +31,8 @@ pub use settings::*;
 
 pub const BASE_URL: &str = "/api/v1";
 
-// Credential-aware request constructors. Every API call must go through these
-// so the Saturn session cookie is sent with every request — Saturn gates all
-// non-/login endpoints behind cookie auth and CORS is configured with
-// allow_credentials: true. Never call `gloo_net::http::Request::*` directly.
-//
-// The bodies below use the fully-qualified path to avoid name collision with
-// these wrappers themselves (and to immunize them from a future blanket
-// search-and-replace pass).
+// All API calls must go through these, not gloo_net::http::Request::* directly,
+// so the session cookie is sent (Saturn gates all non-/login endpoints on it).
 
 pub(super) fn get(url: &str) -> RequestBuilder {
     gloo_net::http::Request::get(url).credentials(RequestCredentials::Include)
@@ -59,11 +50,8 @@ pub(super) fn delete(url: &str) -> RequestBuilder {
     gloo_net::http::Request::delete(url).credentials(RequestCredentials::Include)
 }
 
-// Most JSON endpoints share four failure modes — body serialize, network send,
-// non-2xx status, response parse — each needing a distinctly-prefixed error so
-// the message points at the failing layer. These helpers fold that chain into
-// one call while preserving per-endpoint name prefixes and the two error-body
-// formats Saturn speaks (status-only vs status + response text).
+// Shared JSON-call helpers: one prefixed error per failure layer (serialize,
+// send, non-2xx, parse); `verbose_error` includes the response body text.
 pub(super) async fn api_send(
     req: RequestBuilder,
     body: Option<&serde_json::Value>,
@@ -113,11 +101,10 @@ pub(super) async fn api_call_unit(
     api_send(req, body, name, verbose_error).await.map(|_| ())
 }
 
-/// Errors specific to auth-flow endpoints (`/login`, `/logout`, `/me`, `/users`).
-/// Other API functions still return `Result<T, String>` for now.
+/// Errors for auth-flow endpoints (`/login`, `/logout`, `/me`, `/users`).
 #[derive(Debug, Clone)]
 pub enum AuthError {
-    /// 401 — no valid session cookie. The visualizer should bounce to login.
+    /// 401 — no valid session cookie; bounce to login.
     Unauthorized,
     /// 400 from `/login` with code `invalid_display_name`.
     InvalidDisplayName(String),

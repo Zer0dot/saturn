@@ -2,9 +2,8 @@ use crate::db::MessageSender;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-/// Polymorphic creator identity for integrations. Mirrors `MessageSender`
-/// but excludes `System` (system never creates integrations).
-// Mirrors `MessageSender`'s tag+content shape — clients read `by.kind` and `by.id` fields.
+/// Creator identity for integrations: mirrors `MessageSender` minus `System`
+/// (system never creates one). Serializes as `{"kind","id"}` for `by.kind`/`by.id`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum IntegrationActor {
@@ -16,10 +15,9 @@ pub enum IntegrationActor {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SystemEvent {
     AgentSpawned {
-        /// Set on ephemeral forks — points to the persistent agent whose
-        /// history was inherited. None on persistent spawns. The visualizer
-        /// reads this to decide rendering (orbital satellite vs canvas
-        /// citizen) without needing a follow-up `/graph` round-trip.
+        /// Persistent agent whose history was inherited; None on persistent spawns.
+        /// Visualizer uses this to decide orbital-satellite vs canvas-citizen
+        /// rendering without a follow-up `/graph` round-trip.
         ephemeral_parent_id: Option<String>,
         id: String,
         parent_id: Option<String>,
@@ -30,11 +28,9 @@ pub enum SystemEvent {
         id: String,
         reason: String,
     },
-    /// A previously-terminated persistent agent was brought back to `idle` via
-    /// `POST /agents/{id}/restore`. Mirrors `AgentSpawned`'s display fields so
-    /// the visualizer can re-add the node without a `/graph` round-trip. The
-    /// restored agent keeps its id + history; only its workspace was lost on
-    /// termination (it boots with a fresh one).
+    /// Terminated agent restored to `idle` via `POST /agents/{id}/restore`.
+    /// Mirrors `AgentSpawned`'s fields so the visualizer re-adds the node
+    /// without a `/graph` round-trip; id + history persist, workspace is fresh.
     AgentRestored {
         id: String,
         title: String,
@@ -54,7 +50,7 @@ pub enum SystemEvent {
     },
     MessageSent {
         id: String,
-        /// Typed sender: Agent(id), User(id), or System. Serialized as `{"kind": "...", "id": "..."}`.
+        /// Typed sender: Agent(id)/User(id)/System, serialized as `{"kind","id"}`.
         sender: MessageSender,
         to: String,
         msg_type: String,
@@ -70,11 +66,8 @@ pub enum SystemEvent {
     MessageDeleted {
         id: String,
         agent_id: String,
-        /// Open enum (snake_case). Today's values: `user_deleted` (single DELETE
-        /// endpoint), `cleared` (bulk POST /inbox/clear). Future code paths
-        /// (e.g. `schedule_deleted` / `watcher_deleted` cascade from
-        /// integration deletion) extend the set; treat as a hint, not a fixed
-        /// enum.
+        /// Open string enum (snake_case): `user_deleted` (DELETE endpoint) or
+        /// `cleared` (bulk clear) today; treat as a hint, not a fixed set.
         reason: String,
     },
     CallbackCreated {
@@ -84,14 +77,11 @@ pub enum SystemEvent {
     },
     CallbackFulfilled {
         id: String,
-        /// The responder's answer payload — same string the callback's
-        /// `response_payload` column was set to. Mirrors the existing
-        /// `UserCallbackFulfilled.response` field so visualizers can render
-        /// agent-asker answers inline alongside user-asker answers using
-        /// one handler.
+        /// Responder's answer, same as the callback's `response_payload` column.
+        /// Mirrors `UserCallbackFulfilled.response` so one handler renders both
+        /// agent-asker and user-asker answers.
         response: String,
-        /// Options echoed from the original `ask_user` / `ask_agent` call,
-        /// when applicable. Empty for free-form callbacks.
+        /// Options echoed from the original ask call; empty for free-form callbacks.
         options: Vec<String>,
     },
     CallbackFailed {
@@ -110,9 +100,8 @@ pub enum SystemEvent {
         agent_id: String,
         summary_len: usize,
     },
-    /// Skill mutation events. `agent_id` is `None` when an operator drives the
-    /// mutation via the REST surface; `Some(id)` when an agent uses the
-    /// `create_skill`/`update_skill`/`delete_skill` tools.
+    /// Skill mutation events. `agent_id` is None for operator/REST-driven
+    /// mutations, Some(id) when an agent used create/update/delete_skill.
     SkillCreated {
         agent_id: Option<String>,
         skill_name: String,
@@ -125,18 +114,16 @@ pub enum SystemEvent {
         agent_id: Option<String>,
         skill_name: String,
     },
-    /// A skill was invoked via the `use_skill` tool. `fork_id` is set in
-    /// ephemeral mode (the skill-execution fork's id) and None in persistent
-    /// mode (the body was injected into the caller's own turn).
+    /// `use_skill` invocation. `fork_id` set in ephemeral mode (execution
+    /// fork's id), None in persistent mode (body injected into caller's turn).
     SkillInvoked {
         caller_id: String,
         skill_name: String,
         ephemeral: bool,
         fork_id: Option<String>,
     },
-    /// A skill scout was dispatched for `agent_id` (a persistent agent). Marks
-    /// scout activity for observability; correlate with `SkillCreated` whose
-    /// `agent_id` is this same parent to read the scout's hit rate.
+    /// Skill scout dispatched for `agent_id`. Correlate with `SkillCreated`
+    /// sharing the same `agent_id` to read the scout's hit rate.
     SkillScoutRan {
         agent_id: String,
     },
@@ -174,9 +161,8 @@ pub enum SystemEvent {
         agent_id: String,
         content: String,
     },
-    /// Reasoning/thinking delta during streaming. Separate channel from
-    /// `AgentStreamChunk` so the UI can render live thinking distinctly from
-    /// the answer. Finalized reasoning still lands in history as a
+    /// Reasoning/thinking delta, separate from `AgentStreamChunk` so the UI
+    /// renders it distinctly. Finalized reasoning lands in history as a
     /// `ReasoningContent` part on `agent.history_updated`.
     AgentReasoningChunk {
         agent_id: String,
@@ -189,37 +175,28 @@ pub enum SystemEvent {
         agent_id: String,
         agent_title: String,
         callback_id: String,
-        /// The single question for a one-question ask. Empty string when the ask
-        /// is a batch (2+ questions) — read `sub_questions` instead.
+        /// Single question for a one-question ask; empty string for a batch
+        /// (2+ questions — read `sub_questions` instead).
         question: String,
-        /// Options for the single-question case. Empty for free-form or for a
-        /// batch (per-question options live on each `sub_questions` entry).
+        /// Options for the single-question case; empty for free-form or batch
+        /// (per-question options live on each `sub_questions` entry).
         options: Vec<String>,
-        /// Batched ask: 2+ questions answered as ONE unit. Empty for a
-        /// single-question ask (use `question`/`options`). Each entry carries
-        /// its own `question` + per-question `options`. The user answers the
-        /// whole batch at once and the agent receives ONE combined response.
+        /// Batched ask (2+ questions answered as one unit); empty for a
+        /// single-question ask (use `question`/`options` instead). Each entry
+        /// has its own question+options; the agent gets one combined response.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sub_questions: Vec<crate::db::SubQuestion>,
         /// If set, only this user_id can answer. None = any user (broadcast).
         target_user: Option<String>,
-        /// Server-side intent that drives special handling on fulfillment.
-        /// `Some("integration_credential" | "mcp_credential" | "watcher_credential")`
-        /// signals a credential-collection ask — visualizers should render
-        /// with masked input + lock affordance and avoid mirroring the
-        /// answer in plaintext UI surfaces. `None` for plain `ask_user`.
-        /// Wire shape is a free-form string (not the server-internal
-        /// `CredentialPurpose` enum) so future credential kinds appear as
-        /// new string values without a wire-protocol bump; the visualizer
-        /// contract is "treat any non-null value ending in `_credential`
-        /// as credential, fall back to plain text otherwise."
+        /// Credential-collection intent: `integration_credential` / `mcp_credential`
+        /// / `watcher_credential`, or None for plain `ask_user`. Mask input, don't
+        /// echo answers in plaintext. Free-form string (not the internal enum) —
+        /// treat any non-null value ending in `_credential` as credential.
         purpose: Option<String>,
     },
-    /// An agent asked another agent a question by creating an ephemeral
-    /// fork. The visualizer renders the fork as an orbital satellite of the
-    /// target plus a transient "asked" edge from asker to target. Fades on
-    /// the matching `CallbackFulfilled` / `CallbackFailed` +
-    /// `AgentTerminated` events.
+    /// Agent asked another agent via an ephemeral fork. Visualizer renders the
+    /// fork as an orbital satellite plus a transient "asked" edge, fading on
+    /// the matching `CallbackFulfilled`/`CallbackFailed` + `AgentTerminated`.
     AgentAskAgent {
         asker_id: String,
         target_id: String,
@@ -228,11 +205,9 @@ pub enum SystemEvent {
         question: String,
         options: Vec<String>,
     },
-    /// User-as-asker mirror of `AgentAskAgent`. Emitted when a user fires
-    /// `POST /agents/:id/ask`. The visualizer renders the same orbital
-    /// satellite but the asker-side of the "asked" edge originates at the
-    /// user node rather than an agent. `user_id` lets clients filter for
-    /// their own asks (forward-compatible with per-user SSE gating).
+    /// User-as-asker mirror of `AgentAskAgent` (`POST /agents/:id/ask`); the
+    /// "asked" edge originates at the user node. `user_id` lets clients filter
+    /// their own asks (forward-compat with per-user SSE gating).
     UserAskAgent {
         user_id: String,
         target_id: String,
@@ -241,13 +216,9 @@ pub enum SystemEvent {
         question: String,
         options: Vec<String>,
     },
-    /// Schedule-fire-as-fork mirror of `AgentAskAgent` and `UserAskAgent`.
-    /// Emitted when an ephemeral schedule fires and spawns a fork against
-    /// the persistent target. The visualizer renders the same orbital
-    /// satellite and groups the eventual `CallbackFulfilled` response on
-    /// the target's "asked" tab — alongside agent-asker + user-asker
-    /// answers — so all forked work against the target appears in one
-    /// place regardless of who fired it.
+    /// Schedule-fire-as-fork mirror of `AgentAskAgent`/`UserAskAgent`; emitted
+    /// when an ephemeral schedule spawns a fork against the target. Groups
+    /// under the target's "asked" tab alongside agent/user-asker answers.
     ScheduleFireForked {
         schedule_id: String,
         target_id: String,
@@ -255,19 +226,17 @@ pub enum SystemEvent {
         callback_id: String,
         message: String,
     },
-    /// User-as-asker mirror of `CallbackFulfilled` — carries the response
-    /// payload inline so the asking user's UI can render the answer without
-    /// a follow-up fetch. Also persisted on the callback's `response_payload`
-    /// column for users reconnecting after the event fired.
+    /// User-as-asker mirror of `CallbackFulfilled`; carries the response
+    /// inline so the UI renders it without a follow-up fetch. Also persisted
+    /// to `response_payload` for users reconnecting after the event fired.
     UserCallbackFulfilled {
         callback_id: String,
         user_id: String,
         response: String,
         options: Vec<String>,
     },
-    /// User-as-asker mirror of `CallbackFailed`. Fires when the fork (or any
-    /// agent in the fork's cascade chain) terminates without answering, or
-    /// when the user's inbox-message-deletion path rejects the callback.
+    /// User-as-asker mirror of `CallbackFailed`: fires when the fork (or its
+    /// cascade chain) terminates unanswered, or inbox-deletion rejects it.
     UserCallbackFailed {
         callback_id: String,
         user_id: String,
@@ -312,19 +281,17 @@ pub enum SystemEvent {
         kind: String,
         by: IntegrationActor,
     },
-    /// One agent was unhooked from an integration that still exists for
-    /// other agents. Distinct from `IntegrationDeleted` (row gone) — emitted
-    /// by `delete_schedule` when other agents stay attached, and (future)
-    /// by the detach REST endpoint.
+    /// Agent unhooked from an integration that still exists for others;
+    /// distinct from `IntegrationDeleted` (row gone). Emitted by
+    /// `delete_schedule` when other agents stay attached.
     IntegrationDetached {
         id: String,
         agent_id: String,
         kind: String,
         by: IntegrationActor,
     },
-    /// A trigger (schedule / webhook / watcher) caused a message to be
-    /// enqueued for the associated agent. Emitted by the scheduler, the
-    /// webhook receiver, and the watcher runtime.
+    /// A trigger (schedule/webhook/watcher) enqueued a message for its agent.
+    /// Emitted by the scheduler, webhook receiver, and watcher runtime.
     TriggerFired {
         integration_id: String,
         agent_id: String,
@@ -338,45 +305,32 @@ pub enum SystemEvent {
         kind: String,
         reason: String,
     },
-    /// A BYOK provider API key was set or removed via the
-    /// `/api/v1/provider-keys` API. The wire shape carries the provider
-    /// name and the user who made the change; the value is NEVER part of
-    /// the payload (the API surface never echoes it back either).
-    /// Visualizer listens to refresh the settings panel inline without
-    /// re-polling `GET /api/v1/provider-keys`.
+    /// BYOK key set/removed via `/api/v1/provider-keys`. Wire carries provider
+    /// and user only — the value is NEVER included (API never echoes it back).
+    /// Visualizer refreshes the settings panel inline without re-polling.
     ProviderKeyUpdated {
-        /// Canonical provider name — `anthropic` / `openai` / etc. Matches
-        /// the `provider` field accepted by `POST /api/v1/provider-keys`.
+        /// Canonical provider name, matching `POST /api/v1/provider-keys`.
         provider: String,
         /// `"set"` (POST upsert) or `"removed"` (DELETE).
         kind: String,
-        /// User id of the operator who initiated the change. Lets the UI
-        /// show "set by Alice 2m ago" in multi-user canvases without a
+        /// Operator user id; lets the UI show "set by Alice 2m ago" without a
         /// follow-up `/users` round-trip.
         set_by_user_id: String,
     },
-    /// The dispatchable model set (as returned by `GET /api/v1/models`)
-    /// may have changed. Fires alongside `ProviderKeyUpdated` on every
-    /// BYOK key set/remove — `provider` names the slot that mutated.
-    /// Visualizer signal: re-fetch `GET /models` (or update client-side
-    /// entries whose `provider` matches).
-    ///
-    /// **Emit-site discipline:** any future code path that mutates the
-    /// dispatchable set (e.g. runtime model registration) MUST also emit
-    /// this event. Today the only mutator is `/api/v1/provider-keys`.
+    /// Dispatchable model set (`GET /api/v1/models`) may have changed; fires
+    /// alongside `ProviderKeyUpdated` on every BYOK set/remove, `provider`
+    /// naming the mutated slot. Any future mutator of the dispatchable set
+    /// MUST also emit this event — today only `/api/v1/provider-keys` does.
     ModelsUpdated {
-        /// BYOK provider slot whose mutation triggered the event. Matches
-        /// the `provider` field on the paired `ProviderKeyUpdated`.
+        /// BYOK provider slot mutated; matches paired `ProviderKeyUpdated.provider`.
         provider: String,
     },
-    /// A per-tier model alias was set (POST) or reverted to default (DELETE)
-    /// via `/api/v1/settings/tier-models`. Per-tier delta shape (mirrors
-    /// `provider_key.updated`); `model = None` signals a revert-to-default.
+    /// Per-tier model alias set (POST) or reverted (DELETE) via
+    /// `/api/v1/settings/tier-models`; `model = None` means revert-to-default.
     SettingsTierModelsUpdated {
         /// `"cheap"` / `"normal"` / `"powerful"`.
         tier: String,
-        /// Alias string as POSTed, or `None` when the override was DELETEd
-        /// and the tier reverted to the `saturn.toml` / compile-time default.
+        /// Alias as POSTed, or None when DELETEd (reverts to saturn.toml default).
         model: Option<String>,
         set_by_user_id: String,
     },
@@ -455,9 +409,8 @@ impl SystemEvent {
     }
 }
 
-/// Fire-and-forget emit. If no subscribers, the event is silently dropped —
-/// but we log it so silent drops can be diagnosed. Set `RUST_LOG=saturn=debug`
-/// (or narrower: `saturn::events=debug`) to trace every event over the wire.
+/// Fire-and-forget emit; silently dropped if no subscribers (logged so drops
+/// are diagnosable). `RUST_LOG=saturn::events=debug` traces every event.
 pub fn emit(tx: &broadcast::Sender<SystemEvent>, event: SystemEvent) {
     let name = event.event_name();
     tracing::debug!(event = name, subscribers = tx.receiver_count(), "emit");
@@ -466,11 +419,9 @@ pub fn emit(tx: &broadcast::Sender<SystemEvent>, event: SystemEvent) {
     }
 }
 
-/// Build the `[trigger:<kind>:<integration_id>]\n` line that prefixes
-/// every inbound trigger message (schedule fires, watcher fires,
-/// webhook receivers). The line is the NORMS reply-rule's detection
-/// surface, so the format MUST stay consistent across all three
-/// emission paths — that's why this helper exists.
+/// Builds the `[trigger:<kind>:<integration_id>]\n` prefix for every
+/// inbound trigger message (schedule/watcher/webhook). Format MUST stay
+/// consistent across all three — this helper is the single source.
 pub fn build_trigger_prefix(kind: &str, integration_id: &str) -> String {
     format!("[trigger:{}:{}]\n", kind, integration_id)
 }
@@ -496,9 +447,7 @@ mod tests {
         );
     }
 
-    /// Build a sample `AgentAskUser` event with the given `purpose` and
-    /// return the JSON payload. Used by the wire-shape tests below to
-    /// avoid duplication.
+    /// Builds a sample `AgentAskUser` payload for the wire-shape tests below.
     fn ask_user_payload(purpose: Option<String>) -> serde_json::Value {
         serde_json::to_value(SystemEvent::AgentAskUser {
             agent_id: "agt-1".into(),
@@ -513,10 +462,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Plain ask_user — `purpose` must serialize as JSON `null` (not absent).
-    /// Visualizers branch on the presence of the key; consistent presence
-    /// with REST `/callbacks/pending` keeps the wire contract identical
-    /// across both surfaces.
+    /// Purpose must serialize as JSON null (not absent) for plain ask_user —
+    /// keeps the wire contract identical to REST `/callbacks/pending`.
     #[test]
     fn agent_ask_user_serializes_purpose_null_for_plain_question() {
         let payload = ask_user_payload(None);
@@ -527,8 +474,7 @@ mod tests {
         );
     }
 
-    /// A single-question ask omits `sub_questions` from the wire (skip-empty),
-    /// so existing clients see the unchanged shape.
+    /// Single-question ask omits `sub_questions` from the wire for existing-client compat.
     #[test]
     fn agent_ask_user_omits_sub_questions_when_empty() {
         let payload = ask_user_payload(None);
@@ -538,8 +484,7 @@ mod tests {
         );
     }
 
-    /// A batched ask serializes `sub_questions` as an array of {question,
-    /// options} objects — the wire contract the visualizer renders as one form.
+    /// Batched ask serializes `sub_questions` as {question,options}[], one form.
     #[test]
     fn agent_ask_user_serializes_sub_questions_for_batch() {
         let payload = serde_json::to_value(SystemEvent::AgentAskUser {
@@ -595,9 +540,8 @@ mod tests {
         assert_eq!(payload["purpose"], "watcher_credential");
     }
 
-    /// Snapshot the full wire shape so a visualizer-contract drift (field
-    /// rename, type bump on a sibling field, accidental skip_serializing)
-    /// fails loudly.
+    /// Snapshots the full wire shape so contract drift (rename, type bump,
+    /// accidental skip_serializing) fails loudly.
     #[test]
     fn agent_ask_user_full_wire_shape_for_credential_ask() {
         let payload = ask_user_payload(Some("integration_credential".to_string()));

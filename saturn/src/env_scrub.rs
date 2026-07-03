@@ -1,46 +1,13 @@
-//! Scrub sensitive entries from `/proc/<pid>/environ` after Saturn reads them.
+//! Zero `SATURN_*` entries from `/proc/<pid>/environ` after Saturn reads them.
 //!
-//! **Why this can't be done with `std::env::remove_var`:** `unsetenv(3)` only
-//! mutates libc's heap-managed `environ` array — the kernel reads
-//! `/proc/<pid>/environ` from `mm->env_start..env_end`, which is the
-//! initial stack-allocated env block set at `execve()` time and never
-//! touched by `unsetenv`. After `std::env::remove_var("SATURN_CREDENTIALS__KEY")`,
-//! `cat /proc/<our-pid>/environ` still prints the secret.
-//!
-//! **The threat model this closes:** Crit #4's sudoers scope-down kills the
-//! trivial `sudo cat /proc/1/environ` bypass, but the residual escape via
-//! `sudo dpkg -i <maliciously-built>.deb` (and the apt/npm/pip variants)
-//! runs a maintainer script as root which can still read Saturn's environ.
-//! Scrubbing the env block in-place means even root-inside-container sees
-//! an empty `SATURN_*` slot.
-//!
-//! **What we actually do:** parse `/proc/self/stat` to find `env_start` and
-//! `env_end`, walk the NUL-separated `KEY=VALUE` entries in that range, and
-//! zero each entry whose key starts with one of the supplied prefixes. The
-//! memory is in the process's own writable stack region; libc's `environ`
-//! array still holds pointers into the zeroed entries, so subsequent
-//! `getenv("SATURN_*")` calls return empty (intentional — Saturn has already
-//! read what it needs).
-//!
-//! **Linux-only.** Non-Linux platforms have no `/proc/<pid>/environ` to
-//! leak through; this module's `scrub_env_block_by_prefix` is a no-op
-//! there. The documented threat model (Docker container with agent root
-//! escape via package-manager hooks) only exists on Linux.
-//!
-//! **Soundness:** call this BEFORE any thread is spawned. The scrub
-//! mutates memory shared with libc's `environ` array; concurrent
-//! `getenv` walks during the write are undefined behavior. Saturn startup
-//! is single-threaded at the call site (before tokio's runtime starts),
-//! so the window is safe.
+//! `std::env::remove_var` clears libc's `environ` only; the kernel's
+//! `/proc/<pid>/environ` (execve's stack env block) still leaks removed
+//! vars to any reader (e.g. root via a package-manager hook). Linux-only —
+//! call before any thread spawns, since concurrent `getenv` during the write is UB.
 
-/// Walk a NUL-separated `KEY=VALUE` env block and zero any entry whose key
-/// starts with one of `prefixes`. Returns the number of entries scrubbed.
-///
-/// Entries without a `=` (malformed, but legal as bytes) match by the full
-/// entry as the key. The byte buffer is mutated in place.
-///
-/// Public-in-crate for unit testing on synthetic buffers; production callers
-/// reach this via [`scrub_env_block_by_prefix`].
+/// Zero any NUL-separated `KEY=VALUE` entry whose key starts with a prefix
+/// (entries without `=` match by full entry); returns count scrubbed.
+/// pub(crate): unit-tested directly; prod uses [`scrub_env_block_by_prefix`].
 pub(crate) fn scrub_entries_in_block(block: &mut [u8], prefixes: &[&str]) -> usize {
     let mut scrubbed = 0;
     let mut cursor = 0;
@@ -71,19 +38,15 @@ pub(crate) fn scrub_entries_in_block(block: &mut [u8], prefixes: &[&str]) -> usi
 
 #[cfg(target_os = "linux")]
 mod linux {
-    /// Parse `env_start`/`env_end` from `/proc/self/stat`. On Linux 6.x these
-    /// are fields 50 and 51 (1-indexed from line start, including `pid` and
-    /// `comm`). Older kernels emit the same fields at the same positions —
-    /// the values come last and the field count was extended over time.
+    /// Parse `env_start`/`env_end` from `/proc/self/stat` (fields 50/51,
+    /// stable across kernel versions since new fields only ever append).
     pub(super) fn parse_env_range() -> Option<(usize, usize)> {
         let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-        // Skip past the `comm` field (which can contain spaces and parens)
-        // by anchoring on the LAST `)` in the line.
+        // Skip `comm` (can contain spaces/parens) by anchoring on the last `)`.
         let close = stat.rfind(')')?;
         let rest = stat.get(close + 2..)?;
         let fields: Vec<&str> = rest.split_whitespace().collect();
-        // After `comm`, fields are 1-indexed starting at field 3 (state).
-        // env_start = field 50 → rest index 47; env_end = field 51 → rest index 48.
+        // 1-indexed from field 3 after comm: env_start=50→idx47, env_end=51→idx48.
         let env_start: usize = fields.get(47)?.parse().ok()?;
         let env_end: usize = fields.get(48)?.parse().ok()?;
         if env_start >= env_end {
@@ -93,26 +56,18 @@ mod linux {
     }
 }
 
-/// Scrub `KEY=VALUE` entries from this process's `/proc/<pid>/environ` where
-/// `KEY` matches one of `prefixes`. Returns the count of entries scrubbed,
-/// or an error string if `/proc/self/stat` couldn't be parsed.
-///
-/// **Linux only.** On other platforms this is a no-op returning `Ok(0)`,
-/// since the leak surface this addresses (`/proc/<pid>/environ` readable
-/// by a root-escalated agent inside the container) is Linux-specific.
-///
-/// **Single-threaded contract.** Must run before any thread is spawned and
-/// before any code that might call `getenv` concurrently. The memory the
-/// scrub mutates is shared with libc's `environ` pointers.
+/// Scrub `KEY=VALUE` entries in `/proc/self/environ` matching `prefixes`;
+/// returns entries scrubbed or an error if `/proc/self/stat` didn't parse.
+/// No-op `Ok(0)` off Linux. **Call before any thread spawns** — mutates
+/// memory shared with libc's `environ`; concurrent `getenv` is UB.
 pub fn scrub_env_block_by_prefix(prefixes: &[&str]) -> Result<usize, String> {
     #[cfg(target_os = "linux")]
     {
         let (start, end) = linux::parse_env_range()
             .ok_or_else(|| "could not parse env range from /proc/self/stat".to_string())?;
-        // SAFETY: env_start..env_end is in this process's writable stack
-        // region (set by execve to hold the initial environment). The slice
-        // is used only in-process to zero bytes — no aliasing concern beyond
-        // the libc/environ race the caller is responsible for avoiding.
+        // SAFETY: env_start..env_end is this process's writable stack region
+        // set by execve; used only to zero bytes in-process. Aliasing risk is
+        // the libc/environ race, avoided by the single-threaded-caller contract.
         let block = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, end - start) };
         Ok(scrub_entries_in_block(block, prefixes))
     }
@@ -223,16 +178,12 @@ mod tests {
         }
     }
 
-    /// On Linux, calling `scrub_env_block_by_prefix` against the actual
-    /// process env block returns Ok and an entry-count. We can't assert
-    /// specific keys are gone (the test process's env is operator-controlled)
-    /// but we can lock the round-trip: parse succeeds, write succeeds, no
-    /// panic, no UB. Smoke test only.
+    /// Smoke test: scrub against the real process env succeeds, no panic/UB.
+    /// Can't assert specific keys gone (env is operator-controlled) — round-trip only.
     #[cfg(target_os = "linux")]
     #[test]
     fn scrub_against_real_proc_self_stat_succeeds() {
-        // Use a sentinel prefix that won't match any real env var so this
-        // test doesn't disrupt other parallel tests' env-dependent setup.
+        // Sentinel prefix matches no real var — avoids disrupting parallel tests.
         let result = scrub_env_block_by_prefix(&["SATURN_SCRUB_NEVER_MATCHED_PREFIX_"]);
         assert!(
             result.is_ok(),

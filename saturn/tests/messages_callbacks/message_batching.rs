@@ -10,9 +10,7 @@ use sqlx::SqlitePool;
 
 use crate::common::{create_test_agent, test_pool};
 
-/// Force a deterministic `created_at` on a message so FIFO ordering in the batch
-/// is testable (the helper-minted timestamp is whole-second and ties on rapid
-/// inserts). Returns the message id.
+/// Sets `created_at` explicitly — FIFO tests need it since helper timestamps tie at 1s.
 async fn insert_msg(
     pool: &SqlitePool,
     to: &str,
@@ -33,8 +31,7 @@ async fn insert_msg(
     .await
 }
 
-/// Like `insert_msg` but with an explicit sender, so tests can mix user-origin
-/// and agent-origin traffic of the same `msg_type`.
+/// Like `insert_msg` but with an explicit sender, for mixing user/agent-origin traffic.
 async fn insert_msg_from(
     pool: &SqlitePool,
     sender: &MessageSender,
@@ -77,11 +74,8 @@ async fn two_pending_standards_batch_in_fifo_order() {
 
 #[tokio::test]
 async fn head_leads_batch_even_when_created_at_ties_with_sibling() {
-    // The explicit re-prepend (not the rest query's ordering) is what pins the
-    // head to batch[0]. Insert head + sibling at the SAME created_at: the rest
-    // query orders `created_at ASC, id ASC`, so a sibling with a lower id could
-    // otherwise sort ahead. Whatever get_next_message selects as head must still
-    // lead the batch.
+    // Explicit re-prepend (not the rest query's `created_at ASC, id ASC` order) pins the
+    // head to batch[0], even when a same-created_at sibling would sort ahead by lower id.
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
 
@@ -125,7 +119,6 @@ async fn batch_marks_all_processed_atomically() {
             "every batched message must be marked processed"
         );
     }
-    // Nothing left to dispatch.
     let next = db::get_next_message_batch(&pool, &agent.id, None)
         .await
         .unwrap();
@@ -137,9 +130,7 @@ async fn callback_response_is_not_merged_into_standard_batch() {
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
 
-    // A pending standard plus a pending callback_response. The callback_response
-    // outranks the standard in priority ordering, so it is the head — and being
-    // a non-batchable class it must be delivered ALONE.
+    // callback_response outranks standard and is non-batchable — delivered ALONE.
     insert_msg(&pool, &agent.id, "std", MessageType::Standard, None, 100).await;
     let cb = insert_msg(
         &pool,
@@ -188,8 +179,7 @@ async fn priority_messages_batch_together() {
 
     let p1 = insert_msg(&pool, &agent.id, "p1", MessageType::Priority, None, 100).await;
     let p2 = insert_msg(&pool, &agent.id, "p2", MessageType::Priority, None, 200).await;
-    // A standard is present but priority outranks it and standards are a
-    // different class — the priority batch must not absorb the standard.
+    // Priority outranks standard but is a different class — no absorption.
     insert_msg(&pool, &agent.id, "std", MessageType::Standard, None, 50).await;
 
     let batch = db::get_next_message_batch(&pool, &agent.id, None)
@@ -205,9 +195,7 @@ async fn priority_messages_batch_together() {
 
 #[tokio::test]
 async fn priority_batch_bypasses_workstream_filter() {
-    // Priority is source-agnostic and always delivered, so the batch must pull
-    // priority siblings regardless of their workstream tag — even when the agent
-    // is focused on a workstream that none of them match.
+    // Priority is source-agnostic — batch pulls siblings regardless of workstream tag.
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
     db::set_agent_workstream(&pool, &agent.id, Some("ws1"))
@@ -215,7 +203,7 @@ async fn priority_batch_bypasses_workstream_filter() {
         .unwrap();
 
     let p1 = insert_msg(&pool, &agent.id, "p1", MessageType::Priority, None, 100).await;
-    // Different workstream tag — still batches because priority bypasses the filter.
+    // Different workstream — still batches; priority bypasses the filter.
     let p2 = insert_msg(
         &pool,
         &agent.id,
@@ -287,10 +275,8 @@ async fn standard_batch_respects_workstream_filter() {
 
 #[tokio::test]
 async fn agent_origin_standard_is_not_folded_into_user_batch() {
-    // Batching is user-origin conversational collapse, NOT a generic same-class
-    // merge. Agent-to-agent traffic also rides MessageType::Standard, so the
-    // batch must filter it out — a user's two standards batch together while a
-    // concurrent agent->agent standard stays out of that turn.
+    // Batching is user-origin collapse, not same-class merge — agent traffic also rides
+    // MessageType::Standard, so it's filtered even when interleaved with user standards.
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
     let other = create_test_agent(&pool, "beta", None).await;
@@ -322,9 +308,7 @@ async fn agent_origin_standard_is_not_folded_into_user_batch() {
 
 #[tokio::test]
 async fn agent_origin_standard_head_is_delivered_solo() {
-    // When the priority-ordered head is itself agent-origin, batching does not
-    // apply at all — it must be delivered alone even if user-origin standards
-    // are also pending (those wait for their own turn).
+    // Agent-origin head skips batching — delivers alone even with user standards pending.
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
     let other = create_test_agent(&pool, "beta", None).await;
@@ -351,18 +335,15 @@ async fn agent_origin_standard_head_is_delivered_solo() {
 
 #[tokio::test]
 async fn batch_marks_roll_back_atomically_on_failure() {
-    // mark_messages_processed wraps the whole batch in one transaction so a
-    // crash mid-batch leaves ALL siblings re-deliverable. Inject a mid-loop
-    // SQL abort via a temporary trigger keyed to the second id; the first id
-    // must NOT be left flipped to processed=1.
+    // mark_messages_processed wraps the batch in one transaction; a crash mid-batch leaves
+    // ALL siblings re-deliverable. Abort on the 2nd id — 1st must stay processed=0.
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
 
     let first = insert_msg(&pool, &agent.id, "a", MessageType::Standard, None, 100).await;
     let second = insert_msg(&pool, &agent.id, "b", MessageType::Standard, None, 200).await;
 
-    // RAISE(ABORT) when the second message's row is updated — simulates a
-    // failure partway through the loop, which must roll back the whole tx.
+    // RAISE(ABORT) on the 2nd row simulates mid-loop failure — must roll back the tx.
     sqlx::query(&format!(
         "CREATE TRIGGER fail_second BEFORE UPDATE ON messages
          WHEN NEW.id = '{second}'
@@ -382,8 +363,6 @@ async fn batch_marks_roll_back_atomically_on_failure() {
         .await
         .unwrap();
 
-    // The whole transaction rolled back: BOTH messages remain unprocessed and
-    // re-deliverable, not just the one that failed.
     for id in [&first, &second] {
         let m = db::get_message(&pool, id).await.unwrap().unwrap();
         assert!(
@@ -407,7 +386,7 @@ async fn empty_inbox_yields_empty_batch() {
     assert!(batch.is_empty());
 }
 
-/// Concatenate the text parts of a history ChatMessage for read-back assertions.
+/// Concatenates text parts of a history ChatMessage for read-back assertions.
 fn msg_text(msg: &genai::chat::ChatMessage) -> String {
     use genai::chat::ContentPart;
     msg.content
@@ -423,10 +402,8 @@ fn msg_text(msg: &genai::chat::ChatMessage) -> String {
 
 #[tokio::test]
 async fn batched_user_rows_land_fifo_one_per_message_in_history() {
-    // End-to-end lock on the prompt-assembly append loop's observable contract:
-    // each batched message gets its OWN history row, written in FIFO order, and
-    // `get_history_messages` reads them back in that same order. The unit tests
-    // only cover index selection; this asserts the actual rows land FIFO.
+    // Pins the append loop's contract: each batched message gets its own history row,
+    // read back FIFO (unit tests only cover index selection, not that rows land FIFO).
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
 
@@ -439,8 +416,7 @@ async fn batched_user_rows_land_fifo_one_per_message_in_history() {
         .unwrap();
     assert_eq!(batch.len(), 3, "all three standards batch together");
 
-    // Mirror the executor append loop: one history row per batched message,
-    // keyed on its message_id, in FIFO (batch) order.
+    // Mirrors the executor append loop: one history row per message, keyed by id, FIFO.
     for m in &batch {
         db::append_history_message(
             &pool,
@@ -473,10 +449,8 @@ async fn batched_user_rows_land_fifo_one_per_message_in_history() {
 
 #[tokio::test]
 async fn redispatch_skips_persisted_head_no_duplicate_history_row() {
-    // A partial prior attempt already persisted the head's history row. On
-    // re-dispatch the append loop must skip it (idempotency filter) so the head
-    // keeps exactly one row while the un-persisted sibling still appends — net
-    // history is the head once, then the sibling, FIFO.
+    // A partial prior attempt already persisted the head's row; re-dispatch must skip it
+    // (idempotency filter): head keeps one row, sibling still appends.
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
 

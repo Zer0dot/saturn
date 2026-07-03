@@ -1,13 +1,8 @@
-//! Tests for FK-based credential lifecycle: the delete-time reap
-//! (`integration_auth::reap_unreferenced_credentials_for_integration`), the
-//! authoritative refcount (`db::credential_is_referenced` now also counts
-//! watcher `credential_refs` and MCP name-ownership), and the id-based
-//! resolvers (`get_encrypted_credential_by_id` / `get_credential_id_by_name`).
-//!
-//! Following the established convention (tools_http_integration_crud.rs): drive
-//! the DB-level primitives directly rather than constructing a `ToolContext`.
-//! The reap helper deliberately takes `(pool, &Integration)` so this is the
-//! full behavioral surface — the delete tools are thin wrappers over it.
+//! Tests for FK-based credential lifecycle: delete-time reap
+//! (`reap_unreferenced_credentials_for_integration`), the refcount check
+//! (`db::credential_is_referenced`, counts watcher refs + MCP name-ownership),
+//! and id-based resolvers. Drives DB primitives directly instead of building
+//! a `ToolContext`; delete tools are thin wrappers over the reap helper here.
 
 use saturn::db;
 use saturn::tools::integration_auth::reap_unreferenced_credentials_for_integration;
@@ -140,8 +135,7 @@ async fn reap_deletes_watcher_owned_credential_when_unreferenced() {
 
 #[tokio::test]
 async fn reap_keeps_credential_still_referenced_by_http_companion() {
-    // Telegram pair: deleting the watcher must NOT delete the shared
-    // credential while the http companion still references it by name.
+    // Watcher delete must not drop a credential still used by its http companion.
     let pool = test_pool().await;
     let user = db::create_or_get_user_by_name(&pool, "alice")
         .await
@@ -179,8 +173,7 @@ async fn reap_keeps_credential_still_referenced_by_http_companion() {
 
 #[tokio::test]
 async fn reap_keeps_mcp_credential_reused_by_watcher() {
-    // A watcher reusing an MCP integration's credential must not delete it on
-    // teardown — the MCP integration still owns it by name convention.
+    // A watcher reusing an MCP credential must not delete it — MCP still owns it.
     let pool = test_pool().await;
     let user = db::create_or_get_user_by_name(&pool, "alice")
         .await
@@ -228,8 +221,7 @@ async fn credential_is_referenced_counts_watcher_refs_by_id_and_name() {
     let cred_by_name = seed_credential(&pool, &user.id, "watcher:w1:BY_NAME").await;
     let cred_lonely = seed_credential(&pool, &user.id, "LONELY").await;
 
-    // One ref carries the id; the other only the legacy name (no id) — both
-    // styles must be counted, otherwise reap would delete a live credential.
+    // Both id-refs and legacy name-only refs must count, or reap kills a live credential.
     let wid = seed_watcher(
         &pool,
         &agent.id,
@@ -259,8 +251,7 @@ async fn credential_is_referenced_counts_watcher_refs_by_id_and_name() {
             .unwrap(),
         "an unreferenced credential must report as unreferenced"
     );
-    // Excluding the only referencing integration drops both to unreferenced
-    // (this is exactly how reap sees its own just-deleted watcher).
+    // Excluding the sole referencing integration mirrors reap's own view post-delete.
     assert!(
         !db::credential_is_referenced(&pool, &cred_by_id, Some(&wid))
             .await
@@ -295,8 +286,7 @@ async fn credential_resolvers_by_id_and_name_exclude_system_rows() {
         "name→id resolver returns the credential id"
     );
 
-    // A system-scoped row (BYOK provider key) must be invisible to both, so an
-    // integration credential can never accidentally pick up a provider key.
+    // System-scoped rows (BYOK keys) must be invisible to both resolvers.
     let sys = db::create_credential(&pool, "system", "anthropic", b"sys".to_vec())
         .await
         .unwrap();
@@ -315,8 +305,6 @@ async fn credential_resolvers_by_id_and_name_exclude_system_rows() {
         "name→id resolver must exclude system-owned rows"
     );
 }
-
-// ---- Phase 2: cross-kind credential reuse (kills the drift) ----
 
 /// HTTP integration with no credential link in config (FK set separately).
 async fn seed_http_bare(
@@ -353,8 +341,6 @@ async fn seed_http_bare(
 
 #[tokio::test]
 async fn resolve_reuse_from_http_fk_source() {
-    // The case bob's agent needed: re-bind a new watcher to the http
-    // companion's credential. Previously hard-rejected as "MCP only".
     let pool = test_pool().await;
     let user = db::create_or_get_user_by_name(&pool, "alice")
         .await
@@ -467,13 +453,9 @@ async fn resolve_reuse_rejects_http_without_credential() {
     );
 }
 
-// ---- migration 004 backfill (the load-bearing UPDATE) ----
-
 #[tokio::test]
 async fn migration_004_backfill_links_fk_from_lookup_name_skipping_system() {
-    // `test_pool` runs migration 004 on an empty DB (no-op), so exercise the
-    // load-bearing backfill UPDATE directly against pre-migration-shape rows:
-    // an http integration with `credential_lookup_name` set + FK NULL.
+    // migration 004 no-ops on empty DB; seed rows with lookup_name set, FK null.
     let pool = test_pool().await;
     let user = db::create_or_get_user_by_name(&pool, "alice")
         .await

@@ -12,9 +12,7 @@ use crate::models::{
 };
 use crate::net::api;
 
-/// Call `Element.hidePopover()` by id. No-op if the element doesn't exist
-/// or isn't currently an open popover. Used by the toolbar's files-button
-/// onclick to close the questions popover when swapping between the two.
+/// Calls `Element.hidePopover()` by id; no-op if missing or not open.
 fn hide_popover_by_id(id: &str) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return;
@@ -42,10 +40,7 @@ pub fn Toolbar() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let paused = dispatcher.read().paused;
 
-    // Single read of `graph` so the component subscribes once and we don't
-    // risk a transient .write() racing with the other reads. Live/executing
-    // counts (non-terminated) gate + label the Stop-all / Clear-all modals,
-    // whose trigger buttons now live in the Settings modal's Canvas Controls.
+    // Single read avoids a transient-write race; feeds Stop/Clear-all modal counts.
     let (live_count, executing_count) = graph.read().live_executing_counts();
     let display_name = current_user
         .read()
@@ -53,8 +48,7 @@ pub fn Toolbar() -> Element {
         .as_ref()
         .map(|u| u.display_name.clone());
 
-    // Hint chips + the nodes-panel tooltip mirror the user's current bindings,
-    // so rebinding a shortcut in Settings updates the top bar.
+    // Hint chips mirror current keybindings; rebinding in Settings updates them.
     let keymap = use_context::<Signal<Keymap>>();
     let (nodes_hint, chat_hint, dev_hint, fit_hint, search_hint, create_hint) = {
         let km = keymap.read();
@@ -73,13 +67,11 @@ pub fn Toolbar() -> Element {
 
     rsx! {
         div {
-            // Blurred-glass topbar over a dark gradient; `relative` so the
-            // corner brackets anchor here. Contents stay vertically centered.
+            // Blurred-glass topbar; `relative` anchors corner brackets, centers content.
             class: "relative flex items-center justify-between px-4 bg-gray-800/85 backdrop-blur border-b border-gray-700 text-[14px] text-cream font-bold select-none z-[9999]",
             style: "height: 40px;",
             div {
                 class: "flex items-center gap-5 whitespace-nowrap min-w-0 overflow-hidden",
-                // Brand: planet glyph + Saturn wordmark.
                 div {
                     class: "flex items-center gap-2",
                     span { class: "saturn-glyph" }
@@ -109,9 +101,7 @@ pub fn Toolbar() -> Element {
                     KbdHint { combo: create_hint, label: "create" }
                     span { class: "w-px h-3.5 bg-gray-700 mx-1" }
                 }
-                // Files panel toggle. Also closes the questions popover so
-                // clicking files-when-questions-is-open swaps in one click
-                // instead of requiring two (close, then open).
+                // Files toggle; also closes the questions popover (one click, not two).
                 button {
                     class: "text-mute hover:text-cream p-1 rounded transition-colors",
                     title: "Files received from agents",
@@ -129,7 +119,6 @@ pub fn Toolbar() -> Element {
                         }
                     }
                 }
-                // Questions inbox badge
                 {
                     let q_count = ask_user.read().pending.len();
                     let btn_class = if q_count > 0 {
@@ -139,12 +128,8 @@ pub fn Toolbar() -> Element {
                     };
                     rsx! {
                         button {
-                            // Native popovertarget handles the open/close
-                            // (more reliable than calling togglePopover() via
-                            // Reflect — that method is recent and silently
-                            // no-ops in older browsers). The onclick side
-                            // effect just closes the files panel so swapping
-                            // between the two happens in one click.
+                            // popovertarget (not JS togglePopover, no-ops on old
+                            // browsers) opens/closes; onclick just shuts the files panel.
                             id: QUESTIONS_PANEL_ANCHOR_ID,
                             class: "{btn_class}",
                             title: "Pending questions",
@@ -172,7 +157,6 @@ pub fn Toolbar() -> Element {
                         }
                     }
                 }
-                // Settings gear icon
                 button {
                     class: "text-mute hover:text-cream p-1 rounded transition-colors",
                     title: "Settings",
@@ -190,9 +174,7 @@ pub fn Toolbar() -> Element {
                 }
             }
         }
-        // Amber sticky strip directly below the toolbar when the dispatcher
-        // is paused. Lives here (and not in App's chrome stack) so it stacks
-        // naturally between toolbar and canvas without absolute positioning.
+        // Lives here (not App's chrome stack) so it stacks without absolute positioning.
         if paused {
             PausedBanner {}
         }
@@ -208,9 +190,7 @@ pub fn Toolbar() -> Element {
                 on_close: move |_| ui.write().confirm_stop_all = false,
                 on_confirmed: move |resp: api::StopAllResponse| {
                     ui.write().confirm_stop_all = false;
-                    // "callback" matches the modal body + per-agent toast
-                    // wording; the Saturn wire field is `obligations_failed_total`
-                    // but operators think in "callbacks" / "questions."
+                    // UI says "callback" for wire's obligations_failed_total.
                     let msg = if resp.obligations_failed_total > 0 {
                         format!(
                             "Stopped {} agent{} — {} pending callback{} failed",
@@ -240,9 +220,7 @@ pub fn Toolbar() -> Element {
                 on_close: move |_| ui.write().confirm_clear_all = false,
                 on_confirmed: move |resp: api::ClearAllResponse| {
                     ui.write().confirm_clear_all = false;
-                    // Authoritative cascade counters come from the response;
-                    // we build the toast incrementally so zero-count branches
-                    // collapse cleanly (matches the inbox-clear toast pattern).
+                    // Built incrementally so zero-count branches collapse.
                     let mut parts = vec![format!(
                         "Cleared {} inbox{} — {} message{} deleted",
                         resp.agents_cleared,
@@ -278,11 +256,8 @@ pub fn Toolbar() -> Element {
     }
 }
 
-/// Confirm modal for canvas-wide Stop-all. Stays open during the API call and
-/// shows a spinning button so the user gets feedback during the cascade.
-/// Cancel/Esc/backdrop dismissal is gated against `stopping()` so the user
-/// can't unmount the modal mid-call; success + error toasts fire from the
-/// parent on completion, which then sets `show_stop_all = false`.
+/// Confirm modal for canvas-wide Stop-all; spins during the API call.
+/// Gated on `stopping()` (no mid-call unmount); parent handles toast + close.
 #[component]
 fn StopAllModal(
     live_count: u32,
@@ -355,11 +330,8 @@ fn StopAllModal(
     }
 }
 
-/// Confirm modal for canvas-wide Clear-all. Mirrors StopAllModal — stays open
-/// + spins during the two-pass API call (callbacks fail in pass 1, inboxes
-/// drain in pass 2). Cancel/Esc/backdrop dismissal gated against `clearing()`.
-/// Modal can't preview per-agent message counts (inbox state is lazy-loaded
-/// on panel open) — the response toast carries the authoritative numbers.
+/// Confirm modal for canvas-wide Clear-all; two-pass API (callbacks fail,
+/// then inboxes drain). Counts are lazy-loaded, so the toast reports after.
 #[component]
 fn ClearAllModal(
     live_count: u32,
@@ -428,10 +400,8 @@ fn ClearAllModal(
     }
 }
 
-/// Live "Dispatcher paused {elapsed}" strip rendered under the toolbar while
-/// the dispatcher is frozen. Inline Resume button so the operator doesn't have
-/// to hunt the toolbar icon. `use_tick(1_000)` only mounts while the banner is
-/// visible — the timer goes away as soon as resume succeeds.
+/// Live "Dispatcher paused {elapsed}" strip with an inline Resume button.
+/// `use_tick(1_000)` only runs while mounted — timer stops on resume.
 #[component]
 fn PausedBanner() -> Element {
     let mut dispatcher = use_context::<Signal<DispatcherState>>();
@@ -442,8 +412,7 @@ fn PausedBanner() -> Element {
     let paused_since = dispatcher.read().paused_since;
     let elapsed = paused_since.map(|since| {
         let now = (js_sys::Date::now() / 1000.0) as i64;
-        // Clamp negative deltas (clock skew / future timestamps) to 0 rather
-        // than rendering "-3s" — the banner is supposed to feel calm.
+        // Clamp negative deltas (clock skew) to 0 instead of showing "-3s".
         (now - since as i64).max(0) as u64
     });
     let elapsed_label = match elapsed {

@@ -1,29 +1,9 @@
-//! Custom LLM provider API — end-user-defined, OpenAI-compatible providers
-//! (OpenCode Zen, OpenRouter, Together, …) registered at runtime and hot-
-//! reloaded into the genai resolver. All routes are gated by the standard
-//! session middleware via the `authed` merge in `api/mod.rs`.
+//! Custom LLM provider API — end-user-defined OpenAI-compatible providers,
+//! hot-reloaded into the genai resolver. Session-gated in `api/mod.rs`.
 //!
-//! - `GET    /api/v1/custom-providers`                  — list providers + their models.
-//! - `POST   /api/v1/custom-providers`                  — create a provider.
-//! - `PUT    /api/v1/custom-providers/{id}`             — update a provider.
-//! - `DELETE /api/v1/custom-providers/{id}`             — delete a provider (models cascade).
-//! - `POST   /api/v1/custom-providers/{id}/models`      — add a model.
-//! - `DELETE /api/v1/custom-models/{id}`                — delete a model.
-//! - `POST   /api/v1/custom-providers/test`             — validate a base_url + key and
-//!   discover models (`GET {base}models`).
-//!
-//! ## Security
-//!
-//! `base_url` is user-supplied and reaches the genai HTTP client, so every
-//! create/update/test runs it through `validate_url_for_ssrf` (blocks private /
-//! loopback / link-local / Fly-6PN targets) and requires `https`. The genai
-//! client itself disables redirects (see `config::build_client`). The
-//! API key is encrypted at rest (`db::insert_custom_provider`) and never
-//! echoed back — list responses carry only a `has_key` boolean.
-//!
-//! ## Logging discipline
-//!
-//! Handlers do not log request bodies or the `api_key` field.
+//! Security: `base_url` is user-supplied and reaches the genai HTTP client —
+//! create/update/test validate it for SSRF, require https, and disable
+//! redirects. API keys are encrypted at rest, never echoed, never logged.
 
 use super::auth::CurrentUser;
 use super::{db_error, error_response, AppState};
@@ -38,10 +18,8 @@ use axum::routing::{delete, get, post, put};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-/// genai adapter namespaces a custom provider may declare. `openai` covers
-/// every OpenAI-compatible `/chat/completions` gateway (the default); the
-/// native protocols are accepted so a multi-protocol gateway (e.g. Zen's
-/// `/messages` for Claude) can be pinned for full fidelity later.
+/// Wire protocols a custom provider may declare; `openai` (default) covers
+/// OpenAI-compatible gateways, others allow pinning native protocols later.
 const VALID_WIRE_PROTOCOLS: &[&str] = &["openai", "openai_resp", "anthropic", "gemini"];
 
 pub fn routes() -> axum::Router<AppState> {
@@ -108,10 +86,7 @@ struct ProviderResponse {
     models: Vec<db::CustomModel>,
 }
 
-// --- shared helpers ---------------------------------------------------------
-
-/// 400 for a required field that's blank after trimming. Code and message
-/// derive from the field name: `invalid_<field>` / `<field> must not be empty`.
+/// 400 if `value` is blank after trim; error code/message derive from `field`.
 #[allow(clippy::result_large_err)]
 fn require_non_empty(field: &str, value: &str) -> Result<(), Response> {
     if value.trim().is_empty() {
@@ -124,13 +99,8 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), Response> {
     Ok(())
 }
 
-/// Validate a user-supplied base URL: `https` only (relaxed to allow `http`
-/// loopback under the SSRF test-bypass env, matching the guard's own hatch)
-/// and no private/loopback/link-local/6PN target.
-///
-/// `Err` is `Response` (heavy because it carries a `Body`) — boxing it would
-/// cost an alloc per error path without removing the underlying Response
-/// weight; the API-layer pattern is consistent across the module.
+/// Requires https (loopback relaxed under SSRF test-bypass env); blocks
+/// private/loopback/link-local/6PN. Unboxed Err is heavy either way (allowed).
 #[allow(clippy::result_large_err)]
 fn validate_base_url(raw: &str) -> Result<(), Response> {
     let allow_insecure = std::env::var_os(ssrf_guard::TEST_BYPASS_ENV).is_some();
@@ -151,10 +121,8 @@ fn validate_base_url(raw: &str) -> Result<(), Response> {
     Ok(())
 }
 
-/// Recompute the override map (built-in/operator entries + DB custom models)
-/// and swap it in place under the write lock so the next dispatch sees it.
-/// Built-in/operator entries win on a genai-name collision (`or_insert`), so a
-/// custom model can never hijack `kimi` or an operator alias.
+/// Rebuilds the model-override map and swaps it under the write lock;
+/// built-in/operator entries win collisions — no hijacking `kimi` or an alias.
 async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
     let merged = state.config.merged_models();
     let mut map = crate::config::build_models_overrides(&merged);
@@ -177,9 +145,7 @@ fn emit_models_updated(state: &AppState) {
     );
 }
 
-/// `Err` is `Response` (heavy because it carries a `Body`) — boxing it would
-/// cost an alloc per error path without removing the underlying Response
-/// weight; the API-layer pattern is consistent across the module.
+/// `Err(Response)` unboxed by design — see `validate_base_url`.
 #[allow(clippy::result_large_err)]
 fn validate_wire_protocol(p: &str) -> Result<(), Response> {
     if VALID_WIRE_PROTOCOLS.contains(&p) {
@@ -195,8 +161,6 @@ fn validate_wire_protocol(p: &str) -> Result<(), Response> {
         ))
     }
 }
-
-// --- handlers ---------------------------------------------------------------
 
 async fn list_providers(State(state): State<AppState>) -> Response {
     let providers = match db::list_custom_providers_with_key_status(&state.pool).await {
@@ -334,8 +298,7 @@ async fn add_model(
     if let Err(resp) = require_non_empty("model_id", model_id) {
         return resp;
     }
-    // `::` is the genai namespace separator — a custom model_id carrying it
-    // would produce a malformed `<adapter>::<id>` routing key.
+    // `::` is the genai namespace separator; would break the routing key.
     if model_id.contains("::") {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -410,11 +373,8 @@ struct TestResponse {
     error: Option<String>,
 }
 
-/// Validate a base_url + key by calling `GET {base}models` (the OpenAI-compatible
-/// discovery endpoint) and parsing the returned model ids. Doubles as the
-/// connection test and the model-discovery step of the add-provider flow. A
-/// non-200 or non-standard `/models` is reported, not fatal — manual model
-/// entry is always allowed.
+/// Calls GET {base}models — validates base_url+key and discovers model ids
+/// (connection test + add-provider step). Non-200 is reported, not fatal.
 async fn test_provider(
     State(_state): State<AppState>,
     CurrentUser(_user): CurrentUser,
@@ -471,7 +431,7 @@ async fn test_provider(
     Json(out).into_response()
 }
 
-/// Small 500 helper for the rare non-DB failure paths in this module.
+/// 500 helper for non-DB failure paths.
 fn db_error_like(code: &str, msg: &str) -> Response {
     error_response(StatusCode::INTERNAL_SERVER_ERROR, code, msg)
 }

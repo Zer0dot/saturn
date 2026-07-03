@@ -51,9 +51,7 @@ pub fn tool() -> Tool {
         }))
 }
 
-/// Parse the `questions` array into `SubQuestion`s. Pure so the
-/// one-call-however-many-questions → one-batch contract is unit-testable
-/// without a `ToolContext`. Errors on a malformed entry (missing `question`).
+/// Parses `questions`; pure so the batch contract is unit-testable standalone.
 fn parse_sub_questions(questions: &[Value]) -> Result<Vec<crate::db::SubQuestion>, String> {
     let mut subs = Vec::with_capacity(questions.len());
     for q in questions {
@@ -77,11 +75,7 @@ fn parse_sub_questions(questions: &[Value]) -> Result<Vec<crate::db::SubQuestion
     Ok(subs)
 }
 
-/// Split a parsed question set into the callback's storage columns. A single
-/// question populates the scalar `question`/`options` (and `sub_questions`
-/// stays `None`) so existing single-ask surfaces are byte-identical; 2+
-/// questions go in `sub_questions` and the scalars stay `None`. Empty input is
-/// an unreachable caller-guarded state — returns all-`None`.
+/// Splits into callback storage: 1 question -> scalars; 2+ -> sub_questions.
 #[allow(clippy::type_complexity)]
 fn batch_scalar_split(
     subs: &[crate::db::SubQuestion],
@@ -113,9 +107,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("'questions' array must not be empty".into());
     }
 
-    // Optional: target a specific user by name or ID. Resolve to user_id.
     let target_user_id = if let Some(target) = args.get("target_user").and_then(|v| v.as_str()) {
-        // Try by ID first, then by display name (agents typically know names, not IDs)
+        // Try ID first, then display name (agents usually know names, not IDs).
         let user = match db::get_user(ctx.pool, target).await {
             Ok(Some(u)) => Some(u),
             Ok(None) => match db::get_user_by_name(ctx.pool, target).await {
@@ -137,25 +130,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None
     };
 
-    // Look up agent title for SSE event display
     let agent_title = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a.title,
         _ => ctx.agent_id.to_string(),
     };
 
-    // Parse every question up front into the batched SubQuestion shape. One
-    // ask_user call — however many questions — becomes ONE callback the user
-    // answers all at once, returning ONE combined CallbackResponse pairing each
-    // question to its answer.
+    // One call, N questions → one callback, one combined CallbackResponse.
     let subs = match parse_sub_questions(questions) {
         Ok(s) => s,
         Err(e) => return ToolResult::Error(e),
     };
 
-    // Single-question asks keep the scalar `question`/`options` columns
-    // populated (and `sub_questions` NULL) so existing single-ask rendering,
-    // framing, and asked-questions surfaces are byte-identical to before.
-    // Multi-question batches carry `sub_questions` and leave the scalars NULL.
+    // Single ask fills scalar columns (legacy shape); batch uses sub_questions.
     let is_batch = subs.len() > 1;
     let (scalar_question, scalar_options, sub_ref) = batch_scalar_split(&subs);
 
@@ -186,9 +172,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // SSE: ONE AgentAskUser per ask_user call. For a single question the scalar
-    // `question`/`options` carry it (and `sub_questions` is empty) so existing
-    // single-ask UI is unchanged; a batch sets `sub_questions` to the full list.
+    // One AgentAskUser event per call: single is scalar q/options, batch is sub_questions.
     let (event_question, event_options) = if is_batch {
         (String::new(), Vec::new())
     } else {

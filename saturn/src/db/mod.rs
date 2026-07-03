@@ -23,18 +23,13 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
         .await
 }
 
-/// Highest migration id this binary knows how to apply. Canvas-import
-/// validation rejects an uploaded DB whose `schema_migrations` max exceeds
-/// this — a newer export must not be force-loaded into an older binary (we
-/// can run migrations forward on boot, never backward). Keep in lockstep with
-/// the migration list in [`run_migrations`].
+/// Highest migration id this binary applies; canvas-import rejects DBs with
+/// a higher `schema_migrations` max (migrations are forward-only). Keep in
+/// sync with the list in [`run_migrations`].
 pub const LATEST_MIGRATION_ID: i64 = 13;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    // Migrations apply once per fresh DB and are tracked by id in
-    // `schema_migrations` so re-runs (or partial-fresh DBs) don't re-execute
-    // `ALTER TABLE ADD COLUMN` statements (which SQLite has no IF-NOT-EXISTS
-    // for). New migrations: append to the list below with a monotonic id.
+    // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
     sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")
         .execute(pool)
         .await?;

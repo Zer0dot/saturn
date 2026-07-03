@@ -15,10 +15,8 @@ type ModelOption = (String, String, bool);
 /// One `<optgroup>`: `(group heading, its options)`.
 type ModelGroup = (String, Vec<ModelOption>);
 
-/// Decide the initial `save_status` for a (re-)seeded ConfigView. Returns
-/// `"Saved"` when this agent carries a fresh `just_saved` marker (the local-N →
-/// UUID re-key path), so the reused panel flashes "Saved!" on first spawn;
-/// otherwise `""`. Pure so it can be unit-tested without a Dioxus runtime.
+/// Initial `save_status` for a (re-)seeded ConfigView: `"Saved"` when the
+/// agent carries a fresh `just_saved` marker (local-N → UUID re-key), else `""`.
 fn initial_save_status(agent_id: &str, just_saved: bool) -> &'static str {
     if just_saved && !agent_id.starts_with("local-") {
         "Saved"
@@ -40,50 +38,36 @@ pub fn ConfigView(agent_id: String) -> Element {
     let models_registry = use_context::<Signal<ModelsState>>();
     let tier_models = use_context::<Signal<TierModelsState>>();
 
-    // Monotonic ticket bumped on every keystroke (Debounced) and every Enter /
-    // Save click (Immediate). The single save effect reads `(mode, ticket)`,
-    // sleeps in Debounced mode, then re-checks the ticket to see if a newer
-    // edit superseded it.
+    // Ticket bumped per edit (Debounced) or Enter/Save (Immediate); the save
+    // effect sleeps if Debounced then rechecks the ticket for supersession.
     let mut save_request = use_signal(|| (SaveMode::Debounced, 0u32));
-    // Highest edit ticket that has already been persisted (or whose save is in
-    // flight). Lets the flush-on-hide handler tell whether a debounced edit is
-    // still pending, and lets the debounce timer skip a save the flush already
-    // performed.
+    // Highest ticket persisted/in-flight; lets flush-on-hide detect a pending
+    // edit and lets the debounce timer skip an already-flushed save.
     let mut last_save_ticket = use_signal(|| 0u32);
     let mut save_status = use_signal(|| "");
     let mut error_msg = use_signal(|| None::<String>);
     let mut prompt_loaded = use_signal(|| false);
     let mut current_config_agent = use_signal(String::new);
     let mut confirming_delete = use_signal(|| false);
-    // One-shot guard so the first-save "Saved!" flash is seeded once per
-    // matching agent id, not re-seeded on every render of the reused panel.
+    // One-shot guard: seed the first-save flash once, not every render.
     let mut did_seed = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
 
-    // Mounted flag: checked after every `.await` before touching any
-    // component-local signal. `perform_save` calls `replace_node_id` for
-    // freshly-saved local drafts, which swaps the card's key (local-N → UUID)
-    // and unmounts this ConfigView. Without this guard, any in-flight
-    // debounce timer that wakes after the remount panics with a
-    // `ValueDroppedError` on the next signal read.
+    // Checked after every `.await` — save can re-key local-N→UUID, unmounting
+    // this view; without the guard, a stale timer panics (ValueDroppedError).
     let mounted: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(true)));
     {
         let mounted = mounted.clone();
         use_drop(move || mounted.set(false));
     }
 
-    // Set at most once when a debounce timer wakes to find this ConfigView
-    // already unmounted, so only one of several in-flight timers POSTs the
-    // pending edit on the way out.
+    // Set at most once so only one in-flight unmount timer POSTs the pending edit.
     let flushed_on_unmount: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(false)));
 
     let is_local = agent_id.starts_with("local-");
 
-    // Reset state on agent switch (component reuse). Saving a local draft
-    // re-keys the card local-N → UUID, which changes this component's prop and
-    // routes through here; if that re-key stashed a `just_saved` marker on the
-    // new UUID's card, seed the Save button to "Saved" so the first-spawn save
-    // flashes "Saved!" like every subsequent save does.
+    // Reset on agent switch (component reuse); a re-keyed local draft routes
+    // back here — seed "Saved" if it stashed `just_saved`, flashing like normal.
     if *current_config_agent.read() != agent_id {
         current_config_agent.set(agent_id.clone());
         prompt_loaded.set(false);
@@ -97,8 +81,7 @@ pub fn ConfigView(agent_id: String) -> Element {
         save_status.set(initial_save_status(&agent_id, marked));
     }
 
-    // One-shot consume of the just-saved marker: clear it so re-opening the
-    // agent later doesn't re-flash, and arm a timer to revert "Saved!" → "Save".
+    // Consume just-saved marker once; timer then reverts "Saved!" → "Save".
     if !did_seed() && save_status() == "Saved" {
         did_seed.set(true);
         if let Ok(mut ui_w) = ui.try_write() {
@@ -113,8 +96,7 @@ pub fn ConfigView(agent_id: String) -> Element {
             if !mounted.get() {
                 return;
             }
-            // Don't clobber a fresh "Saving..."/error the user kicked off
-            // during the flash; only revert if we're still showing "Saved".
+            // Only revert if still "Saved" (don't clobber a fresher status).
             if let Ok(mut s) = save_status.try_write() {
                 if *s == "Saved" {
                     *s = "";
@@ -147,10 +129,8 @@ pub fn ConfigView(agent_id: String) -> Element {
         });
     });
 
-    // Unified save effect. Debounced waits DEBOUNCE_MS then checks for
-    // supersession (newer ticket). Immediate skips the wait. Local-* agents
-    // skip Debounced (they save only on Enter / Create click) but honour
-    // Immediate so the create-button still works.
+    // Debounced waits DEBOUNCE_MS then rechecks ticket for supersession (Immediate
+    // skips the wait); local-* agents skip Debounced, saving only on Enter/Create.
     {
         let mounted = mounted.clone();
         let aid = agent_id.clone();
@@ -170,15 +150,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                 if mode == SaveMode::Debounced {
                     gloo_timers::future::TimeoutFuture::new(DEBOUNCE_MS).await;
                     if !mounted.get() {
-                        // Unmounted while the debounce slept — e.g. the card was
-                        // switched from the Config tab to the Chat tab, tearing
-                        // down this ConfigView. The edit still lives in the
-                        // app-lifetime graph node but would otherwise be dropped
-                        // (and clobbered by the refetch on the next mount).
-                        // The component-local signals are gone, so route around
-                        // perform_save: save_agent touches only the
-                        // GraphState/UiState contexts and is safe post-unmount.
-                        // claim_unmount_flush dedups the in-flight timers to one.
+                        // Unmounted mid-debounce: call save_agent directly
+                        // (unmount-safe); claim_unmount_flush dedups timers.
                         if crate::helpers::hooks::claim_unmount_flush(&flushed_on_unmount) {
                             let _ = save_agent(graph, ui, aid_for_save).await;
                         }
@@ -187,8 +160,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                     if save_request().1 != ticket {
                         return;
                     }
-                    // A flush-on-hide may have already persisted this edit while
-                    // the timer slept; don't re-POST it.
+                    // May already be persisted by flush-on-hide; don't re-POST.
                     if last_save_ticket() == ticket {
                         return;
                     }
@@ -207,10 +179,8 @@ pub fn ConfigView(agent_id: String) -> Element {
         });
     }
 
-    // Flush a pending debounced edit the moment the page is hidden / unloaded,
-    // so a fast tab-switch or click-away still persists instead of dropping the
-    // edit when the debounce timer never elapses. Local drafts never debounce
-    // (they save only on Enter / Create), so there's nothing to flush for them.
+    // Flush a pending debounced edit on page hide/unload so a fast tab-switch
+    // doesn't drop it. Local drafts never debounce, so nothing to flush.
     {
         let mounted = mounted.clone();
         crate::helpers::hooks::use_flush_on_hide(move || {
@@ -222,10 +192,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                 Ok(p) => *p,
                 Err(_) => return,
             };
-            // Derive local-draft status live from the agent signal — not a
-            // captured per-render bool — so the gate is correct even if this
-            // component is ever reused instead of remounted. A draft persists
-            // only on Enter/Create, so there's nothing to flush for it.
+            // Read live from the signal (not a captured bool) — correct even on reuse.
             let is_local_now = match current_config_agent.try_read() {
                 Ok(a) => a.starts_with("local-"),
                 Err(_) => return,
@@ -263,19 +230,12 @@ pub fn ConfigView(agent_id: String) -> Element {
     };
     drop(graph_r);
 
-    // Model picker entries come from Saturn's `/models` registry. The option
-    // `value` is the registry entry's alias `id` (e.g. `kimi`). Saturn resolves
-    // the alias to a fully-namespaced genai string at dispatch time. Labels
-    // are enriched with the tier context that maps to each alias so the user
-    // sees "Cheap (haiku)" rather than the bare "haiku" — the tier name is
-    // the meaningful axis once they've set up the tier picker in Settings.
+    // Model picker sources Saturn's `/models` registry; option `value` is the
+    // alias `id` (resolved to a genai string at dispatch), label tier-enriched.
     let registry = models_registry.read();
     let tier_state = tier_models.read();
-    // alias → tier names lookup. When multiple tiers map to the same alias
-    // (e.g. Normal=Powerful=sonnet, common when the user only has Anthropic
-    // keys), surface all of them joined with `/` so every tier is visible
-    // — otherwise tiers further down the list silently disappear when they
-    // overlap with earlier ones.
+    // alias → tier names; when multiple tiers share an alias (e.g.
+    // Normal=Powerful=sonnet), join with `/` so none disappears behind another.
     let tiers_for_alias = |alias: &str| -> Vec<&'static str> {
         let mut tiers = Vec::new();
         if !alias.is_empty() {
@@ -292,11 +252,8 @@ pub fn ConfigView(agent_id: String) -> Element {
         tiers
     };
     let stored_in_registry = model.is_empty() || registry.models.iter().any(|m| m.id == model);
-    // Bucket entries by their `group` (provider family for built-ins, provider
-    // display name for custom providers) so the picker renders one `<optgroup>`
-    // per provider and custom models read under their own heading instead of
-    // flat alongside the built-ins. First-seen order is preserved, which keeps
-    // built-ins (returned first by `/models`) above the custom groups.
+    // Bucket by `group` into one `<optgroup>` per provider; first-seen order
+    // keeps built-ins (returned first by `/models`) above custom groups.
     let mut grouped_entries: Vec<ModelGroup> = Vec::new();
     for m in registry.models.iter() {
         let tiers = tiers_for_alias(&m.id);
@@ -322,10 +279,7 @@ pub fn ConfigView(agent_id: String) -> Element {
         }
     }
 
-    // What the agent's null-model path resolves to: the alias the user's
-    // currently-selected default tier maps to. "Default (haiku)" is more
-    // informative than the literal "Default (tier)" — the user sees what
-    // their agent will dispatch with, not just an opaque "tier" word.
+    // Default tier's alias, for a "Default (haiku)" label instead of raw "tier".
     let default_alias = match tier_state.default_tier {
         crate::models::TierName::Cheap => tier_state.tiers.cheap.clone(),
         crate::models::TierName::Normal => tier_state.tiers.normal.clone(),
@@ -334,8 +288,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     let default_label = if tier_state.loaded && !default_alias.is_empty() {
         format!("Default ({default_alias})")
     } else {
-        // Tier-models hasn't loaded yet (initial fetch in flight) — keep the
-        // generic copy. Re-renders once `loaded` flips true.
+        // Tier-models still loading — generic copy; re-renders once loaded.
         "Default (tier)".to_string()
     };
     drop(tier_state);
@@ -351,7 +304,6 @@ pub fn ConfigView(agent_id: String) -> Element {
         div {
             class: "h-full overflow-y-auto p-4 flex flex-col gap-4",
 
-            // Warning: editing established agents breaks prompt caching
             if !is_local {
                 div {
                     class: "flex gap-2 px-3 py-2 bg-amber-900/20 border border-amber-700/40 rounded-md",
@@ -363,7 +315,6 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
-            // Prompt addendum
             div {
                 class: "flex flex-col gap-1.5 flex-1",
                 label {
@@ -392,7 +343,6 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
-            // Model selector
             div {
                 class: "flex flex-col gap-1.5",
                 label {
@@ -417,21 +367,15 @@ pub fn ConfigView(agent_id: String) -> Element {
                         save_request.set((SaveMode::Debounced, next));
                         save_status.set("");
                     },
-                    // "Default" sentinel — empty string serializes to JSON null
-                    // in the agent body, which Saturn interprets as "use the
-                    // configured default tier." Label resolves the alias the
-                    // default tier currently points at so the user sees what
-                    // the agent will actually dispatch with.
+                    // "Default" sentinel: empty string → JSON null → Saturn
+                    // uses the configured default tier; label shows the alias.
                     option {
                         value: "",
                         selected: model.is_empty(),
                         "{default_label}"
                     }
-                    // Surface a stored value that the registry doesn't know
-                    // about so the dropdown reflects reality (e.g. legacy
-                    // raw genai names like `claude-opus-4-6` from before the
-                    // alias refactor). Disabled so the user must replace it
-                    // with a known entry to "fix" the agent.
+                    // Surface a stored value unknown to the registry (e.g. legacy
+                    // raw genai names); disabled to force replacing it.
                     if !stored_in_registry {
                         option {
                             value: "{model}",
@@ -456,10 +400,8 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
-            // Reasoning effort selector. Model-agnostic: Saturn forwards the
-            // value to genai, which no-ops it for models that can't reason.
-            // Empty value = inherit the global default; explicit "off" forces
-            // thinking off even when the global default is on.
+            // Model-agnostic: forwarded to genai as-is (no-op for non-reasoning
+            // models). Empty = inherit global default; "off" forces it off.
             div {
                 class: "flex flex-col gap-1.5",
                 label {
@@ -492,7 +434,6 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
-            // Error message
             if let Some(ref err) = error_msg() {
                 p {
                     class: "text-xs text-red-400",
@@ -500,13 +441,11 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
-            // Actions row
             div {
                 class: "flex items-center justify-end pt-2",
 
                 {
-                    // Saturn voice: primary action gold, saved feedback uses
-                    // the --good semantic token with dark-bg text.
+                    // Saturn voice: gold for primary action, --good token for "Saved".
                     let (label, btn_class) = if status == "Saving..." {
                         ("Saving...", "text-xs px-3 py-1 bg-gray-700 text-mute rounded cursor-wait")
                     } else if status == "Saved" {
@@ -534,14 +473,9 @@ pub fn ConfigView(agent_id: String) -> Element {
     }
 }
 
-/// Persist the agent's current graph-node state: create it if it's a local
-/// draft (re-keying the node local-N → UUID and stashing the `just_saved`
-/// marker), otherwise update the server-backed agent. Skips empty-title drafts.
-/// Operates only on the app-lifetime GraphState/UiState contexts, so it needs
-/// no mounted guard. Returns `Ok(Some(new_id))` when a draft was created,
-/// `Ok(None)` on a no-op or update, `Err(msg)` on failure (name collisions
-/// mapped to a human line). Shared by the Config-tab save effect and the card
-/// header's inline name editor.
+/// Persist the agent's graph-node state: create if local (re-keys local-N →
+/// UUID, stashes `just_saved`) else update; no-op on empty title. Context-only,
+/// safe post-unmount. `Ok(Some(new_id))` on create, `Ok(None)` no-op/update.
 pub(crate) async fn save_agent(
     mut graph: Signal<GraphState>,
     mut ui: Signal<UiState>,
@@ -560,8 +494,7 @@ pub(crate) async fn save_agent(
         }
     };
 
-    // Saturn requires a name; for local drafts the empty title is the "unsaved"
-    // state waiting on the user, so there's nothing to persist yet.
+    // Empty title = unsaved local draft waiting on the user; nothing to persist.
     if title.trim().is_empty() {
         return Ok(None);
     }
@@ -590,10 +523,8 @@ pub(crate) async fn save_agent(
         Ok(resp) => {
             if is_local {
                 replace_node_id(&mut graph, &mut ui, &id, &resp.id);
-                // Stash a transient "just saved" marker on the *new* UUID's
-                // card. `replace_node_id` re-keys the panel, unmounting the
-                // saving ConfigView; the re-seeded one reads this marker (keyed
-                // by `resp.id`, the server id) to flash "Saved!" once.
+                // Stash a transient marker on the new UUID's card: replace_node_id
+                // unmounts this view; the re-seeded ConfigView reads it to flash once.
                 if let Ok(mut ui_w) = ui.try_write() {
                     ui_w.card_mut(&resp.id).just_saved = true;
                 }
@@ -603,9 +534,8 @@ pub(crate) async fn save_agent(
             }
         }
         Err(e) => {
-            // Saturn 409s a duplicate name (on both create and rename) with
-            // `code: name_collision`. Surface a human line instead of the raw
-            // wire error; everything else falls through verbatim.
+            // Saturn 409s duplicates with `code: name_collision`; surface a
+            // human message instead of the raw wire error.
             let msg = if e.contains("name_collision") {
                 "This name already exists — rename that agent or pick a different name.".to_string()
             } else {
@@ -616,9 +546,8 @@ pub(crate) async fn save_agent(
     }
 }
 
-/// Config-tab save: drives the Save button's status label around
-/// [`save_agent`]. Called from both the debounced auto-save effect and the
-/// immediate-save effect (Enter / Save click).
+/// Drives the Save button's status label around [`save_agent`]; called from
+/// both the debounced and immediate (Enter/Save click) save paths.
 async fn perform_save(
     graph: Signal<GraphState>,
     ui: Signal<UiState>,
@@ -645,9 +574,7 @@ async fn perform_save(
 
     let result = save_agent(graph, ui, id).await;
 
-    // `save_agent` may have re-keyed the card (local-N → UUID), unmounting this
-    // ConfigView and dropping `save_status`/`error_msg`. Guard before touching
-    // them; the `just_saved` marker carries "Saved!" to the re-seeded survivor.
+    // save_agent may re-key local-N → UUID, unmounting this view — guard before use.
     if !mounted.get() {
         return;
     }
@@ -689,8 +616,7 @@ mod tests {
 
     #[test]
     fn marker_seeds_saved_for_server_agent() {
-        // First-spawn path: the re-keyed UUID card carries the marker → the
-        // re-seeded ConfigView flashes "Saved".
+        // First-spawn path: re-keyed UUID card carries the marker → flashes "Saved".
         assert_eq!(initial_save_status("abc-123-uuid", true), "Saved");
     }
 
@@ -702,8 +628,7 @@ mod tests {
 
     #[test]
     fn local_draft_never_seeds_saved() {
-        // A still-local id can never have been re-keyed, so even a stray marker
-        // must not flash "Saved" on the unsaved draft.
+        // A still-local id was never re-keyed; a stray marker must not flash "Saved".
         assert_eq!(initial_save_status("local-3", true), "");
     }
 }

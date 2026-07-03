@@ -12,7 +12,6 @@ pub fn WorkstreamHulls() -> Element {
     let graph_read = graph.read();
     let positions_read = positions.read();
 
-    // Group nodes by workstream
     let mut ws_groups: std::collections::HashMap<String, Vec<(f64, f64)>> =
         std::collections::HashMap::new();
 
@@ -40,7 +39,7 @@ fn render_hull(ws_id: &str, points: &[(f64, f64)]) -> Element {
     let padding = 40.0;
 
     if points.len() == 2 {
-        // Just draw an ellipse between two points
+        // Two points: draw an ellipse between them.
         let cx = (points[0].0 + points[1].0) / 2.0;
         let cy = (points[0].1 + points[1].1) / 2.0;
         let dx = points[1].0 - points[0].0;
@@ -63,17 +62,15 @@ fn render_hull(ws_id: &str, points: &[(f64, f64)]) -> Element {
         };
     }
 
-    // Expand hull points outward by padding
     let hull = convex_hull(points);
     if hull.is_empty() {
         return rsx! {};
     }
 
-    // Compute centroid
     let cx: f64 = hull.iter().map(|p| p.0).sum::<f64>() / hull.len() as f64;
     let cy: f64 = hull.iter().map(|p| p.1).sum::<f64>() / hull.len() as f64;
 
-    // Expand points away from centroid
+    // Push hull points outward from the centroid by `padding`.
     let expanded: Vec<(f64, f64)> = hull
         .iter()
         .map(|&(px, py)| {
@@ -84,7 +81,6 @@ fn render_hull(ws_id: &str, points: &[(f64, f64)]) -> Element {
         })
         .collect();
 
-    // Build SVG path with smooth curves
     let path = build_smooth_path(&expanded);
 
     rsx! {

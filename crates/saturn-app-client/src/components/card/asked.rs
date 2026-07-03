@@ -1,6 +1,5 @@
 //! "Asked" tab on the agent panel — surfaces every question asked of this
-//! agent in the session, from any user or agent. Path E of the
-//! ephemeral-chat-surfacing exploration.
+//! agent in the session, from any user or agent.
 
 use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
@@ -37,10 +36,8 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
         load_failed.set(false);
     }
 
-    // Backfill page 0 once per agent when the tab opens. Reads the tracker +
-    // retry nonce synchronously so the resource re-runs on agent switch
-    // (CLAUDE.md stale-hooks) and on RETRY; `initial_loaded` guards re-fetch on
-    // re-render, and live SSE keeps the slice current afterward.
+    // Backfill page 0 once per agent, re-run on switch/RETRY via tracker+nonce
+    // deps; `initial_loaded` blocks re-fetch after, live SSE keeps it current.
     let _backfill = use_resource(move || {
         let id = current_agent.read().clone();
         let _retry = retry_nonce();
@@ -67,9 +64,8 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
                 }
                 Err(e) => {
                     report_api_error(&mut toasts, "Load asked questions", e);
-                    // Without this flag the empty state would read "Loading…"
-                    // forever — the resource has no changed dependency to re-run
-                    // on, so surface the failure + a RETRY affordance instead.
+                    // Without this flag empty state reads "Loading…" forever (no
+                    // dependency to re-run on) — surface RETRY instead.
                     if let Ok(mut f) = load_failed.try_write() {
                         *f = true;
                     }
@@ -78,8 +74,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
         }
     });
 
-    // Subscribe to this target's invalidation counter — re-renders only on
-    // updates affecting *this* agent, not every callback in the session.
+    // Re-renders only on invalidations affecting this agent, not every callback.
     let _inv = asked
         .read()
         .invalidations
@@ -102,8 +97,7 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
     };
 
     if entries.is_empty() {
-        // Three empty states: backfill failed (retryable), still backfilling
-        // the first page, and genuinely none.
+        // Three empty states: backfill failed, still backfilling, genuinely none.
         if load_failed() {
             return rsx! {
                 div {
@@ -141,9 +135,8 @@ pub fn AskedQuestionsView(agent_id: String) -> Element {
 
     let me_id = current_user.read().user.as_ref().map(|u| u.id.clone());
 
-    // Fetch-on-scroll: older pages load as the user nears the bottom (the list
-    // is newest-first, so older rows append below). Offset pagination + the
-    // dedup in `hydrate_page` keep overlap from concurrent live inserts safe.
+    // Fetch-on-scroll: older pages append below (list is newest-first).
+    // Offset pagination + `hydrate_page` dedup keep concurrent live inserts safe.
     let scroll_id = format!("asked-scroll-{agent_id}");
     let scroll_id_for_handler = scroll_id.clone();
     let scroll_agent = agent_id.clone();
@@ -218,10 +211,8 @@ fn AskedQuestionCard(
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut continuing = use_signal(|| false);
 
-    // A continuation forks the ask into a standalone agent. Only meaningful once
-    // the ask has terminal content to carry over (the answer, or — for a failed
-    // ask — the conversation up to the question). Pending asks have nothing
-    // settled to fork yet.
+    // Forks the ask into a standalone agent; needs terminal content to carry
+    // over, so pending asks (nothing settled yet) can't fork.
     let can_continue = matches!(
         question.status,
         AskedQuestionStatus::Resolved { .. } | AskedQuestionStatus::Failed { .. }
@@ -267,7 +258,6 @@ fn AskedQuestionCard(
         div {
             class: "rounded border border-gray-700 bg-gray-800/60 overflow-hidden",
 
-            // Header: asker + when asked.
             div {
                 class: "flex items-center justify-between px-3 py-1.5 bg-gray-800 border-b border-gray-700 text-xs",
                 div {
@@ -288,10 +278,7 @@ fn AskedQuestionCard(
                 }
             }
 
-            // Question body — markdown rendered (Saturn answers and the
-            // questions that produce them frequently use lists, code, and
-            // emphasis). Same helper used by chat history. Empty-input
-            // guard avoids a zero-height padding block on an empty question.
+            // Empty-input guard avoids a zero-height padding block.
             if !question.question.is_empty() {
                 div {
                     class: "px-3 py-2 text-sm text-gray-200 break-words",
@@ -299,7 +286,6 @@ fn AskedQuestionCard(
                 }
             }
 
-            // Options echo, if any.
             if !question.options.is_empty() {
                 div {
                     class: "px-3 pb-2 text-xs text-gray-400",
@@ -308,12 +294,9 @@ fn AskedQuestionCard(
                 }
             }
 
-            // Status / answer block.
             StatusBlock { status: question.status }
 
-            // Fork this ask into a standalone agent that inherits the whole
-            // conversation. The new agent arrives via SSE; we focus it on
-            // success so the user lands in its panel.
+            // New forked agent arrives via SSE; focus it on success.
             if can_continue {
                 div {
                     class: "px-3 py-1.5 border-t border-gray-700 bg-gray-800/40 flex justify-end",
@@ -424,13 +407,9 @@ fn StatusBlock(status: AskedQuestionStatus) -> Element {
     }
 }
 
-/// Bottom-bar composer mounted on the Asked tab in place of `MessageInput`.
-/// Posts to `/agents/{id}/ask`; the answer arrives via SSE and lands in the
-/// list above as a new `AskedQuestionCard`. No attachments / no Priority
-/// toggle / no options field — the ask endpoint doesn't accept attachments,
-/// the priority concept doesn't apply to a forked one-shot, and the
-/// previously-modal options input crowded the bottom bar without earning
-/// its keep.
+/// Bottom-bar composer for the Asked tab (replaces `MessageInput`). Posts to
+/// `/agents/{id}/ask`; the answer arrives via SSE as an `AskedQuestionCard`.
+/// No attachments/priority/options — the ask endpoint doesn't take them.
 #[component]
 pub fn AskedComposer(agent_id: String) -> Element {
     let graph = use_context::<Signal<GraphState>>();
@@ -448,11 +427,8 @@ pub fn AskedComposer(agent_id: String) -> Element {
         submitting.set(false);
     }
 
-    // `do_send` is called from both the keydown and click handlers, each of
-    // which `move`s it into a closure. For that to compile twice, do_send
-    // must be Copy — so it can only capture Copy values. All Signals are
-    // Copy; the target title is recomputed from `graph` inside the async
-    // block (also a Signal) rather than captured as an owned String.
+    // `do_send` is moved into two closures (keydown + click), so it must be
+    // Copy — meaning it can only capture Copy values (Signals qualify).
     let mut do_send = move || {
         let q = question.read().trim().to_string();
         if q.is_empty() || submitting() {
@@ -487,9 +463,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
         });
     };
 
-    // Auto-grow effect — mirrors message_input.rs:444-470. Reruns whenever
-    // the draft text changes or the agent switches. Deferred to rAF so the
-    // textarea's new value is in the DOM before we measure scroll_height.
+    // Auto-grow, deferred to rAF so the new value is in the DOM before measuring.
     let textarea_id_for_effect = format!("asked-composer-{}", aid.read());
     use_effect(move || {
         let _ = question.read();
@@ -515,10 +489,8 @@ pub fn AskedComposer(agent_id: String) -> Element {
     });
 
     let textarea_id = format!("asked-composer-{}", aid.read());
-    // Matches MessageInput: the SEND button stays armed/gold even when the
-    // textarea is empty, and clicking with an empty question is a no-op
-    // (do_send early-returns on `q.is_empty()`). Only gate on in-flight so
-    // we don't fire a second ask while the first is mid-`await`.
+    // SEND stays armed even when empty (do_send no-ops on empty); only
+    // gated on in-flight to avoid a second ask mid-await.
     let can_send = !submitting();
 
     rsx! {
@@ -532,11 +504,8 @@ pub fn AskedComposer(agent_id: String) -> Element {
                 value: "{question}",
                 oninput: move |evt| question.set(evt.value()),
                 onkeydown: move |evt| {
-                    // Esc closes the panel. Mirrors the non-executing branch
-                    // of message_input.rs's Esc handler — the window-level
-                    // handler skips when a textarea is focused, so we have
-                    // to do it here. Asked composer doesn't interact with
-                    // agent execution, so no stop-agent branch needed.
+                    // Esc closes the panel; duplicates the window-level handler,
+                    // which skips a focused textarea.
                     if evt.key() == Key::Escape {
                         evt.prevent_default();
                         let mut ui_w = ui.write();

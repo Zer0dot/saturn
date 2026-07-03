@@ -1,10 +1,8 @@
 //! MCP integration detail modal — read-only.
 //!
-//! Saturn REST `PUT /agents/{id}/integrations/{int_id}` accepts `config_patch`
-//! only for `kind=http`. MCP creation/edit/credential rotation flows
-//! through the agent tool (`create_mcp_integration`) — the UX path is
-//! "ask the agent to set this up." Removal still works (DELETE handles
-//! both detach and hard-delete).
+//! PUT config_patch only supports `kind=http`; MCP create/edit/credential
+//! rotation goes through the agent tool (`create_mcp_integration`) — users
+//! ask the agent to set it up. Removal still works via DELETE.
 
 use dioxus::prelude::*;
 

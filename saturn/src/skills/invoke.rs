@@ -1,24 +1,16 @@
-//! Helpers shared by the `use_skill` agent tool: load a skill's body from
-//! disk, render `$`-substitutions from caller inputs, and map a skill's
-//! `effort` frontmatter to a Saturn tier.
+//! Helpers shared by the `use_skill` agent tool: load a skill's body, render
+//! `$`-substitutions from caller inputs, and map `effort` frontmatter to a tier.
 //!
-//! Substitution model (locked 2026-05-27): `$`-substitution only — no
-//! structured-inputs side channel. Inputs is a JSON object; each top-level
-//! key `k` substitutes `$k`, and `$ARGUMENTS` expands to the whole inputs
-//! object JSON-stringified (empty string when no inputs). Positional `$0`/`$1`
-//! support is deferred — named + `$ARGUMENTS` cover the overwhelming majority
-//! of real skills; positional is rare in practice.
+//! `$`-substitution only (no positional `$0`/`$1`, no structured-inputs side
+//! channel): each `inputs` key `k` substitutes `$k`; `$ARGUMENTS` expands to
+//! the whole inputs object JSON-stringified (empty string if none).
 
 use super::models::Frontmatter;
 use serde_json::Value;
 
-/// Map a skill's `effort` frontmatter to a Saturn tier name. Returns `None`
-/// when there's no effort hint (caller falls back to its own model, mirroring
-/// `ask_agent`'s inherit-the-target's-model behavior).
-///
-/// `low`/`medium` → cheap, `high` → normal, `xhigh`/`max` → powerful.
-/// Unrecognized values map to `None` (fall back rather than error — a typo'd
-/// effort shouldn't make a skill un-invokable).
+/// Map a skill's `effort` frontmatter to a Saturn tier name. `None` means no
+/// hint (caller falls back to its own model, as in `ask_agent`'s inherit).
+/// `low`/`medium`→cheap, `high`→normal, `xhigh`/`max`→powerful; else `None`.
 pub fn effort_to_tier(effort: Option<&str>) -> Option<&'static str> {
     match effort.map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("low") | Some("medium") => Some("cheap"),
@@ -28,17 +20,9 @@ pub fn effort_to_tier(effort: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// Render `$`-substitutions in a skill body from a caller-supplied `inputs`
-/// JSON value. Object keys map to `$key`; `$ARGUMENTS` maps to the whole
-/// inputs blob. Non-object inputs (a bare string/number) only populate
-/// `$ARGUMENTS`. `Value::Null` / absent inputs → `$ARGUMENTS` becomes "".
-///
-/// True single-pass scanner: walks the body left-to-right, and at each `$`
-/// reads the following identifier (`[A-Za-z0-9_]+`) and replaces it with the
-/// looked-up value. Crucially, substituted text is NOT re-scanned — an input
-/// value containing `$othertoken` stays literal. A `$` followed by an unknown
-/// identifier (or a non-identifier char) is emitted verbatim, so prose like
-/// "costs $5" survives untouched unless "5" happens to be a declared key.
+/// Render `$`-substitutions in a skill body from `inputs`: object keys map to
+/// `$key`; `$ARGUMENTS` is the whole blob (`Null`/absent → ""). Single-pass —
+/// substituted text is never re-scanned; unknown `$token` stays verbatim.
 pub fn render_body(body: &str, inputs: &Value) -> String {
     use std::collections::HashMap;
 
@@ -65,7 +49,6 @@ pub fn render_body(body: &str, inputs: &Value) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
-            // Read the identifier following `$`.
             let start = i + 1;
             let mut end = start;
             while end < bytes.len() {
@@ -84,14 +67,12 @@ pub fn render_body(body: &str, inputs: &Value) -> String {
                     continue;
                 }
             }
-            // Unknown identifier or bare `$` — emit the `$` literally and
-            // advance one byte so the identifier (if any) is processed as
-            // ordinary text.
+            // Unknown identifier or bare `$`: emit it literally and advance
+            // one byte so the identifier (if any) is processed as plain text.
             out.push('$');
             i += 1;
         } else {
-            // Push the full UTF-8 char starting at i to stay on char
-            // boundaries (body may contain multibyte chars).
+            // Advance by full UTF-8 char to stay on char boundaries.
             let ch = body[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
@@ -100,16 +81,9 @@ pub fn render_body(body: &str, inputs: &Value) -> String {
     out
 }
 
-/// Compose the system-row seed for a skill-execution fork: a thin guidance
-/// preamble (mirrors `ask_agent`'s FORK_GUIDANCE pattern) wrapping the
-/// rendered skill body. `allowed_tools` is surfaced as an informational hint —
-/// Claude's `allowed-tools` is a pre-approval, not a restriction, and Saturn
-/// has no per-tool permission prompt, so it's advisory. The ephemeral
-/// deny-list (`is_ephemeral_disabled`) remains the real state-mutation gate.
-///
-/// `files_note`, when set, tells the fork where its skill's supporting files
-/// live (copied into the fork workspace) or that they're unavailable — see
-/// [`supporting_files_note`].
+/// Compose the system-row seed for a skill-execution fork: guidance preamble
+/// wrapping the rendered skill body. `allowed_tools` is advisory only (the
+/// real gate is `is_ephemeral_disabled`); `files_note` notes supporting files.
 pub fn build_fork_seed(
     skill_name: &str,
     rendered_body: &str,
@@ -142,10 +116,9 @@ pub fn build_fork_seed(
     )
 }
 
-/// Build the seed's supporting-files note. `file_count` is how many supporting
-/// files the skill has (excluding SKILL.md / sidecar); `copied` is whether they
-/// were actually staged into the fork's workspace. Returns `None` when the
-/// skill has no supporting files (nothing to say).
+/// Build the seed's supporting-files note. `file_count` excludes SKILL.md/
+/// sidecar; `copied` is whether files were staged into the fork's workspace.
+/// Returns `None` when there are no supporting files.
 pub fn supporting_files_note(file_count: usize, copied: bool) -> Option<String> {
     if file_count == 0 {
         return None;
@@ -173,11 +146,9 @@ pub fn allowed_tools(fm: &Frontmatter) -> Vec<String> {
     super::parser::coerce_string_list(&fm.allowed_tools)
 }
 
-/// Whether a skill body references any `$`-substitution placeholder
-/// (`$ARGUMENTS` or a `$identifier`). Uses the same single-pass identifier
-/// scan as [`render_body`] so detection and substitution agree: a `$` followed
-/// by one or more `[A-Za-z0-9_]` chars is a placeholder; a bare `$` (or `$`
-/// before a non-identifier char) is not.
+/// Whether a skill body references a `$`-substitution placeholder. Uses the
+/// same single-pass scan as [`render_body`] so detection and substitution
+/// agree: `$` + 1+ `[A-Za-z0-9_]` chars is a placeholder; a bare `$` is not.
 pub fn body_references_placeholders(body: &str) -> bool {
     let bytes = body.as_bytes();
     let mut i = 0;
@@ -204,10 +175,9 @@ pub fn body_references_placeholders(body: &str) -> bool {
     false
 }
 
-/// Whether a skill declares/uses arguments. A skill "takes arguments" if it
-/// declares a non-empty `argument_hint` (the preferred, explicit signal) OR its
-/// body references substitution placeholders (`$ARGUMENTS` / `$key`). Argless
-/// skills (neither) must stay invocable with no inputs.
+/// Whether a skill "takes arguments": a non-empty `argument_hint` OR a body
+/// placeholder (`$ARGUMENTS`/`$key`) counts; argless skills (neither) must
+/// stay invocable with no inputs.
 pub fn skill_takes_args(argument_hint: Option<&str>, body: &str) -> bool {
     let hint_present = argument_hint.map(|h| !h.trim().is_empty()).unwrap_or(false);
     hint_present || body_references_placeholders(body)
@@ -285,9 +255,8 @@ mod tests {
         let body = "$a then $b";
         let inputs = json!({"a": "$b", "b": "SAFE"});
         let out = render_body(body, &inputs);
-        // $a → "$b" literally; the resulting "$b" text is NOT re-expanded...
-        // but $b elsewhere in the original body IS expanded. So we expect
-        // "$b then SAFE" — the injected "$b" stays literal.
+        // $a → "$b" literally (not re-expanded); $b elsewhere in the body IS
+        // expanded — so the injected "$b" stays literal, giving "$b then SAFE".
         assert_eq!(out, "$b then SAFE");
     }
 

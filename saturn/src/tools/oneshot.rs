@@ -1,33 +1,9 @@
-//! `run_oneshot` — sandboxed run-and-collect command execution.
+//! `run_oneshot` — sandboxed command execution; the single enforcement point
+//! for the agent-process boundary (`bash::exec` + watcher poll loop).
 //!
-//! Single point of enforcement for the agent-process boundary, used by:
-//! - **`bash::exec`** (agent-facing tool) — wraps the result in
-//!   `ToolResult`, adds GitHub env injection, applies macOS-warning
-//!   filter + 50K stdout truncation.
-//! - **Watcher poll loop** — uses raw bytes to write the 4KB-inline +
-//!   overflow-file split; treats non-empty stdout on exit 0 as a "fire"
-//!   signal.
-//!
-//! Sandbox responsibilities owned here (i.e., a caller cannot accidentally
-//! skip them):
-//! - macOS sandbox-exec wrap when `SandboxPolicy.enabled`.
-//! - Linux Landlock `pre_exec` hook when `SandboxPolicy.enabled`.
-//! - `runuser` privilege drop when caller passes `run_as_user`.
-//! - **Saturn process secret scrub** via `apply_safe_env` — without this an
-//!   agent's command could `printenv SATURN_CREDENTIALS__KEY` and exfiltrate
-//!   the encryption key for stored integration credentials. Both callers
-//!   route through here so the env-scrub test guards both surfaces.
-//! - Process-group isolation + group-kill so a timeout/cancel reaps the
-//!   command's WHOLE tree, not just the leader. `kill_on_drop` alone SIGKILLs
-//!   only the direct child (`bash`); a forked grandchild (`curl` in a `bash -c
-//!   'curl | jq'` poll pipeline) would orphan to init and run on. Each run is
-//!   its own process group; on timeout/drop the group is `killpg`'d.
-//!
-//! NOT owned here (caller's call):
-//! - Path validation against `SandboxPolicy::validate_path` /
-//!   `ProtectedPaths::is_protected` — `protected_paths` is a tool-only
-//!   concept; watchers run inside the agent's already-isolated workspace.
-//! - Output decoding / truncation / `ToolResult` wrapping.
+//! Owns: sandbox-exec/Landlock, `runuser` privilege drop, secret scrub (else
+//! `printenv SATURN_CREDENTIALS__KEY` leaks), process-group kill (`kill_on_drop`
+//! alone orphans grandchildren). Not owned: path validation, output decoding/wrapping.
 
 use super::sandbox::{self, SandboxPolicy};
 use std::path::Path;
@@ -35,53 +11,30 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Local alias keeping the historical "scrub Saturn env, forward only the safe
-/// list" surface inside this module. The actual implementation +
-/// `SAFE_ENV_FORWARD_ONESHOT` list lives in `tools::sandbox` so the MCP
-/// supervisor can share the same machinery.
+/// Scrubs Saturn env, forwarding only the safe list (see `tools::sandbox`).
 fn apply_safe_env(cmd: &mut Command) {
     sandbox::apply_safe_env(cmd, sandbox::SAFE_ENV_FORWARD_ONESHOT);
 }
 
 /// Inputs to a single sandboxed command run.
 pub struct OneshotOpts<'a> {
-    /// The shell command line. Always run via `bash -c <command>`. The full
-    /// bashism set is available — `[[ ... ]]`, `${VAR:N:M}`, arrays, process
-    /// substitution — which is what agents authoring catalog poll_commands and
-    /// `bash` tool calls expect. POSIX sh is a subset of bash so portable
-    /// scripts keep working.
+    /// Shell command, run via `bash -c` — poll_commands/bash tool rely on bashisms.
     pub command: &'a str,
-    /// Hard wall-clock cap on the run. On timeout the child future is dropped,
-    /// which `kill_on_drop`s the leader and group-kills the rest of the tree —
-    /// no orphans, no zombies.
+    /// Hard wall-clock cap; on timeout, drop kills the leader and group-kills the tree.
     pub timeout: Duration,
-    /// Working directory. Caller is responsible for verifying this against
-    /// `SandboxPolicy::validate_path` and any tool-layer `ProtectedPaths`
-    /// rules before invoking.
+    /// Working directory; caller must validate against sandbox/protected-path rules first.
     pub working_dir: Option<&'a Path>,
-    /// Sandbox policy. When `enabled`, drives sandbox-exec on macOS and
-    /// the Landlock `pre_exec` on Linux. `Clone` is required because the
-    /// Linux pre_exec closure takes ownership.
+    /// When `enabled`, drives sandbox-exec (macOS) / Landlock pre_exec (Linux).
     pub sandbox: &'a SandboxPolicy,
-    /// If `Some(user)`, wrap in `runuser -u <user> -- bash -c …` so the child
-    /// drops privileges to that UID. Used in container deployments where
-    /// filesystem permissions are the secondary enforcement layer.
+    /// If set, wrap in `runuser -u <user>` so the child drops to that UID.
     pub run_as_user: Option<&'a str>,
-    /// Caller-injected env vars added *after* the safe-env scrub. The
-    /// scrub guarantees Saturn process secrets are gone; everything in
-    /// `extra_env` is intentionally added by the caller (GitHub tokens,
-    /// watcher metadata, etc.).
+    /// Env vars added *after* the safe-env scrub — intentional caller injects.
     pub extra_env: &'a [(&'a str, &'a str)],
-    /// Bytes piped to the child's stdin, then closed (EOF). `None` leaves
-    /// stdin inherited (the historical default). Used by the http_poll
-    /// watcher to feed an HTTP response body to a non-credentialed
-    /// `post_process` shell without ever putting the body on the argv.
+    /// Bytes piped to stdin then closed (EOF); `None` inherits stdin, avoiding argv leak.
     pub stdin: Option<&'a [u8]>,
 }
 
-/// Result of a successful spawn-and-wait. Raw bytes — caller decides
-/// encoding, truncation, and any post-processing (e.g., the macOS
-/// seatbelt-warning filter applied by `bash::exec`).
+/// Result of a spawn-and-wait; raw bytes — caller decides encoding/truncation.
 pub struct OneshotOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -98,13 +51,9 @@ pub enum OneshotError {
     Wait(std::io::Error),
 }
 
-/// RAII group-killer: SIGKILLs the command's entire process group on drop
-/// unless disarmed. We spawn each command as its own group leader
-/// (`process_group(0)`, so `pgid == leader pid`), so a timeout or an external
-/// task-abort — which drops the child future here — reaps not just the leader
-/// (`kill_on_drop`'s job) but every forked descendant in the group. Disarmed
-/// after a clean wait, so a normally-exited run never signals a group whose
-/// pid may since have been reused, and intentional backgrounding survives.
+/// RAII group-killer: SIGKILLs the process group on drop unless disarmed, reaping every
+/// descendant. Disarmed after a clean wait (avoids signaling a reused pid); intentional
+/// backgrounding survives.
 #[cfg(unix)]
 struct GroupKill {
     pgid: i32,
@@ -130,21 +79,17 @@ impl Drop for GroupKill {
         if !self.armed {
             return;
         }
-        // Negative pid targets the whole group. No-op (ESRCH) if already gone.
-        // SAFETY: `kill` is async-signal-safe; the only state is our own pgid.
+        // Negative pid targets the whole group; ESRCH no-op if already gone.
+        // SAFETY: `kill` is async-signal-safe; only state is our own pgid.
         unsafe {
             libc::kill(-self.pgid, libc::SIGKILL);
         }
     }
 }
 
-/// Spawn a shell command with the full sandbox stack and collect its
-/// output. See module docs for the policy this enforces.
+/// Spawn a shell command with the full sandbox stack and collect its output.
 pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, OneshotError> {
-    // Build the platform-specific Command. Three flavors:
-    //   - macOS + sandbox enabled: `sandbox-exec -p <profile> bash -c <cmd>`
-    //   - run_as_user set:         `runuser -u <user> -- bash -c <cmd>`
-    //   - bare:                    `bash -c <cmd>`
+    // Three flavors: sandbox-exec (macOS+sandbox), runuser, or bare bash -c.
     #[cfg(target_os = "macos")]
     let mut cmd = if opts.sandbox.enabled {
         let dir_str = opts.working_dir.and_then(|p| p.to_str());
@@ -204,15 +149,11 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
     }
     cmd.kill_on_drop(true);
 
-    // Own process group so a timeout/cancel can reap the WHOLE tree, not just
-    // the leader (`pgid == leader pid`). Without this a forked grandchild —
-    // `curl` in a `bash -c 'curl | jq'` poll pipeline — orphans to init when
-    // the leader is killed and keeps running (the watcher-process leak).
+    // Own process group so timeout reaps the WHOLE tree; else grandchildren orphan to init.
     #[cfg(unix)]
     cmd.process_group(0);
 
-    // Linux: apply Landlock in the forked child before exec. Closure must
-    // own its policy clone since pre_exec runs after the fork.
+    // Landlock applies in the forked child pre-exec; closure owns its clone.
     #[cfg(target_os = "linux")]
     {
         if opts.sandbox.enabled {
@@ -227,15 +168,12 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
 
     let mut child = cmd.spawn().map_err(OneshotError::Spawn)?;
 
-    // Arm the group-killer with the leader pid (== pgid). If the run is dropped
-    // mid-flight (timeout or external abort), this reaps the whole group.
+    // Arm the group-killer (pgid == leader pid) for mid-flight drops.
     #[cfg(unix)]
     let mut group_kill = child.id().map(GroupKill::new);
 
-    // Feed stdin (if any) from a detached task so we never deadlock against a
-    // child that fills its stdout pipe before draining stdin. The task owns its
-    // own buffer + handle; closing the handle signals EOF. A child that exits
-    // early (EPIPE) just makes the write fail silently — not a run failure.
+    // Feeds stdin from a detached task, avoiding deadlock if the child fills stdout first;
+    // EPIPE fails the write silently.
     if let Some(input) = opts.stdin {
         if let Some(mut sin) = child.stdin.take() {
             let buf = input.to_vec();
@@ -249,8 +187,7 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
 
     let result = tokio::time::timeout(opts.timeout, child.wait_with_output()).await;
 
-    // Clean wait => the leader exited and reaped its children; don't group-kill
-    // a pid that may have been reused (and let intentional backgrounding live).
+    // Clean wait: skip group-kill of a possibly-reused pid; backgrounding survives intact.
     #[cfg(unix)]
     if matches!(result, Ok(Ok(_))) {
         if let Some(g) = group_kill.as_mut() {
@@ -280,10 +217,7 @@ mod tests {
         }
     }
 
-    /// Critical regression: Saturn process secrets (the credential encryption
-    /// key, the session secret, LLM provider API keys) must never leak
-    /// into a spawned shell via inheritance. Set a canary `SATURN_*` var in
-    /// the parent env and confirm the child can't see it.
+    /// Saturn secrets must never leak via env inheritance; canary SATURN_* stays invisible.
     #[tokio::test]
     async fn safe_env_strips_ams_secrets() {
         let var = "SATURN_LEAK_CANARY_ONESHOT_TEST";
@@ -310,8 +244,7 @@ mod tests {
         );
     }
 
-    /// Counter-test: PATH must still cross the boundary, otherwise the
-    /// shell can't find `git`, `gh`, `npm`, etc.
+    /// Counter-test: PATH must still cross the boundary.
     #[tokio::test]
     async fn safe_env_preserves_path() {
         let mut cmd = Command::new("printenv");
@@ -363,9 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_oneshot_pipes_stdin_to_child() {
-        // The http_poll watcher feeds an HTTP response body to a
-        // non-credentialed post_process shell via stdin (never argv). Confirm
-        // the bytes round-trip and EOF is delivered (so `cat` terminates).
+        // stdin bytes must round-trip and EOF must arrive (so `cat` exits).
         let policy = disabled_policy();
         let body = b"{\"result\":[{\"update_id\":42}]}";
         let out = run_oneshot(OneshotOpts {
@@ -407,19 +338,15 @@ mod tests {
         );
     }
 
-    /// Regression for the watcher-process leak: a poll runs `bash -c
-    /// '<pipeline>'`, and bash FORKS its children (e.g. `curl`), so
-    /// `kill_on_drop` — which SIGKILLs only the bash leader — used to orphan
-    /// the grandchild to init on timeout, where it ran on forever. The
-    /// process-group group-kill must take the grandchild down too.
+    /// bash forks its children, and `kill_on_drop` SIGKILLs only the leader —
+    /// the group-kill must also reap the grandchild (orphan-leak regression).
     #[cfg(unix)]
     #[tokio::test]
     async fn run_oneshot_group_kill_reaps_grandchild_on_timeout() {
         let policy = disabled_policy();
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("gc.pid");
-        // Background a long-lived grandchild, record its pid, then block in
-        // `wait` so the foreground outlives the 300ms timeout.
+        // Background a grandchild, record its pid, block so timeout fires.
         let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
         let result = run_oneshot(OneshotOpts {
             command: &command,
@@ -439,8 +366,7 @@ mod tests {
             .parse()
             .expect("pid parses");
 
-        // `kill(pid, 0)` probes existence: nonzero => ESRCH => gone. Poll briefly
-        // since SIGKILL delivery + reparented reap by init is asynchronous.
+        // kill(pid,0) probes existence (nonzero=gone); polls since reap-by-init is async.
         let mut alive = true;
         for _ in 0..150 {
             if unsafe { libc::kill(pid, 0) } != 0 {
@@ -456,14 +382,7 @@ mod tests {
         );
     }
 
-    /// Regression: the Telegram catalog poll_command shipped with
-    /// `${RESP:0:300}` (bash substring expansion), but the watcher used to
-    /// exec under `sh -c` which on Debian-family containers resolves to dash
-    /// — no `${VAR:N:M}` support → `Bad substitution` → watcher hits 20
-    /// consecutive errors and auto-disables. Switching `run_oneshot` to
-    /// `bash -c` heals the entire bash-isms-fail-under-dash class.
-    /// This test exercises substring expansion directly so a future revert
-    /// to `sh -c` fails behaviorally, not just structurally.
+    /// Must run under `bash -c`, not `sh -c` (dash lacks `${VAR:N:M}`); regression guard.
     #[tokio::test]
     async fn run_oneshot_supports_bash_substring_expansion() {
         let policy = disabled_policy();
@@ -487,10 +406,7 @@ mod tests {
         assert_eq!(out.stdout, b"abcde");
     }
 
-    /// Companion regression: `[[ ... ]]` is a bash-only test expression. Use
-    /// it as a second canary on the bash-vs-sh contract — together with the
-    /// substring test, any future revert is caught by two independent
-    /// failure modes.
+    /// Second bash-only canary (`[[ ... ]]`) on the bash-vs-sh contract.
     #[tokio::test]
     async fn run_oneshot_supports_bash_double_bracket_test() {
         let policy = disabled_policy();

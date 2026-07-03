@@ -1,19 +1,9 @@
 //! Public inbound webhook receiver — `POST /webhooks/{token}`.
 //!
-//! Mounted **outside** `/api/v1` because external senders (Stripe, Zapier,
-//! GitHub, custom forms) can't carry session cookies. Auth is the URL token
-//! itself: `webhook_token` is 32 bytes of CSPRNG randomness in the path; the
-//! receiver looks it up in `integrations.webhook_token` (partial unique
-//! index). No header-based shared-secret because the URL is the secret.
-//!
-//! On match: enqueue a `MessageSender::System` inbox message on every
-//! attached non-terminated agent, all-or-nothing in one DB transaction. On
-//! mismatch (token unknown / kind not webhook / no agents attached / row
-//! gone): always 202 anyway, so the URL space isn't a probing oracle.
-//!
-//! Returns 5xx only on internal failure (DB, etc.) so external senders'
-//! built-in retry behaviour kicks in. At-least-once delivery semantics are
-//! documented for senders to dedup if they care.
+//! Mounted outside `/api/v1`; auth is the URL token itself (32-byte CSPRNG,
+//! `integrations.webhook_token`). Enqueues a System message per attached
+//! live agent, all-or-nothing in one tx. Always 202 (no probing oracle);
+//! 5xx only on internal failure — delivery is at-least-once.
 
 use super::AppState;
 use crate::db::{self, MessageSender, MessageType};
@@ -27,16 +17,13 @@ use axum::{Json, Router};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-/// Hard cap on inbound webhook body size. 64KB is comfortable for typical
-/// JSON event payloads from external services (Stripe events run ~10–20KB)
-/// without giving an attacker control of a 1MB chunk of an agent's prompt.
+/// Hard cap on inbound webhook body size: 64KB fits typical JSON payloads
+/// (Stripe events run ~10-20KB) without handing an attacker a huge prompt injection.
 const MAX_WEBHOOK_BODY_BYTES: usize = 64 * 1024;
 
-/// Headers stripped before forwarding to the agent's inbox.
-/// - `Authorization` / `Cookie`: the agent has no business seeing other
-///   systems' bearers; risk that an agent exfiltrates them via tools.
-/// - `X-Saturn-Webhook-*`: reserved for future Saturn-internal signaling; don't
-///   echo our own headers back into agent context.
+/// Headers stripped before forwarding to the agent's inbox: `Authorization`/
+/// `Cookie` (agent could exfiltrate other systems' bearers via tools);
+/// `X-Saturn-Webhook-*` (reserved for internal signaling, don't echo back).
 const STRIPPED_HEADER_NAMES: &[&str] = &["authorization", "cookie"];
 const STRIPPED_HEADER_PREFIXES: &[&str] = &["x-saturn-webhook-"];
 
@@ -50,9 +37,8 @@ fn header_is_stripped(name: &str) -> bool {
         .any(|p| lower.starts_with(p))
 }
 
-/// Format the inbound POST as the body of a System inbox message. Headers
-/// are sorted alphabetically for deterministic output (helps with prompt
-/// caching and snapshot tests).
+/// Format the inbound POST as a System inbox message body. Headers sort
+/// alphabetically for deterministic output (prompt caching, snapshot tests).
 fn render_payload(
     integration_id: &str,
     context_prefix: Option<&str>,
@@ -72,9 +58,7 @@ fn render_payload(
         .collect();
     header_lines.sort();
 
-    // Prefix construction lives in `events::build_trigger_prefix` — shared
-    // with the scheduler and watcher paths so the NORMS reply-rule has a
-    // single detection surface.
+    // Shared with other trigger kinds for uniform reply-rule detection.
     let mut out = events::build_trigger_prefix("webhook", integration_id);
     if let Some(prefix) = context_prefix {
         out.push_str(prefix);
@@ -93,11 +77,8 @@ fn render_payload(
     if body_bytes.is_empty() {
         out.push_str("(empty)");
     } else {
-        // Lossy decode — valid UTF-8 round-trips exactly; invalid sequences
-        // are replaced with the U+FFFD replacement character. The router's
-        // `DefaultBodyLimit` already enforces our 64KB cap, so reaching this
-        // function with a > MAX_WEBHOOK_BODY_BYTES body is impossible. Belt-
-        // and-suspenders truncation guard kept for safety.
+        // Lossy UTF-8 decode (invalid → U+FFFD). Router's DefaultBodyLimit
+        // already enforces 64KB; this truncation is unreachable in practice.
         let bounded = if body_bytes.len() > MAX_WEBHOOK_BODY_BYTES {
             &body_bytes[..MAX_WEBHOOK_BODY_BYTES]
         } else {
@@ -114,8 +95,7 @@ fn render_payload(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/webhooks/{token}", post(receive_webhook))
-        // Tighter body cap than /api/v1 — external attackers can fire this
-        // un-authenticated up to the cap.
+        // Tighter cap than /api/v1 — unauthenticated, so attackers can fire up to it.
         .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES))
 }
 
@@ -131,8 +111,7 @@ async fn receive_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Look up the integration by token. Always 202 on miss — don't leak
-    // which tokens exist.
+    // Look up by token; always 202 on miss so we don't leak which tokens exist.
     let integration = match db::get_webhook_integration_by_token(&state.pool, &token).await {
         Ok(Some(i)) => i,
         Ok(None) => {
@@ -148,8 +127,7 @@ async fn receive_webhook(
         }
     };
 
-    // Resolve attached agents. Skip terminated agents (live-message-to-dead is
-    // a no-op the inbox layer accepts but it's clearer to skip explicitly).
+    // Skip terminated agents explicitly (inbox layer would silently no-op it).
     let agents = match db::get_agents_for_integration(&state.pool, &integration.id).await {
         Ok(a) => a,
         Err(e) => {
@@ -162,7 +140,6 @@ async fn receive_webhook(
         .filter(|a| !matches!(a.status, db::AgentStatus::Terminated))
         .collect();
 
-    // Pull `context_prefix` out of the integration's config blob.
     let context_prefix = integration
         .config
         .get("context_prefix")
@@ -173,11 +150,9 @@ async fn receive_webhook(
     let payload = render_payload(&integration.id, context_prefix.as_deref(), &headers, &body);
     let now = chrono::Utc::now().timestamp();
 
-    // All-or-nothing enqueue across the live attached agents. If any insert
-    // fails, the whole batch is rolled back and we 5xx so the sender's retry
-    // path delivers cleanly. Without the tx, partial enqueue + 5xx would
-    // mean some agents see the event on first delivery and again on retry.
-    let mut delivered: Vec<(String, String, i64)> = Vec::with_capacity(live_agents.len()); // (msg_id, agent_id, created_at)
+    // All-or-nothing: batch failure rolls back + 5xxs (no double-delivery).
+    // (msg_id, agent_id, created_at)
+    let mut delivered: Vec<(String, String, i64)> = Vec::with_capacity(live_agents.len());
     if !live_agents.is_empty() {
         let mut tx = match state.pool.begin().await {
             Ok(t) => t,
@@ -211,8 +186,7 @@ async fn receive_webhook(
         }
     }
 
-    // Stamp last_received_at regardless of whether anyone was attached — the
-    // operator wants to know the URL fired even if no agent listens.
+    // Stamp last_received_at regardless — operator wants to know it fired.
     if let Err(e) = db::update_webhook_last_received(&state.pool, &integration.id, now).await {
         warn!(error = %e, integration_id = %integration.id, "webhook receiver: failed to update last_received_at");
         // Non-fatal: messages already enqueued; surface 202 anyway.

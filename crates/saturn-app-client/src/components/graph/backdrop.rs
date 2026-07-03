@@ -1,58 +1,38 @@
-//! Saturn chart-bg layers, from back to front:
-//!   1. Page gradient composite (3 stacked viewport rects) — linear base +
-//!      sky glow top-right + gold glow bottom-center.
-//!   2. Starfield — ~110 deterministic cream dots, viewport-anchored, with
-//!      a *very slow* pan parallax derived from camera state. Rendered
-//!      behind the ring band so they read as the most distant layer.
-//!   3. Ring band — 3 nested gold ellipses, centre off the upper-left
-//!      corner so the bottom-right arcs cut diagonally across the viewport.
-//!      Pan parallax slightly faster than the stars; no zoom response.
-//!
-//! All layers mount as direct children of the SVG (viewport-anchored);
-//! the camera transform `<g>` only contains the network itself.
-//!
-//! Parallax tracks `UiState.parallax_pan`, a separate tracker mirroring the
-//! camera's pan deltas but **not updated by zoom events**. Pan and
-//! programmatic camera moves (fit, jump, launcher) keep it in sync with
-//! `camera.{x,y}`; scroll-wheel zoom intentionally doesn't touch it, so the
-//! backdrop holds position during zoom. Snap-back via F resets parallax to
-//! the fit-position camera coords → same offset as panning there organically.
+//! Backdrop layers back to front: gradient, starfield (~110 deterministic
+//! dots), ring band (3 nested gold ellipses, upper-left). All mount as
+//! direct SVG children (viewport-anchored); only the camera `<g>` holds
+//! the network. Parallax uses `UiState.parallax_pan`, which mirrors
+//! camera pan/fit/jump but not zoom, so it holds still during zoom and
+//! matches F-key snap-back to organic panning.
 
 use dioxus::prelude::*;
 
 use crate::models::UiState;
 
 const STAR_COUNT: usize = 110;
-/// Star positions are pre-baked across this viewport-scale rectangle. Wider
-/// than a typical chart area (~1500×900) to absorb pan-induced drift and
-/// occasional wide viewports without showing empty edges.
+/// Field wider than the viewport so pan drift never exposes empty edges.
 const STAR_FIELD_MIN_X: f64 = -400.0;
 const STAR_FIELD_MAX_X: f64 = 1900.0;
 const STAR_FIELD_MIN_Y: f64 = -300.0;
 const STAR_FIELD_MAX_Y: f64 = 1200.0;
-const STAR_SEED: u64 = 0x5A7_07ED_1973_0411; // arbitrary; just freezes the layout
+const STAR_SEED: u64 = 0x5A7_07ED_1973_0411; // fixed seed, deterministic layout
 
-/// Parallax factors — fractions of world-space camera position the layer
-/// shifts by. Smaller = more distant (less perceived motion when panning).
-/// Stars are 5× slower than the rings, putting them visually further back.
+/// Fraction of world-space camera position each layer shifts by; smaller =
+/// more distant. Stars are 5x slower than the rings.
 const STAR_PARALLAX: f64 = 0.0075;
 const RING_PARALLAX: f64 = 0.0375;
 
-/// Distance past the upper-left viewport corner where the ring centre sits
-/// at the origin parallax offset. Negative both axes (i.e. centre at minus
-/// these values) → centre is just off the corner, so a substantial chunk
-/// of each ring's bottom-right quadrant is visible across the viewport.
+/// Ring centre offset past the upper-left viewport corner, so most of each
+/// ring's bottom-right quadrant is visible across the viewport.
 const RING_OFFSET_X: f64 = 80.0;
 const RING_OFFSET_Y: f64 = 60.0;
 
-/// SVG `<defs>` block for backdrop assets — the backdrop gradients.
-/// Mounts once near the top of the canvas SVG.
+/// `<defs>` for backdrop gradients; mounts once near the top of the canvas SVG.
 #[component]
 pub fn BackdropDefs() -> Element {
     rsx! {
         defs {
-            // Base vertical wash — slightly darker at the bottom edge so the
-            // canvas feels lit from above (matches the off-axis Saturn glow).
+            // Vertical wash, darker at bottom so the canvas feels lit from above.
             linearGradient {
                 id: "saturn-bg-base",
                 x1: "0", y1: "0", x2: "0", y2: "1",
@@ -77,8 +57,7 @@ pub fn BackdropDefs() -> Element {
     }
 }
 
-/// Viewport-anchored gradient stack. Rendered first → behind every other
-/// backdrop layer and behind the network.
+/// Viewport-anchored gradient stack; rendered first, behind everything else.
 #[component]
 pub fn ViewportBackdrop() -> Element {
     rsx! {
@@ -88,11 +67,8 @@ pub fn ViewportBackdrop() -> Element {
     }
 }
 
-/// Pre-baked starfield, viewport-anchored, with a slow deterministic pan
-/// parallax. Stars are positioned in viewport-scale coords and the whole
-/// group translates by `parallax_pan * STAR_PARALLAX` — same source as the
-/// rings but a smaller factor, so they drift slower and read as deeper
-/// background. No zoom response (parallax_pan is not touched by zoom).
+/// Pre-baked starfield, viewport-anchored; translates by
+/// `parallax_pan * STAR_PARALLAX` — drifts slower than rings, no zoom response.
 #[component]
 pub fn ViewportStarfield() -> Element {
     let ui = use_context::<Signal<UiState>>();
@@ -118,15 +94,8 @@ pub fn ViewportStarfield() -> Element {
     }
 }
 
-/// Viewport-anchored ring band — three nested gold ellipses with centres
-/// off the upper-left corner so the bottom-right arcs cut across the
-/// viewport. Pan parallax slightly faster than the stars (rings appear
-/// closer than the stars but still behind the network). No zoom response.
-///
-/// Parallax is `parallax_pan * RING_PARALLAX`; `parallax_pan` mirrors
-/// `camera.{x,y}` for pans + programmatic moves but skips zoom events, so
-/// the ring position only depends on where the camera is, not how the user
-/// got there. F-key snap-back is exact.
+/// Viewport-anchored ring band — 3 nested gold ellipses off the upper-left.
+/// Parallax (`* RING_PARALLAX`) is faster than stars, still behind the network.
 #[component]
 pub fn ViewportRingBand() -> Element {
     let ui = use_context::<Signal<UiState>>();
@@ -160,9 +129,8 @@ struct StarDot {
     opacity: f64,
 }
 
-/// Linear-congruential generator. Constants from Numerical Recipes — a tiny
-/// deterministic PRNG with adequate distribution for ~100 visual samples.
-/// We don't need cryptographic quality; we need reproducibility.
+/// Linear-congruential PRNG (Numerical Recipes constants) — deterministic
+/// reproducibility matters here, not randomness quality.
 fn generate_stars() -> Vec<StarDot> {
     let mut state: u64 = STAR_SEED;
     let mut next = || -> f64 {

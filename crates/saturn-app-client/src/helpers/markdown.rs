@@ -4,8 +4,6 @@
 use dioxus::prelude::*;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-// ── Intermediate tree types ────────────────────────────────────────
-
 pub enum MdNode {
     Paragraph(Vec<MdInline>),
     Heading(u8, Vec<MdInline>),
@@ -13,9 +11,7 @@ pub enum MdNode {
     BlockQuote(Vec<MdNode>),
     List(bool, Vec<Vec<MdNode>>),
     ThematicBreak,
-    /// GFM table. `alignments[i]` is the alignment for column `i`. `header`
-    /// is one row of cells; each cell is a vector of inlines. `rows` is the
-    /// body — rows × cells × inlines.
+    /// GFM table: per-column alignments, one header row, body rows × cells × inlines.
     Table {
         alignments: Vec<Alignment>,
         header: Vec<Vec<MdInline>>,
@@ -32,8 +28,6 @@ pub enum MdInline {
     SoftBreak,
     HardBreak,
 }
-
-// ── Parser: pulldown-cmark events → tree ───────────────────────────
 
 pub fn parse_markdown(input: &str) -> Vec<MdNode> {
     let parser = Parser::new_ext(input, Options::ENABLE_TABLES);
@@ -63,13 +57,11 @@ enum Frame {
         header: Vec<Vec<MdInline>>,
         rows: Vec<Vec<Vec<MdInline>>>,
     },
-    /// One header row. Holds cells while they accumulate; on close, moves
-    /// them into the parent `Frame::Table.header`.
+    /// One header row; on close, cells move into the parent `Frame::Table.header`.
     TableHead(Vec<Vec<MdInline>>),
     /// One body row.
     TableRow(Vec<Vec<MdInline>>),
-    /// One cell. Cell contents are inline-only — pulldown-cmark never emits
-    /// nested blocks inside a cell.
+    /// One cell; inline-only — pulldown-cmark never emits blocks inside a cell.
     TableCell(Vec<MdInline>),
 }
 
@@ -174,7 +166,6 @@ impl TreeBuilder {
                     if !inlines.is_empty() {
                         blocks.insert(0, MdNode::Paragraph(inlines));
                     }
-                    // Push item blocks into parent List
                     if let Some(Frame::List(_, ref mut items)) = self.stack.last_mut() {
                         items.push(blocks);
                     }
@@ -233,7 +224,7 @@ impl TreeBuilder {
                     }
                 }
             }
-            // Discard unhandled closing tags
+            // Unhandled tag: flush any buffered Blocks frame
             _ => {
                 if let Frame::Blocks(nodes) = frame {
                     for node in nodes {
@@ -299,8 +290,6 @@ fn extract_lang(kind: &CodeBlockKind) -> Option<String> {
         CodeBlockKind::Indented => None,
     }
 }
-
-// ── Renderer: tree → RSX ───────────────────────────────────────────
 
 /// Render a markdown string as Dioxus RSX elements.
 pub fn render_markdown(input: &str) -> Element {

@@ -1,7 +1,4 @@
-//! Context management for auto-compaction.
-//!
-//! Prevents agents from running out of context by summarizing history
-//! when it exceeds a configured threshold.
+//! Auto-compacts agent history once it exceeds a configured token threshold.
 
 use crate::config::ContextConfig;
 use crate::db;
@@ -13,18 +10,15 @@ use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-/// Below this pre-tail size, summarization is wasteful — skip compaction
-/// and let the next threshold trip handle it.
+/// Below this size, compaction is skipped; next threshold trip handles it.
 const MIN_PRETAIL_TOKENS: usize = 4_000;
 
-// cl100k_base is the encoding used by Claude 3.x and GPT-4 — token-count
-// alignment is approximate but consistent enough for compaction-threshold
-// decisions. Re-evaluate if we add Llama-tier model support.
+// cl100k_base encoding; counts are approximate but consistent for thresholds.
 static TOKENIZER: std::sync::LazyLock<tiktoken_rs::CoreBPE> = std::sync::LazyLock::new(|| {
     tiktoken_rs::cl100k_base().expect("Failed to load cl100k_base tokenizer")
 });
 
-/// Count tokens in a string using cl100k_base encoding (used by Claude/GPT-4).
+/// Count tokens in `text` using cl100k_base encoding.
 pub fn count_tokens(text: &str) -> usize {
     TOKENIZER.encode_with_special_tokens(text).len()
 }
@@ -60,11 +54,8 @@ pub fn count_history_tokens(messages: &[ChatMessage]) -> usize {
         .sum()
 }
 
-/// Approximate the tokens contributed by tool definitions in an LLM request.
-/// Each tool sends `name + description + JSON schema` to the provider; we
-/// JSON-serialize and tokenize. Used by the executor's mid-turn compaction
-/// guard so the threshold check accounts for tool-schema overhead, not just
-/// history — with ~25 tools attached this is easily 5–15K tokens.
+/// Tokens contributed by tool definitions (name+description+JSON schema).
+/// Used by the mid-turn compaction guard — ~25 tools can add 5-15K tokens.
 pub fn count_tools_def_tokens(tools: &[genai::chat::Tool]) -> usize {
     tools
         .iter()
@@ -75,11 +66,8 @@ pub fn count_tools_def_tokens(tools: &[genai::chat::Tool]) -> usize {
         .sum()
 }
 
-/// Check if compaction is needed based on current history size.
-/// Returns `Some(token_count)` if threshold exceeded, `None` otherwise.
-///
-/// Note: This loads history for counting. To avoid double-loading,
-/// use `get_history_with_token_count` if you also need the history.
+/// Returns `Some(token_count)` if history exceeds the threshold, else `None`.
+/// Use `get_history_with_token_count` instead to avoid a double load.
 pub async fn needs_compaction(
     pool: &SqlitePool,
     agent_id: &str,
@@ -94,8 +82,7 @@ pub async fn needs_compaction(
     }
 }
 
-/// Get history messages and their token count in a single load.
-/// Use this instead of calling needs_compaction + get_history_messages separately.
+/// Loads history and token count together; avoids two separate calls.
 pub async fn get_history_with_token_count(
     pool: &SqlitePool,
     agent_id: &str,
@@ -105,22 +92,15 @@ pub async fn get_history_with_token_count(
     Ok((history, token_count))
 }
 
-/// Pick the index where the verbatim tail starts. Returns `None` when
-/// compaction wouldn't be useful (history too short, tail covers everything,
-/// or the pre-tail is below `MIN_PRETAIL_TOKENS`).
-///
-/// The boundary is walked back so it never lands on a `ChatRole::Tool` row,
-/// which would leave a tool response in the tail without its preceding
-/// assistant `ToolCall`. Without this, the tail would either be rejected by
-/// the provider or get rewritten by `repair_orphaned_tool_calls` — neither
-/// is what the user expects.
+/// Index where the verbatim tail starts, or `None` if compaction wouldn't help
+/// (history too short, tail covers everything, or pre-tail < MIN_PRETAIL_TOKENS).
+/// Walked back past `ChatRole::Tool` rows — never splits a tool-call/response pair.
 pub fn pick_tail_split(history: &[ChatMessage], tail_tokens: usize) -> Option<usize> {
     if history.len() < 2 || tail_tokens == 0 {
         return None;
     }
 
-    // Tokenize each message exactly once; the boundary walk and the pre-tail
-    // budget check both read from this cache.
+    // Tokenize each message once; boundary walk and pre-tail budget both read this.
     let counts: Vec<usize> = history
         .iter()
         .map(|m| count_tokens(&message_to_text(m)))
@@ -158,24 +138,18 @@ pub fn pick_tail_split(history: &[ChatMessage], tail_tokens: usize) -> Option<us
     Some(idx)
 }
 
-/// What `compact_history` is going to do with the current history. Used so the
-/// fork-vs-tail-preserve-vs-skip decision is testable in isolation, separate
-/// from the LLM call that produces the summary.
+/// What `compact_history` will do with the current history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionStrategy {
     /// History too small to compact — caller should keep what's there.
     Skip,
-    /// Summarize the entire history into one row. Used for ephemeral forks
-    /// (whose inherited rows are read-only from this side) and as the
-    /// fallback when there's no useful tail to preserve (`tail_tokens=0`
-    /// disables tail-preservation, or pre-tail is below the floor).
+    /// Summarize entire history to one row (ephemeral forks, or no useful tail).
     WholeReplace,
     /// Summarize `history[..split]` and keep `history[split..]` verbatim.
     PrefixKeepTail { split: usize },
 }
 
-/// Decide what compaction will do, given current history and config. Pure
-/// function — no DB or LLM calls — so the decision logic is unit-testable.
+/// Decide what compaction will do. Pure function — no DB or LLM calls.
 pub fn pick_compaction_strategy(
     history: &[ChatMessage],
     tail_tokens: usize,
@@ -193,24 +167,18 @@ pub fn pick_compaction_strategy(
     }
 }
 
-/// Build the summary message stored at the head of the agent's history after
-/// compaction. The `pretail_tokens` count must reflect ONLY the portion being
-/// summarized (not the verbatim tail) — otherwise the banner lies to anyone
-/// inspecting the agent's history about how much was actually compressed.
+/// Summary message stored at the head of history after compaction.
+/// `pretail_tokens` must count ONLY the summarized portion, not the tail.
 pub fn format_summary_message(pretail_tokens: usize, summary_text: &str) -> ChatMessage {
-    // Stored as assistant role so the LLM's continuity story stays coherent
-    // ("this is prior assistant output"). The bracketed prefix disambiguates
-    // if a downstream agent tries to quote it back.
+    // Assistant role keeps the LLM's continuity story coherent.
     ChatMessage::assistant(format!(
         "[COMPACTED HISTORY - {} tokens compressed to summary]\n\n{}",
         pretail_tokens, summary_text
     ))
 }
 
-/// Build the user-side prompt sent to the summarizer LLM. When a verbatim
-/// tail will follow the summary, `tail_preview` carries the first ~200 chars
-/// of the tail so the summarizer can reason about overlap (without it, the
-/// "don't restate the last few turns" instruction is unverifiable).
+/// Summarizer prompt; `tail_preview` (~200 chars of the verbatim tail) lets
+/// the summarizer avoid restating content the agent will see verbatim.
 fn format_compaction_prompt(history_text: &str, tail_preview: Option<&str>) -> String {
     let tail_note = match tail_preview {
         Some(preview) => format!(
@@ -255,16 +223,8 @@ CONVERSATION HISTORY TO SUMMARIZE:
     )
 }
 
-/// Compact agent history by summarizing the prefix and keeping a verbatim
-/// tail of `tail_tokens` worth of the most recent messages.
-///
-/// For ephemeral forks the tail-preserving path is skipped — forks fall back
-/// to whole-history replacement because their inherited rows live under a
-/// different `agent_id` and can't be touched from here. (Forks are short-lived
-/// one-turn agents and rarely hit compaction in practice.)
-///
-/// Pass `preloaded = Some((history, token_count))` when the caller already
-/// loaded history to skip a redundant DB read. Pass `None` to load fresh.
+/// Compact history: summarize prefix, keep tail_tokens verbatim tail; forks
+/// always whole-replace (different agent_id); preloaded skips a DB read.
 pub async fn compact_history(
     pool: &SqlitePool,
     agent_id: &str,
@@ -274,21 +234,16 @@ pub async fn compact_history(
     tail_tokens: usize,
     preloaded: Option<(&[ChatMessage], usize)>,
 ) -> Result<Vec<ChatMessage>, CompactionError> {
-    // Normalize input: load fresh from DB if caller didn't pre-load.
-    // `loaded_storage` keeps the fresh-load case alive through the function
-    // body so `history` can borrow uniformly from either source.
+    // loaded_storage keeps the fresh-load alive so `history` borrows uniformly.
     let loaded_storage: Vec<ChatMessage>;
     let (history, token_count, history_texts): (&[ChatMessage], usize, Vec<String>) =
         match preloaded {
             Some((preloaded_history, preloaded_count)) => {
-                // Derive `message_to_text` once for debug logging + prompt
-                // assembly below — without this, a 300-msg history derives
-                // 600 strings.
+                // Derive texts once; reused for logging + prompt assembly.
                 let texts: Vec<String> = preloaded_history.iter().map(message_to_text).collect();
                 (preloaded_history, preloaded_count, texts)
             }
             None => {
-                // Load full history (timestamps are embedded in user messages)
                 loaded_storage = db::get_history_messages(pool, agent_id).await?;
                 let texts: Vec<String> = loaded_storage.iter().map(message_to_text).collect();
                 let count: usize = texts.iter().map(|t| count_tokens(t)).sum();
@@ -301,9 +256,7 @@ pub async fn compact_history(
         return Ok(Vec::new());
     }
 
-    // Forks inherit their parent's rows as read-only and only own a small
-    // trailing slice — they need the whole-replace path because the tail
-    // index can't be mapped across the inherited/own boundary.
+    // Forks need whole-replace: tail index can't map across inherited/own rows.
     let agent = db::get_agent(pool, agent_id)
         .await?
         .ok_or(CompactionError::AgentMissing)?;
@@ -345,8 +298,7 @@ pub async fn compact_history(
         );
     }
 
-    // Serialize the pre-tail into plain text so the LLM doesn't think it IS
-    // the assistant. Tool calls/responses are flattened by `message_to_text`.
+    // Plain-text serialization so the LLM doesn't think it IS the assistant.
     let mut history_text = String::new();
     for (msg, content) in pretail.iter().zip(pretail_texts.iter()) {
         let role = match msg.role {
@@ -358,8 +310,7 @@ pub async fn compact_history(
         history_text.push_str(&format!("[{}]\n{}\n\n", role, content));
     }
 
-    // Tail preview anchors the summarizer's "don't overlap with tail"
-    // instruction in something concrete. Only meaningful for PrefixKeepTail.
+    // Anchors the summarizer's "don't overlap with tail" instruction.
     let tail_preview: Option<String> = match strategy {
         CompactionStrategy::PrefixKeepTail { .. } => history_texts
             .get(split)
@@ -425,11 +376,8 @@ pub async fn compact_history(
             vec![summary_message.clone()]
         }
         CompactionStrategy::PrefixKeepTail { split } => {
-            // Translate the in-memory split index to a DB rowid. The two views
-            // must align row-for-row for persistent agents — a mismatch means
-            // history changed under us (concurrent write, or fork misclassified).
-            // Bail rather than silently destroy the tail with a whole-replace
-            // fallback.
+            // Split index must map row-for-row onto DB rowids; mismatch means history
+            // changed under us — bail rather than destroy the tail.
             let own_rowids = db::get_own_history_rowids(pool, agent_id).await?;
             if own_rowids.len() != history.len() {
                 warn!(

@@ -31,8 +31,7 @@ pub(super) struct CreateSkillRequest {
     disable_model_invocation: Option<bool>,
     #[serde(default)]
     user_invocable: Option<bool>,
-    /// Optional supporting files (path + base64 content). Per-file size +
-    /// extension validated against `config.skills`.
+    /// Optional supporting files; size + extension validated per `config.skills`.
     #[serde(default)]
     files: Vec<CreateSkillFile>,
 }
@@ -40,8 +39,7 @@ pub(super) struct CreateSkillRequest {
 #[derive(Deserialize)]
 pub(super) struct CreateSkillFile {
     path: String,
-    /// Base64-encoded content. Avoids JSON-escaping issues for binary or
-    /// markdown-with-frontmatter supporting files.
+    /// Base64-encoded content (avoids JSON-escaping issues for binary files).
     content_base64: String,
 }
 
@@ -52,8 +50,7 @@ pub(super) async fn create_skill(
     if let Some(r) = enforce_enabled(&state) {
         return r;
     }
-    // Validate name and frontmatter shape up front so we never touch disk
-    // with bad input.
+    // Validate name + frontmatter before touching disk.
     if let Err(e) = skills::validate::validate_skill_name(&req.name) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_name", &e.to_string());
     }
@@ -153,7 +150,6 @@ pub(super) async fn create_skill(
         }
     }
 
-    // Size cap.
     if let Err(resp) = enforce_size_cap(&state, &req.name).await {
         let _ = skills::storage::soft_delete_skill(&root, &req.name);
         return resp;
@@ -337,17 +333,14 @@ pub(super) async fn delete_skill(
         return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found");
     }
     let root = skills_root(&state);
-    // Soft-delete moves to _archived/ — directory must move BEFORE the
-    // DB row drops so the "if it's in the DB, it exists on disk" invariant
-    // holds throughout.
+    // Dir must move to _archived/ BEFORE the DB row drops so "in DB implies
+    // exists on disk" holds throughout.
     let archived = match skills::storage::soft_delete_skill(&root, &name) {
         Ok(p) => p,
         Err(e) => return storage_error(e),
     };
     if let Err(e) = db::delete_skill(&state.pool, &name).await {
-        // DB drop failed; best-effort restore from _archived/ would leave us
-        // in an awkward partial state. Log and surface — operator can
-        // manually move the dir back if needed.
+        // No auto-restore from _archived/ — surface; operator can move it back.
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "delete_index_failed",

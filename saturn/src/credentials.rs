@@ -1,12 +1,11 @@
 //! Credential storage primitives.
 //!
-//! Encryption: ChaCha20-Poly1305 (RustCrypto) with a random 12-byte nonce per
-//! encrypt. The nonce is prepended to the ciphertext+tag and stored as a
-//! single BLOB. Encryption key is derived from a configured secret string via
-//! SHA-256 (mirrors the SHA-512 derivation used for the session cookie).
+//! ChaCha20-Poly1305; random 12-byte nonce prepended to ciphertext+tag as one
+//! BLOB. Key = SHA-256 of the configured secret (mirrors the session cookie's
+//! SHA-512 derivation).
 //!
-//! The plaintext value is never serialized, never returned in API responses,
-//! and lives only on the stack of `decrypt` callers.
+//! Plaintext is never serialized or returned in API responses — it lives only
+//! on the stack of `decrypt` callers.
 
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
@@ -14,18 +13,13 @@ use chacha20poly1305::{
 };
 use sha2::{Digest, Sha256};
 
-/// Symmetric key for credential encryption. Derived from the configured
-/// `SATURN_CREDENTIALS__KEY` secret; never the raw secret bytes.
+/// Symmetric key derived from `SATURN_CREDENTIALS__KEY`; never the raw secret bytes.
 #[derive(Clone)]
 pub struct CredentialKey(Key);
 
 impl CredentialKey {
-    /// Derive from a secret string. Caller is responsible for length validation
-    /// (≥32 chars enforced at startup in `main.rs`); this constructor accepts
-    /// any input and SHA-256-hashes it to 32 bytes.
-    // SHA-256, not a KDF: the input is already a high-entropy operator-supplied
-    // secret (≥32 bytes enforced at startup), not a user password. Stretching
-    // wouldn't add security; we just need a 32-byte key for ChaCha20-Poly1305.
+    /// Derives a 32-byte key via SHA-256 (not a KDF — the secret is already
+    /// high-entropy, ≥32 bytes enforced at startup in `main.rs`, not a password).
     pub fn from_secret(secret: &str) -> Self {
         let digest = Sha256::digest(secret.as_bytes());
         Self(*Key::from_slice(&digest))
@@ -38,22 +32,19 @@ impl std::fmt::Debug for CredentialKey {
     }
 }
 
-/// Errors from credential decryption. Encryption is infallible given a valid
-/// key (random nonce + AEAD; failures here would indicate a bug in the
-/// underlying crypto crate, not user input).
+/// Errors from credential decryption; encryption is infallible given a valid
+/// key (a failure here would mean a bug in the crypto crate, not bad input).
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
-    /// Stored blob is shorter than the nonce prefix (12 bytes). Indicates DB
-    /// corruption or wrong-format input.
+    /// Blob shorter than the 12-byte nonce prefix — DB corruption or wrong format.
     #[error("encrypted blob too short: expected at least 12 bytes, got {0}")]
     BlobTooShort(usize),
-    /// Authentication tag verification failed. Indicates either a tampered
-    /// blob or decryption with the wrong key.
+    /// AEAD tag check failed — tampered blob or wrong key.
     #[error("authentication failed: ciphertext tampered or wrong key")]
     AuthFailed,
 }
 
-/// Encrypt a plaintext credential value. Returns `[nonce(12 bytes)][ciphertext + 16-byte tag]`.
+/// Encrypts plaintext; returns `[nonce(12B)][ciphertext + 16B tag]`.
 pub fn encrypt(key: &CredentialKey, plaintext: &str) -> Vec<u8> {
     let cipher = ChaCha20Poly1305::new(&key.0);
     let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
@@ -80,33 +71,26 @@ pub fn decrypt(key: &CredentialKey, blob: &[u8]) -> Result<String, CryptoError> 
     String::from_utf8(plaintext).map_err(|_| CryptoError::AuthFailed)
 }
 
-/// HTTP authentication scheme for an integration. Used by `apply_auth` to
-/// shape outgoing requests with a credential value.
+/// HTTP auth scheme for an integration; shapes outgoing requests via `apply_auth`.
 ///
-/// `OAuth` deliberately excluded — it's a separate flow (callback URL, signed
-/// state cookie, token refresh); see the GitHub OAuth backend in
-/// `src/api/auth_github.rs` for the template if/when added.
+/// `OAuth` is deliberately excluded — it needs a separate flow (callback URL,
+/// signed state cookie, refresh); see `src/api/auth_github.rs` for the shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
     None,
     Bearer,
-    /// `Authorization: Bot <token>`. Used by Discord and a few other
-    /// bot-style APIs. Same shape as Bearer; only the literal prefix
-    /// differs.
+    /// `Authorization: Bot <token>` (Discord-style); same shape as Bearer, diff prefix.
     Bot,
     ApiKey,
     Basic,
 }
 
-/// Apply a decrypted credential value to a `reqwest::RequestBuilder`. The
-/// plaintext lives only on this function's stack — never returned or logged.
+/// Applies a decrypted credential to a `reqwest::RequestBuilder`; the plaintext
+/// lives only on this stack — never returned or logged.
 ///
-/// - `None`: returns the builder unchanged.
-/// - `Bearer`: `Authorization: Bearer <value>`.
-/// - `Bot`: `Authorization: Bot <value>`. (Discord and similar bot APIs.)
-/// - `ApiKey`: `Authorization: <value>`.
-/// - `Basic`: requires `value` formatted as `"user:password"`. Uses
-///   `reqwest::RequestBuilder::basic_auth`.
+/// `None`/no value: unchanged. `Bearer`: `Authorization: Bearer <v>`. `Bot`:
+/// `Authorization: Bot <v>` (Discord-style). `ApiKey`: `Authorization: <v>`.
+/// `Basic`: expects `"user:password"`, else user with no password.
 pub fn apply_auth(
     builder: reqwest::RequestBuilder,
     kind: AuthKind,
@@ -128,8 +112,7 @@ pub fn apply_auth(
 mod auth_kind_tests {
     use super::*;
 
-    /// `Authorization: Bot <token>` (Discord-style). Behavioral: build a real
-    /// `reqwest::Request`, inspect the literal header value the wire sees.
+    /// Locks `Authorization: Bot <token>` (Discord-style) on the real built request.
     #[test]
     fn apply_auth_bot_writes_authorization_bot_header() {
         let client = reqwest::Client::new();
@@ -149,8 +132,7 @@ mod auth_kind_tests {
         assert_eq!(header, "Bot MTIzNDU2Nzg5MA.GabCdE.fakeDiscordToken");
     }
 
-    /// Regression on the existing Bearer arm — `Bot` must NOT bleed into the
-    /// Bearer prefix and vice versa.
+    /// Regression: `Bot` must not bleed into the Bearer prefix or vice versa.
     #[test]
     fn apply_auth_bearer_still_writes_bearer_prefix() {
         let client = reqwest::Client::new();
@@ -166,8 +148,7 @@ mod auth_kind_tests {
         assert_eq!(header, "Bearer sk-token");
     }
 
-    /// `Bot` with `None` value is a no-op (matches the per-kind contract that
-    /// no value means no header set — same as Bearer).
+    /// `Bot` + `None` is a no-op, matching every kind's no-value contract.
     #[test]
     fn apply_auth_bot_with_no_value_is_noop() {
         let client = reqwest::Client::new();

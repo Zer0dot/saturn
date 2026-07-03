@@ -1,7 +1,5 @@
-//! Debug section at the bottom of the Integrations tab: the open agent's live
-//! ephemeral forks (ask responders, skill scouts, user-ask forks), each with a
-//! confirm-first terminate. Hidden entirely when the agent has none, so it
-//! never crowds the tab.
+//! Integrations-tab debug section listing the open agent's live ephemeral
+//! forks with confirm-first terminate; hidden when the agent has none.
 
 use std::collections::HashMap;
 
@@ -11,9 +9,8 @@ use crate::helpers::errors::report_api_error;
 use crate::models::{AgentNode, AgentStatus, GraphState, ToastState};
 use crate::net::api;
 
-/// The open agent's ephemeral forks: nodes whose `ephemeral_parent_id` is
-/// `parent_id`, excluding terminated ones (the SSE removal path drops those from
-/// the graph anyway), sorted by title for a stable list.
+/// Nodes whose `ephemeral_parent_id` is `parent_id`, excluding terminated
+/// ones, sorted by title for a stable list.
 fn forks_of(nodes: &HashMap<String, AgentNode>, parent_id: &str) -> Vec<AgentNode> {
     let mut forks: Vec<AgentNode> = nodes
         .values()
@@ -106,11 +103,8 @@ fn ForkRow(id: String, title: String, status: AgentStatus) -> Element {
                             terminating.set(true);
                             let id = term_id.clone();
                             wasm_bindgen_futures::spawn_local(async move {
-                                // On success the row disappears when the SSE
-                                // `agent.terminated` removes the fork from the
-                                // graph (which also fires the dust burst from the
-                                // node's position) — so we never optimistically
-                                // remove it here. On error, re-enable the row.
+                                // No optimistic removal — SSE `agent.terminated` drops the
+                                // row (dust burst); on error, re-enable the row.
                                 if let Err(e) = api::terminate_agent(&id).await {
                                     report_api_error(&mut toasts, "Terminate fork", e);
                                     let _ = terminating.try_write().map(|mut t| *t = false);

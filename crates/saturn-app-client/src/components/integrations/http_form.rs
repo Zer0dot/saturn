@@ -1,15 +1,9 @@
-//! HTTP integration Add/Edit modal. Phase 2/3 unified.
+//! HTTP integration Add/Edit modal.
 //!
-//! Saturn contract:
-//! - POST `/agents/{id}/integrations` (kind=http) accepts `credential_token`
-//!   only on create. Add mode shows the masked input.
-//! - PUT `/agents/{id}/integrations/{id}` accepts `{ name?, config_patch? }`.
-//!   No credential update path until Stream 4a's agent flow lands. Edit mode
-//!   hides the credential input entirely.
-//! - `auth_kind` ∈ none | bearer | api_key | basic. OAuth excluded.
-//!
-//! Body schema is edited as raw JSON in a textarea — dev-tool aesthetic and
-//! Saturn accepts any `serde_json::Value`. We parse-validate before submit.
+//! Wire contract: `credential_token` only on create (POST); PUT takes
+//! `{ name?, config_patch? }` with no credential update path, so Edit mode
+//! hides the credential input. `auth_kind` ∈ none | bearer | api_key | basic
+//! (no OAuth). Body schema is raw JSON, parsed and validated before submit.
 
 use std::collections::HashMap;
 
@@ -22,8 +16,7 @@ use crate::models::{
 };
 use crate::net::api;
 
-/// `Some(integration)` → Edit mode (prefilled, hides credential input).
-/// `None` → Add mode.
+/// Some(existing) → Edit mode (prefilled, no credential input); None → Add.
 #[component]
 pub fn HttpFormModal(
     agent_id: String,
@@ -36,8 +29,6 @@ pub fn HttpFormModal(
     let is_edit = existing.is_some();
     let existing_id = existing.as_ref().map(|i| i.id.clone());
 
-    // Seed form fields. In Edit mode, prefer the full detail (which we passed
-    // in via `existing`); in Add mode, sane defaults.
     let initial = existing.as_ref().and_then(|i| match &i.config {
         IntegrationConfig::Http(cfg) => Some((i.name.clone(), cfg.clone())),
         _ => None,
@@ -62,8 +53,7 @@ pub fn HttpFormModal(
     let mut name = use_signal(|| init_name.clone());
     let mut url_field = use_signal(|| init_cfg.url.clone());
     let mut method = use_signal(|| init_cfg.method.clone());
-    // Headers as a Vec<(k, v)> so the +/- buttons can manipulate it
-    // positionally without HashMap key collisions.
+    // Vec<(k,v)>, not HashMap, so +/- buttons can edit rows positionally.
     let headers = use_signal(|| {
         init_cfg
             .headers
@@ -87,7 +77,6 @@ pub fn HttpFormModal(
         if saving() {
             return;
         }
-        // Parse body_schema
         let body_text = body_schema_text.read().clone();
         let parsed_body: serde_json::Value = match serde_json::from_str(&body_text) {
             Ok(v) => v,
@@ -98,7 +87,6 @@ pub fn HttpFormModal(
         };
         body_schema_err.set(None);
 
-        // Validation
         let n = name.read().trim().to_string();
         if n.is_empty() {
             form_err.set(Some("Name is required.".to_string()));
@@ -109,8 +97,7 @@ pub fn HttpFormModal(
             form_err.set(Some("URL is required.".to_string()));
             return;
         }
-        // Tool name shown to the agent matches the integration name. Keeps
-        // the form simple; Saturn still requires a tool_name field on the wire.
+        // tool_name mirrors integration name; wire still requires the field.
         let tn = n.clone();
         form_err.set(None);
 
@@ -206,7 +193,6 @@ pub fn HttpFormModal(
                 span { class: "brk bl" }
                 span { class: "brk br" }
 
-                // Header
                 div {
                     class: "flex items-center justify-between p-3 border-b border-gray-700",
                     h3 {
@@ -220,7 +206,6 @@ pub fn HttpFormModal(
                     }
                 }
 
-                // Body
                 div {
                     class: "flex-1 overflow-y-auto p-4 flex flex-col gap-3 text-xs",
 
@@ -339,7 +324,6 @@ pub fn HttpFormModal(
                     }
                 }
 
-                // Footer
                 div {
                     class: "flex items-center justify-end gap-2 p-3 border-t border-gray-700",
                     button {

@@ -1,14 +1,6 @@
-//! The dispatcher is the heart of the system.
-//!
-//! It runs in a loop:
-//! 0. Fire any due schedule triggers (scheduler tick)
-//! 1. Auto-terminate idle agents (no inbox, no callbacks, timeout exceeded)
-//! 2. Auto-dissolve idle workstreams
-//! 3. Ping idle agents with unfulfilled callbacks (sends reminder message)
-//! 4. Find agents ready to execute (idle + has message)
-//! 5. Take a batch respecting max_concurrent limit
-//! 6. Mark each as 'executing' and dispatch (fire-and-forget)
-//! 7. Sleep, repeat
+//! Dispatcher loop, per tick: fire due schedules, spawn watcher polls,
+//! auto-terminate idle agents, dissolve idle workstreams, ping unfulfilled
+//! callbacks, then dispatch ready agents up to max_concurrent (fire-and-forget).
 
 pub mod ping;
 
@@ -28,15 +20,8 @@ use tokio::sync::broadcast;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
-/// Routing logic: which `ExecutorError` variants should halt the agent into
-/// `Errored` (vs. fall back to "agent finished, mark idle")? Pure function so
-/// `tests/provider_keys.rs` can lock the BYOK case without driving a full
-/// dispatcher loop.
-///
-/// Returns `Some(message)` (the operator/user-visible error string) when the
-/// variant should halt; `None` otherwise. Today's halt-worthy variants:
-/// - `Llm(_)` — genai error (rate limit, 5xx, auth failure).
-/// - `MissingProviderKey { adapter }` — pre-LLM BYOK gate fired.
+/// Returns `Some(user-visible message)` when the error should halt the agent
+/// into `Errored` (Llm and MissingProviderKey variants); `None` = mark idle.
 pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<String> {
     match err {
         crate::executor::ExecutorError::Llm(llm_err) => Some(llm_err.to_string()),
@@ -48,14 +33,8 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
     }
 }
 
-/// Resolve a stored per-agent model alias to a genai-routable string for the
-/// next dispatch turn. `None` and `Some("")` fall back to the tier-resolved
-/// default; everything else passes through `Config::resolve_model`, which
-/// covers built-in aliases (haiku/sonnet/opus/kimi), operator `[models.*]`
-/// entries, and namespaced `adapter::model` strings (pass-through).
-///
-/// Pure function so unit tests can lock the contract without a full
-/// dispatcher loop. Mirrors the same shape as `halt_message_for_error`.
+/// Resolve a stored per-agent model alias to a genai-routable string;
+/// `None`/`""` fall back to the tier default, else `Config::resolve_model`.
 pub fn resolve_agent_model(stored: Option<&str>, config: &Config, tier_default: &str) -> String {
     match stored {
         Some(alias) if !alias.is_empty() => config.resolve_model(alias),
@@ -63,10 +42,8 @@ pub fn resolve_agent_model(stored: Option<&str>, config: &Config, tier_default: 
     }
 }
 
-/// Resolve the reasoning effort for a turn. `None`/`Some("")` (no per-agent
-/// override) fall back to the global default; an explicit value (incl. `"off"`)
-/// wins. The string is parsed to a genai effort in the executor; `"off"` leaves
-/// thinking unset. Pure function so the precedence contract is unit-testable.
+/// Per-agent reasoning-effort override wins (incl. explicit `"off"`);
+/// `None`/`""` fall back to the global default.
 pub fn resolve_agent_reasoning_effort(stored: Option<&str>, global_default: &str) -> String {
     match stored {
         Some(e) if !e.is_empty() => e.to_string(),
@@ -74,14 +51,8 @@ pub fn resolve_agent_reasoning_effort(stored: Option<&str>, global_default: &str
     }
 }
 
-/// Canonicalize the configured uploads dir into an absolute path so the
-/// system prompt's FILES block names a location the agent can `cd` to or
-/// pass to `write_file` without guessing Saturn's working directory. Falls
-/// back to the configured value (logging a WARN) if canonicalization fails
-/// — the agent can still write there, the prompt is just less precise.
-///
-/// Saturn's startup `create_dir_all` (`main.rs`) means this should succeed
-/// in practice whenever uploads are enabled.
+/// Absolute uploads dir for the system prompt's FILES block; falls back to
+/// the configured value (with a WARN) if canonicalization fails.
 pub fn canonicalize_uploads_dir(configured: &str) -> String {
     match std::fs::canonicalize(configured) {
         Ok(p) => p.display().to_string(),
@@ -96,12 +67,8 @@ pub fn canonicalize_uploads_dir(configured: &str) -> String {
     }
 }
 
-/// Halt an agent into the Errored state after a genai error and emit the
-/// AgentStatusChanged + AgentErrored SSE events. Returns true if the row
-/// transitioned (so the caller can update the idle_set flag); false if the
-/// status filter lost (agent was terminated mid-turn) or the UPDATE errored.
-/// Extracted from the dispatcher's tokio::spawn body so it can be exercised
-/// directly by `tests/genai_error_catch.rs`.
+/// Halt an agent into Errored and emit the status-changed + errored SSE
+/// events. Returns false only when the DB update itself failed.
 pub async fn halt_agent_on_llm_error(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -136,10 +103,7 @@ pub async fn halt_agent_on_llm_error(
     }
 }
 
-/// All process-wide handles the dispatcher needs. Grouped into a struct
-/// because the dispatcher's argument list grew with every integration stream
-/// (credentials, MCP supervisor, …) — passing 10 positional args invites
-/// silent reordering bugs at the single call site in `main.rs`.
+/// All process-wide handles the dispatcher needs.
 pub struct DispatcherDeps {
     pub pool: SqlitePool,
     pub config: Arc<Config>,
@@ -148,35 +112,24 @@ pub struct DispatcherDeps {
     pub protected_paths: Arc<ProtectedPaths>,
     pub client: Client,
     pub interrupt_map: InterruptMap,
-    /// DB-overlaid tier mapping. `Arc<RwLock<…>>` so settings-API writes
-    /// propagate without restart; snapshot once per dispatch.
+    /// DB-overlaid tiers; settings writes propagate live, snapshot per dispatch.
     pub resolved_tiers: Arc<std::sync::RwLock<ResolvedTiers>>,
     pub credential_key: Arc<crate::credentials::CredentialKey>,
     pub mcp: crate::mcp::McpSupervisor,
-    /// Watcher runtime — owns the in-memory `in_flight` set and spawns
-    /// per-watcher poll tasks. Cheap to clone (Arc-wrapped internals).
+    /// Watcher runtime — owns the in-flight set, spawns per-watcher poll tasks.
     pub watcher: crate::watcher::WatcherRuntime,
-    /// Shared pause flag (with `AppState`). When `paused == true`, the
-    /// top-of-loop gate skips every per-tick step.
+    /// Shared pause flag; when set the loop skips every per-tick step.
     pub dispatcher_control: Arc<std::sync::Mutex<crate::api::DispatcherControl>>,
-    /// Shared BYOK provider keys (with `AppState`). Threaded into per-turn
-    /// `ExecutorContext` so the pre-LLM gate + resolver have access without
-    /// re-wiring around AppState.
+    /// Shared BYOK provider keys, threaded into each turn's `ExecutorContext`.
     pub provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
-    /// `[models.X]` override map (genai-name → endpoint/env). Shared with
-    /// the resolver so the executor's pre-LLM gate sees the same custom-
-    /// model configuration — prevents false-halting agents whose model
-    /// resolves to a BYOK-mapped adapter but is actually routed via a
-    /// custom `api_key_env` (e.g. Moonshot-via-OpenAI + MOONSHOT_API_KEY).
+    /// `[models.X]` override map, shared with the resolver so the pre-LLM
+    /// BYOK gate sees custom `api_key_env` models and doesn't false-halt them.
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
 }
 
-/// Dispatch slots available this tick. Parked synchronous-`use_skill` callers
-/// are excluded from the executing count: they're sleeping on a fork, not
-/// making LLM calls, so counting them would let enough concurrent sync skills
-/// consume every slot and starve the very forks that resolve them — a
-/// deadlock. Forks themselves still count, preserving backpressure on real
-/// compute.
+/// Dispatch slots this tick. Parked sync-`use_skill` callers are excluded
+/// from the executing count — counting them would starve the forks that
+/// resolve them (deadlock). Forks still count, preserving backpressure.
 fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked: usize) -> usize {
     max_concurrent.saturating_sub(executing.saturating_sub(parked))
 }
@@ -199,21 +152,15 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         provider_keys,
         models_overrides,
     } = deps;
-    // Skill-scout fire tracker — process-lifetime, in-memory (resets on
-    // restart by design). Cloned into each ExecutorContext so the post-turn
-    // hook can tick it and dispatch scouts.
+    // Skill-scout fire tracker — process-lifetime, in-memory (resets on restart).
     let scout_tracker = crate::skills::scout::new_tracker();
-    // Frozen Level-1 SKILLS section, per agent — keeps the cached prompt prefix
-    // stable across mid-conversation skill authoring. Same lifetime/sharing as
-    // the scout tracker.
+    // Frozen per-agent SKILLS section — keeps the cached prompt prefix stable
+    // across mid-conversation skill authoring.
     let skills_prompt_cache = crate::skills::prompt_cache::new_cache();
-    // Spawn-callback ids parked by blocking (synchronous) `use_skill` callers.
-    // Subtracted from the executing count in the slot gate below so a parked
-    // caller — sleeping on its fork, not making LLM calls — doesn't occupy a
-    // concurrency slot its own fork needs to be dispatched into.
+    // Callback ids parked by blocking `use_skill` callers; subtracted from the
+    // executing count in the slot gate (see available_dispatch_slots).
     let sync_parked = crate::skills::sync_wait::new_parked();
-    // Canvas GitHub-App installation-token cache — process-lifetime, shared
-    // across every agent turn so concurrent agents reuse one minted token.
+    // Process-lifetime GitHub-App token cache shared across agent turns.
     let github_token_cache = crate::github_app::GithubTokenCache::new();
     let poll_interval = Duration::from_millis(config.dispatcher.poll_interval_ms);
     info!(
@@ -227,31 +174,21 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
     );
 
     loop {
-        // Operator pause gate: when set, skip every per-tick step — scheduler,
-        // watcher, auto-terminate, pings, list_ready_agents/dispatch. Currently
-        // executing agent tasks continue to their natural end; pause only
-        // blocks new spawns + the canvas-level fabric. Flag flips via
-        // `POST /dispatcher/pause` + `/resume`; in-memory only (no restart
-        // persistence).
+        // Pause gate: skip every per-tick step; executing turns finish
+        // naturally. In-memory only (no restart persistence).
         if dispatcher_control.lock().unwrap().paused {
             sleep(poll_interval).await;
             continue;
         }
 
-        // Step 0: Fire any due schedule triggers. Cheap query when no
-        // schedules are due (partial index on integrations.next_fire_at);
-        // when due, enqueues messages into target inboxes which the regular
-        // ready-agent scan below picks up.
+        // Step 0: fire due schedules; ready-agent scan picks up the messages.
         if let Err(e) =
             crate::scheduler::tick(&pool, &events, &interrupt_map, &config.workspace).await
         {
             warn!("Scheduler tick failed: {}", e);
         }
 
-        // Step 0.5: Spawn any due watcher polls. Like the scheduler tick
-        // this returns fast — the actual `oneshot::run_oneshot` runs in
-        // per-watcher tokio tasks so we don't block the dispatcher loop
-        // on long-poll HTTP calls (Telegram's 25s `getUpdates`, etc.).
+        // Step 0.5: spawn watcher polls per-task; long HTTP calls won't block us.
         if let Err(e) = watcher
             .tick(&pool, &events, &config, &sandbox, &credential_key)
             .await
@@ -323,7 +260,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             _ => {}
         }
 
-        // Step 3: Ping idle agents with unfulfilled callbacks (two-phase timing)
+        // Step 3: ping idle agents with unfulfilled callbacks
         let ping_interval = config.tools.callback_ping_interval_secs;
         match db::list_agents_needing_callback_ping(&pool, ping_interval).await {
             Ok(agents) if !agents.is_empty() => {
@@ -332,10 +269,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                         "Pinging agent with pending callbacks: {} ({})",
                         agent.title, agent.id
                     );
-                    // Inbound obligations (what this agent owes) + outbound pending
-                    // (what this agent is waiting on). The ping text differs based
-                    // on whether outbound work is in flight: if it is, we teach the
-                    // status-update pattern so the agent doesn't redo delegated work.
+                    // Outbound context stops ping wording from urging a redo.
                     let inbound = db::get_pending_callback_details(&pool, &agent.id, ping_interval)
                         .await
                         .unwrap_or_default();
@@ -381,7 +315,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                             warn!("Failed to ping agent {}: {}", agent.id, e);
                         }
                     }
-                    // Mark the pinged callbacks so they won't fire again until the interval elapses
+                    // Mark pinged so they don't refire until the interval elapses
                     if !callback_ids.is_empty() {
                         if let Err(e) = db::mark_callbacks_pinged(&pool, &callback_ids).await {
                             warn!("Failed to mark callbacks as pinged: {}", e);
@@ -408,8 +342,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             continue;
         }
 
-        // Step 5: Check how many are currently executing and take a batch
-        // respecting max_concurrent
+        // Step 5: take a batch respecting max_concurrent
         let currently_executing = match db::count_executing_agents(&pool).await {
             Ok(count) => count as usize,
             Err(e) => {
@@ -418,8 +351,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             }
         };
 
-        // Exclude parked sync-skill callers from the effective concurrency:
-        // they're awaiting a fork, not computing (see available_dispatch_slots).
+        // Exclude parked sync-skill callers (see available_dispatch_slots).
         let parked = sync_parked.lock().unwrap().len();
         let available_slots = available_dispatch_slots(
             config.dispatcher.max_concurrent,
@@ -454,8 +386,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             currently_executing
         );
 
-        // Step 6: Atomically mark as executing then dispatch.
-        // Use transition_agent_status (idle→executing) to prevent double-dispatch.
+        // Step 6: atomic idle→executing transition prevents double-dispatch.
         for agent in batch {
             match db::transition_agent_status(
                 &pool,
@@ -483,7 +414,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     );
                 }
             }
-            // Create interrupt channel for this agent
             let (interrupt_tx, interrupt_rx) =
                 tokio::sync::watch::channel::<Option<crate::interrupt::InterruptCause>>(None);
             {
@@ -493,24 +423,19 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     .insert(agent.id.clone(), interrupt_tx);
             }
 
-            // Snapshot tier resolution under the read lock — settings writes
-            // after this point won't affect the current turn, only the next.
+            // Snapshot tiers; settings writes after this affect only the next turn.
             let tiers_snapshot = resolved_tiers
                 .read()
                 .expect("tiers RwLock poisoned")
                 .clone();
-            // Per-agent `model` storage is alias-shaped (matches the tier
-            // path's verbatim storage). Resolve here so genai sees a fully
-            // namespaced `adapter::model` string and the executor's pre-LLM
-            // provider-key gate can extract the adapter cleanly. Operator
-            // `[models.*]` edits propagate to existing agents on next turn.
+            // Stored model is alias-shaped; resolve so genai gets a namespaced
+            // adapter::model and the pre-LLM key gate can extract the adapter.
             let agent_model = resolve_agent_model(
                 agent.model.as_deref(),
                 &config,
                 &tiers_snapshot.default_model,
             );
-            // Per-agent override wins; otherwise the global default. Passed to
-            // genai unconditionally — it no-ops for models that can't reason.
+            // Per-agent override wins; genai no-ops for models that can't reason.
             let agent_reasoning_effort = resolve_agent_reasoning_effort(
                 agent.reasoning_effort.as_deref(),
                 &tiers_snapshot.reasoning_effort,
@@ -585,21 +510,14 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             let handle = tokio::spawn(async move {
                 let agent_id = agent.id.clone();
 
-                // Run the agent (calls LLM, executes tools)
                 let exec_result = ctx.execute(agent, interrupt_rx).await;
 
-                // Remove interrupt channel before any post-turn DB work so a
-                // later signal can't race against a stale receiver.
+                // Remove interrupt channel before post-turn DB work so a late
+                // signal can't hit a stale receiver.
                 interrupt_map_worker.lock().unwrap().remove(&agent_id);
 
-                // genai error OR pre-LLM BYOK gate fired: halt into the
-                // Errored state and skip the Executing→Idle flip. Without
-                // this branch the dispatcher would silently re-dispatch
-                // the same prompt forever, burning tokens on every retry.
-                // The `MissingProviderKey` variant routes through the same
-                // halt path so UX matches a real auth failure — agent goes
-                // Errored, `/agents/:id/retry` clears it after the operator
-                // sets the key via /api/v1/provider-keys.
+                // LLM error or BYOK gate: halt into Errored, skipping the idle flip — else
+                // the dispatcher re-dispatches the same prompt forever, burning tokens.
                 if let Err(ref e) = exec_result {
                     if let Some(msg) = halt_message_for_error(e) {
                         if halt_agent_on_llm_error(&ctx.pool, &ctx.events, &agent_id, &msg).await {
@@ -613,11 +531,8 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     warn!("Agent {} error: {}", agent_id, e);
                 }
 
-                // Mark as idle (ready for next message) — only if the
-                // agent is still Executing. If it was terminated mid-turn
-                // (via POST /agents/:id/terminate), the terminate handler
-                // already transitioned it to Terminated and emitted its
-                // own event; we must not clobber that back to Idle.
+                // Flip Executing→Idle only if still Executing — a mid-turn
+                // terminate already moved it to Terminated; don't clobber that.
                 match db::transition_agent_status(
                     &ctx.pool,
                     &agent_id,
@@ -637,9 +552,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                         );
                     }
                     Ok(false) => {
-                        // Agent is no longer Executing — most likely terminated
-                        // during the turn. Leave it alone; mark idle_set so the
-                        // guard task doesn't try to reset it.
+                        // Likely terminated mid-turn; set idle_set so guard skips it.
                         idle_set.store(true, Ordering::Release);
                         debug!(
                             "Agent {} no longer Executing after turn (likely terminated mid-turn)",
@@ -650,16 +563,13 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 }
             });
 
-            // Guard task: runs after the executor future completes (or panics).
-            // If the executor panicked, marks the agent idle so it can be retried.
-            // If it completed normally but the post-turn idle transition was already
-            // done inside the executor task, `idle_set` is true and the guard is a no-op.
+            // Guard task: if the worker panicked or never flipped idle, reset
+            // Executing→Idle so the agent can be retried; no-op when idle_set.
             let guard_events = events.clone();
             tokio::spawn(async move {
                 let panicked = handle.await.is_err();
                 if panicked {
                     warn!("Agent {} panicked", agent_id_guard);
-                    // Cleanup interrupt channel on panic
                     interrupt_map_guard.lock().unwrap().remove(&agent_id_guard);
                 }
                 if !idle_set_guard.load(Ordering::Acquire) {
@@ -712,7 +622,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             });
         }
 
-        // Brief pause before next tick to avoid busy-spinning
         sleep(poll_interval).await;
     }
 }
@@ -723,9 +632,8 @@ mod tests {
 
     #[test]
     fn resolve_agent_model_with_alias_resolves_via_config() {
-        // Locks the visualizer-reported bug: bare alias `kimi` MUST resolve to
-        // `openai::kimi-k2.6` before genai sees it. Pre-fix the per-agent path
-        // passed `kimi` raw and AdapterKind::from_model defaulted to Ollama.
+        // `kimi` must resolve to `openai::kimi-k2.6` before genai sees it, or
+        // AdapterKind::from_model defaults to Ollama.
         let cfg = Config::default();
         let out = resolve_agent_model(Some("kimi"), &cfg, "default-fallback");
         assert_eq!(out, "openai::kimi-k2.6");
@@ -733,9 +641,8 @@ mod tests {
 
     #[test]
     fn parked_sync_callers_do_not_consume_dispatch_slots() {
-        // The deadlock fix: a caller blocked on a synchronous skill stays
-        // `executing` but must not occupy a slot its own fork needs.
-        // No parking → normal accounting.
+        // A caller parked on a sync skill stays `executing` but mustn't occupy a
+        // slot its own fork needs (else deadlock); no parking → normal accounting.
         assert_eq!(available_dispatch_slots(5, 0, 0), 5);
         assert_eq!(available_dispatch_slots(5, 3, 0), 2);
         // All slots full of parked callers → all freed for their forks (else
@@ -794,9 +701,8 @@ mod tests {
 
     #[test]
     fn canonicalize_uploads_dir_resolves_relative_to_absolute() {
-        // Existing relative path canonicalizes to absolute. Use the project's
-        // own `migrations/` dir as a stable existing path — `data/uploads` may
-        // or may not exist depending on whether the dev has run Saturn yet.
+        // Canonicalizes relative → absolute. Uses `migrations/` (always present) as
+        // a stable existing path since `data/uploads` may not exist yet.
         let out = canonicalize_uploads_dir("migrations");
         assert!(
             std::path::Path::new(&out).is_absolute(),
@@ -807,19 +713,14 @@ mod tests {
 
     #[test]
     fn canonicalize_uploads_dir_falls_back_on_missing_path() {
-        // Nonexistent path → fallback to as-configured. The agent will still
-        // write to whatever path the prompt names, even if it's relative;
-        // this is degraded but not catastrophic. (The companion
-        // `*_emits_warn_on_fallback` test below pins the diagnostic log line.)
+        // Nonexistent path falls back to as-configured (degraded, not catastrophic).
         let out = canonicalize_uploads_dir("/nonexistent/path/that/does/not/exist");
         assert_eq!(out, "/nonexistent/path/that/does/not/exist");
     }
 
-    /// The WARN log on canonicalize failure is the only operator signal that
-    /// their deployment's uploads dir doesn't resolve — without it, agents
-    /// just write to the configured (possibly relative) path and operators
-    /// have no breadcrumb. Lock the emit so a future refactor that demotes it
-    /// to `debug!` or drops it entirely fails here.
+    /// The WARN log is the only operator signal that the uploads dir didn't
+    /// resolve; lock the emit so a future refactor can't demote it to `debug!`
+    /// or drop it silently.
     #[test]
     fn canonicalize_uploads_dir_emits_warn_on_fallback() {
         use std::io::Write;
@@ -869,10 +770,8 @@ mod tests {
 
     #[test]
     fn canonicalize_uploads_dir_preserves_absolute_existing_path() {
-        // Use a tempdir so the path is deterministic and isolated from any
-        // host-specific `/tmp` symlink (macOS routes `/tmp` → `/private/tmp`).
-        // Canonicalize the expected value too so the comparison is stable
-        // platform-to-platform: assert canonical-to-canonical equality.
+        // Tempdir avoids host-specific symlinks (macOS routes /tmp → /private/tmp);
+        // canonicalize the expected value too for a stable canonical-to-canonical compare.
         let tmp = tempfile::tempdir().expect("create tempdir");
         let expected = std::fs::canonicalize(tmp.path())
             .expect("canonicalize tempdir")

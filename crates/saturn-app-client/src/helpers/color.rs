@@ -10,11 +10,8 @@ pub fn workstream_color(workstream_id: &str) -> String {
     format!("hsl({hue}, 70%, 60%)")
 }
 
-/// Color for a message type particle/badge. Saturn palette is amber-dominant
-/// — Standard messages stream as amber dots along edges (the visual baseline),
-/// with the warm family (amber/gold/hot/cream) carrying most semantic
-/// distinctions. Sky + good are the only cool outliers, used for the
-/// request/response semantic pair where a meaningful break aids legibility.
+/// Color for a message-type particle/badge; warm-toned, sky/good break out
+/// for the callback request/response pair.
 pub fn message_type_color(msg_type: &MessageType) -> &'static str {
     match msg_type {
         MessageType::Standard => "#e89a3c",         // amber — workhorse

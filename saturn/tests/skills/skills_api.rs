@@ -1,9 +1,5 @@
-//! Skill REST surface — Phase 1 integration tests.
-//!
-//! Locks the on-disk
-//! format compatibility with Anthropic's Claude Skills + every endpoint's
-//! happy-path + key rejection cases (path traversal, file-extension allowlist,
-//! size cap, name regex, frontmatter validity).
+//! Skill REST surface: Anthropic Skills format compat + per-endpoint
+//! happy paths and rejections (traversal, extension allowlist, name regex).
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -27,9 +23,7 @@ fn config_with_skills_dir(dir: &std::path::Path) -> Config {
     cfg
 }
 
-/// A fixture modeled byte-for-byte after Anthropic's Claude Skills format
-/// (verified against `anthropics/skills/skills/*/SKILL.md`). Locks that
-/// Saturn parses real-world packages without modification.
+/// Byte-for-byte Anthropic skill fixture; locks real-world parse compat.
 const ANTHROPIC_STYLE_SKILL_MD: &str = "---\n\
 name: release-notes\n\
 description: Generate user-facing release notes from a git diff.\n\
@@ -42,8 +36,7 @@ Read `$ARGUMENTS` and group changes into Features / Fixes / Breaking.\n";
 
 #[tokio::test]
 async fn parses_anthropic_style_skill_md() {
-    // Lower-level than the REST surface — verifies the format compatibility
-    // claim independently of the API stack.
+    // Parser-level check of format compat, independent of the API stack.
     let parsed = skills::parse_skill_md(ANTHROPIC_STYLE_SKILL_MD).unwrap();
     assert_eq!(parsed.frontmatter.name.as_deref(), Some("release-notes"));
     assert!(parsed
@@ -142,7 +135,6 @@ async fn get_skill_returns_body_files_and_frontmatter() {
     let (app, _pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
     let cookie = make_test_cookie(&app, "u").await.unwrap();
 
-    // Create with a supporting file (base64-encoded).
     let supporting_b64 = base64::engine::general_purpose::STANDARD.encode(b"example content");
     let req = serde_json::json!({
         "name": "release-notes",
@@ -277,9 +269,7 @@ async fn delete_moves_to_archived_and_drops_index() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
-    // DB row dropped.
     assert!(db::get_skill(&pool, "foo").await.unwrap().is_none());
-    // Filesystem dir moved to _archived/.
     let root = std::path::Path::new(&dir);
     assert!(!root.join("foo").exists());
     let archived_entries: Vec<_> = std::fs::read_dir(root.join("_archived"))
@@ -321,8 +311,7 @@ async fn supporting_file_path_traversal_blocked_by_api() {
         )
         .await
         .unwrap();
-    // Either 400 invalid_file_path (validator) or 404 not_found (canonicalize
-    // doesn't escape root). Both reject; the *important* thing is no 200.
+    // 400 (validator) or 404 (canonicalize can't escape root) — key is no 200.
     assert!(
         resp.status() == StatusCode::BAD_REQUEST || resp.status() == StatusCode::NOT_FOUND,
         "expected 400 or 404, got {}",
@@ -392,10 +381,7 @@ async fn enabled_false_returns_503() {
 
 #[tokio::test]
 async fn directory_equals_frontmatter_name_enforced() {
-    // Caller sends `name=foo` in JSON; the frontmatter Saturn writes derives
-    // from that same name. The validator's directory==name check should pass
-    // here. Negative-direction check is covered at the parser/validator unit
-    // level (`validate::tests::frontmatter_enforces_directory_equality`).
+    // Happy path only; negative direction covered by validator unit tests.
     let tmp = TempDir::new().unwrap();
     let (app, _pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
     let cookie = make_test_cookie(&app, "u").await.unwrap();
@@ -418,9 +404,7 @@ async fn directory_equals_frontmatter_name_enforced() {
 
 #[tokio::test]
 async fn import_tarball_round_trips_through_export() {
-    // Create skill A in canvas-1, export it, then import the same archive
-    // into a fresh canvas-2 and verify it lands intact. Locks the
-    // drag-and-drop interop story.
+    // Export from one canvas, import into a fresh one — locks archive interop.
     let tmp1 = TempDir::new().unwrap();
     let (app1, _pool1) = test_app_with_config(config_with_skills_dir(tmp1.path())).await;
     let cookie1 = make_test_cookie(&app1, "u").await.unwrap();
@@ -456,7 +440,6 @@ async fn import_tarball_round_trips_through_export() {
         .unwrap();
     assert!(!bytes.is_empty());
 
-    // Spin up a fresh canvas + multipart-POST the archive.
     let tmp2 = TempDir::new().unwrap();
     let (app2, _pool2) = test_app_with_config(config_with_skills_dir(tmp2.path())).await;
     let cookie2 = make_test_cookie(&app2, "u").await.unwrap();
@@ -537,8 +520,7 @@ async fn import_archive(
         .unwrap()
 }
 
-/// Build a `.tar.gz` of a skill dir containing exactly the given supporting
-/// files (plus a valid SKILL.md), using the crate's own packer.
+/// Pack a skill dir (valid SKILL.md + given supporting files) into a .tar.gz.
 fn tarball_with_files(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
     let src = TempDir::new().unwrap();
     let fm = skills::models::Frontmatter {
@@ -567,9 +549,7 @@ fn tarball_with_files(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[tokio::test]
 async fn import_tarball_with_disallowed_file_is_rejected() {
-    // A structurally-valid skill that ALSO carries a disallowed file type. The
-    // tar import path must run the same extension allowlist the POST/multipart
-    // paths do — historically it bypassed all validation.
+    // Tar import must run the same extension allowlist the JSON path does.
     let bytes = tarball_with_files("eviltar", &[("pwn.sh", b"#!/bin/sh\n:(){ :|:& };:\n")]);
     let tmp = TempDir::new().unwrap();
     let (app, _pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
@@ -581,7 +561,6 @@ async fn import_tarball_with_disallowed_file_is_rejected() {
         StatusCode::BAD_REQUEST,
         "tarball with a disallowed file type must be rejected"
     );
-    // Rolled back — not indexed.
     let got = app
         .clone()
         .oneshot(
@@ -602,8 +581,7 @@ async fn import_tarball_with_disallowed_file_is_rejected() {
 
 #[tokio::test]
 async fn import_tarball_with_invalid_name_is_rejected() {
-    // Top-level dir name fails the kebab-case rule → the tar path must reject
-    // it (name validation was bypassed before).
+    // Tar import must enforce the kebab-case name rule on the top-level dir.
     let bytes = tarball_with_files("Bad_Name", &[]);
     let tmp = TempDir::new().unwrap();
     let (app, _pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
@@ -617,11 +595,7 @@ async fn import_tarball_with_invalid_name_is_rejected() {
     );
 }
 
-// =============================================================================
-// User invocation — POST /agents/{id}/use_skill (Phase 2 stretch).
-// The legitimate channel for `disable-model-invocation` skills: a human runs
-// them via a host agent. asker=User; result returns via the user-callback path.
-// =============================================================================
+// use_skill sets asker=User; response returns via the user-callback path.
 
 async fn create_skill_json(app: &axum::Router, cookie: &str, json: serde_json::Value) {
     let resp = app
@@ -646,8 +620,7 @@ async fn create_skill_json(app: &axum::Router, cookie: &str, json: serde_json::V
 
 #[tokio::test]
 async fn user_can_invoke_disable_model_invocation_skill() {
-    // The headline fix: a skill the AGENT tool refuses (disable-model-invocation)
-    // is still runnable by a USER via the REST endpoint.
+    // Agent-refused disable_model_invocation skills stay runnable via user REST.
     let tmp = TempDir::new().unwrap();
     let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
     let cookie = make_test_cookie(&app, "u").await.unwrap();
@@ -689,7 +662,6 @@ async fn user_can_invoke_disable_model_invocation_skill() {
     assert!(body["fork_id"].is_string());
     assert!(body["callback_id"].is_string());
 
-    // A skill fork was spawned under the host.
     let agents = db::list_agents(&pool, None, true).await.unwrap();
     assert!(
         agents
@@ -701,8 +673,7 @@ async fn user_can_invoke_disable_model_invocation_skill() {
 
 #[tokio::test]
 async fn user_invocation_defaults_to_contextual_isolated_still_selectable() {
-    // The user-invoke endpoint defaults to contextual (inherit the host's
-    // history) but still accepts isolated (a bare fork with no inherited rows).
+    // Default mode is contextual (inherit host history); isolated stays selectable.
     use genai::chat::{ChatMessage, ChatRole, MessageContent};
 
     let tmp = TempDir::new().unwrap();
@@ -733,8 +704,7 @@ async fn user_invocation_defaults_to_contextual_isolated_still_selectable() {
             .unwrap();
     }
 
-    // Default mode (no `mode` field) → contextual: the fork inherits the host's
-    // two turns plus its seeded procedure row.
+    // Default (no `mode`) = contextual: fork inherits host's 2 turns + seed row.
     let resp = app
         .clone()
         .oneshot(
@@ -760,8 +730,7 @@ async fn user_invocation_defaults_to_contextual_isolated_still_selectable() {
         "default (contextual) fork must inherit the host's 2 turns plus its seed row"
     );
 
-    // mode=isolated is still selectable and produces a bare fork (snapshot=None
-    // → only the seeded procedure row, no inherited history).
+    // mode=isolated → bare fork (snapshot=None): only the seeded procedure row.
     let resp = app
         .clone()
         .oneshot(

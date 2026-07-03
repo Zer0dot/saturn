@@ -37,9 +37,8 @@ pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: String) {
     toasts
         .write()
         .push(ToastKind::Info, format!("{who} disconnected GitHub"));
-    // Forgetting the *installation* doesn't forget the *App* — the resulting
-    // state may be Provisioned (re-installable) or NotProvisioned. Refetch the
-    // authoritative status rather than assuming a fixed state.
+    // Forgetting the installation doesn't forget the App — result may be
+    // Provisioned or NotProvisioned, so refetch rather than assume.
     let mut ga = github_auth;
     wasm_bindgen_futures::spawn_local(async move {
         if let Ok(state) = crate::net::api::fetch_github_status().await {

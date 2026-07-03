@@ -4,18 +4,13 @@ use crate::helpers::errors::report_api_error;
 use crate::models::{DispatcherState, GraphState, ToastState, UiState};
 use crate::net::api;
 
-/// Canvas-wide controls folded out of the toolbar to keep the top bar clean:
-/// pause/resume the dispatcher and the two destructive fan-outs (Stop-all,
-/// Clear-all inboxes). The fan-outs open their confirm modals via `UiState`
-/// flags; clicking one also closes this Settings modal so the confirm modal
-/// (rendered at the toolbar root) is the only modal mounted — two stacked
-/// `ModalBackdrop`s would each register a window Esc listener and a single
-/// Esc would dismiss both layers at once.
+/// Dispatcher pause/resume + Stop-all/Clear-all fan-outs via `UiState` flags.
+/// Also closes this Settings modal on click — stacked `ModalBackdrop`s each
+/// add a window Esc listener, so one Esc would otherwise dismiss both.
 #[component]
 pub fn CanvasControlsSection() -> Element {
     let graph = use_context::<Signal<GraphState>>();
-    // Single read so both fan-out buttons share one `graph` subscription;
-    // `live_count == 0` gates them and labels their tooltips.
+    // Single read shared by both fan-out buttons for gating + tooltips.
     let (live_count, _) = graph.read().live_executing_counts();
 
     rsx! {
@@ -39,9 +34,8 @@ pub fn CanvasControlsSection() -> Element {
     }
 }
 
-/// Dispatcher pause/resume. Mirrors the former toolbar button: optimistic
-/// local write on POST response so the UI doesn't wait for the SSE echo (the
-/// matching `dispatcher.paused`/`.resumed` event re-asserts the same state).
+/// Dispatcher pause/resume. Optimistic local write on POST response so the UI
+/// doesn't wait for the SSE echo, which re-asserts the same state.
 #[component]
 fn PauseRow() -> Element {
     let mut dispatcher = use_context::<Signal<DispatcherState>>();

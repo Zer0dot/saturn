@@ -1,14 +1,6 @@
-/// Message-flow particle. Stores the endpoint *agent ids* so the rAF can
-/// look up live positions each frame and write `cx`/`cy` directly to the
-/// DOM — that way the dot stays anchored to the line even while nodes drag
-/// or the force sim is ticking. `from_x` / `from_y` are snapshots from
-/// spawn time used only for the initial Dioxus mount (avoids a one-frame
-/// flash at the origin before the first rAF tick).
-///
-/// Per-frame DOM writes bypass Dioxus entirely, so we keep the GPU-friendly
-/// "no signal invalidation per frame" property of the original GPU refactor.
-/// The CSS keyframe is reduced to opacity-only (compositor handles fade);
-/// position interpolation moved to WASM.
+/// Message-flow particle. rAF writes `cx`/`cy` straight to the DOM via
+/// looked-up live positions (bypasses Dioxus signal invalidation).
+/// `from_x`/`from_y` seed only the initial mount, avoiding an origin flash.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveParticle {
     pub key: u64,
@@ -20,9 +12,8 @@ pub struct ActiveParticle {
     pub spawn_at: f64,
 }
 
-/// Per-dust-mote trajectory for a single dissolution burst. Randomized once at
-/// spawn; emitted as CSS custom properties so the GPU compositor animates each
-/// particle independently with its own delay.
+/// Per-mote trajectory for a dissolution burst; randomized once at spawn,
+/// emitted as CSS custom properties so the compositor animates independently.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DustSpec {
     pub dx: f64,
@@ -30,8 +21,8 @@ pub struct DustSpec {
     pub delay_ms: u32,
 }
 
-/// "Telegram dust" effect when an ephemeral fork terminates. The burst owns a
-/// canvas-space anchor `(x, y)`, a color, and a baked vec of dust trajectories.
+/// Dust burst when an ephemeral fork terminates: canvas-space anchor, color,
+/// and baked dust trajectories.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BurstSpawn {
     pub key: u64,
@@ -48,16 +39,13 @@ pub const PARTICLE_CAP_HIGH: usize = 200;
 /// Producer-side low watermark: drain down to this many.
 pub const PARTICLE_CAP_LOW: usize = 100;
 
-/// CSS animation duration for message particles (matches the previous
-/// 50-frame-at-0.02-speed lifecycle exactly: 50 / 60 ≈ 833ms).
+/// CSS animation duration for message particles.
 pub const MSG_LIFETIME_MS: f64 = 833.0;
 
-/// CSS animation duration for the dissolution burst. 700ms ease-out for the
-/// motion + a small margin for the per-particle staggered start delay.
+/// Burst duration: 700ms motion + margin for the staggered start delays.
 pub const BURST_LIFETIME_MS: f64 = 900.0;
 
-/// Particles per dissolution burst — enough density to read as a puff, not so
-/// many that compositor layer count blows up if several ephemerals die at once.
+/// Particles per burst — a puff without blowing up compositor layers.
 pub const BURST_PARTICLE_COUNT: usize = 18;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -78,9 +66,8 @@ impl ParticleState {
         k
     }
 
-    /// O(1) — true if either queue's front entry is past its lifetime.
-    /// Cheap pre-check so the rAF tick avoids a write unless something
-    /// actually needs sweeping.
+    /// O(1) pre-check: true if either queue's front entry is expired, so the
+    /// rAF tick avoids a signal write unless a sweep is actually needed.
     pub fn front_expired(&self, now_ms: f64) -> bool {
         self.particles
             .first()
@@ -91,9 +78,8 @@ impl ParticleState {
                 .is_some_and(|b| now_ms - b.spawn_at >= BURST_LIFETIME_MS)
     }
 
-    /// Drain expired entries from both queues. Spawn order is monotonic, so
-    /// position() finds the first non-expired entry and we drain everything
-    /// before it.
+    /// Drain expired entries; spawn order is monotonic so everything before
+    /// the first non-expired entry drains.
     pub fn sweep_expired(&mut self, now_ms: f64) {
         let cutoff_p = self
             .particles
@@ -114,10 +100,8 @@ impl ParticleState {
     }
 }
 
-/// Randomize a dust trajectory vec for one burst. Angles are evenly distributed
-/// around the circle with a small per-slot jitter so the result looks
-/// organic-not-mechanical; speed picks a distance in [22, 48] user units;
-/// delay staggers up to 80ms.
+/// Randomize dust trajectories: even angles + per-slot jitter, distance in
+/// [22, 48] user units, delay staggered up to 80ms.
 pub fn generate_dust(count: usize) -> Vec<DustSpec> {
     use std::f64::consts::TAU;
     let n = count.max(1) as f64;

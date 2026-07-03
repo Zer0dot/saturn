@@ -5,49 +5,27 @@
 //! `list_watchers`, so injected credential plaintext must never reach
 //! them.
 
-/// Cap for `last_poll_output` (a per-poll diagnostic stored in the watcher
-/// config so agents can self-diagnose silent stalls via `list_watchers`).
-/// 2 KiB head — enough for a Telegram `getUpdates` body or a few non-fire
-/// status lines, small enough not to bloat the integration row.
+/// Cap for `last_poll_output`; lets agents self-diagnose stalls via
+/// `list_watchers`. 2 KiB: fits a `getUpdates` body without bloating the row.
 pub(super) const LAST_POLL_OUTPUT_CAP: usize = 2048;
 
-/// Pre-scrub byte cap. Bounds the worst-case CPU work of the credential
-/// scrub when an adversarial `poll_command` spews MBs (e.g. `yes | head -c 100M`)
-/// — `scrub_credentials_str` is O(n*m) per credential. 256 KiB is far above
-/// any realistic poll output (Telegram getUpdates tops out ~50 KiB; webhook
-/// echoes are smaller) but still safely above the largest plausible single
-/// credential, so a credential straddling the byte boundary can't leak
-/// through partial-replace.
+/// Pre-scrub byte cap: bounds worst-case CPU of the O(n*m) credential scrub
+/// against adversarial `poll_command` output. 256 KiB safely exceeds both
+/// realistic output and any credential, so nothing straddles the boundary.
 const MAX_SCRUB_INPUT_BYTES: usize = 256 * 1024;
 
-/// Minimum credential length we'll scrub. Real secrets (Telegram bot tokens,
-/// OpenAI keys, GitHub PATs) are 30+ chars; an operator who configures a
-/// 7-char "credential" almost certainly typed something wrong, and scrubbing
-/// short common-English-word values (`"the"`, `"and"`, `"api"`) would mass-
-/// replace and garble the entire diagnostic output. 8 is a safe floor:
-/// shorter than any legit modern secret, longer than common english tokens.
+/// Minimum credential length to scrub; short values (e.g. `"the"`, `"api"`)
+/// would mass-replace and garble output. 8 is a safe floor below any real secret.
 const MIN_SCRUB_PLAINTEXT_LEN: usize = 8;
 
-/// Replace each injected credential plaintext with `[REDACTED:<env_name>]`
-/// in a string before it lands in a persisted diagnostic field (last_poll_output,
-/// last_errors). The watcher injects decrypted credentials as env vars at poll
-/// time; an agent's `poll_command="printenv"` (or any script that echoes its
-/// env) would otherwise land the plaintext in `integrations.config` — visible
-/// across the canvas via `list_watchers`. Literal `str::replace`, no regex.
-///
-/// Defensive properties:
-/// - Skips credentials shorter than `MIN_SCRUB_PLAINTEXT_LEN` (see above).
-/// - Sorts credentials by length descending so a credential that is a strict
-///   prefix of another (vanishingly unlikely with real secrets, but possible
-///   with operator-misconfigured values) doesn't partial-redact the longer one.
+/// Replaces each credential plaintext with `[REDACTED:<env_name>]` so an
+/// echoing `poll_command` can't leak secrets into `list_watchers`. Skips values
+/// below `MIN_SCRUB_PLAINTEXT_LEN`; longest-first sort avoids partial-redacting prefixes.
 pub(super) fn scrub_credentials_str(s: &str, credentials: &[(String, String)]) -> String {
     if credentials.is_empty() {
         return s.to_string();
     }
-    // Sort by plaintext length descending. If credentials A="prefix-secret"
-    // and B="prefix" both exist, processing A first replaces the whole
-    // longer match; processing B first would replace only "prefix" inside A
-    // and leave "-secret" leaking.
+    // Sort longest-first so a longer credential is redacted before a shorter prefix of it.
     let mut sorted: Vec<&(String, String)> = credentials.iter().collect();
     sorted.sort_by_key(|(_, plain)| std::cmp::Reverse(plain.len()));
     let mut out = s.to_string();
@@ -60,31 +38,16 @@ pub(super) fn scrub_credentials_str(s: &str, credentials: &[(String, String)]) -
     out
 }
 
-/// Cap raw bytes at `MAX_SCRUB_INPUT_BYTES` before utf8-lossy conversion.
-/// Bounds the pre-scrub CPU work of [`truncate_for_diag`] when an adversarial
-/// poll_command spews megabytes. Extracted so the cap-firing behavior is
-/// directly unit-testable (the post-truncate `LAST_POLL_OUTPUT_CAP` would
-/// hide whether the byte cap actually fired).
+/// Caps raw bytes at `MAX_SCRUB_INPUT_BYTES` before utf8-lossy conversion,
+/// bounding pre-scrub CPU on an adversarial multi-MB poll_command.
 fn cap_and_lossy(bytes: &[u8]) -> String {
     let capped = &bytes[..bytes.len().min(MAX_SCRUB_INPUT_BYTES)];
     String::from_utf8_lossy(capped).into_owned()
 }
 
-/// Truncate a captured byte stream (typically stdout) for the `last_poll_output`
-/// diagnostic field. Scrubs injected credential plaintext BEFORE truncation so
-/// secret bytes never reach the DB column. Lossy UTF-8 conversion + head-truncate
-/// to `LAST_POLL_OUTPUT_CAP` with an explicit `... [truncated]` marker so agents
-/// reading via `list_watchers` can tell the cap was hit. Pass `&[]` when no
-/// credentials are in scope (e.g. early credential-resolution failure paths).
-///
-/// Two guards beyond the obvious truncate:
-///
-/// 1. Cap raw bytes at `MAX_SCRUB_INPUT_BYTES` (via [`cap_and_lossy`]) so an
-///    adversarial multi-MB poll output doesn't pin the scrub for seconds.
-/// 2. Walk back from `LAST_POLL_OUTPUT_CAP` to the nearest UTF-8 char boundary
-///    before slicing. Lossy conversion produces valid UTF-8 but multi-byte chars
-///    (CJK, emoji, even the `U+FFFD` replacement = 3 bytes) can straddle the
-///    cap and `&s[..CAP]` would panic on a non-boundary index.
+/// Truncates captured stdout for `last_poll_output`: scrub credentials first
+/// (secrets never reach the DB), then head-truncate to `LAST_POLL_OUTPUT_CAP`
+/// at a char boundary; `cap_and_lossy` pre-bounds bytes so a multi-MB poll can't pin CPU.
 pub(super) fn truncate_for_diag(bytes: &[u8], credentials: &[(String, String)]) -> String {
     let lossy = cap_and_lossy(bytes);
     let s = scrub_credentials_str(&lossy, credentials);
@@ -100,10 +63,8 @@ pub(super) fn truncate_for_diag(bytes: &[u8], credentials: &[(String, String)]) 
     head
 }
 
-/// Combine stdout + stderr for an error-outcome `last_poll_output` so the
-/// agent sees both streams (a script may write progress to stdout and the
-/// failure reason to stderr). Each section is labeled and head-truncated,
-/// with credential plaintext scrubbed before truncation.
+/// Combines stdout + stderr for an error-outcome `last_poll_output` (a script
+/// may progress on stdout, fail on stderr); each section is labeled, truncated + scrubbed.
 pub(super) fn combine_stdio_for_diag(
     stdout: &[u8],
     stderr: &[u8],
@@ -141,10 +102,7 @@ mod tests {
 
     #[test]
     fn scrub_credentials_str_skips_plaintext_below_min_floor() {
-        // Locks `MIN_SCRUB_PLAINTEXT_LEN`: any plaintext shorter than the
-        // floor is silently skipped so common english tokens accidentally
-        // configured as credentials don't garble natural-language output.
-        // Real credentials (30+ chars) are unaffected.
+        // Below-floor plaintext skipped (MIN_SCRUB_PLAINTEXT_LEN) to avoid garbled output.
         for short in ["", "a", "abc", "12345", "1234567"] {
             let creds = vec![("KEY".to_string(), short.to_string())];
             let raw = format!("banana split for {} eaters", short);
@@ -160,9 +118,7 @@ mod tests {
 
     #[test]
     fn scrub_credentials_str_scrubs_at_min_floor_length() {
-        // Inverse of the skip test: a plaintext at exactly the floor
-        // (8 chars) DOES get scrubbed. Locks the boundary so a future
-        // tightening (e.g. raising the floor) trips this test.
+        // Inverse of the skip test: exactly-floor-length (8 char) plaintext gets scrubbed.
         let creds = vec![("KEY".to_string(), "ABCDEFGH".to_string())];
         let raw = "found ABCDEFGH in the headers";
         let scrubbed = scrub_credentials_str(raw, &creds);
@@ -172,9 +128,7 @@ mod tests {
 
     #[test]
     fn scrub_credentials_str_sorts_by_length_to_avoid_prefix_overlap() {
-        // If credential A is a strict prefix of credential B, processing A
-        // first would partial-redact B (leaving the B-only suffix exposed).
-        // Sort-by-length-desc processes B first → both correctly redacted.
+        // A prefix of B first leaves B's suffix exposed; sorted longest-first avoids it.
         let creds = vec![
             ("SHORT".to_string(), "prefix-12".to_string()), // 9 chars, prefix
             ("LONG".to_string(), "prefix-12-suffix-secret".to_string()), // 23 chars
@@ -183,8 +137,7 @@ mod tests {
         let scrubbed = scrub_credentials_str(raw, &creds);
         assert!(scrubbed.contains("[REDACTED:LONG]"));
         assert!(!scrubbed.contains("prefix-12-suffix-secret"));
-        // The standalone shorter credential is also handled correctly when
-        // it appears OUTSIDE the longer one's bytes.
+        // The shorter credential alone still gets redacted correctly.
         let raw2 = "isolated prefix-12 here, and prefix-12-suffix-secret there";
         let scrubbed2 = scrub_credentials_str(raw2, &creds);
         assert!(scrubbed2.contains("[REDACTED:LONG]"));
@@ -202,8 +155,7 @@ mod tests {
 
     #[test]
     fn truncate_for_diag_preserves_cap_post_scrub() {
-        // Long output post-scrub still capped at LAST_POLL_OUTPUT_CAP +
-        // a "[truncated]" marker. Locks the head-truncate behavior.
+        // Post-scrub output still capped at LAST_POLL_OUTPUT_CAP + "[truncated]" marker.
         let big: Vec<u8> = std::iter::repeat_n(b'x', 5000).collect();
         let out = truncate_for_diag(&big, &[]);
         assert!(out.len() <= LAST_POLL_OUTPUT_CAP + "\n... [truncated]".len());
@@ -220,14 +172,11 @@ mod tests {
         assert!(!combined.contains("leaked-token-123"));
     }
 
-    /// Regression: a multi-byte char (e.g. `U+FFFD` = 3 bytes, or any emoji /
-    /// CJK glyph) straddling `LAST_POLL_OUTPUT_CAP` used to panic via
-    /// `&s[..CAP]` slicing at a non-char-boundary index. Now walks back to
-    /// the nearest valid UTF-8 boundary.
+    /// Regression: a multi-byte char straddling `LAST_POLL_OUTPUT_CAP` panicked
+    /// via `&s[..CAP]` at a non-boundary index; now walks back to a valid UTF-8 boundary.
     #[test]
     fn truncate_for_diag_does_not_panic_on_multibyte_char_at_cap_boundary() {
-        // Construct input where a 4-byte emoji ("🦀" = 4 bytes) lands so its
-        // bytes span byte 2047/2048/2049/2050 of the lossy String.
+        // "🦀" (4 bytes) is placed so its bytes straddle the cap boundary.
         let pad = "x".repeat(LAST_POLL_OUTPUT_CAP - 2);
         let mut input = pad.into_bytes();
         input.extend_from_slice("🦀".as_bytes()); // 4 bytes, starts at CAP-2
@@ -236,16 +185,12 @@ mod tests {
         let out = truncate_for_diag(&input, &[]);
         assert!(out.len() <= LAST_POLL_OUTPUT_CAP + "\n... [truncated]".len());
         assert!(out.ends_with("[truncated]"));
-        // The output must be valid UTF-8 — String guarantees that, but the
-        // assertion documents the contract.
+        // Valid UTF-8 is guaranteed by String; this just documents the contract.
         let _ = out.as_str();
     }
 
-    /// Locks `MAX_SCRUB_INPUT_BYTES` directly via the extracted helper.
-    /// Previously a `truncate_for_diag` test asserted only the final post-
-    /// truncate size, which the pre-fix code also satisfied → didn't lock
-    /// the byte-cap regression. Testing `cap_and_lossy` separately observes
-    /// the cap firing.
+    /// Locks `MAX_SCRUB_INPUT_BYTES` via the extracted helper — testing
+    /// `cap_and_lossy` directly observes the cap firing, unlike via `truncate_for_diag`.
     #[test]
     fn cap_and_lossy_bounds_huge_input_at_max_scrub_input_bytes() {
         let huge: Vec<u8> = std::iter::repeat_n(b'x', 4 * MAX_SCRUB_INPUT_BYTES).collect();

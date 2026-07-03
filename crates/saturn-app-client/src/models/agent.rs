@@ -22,38 +22,31 @@ impl AgentStatus {
     }
 }
 
-/// Agent topology. Physical state (x, y, vx, vy, pinned, mass) lives in
-/// `NodePositions` under its own signal — see `models/position.rs`.
+/// Topology only; physical state lives in `NodePositions` (models/position.rs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentNode {
-    // Data from API
     pub id: String,
     pub title: String,
     pub role: Option<String>,
     pub status: AgentStatus,
     pub workstream: Option<String>,
     pub parent_id: Option<String>,
-    /// Set on ephemeral forks — points at the persistent target agent whose
-    /// history this fork inherited. `None` for persistent agents. Forks orbit
-    /// their parent and are excluded from the force sim.
+    /// Ephemeral-fork target agent id (whose history it inherited); `None` for
+    /// persistent agents. Forks orbit their parent, excluded from force sim.
     pub ephemeral_parent_id: Option<String>,
 
-    // Config
     pub prompt_addendum: Option<String>,
-    /// Per-agent model override. `None` = use the default tier model from Saturn config.
+    /// Per-agent model override; `None` = use default tier model.
     pub model: Option<String>,
-    /// Per-agent reasoning effort override. `None` = inherit the global default.
+    /// Per-agent reasoning effort override; `None` = inherit global default.
     pub reasoning_effort: Option<String>,
 
-    // UI
     pub inbox_count: u32,
     pub compacting: bool,
     pub interrupted: bool,
 
-    /// Populated when `status == Errored`. Raw `Display` rendering of the
-    /// genai error Saturn surfaced. Cleared atomically by Saturn when status
-    /// transitions out of errored (via `/retry`); mirrored client-side in
-    /// `handle_status_changed`.
+    /// Set when `status == Errored`: raw error text from Saturn. Cleared
+    /// atomically on `/retry`; mirrored client-side in `handle_status_changed`.
     pub error_message: Option<String>,
 }
 

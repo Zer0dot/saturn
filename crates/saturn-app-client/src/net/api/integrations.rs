@@ -15,8 +15,7 @@ pub async fn fetch_integrations(agent_id: &str) -> Result<Vec<IntegrationSummary
     .await
 }
 
-/// `GET /agents/{id}/integrations/{int_id}` — full integration detail with
-/// the kind-specific `config` block. Used to populate the Edit modal.
+/// `GET /agents/{id}/integrations/{int_id}`: full detail w/ kind config, for Edit modal.
 pub async fn fetch_integration_detail(agent_id: &str, int_id: &str) -> Result<Integration, String> {
     api_call(
         get(&format!(
@@ -29,10 +28,9 @@ pub async fn fetch_integration_detail(agent_id: &str, int_id: &str) -> Result<In
     .await
 }
 
-/// `POST /agents/{id}/integrations` — create an HTTP integration. Saturn only
-/// accepts `kind=http` in Stream 3 (MCP/Schedule/Webhook return 501).
-/// `credential_token` is sent only on create; Saturn persists the credential
-/// (Stream 1 primitive) and returns `credential_status: "set" | "missing"`.
+/// `POST /agents/{id}/integrations`: creates an HTTP integration (only kind
+/// Saturn accepts; others 501). credential_token write-only — response has
+/// credential_status instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_http_integration(
     agent_id: &str,
@@ -79,10 +77,8 @@ pub async fn create_http_integration(
     .await
 }
 
-/// `PUT /agents/{id}/integrations/{int_id}` — partial update. Body shape:
-/// `{ name?, config_patch? }`. Kind cannot change; credential cannot be set
-/// here (no Saturn endpoint until Stream 4a's agent flow). `config_patch` is
-/// recursively merged into the existing config.
+/// `PUT /agents/{id}/integrations/{int_id}`: partial update `{name?, config_patch?}`;
+/// kind/credential fixed, config_patch merges recursively into existing config.
 pub async fn update_integration(
     agent_id: &str,
     int_id: &str,
@@ -127,10 +123,7 @@ pub struct IntegrationTestResponse {
     pub ok: bool,
     #[serde(default)]
     pub status: Option<u16>,
-    // Wire contract with Saturn:
-    // Saturn returns a body preview on /test responses. Currently unused — the
-    // test pill only flashes pass/fail/status — but the field stays so we
-    // can surface it in the form once the integrations UI grows a details view.
+    // Unused for now; test pill only flashes pass/fail/status.
     #[allow(dead_code)]
     #[serde(default)]
     pub body_preview: Option<String>,
@@ -138,10 +131,7 @@ pub struct IntegrationTestResponse {
     pub error: Option<String>,
 }
 
-/// `POST /agents/{id}/integrations/{int_id}/test` — HTTP integrations only.
-/// Optional payload is sent as the request body for non-GET methods. Saturn
-/// emits `integration.test_failed` on non-2xx/3xx; we still return Ok with
-/// `ok=false` so the form can flash a status pill inline.
+/// `POST /agents/{id}/integrations/{int_id}/test`: HTTP only; non-2xx/3xx Ok(ok=false).
 pub async fn test_http_integration(
     agent_id: &str,
     int_id: &str,

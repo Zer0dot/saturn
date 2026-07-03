@@ -17,10 +17,8 @@ impl GraphState {
         self.nodes.len()
     }
 
-    /// `(live, executing)` over non-terminated agents. `live` is every agent
-    /// that isn't terminated; `executing` is the subset currently running a
-    /// turn. Drives the canvas-control buttons — `live == 0` disables
-    /// Stop-all / Clear-all, and both counts label the confirm modals.
+    /// (live, executing) over non-terminated agents; drives canvas controls
+    /// (live==0 disables Stop/Clear-all; both counts label confirm modals).
     pub fn live_executing_counts(&self) -> (u32, u32) {
         let mut live = 0u32;
         let mut executing = 0u32;
@@ -36,11 +34,9 @@ impl GraphState {
         (live, executing)
     }
 
-    /// Bring a terminated agent's node back to idle in place, clearing the
-    /// errored/interrupted residue. Idempotent; a no-op for an unknown id. This
-    /// is the sole local restore mutation — the restore controls don't flip the
-    /// node optimistically, they post and let the `agent.restored` SSE land
-    /// here, so a lost response after a server-side success can't diverge.
+    /// Restores a terminated node to idle, clearing error/interrupted residue.
+    /// Idempotent; callers wait for `agent.restored` SSE instead of flipping
+    /// optimistically, so a lost response after server success can't diverge.
     pub fn restore_node(&mut self, id: &str) {
         if let Some(node) = self.nodes.get_mut(id) {
             node.status = AgentStatus::Idle;
@@ -75,13 +71,11 @@ pub struct SimParams {
     pub pinned_mass: f64,
     pub history_batch_size: u32,
 
-    /// Seconds over which a message edge linearly fades from full opacity
-    /// down to `edge_min_opacity`. Live edges (spawn, unprocessed inbox,
-    /// pending callbacks) ignore this and stay fully opaque.
+    /// Fade duration (secs) from full opacity down to edge_min_opacity; live
+    /// edges (spawn, unprocessed inbox, pending callbacks) stay fully opaque.
     pub edge_fade_duration_secs: f64,
-    /// Floor opacity for fully-faded historical edges. At 0.0, old edges
-    /// disappear entirely (legacy TTL behavior). At > 0.0, the topology is
-    /// always discoverable even for long-idle connections.
+    /// Floor opacity for fully-faded historical edges. At 0.0 they disappear
+    /// (legacy TTL); at >0.0 the topology stays discoverable for idle links.
     pub edge_min_opacity: f64,
 }
 
@@ -110,24 +104,20 @@ impl Default for SimParams {
 pub struct SimState {
     pub running: bool,
     pub params: SimParams,
-    /// Persistent agents participating in the force sim. Cached across ticks
-    /// so the 60Hz rAF loop doesn't reallocate from `nodes.keys()` every
-    /// frame. Excludes ephemeral forks (those go in `ephemeral_ids` and are
-    /// positioned by the orbit step, not the force model).
+    /// Persistent agents in the force sim, cached to avoid reallocating from
+    /// nodes.keys() each frame; forks live in ephemeral_ids (orbit-positioned).
     pub agent_ids: Vec<String>,
     /// Ephemeral forks. Excluded from force sim; positioned by
     /// `sim::update_orbits` at fixed radius around their `ephemeral_parent_id`.
     pub ephemeral_ids: Vec<String>,
-    /// Monotonically-advancing orbit angle (radians). Incremented once per
-    /// frame by `update_orbits`; each fork's render angle adds a per-slot
-    /// offset on top.
+    /// Monotonically-advancing orbit angle (radians); incremented once per
+    /// frame by update_orbits, each fork's render angle adds a per-slot offset.
     pub orbit_angle: f64,
 }
 
 impl SimState {
-    /// Refresh `agent_ids` + `ephemeral_ids` to match `nodes`. Cheap path
-    /// (same membership): no allocation. Otherwise rebuilds both caches.
-    /// Ephemerals are recognized by `ephemeral_parent_id.is_some()`.
+    /// Refreshes agent_ids + ephemeral_ids to match nodes. Cheap path (same
+    /// membership) allocates nothing; else rebuilds via ephemeral_parent_id.
     pub fn sync_agent_ids(&mut self, nodes: &HashMap<String, AgentNode>) {
         // Cheap-path check: total membership unchanged AND each cached id
         // still has the same ephemeral classification.
@@ -215,9 +205,8 @@ mod tests {
 
     #[test]
     fn live_executing_counts_includes_ephemeral_forks() {
-        // Forks are agents too — Stop-all / Clear-all act on them, so they
-        // count toward the live total (unlike the force sim, which excludes
-        // them). A live executing fork bumps both tallies.
+        // Forks are agents too — Stop/Clear-all act on them, counting toward
+        // the live total (unlike the force sim); executing forks bump both.
         let mut g = GraphState::default();
         for n in [
             node("parent", AgentStatus::Idle),
@@ -226,8 +215,6 @@ mod tests {
         ] {
             g.nodes.insert(n.id.clone(), n);
         }
-        // parent + live fork are live; the executing fork is the 1 executing;
-        // terminated fork is skipped.
         assert_eq!(g.live_executing_counts(), (2, 1));
     }
 

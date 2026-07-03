@@ -1,45 +1,9 @@
-//! Watcher runtime — agent-defined polling primitive.
+//! Watcher runtime: agent owns `poll_command`; Saturn owns scheduling, sandboxing,
+//! and the fire-on-non-empty-stdout gate (no LLM cost on empty polls).
 //!
-//! Solves the gap left by schedules / webhooks / MCP push-notifications:
-//! "wake the agent when something happens out there, cheaply." The agent
-//! owns a `poll_command`; Saturn owns the schedule, sandbox, output capture,
-//! and the fire-on-non-empty-stdout gate. Empty stdout = no fire = no LLM
-//! cost. Combined with `interval_seconds=0` (continuous long-poll mode),
-//! this lands chat-style triggers (Telegram, Slack-without-MCP, etc.) at
-//! sub-3-second end-to-end latency without burning tokens during idle.
-//!
-//! ## Tick model
-//!
-//! `WatcherRuntime::tick` is called from the dispatcher loop alongside
-//! `scheduler::tick`. The tick fn:
-//! 1. Lists watchers with `next_fire_at <= now` AND `enabled = true`
-//!    (filter at the SQL level via `db::list_due_watchers`).
-//! 2. For each, checks the in-memory `in_flight` set. If already running,
-//!    skips this tick (overlap-skip semantics — no concurrent-poll
-//!    pile-up under sustained slowness).
-//! 3. Otherwise inserts the id into `in_flight` and **spawns** a tokio
-//!    task running `run_watcher_poll`. The tick fn returns immediately;
-//!    the dispatcher continues to its next steps (auto-terminate,
-//!    dispatch, etc.) without waiting on the poll itself, which can take
-//!    tens of seconds for HTTP long-polls.
-//!
-//! ## In-memory state
-//!
-//! `in_flight: Arc<Mutex<HashSet<String>>>` — `integration_id`s of polls
-//! currently executing. Set on spawn, cleared on completion (in a
-//! `tokio::spawn` finalizer). In-memory only because crash recovery is
-//! automatic: on restart, any due watchers reappear in `list_due_watchers`
-//! and the first tick spawns fresh polls. No DB-backed `is_running` flag
-//! to risk going stale across crashes.
-//!
-//! ## Module layout
-//!
-//! A poll run flows through the phase submodules in order:
-//! [`credentials`] (resolve + decrypt refs) → [`poll`] (dispatch the
-//! shell or http_poll request) → [`outcome`] (fire / error / no-fire
-//! handling) → [`state_write`] (the single post-poll DB write
-//! chokepoint). [`diag`] holds the credential-scrub + truncation
-//! helpers shared by every phase that persists output.
+//! `tick()` spawns a task per due watcher, returning immediately; in-memory `in_flight`
+//! gives crash-safe overlap-skip. Flow: `credentials` → `poll` → `outcome` → `state_write`
+//! (chokepoint); `diag` holds shared scrub/truncation helpers.
 
 mod credentials;
 mod diag;
@@ -59,20 +23,10 @@ use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 use tracing::trace;
 
-/// Seed `next_fire_at = now()` for the given watcher if (and only if)
-/// every entry in its `credential_refs` resolves to an existing
-/// credential. Used after credential-collection callbacks complete to
-/// gate the runtime from polling a watcher whose credentials haven't
-/// all landed yet.
-///
-/// Returns `Ok(true)` if the seed happened, `Ok(false)` if at least one
-/// credential is still missing (or if the watcher already had a
-/// `next_fire_at` set, or wasn't kind=watcher). Idempotent.
-///
-/// Called from `handle_callback_response`:
-/// - on `mcp_credential` last-of-batch: scans every dependent watcher.
-/// - on `watcher_credential` last-of-batch: invoked for the specific
-///   watcher that just got its last own-credential.
+/// Seeds `next_fire_at = now()` iff every `credential_refs` entry resolves
+/// to an existing credential (gates polling until credentials land).
+/// Returns Ok(true) if seeded, Ok(false) if incomplete/already-seeded/not
+/// kind=watcher. Idempotent.
 pub async fn seed_if_credentials_ready(
     pool: &SqlitePool,
     watcher_integration_id: &str,
@@ -106,17 +60,14 @@ pub async fn seed_if_credentials_ready(
     Ok(true)
 }
 
-/// Find every kind=watcher integration whose credential_refs reference
-/// any credential under `mcp:<mcp_integration_id>:*`. Used after an
-/// MCP credential lands to identify which watchers might now be ready
-/// for `seed_if_credentials_ready`. Returns integration IDs.
+/// Returns kind=watcher integration ids whose credential_refs reference
+/// `mcp:<mcp_integration_id>:*` — candidates for `seed_if_credentials_ready`.
 pub async fn watchers_dependent_on_mcp(
     pool: &SqlitePool,
     mcp_integration_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    // SQLite json_each produces one row per credential_refs element.
-    // We filter on the source_credential_name prefix matching this
-    // MCP's namespace. Returns unique integration ids.
+    // json_each yields one row per credential_refs element; filtered by
+    // source_credential_name prefix matching this MCP's namespace.
     let prefix = format!("mcp:{}:", mcp_integration_id);
     let pattern = format!("{}%", prefix);
     let rows: Vec<(String,)> = sqlx::query_as(
@@ -131,13 +82,10 @@ pub async fn watchers_dependent_on_mcp(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// RAII guard: ensures the `in_flight` slot for a watcher is cleared
-/// even if `run_watcher_poll` panics. Without this, a panic anywhere
-/// inside the spawned task would leave the watcher permanently marked
-/// in-flight and silently dark — subsequent ticks would skip it forever
-/// with no error signal. The Drop impl runs during unwind, including on
-/// panic; mutex-poisoning is recovered via `into_inner` since the slot
-/// owner ID is the only state and a stale `HashSet` write is harmless.
+/// RAII guard clearing the `in_flight` slot even on panic (Drop runs
+/// during unwind) — otherwise the watcher stays marked in-flight forever
+/// and silently dark. Mutex poisoning recovered via `into_inner` (a stale
+/// HashSet write here is harmless).
 struct InFlightGuard {
     in_flight: Arc<Mutex<HashSet<String>>>,
     cancels: Arc<Mutex<HashMap<String, AbortHandle>>>,
@@ -166,14 +114,10 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Register a poll task's abort handle so `WatcherRuntime::cancel` can reach
-/// it. Skips registration when the task has ALREADY finished: on the
-/// multi-threaded runtime a fast poll can complete on another worker before
-/// this runs, and its `InFlightGuard` (which removes the entry) then has
-/// nothing to remove — inserting afterward would leak a stale handle for a
-/// watcher that never repolls. Holding the lock across the `is_finished` check
-/// closes the window: a task is only marked finished after its guard's removal
-/// runs, and that removal contends for this same lock.
+/// Registers a poll's abort handle for `cancel`, skipping already-finished
+/// tasks: a fast poll can finish before this runs, leaving its
+/// `InFlightGuard` nothing to remove — inserting after would leak a stale
+/// handle. Holding the lock across `is_finished` closes that race.
 fn register_poll_abort(
     cancels: &Arc<Mutex<HashMap<String, AbortHandle>>>,
     id: String,
@@ -188,19 +132,14 @@ fn register_poll_abort(
     }
 }
 
-/// Public-facing state for the watcher event loop. Cheap to clone — only
-/// the in-flight tracker is shared.
+/// Public-facing watcher-loop state; cheap to clone (only the in-flight tracker is shared).
 #[derive(Clone)]
 pub struct WatcherRuntime {
     in_flight: Arc<Mutex<HashSet<String>>>,
-    /// `integration_id` → abort handle for that watcher's currently in-flight
-    /// poll task. Lets `cancel` abort a running poll the instant its watcher is
-    /// deleted; aborting drops the poll's `run_oneshot` future, whose
-    /// group-kill guard then reaps the whole subprocess tree. Best-effort: a
-    /// stale handle (poll already finished) aborts nothing. Cleared by
-    /// `InFlightGuard` on completion; `register_poll_abort` additionally skips
-    /// registering an already-finished task, so the map holds only genuinely
-    /// in-flight polls (no stale entries for watchers that never repoll).
+    /// `integration_id` → abort handle for its in-flight poll; lets `cancel`
+    /// kill a running poll on delete (drops `run_oneshot`'s future, whose
+    /// group-kill guard reaps the subprocess tree). `InFlightGuard` clears
+    /// entries; `register_poll_abort` skips finished tasks to avoid stale ones.
     cancels: Arc<Mutex<HashMap<String, AbortHandle>>>,
 }
 
@@ -212,10 +151,8 @@ impl WatcherRuntime {
         }
     }
 
-    /// Abort the in-flight poll for `integration_id`, if any, and forget it.
-    /// Idempotent — a no-op when nothing is in flight. Called from the watcher
-    /// delete paths so a deleted watcher's subprocess tree dies immediately
-    /// rather than after `timeout_seconds`.
+    /// Aborts the in-flight poll for `integration_id` (idempotent no-op if none);
+    /// called on watcher delete so its subprocess tree dies now, not after timeout_seconds.
     pub fn cancel(&self, integration_id: &str) {
         let handle = {
             let mut guard = match self.cancels.lock() {
@@ -229,10 +166,8 @@ impl WatcherRuntime {
         }
     }
 
-    /// Run one watcher tick. Spawns per-watcher poll tasks for due rows
-    /// and returns the count spawned. Errors during a single watcher's
-    /// processing are logged and skipped so one bad row can't take down
-    /// the whole tick.
+    /// Runs one tick: spawns a poll task per due watcher, returns the count
+    /// spawned. A bad row is logged and skipped, not fatal to the tick.
     pub async fn tick(
         &self,
         pool: &SqlitePool,
@@ -249,16 +184,14 @@ impl WatcherRuntime {
 
         let mut spawned = 0usize;
         for watcher in due {
-            // Overlap-skip: if a previous poll for this watcher is still
-            // in flight, don't spawn a second one. `HashSet::insert`
-            // returns false when the key was already present.
+            // Overlap-skip: don't spawn if still in flight (HashSet::insert
+            // returns false when the key already exists).
             let inserted = {
                 let mut guard = self.in_flight.lock().unwrap();
                 guard.insert(watcher.id.clone())
             };
             if !inserted {
-                // Overlap-skip is normal steady-state for slow polls — keep it
-                // at trace so it doesn't flood debug logs every tick.
+                // Overlap-skip is normal for slow polls; trace-level to avoid log floods.
                 trace!(
                     integration_id = %watcher.id,
                     "watcher tick: skip — previous poll still in flight"
@@ -266,11 +199,8 @@ impl WatcherRuntime {
                 continue;
             }
 
-            // Spawn the poll. `InFlightGuard` clears the slot on Drop,
-            // so the cleanup runs even if `run_watcher_poll` panics —
-            // critical because a leaked slot makes the watcher silently
-            // dark forever (subsequent ticks see "still in flight" and
-            // skip with no error signal).
+            // InFlightGuard clears the slot on Drop even if run_watcher_poll panics —
+            // a leaked slot would silently dark the watcher forever (skipped every tick).
             let pool = pool.clone();
             let events = events.clone();
             let config = config.clone();
@@ -288,11 +218,9 @@ impl WatcherRuntime {
                 };
                 poll::run_watcher_poll(&pool, &events, &config, &sandbox, &credential_key, watcher)
                     .await;
-                // _guard drops here on success; on panic, the unwind
-                // also runs Drop. Either way the slot + cancel handle clear.
+                // _guard drops here (success or panic), clearing slot + cancel handle.
             });
-            // Register the abort handle so `cancel` can reach this poll on
-            // delete.
+            // Register the abort handle so cancel can reach this poll on delete.
             register_poll_abort(&self.cancels, cancel_key, join.abort_handle());
             spawned += 1;
         }
@@ -328,8 +256,7 @@ mod tests {
 
         rt.cancel("w1");
 
-        // Aborted: awaiting yields a cancelled JoinError, the body never ran,
-        // and the registry entry is gone.
+        // Aborted: yields a cancelled JoinError; body never ran, registry entry gone.
         let res = join.await;
         assert!(res.is_err() && res.unwrap_err().is_cancelled());
         assert!(!completed.load(Ordering::SeqCst));
@@ -345,9 +272,8 @@ mod tests {
 
     #[tokio::test]
     async fn register_poll_abort_skips_already_finished_task() {
-        // The multi-thread runtime can finish a fast poll before `tick` runs
-        // the insert; its guard then removes nothing, so registering the stale
-        // handle would leak an entry for a watcher that never repolls.
+        // A fast poll can finish before tick's insert runs; its guard then
+        // removes nothing, so registering the handle would leak a stale entry.
         let cancels = Arc::new(Mutex::new(HashMap::new()));
         let join = tokio::spawn(async {});
         let handle = join.abort_handle();

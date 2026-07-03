@@ -1,22 +1,7 @@
 #!/usr/bin/env bash
-# Full dev stack in one command:
-#   - Saturn backend in docker (built/run via saturn/scripts/docker-rebuild.sh,
-#     ROLE=runtime — self-restarts on canvas import)
-#   - viz-server + `dx serve` (hot-reload client) + Caddy on the host
-#
-# Usage:
-#   ./dev.sh [--rebuild]
-#     --rebuild   force a fresh backend image+container (otherwise reuse a
-#                 running/stopped one; first run always builds)
-#
-# Secrets come from saturn/.env (same file the container uses) — no need to
-# export SATURN_SESSION__SECRET yourself. The host viz-server is given the same
-# value so its session cookies verify against the backend's.
-#
-# The Saturn container is LEFT RUNNING when you Ctrl-C (so its state + the
-# import-restart survive). Stop it with `docker stop saturn`.
-#
-# For remote access (sharing a demo): ngrok http 9000
+# Full dev stack: Saturn backend (docker) + viz-server + dx serve + Caddy.
+# Usage: ./dev.sh [--rebuild]  (rebuild forces a fresh backend image/container)
+# Secrets from saturn/.env; container stays running after Ctrl-C (`docker stop saturn`).
 
 set -euo pipefail
 
@@ -28,9 +13,7 @@ CONTAINER=saturn
 IMAGE=saturn:latest
 REBUILD_SCRIPT="saturn/scripts/docker-rebuild.sh"
 
-# --- Secret: single source of truth is saturn/.env (also the container's
-# --- --env-file). The host viz-server needs the SAME SATURN_SESSION__SECRET or
-# --- its collab session cookies won't verify against the backend.
+# Secret source of truth: saturn/.env — host needs same value or cookies fail.
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "ERROR: $ENV_FILE not found. Create it (SATURN_SESSION__SECRET, SATURN_CREDENTIALS__KEY, API keys)." >&2
   exit 1
@@ -42,8 +25,6 @@ if [[ -z "${SATURN_SESSION__SECRET}" ]]; then
 fi
 export SATURN_SESSION__SECRET
 
-# --- Backend: ensure the Saturn container is up. Reuse by default; rebuild only
-# --- on --rebuild or when the image/container doesn't exist yet.
 container_exists() { docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; }
 container_running() { docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; }
 image_exists() { docker image inspect "$IMAGE" >/dev/null 2>&1; }
@@ -58,8 +39,7 @@ else
   echo "==> Reusing running Saturn container (use --rebuild to rebuild)"
 fi
 
-# --- Wait for the backend to accept connections before starting the frontend,
-# --- so the client doesn't bounce to login against a not-yet-listening API.
+# Wait for backend readiness first, or the client bounces to login against a dead API.
 echo "Waiting for Saturn on :3000..."
 for _ in $(seq 1 60); do
   if curl -s -o /dev/null http://localhost:3000/ 2>/dev/null; then

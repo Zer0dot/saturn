@@ -1,15 +1,9 @@
-//! Database operations for agents, messages, and callbacks.
+//! Database operations for agents, messages, and callbacks. SQLite is the
+//! single source of truth; all state changes go through these functions.
 //!
-//! All state changes go through these functions. SQLite is the single source of truth.
-//!
-//! `clippy::too_many_arguments` is allowed module-wide: `create_agent`,
-//! `create_message`, `create_callback`, `create_integration` mirror their
-//! tables' columns 1:1. Grouping into a struct just relocates the same N
-//! field assignments to the call site without clarity — the alternative
-//! ("bind N values to a row") is the actual operation.
-//!
-//! `clippy::type_complexity` similarly: a one-off SELECT tuple here is
-//! shorter and clearer than a fresh `#[derive(FromRow)]` struct used once.
+//! `clippy::too_many_arguments`/`clippy::type_complexity` allowed module-wide:
+//! multi-field constructors mirror table columns 1:1, and one-off SELECT
+//! tuples beat single-use `#[derive(FromRow)]` structs.
 
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 

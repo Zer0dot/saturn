@@ -33,11 +33,10 @@ pub(super) async fn create_agent_handler(
     State(state): State<AppState>,
     Json(body): Json<CreateAgentRequest>,
 ) -> Response {
-    // Default to immortal (0) if not specified
+    // 0 = immortal.
     let idle_timeout_secs = Some(body.idle_timeout_secs.unwrap_or(0));
 
-    // Validate title shape (length, control chars) + namespace availability
-    // (no active non-fork agent collision, no user-display-name collision).
+    // Validate title shape + namespace availability (no name clash).
     if let Err(msg) = db::validate_agent_title(&body.title) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
     }
@@ -61,11 +60,8 @@ pub(super) async fn create_agent_handler(
         }
     }
 
-    // The `model` field accepts the same value space as the tier endpoints:
-    // built-in aliases (haiku/sonnet/opus/kimi), namespaced genai strings
-    // (`adapter::model`), or operator `[models.*]` aliases. Stored verbatim;
-    // the dispatcher applies `Config::resolve_model` at turn time so operator
-    // edits to `[models.*]` flow through to existing agents.
+    // `model` is a tier alias, `adapter::model`, or `[models.*]` alias —
+    // stored verbatim, resolved at turn time so config edits apply retroactively.
     if let Some(m) = body.model.as_deref() {
         if !state.config.is_valid_model_value(m) {
             return unknown_model_error(m);
@@ -95,9 +91,7 @@ pub(super) async fn create_agent_handler(
         Err(e) => return db_error(e),
     };
 
-    // Create per-agent workspace directory if workspace isolation is enabled.
-    // chown to the configured bash.user so the agent user can git worktree /
-    // npm install / etc. in their own workspace without needing sudo.
+    // Create + chown the agent workspace dir so bash.user can write without sudo.
     if state.config.workspace.enabled {
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
             .join("agents")
@@ -142,19 +136,14 @@ pub(super) async fn update_agent_handler(
         .map(|t| t != &old_title)
         .unwrap_or(false);
 
-    // A per-agent system-prompt edit affects only this agent. `None` means the
-    // field was omitted (no change); `Some` that differs from the stored value
-    // is a real change. The agent's stored prompt is `Option`, so normalize both
-    // sides to `&str` (absent == empty) before comparing.
+    // `None` = field omitted (no change); compare with absent == empty.
     let system_prompt_changing = body
         .system_prompt
         .as_deref()
         .map(|new| new != agent.system_prompt.as_deref().unwrap_or(""))
         .unwrap_or(false);
 
-    // Rename validation: shape + namespace availability. Only fires when the
-    // title is actually changing — a no-op PUT with the same title shouldn't
-    // collide with itself.
+    // Validate only on change — a no-op PUT must not collide with itself.
     if title_changing {
         let new_title = body.title.as_deref().unwrap();
         if let Err(msg) = db::validate_agent_title(new_title) {
@@ -165,9 +154,7 @@ pub(super) async fn update_agent_handler(
         }
     }
 
-    // Model validation mirrors `create_agent_handler`'s — typos rejected
-    // synchronously so the user doesn't watch the agent flip to errored on
-    // its next dispatch.
+    // Reject model typos synchronously, not as an errored next dispatch.
     if let Some(m) = body.model.as_deref() {
         if !state.config.is_valid_model_value(m) {
             return unknown_model_error(m);
@@ -191,8 +178,7 @@ pub(super) async fn update_agent_handler(
 
     match db::update_agent(&state.pool, &id, &fields).await {
         Ok(Some(updated)) => {
-            // If the agent was renamed, inject a system notice into history so the
-            // LLM's attention is anchored to the new name on its next turn.
+            // On rename, inject a system notice so the LLM adopts its new name.
             if title_changing {
                 let notice = format!(
                     "[SYSTEM NOTICE] Your name has been changed from \"{}\" to \"{}\". Use the new name going forward.",
@@ -221,10 +207,7 @@ pub(super) async fn update_agent_handler(
                     },
                 );
             }
-            // A per-agent system-prompt change appends a passive history notice to
-            // only the edited agent so it re-reads its prompt on its next turn —
-            // no inbox message, so no dispatch is triggered. Skip ephemeral forks
-            // (one-shot, inherited prompt) for parity with the global fan-out.
+            // Passive notice only, no dispatch; skip ephemeral forks (fan-out parity).
             if system_prompt_changing && updated.ephemeral_parent_id.is_none() {
                 crate::api::settings::post_system_prompt_changed_notice(&state, &updated.id).await;
             }
@@ -243,7 +226,7 @@ pub(super) async fn list_agents(
         .status
         .as_deref()
         .and_then(|s| s.parse::<AgentStatus>().ok());
-    // If a specific status was requested but didn't parse, return 400
+    // Unparseable status filter → 400, not a silently unfiltered list.
     if query.status.is_some() && status_filter.is_none() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -299,11 +282,8 @@ pub(super) async fn stop_agent_handler(
     }
 }
 
-/// Canvas-wide STOP ALL — fans `stop_agent` across every non-terminated agent.
-/// Stops are best-effort per agent; a single per-agent error is logged and the
-/// loop continues. Emits one `AgentsStoppedAll` event with the final count, in
-/// addition to the per-agent `AgentStopped` events the underlying primitive
-/// already emits.
+/// STOP ALL — best-effort `stop_agent` across every non-terminated agent.
+/// Emits one `AgentsStoppedAll` on top of the per-agent `AgentStopped` events.
 pub(super) async fn stop_all_handler(State(state): State<AppState>) -> Response {
     let agents = match db::list_agents(&state.pool, None, false).await {
         Ok(a) => a,
@@ -344,21 +324,9 @@ pub(super) async fn stop_all_handler(State(state): State<AppState>) -> Response 
     .into_response()
 }
 
-/// Canvas-wide drain — fans out across every non-terminated agent. Two-pass
-/// ordering:
-///
-///   Pass 1: for each agent, `fail_outgoing_asks_and_emit` + `fail_user_callbacks_and_emit`.
-///           These fail callback rows + (for outgoing asks) write
-///           `callback_failed` cascade messages into responder inboxes as a
-///           DB-op side-effect.
-///   Pass 2: for each agent, `clear_inbox_inner` drains all unprocessed
-///           messages — sweeps up Pass 1's cascade byproducts AND any
-///           pre-existing queued work. The cascade-dedup guard in
-///           `apply_inbox_message_cascade` ensures Pass 2 doesn't double-emit
-///           events for callbacks Pass 1 already failed.
-///
-/// Pairs with `POST /dispatcher/pause` for the panic-button composition:
-/// pause first so the dispatcher can't pick up agents between passes.
+/// Canvas-wide drain, ordered: Pass 1 fails every outbound ask/user callback
+/// (cascading `callback_failed` into responder inboxes); Pass 2 drains all
+/// inboxes, sweeping those cascades (dedup-guarded). Pause the dispatcher first.
 pub(super) async fn clear_all_handler(State(state): State<AppState>) -> Response {
     let agents = match db::list_agents(&state.pool, None, false).await {
         Ok(a) => a,
@@ -391,8 +359,7 @@ pub(super) async fn clear_all_handler(State(state): State<AppState>) -> Response
                 .await;
     }
 
-    // Pass 2: drain every inbox. Catches Pass 1's cascade byproducts +
-    // any pre-existing queued work.
+    // Pass 2: drain every inbox (cascade byproducts + pre-existing work).
     let mut messages_deleted_total: u64 = 0;
     let mut inbound_callbacks_failed: u64 = 0;
     let mut auto_terminated_forks: u64 = 0;
@@ -434,11 +401,9 @@ pub(super) async fn clear_all_handler(State(state): State<AppState>) -> Response
     .into_response()
 }
 
-/// Clear an agent's `Errored` state so the dispatcher can pick it up again on
-/// the next tick. The original un-processed message stays queued (the executor
-/// errored before `mark_message_processed`), so the agent re-dispatches with
-/// the same context — operator decides whether to retry the same prompt or
-/// delete the message first via `DELETE /agents/:id/inbox/:msg_id`.
+/// Clear `Errored` so the dispatcher re-picks the agent up. The unprocessed
+/// message stays queued (same context on retry); delete it first via
+/// `DELETE /agents/:id/inbox/:msg_id` to skip it.
 pub(super) async fn retry_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -477,15 +442,9 @@ pub(super) async fn retry_agent_handler(
     }
 }
 
-/// Bring a terminated persistent agent back to `idle`. Keeps the agent's id +
-/// full history, but wakes it clean: any messages still queued when it died are
-/// drained so it doesn't immediately re-dispatch on a stale backlog — it idles
-/// until fresh input arrives. The workspace was deleted on termination, so a
-/// fresh empty one is recreated — file state does not survive a restore.
-///
-/// Guards: missing → 404; ephemeral fork → 409 (forks answer one question and
-/// die, by contract); not terminated → 409; name now taken by a live agent →
-/// 409 name_collision; persistent-agent cap reached → 429.
+/// Restore a terminated persistent agent to `idle`: history kept, inbox
+/// drained (wakes clean), workspace recreated empty (files don't survive).
+/// Guards: 404 missing; 409 fork/not-terminated/name-taken; 429 cap reached.
 pub(super) async fn restore_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -496,8 +455,7 @@ pub(super) async fn restore_agent_handler(
         Err(e) => return db_error(e),
     };
 
-    // Ephemeral forks are never revivable — they exist to answer one question
-    // and die. `is_revivable` encodes that shape contract.
+    // Ephemeral forks answer one question and die — never revivable.
     match db::is_revivable(&state.pool, &id).await {
         Ok(true) => {}
         Ok(false) => {
@@ -518,15 +476,12 @@ pub(super) async fn restore_agent_handler(
         );
     }
 
-    // The partial unique index on active agent titles would reject the
-    // status flip if a live agent now holds this name. Check first for a clean
-    // 409 the visualizer can surface inline (mirrors create/rename).
+    // Check name first for a clean 409 (unique index would reject the flip anyway).
     if let Err(msg) = db::check_agent_name_available(&state.pool, &agent.title).await {
         return error_response(StatusCode::CONFLICT, "name_collision", &msg);
     }
 
-    // Restoring re-admits a persistent agent, so it counts against the cap just
-    // like a fresh spawn.
+    // Restore counts against the persistent-agent cap like a fresh spawn.
     if state.config.limits.enabled {
         match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
             .await
@@ -543,12 +498,8 @@ pub(super) async fn restore_agent_handler(
         }
     }
 
-    // Drain whatever was queued when the agent died, BEFORE flipping it to
-    // idle — otherwise the dispatcher would re-pick it up on a stale backlog
-    // (old standard messages + `callback_failed` cascade notices) the moment it
-    // goes idle. A restored agent wakes clean, waiting for fresh input. Clearing
-    // while still terminated closes the dispatch race. The per-message cascade
-    // is idempotent (terminate already failed this agent's obligations).
+    // Drain the inbox BEFORE flipping to idle, or the dispatcher re-picks
+    // the stale backlog immediately. Cascade is idempotent.
     if let Err(e) = crate::api::messages::clear_inbox_inner(&state, &id).await {
         return db_error(e);
     }
@@ -565,8 +516,7 @@ pub(super) async fn restore_agent_handler(
         Err(e) => return db_error(e),
     }
 
-    // Workspace was recursively removed on termination; give the restored agent
-    // a fresh empty one so its file tools work on the next dispatch.
+    // Workspace was removed on termination; recreate empty for file tools.
     if state.config.workspace.enabled {
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
             .join("agents")
@@ -591,11 +541,7 @@ pub(super) async fn restore_agent_handler(
             role: agent.role.clone(),
         },
     );
-    // Mirror `retry`/`terminate`, which both pair their lifecycle event with an
-    // `AgentStatusChanged` — so a consumer tracking liveness purely via
-    // `status_changed` sees the terminated→idle flip. Emitted after
-    // `AgentRestored` so a client adding the node from that event has it present
-    // before the status update lands.
+    // Must follow `AgentRestored` so status-only consumers see an existing node.
     events::emit(
         &state.events,
         SystemEvent::AgentStatusChanged {
@@ -609,15 +555,13 @@ pub(super) async fn restore_agent_handler(
 
 #[derive(serde::Deserialize)]
 pub(super) struct ContinueConversationRequest {
-    /// Optional explicit name for the new agent. Omitted → auto-derived from
-    /// the source agent's title (`"<title> (continued)"`, uniquified).
+    /// Optional explicit name; omitted → `"<title> (continued)"`, uniquified.
     #[serde(default)]
     title: Option<String>,
 }
 
-/// Build a `"<base><suffix>"` title that fits within `MAX_AGENT_TITLE_LEN`,
-/// truncating `base` on a char boundary so a multibyte title can't be sliced
-/// mid-codepoint.
+/// `"<base><suffix>"` within `MAX_AGENT_TITLE_LEN`, truncating `base` on a
+/// char boundary so multibyte titles can't be sliced mid-codepoint.
 fn continued_title(base: &str, suffix: &str) -> String {
     let budget = db::MAX_AGENT_TITLE_LEN.saturating_sub(suffix.len());
     let mut b = base;
@@ -631,16 +575,9 @@ fn continued_title(base: &str, suffix: &str) -> String {
     format!("{}{}", b.trim_end(), suffix)
 }
 
-/// `POST /agents/{fork_id}/continue` — fork an ephemeral ask into a brand-new
-/// persistent agent that inherits the ask's full conversation (source history
-/// up to the ask snapshot + the question and answer). The new agent is
-/// independent: its own id, its own owned history, a fresh empty workspace, and
-/// no auto-terminate. Lets the user keep a one-off ask going as a real agent.
-///
-/// Works on a terminated fork too (forks auto-terminate after answering — the
-/// soft-deleted row keeps its snapshot + history). Guards: missing fork → 404;
-/// target isn't an ephemeral ask → 400; name collision on an explicit title →
-/// 409; persistent-agent cap reached → 429.
+/// `POST /agents/{fork_id}/continue` — materializes an ephemeral ask as a new
+/// persistent agent inheriting its full conversation (works on terminated
+/// forks too). Guards: 404 missing; 400 not-a-fork; 409 collision; 429 cap.
 pub(super) async fn continue_conversation_handler(
     State(state): State<AppState>,
     Path(fork_id): Path<String>,
@@ -652,9 +589,7 @@ pub(super) async fn continue_conversation_handler(
         Err(e) => return db_error(e),
     };
 
-    // Only an ephemeral fork carries the snapshot to materialize from. A
-    // persistent agent has no ask to continue — the chat tab already continues
-    // it in place.
+    // Only an ephemeral fork carries a snapshot to materialize from.
     if fork.ephemeral_parent_id.is_none() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -663,8 +598,7 @@ pub(super) async fn continue_conversation_handler(
         );
     }
 
-    // Resolve a unique title: caller-provided (validated) or auto-derived from
-    // the source title with a `(continued [N])` suffix.
+    // Unique title: caller-provided or auto `(continued [N])` suffix.
     let title = match body.title {
         Some(t) => {
             if let Err(msg) = db::validate_agent_title(&t) {
@@ -684,15 +618,11 @@ pub(super) async fn continue_conversation_handler(
                     format!(" (continued {n})")
                 };
                 let candidate = continued_title(&fork.title, &suffix);
-                // Auto-derived names still go through shape validation — a
-                // degenerate source title (e.g. one that trims to empty under
-                // the suffix budget) must never persist an invalid title.
+                // Auto-derived names still need validation (suffix trim can empty it out).
                 if db::validate_agent_title(&candidate).is_err() {
                     continue;
                 }
-                // Distinguish "taken" (try next) from a real DB error (bail) —
-                // `is_ok()` on the `Result<(), String>` variant would mask a
-                // 500 as a 409 after looping.
+                // Retry on taken; bail on DB error — don't mask a 500 as 409.
                 match db::is_agent_name_available(&state.pool, &candidate).await {
                     Ok(true) => {
                         chosen = Some(candidate);
@@ -704,8 +634,7 @@ pub(super) async fn continue_conversation_handler(
             }
             match chosen {
                 Some(t) => t,
-                // 99 continuations of one source already taken — absurd in
-                // practice. Surface a clean conflict rather than looping wider.
+                // All 99 suffixes taken — surface a clean conflict.
                 None => {
                     return error_response(
                         StatusCode::CONFLICT,
@@ -717,7 +646,7 @@ pub(super) async fn continue_conversation_handler(
         }
     };
 
-    // A continuation is a fresh persistent agent, so it counts against the cap.
+    // A continuation is a fresh persistent agent; counts against the cap.
     if state.config.limits.enabled {
         match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
             .await
@@ -739,8 +668,7 @@ pub(super) async fn continue_conversation_handler(
         Err(e) => return db_error(e),
     };
 
-    // Fresh empty workspace, same as a normal spawn / restore — inherited
-    // history may reference the source's files, which the new agent won't have.
+    // Fresh empty workspace: inherited history may reference files it lacks.
     if state.config.workspace.enabled {
         let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
             .join("agents")

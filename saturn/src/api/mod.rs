@@ -9,10 +9,7 @@ mod events;
 mod files;
 mod graph;
 mod history;
-// Public so test crates can construct `WatcherConfig` (and other typed
-// configs) when exercising integration-level paths. The structs are also
-// the wire shape clients see via `GET /agents/{id}/integrations`, so
-// making this `pub` reflects what's already external API.
+// Public so test crates can construct the typed configs; already the wire shape.
 pub mod integrations;
 mod messages;
 mod models;
@@ -32,11 +29,8 @@ use crate::Config;
 use crate::InterruptMap;
 use std::sync::{Mutex, RwLock};
 
-/// Operator-controlled pause flag shared between API handlers and the
-/// dispatcher loop. `paused` flips on `POST /dispatcher/pause` and gates
-/// every step of the dispatcher's per-tick body. `paused_since` is captured
-/// the moment the flag flips true (for visualizer "paused 47s ago" UI) and
-/// cleared on resume. In-memory only — restart implies unpaused.
+/// Operator pause flag for API handlers + dispatcher loop. `paused` gates
+/// every tick; `paused_since` set/cleared on pause/resume. In-memory only.
 #[derive(Debug, Default)]
 pub struct DispatcherControl {
     pub paused: bool,
@@ -62,38 +56,25 @@ pub struct AppState {
     pub interrupt_map: InterruptMap,
     pub session_key: Key,
     pub credential_key: Arc<CredentialKey>,
-    /// MCP supervisor. Per-canvas long-lived child-process owner;
-    /// `create_mcp_integration` and tool-list injection wire into it.
+    /// Per-canvas long-lived MCP child-process owner.
     pub mcp: McpSupervisor,
-    /// Watcher runtime — the same instance the dispatcher polls with. Held so
-    /// the REST `DELETE` of a watcher integration can cancel its in-flight poll
-    /// (reaping the subprocess tree now, not after `timeout_seconds`).
+    /// Same instance the dispatcher polls with — held so REST `DELETE` can
+    /// cancel an in-flight poll now, not after `timeout_seconds`.
     pub watcher: crate::watcher::WatcherRuntime,
-    /// Shared pause flag. Read by the dispatcher loop's top-of-tick gate
-    /// and mutated by `POST /dispatcher/pause` + `/resume`.
+    /// Shared pause flag; dispatcher reads at top-of-tick, pause/resume routes write it.
     pub dispatcher_control: Arc<Mutex<DispatcherControl>>,
-    /// BYOK provider API keys (Anthropic / OpenAI / Groq / …). Loaded from
-    /// the `credentials` table at startup, written by
-    /// `POST/DELETE /api/v1/provider-keys`, read by the genai service-target
-    /// resolver on every LLM dispatch. `RwLock` reads are uncontended in
-    /// practice (writes are operator-initiated, dispatches are read-only).
+    /// BYOK provider API keys — written by `/api/v1/provider-keys`, read by
+    /// the genai resolver on every dispatch (reads uncontended in practice).
     pub provider_keys: Arc<RwLock<ProviderKeys>>,
-    /// DB-overlaid tier model + default-tier settings. Loaded from the
-    /// `settings` table at startup, written by `POST/DELETE
-    /// /api/v1/settings/tier-models` and `POST /api/v1/settings/models/default`.
-    /// Read by the dispatcher per turn to resolve the agent's tier alias to
-    /// a genai model string. Same hot-path RwLock pattern as `provider_keys`.
+    /// DB-overlaid tier model + default-tier settings; written via the
+    /// settings endpoints, read per turn to resolve tier alias → model string.
     pub tiers: Arc<RwLock<ResolvedTiers>>,
-    /// Live per-dispatch model override map (custom-provider model genai-name
-    /// → endpoint + decrypted key, plus the built-in/operator entries). Shared
-    /// `Arc<RwLock>` with the genai resolver; the `/api/v1/custom-providers`
-    /// CRUD handlers rewrite it so new models dispatch on the next call with
-    /// no restart. Same hot-path RwLock pattern as `provider_keys`.
+    /// Live per-dispatch model override map, shared with the genai resolver;
+    /// custom-provider CRUD rewrites it so new models dispatch with no restart.
     pub models_overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
 }
 
-/// `axum_extra`'s `SignedCookieJar` extractor reads its `Key` from the
-/// application state via `FromRef`.
+/// `axum_extra`'s `SignedCookieJar` extractor reads its `Key` from state via `FromRef`.
 impl FromRef<AppState> for Key {
     fn from_ref(state: &AppState) -> Self {
         state.session_key.clone()
@@ -117,18 +98,10 @@ fn db_error(e: sqlx::Error) -> Response {
     )
 }
 
-/// Upper bound for `limit` on paginated queries. Stops a malformed/malicious
-/// caller from asking the DB to return millions of rows in one response.
+/// Upper bound for `limit` on paginated queries — caps rows per response.
 const MAX_PAGINATION_LIMIT: i64 = 500;
 
-/// Validate `limit` / `offset` query params on paginated endpoints.
-/// - `offset` must be >= 0
-/// - `limit` must be > 0 and <= MAX_PAGINATION_LIMIT
-///
-/// Returns a 400 response on violation. `Err` is `Response` (heavy because
-/// it carries a `Body`) — boxing it would cost an alloc per error path
-/// without removing the underlying Response weight; the API-layer pattern
-/// is consistent across the module.
+/// Validate `limit`/`offset` on paginated endpoints; 400 on violation.
 #[allow(clippy::result_large_err)]
 fn validate_pagination(limit: i64, offset: i64) -> Result<(), Response> {
     if offset < 0 {
@@ -155,13 +128,8 @@ fn validate_pagination(limit: i64, offset: i64) -> Result<(), Response> {
     Ok(())
 }
 
-/// Load an agent by id and reject if missing or terminated. Centralizes the
-/// 404 `not_found` + 409 `agent_terminated` guard reused by every endpoint
-/// that mutates an existing live agent (inbox post, priority post, agent
-/// update). `terminated_message` is the human-readable detail on the 409 —
-/// call sites historically differ in wording ("send messages to" vs "update")
-/// so it's a parameter. Error codes and status codes are part of the public
-/// API contract — preserve them on changes.
+/// Loads an agent; 404 `not_found` / 409 `agent_terminated` (detail from
+/// `terminated_message`). Codes/statuses are API contract — preserve them.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn require_live_agent(
     pool: &SqlitePool,
@@ -184,14 +152,9 @@ pub(crate) async fn require_live_agent(
     }
 }
 
-/// `require_live_agent` plus an ephemeral-fork rejection, for endpoints that
-/// fork off a *persistent* agent (`POST /agents/{id}/ask`,
-/// `POST /agents/{id}/use_skill`). Codes differ per endpoint
-/// (`target_*` vs `host_*`), so the caller supplies the code prefix and the
-/// human-readable details; the helper owns the code shapes
-/// (`<prefix>_not_found` / `<prefix>_terminated` / `<prefix>_is_ephemeral_fork`)
-/// and the statuses (404 / 400 / 400). Both are part of the public API
-/// contract — preserve them on changes.
+/// `require_live_agent` + ephemeral-fork rejection, for endpoints forking a
+/// *persistent* agent. Caller supplies code prefix + details; helper owns
+/// `<prefix>_{not_found,terminated,is_ephemeral_fork}` / 404/400/400 — API contract.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn require_live_persistent_agent(
     pool: &SqlitePool,
@@ -223,8 +186,7 @@ pub(crate) async fn require_live_persistent_agent(
 }
 
 /// Verify each path canonicalizes to a location inside `uploads_dir`.
-/// Plain-string error so callers (HTTP layer + tool layer) can shape it
-/// however they need — HTTP wraps to `(StatusCode, JSON)`, tool returns as-is.
+/// Plain-string error so HTTP and tool callers can shape it independently.
 pub(crate) fn validate_attachments_in_uploads_dir(
     paths: &[String],
     uploads_dir: &str,
@@ -261,10 +223,7 @@ pub fn router(state: AppState) -> Router {
     let max_upload_bytes = state.config.uploads.max_file_size_bytes;
     let import_max_bytes = state.config.database.import_max_bytes;
 
-    // CORS with credentials: methods and headers MUST be enumerated (not Any)
-    // when `allow_credentials(true)` is set — the browser spec forbids the
-    // combination. The visualizer sends session cookies via fetch/EventSource
-    // with `credentials: "include"` / `withCredentials: true`.
+    // `allow_credentials(true)` forbids `Any` for methods/headers (browser spec).
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| {
             origin
@@ -287,9 +246,7 @@ pub fn router(state: AppState) -> Router {
         ])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION]);
 
-    // Routes that require a valid session cookie. `route_layer` is applied
-    // only to routes registered BEFORE the call, so the public `/login`
-    // route (merged afterward) is NOT gated.
+    // `route_layer` only gates routes registered before it; later merges are ungated.
     let authed = Router::new()
         .merge(agents::routes())
         .merge(messages::routes())
@@ -315,22 +272,16 @@ pub fn router(state: AppState) -> Router {
             auth::require_auth,
         ));
 
-    // The GitHub OAuth callback is deliberately public. It handles its own
-    // session-cookie resolution internally and redirects to
-    // `post_auth_redirect?github_auth=error&code=session_lost` when the session
-    // is missing or stale, rather than letting the auth middleware return raw
-    // 401 JSON to the browser (which is a terrible UX after a DB reset).
+    // GitHub OAuth callback is deliberately public: it resolves the session
+    // itself, redirecting on missing/stale session instead of a raw 401 JSON.
     let api = Router::new()
         .merge(auth::public_routes())
         .merge(auth_github::public_routes())
         .merge(authed)
         .layer(DefaultBodyLimit::max(1_048_576)); // /api/v1 ceiling: 1MB
 
-    // `/webhooks/{token}` is a public, un-authenticated endpoint. It lives
-    // outside `/api/v1` so external services (Stripe / Zapier / GitHub /
-    // forms) can post without a session cookie. Auth is the URL token. Body
-    // limit is set inside the module (64KB, tighter than /api/v1 because
-    // anyone with a leaked URL can fire it).
+    // `/webhooks/{token}` is public, outside `/api/v1`: external senders
+    // can't carry cookies, so auth is the URL token; module caps body at 64KB.
     Router::new()
         .nest("/api/v1", api)
         .merge(webhooks::routes())

@@ -1,14 +1,9 @@
 //! Skill system — server-side storage, parsing, validation, indexing.
 //!
-//! Phase 1 ships storage + REST scaffolding without an agent surface; phase 2
-//! adds the `use_skill` tool, phase 3 adds authoring, phase 4 adds the
-//! meta-scout.
-//!
-//! The on-disk format is **byte-compatible** with Anthropic's Claude Skills:
-//! `{config.skills.dir}/<name>/SKILL.md` carries YAML frontmatter + markdown
-//! body; supporting files sit alongside. A Saturn-only `_saturn.yaml` sidecar
-//! tracks provenance (created_by_agent_id, created_at, updated_at) so the
-//! SKILL.md frontmatter stays clean for export back to Claude Code.
+//! On-disk format is byte-compatible with Anthropic's Claude Skills:
+//! `{config.skills.dir}/<name>/SKILL.md` (YAML frontmatter + markdown body,
+//! supporting files alongside). A Saturn-only `_saturn.yaml` sidecar carries
+//! provenance so SKILL.md frontmatter stays export-clean.
 
 pub mod index;
 pub mod invoke;

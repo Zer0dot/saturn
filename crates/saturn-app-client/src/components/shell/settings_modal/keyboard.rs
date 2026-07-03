@@ -7,21 +7,16 @@ use wasm_bindgen::JsCast;
 use crate::helpers::dom::{add_listener_with_capture, ListenerHandle};
 use crate::models::{Action, KeyBinding, Keymap};
 
-/// Rebind UI for the window-level keyboard shortcuts. Clicking a row captures
-/// the next key chord; Esc cancels capture without rebinding.
+/// Rebind UI: click a row to capture the next key chord; Esc cancels.
 #[component]
 pub fn KeyboardSection() -> Element {
     let mut keymap = use_context::<Signal<Keymap>>();
     let mut capturing = use_signal(|| None::<Action>);
     let mut conflict = use_signal(|| None::<String>);
 
-    // While a row is capturing, a capture-phase `window` keydown listener grabs
-    // the next chord and consumes the event (stop_immediate_propagation +
-    // prevent_default). Capture phase fires before any bubble-phase window
-    // listener, so neither the global shortcut listener nor ModalBackdrop's
-    // Esc-to-close acts on the key being bound. It also doesn't rely on the
-    // clicked button keeping DOM focus (which Safari doesn't grant on click).
-    // RAII-removed when capture ends (signal flips to None) or the panel unmounts.
+    // Capture-phase keydown consumes the event before bubble-phase listeners
+    // (global shortcuts, ModalBackdrop's Esc-close); also sidesteps relying on
+    // button focus (no-op on Safari). RAII-removed on capture end or unmount.
     let listener: Rc<RefCell<Option<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(None)));
     {
         let listener = listener.clone();
@@ -57,8 +52,7 @@ pub fn KeyboardSection() -> Element {
                     kev.shift_key(),
                     kev.alt_key(),
                 );
-                // Clone out before mutating so no keymap read guard is held
-                // across the rebind/set.
+                // Clone first — avoid holding keymap read guard across rebind/set.
                 let Ok(mut m) = keymap.try_read().map(|k| k.clone()) else {
                     return;
                 };

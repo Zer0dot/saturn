@@ -1,12 +1,7 @@
-//! `update_http_integration` agent tool.
-//!
-//! Partial mutation of an HTTP integration's mutable config fields plus the
-//! top-level title (`name`). `auth_kind` is intentionally immutable —
-//! changing it would race with in-flight HTTP calls and orphan the credential.
-//! Force the agent through delete + recreate (mirrors `update_schedule`'s
-//! one-shot rejection pattern).
-//!
-//! Auth: caller must be the creator OR currently attached.
+//! `update_http_integration` agent tool: partial mutation of HTTP integration
+//! config + title. `auth_kind` is immutable — changing it would race
+//! in-flight calls and orphan the credential; use delete + recreate instead.
+//! Auth: caller must be creator OR currently attached.
 
 use super::{validate_http_integration_tool_name, ToolContext, ToolResult};
 use crate::db;
@@ -82,9 +77,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return e,
     };
 
-    // Reject auth_kind early with a delete-and-recreate hint, mirroring
-    // update_schedule's one-shot rejection (clearer than an "unknown field"
-    // additionalProperties error).
     if args.get("auth_kind").is_some() {
         return ToolResult::Error(
             "auth_kind is not mutable. To change auth, call delete_http_integration then \
@@ -116,25 +108,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         );
     }
 
-    // SSRF guard: if the URL is being updated, validate the new value before
-    // any DB writes. Mirrors `create_http_integration`'s gate so an agent
-    // can't create-benign-then-edit-malicious to reach 169.254.169.254 etc.
+    // SSRF guard on updated URL (mirrors create's gate) — blocks
+    // create-benign-then-edit-malicious against internal/metadata IPs.
     if let Some(u) = new_url {
         if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(u) {
             return ToolResult::Error(format!("URL rejected: {}", reason));
         }
     }
 
-    // Forbidden-header gate on updated headers — same rule as create, so
-    // update isn't the loophole that smuggles Authorization/Cookie/Host into
-    // stored config.
+    // Forbidden-header gate on updated headers (same as create) — blocks
+    // Authorization/Cookie/Host smuggling via the update path.
     if let Some(obj) = new_headers.as_ref().and_then(|v| v.as_object()) {
         if let Err(msg) = super::ssrf_guard::validate_header_names(obj.keys().map(String::as_str)) {
             return ToolResult::Error(msg);
         }
     }
 
-    // Normalize/validate method up front.
     let new_method = if let Some(m) = new_method_raw {
         let upper = m.to_uppercase();
         if !matches!(upper.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
@@ -148,7 +137,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None
     };
 
-    // Look up integration + verify it's an HTTP one.
     let integration = match db::get_integration(ctx.pool, integration_id).await {
         Ok(Some(i)) => i,
         Ok(None) => {
@@ -167,7 +155,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(msg);
     }
 
-    // Tool-name collision check (only when actually changing).
     if let Some(tn) = new_tool_name {
         let current_tn = integration
             .config
@@ -182,7 +169,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
-    // Build the new config JSON, merging the partial update onto existing.
     let mut config = integration.config.clone();
     let obj = match config.as_object_mut() {
         Some(o) => o,
@@ -218,7 +204,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         fields_changed.push("tool_description".into());
     }
 
-    // `name` lives in the top-level integrations.title column, NOT the config blob.
+    // `name` lives in integrations.title, not the config blob.
     let title_arg = if let Some(n) = new_name {
         fields_changed.push("name".into());
         Some(n)
@@ -226,8 +212,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         None
     };
 
-    // Only re-serialize config if any config-blob field changed; passing
-    // Some("") would clobber it with an empty string.
+    // Re-serialize only if config changed; empty string would clobber it.
     let config_changed = fields_changed.iter().any(|f| f != "name");
     let config_str = if config_changed {
         match serde_json::to_string(&config) {

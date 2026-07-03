@@ -6,13 +6,7 @@ use crate::helpers::format::truncate_text;
 use crate::models::{CustomProvider, ToastKind, ToastState};
 use crate::net::api;
 
-// ============================================================================
-// Custom providers — user-registered OpenAI-compatible endpoints. Distinct from
-// the BYOK "API Keys" section above: a separate Saturn store, its own key,
-// never surfaced in `/provider-keys`. List is fetched lazily on Settings open
-// and refetched after each mutation; the spawn picker stays fresh via the
-// `models.updated` SSE handler.
-// ============================================================================
+// Custom providers: separate from BYOK; lazy-fetched, refetched on mutation.
 
 #[component]
 pub fn CustomProvidersSection() -> Element {

@@ -1,8 +1,7 @@
 //! Watcher integration detail modal — read-only.
 //!
-//! `update_watcher` / `delete_watcher` agent tools own the lifecycle. Saturn
-//! REST PUT only accepts `kind=http` config_patch. Removal still works
-//! (DELETE handles both detach and hard-delete).
+//! `update_watcher`/`delete_watcher` agent tools own the lifecycle; REST PUT
+//! only accepts `kind=http` config_patch. Removal still works via DELETE.
 
 use dioxus::prelude::*;
 
@@ -64,8 +63,7 @@ pub fn WatcherDetailModal(integration: Integration, on_close: EventHandler<()>) 
         });
     };
 
-    // Status badge — derived from enabled + consecutive_errors. Mirrors the
-    // wire-side derivation rule: idle (never polled) / enabled / errors / disabled.
+    // Mirrors wire-side status derivation: paused > errors > idle > enabled.
     let (badge_text, badge_class) = if !cfg.enabled {
         ("paused", "bg-gray-800 text-gray-400")
     } else if cfg.consecutive_errors > 0 {

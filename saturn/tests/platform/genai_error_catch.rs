@@ -1,14 +1,9 @@
-//! Behavioral coverage for the executor's genai-error halt path and the
-//! `POST /agents/:id/retry` endpoint.
-//!
-//! Locks the contract:
-//! - When the executor returns `ExecutorError::Llm(_)`, the dispatcher's
-//!   catch path transitions the agent to `Errored` with the error message
-//!   persisted in `agents.error_message`, fires `AgentStatusChanged` +
-//!   `AgentErrored` SSE events, and skips the Executing→Idle flip.
-//! - Errored agents are excluded from `list_ready_agents`.
-//! - `POST /retry` clears the errored state, emits `AgentStatusChanged{idle}`,
-//!   and returns 200. 409 for non-errored; 404 for missing.
+//! Behavioral coverage for the executor's genai-error halt path and
+//! `POST /agents/:id/retry`. Locks the contract:
+//! - `ExecutorError::Llm` transitions the agent to `Errored`, persists
+//!   `agents.error_message`, fires `AgentStatusChanged`+`AgentErrored`,
+//!   skips the Executing→Idle flip, and is excluded from `list_ready_agents`.
+//! - `POST /retry` clears it (200); 409 if not errored, 404 if missing.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -43,9 +38,7 @@ async fn set_agent_errored_persists_error_message_and_status() {
 
 #[tokio::test]
 async fn set_agent_errored_filters_on_executing_status() {
-    // Idle / Terminated / already-Errored agents must not be retroactively
-    // halted by a race with set_agent_errored. The filter on status='executing'
-    // is the race guard.
+    // status='executing' filter guards against retro-halting non-executing agents.
     let pool = crate::common::test_pool().await;
     let idle = crate::common::create_test_agent(&pool, "idle", None).await;
     let updated = db::set_agent_errored(&pool, &idle.id, "test")
@@ -92,9 +85,7 @@ async fn clear_agent_error_filters_on_errored_status() {
 
 #[tokio::test]
 async fn errored_agent_excluded_from_list_ready_agents() {
-    // An errored agent with an unprocessed inbox message must NOT be picked
-    // by the dispatcher's selection query — otherwise the bug we just closed
-    // (silent re-dispatch loop) returns.
+    // Errored agent with unprocessed inbox must not be picked by list_ready_agents.
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "victim", None).await;
     set_executing(&pool, &agent.id).await;
@@ -142,8 +133,7 @@ async fn retry_endpoint_clears_errored_state_and_returns_200() {
 
 #[tokio::test]
 async fn retry_endpoint_returns_409_for_non_errored_agent() {
-    // Idle / Executing / Terminated all return 409. Locks the conflict
-    // contract — retry only applies to errored agents.
+    // Idle/Executing/Terminated all return 409 — retry only applies to errored agents.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let idle = crate::common::create_test_agent(&pool, "idle", None).await;
     let executing = crate::common::create_test_agent(&pool, "executing", None).await;
@@ -199,9 +189,7 @@ async fn retry_endpoint_returns_404_for_missing_agent() {
 
 #[tokio::test]
 async fn agent_errored_sse_carries_error_message() {
-    // Drive the dispatcher's halt helper directly and assert both events
-    // land on the broadcast channel with the right shape. Avoids spinning
-    // up a fake genai client to exercise the integration end-to-end.
+    // Drives the halt helper directly to assert event shape sans a fake genai client.
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "victim", None).await;
     set_executing(&pool, &agent.id).await;
@@ -245,11 +233,8 @@ async fn agent_errored_sse_carries_error_message() {
 
 #[tokio::test]
 async fn halt_helper_filters_on_executing_and_skips_events_when_status_lost() {
-    // Race: agent gets terminated mid-turn before halt_agent_on_llm_error
-    // runs. The status filter on `executing` loses → no row update → no SSE
-    // events. The helper returns true for the idle_set flag (so the worker
-    // doesn't try to set it on what's now a terminated row), but emits
-    // nothing.
+    // Race: agent terminates mid-turn before halt runs; `executing` filter loses →
+    // no row update/SSE, but still returns true (worker won't reset a terminated row).
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "victim", None).await;
     set_executing(&pool, &agent.id).await;
@@ -265,8 +250,7 @@ async fn halt_helper_filters_on_executing_and_skips_events_when_status_lost() {
     let (tx, mut rx) = broadcast::channel::<SystemEvent>(16);
     let _ok_to_set_idle = halt_agent_on_llm_error(&pool, &tx, &agent.id, "boom").await;
 
-    // No events should fire — the agent was already Terminated when the
-    // halt landed. (Ok(false) branch in set_agent_errored.)
+    // No events fire — agent was already Terminated (Ok(false) branch).
     assert!(rx.try_recv().is_err());
 
     let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
@@ -279,9 +263,7 @@ async fn halt_helper_filters_on_executing_and_skips_events_when_status_lost() {
 
 #[tokio::test]
 async fn retried_agent_redispatches_with_same_unprocessed_message() {
-    // Round-trip: error → retry → message still queued → next list_ready_agents
-    // tick picks it up. Locks the "retry re-dispatches with the same context"
-    // contract that the user picked at spec-time.
+    // Round-trip: error → retry → queued message is picked up again (same context).
     let pool = crate::common::test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "worker", None).await;
     set_executing(&pool, &agent.id).await;
@@ -290,14 +272,11 @@ async fn retried_agent_redispatches_with_same_unprocessed_message() {
         .await
         .unwrap();
 
-    // Excluded while errored:
     let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(ready.iter().all(|a| a.id != agent.id));
 
-    // Operator retries:
     db::clear_agent_error(&pool, &agent.id).await.unwrap();
 
-    // Now picked up:
     let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
         ready.iter().any(|a| a.id == agent.id),

@@ -22,14 +22,10 @@ pub fn EdgeLine(
         None => return rsx! {},
     };
 
-    // Saturn brief: edges are faint gold whispers, 0.8px flat. Keep a hint
-    // of log-scale weighting on top of that so high-traffic edges read with
-    // slightly more presence — `0.8 + ln(1+count) * 0.15` lands at 0.8 for
-    // a fresh edge, ~1.15 at 10 messages, ~1.5 at 100. Subtle.
+    // Log-scale weight: 0.8 at a fresh edge, ~1.15 at 10 msgs, ~1.5 at 100.
     let thickness = 0.8 + (1.0 + message_count as f64).ln() * 0.15;
 
-    // Pending-callback edges pop in amber so a live ask is unmissable;
-    // resolved edges sit in the brief's gold-rgba whisper tone.
+    // Pending-callback edges pop amber (unmissable); resolved ones stay whisper-gold.
     let (stroke, dash) = if pending_callback {
         ("rgba(232,154,60,0.85)", "8,4")
     } else {
@@ -51,9 +47,8 @@ pub fn EdgeLine(
     }
 }
 
-/// Dotted blue edge from an `ask_agent` asker to the target while a fork is
-/// answering. Renders only the asker→target line, not the fork — the fork
-/// itself orbits the target. Removed when the callback resolves.
+/// Dashed edge from an `ask_agent` asker to the target while a fork answers
+/// (the fork itself orbits the target, rendered elsewhere). Removed on resolve.
 #[component]
 pub fn AskedEdgeLine(asker_id: String, target_id: String) -> Element {
     let positions = use_context::<Signal<NodePositions>>();
@@ -74,8 +69,7 @@ pub fn AskedEdgeLine(asker_id: String, target_id: String) -> Element {
             y1: "{y1}",
             x2: "{x2}",
             y2: "{y2}",
-            // Saturn voice: gold-dashed comm channel. Higher opacity than
-            // resolved edges so the transient ask reads as live.
+            // Higher opacity than resolved edges so the transient ask reads as live.
             stroke: "rgba(212,168,87,0.75)",
             stroke_width: "1.2",
             stroke_dasharray: "4,4",
