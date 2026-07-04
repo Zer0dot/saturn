@@ -281,9 +281,8 @@ fn summary_banner_carries_pretail_token_count() {
 }
 
 #[tokio::test]
-async fn summary_sorts_before_tail_under_created_at_order() {
-    // Ordered by created_at, not rowid — naive now() would sort summary after
-    // tail under ASC, so it's pinned to min(tail)-1.
+async fn summary_created_at_sorts_before_tail_timestamps() {
+    // Tail rows keep their original timestamps and clients display them; a `now()` summary would render as newer than the tail below it. Invariant: summary's created_at is min(tail.created_at) - 1.
     let pool = test_pool().await;
     let agent = db::create_agent(&pool, "ts-order", None, None, None, None, None, None, false)
         .await
@@ -371,5 +370,68 @@ async fn replace_history_prefix_rejects_non_positive_rowid() {
     assert!(
         msg.contains("non-positive"),
         "expected error to name non-positive rowid; got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn compaction_reissues_seqs_above_the_precompaction_max() {
+    // `seq` is never reused, so rows written after/by a compaction carry seqs strictly greater than any already served. Without AUTOINCREMENT, the delete-then-reinsert in both replace paths would reuse freed table-max rowids, colliding with seqs clients dedup on.
+    let pool = test_pool().await;
+    let agent = db::create_agent(
+        &pool,
+        "seq-agent",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for m in &[
+        user_msg("u1"),
+        assistant_text("a1"),
+        user_msg("u2"),
+        assistant_text("a2"),
+    ] {
+        db::append_history_message(&pool, &agent.id, m, None, Some("user"))
+            .await
+            .unwrap();
+    }
+
+    let rowids = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
+    let max_before_prefix = *rowids.last().unwrap();
+    let tail_start = rowids[2];
+
+    // Prefix compaction: summary + re-inserted tail all get fresh seqs.
+    db::replace_history_prefix_with_summary(
+        &pool,
+        &agent.id,
+        &assistant_text("summary"),
+        tail_start,
+    )
+    .await
+    .unwrap();
+    let after_prefix = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
+    assert_eq!(after_prefix.len(), 3, "expected [summary, u2, a2]");
+    assert!(
+        after_prefix.iter().all(|r| *r > max_before_prefix),
+        "prefix compaction must issue seqs above the pre-compaction max \
+         ({max_before_prefix}); got {after_prefix:?}"
+    );
+
+    // Whole-history compaction: the single summary row too.
+    let max_before_full = *after_prefix.last().unwrap();
+    db::replace_history_with_summary(&pool, &agent.id, &assistant_text("full summary"))
+        .await
+        .unwrap();
+    let after_full = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
+    assert_eq!(after_full.len(), 1);
+    assert!(
+        after_full[0] > max_before_full,
+        "full compaction must issue a seq above the pre-compaction max \
+         ({max_before_full}); got {after_full:?}"
     );
 }

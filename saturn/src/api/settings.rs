@@ -102,27 +102,24 @@ pub(crate) async fn post_system_prompt_changed_notice(state: &AppState, agent_id
     }
 
     let msg = ChatMessage::user(SYSTEM_PROMPT_CHANGED_NOTICE);
-    if let Err(e) =
-        db::append_history_message(&state.pool, agent_id, &msg, None, Some("system")).await
+    let row = match db::append_history_message(&state.pool, agent_id, &msg, None, Some("system"))
+        .await
     {
-        tracing::warn!(agent_id = %agent_id, error = %e, "Failed to append system-prompt-changed notice to history");
-        return;
-    }
-    let mut entry = serde_json::to_value(&msg).unwrap_or_default();
-    if let Some(obj) = entry.as_object_mut() {
-        obj.insert(
-            "created_at".to_string(),
-            serde_json::json!(chrono::Utc::now().timestamp()),
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(agent_id = %agent_id, error = %e, "Failed to append system-prompt-changed notice to history");
+            return;
+        }
+    };
+    if let Some(entry) = events::history_entry_json(&msg, "system", &row) {
+        events::emit(
+            &state.events,
+            SystemEvent::AgentHistoryUpdated {
+                agent_id: agent_id.to_string(),
+                entry,
+            },
         );
-        obj.insert("from".to_string(), serde_json::json!("system"));
     }
-    events::emit(
-        &state.events,
-        SystemEvent::AgentHistoryUpdated {
-            agent_id: agent_id.to_string(),
-            entry,
-        },
-    );
 }
 
 /// True if a stored row is the sysprompt-changed notice; compares

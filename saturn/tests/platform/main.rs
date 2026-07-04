@@ -4,6 +4,7 @@ mod common;
 mod compaction_tail;
 mod dispatcher_pause;
 mod genai_error_catch;
+mod history_seq_emit;
 mod mcp_supervisor;
 mod per_agent_model;
 mod system_prompt_notice;

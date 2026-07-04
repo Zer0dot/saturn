@@ -1034,7 +1034,7 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 **Query params:**
 - `limit` (optional, i64, default `200`, max `500`)
 - `offset` (optional, i64, default `0`)
-- `order` (optional, `"asc"` | `"desc"`, default `"asc"`) — sort by `created_at`. Use `"desc"` to fetch the most-recent N entries (chat-style pagination); `offset` then walks backward into older entries. Default preserves chronological order for existing callers.
+- `order` (optional, `"asc"` | `"desc"`, default `"asc"`) — sort by `seq` (insertion order). Use `"desc"` to fetch the most-recent N entries (chat-style pagination); `offset` then walks backward into older entries. Default preserves chronological order for existing callers.
 
 **Errors:**
 - `404 not_found` (JSON `{error, code}`) — agent ID does not exist.
@@ -1047,13 +1047,15 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
   "role": "system | user | assistant | tool",
   "content": "string | ContentPart[]",
   "created_at": 0,
+  "seq": 0,
   "from": "system | self | user:<user_id>:<display_name> | <agent_id>:<title>"
 }
 ```
 
+- `seq`: monotonic per-agent insertion order — the authoritative ordering key (`created_at` is second-precision and ties). Not dense (gaps are normal); values are never reused: rows re-inserted by compaction get fresh, still-ascending values, and existing values are preserved verbatim across backup/restore. Matches the `seq` on the corresponding `agent.history_updated` SSE entry. Note that compaction *replaces* history (old entries disappear and the surviving tail is re-issued under new seqs) — refetch on `agent.compaction_completed` rather than diffing by seq across it.
 - `from`: identifies the source — `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents.
 
-Content can be a plain string or an array of structured parts (text, tool_call, tool_response). Binary content (images, PDFs) is never stored in history — it is replaced with `[File: filename (mime/type)]` text placeholders at storage time. Use `GET /files/{filename}` to retrieve the actual file. The `created_at` and `from` fields are added at storage time.
+Content can be a plain string or an array of structured parts (text, tool_call, tool_response). Binary content (images, PDFs) is never stored in history — it is replaced with `[File: filename (mime/type)]` text placeholders at storage time. Use `GET /files/{filename}` to retrieve the actual file. The `created_at`, `seq`, and `from` fields are added at storage time.
 
 **Status:** 200, 404 (`not_found`), 500
 

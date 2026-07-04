@@ -10,8 +10,9 @@ use crate::helpers::format::relative_time;
 use crate::helpers::hooks::use_tick;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
-    CurrentUserState, FilesState, GraphState, HistoryEntry, HistoryStreamState, PendingSend,
-    PendingSendsState, SimState, StreamingState, ToastState, UiState,
+    merge_history_entries, CurrentUserState, FilesState, GraphState, HistoryEntry,
+    HistoryStreamState, PendingSend, PendingSendsState, SimState, StreamingState, ToastState,
+    UiState,
 };
 use crate::net::api;
 
@@ -111,14 +112,13 @@ pub fn HistoryView(agent_id: String) -> Element {
                     if (batch.len() as u32) < batch_size {
                         all_loaded.set(true);
                     }
-                    // Drain SSE entries that arrived while REST was in flight
-                    // (dedup vs REST) — closes the race where an SSE event
-                    // outraces its own REST persistence.
+                    // Drain SSE entries that arrived while REST was in flight; the seq-aware merge dedups against REST and slots stragglers into insertion order, closing the race where an SSE event outruns its own REST persistence.
                     let pending = history_stream.write().take(&id);
-                    for entry in pending {
-                        if !batch.contains(&entry) {
-                            batch.push(entry);
-                        }
+                    merge_history_entries(&mut batch, pending);
+                    // Reconcile optimistic bubbles against the finalized user rows actually present in this batch, matched by body text. A whole-batch count would clear a still-queued standard send (no history row until its turn runs) that persists across a card re-open; matching drops only bubbles whose row landed — including one POSTed just before open that REST already returned.
+                    let row_texts = user_row_texts(&batch);
+                    if !row_texts.is_empty() {
+                        pending_sends.write().reconcile_matching(&id, &row_texts);
                     }
                     // Populate FilesState from fetched entries; SSE covers live
                     // entries, this covers pre-session history on card open.
@@ -207,26 +207,23 @@ pub fn HistoryView(agent_id: String) -> Element {
     // `streaming.streams`, so stream_end + history_appended swap atomically.
     let aid_effect = agent_id.clone();
     use_effect(move || {
-        // Drain branch: SSE buffer → entries.
+        // Drain branch: SSE buffer → entries. The seq-aware merge dedups on
+        // per-row identity (not struct equality), so two identical messages
+        // landing in the same epoch second both survive.
         if initial_loaded() && history_stream.read().has_pending(&aid_effect) {
             let pending = history_stream.write().take(&aid_effect);
             if !pending.is_empty() {
-                let current = entries.read().clone();
-                let fresh: Vec<HistoryEntry> = pending
-                    .into_iter()
-                    .filter(|entry| !current.contains(entry))
-                    .collect();
+                let mut merged = entries.read().clone();
+                let fresh: Vec<HistoryEntry> = merge_history_entries(&mut merged, pending);
                 if !fresh.is_empty() {
-                    let user_msg_count = fresh
-                        .iter()
-                        .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
-                        .count();
+                    // Drain releases one bubble per freshly-arrived user row only (the REST batch was already reconciled on initial load).
+                    let user_msg_count = count_user_entries(&fresh);
                     if user_msg_count > 0 {
                         pending_sends.write().reconcile(&aid_effect, user_msg_count);
                     }
 
                     let new_count = fresh.len() as u32;
-                    entries.write().extend(fresh);
+                    entries.set(merged);
                     offset.set(offset() + new_count);
                     // Atomic swap: finalized entry replaces the streaming
                     // bubble; clearing `typewriter_anim_id` cancels the rAF loop.
@@ -336,9 +333,11 @@ pub fn HistoryView(agent_id: String) -> Element {
                                 }
                             }
                             let new_count = batch.len() as u32;
+                            // Merge the older page (first) with held entries through the seq-aware dedup: an append landing between page fetches shifts the DESC offset, so the page's newest rows can repeat the oldest held ones. Plain concat would double-render them.
                             let mut combined = batch;
-                            combined.extend(entries.read().iter().cloned());
+                            merge_history_entries(&mut combined, entries.read().clone());
                             entries.set(combined);
+                            // offset is the REST pagination cursor (rows fetched), independent of client-side dedup.
                             offset.set(current_offset + new_count);
 
                             // Restore scroll position after prepend
@@ -482,20 +481,7 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Optimistic sends render as normal "sent" bubbles, reconciled away
-            // when the finalized history row arrives; a failed POST flips to
-            // an inline error instead.
-            for send in pending_for_agent.iter() {
-                PendingSendBubble {
-                    key: "pending-{send.id}",
-                    send: send.clone(),
-                    sender_name: optimistic_name.clone(),
-                    sender_color: optimistic_color.clone(),
-                }
-            }
-
-            // Compacting takes priority over generic executing; amber matches
-            // the compaction ring on the node.
+            // Activity indicator. Compacting takes priority over generic executing (which hides while StreamingPreview takes over); amber matches the compaction ring on the node.
             if agent_compacting {
                 div {
                     class: "flex justify-start",
@@ -520,6 +506,17 @@ pub fn HistoryView(agent_id: String) -> Element {
                 StreamingPreview {
                     text: stream_text.clone().unwrap_or_default(),
                     reasoning: stream_reasoning.clone(),
+                }
+            }
+
+            // Optimistic sends render BELOW the activity indicator + streaming preview so on-screen order matches the conversation: a mid-turn send queues in the inbox and lands after the reply in flight. Non-priority sends to an executing agent show a dimmed "Sending…" bubble; idle-target and priority sends keep the instant sent look; failed POSTs flip to an inline error in place.
+            for send in pending_for_agent.iter() {
+                PendingSendBubble {
+                    key: "pending-{send.id}",
+                    send: send.clone(),
+                    sender_name: optimistic_name.clone(),
+                    sender_color: optimistic_color.clone(),
+                    queued: send_is_queued(send.priority, agent_executing),
                 }
             }
         }
@@ -547,13 +544,51 @@ fn scroll_to_bottom(id: &str) {
     }
 }
 
-/// One optimistic-send bubble: renders as a normal self-sent bubble (matching
-/// `ChatBubbleHuman`/is_me chrome) until the finalized history row swaps in.
-/// A failed POST shows an inline error with Dismiss instead.
+/// Count entries authored by a human user (`from` = `"user:<id>:<name>"`). Each user row that lands releases one optimistic "sent" bubble via `PendingSendsState::reconcile`.
+fn count_user_entries(entries: &[HistoryEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
+        .count()
+}
+
+/// Envelope-stripped body text of each human-authored row, for correlating optimistic "sent" bubbles to their finalized history rows by payload. A standard send still queued in the inbox has no row here yet, so its bubble is left standing.
+fn user_row_texts(entries: &[HistoryEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
+        .filter_map(|e| user_row_body(&e.content))
+        .collect()
+}
+
+/// Extract a user row's message body: the first text part, stripped of the
+/// `[timestamp]\nFrom: …\nType: …\n\n` framing so it matches the raw payload of
+/// the optimistic bubble. `None` when the row carries no text.
+fn user_row_body(content: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let raw = match content {
+        Value::Array(arr) => arr.iter().find_map(items::get_text)?,
+        other => items::get_text(other)?,
+    };
+    Some(items::strip_envelope(raw).trim().to_string())
+}
+
+/// Whether an optimistic send renders in the queued "Sending…" style: a non-priority send to an executing agent waits in the inbox until the next turn, so showing it delivered would misrepresent order. Priority sends and any idle-target send dispatch immediately, keeping the instant sent look.
+fn send_is_queued(priority: bool, agent_executing: bool) -> bool {
+    !priority && agent_executing
+}
+
+/// One optimistic-send bubble; renders as a normal self-sent bubble (matching `ChatBubbleHuman`/is_me chrome) until the finalized history row swaps in. `queued` swaps the footer for a dimmed "Sending…" state; a failed POST shows an inline error with Dismiss (failed bubbles never reconcile, so Dismiss is the only way to clear one).
 #[component]
-fn PendingSendBubble(send: PendingSend, sender_name: String, sender_color: String) -> Element {
+fn PendingSendBubble(
+    send: PendingSend,
+    sender_name: String,
+    sender_color: String,
+    queued: bool,
+) -> Element {
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let id = send.id;
+    let bubble_opacity = if queued { "opacity-60" } else { "" };
     rsx! {
         div {
             class: "flex justify-end",
@@ -574,9 +609,10 @@ fn PendingSendBubble(send: PendingSend, sender_name: String, sender_color: Strin
                     }
                 }
             } else {
-                // Matches ChatBubbleHuman (is_me) exactly so the SSE swap is seamless.
+                // Matches ChatBubbleHuman (is_me) exactly so the SSE swap is
+                // seamless; queued only dims and swaps the footer label.
                 div {
-                    class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/40 border border-blue-800/50 text-xs",
+                    class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-blue-900/40 border border-blue-800/50 text-xs {bubble_opacity}",
                     style: "border-right: 3px solid {sender_color};",
                     div {
                         class: "text-[10px] font-medium mb-0.5",
@@ -584,17 +620,124 @@ fn PendingSendBubble(send: PendingSend, sender_name: String, sender_color: Strin
                         "{sender_name}"
                     }
                     div { class: "text-gray-200 break-words", "{send.payload}" }
-                    // Matches the finalized entry's footer so the bottom edge
-                    // doesn't shift on swap; never goes stale since it's short-lived.
+                    // Footer: queued sends show "Sending…" until the turn ends; otherwise the send time matches the finalized entry's footer so the bottom edge doesn't shift on swap.
                     div {
                         class: "text-right mt-1",
-                        span {
-                            class: "text-gray-500 text-[10px]",
-                            "{relative_time(js_sys::Date::now() / 1000.0)}"
+                        if queued {
+                            span {
+                                class: "text-gray-500 text-[10px] italic animate-pulse",
+                                "Sending…"
+                            }
+                        } else {
+                            span {
+                                class: "text-gray-500 text-[10px]",
+                                "{relative_time(js_sys::Date::now() / 1000.0)}"
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod queued_predicate_tests {
+    use super::send_is_queued;
+
+    #[test]
+    fn queued_only_for_standard_sends_to_an_executing_agent() {
+        // (priority, executing) truth table — queued iff standard × executing.
+        assert!(send_is_queued(false, true));
+        assert!(!send_is_queued(false, false), "idle target sends instantly");
+        assert!(
+            !send_is_queued(true, true),
+            "priority interrupts, not queues"
+        );
+        assert!(!send_is_queued(true, false));
+    }
+}
+
+#[cfg(test)]
+mod reconcile_count_tests {
+    use super::count_user_entries;
+    use crate::models::HistoryEntry;
+
+    fn entry(from: &str) -> HistoryEntry {
+        HistoryEntry {
+            role: "user".to_string(),
+            content: serde_json::Value::String("m".to_string()),
+            created_at: 100.0,
+            seq: Some(1),
+            from: Some(from.to_string()),
+        }
+    }
+
+    #[test]
+    fn counts_user_rows_from_the_whole_batch_not_just_the_backfill() {
+        // Initial-load regression: the finalized user row REST returned (not the
+        // SSE backfill) must still be counted, else its optimistic bubble sticks.
+        let batch = vec![
+            entry("user:u1:Alice"),
+            entry("self"),
+            entry("system"),
+            entry("user:u2:Bob"),
+            entry("agent-xyz:Helper"),
+        ];
+        assert_eq!(count_user_entries(&batch), 2);
+        assert_eq!(count_user_entries(&[]), 0);
+        assert_eq!(count_user_entries(&[entry("self")]), 0);
+    }
+}
+
+#[cfg(test)]
+mod reconcile_match_tests {
+    use super::{user_row_texts, HistoryEntry};
+    use crate::models::PendingSendsState;
+    use serde_json::json;
+
+    fn user_entry(body_with_envelope: &str) -> HistoryEntry {
+        HistoryEntry {
+            role: "user".to_string(),
+            content: json!([{ "Text": body_with_envelope }]),
+            created_at: 100.0,
+            seq: Some(1),
+            from: Some("user:u1:Alice".to_string()),
+        }
+    }
+
+    #[test]
+    fn user_row_texts_strips_the_message_envelope() {
+        let batch = vec![user_entry(
+            "[2026-07-04 10:00:00]\nFrom: Alice (human user)\nType: Standard\n\nhello world",
+        )];
+        assert_eq!(user_row_texts(&batch), vec!["hello world".to_string()]);
+    }
+
+    #[test]
+    fn queued_bubble_survives_reopen_when_its_row_is_absent() {
+        // Re-open mid-turn: the batch has a prior user row but NOT the still-queued
+        // send's row. Content-matching leaves the "Sending…" bubble standing, where
+        // a whole-batch count would have wrongly cleared it.
+        let batch = vec![user_entry(
+            "[t]\nFrom: Alice (human user)\nType: Standard\n\nearlier message",
+        )];
+        let texts = user_row_texts(&batch);
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "queued message".into(), false);
+        assert_eq!(sends.reconcile_matching("a", &texts), 0);
+        assert_eq!(sends.for_agent("a").len(), 1);
+    }
+
+    #[test]
+    fn delivered_bubble_reconciles_when_its_row_is_present() {
+        let batch = vec![user_entry(
+            "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nhi there",
+        )];
+        let texts = user_row_texts(&batch);
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "hi there".into(), true);
+        assert_eq!(sends.reconcile_matching("a", &texts), 1);
+        assert!(sends.for_agent("a").is_empty());
     }
 }

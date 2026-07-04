@@ -419,6 +419,45 @@ pub fn emit(tx: &broadcast::Sender<SystemEvent>, event: SystemEvent) {
     }
 }
 
+/// Serialize a ChatMessage as an `AgentHistoryUpdated` entry, stamping the persisted row's `seq` + `created_at` so the SSE payload matches a later REST fetch for the same row (clients dedup on `seq`; a re-stamped timestamp could straddle a second boundary).
+///
+/// `None` when the message can't serialize to a JSON object — the caller must skip the emit rather than broadcast a bare `null`, which clients can't deserialize and would silently drop (the row stays reachable via REST).
+pub fn history_entry_json(
+    message: &genai::chat::ChatMessage,
+    from_label: &str,
+    row: &crate::db::AppendedHistoryRow,
+) -> Option<serde_json::Value> {
+    let value = match serde_json::to_value(message) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "ChatMessage serialization failed; skipping agent.history_updated emit");
+            return None;
+        }
+    };
+    stamp_history_entry(value, from_label, row)
+}
+
+/// Stamp identity/`from` onto a serialized entry; `None` if it isn't a JSON object (a scalar/`null` entry would fail client deserialization and be silently dropped).
+fn stamp_history_entry(
+    mut entry: serde_json::Value,
+    from_label: &str,
+    row: &crate::db::AppendedHistoryRow,
+) -> Option<serde_json::Value> {
+    let obj = match entry.as_object_mut() {
+        Some(obj) => obj,
+        None => {
+            tracing::warn!(
+                "history entry serialized to a non-object; skipping agent.history_updated emit"
+            );
+            return None;
+        }
+    };
+    obj.insert("created_at".to_string(), serde_json::json!(row.created_at));
+    obj.insert("seq".to_string(), serde_json::json!(row.seq));
+    obj.insert("from".to_string(), serde_json::json!(from_label));
+    Some(entry)
+}
+
 /// Builds the `[trigger:<kind>:<integration_id>]\n` prefix for every
 /// inbound trigger message (schedule/watcher/webhook). Format MUST stay
 /// consistent across all three — this helper is the single source.
@@ -430,6 +469,43 @@ pub fn build_trigger_prefix(kind: &str, integration_id: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Single serializer behind every `agent.history_updated` emit; the entry must carry the persisted row's `seq`/`created_at` verbatim, else it diverges from a later REST fetch and breaks client dedup.
+    #[test]
+    fn history_entry_json_stamps_persisted_row_identity() {
+        let msg = genai::chat::ChatMessage::user("hello");
+        let row = crate::db::AppendedHistoryRow {
+            seq: 42,
+            created_at: 1_700_000_123,
+        };
+        let entry = history_entry_json(&msg, "system", &row).expect("object entry stamps");
+        assert_eq!(entry.get("seq"), Some(&json!(42)));
+        assert_eq!(entry.get("created_at"), Some(&json!(1_700_000_123)));
+        assert_eq!(entry.get("from"), Some(&json!("system")));
+        assert!(
+            entry
+                .get("content")
+                .map(|c| c.to_string())
+                .unwrap_or_default()
+                .contains("hello"),
+            "message content must survive serialization"
+        );
+    }
+
+    /// A non-object serialization must yield `None` so the caller skips the emit — broadcasting a bare `null`/scalar entry fails client deserialization and silently drops the event.
+    #[test]
+    fn stamp_history_entry_skips_non_object_instead_of_broadcasting_null() {
+        let row = crate::db::AppendedHistoryRow {
+            seq: 7,
+            created_at: 1_700_000_000,
+        };
+        assert!(stamp_history_entry(serde_json::Value::Null, "system", &row).is_none());
+        assert!(stamp_history_entry(json!("scalar"), "system", &row).is_none());
+        let stamped =
+            stamp_history_entry(json!({"role": "user"}), "self", &row).expect("an object stamps");
+        assert_eq!(stamped.get("seq"), Some(&json!(7)));
+        assert_eq!(stamped.get("from"), Some(&json!("self")));
+    }
 
     #[test]
     fn integration_actor_user_serializes_with_kind_and_id() {

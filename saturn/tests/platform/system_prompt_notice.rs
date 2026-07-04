@@ -241,11 +241,30 @@ async fn changed_global_addendum_emits_history_updated_sse() {
 
     // Notice emits display-only `agent.history_updated`, never `message.sent`
     // (reserved for inbox messages — would look like a pending turn).
+    // SSE identity fields mirror the persisted row: `seq` == rowid, `created_at` ==
+    // stored timestamp (not a re-stamped emit-time value that could break client dedup).
+    let (row_seq, row_created_at): (i64, i64) =
+        sqlx::query_as("SELECT rowid, created_at FROM agent_history WHERE agent_id = ?")
+            .bind(&agent.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
     let mut saw_history = false;
     while let Ok(event) = rx.try_recv() {
         match event {
             SystemEvent::AgentHistoryUpdated { agent_id, entry } if agent_id == agent.id => {
                 assert_eq!(entry.get("from").and_then(|f| f.as_str()), Some("system"));
+                assert_eq!(
+                    entry.get("seq").and_then(|s| s.as_i64()),
+                    Some(row_seq),
+                    "SSE seq must be the persisted rowid"
+                );
+                assert_eq!(
+                    entry.get("created_at").and_then(|c| c.as_i64()),
+                    Some(row_created_at),
+                    "SSE created_at must equal the persisted row's timestamp"
+                );
                 saw_history = true;
             }
             SystemEvent::MessageSent { to, .. } if to == agent.id => {
@@ -258,6 +277,105 @@ async fn changed_global_addendum_emits_history_updated_sse() {
         saw_history,
         "expected an agent.history_updated SSE event for the notified agent"
     );
+}
+
+/// Latest history row's `(rowid, created_at)` for an agent — the identity the
+/// SSE emit must mirror.
+async fn latest_row_identity(pool: &sqlx::SqlitePool, agent_id: &str) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT rowid, created_at FROM agent_history WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(agent_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Drain the broadcast channel; return the last `agent.history_updated` entry
+/// for `agent_id` (panics if none), failing loud on any `message.sent` (a
+/// display-only notice must never look like an inbox message).
+fn last_history_entry_no_message_sent(
+    rx: &mut tokio::sync::broadcast::Receiver<SystemEvent>,
+    agent_id: &str,
+) -> serde_json::Value {
+    let mut last = None;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            SystemEvent::AgentHistoryUpdated { agent_id: a, entry } if a == agent_id => {
+                last = Some(entry);
+            }
+            SystemEvent::MessageSent { to, .. } if to == agent_id => {
+                panic!("notice must not emit message.sent");
+            }
+            _ => {}
+        }
+    }
+    last.unwrap_or_else(|| panic!("expected an agent.history_updated SSE event for {agent_id}"))
+}
+
+/// Assert an SSE entry's identity fields mirror the persisted row verbatim.
+fn assert_row_identity(entry: &serde_json::Value, seq: i64, created_at: i64) {
+    assert_eq!(
+        entry.get("seq").and_then(|s| s.as_i64()),
+        Some(seq),
+        "SSE seq must be the persisted rowid"
+    );
+    assert_eq!(
+        entry.get("created_at").and_then(|c| c.as_i64()),
+        Some(created_at),
+        "SSE created_at must equal the persisted row's timestamp"
+    );
+    assert_eq!(entry.get("from").and_then(|f| f.as_str()), Some("system"));
+}
+
+/// Rename notice (crud.rs emit path): the display-only `agent.history_updated`
+/// carries the persisted row's `seq`/`created_at`, not re-stamped emit-time values.
+#[tokio::test]
+async fn rename_notice_emits_history_updated_sse_with_row_identity() {
+    let (app, pool, events_tx) = crate::common::test_app_with_events().await;
+    let mut rx = events_tx.subscribe();
+    let cookie = crate::common::make_test_cookie(&app, "sse-tester")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&pool, "alpha", None).await;
+
+    let resp = put_json(
+        app.clone(),
+        &format!("/api/v1/agents/{}", agent.id),
+        &cookie,
+        serde_json::json!({ "title": "alpha-renamed" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (seq, created_at) = latest_row_identity(&pool, &agent.id).await;
+    let entry = last_history_entry_no_message_sent(&mut rx, &agent.id);
+    assert_row_identity(&entry, seq, created_at);
+}
+
+/// Per-agent system-prompt notice (settings.rs emit path, triggered by a
+/// `PUT /agents/{id}` system_prompt change): identity fields mirror the row.
+#[tokio::test]
+async fn per_agent_prompt_notice_emits_history_updated_sse_with_row_identity() {
+    let (app, pool, events_tx) = crate::common::test_app_with_events().await;
+    let mut rx = events_tx.subscribe();
+    let cookie = crate::common::make_test_cookie(&app, "sse-tester")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&pool, "alpha", None).await;
+
+    let resp = put_json(
+        app.clone(),
+        &format!("/api/v1/agents/{}", agent.id),
+        &cookie,
+        serde_json::json!({ "system_prompt": "You speak only in haiku." }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (seq, created_at) = latest_row_identity(&pool, &agent.id).await;
+    let entry = last_history_entry_no_message_sent(&mut rx, &agent.id);
+    assert_row_identity(&entry, seq, created_at);
 }
 
 #[tokio::test]

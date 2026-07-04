@@ -305,12 +305,13 @@ Clients should treat `reason` as a hint for UI copy, not a closed set; future re
     "role": "user | assistant | tool",
     "content": "...",
     "created_at": 1708700000,
+    "seq": 42,
     "from": "system | self | user:<user_id>:<display_name> | <agent_id>:<title>"
   }
 }
 ```
 
-The `entry` is a serialized ChatMessage with `created_at` and `from` fields added. The `from` field identifies the source: `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
+The `entry` is a serialized ChatMessage with `created_at`, `seq`, and `from` fields added. `seq` is the monotonic per-agent insertion order — the authoritative ordering/dedup key (not dense; never reused, even across compaction and backup/restore) — and `created_at` equals the persisted row's timestamp, so both fields match what `GET /agents/{id}/history` returns for the same row. The `from` field identifies the source: `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents. Content can be a string or an array of structured content parts (text, tool_call, tool_response). Binary content (images, PDFs) is replaced with `[File: filename (mime/type)]` text placeholders — base64 data is never broadcast over SSE. Use `GET /api/v1/files/{filename}` to fetch the actual file.
 
 This is the **authoritative** complete message. During streaming turns, `stream_chunk` events provide a real-time preview, but `history_updated` contains the final, complete entry.
 

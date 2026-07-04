@@ -299,11 +299,12 @@ pub fn MessageInput(agent_id: String) -> Element {
         );
 
         let id = aid.read().clone();
-
-        // Optimistic bubble; id ties it to this send so a failure flips the right one.
-        let send_id = pending_sends.write().push(id.clone(), payload.clone());
-
         let priority = is_priority();
+
+        // Optimistic bubble; id ties it to this send so a failure flips the right one. The priority flag drives a queued "Sending…" state when a standard send targets an executing agent (waits in inbox until next turn).
+        let send_id = pending_sends
+            .write()
+            .push(id.clone(), payload.clone(), priority);
         wasm_bindgen_futures::spawn_local(async move {
             let result = if priority {
                 api::send_priority_message(&id, &payload, &attachments, None).await

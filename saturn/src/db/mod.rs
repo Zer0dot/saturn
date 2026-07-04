@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 13;
+pub const LATEST_MIGRATION_ID: i64 = 14;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -69,6 +69,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             13,
             include_str!("../../migrations/013_batched_ask_user.sql"),
         ),
+        (
+            14,
+            include_str!("../../migrations/014_agent_history_seq.sql"),
+        ),
     ];
 
     for (id, schema) in migrations {
@@ -89,4 +93,96 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rebuild copies each rowid into `seq` verbatim (gaps included, since `ephemeral_history_snapshot_rowid` references them) and seeds AUTOINCREMENT past the max so later inserts keep ascending.
+    #[tokio::test]
+    async fn agent_history_seq_migration_preserves_rowids_and_continues_past_max() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(":memory:")
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+
+        // Old implicit-rowid shape with migrations 1..=13 marked applied, so run_migrations executes only the rebuild.
+        sqlx::raw_sql(
+            "CREATE TABLE agents (id TEXT PRIMARY KEY);
+             CREATE TABLE agent_history (
+                 id TEXT PRIMARY KEY,
+                 agent_id TEXT NOT NULL,
+                 message_json TEXT NOT NULL,
+                 message_id TEXT,
+                 from_label TEXT,
+                 created_at INTEGER NOT NULL,
+                 FOREIGN KEY (agent_id) REFERENCES agents(id)
+             );
+             CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO agents (id) VALUES ('a1');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for id in 1..=13 {
+            sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // Rows at rowids 1, 2, 5 — the 2→5 gap must survive the copy.
+        for rowid in [1_i64, 2, 5] {
+            sqlx::query(
+                "INSERT INTO agent_history (rowid, id, agent_id, message_json, created_at)
+                 VALUES (?, ?, 'a1', '{}', 100)",
+            )
+            .bind(rowid)
+            .bind(format!("row-{rowid}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        run_migrations(&pool).await.unwrap();
+
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT id, rowid FROM agent_history ORDER BY rowid ASC")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("row-1".to_string(), 1),
+                ("row-2".to_string(), 2),
+                ("row-5".to_string(), 5),
+            ],
+            "rowid→seq copy must be one-for-one, gap included"
+        );
+
+        // A post-migration insert continues past the copied max.
+        sqlx::query(
+            "INSERT INTO agent_history (id, agent_id, message_json, created_at)
+             VALUES ('row-new', 'a1', '{}', 101)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let new_seq: i64 =
+            sqlx::query_scalar("SELECT rowid FROM agent_history WHERE id = 'row-new'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            new_seq > 5,
+            "sequence must be seeded past the copied max; got {new_seq}"
+        );
+    }
 }

@@ -662,6 +662,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vacuum_snapshot_preserves_history_seqs() {
+        // `seq` is the public ordering/dedup identity, so a snapshot must preserve it verbatim; VACUUM renumbers implicit rowids (no explicit INTEGER PRIMARY KEY), shifting every seq and orphaning `ephemeral_history_snapshot_rowid` references on restore.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let pool = seed_runtime_db(db.to_str().unwrap()).await;
+
+        let agent = crate::db::create_agent(
+            &pool,
+            "SeqHolder",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let msg = genai::chat::ChatMessage::user("m");
+        let mut seqs = Vec::new();
+        for _ in 0..3 {
+            let row = crate::db::append_history_message(&pool, &agent.id, &msg, None, Some("user"))
+                .await
+                .unwrap();
+            seqs.push(row.seq);
+        }
+        // Leave a rowid gap: an implicit-rowid table would have it closed by
+        // VACUUM, renumbering everything after it.
+        sqlx::query("DELETE FROM agent_history WHERE rowid = ?")
+            .bind(seqs[1])
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let dest = tmp.path().join("snapshot.db");
+        vacuum_into(&pool, &dest).await.unwrap();
+        pool.close().await;
+
+        let snap = open_readonly(&dest).await.unwrap();
+        let snap_seqs: Vec<i64> = sqlx::query_scalar(
+            "SELECT rowid FROM agent_history WHERE agent_id = ? ORDER BY rowid ASC",
+        )
+        .bind(&agent.id)
+        .fetch_all(&snap)
+        .await
+        .unwrap();
+        snap.close().await;
+        assert_eq!(
+            snap_seqs,
+            vec![seqs[0], seqs[2]],
+            "snapshot must preserve seq values verbatim, gap included"
+        );
+    }
+
+    #[tokio::test]
     async fn viz_round_trip_via_stage_and_apply() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = tmp.path().join("saturn.db");

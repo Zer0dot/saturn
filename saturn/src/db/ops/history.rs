@@ -7,20 +7,27 @@ use super::{new_id, now};
 
 use genai::chat::ChatMessage;
 
-/// Append a ChatMessage to an agent's history, stored as structured JSON.
+/// Identity of a freshly inserted history row: `seq` is the SQLite rowid (authoritative per-agent insertion order exposed to clients), `created_at` the persisted timestamp. SSE emits use these, not re-stamped values, so the event matches a later REST fetch of the same row.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendedHistoryRow {
+    pub seq: i64,
+    pub created_at: i64,
+}
+
+/// Append a ChatMessage to an agent's history as structured JSON; returns the inserted row's identity.
 pub async fn append_history_message(
     pool: &SqlitePool,
     agent_id: &str,
     message: &ChatMessage,
     message_id: Option<&str>,
     from_label: Option<&str>,
-) -> Result<(), sqlx::Error> {
+) -> Result<AppendedHistoryRow, sqlx::Error> {
     let id = new_id();
     let ts = now();
     let json = serde_json::to_string(message)
         .map_err(|e| sqlx::Error::Protocol(format!("ChatMessage serialization failed: {}", e)))?;
 
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
          VALUES (?, ?, ?, ?, ?, ?)",
     )
@@ -33,7 +40,10 @@ pub async fn append_history_message(
     .execute(pool)
     .await?;
 
-    Ok(())
+    Ok(AppendedHistoryRow {
+        seq: result.last_insert_rowid(),
+        created_at: ts,
+    })
 }
 
 /// Whether a history entry exists for a message id — makes append
@@ -173,8 +183,7 @@ pub async fn get_history_messages(
     Ok(out)
 }
 
-/// Raw history entries for API exposure: ChatMessage JSON + `created_at`
-/// (and `from`, when labeled) injected.
+/// Raw history entries for API exposure: ChatMessage JSON + `created_at`, `seq` (rowid), and `from` (when labeled) injected. Ordered by rowid — `created_at` is second-precision, so same-second ties would otherwise sort arbitrarily.
 pub async fn get_history_entries(
     pool: &SqlitePool,
     agent_id: &str,
@@ -184,15 +193,15 @@ pub async fn get_history_entries(
 ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
     let query_str = match order {
         HistoryOrder::Asc => {
-            "SELECT message_json, created_at, from_label FROM agent_history
-             WHERE agent_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?"
+            "SELECT message_json, created_at, from_label, rowid FROM agent_history
+             WHERE agent_id = ? ORDER BY rowid ASC LIMIT ? OFFSET ?"
         }
         HistoryOrder::Desc => {
-            "SELECT message_json, created_at, from_label FROM agent_history
-             WHERE agent_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
+            "SELECT message_json, created_at, from_label, rowid FROM agent_history
+             WHERE agent_id = ? ORDER BY rowid DESC LIMIT ? OFFSET ?"
         }
     };
-    let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(query_str)
+    let rows: Vec<(String, i64, Option<String>, i64)> = sqlx::query_as(query_str)
         .bind(agent_id)
         .bind(limit)
         .bind(offset)
@@ -201,7 +210,7 @@ pub async fn get_history_entries(
 
     Ok(rows
         .into_iter()
-        .filter_map(|(json, created_at, from_label)| {
+        .filter_map(|(json, created_at, from_label, rowid)| {
             let mut val: serde_json::Value = serde_json::from_str(&json)
                 .map_err(|e| {
                     warn!(agent_id = %agent_id, error = %e, "Corrupted history entry, skipping");
@@ -210,6 +219,7 @@ pub async fn get_history_entries(
                 .ok()?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("created_at".to_string(), serde_json::json!(created_at));
+                obj.insert("seq".to_string(), serde_json::json!(rowid));
                 if let Some(from) = from_label {
                     obj.insert("from".to_string(), serde_json::json!(from));
                 }
@@ -286,8 +296,7 @@ pub async fn replace_history_prefix_with_summary(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Summary ts must sort before the earliest tail row (API orders by
-    // created_at, not rowid); falls back to now() only when tail is empty.
+    // Summary inserted first, so rowid order (what the public history endpoint sorts by) already reads summary-then-tail. Still pin its `created_at` before the earliest tail row so timestamp-based views stay coherent; fall back to now() only when the tail is empty.
     let summary_ts = tail_rows
         .iter()
         .map(|(_, _, _, _, ts)| *ts)

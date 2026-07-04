@@ -2425,6 +2425,106 @@ async fn history_order_uppercase_returns_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+/// Regression: two byte-identical messages in the same epoch second both come back from REST with distinct ascending `seq` — identity is insertion order, not content or timestamp.
+#[tokio::test]
+async fn history_identical_entries_same_second_get_distinct_ascending_seq() {
+    let (app, pool) = test_app().await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let agent = create_test_agent(&pool, "A", None).await;
+
+    let msg = genai::chat::ChatMessage::user("same text");
+    let first = saturn::db::append_history_message(&pool, &agent.id, &msg, None, Some("system"))
+        .await
+        .unwrap();
+    let second = saturn::db::append_history_message(&pool, &agent.id, &msg, None, Some("system"))
+        .await
+        .unwrap();
+    assert!(second.seq > first.seq, "rowids ascend per insertion");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/agents/{}/history", agent.id))
+                .header("Cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "both identical-content rows are returned");
+    assert_eq!(
+        arr[0]["content"], arr[1]["content"],
+        "rows are byte-identical apart from seq"
+    );
+    assert!(arr[0]["content"].to_string().contains("same text"));
+    assert_eq!(arr[0]["seq"].as_i64().unwrap(), first.seq);
+    assert_eq!(arr[1]["seq"].as_i64().unwrap(), second.seq);
+}
+
+/// Ordering follows rowid (insertion order), not second-precision `created_at`: same-timestamp rows return in insertion order under `asc`, reversed under `desc`, each carrying `seq`.
+#[tokio::test]
+async fn history_order_follows_insertion_order_with_tied_timestamps() {
+    let (app, pool) = test_app().await;
+    let cookie = make_test_cookie(&app, "test_user").await.unwrap();
+    let agent = create_test_agent(&pool, "A", None).await;
+
+    // Three rows with an identical created_at; rowid is the only tiebreak.
+    for i in 0..3 {
+        sqlx::query(
+            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
+             VALUES (?, ?, ?, NULL, NULL, 1000)",
+        )
+        .bind(format!("tied-{}", i))
+        .bind(&agent.id)
+        .bind(format!(r#"{{"role":"user","content":"entry-{}"}}"#, i))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for (order, expected) in [
+        ("asc", ["entry-0", "entry-1", "entry-2"]),
+        ("desc", ["entry-2", "entry-1", "entry-0"]),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/agents/{}/history?order={}",
+                        agent.id, order
+                    ))
+                    .header("Cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let arr = body.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        for (item, want) in arr.iter().zip(expected) {
+            assert_eq!(item["content"], want, "order={}", order);
+        }
+        let seqs: Vec<Option<i64>> = arr.iter().map(|e| e["seq"].as_i64()).collect();
+        assert!(
+            seqs.iter().all(|s| s.is_some()),
+            "seq present on every entry (order={})",
+            order
+        );
+        let mut sorted = seqs.clone();
+        sorted.sort();
+        if order == "desc" {
+            sorted.reverse();
+        }
+        assert_eq!(seqs, sorted, "seq follows the requested order ({})", order);
+    }
+}
+
 #[tokio::test]
 async fn history_order_empty_returns_400() {
     let (app, pool) = test_app().await;
@@ -2491,4 +2591,126 @@ async fn outbox_rejects_negative_offset() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp).await;
     assert_eq!(body["code"], "invalid_query_param");
+}
+
+/// Regression: `seq` is never reused even after the table-max row is deleted (compaction deletes-then-reinserts). Without AUTOINCREMENT, SQLite hands the freed rowid to the next insert, colliding with a seq already served to deduping clients.
+#[tokio::test]
+async fn history_seq_never_reused_after_deleting_the_max_row() {
+    let (_app, pool) = test_app().await;
+    let agent = create_test_agent(&pool, "A", None).await;
+
+    let msg = genai::chat::ChatMessage::user("m");
+    let first = saturn::db::append_history_message(&pool, &agent.id, &msg, None, Some("user"))
+        .await
+        .unwrap();
+    let second = saturn::db::append_history_message(&pool, &agent.id, &msg, None, Some("user"))
+        .await
+        .unwrap();
+
+    // Delete the table-max row, then insert again.
+    sqlx::query("DELETE FROM agent_history WHERE rowid = ?")
+        .bind(second.seq)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let third = saturn::db::append_history_message(&pool, &agent.id, &msg, None, Some("user"))
+        .await
+        .unwrap();
+
+    assert!(third.seq > second.seq, "freed max seq must not be reissued");
+    assert!(first.seq < second.seq);
+}
+
+/// The rename notice's SSE entry carries the persisted row's `seq`/`created_at`, same rule as the executor and settings-notice emit paths.
+#[tokio::test]
+async fn rename_notice_sse_carries_persisted_row_identity() {
+    let (app, pool, events_tx) = test_app_with_events().await;
+    let mut rx = events_tx.subscribe();
+    let cookie = make_test_cookie(&app, "renamer").await.unwrap();
+    let agent = create_test_agent(&pool, "Before", None).await;
+
+    let body = serde_json::json!({"title": "After"});
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::PUT)
+                .uri(format!("/api/v1/agents/{}", agent.id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (row_seq, row_created_at): (i64, i64) =
+        sqlx::query_as("SELECT rowid, created_at FROM agent_history WHERE agent_id = ?")
+            .bind(&agent.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let mut saw_history = false;
+    while let Ok(event) = rx.try_recv() {
+        if let saturn::events::SystemEvent::AgentHistoryUpdated { agent_id, entry } = event {
+            if agent_id == agent.id {
+                assert_eq!(
+                    entry.get("seq").and_then(|s| s.as_i64()),
+                    Some(row_seq),
+                    "SSE seq must be the persisted rowid"
+                );
+                assert_eq!(
+                    entry.get("created_at").and_then(|c| c.as_i64()),
+                    Some(row_created_at),
+                    "SSE created_at must equal the persisted row's timestamp"
+                );
+                assert_eq!(entry.get("from").and_then(|f| f.as_str()), Some("system"));
+                saw_history = true;
+            }
+        }
+    }
+    assert!(saw_history, "rename must emit agent.history_updated");
+}
+
+/// When persisting the rename notice fails, no `agent.history_updated` is emitted (a backing-less SSE entry would carry a seq no REST fetch returns, desyncing deduping clients); the rename itself still succeeds.
+#[tokio::test]
+async fn rename_notice_append_failure_suppresses_sse_but_rename_succeeds() {
+    let (app, pool, events_tx) = test_app_with_events().await;
+    let mut rx = events_tx.subscribe();
+    let cookie = make_test_cookie(&app, "renamer").await.unwrap();
+    let agent = create_test_agent(&pool, "Before", None).await;
+
+    // Break the notice append (and only it): the update path itself never
+    // touches agent_history.
+    sqlx::query("ALTER TABLE agent_history RENAME TO agent_history_broken")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let body = serde_json::json!({"title": "After"});
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::PUT)
+                .uri(format!("/api/v1/agents/{}", agent.id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = body_json(resp).await;
+    assert_eq!(updated["title"], "After");
+
+    while let Ok(event) = rx.try_recv() {
+        if let saturn::events::SystemEvent::AgentHistoryUpdated { agent_id, .. } = event {
+            assert_ne!(
+                agent_id, agent.id,
+                "no history_updated may be emitted when the row was never persisted"
+            );
+        }
+    }
 }

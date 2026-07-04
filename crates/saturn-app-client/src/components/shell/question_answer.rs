@@ -207,7 +207,7 @@ pub(crate) fn submit_user_answer(
     } else {
         answer.clone()
     };
-    let send_id = pending_sends.write().push(agent_id.clone(), bubble);
+    let send_id = pending_sends.write().push(agent_id.clone(), bubble, true);
     wasm_bindgen_futures::spawn_local(async move {
         match crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
             .await
@@ -389,7 +389,7 @@ pub(crate) fn submit_batched_answer(
     let payload = build_batched_answer_payload(&subs, &answers);
     // Optimistic bubble summarizes the batch rather than dumping raw JSON.
     let bubble = format!("Answered {} questions", subs.len());
-    let send_id = pending_sends.write().push(agent_id.clone(), bubble);
+    let send_id = pending_sends.write().push(agent_id.clone(), bubble, true);
     wasm_bindgen_futures::spawn_local(async move {
         match crate::net::api::send_priority_message(&agent_id, &payload, &[], Some(&callback_id))
             .await

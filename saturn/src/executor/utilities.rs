@@ -139,22 +139,17 @@ fn emit_history_entry(
     agent_id: &str,
     message: &ChatMessage,
     from_label: &str,
+    row: &db::AppendedHistoryRow,
 ) {
-    let mut entry = serde_json::to_value(message).unwrap_or_default();
-    if let Some(obj) = entry.as_object_mut() {
-        obj.insert(
-            "created_at".to_string(),
-            serde_json::json!(chrono::Utc::now().timestamp()),
+    if let Some(entry) = events::history_entry_json(message, from_label, row) {
+        events::emit(
+            events,
+            SystemEvent::AgentHistoryUpdated {
+                agent_id: agent_id.to_string(),
+                entry,
+            },
         );
-        obj.insert("from".to_string(), serde_json::json!(from_label));
     }
-    events::emit(
-        events,
-        SystemEvent::AgentHistoryUpdated {
-            agent_id: agent_id.to_string(),
-            entry,
-        },
-    );
 }
 
 impl ExecutorContext {
@@ -168,9 +163,10 @@ impl ExecutorContext {
         message_id: Option<&str>,
         from_label: &str,
     ) -> Result<(), sqlx::Error> {
-        db::append_history_message(&self.pool, agent_id, message, message_id, Some(from_label))
-            .await?;
-        emit_history_entry(&self.events, agent_id, message, from_label);
+        let row =
+            db::append_history_message(&self.pool, agent_id, message, message_id, Some(from_label))
+                .await?;
+        emit_history_entry(&self.events, agent_id, message, from_label, &row);
         Ok(())
     }
 }

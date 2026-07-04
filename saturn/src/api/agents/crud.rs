@@ -185,27 +185,30 @@ pub(super) async fn update_agent_handler(
                     old_title, updated.title,
                 );
                 let msg = ChatMessage::user(notice);
-                if let Err(e) =
-                    db::append_history_message(&state.pool, &updated.id, &msg, None, Some("system"))
-                        .await
+                match db::append_history_message(
+                    &state.pool,
+                    &updated.id,
+                    &msg,
+                    None,
+                    Some("system"),
+                )
+                .await
                 {
-                    tracing::warn!(agent_id = %updated.id, error = %e, "Failed to append rename notice to history");
+                    Ok(row) => {
+                        if let Some(entry) = events::history_entry_json(&msg, "system", &row) {
+                            events::emit(
+                                &state.events,
+                                SystemEvent::AgentHistoryUpdated {
+                                    agent_id: updated.id.clone(),
+                                    entry,
+                                },
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(agent_id = %updated.id, error = %e, "Failed to append rename notice to history");
+                    }
                 }
-                let mut entry = serde_json::to_value(&msg).unwrap_or_default();
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "created_at".to_string(),
-                        serde_json::json!(chrono::Utc::now().timestamp()),
-                    );
-                    obj.insert("from".to_string(), serde_json::json!("system"));
-                }
-                events::emit(
-                    &state.events,
-                    SystemEvent::AgentHistoryUpdated {
-                        agent_id: updated.id.clone(),
-                        entry,
-                    },
-                );
             }
             // Passive notice only, no dispatch; skip ephemeral forks (fan-out parity).
             if system_prompt_changing && updated.ephemeral_parent_id.is_none() {
