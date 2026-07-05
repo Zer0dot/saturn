@@ -1,0 +1,219 @@
+# Builds and publishes the self-host release: an AppImage + tarball bundling
+# saturn-selfhost + libkrun (BLK=1) + libkrunfw + mkfs.ext4.
+#
+# Pipeline: test → build (in the pinned glibc-floor container) → smoke (boots
+# the real artifact on a KVM-capable runner) → publish. Publishing pushes a
+# GitHub Release to the SEPARATE public repo (Zer0dot/saturn-selfhost) via the
+# SELFHOST_RELEASE_PAT secret — this monorepo stays private, the release repo
+# carries install.sh + assets.
+#
+# Manual-dispatch only, mirroring tenant-image.yml. Dispatch with dry_run=true
+# to exercise test/build/smoke from any branch without publishing.
+
+name: selfhost-release
+
+# workflow_dispatch only registers once the file reaches the default branch, so
+# the pull_request trigger is what exercises test→build→smoke pre-merge (publish
+# is dispatch-only regardless).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (X.Y.Z, no leading v)"
+        required: true
+      dry_run:
+        description: "Skip the publish job"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - "crates/saturn-selfhost/**"
+      - "selfhost/package/**"
+      - ".github/workflows/selfhost-release.yml"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  # The file also lives on main (dispatch registration) where the crate does
+  # not exist yet — skip the pipeline there instead of failing it.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          if [ -d crates/saturn-selfhost ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: gate
+    if: needs.gate.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy -p saturn-selfhost --all-targets -- -D warnings
+      - run: cargo test -p saturn-selfhost
+      # Warn-only: the crate inherits the shared workspace version, so a hard
+      # fail would force whole-workspace version bumps for every release.
+      - name: Version guard
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          crate="$(cargo pkgid -p saturn-selfhost | sed 's/.*[@#]//')"
+          if [ "${crate}" != "${VERSION}" ]; then
+            echo "::warning::release version ${VERSION} != crate version ${crate}"
+          fi
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    # The container pins the artifact's glibc floor (see versions.env); the
+    # runner label only hosts it.
+    container: ubuntu:22.04
+    defaults:
+      run:
+        # Container jobs default to dash, which lacks `source`.
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -qy --no-install-recommends \
+            build-essential curl ca-certificates git pkg-config libclang-dev \
+            libcap-ng-dev patchelf e2fsprogs file desktop-file-utils
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: |
+          source selfhost/package/versions.env
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain "${RUST_TOOLCHAIN}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache libkrun prefix
+        uses: actions/cache@v4
+        with:
+          path: selfhost/package/.build/prefix
+          key: libkrun-x86_64-${{ hashFiles('selfhost/package/versions.env') }}
+      - name: Restore libkrun stamp
+        # The stamp lives outside the cached prefix; recreate it when the cache
+        # hit already contains the pinned build so the script skips the rebuild.
+        run: |
+          source selfhost/package/versions.env
+          if ls selfhost/package/.build/prefix/lib*/libkrun.so.1* >/dev/null 2>&1; then
+            echo "${LIBKRUN_REF}" > selfhost/package/.build/libkrun.stamp
+          fi
+      - run: selfhost/package/build-appdir.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selfhost-dist
+          path: dist/*
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    # Real VM (not a container): /dev/kvm access, and the distro where the
+    # AppArmor userns restriction actually exists — so the boot exercises the
+    # same conditions a user hits.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: selfhost-dist
+      - name: Enable KVM + userns for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Log in to ghcr.io
+        # Writes ~/.docker/config.json, which the binary reads (docker_credential)
+        # — that's how the still-private tenant image pull authenticates.
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Boot AppImage
+        run: |
+          chmod +x saturn-x86_64.AppImage
+          SATURN_NO_OPEN=1 timeout 600 ./saturn-x86_64.AppImage up --port 18080
+          curl -fsS http://localhost:18080/health
+          ./saturn-x86_64.AppImage status
+          ./saturn-x86_64.AppImage down
+      - name: Boot tarball
+        # Second boot is cheap: the rootfs cache and /data image persist on the
+        # runner from the AppImage leg.
+        run: |
+          tar -xzf saturn-x86_64.tar.gz
+          SATURN_NO_OPEN=1 timeout 300 ./saturn/AppRun up --port 18080
+          curl -fsS http://localhost:18080/health
+          ./saturn/AppRun down
+      - name: Guest console log
+        if: always()
+        run: cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/saturn-selfhost/vm.log" || true
+
+  publish:
+    needs: smoke
+    # Dispatch-only: on pull_request events `inputs` is empty and `!inputs.dry_run`
+    # would evaluate true — the event check keeps PR runs from ever publishing.
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SELFHOST_RELEASE_PAT }}
+      RELEASE_REPO: Zer0dot/saturn-selfhost
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: selfhost-dist
+          path: dist
+      - name: Render release notes
+        run: |
+          source selfhost/package/versions.env
+          export LIBKRUN_REF LIBKRUNFW_VERSION VERSION
+          export MONOREPO_SHA="${GITHUB_SHA}"
+          export IMAGE_REF="ghcr.io/zer0dot/saturn-tenant:selfhost-v${VERSION}"
+          export E2FSPROGS_VERSION="$(tar -xzOf dist/saturn-x86_64.tar.gz \
+            saturn/usr/share/licenses/MANIFEST.txt | grep -oP 'e2fsprogs \K[^ ]+')"
+          envsubst < selfhost/package/release-notes.md.tmpl > notes.md
+          cat notes.md
+      - name: Create release
+        # An existing selfhost-v${VERSION} tag makes this fail — that IS the
+        # idempotency guard against double-publishing a version.
+        run: |
+          gh release create "selfhost-v${VERSION}" \
+            --repo "${RELEASE_REPO}" \
+            --title "Saturn self-host v${VERSION}" \
+            --latest \
+            --notes-file notes.md \
+            dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz dist/SHA256SUMS
+      - name: Sync install.sh
+        run: |
+          new="$(base64 -w0 selfhost/package/install.sh)"
+          cur="$(gh api "/repos/${RELEASE_REPO}/contents/install.sh" \
+            --jq '.content' 2>/dev/null | tr -d '\n' || true)"
+          if [ "${new}" = "${cur}" ]; then
+            echo "install.sh already current"
+            exit 0
+          fi
+          sha_arg=()
+          sha="$(gh api "/repos/${RELEASE_REPO}/contents/install.sh" --jq '.sha' 2>/dev/null || true)"
+          [ -n "${sha}" ] && sha_arg=(-f sha="${sha}")
+          gh api -X PUT "/repos/${RELEASE_REPO}/contents/install.sh" \
+            -f message="sync install.sh from selfhost-v${VERSION}" \
+            -f content="${new}" "${sha_arg[@]}"
