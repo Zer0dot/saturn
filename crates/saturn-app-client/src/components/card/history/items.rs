@@ -204,19 +204,34 @@ pub(super) struct SenderInfo {
     pub(super) current_user_id: Option<String>,
 }
 
+/// True iff a history `from` (`user:<id>[:<name>]`) belongs to `my_id`. Matches
+/// the id as a prefix, not a first-`:` split, because a namespaced id
+/// (`<provider>:<sub>`) itself contains `:`.
+fn from_is_current_user(from: &str, my_id: &str) -> bool {
+    match from.strip_prefix("user:") {
+        Some(rest) => rest == my_id || rest.strip_prefix(my_id).is_some_and(|r| r.starts_with(':')),
+        None => false,
+    }
+}
+
 /// Resolve the display name and accent color for a human-sent history entry.
-/// Parses the `"user:<uuid>:<display_name>"` multi-user format. Falls back to
-/// `sender_info` defaults for the legacy `"user"` sentinel or missing `from`.
+/// Self entries (incl. namespaced `<provider>:<sub>` ids) use the authoritative
+/// current-user name+color; other users fall back to a best-effort parse of the
+/// `"user:<id>:<display_name>"` format.
 fn resolve_user_sender(from: &Option<String>, sender_info: &SenderInfo) -> (String, String) {
     if let Some(ref f) = from {
-        // "user:<uuid>:<display_name>" — multi-user format
-        if let Some(rest) = f.strip_prefix("user:") {
-            if let Some((id, name)) = rest.split_once(':') {
-                return (name.to_string(), user_color(id).to_string());
+        if let Some(my_id) = &sender_info.current_user_id {
+            if f == "user" || from_is_current_user(f, my_id) {
+                return (
+                    sender_info.default_name.clone(),
+                    sender_info.default_color.clone(),
+                );
             }
         }
+        if let Some((id, name)) = f.strip_prefix("user:").and_then(|r| r.split_once(':')) {
+            return (name.to_string(), user_color(id).to_string());
+        }
     }
-    // Legacy "user" sentinel or missing from → current user defaults
     (
         sender_info.default_name.clone(),
         sender_info.default_color.clone(),
@@ -483,11 +498,7 @@ fn build_display_items_raw(
                 let (name, color) = resolve_user_sender(&entry.from, sender_info);
                 let is_me = match (&sender_info.current_user_id, &entry.from) {
                     (Some(my_id), Some(from)) => {
-                        // "user:<uuid>:<name>" → extract uuid and compare
-                        from.strip_prefix("user:")
-                            .and_then(|rest| rest.split_once(':'))
-                            .map(|(id, _)| id == my_id)
-                            .unwrap_or(true) // legacy "user" sentinel = current user
+                        from == "user" || from_is_current_user(from, my_id)
                     }
                     _ => true, // no current user or no from → assume self
                 };
@@ -711,5 +722,30 @@ mod tests {
             optimistic,
             ("Ada".to_string(), user_color("u-1").to_string())
         );
+    }
+
+    /// Regression: a namespaced `<provider>:<sub>` id contains ':', so the old
+    /// first-`:` split mis-read it as another user (left-aligned, garbled name).
+    #[test]
+    fn namespaced_identity_resolves_as_self() {
+        let info = SenderInfo {
+            default_name: "Ada".to_string(),
+            default_color: user_color("google:112").to_string(),
+            current_user_id: Some("google:112".to_string()),
+        };
+        // display_name in the `from` is itself the namespaced identity.
+        let from = "user:google:112:google:112";
+        assert!(from_is_current_user(from, "google:112"));
+        assert_eq!(
+            resolve_user_sender(&Some(from.to_string()), &info),
+            ("Ada".to_string(), user_color("google:112").to_string())
+        );
+        // A different user's namespaced id is NOT me.
+        assert!(!from_is_current_user(
+            "user:google:999:google:999",
+            "google:112"
+        ));
+        // Prefix-but-not-a-segment must not false-match (google:1120 vs google:112).
+        assert!(!from_is_current_user("user:google:1120:x", "google:112"));
     }
 }

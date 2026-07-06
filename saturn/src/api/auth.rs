@@ -249,9 +249,12 @@ async fn is_display_name_taken(pool: &SqlitePool, name: &str) -> Result<bool, sq
     Ok(db::check_user_name_available(pool, name).await.is_err())
 }
 
-/// Derives an initial display_name from a cookie: strips control chars,
-/// truncates, falls back to "user" if empty (id column keeps the raw value).
+/// Derives an initial display_name from a cookie: strips the `<provider>:`
+/// prefix of a namespaced identity (the bare sub is friendlier and the id
+/// column keeps the raw value), strips control chars, truncates, falls back to
+/// "user" if empty.
 fn normalize_display_name_from_cookie(raw: &str) -> String {
+    let raw = raw.rsplit_once(':').map_or(raw, |(_, sub)| sub);
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control())
@@ -563,6 +566,14 @@ mod tests {
     fn normalize_passes_normal_sub_unchanged() {
         let sub = "100000000000000000001";
         assert_eq!(normalize_display_name_from_cookie(sub), sub);
+    }
+
+    #[test]
+    fn normalize_strips_provider_prefix() {
+        assert_eq!(
+            normalize_display_name_from_cookie("google:100000000000000000001"),
+            "100000000000000000001"
+        );
     }
 
     #[test]
