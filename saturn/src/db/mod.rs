@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 14;
+pub const LATEST_MIGRATION_ID: i64 = 15;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -73,6 +73,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             14,
             include_str!("../../migrations/014_agent_history_seq.sql"),
         ),
+        (15, include_str!("../../migrations/015_sessions.sql")),
     ];
 
     for (id, schema) in migrations {
@@ -98,6 +99,41 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tenant provisioned from `main` already recorded id 14
+    /// (agent_history_seq); the sessions migration is id 15 and must still run
+    /// on upgrade, else every authed request 500s on a missing `sessions` table.
+    #[tokio::test]
+    async fn sessions_migration_applies_when_14_already_recorded() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(":memory:"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for id in 1..=14 {
+            sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        run_migrations(&pool).await.unwrap();
+
+        let has_sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_sessions, 1, "sessions table must exist after upgrade");
+    }
 
     /// The rebuild copies each rowid into `seq` verbatim (gaps included, since `ephemeral_history_snapshot_rowid` references them) and seeds AUTOINCREMENT past the max so later inserts keep ascending.
     #[tokio::test]

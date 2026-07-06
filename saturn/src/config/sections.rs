@@ -296,7 +296,7 @@ pub struct UploadsConfig {
     pub max_file_size_bytes: usize,
 }
 
-/// Session / auth configuration. HMAC-signs the `saturn_session` cookie
+/// Session / auth configuration. HMAC-signs the `__Host-saturn_session` cookie
 /// (must be set explicitly — startup fails loudly otherwise); shared with
 /// the visualizer's collab layer so WebSocket connections authenticate
 /// from the same cookie. `Debug` is custom, redacting the secret.
@@ -314,6 +314,71 @@ impl std::fmt::Debug for SessionConfig {
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
+}
+
+/// Tenant identity binding + edge-transit proof for hosted deployments.
+/// Both unset = open single-user/dev behavior (any verified cookie is
+/// auto-provisioned, no proof required). `Debug` redacts `edge_proof`.
+#[derive(Clone, Default, Deserialize)]
+pub struct TenantConfig {
+    /// Provider-namespaced owner identity (`google:<sub>`). When set, only
+    /// this identity may be auto-provisioned; other verified identities are
+    /// rejected unless a users row already exists for them.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Shared edge<->runtime proof secret (`SATURN_TENANT__EDGE_PROOF`).
+    /// When set, every `/api/v1` request must carry proof it transited the
+    /// edge (header or fly-replay state); direct private-network hits 403.
+    #[serde(default)]
+    pub edge_proof: Option<String>,
+}
+
+impl std::fmt::Debug for TenantConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantConfig")
+            .field("owner", &self.owner)
+            .field(
+                "edge_proof",
+                &self.edge_proof.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl TenantConfig {
+    /// Charset-gate `edge_proof` at load so a bad value fails boot instead of
+    /// reaching the request path. A ';'/whitespace/non-ASCII secret would
+    /// panic the header compare or silently 403 the fleet (the header and
+    /// fly-replay `state=` compares diverge on those bytes). No-op when unset.
+    pub fn validate_edge_proof(&self) -> Result<(), String> {
+        match self.edge_proof.as_deref() {
+            Some(raw) => validate_edge_proof_secret(raw),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Reject an edge-transit proof secret outside `^[A-Za-z0-9_-]+$` (the shape
+/// `openssl rand -hex 32` yields): empty, whitespace-padded, or any non-ASCII
+/// or delimiter byte.
+fn validate_edge_proof_secret(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("edge proof secret must not be empty".to_string());
+    }
+    if trimmed != raw {
+        return Err("edge proof secret must not have leading/trailing whitespace".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "edge proof secret must match ^[A-Za-z0-9_-]+$ (e.g. `openssl rand -hex 32`)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Credential encryption configuration. `key` derives the symmetric key
@@ -1004,5 +1069,48 @@ impl Default for ContextConfig {
             compact_threshold: default_compact_threshold(),
             compact_tail_tokens: default_compact_tail_tokens(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEX32: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn edge_proof_none_is_ok() {
+        assert!(TenantConfig::default().validate_edge_proof().is_ok());
+    }
+
+    #[test]
+    fn edge_proof_accepts_hex_and_url_safe_chars() {
+        let cfg = TenantConfig {
+            owner: None,
+            edge_proof: Some(HEX32.to_string()),
+        };
+        assert!(cfg.validate_edge_proof().is_ok());
+        assert!(validate_edge_proof_secret("abc_DEF-123").is_ok());
+    }
+
+    #[test]
+    fn edge_proof_rejects_semicolon() {
+        assert!(validate_edge_proof_secret("abc;def").is_err());
+    }
+
+    #[test]
+    fn edge_proof_rejects_whitespace() {
+        assert!(validate_edge_proof_secret("  deadbeef  ").is_err());
+        assert!(validate_edge_proof_secret("dead beef").is_err());
+    }
+
+    #[test]
+    fn edge_proof_rejects_non_ascii() {
+        assert!(validate_edge_proof_secret("caf\u{e9}1234").is_err());
+    }
+
+    #[test]
+    fn edge_proof_rejects_empty() {
+        assert!(validate_edge_proof_secret("").is_err());
     }
 }

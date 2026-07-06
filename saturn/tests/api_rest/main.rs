@@ -3,6 +3,7 @@ mod common;
 
 mod api;
 mod asked_questions;
+mod auth_hardening;
 mod auto_create_user;
 mod callbacks_api;
 mod custom_providers;

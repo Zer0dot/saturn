@@ -1474,7 +1474,7 @@ async fn login_creates_new_user() {
         "login response must set a cookie"
     );
     let set_cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
-    assert!(set_cookie.contains("saturn_session="));
+    assert!(set_cookie.contains("__Host-saturn_session="));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Lax"));
 
@@ -1601,7 +1601,7 @@ async fn protected_endpoint_with_bogus_cookie_returns_401() {
                 .uri("/api/v1/agents")
                 .header(
                     "Cookie",
-                    "saturn_session=definitely-not-a-valid-signed-cookie",
+                    "__Host-saturn_session=definitely-not-a-valid-signed-cookie",
                 )
                 .body(Body::empty())
                 .unwrap(),
@@ -1665,12 +1665,12 @@ async fn logout_clears_cookie() {
         .expect("logout should emit a set-cookie")
         .to_str()
         .unwrap();
-    assert!(set_cookie.contains("saturn_session="));
+    assert!(set_cookie.contains("__Host-saturn_session="));
     // Removal cookie is empty-valued or has Max-Age=0 / past expiry.
     assert!(
         set_cookie.contains("Max-Age=0")
             || set_cookie.contains("expires=")
-            || set_cookie.contains("saturn_session=;"),
+            || set_cookie.contains("__Host-saturn_session=;"),
         "expected removal semantics in set-cookie: {}",
         set_cookie
     );

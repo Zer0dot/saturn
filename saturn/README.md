@@ -173,7 +173,7 @@ Moonshot key to the BYOK endpoint and run:
 ```bash
 curl -X POST http://127.0.0.1:3000/api/v1/provider-keys \
   -H 'content-type: application/json' \
-  --cookie 'saturn_session=...' \
+  --cookie '__Host-saturn_session=...' \
   -d '{"provider": "moonshot", "value": "sk-your-moonshot-key"}'
 
 cargo run -- -m kimi "Hello from Kimi!"

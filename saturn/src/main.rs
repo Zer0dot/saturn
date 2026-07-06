@@ -129,13 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     };
-    // SHA-512 expands the secret to the exact 64 bytes `cookie::Key::from` needs.
-    let session_key = {
-        use sha2::{Digest, Sha512};
-        // Not a KDF: input is a high-entropy operator secret, not a password.
-        let digest = Sha512::digest(session_secret.as_bytes());
-        axum_extra::extract::cookie::Key::from(&digest)
-    };
+    let session_key = saturn::config::derive_session_key(&session_secret);
 
     // Encrypts-at-rest the `credentials` table; required, same loud-fail idiom.
     let credential_key = match config.credentials.key.as_deref() {
@@ -183,6 +177,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // built after pool init (it overlays DB-stored settings).
     if let Err(e) = config.resolve_tiers() {
         eprintln!("Invalid tier configuration: {}", e);
+        std::process::exit(1);
+    }
+
+    // Fail boot on a malformed edge-proof secret rather than panicking a
+    // request path or silently 403ing the fleet at runtime.
+    if let Err(msg) = config.tenant.validate_edge_proof() {
+        eprintln!("FATAL: invalid SATURN_TENANT__EDGE_PROOF: {msg}");
         std::process::exit(1);
     }
 

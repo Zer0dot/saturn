@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::db::{self, Db};
 use crate::protocol::{ClientMessage, ConnectedUser, ServerMessage};
-use saturn_app_auth::{extract_session_cookie, SessionSecret, COOKIE_NAME};
+use saturn_app_auth::{extract_session_cookie, split_session_value, SessionSecret, COOKIE_NAME};
 
 const CANVAS_ID: &str = "default";
 
@@ -95,13 +95,15 @@ pub async fn ws_handler(
         }
     };
 
-    let user_id = match state.secret.verify(&cookie_value) {
+    let signed = match state.secret.verify(&cookie_value) {
         Some(id) => id,
         None => {
             tracing::warn!("WS upgrade rejected: invalid cookie signature");
             return StatusCode::UNAUTHORIZED.into_response();
         }
     };
+    // Cookie value is `<identity>:<nonce>`; presence keys on identity only.
+    let user_id = split_session_value(&signed).map_or(signed.as_str(), |(id, _)| id);
 
     tracing::info!(user_id = %user_id, "WS upgrade accepted");
     // Arc<str> once: broadcasts clone a pointer, not a String (cursors ~30Hz×N).

@@ -2713,6 +2713,7 @@ dependencies = [
  "serde_norway",
  "sha2",
  "sqlx",
+ "subtle",
  "tar",
  "tempfile",
  "thiserror 2.0.17",

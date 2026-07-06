@@ -14,13 +14,13 @@
 
 **All endpoints except `POST /login` require a valid session cookie.** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`.
 
-The session cookie is `saturn_session`, HTTP-only, signed with HMAC-SHA256 (key derived from `SATURN_SESSION__SECRET` on the server). It carries the authenticated `user_id`. Clients never construct or read this cookie directly — the browser handles it automatically once `POST /login` returns.
+The session cookie is `__Host-saturn_session`, HTTP-only, signed with HMAC-SHA256 (key derived from `SATURN_SESSION__SECRET` on the server). The signed value is `<identity>:<nonce>` — the nonce keys a server-side session row, so logout revokes the session everywhere and sessions expire (7d idle / 30d absolute). Clients never construct or read this cookie directly — the browser handles it automatically once `POST /login` returns.
 
 **Visualizer / browser client requirements:**
 - All `fetch` calls to Saturn must use `credentials: 'include'`
 - All `EventSource` connections must use `withCredentials: true`
 - The visualizer must serve from `http://localhost` or `http://127.0.0.1` for CORS to allow the request (any port is fine)
-- The cookie is `SameSite=Lax`, `Path=/`, no `Secure` flag (so it works on plain HTTP localhost; this changes for production HTTPS deployments)
+- The cookie is `SameSite=Lax`, `Path=/`, `Secure` (the `__Host-` prefix requires it; localhost is a secure context, so plain-HTTP local dev still works)
 
 **Example (TypeScript):**
 ```ts

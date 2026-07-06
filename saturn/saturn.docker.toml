@@ -9,6 +9,10 @@ busy_timeout_secs = 30
 max_connections = 10
 
 [api]
+# 0.0.0.0 serves the local dev container (docker port-publishing can't reach
+# a loopback bind). Hosted tenant Machines override to 127.0.0.1 via env
+# (Caddy in the same container proxies /api/*) and the runtime requires the
+# edge-transit proof on /api/v1 — Fly 6PN reachability isn't closable per-app.
 host = "0.0.0.0"
 port = 3000
 

@@ -29,6 +29,15 @@ pub use tiers::{
 use serde::Deserialize;
 use std::collections::HashMap;
 
+/// Expand the session secret to the 64 bytes `cookie::Key::from` needs. Not a
+/// KDF (input is a high-entropy operator secret) — the SHA-512 length match is
+/// load-bearing: the edge derives the identical key, so both verify each
+/// other's cookies. Sole derivation site for the runtime.
+pub fn derive_session_key(secret: &str) -> axum_extra::extract::cookie::Key {
+    use sha2::{Digest, Sha512};
+    axum_extra::extract::cookie::Key::from(&Sha512::digest(secret.as_bytes()))
+}
+
 /// Top-level application configuration.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Config {
@@ -46,6 +55,9 @@ pub struct Config {
     pub uploads: UploadsConfig,
     #[serde(default)]
     pub session: SessionConfig,
+    /// Hosted-tenant binding: owner identity + edge-transit proof secret.
+    #[serde(default)]
+    pub tenant: TenantConfig,
     #[serde(default)]
     pub credentials: CredentialsConfig,
     /// Custom model providers, keyed by CLI/config alias (e.g. "kimi", "local").

@@ -31,6 +31,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tiktoken-rs = "0.9"
 sha2 = "0.10"
 hex = "0.4"
+# Constant-time compare for the edge-transit proof secret. Already in-tree
+# transitively via chacha20poly1305.
+subtle = "2"
+# Session cookie construction (Max-Age duration type) + signed-jar test
+# minting. Already in-tree transitively via axum-extra.
+cookie = { version = "0.18", features = ["signed"] }
 
 # RS256 JWT signing for GitHub App auth (App JWT -> installation access
 # tokens). Verified on crates.io; default `use_pem` feature decodes the App's
@@ -111,7 +117,3 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 wiremock = "0.6"
-# Used by tests/common to mint signed `saturn_session` cookies for arbitrary
-# user ids, exercising the auto-create branch in `require_auth`. Pulled in
-# transitively via axum-extra; declared here for direct use.
-cookie = { version = "0.18", features = ["signed"] }

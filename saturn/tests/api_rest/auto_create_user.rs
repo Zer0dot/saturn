@@ -1,4 +1,4 @@
-//! Auto-create user on first valid `saturn_session` cookie: `require_auth`
+//! Auto-create user on first valid session cookie: `require_auth`
 //! provisions a missing users row (edge OAuth is the trust anchor); returning
 //! users untouched; invalid cookies 401 without insert; `SYSTEM_USER_ID`
 //! always rejected; cookie value stored as `id` verbatim, `display_name`
@@ -93,7 +93,7 @@ async fn returning_user_passes_through_without_churning_display_name() {
 async fn invalid_cookie_short_circuits_to_401_without_insert() {
     let (app, pool) = crate::common::test_app().await;
     // Not signed with the test secret.
-    let cookie = format!("saturn_session=forged-{}", TEST_SUB);
+    let cookie = format!("__Host-saturn_session=forged-{}", TEST_SUB);
 
     let resp = app
         .clone()

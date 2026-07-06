@@ -2,9 +2,13 @@
 
 All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schemas, enums, and error format.
 
-**All endpoints except `POST /login` require a valid session cookie (`saturn_session`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
+**All endpoints except `POST /login` require a valid session cookie (`__Host-saturn_session`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
 
-**Auto-provisioning:** when a request carries a verified `saturn_session` (HMAC matches `SATURN_SESSION__SECRET`) but no `users` row exists for its id, the middleware creates the row on the fly using the cookie value as both `id` and initial `display_name` (control chars stripped, capped at 64 chars, empty fallback `"user"`). This is the edge OAuth bridge — the edge mints cookies after Google verification and Saturn trusts the HMAC. The reserved `system` id is rejected with `403 forbidden`. Clients can rename via [`PUT /me/display-name`](#put-medisplay-name) after the first request.
+**Sessions are revocable server-side.** The signed cookie value is `<identity>:<nonce>`; the nonce keys a `sessions` row tracked by the runtime. A session is rejected (`401`) once revoked by `POST /logout`, after 7 days idle, or 30 days after issue. A cookie without a nonce (pre-nonce format) is rejected — re-login mints a fresh one.
+
+**Tenant binding (hosted deployments):** when `SATURN_TENANT__OWNER=<provider>:<sub>` is set, only that identity (plus already-provisioned users) is authorized; any other verified identity gets `403` `code: "not_tenant_member"`. When `SATURN_TENANT__EDGE_PROOF` is set, every `/api/v1` request must additionally prove it transited the edge (injected header or fly-replay state) or it gets `403` `code: "edge_proof_required"`. Both unset (local/dev) = open behavior below.
+
+**Auto-provisioning:** when a request carries a verified `__Host-saturn_session` (HMAC matches `SATURN_SESSION__SECRET`) but no `users` row exists for its identity, the middleware creates the row on the fly using the identity as both `id` and initial `display_name` (control chars stripped, capped at 64 chars, empty fallback `"user"`). This is the edge OAuth bridge — the edge mints cookies after Google verification and Saturn trusts the HMAC. The reserved `system` id is rejected with `403 forbidden`. Clients can rename via [`PUT /me/display-name`](#put-medisplay-name) after the first request.
 
 If the cookie value (after normalization) collides with an existing user's `display_name` OR an active agent's title, the middleware substitutes a salted `user-<8hex>` fallback so the client is never wedged at 500. The salt is server-side, derived from `SATURN_SESSION__SECRET`. Friends who see `user-3a7f1b2c` instead of their sub on first load can rename via `PUT /me/display-name`.
 
@@ -37,7 +41,7 @@ If the cookie value (after normalization) collides with an existing user's `disp
 - `timezone` is **optional** — IANA zone name (e.g. `"America/New_York"`, `"Europe/Berlin"`, `"Asia/Tokyo"`). When supplied on first login, persists on the user row so agents can look it up via the `get_timezone` tool. Validated against the `chrono-tz` IANA database; bogus values return `400 invalid_timezone`. Sending it on a repeat login also updates the stored value (a logged-in user moving across zones).
   - **Visualizer integration:** read from `Intl.DateTimeFormat().resolvedOptions().timeZone` and include in the body. If the user is already logged in (cookie present), prefer `PUT /me/timezone` over re-logging.
 
-**Response:** `User` (200), with `Set-Cookie: saturn_session=...; HttpOnly; SameSite=Lax; Path=/`. The `User` body includes the `timezone` field (null if unset).
+**Response:** `User` (200), with `Set-Cookie: __Host-saturn_session=...; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000`. The signed value is `<user_id>:<nonce>` — a fresh nonce (= fresh revocable session) per login. The `User` body includes the `timezone` field (null if unset).
 
 **Status:** 200, 400 (`invalid_display_name`, `invalid_timezone`), 500
 
@@ -45,9 +49,9 @@ If the cookie value (after normalization) collides with an existing user's `disp
 
 ### POST /logout
 
-Clears the session cookie. Requires a valid session.
+Revokes the caller's session server-side (the same cookie stops verifying everywhere, not just in this browser) and clears the cookie. Requires a valid session.
 
-**Response:** `{ "ok": true }` (200), with a removal `Set-Cookie` header
+**Response:** `{ "ok": true }` (200), with a removal `Set-Cookie` header (Secure, Path=/, Max-Age=0)
 
 **Status:** 200, 401 (`unauthorized`)
 
@@ -1137,7 +1141,7 @@ Upload a file via multipart/form-data. Files are stored locally and can be refer
 
 Serve an uploaded file by filename. The filename is the content-addressed SHA-256 hash prefix assigned during upload (e.g. `a1b2c3d4e5f67890.png`).
 
-**Auth:** session-gated like the rest of `/api/v1`. URLs are not capability tokens — a leaked URL alone cannot fetch the file without a valid `saturn_session` cookie.
+**Auth:** session-gated like the rest of `/api/v1`. URLs are not capability tokens — a leaked URL alone cannot fetch the file without a valid `__Host-saturn_session` cookie.
 
 **Response:** Raw file bytes with appropriate `Content-Type` and `Cache-Control: public, max-age=86400` headers.
 

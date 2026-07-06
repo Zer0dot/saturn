@@ -1,11 +1,13 @@
 //! Authentication: login, session middleware, user endpoints.
 //!
-//! Session identity: signed HTTP-only cookie (`saturn_session`), HMAC-SHA256
-//! via `SignedCookieJar`, keyed by `SATURN_SESSION__SECRET`. Middleware gates
-//! every non-public route.
+//! Session identity: signed HTTP-only cookie (`__Host-saturn_session`),
+//! HMAC-SHA256 via `SignedCookieJar`, keyed by `SATURN_SESSION__SECRET`. The
+//! signed value is `<identity>:<nonce>`; the nonce keys a local sessions row
+//! (revocation + idle/absolute expiry). Middleware gates every non-public
+//! route; `[tenant]` config adds owner-binding + edge-transit proof.
 
 use super::{db_error, error_response, AppState};
-use crate::db::{self, CreateUserWithIdError, User};
+use crate::db::{self, CreateUserWithIdError, SessionCheck, User};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
@@ -14,9 +16,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::{Cookie, SameSite, SignedCookieJar};
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::str::FromStr;
+use subtle::ConstantTimeEq;
 
 /// Validates an IANA timezone string (empty = None); normalized or error.
 pub(crate) fn parse_iana_timezone(raw: &str) -> Result<String, String> {
@@ -31,10 +35,38 @@ pub(crate) fn parse_iana_timezone(raw: &str) -> Result<String, String> {
         })
 }
 
-/// Signed HTTP-only session cookie name; shared with the visualizer's collab
-/// layer (both sides verify the same HMAC signature).
-const COOKIE_NAME: &str = "saturn_session";
+/// Signed HTTP-only session cookie name; MUST stay byte-identical to
+/// `saturn_app_auth::COOKIE_NAME` (separate cargo root). `__Host-` requires
+/// Secure + Path=/ + no Domain on every Set-Cookie carrying it.
+const COOKIE_NAME: &str = "__Host-saturn_session";
 const MAX_DISPLAY_NAME_LEN: usize = 64;
+
+/// Session cookie Max-Age; mirrors the edge minter's 30-day lifetime.
+const COOKIE_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Request header carrying the edge-transit proof; MUST stay byte-identical
+/// to `saturn_app_auth::EDGE_PROOF_HEADER` (separate cargo root).
+const EDGE_PROOF_HEADER: &str = "x-saturn-edge-proof";
+
+/// Split a verified cookie value into `(identity, nonce)`. The nonce is
+/// base64url (never ':'), so the LAST ':' is always the delimiter even when
+/// the identity is itself `provider:sub`.
+pub(crate) fn split_session_value(value: &str) -> Option<(&str, &str)> {
+    value.rsplit_once(':')
+}
+
+/// Random per-login session nonce: 16 bytes, URL-safe base64 (no ':' or '=').
+fn random_session_nonce() -> String {
+    use base64::Engine;
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Session nonce of the authenticated request, injected by `require_auth`
+/// so logout can revoke exactly the caller's session.
+#[derive(Clone)]
+pub struct SessionNonce(pub String);
 
 /// Pulls the `User` the auth middleware injected into request extensions.
 /// `INTERNAL_SERVER_ERROR` here means the middleware wiring is broken.
@@ -53,9 +85,54 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
     }
 }
 
-/// Gates authed routes; injects the resolved User into request extensions.
-/// Auto-provisions unknown-but-signed cookie ids (jar.get HMAC is the trust
-/// anchor) — without this, edge-minted cookies for new users loop 401→login.
+/// Gates `/api/v1`: rejects requests lacking the edge-transit proof when
+/// `[tenant] edge_proof` is set. The proof arrives as a header (local proxy
+/// mode) or inside `fly-replay-src`'s `state=` (Fly replays the original
+/// request; edge-injected headers are lost). No-op when unset (dev).
+pub async fn require_edge_proof(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = state.config.tenant.edge_proof.as_deref() else {
+        return next.run(req).await;
+    };
+    if has_edge_proof(req.headers(), expected) {
+        return next.run(req).await;
+    }
+    error_response(
+        StatusCode::FORBIDDEN,
+        "edge_proof_required",
+        "Request did not transit the edge",
+    )
+}
+
+fn has_edge_proof(headers: &axum::http::HeaderMap, expected: &str) -> bool {
+    if let Some(v) = headers.get(EDGE_PROOF_HEADER) {
+        if bool::from(v.as_bytes().ct_eq(expected.as_bytes())) {
+            return true;
+        }
+    }
+    // fly-replay-src: `instance=...;region=...;t=...;state=<proof>` — check
+    // every value; a client-smuggled duplicate can't carry the right secret.
+    for v in headers.get_all("fly-replay-src") {
+        let Ok(s) = v.to_str() else { continue };
+        for part in s.split(';') {
+            if let Some(state_val) = part.trim().strip_prefix("state=") {
+                if bool::from(state_val.as_bytes().ct_eq(expected.as_bytes())) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Gates authed routes; injects the resolved User + SessionNonce into request
+/// extensions. The signed value is `<identity>:<nonce>`: the nonce row must
+/// not be revoked/expired, and when `[tenant] owner` is set only the owner
+/// (or an already-provisioned user) is authorized — auto-provision of
+/// arbitrary verified identities is owner-only in tenant mode.
 pub async fn require_auth(
     State(state): State<AppState>,
     jar: SignedCookieJar,
@@ -65,13 +142,50 @@ pub async fn require_auth(
     let Some(cookie) = jar.get(COOKIE_NAME) else {
         return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "Not logged in");
     };
-    let id = cookie.value();
+    let Some((id, nonce)) =
+        split_session_value(cookie.value()).map(|(i, n)| (i.to_string(), n.to_string()))
+    else {
+        // Pre-nonce cookie shape — force a fresh login.
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Session format outdated; log in again",
+        );
+    };
+    let id = id.as_str();
     if id.eq_ignore_ascii_case(crate::db::SYSTEM_USER_ID) {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden",
             "'system' is a reserved identity",
         );
+    }
+    if let Some(owner) = state.config.tenant.owner.as_deref() {
+        let is_owner = id == owner;
+        if !is_owner {
+            // Non-owner identities pass only if explicitly provisioned.
+            match db::get_user(&state.pool, id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return error_response(
+                        StatusCode::FORBIDDEN,
+                        "not_tenant_member",
+                        "This identity is not provisioned for this tenant",
+                    );
+                }
+                Err(e) => return db_error(e),
+            }
+        }
+    }
+    match db::check_session(&state.pool, &nonce, id).await {
+        Ok(SessionCheck::Valid) => {}
+        Ok(SessionCheck::Revoked) | Ok(SessionCheck::IdentityMismatch) => {
+            return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "Session revoked");
+        }
+        Ok(SessionCheck::Expired) => {
+            return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "Session expired");
+        }
+        Err(e) => return db_error(e),
     }
     let user = match db::get_user(&state.pool, id).await {
         Ok(Some(u)) => u,
@@ -82,6 +196,7 @@ pub async fn require_auth(
         Err(e) => return db_error(e),
     };
     req.extensions_mut().insert(user);
+    req.extensions_mut().insert(SessionNonce(nonce));
     next.run(req).await
 }
 
@@ -166,6 +281,8 @@ pub fn public_routes() -> Router<AppState> {
 }
 
 pub fn authed_routes() -> Router<AppState> {
+    // SameSite=Lax is the only CSRF defense, so every state mutation MUST be
+    // POST/PUT/DELETE — a GET here would be CSRF-navigable. Keep GET side-effect-free.
     Router::new()
         .route("/logout", post(logout))
         .route("/me", get(me))
@@ -188,6 +305,17 @@ async fn login(
     jar: SignedCookieJar,
     Json(body): Json<LoginRequest>,
 ) -> Response {
+    // Tenant mode: OAuth (edge) is the sole identity path. A display-name
+    // login would self-provision a users row that satisfies owner-binding's
+    // non-owner allowance, sidestepping the intended single-owner binding.
+    if state.config.tenant.owner.is_some() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "login_disabled",
+            "Display-name login is disabled in tenant mode",
+        );
+    }
+
     let trimmed = body.display_name.trim();
     if trimmed.is_empty() {
         return error_response(
@@ -247,10 +375,21 @@ async fn login(
         user.timezone = Some(tz);
     }
 
-    let cookie = Cookie::build((COOKIE_NAME, user.id.clone()))
+    // Fresh nonce per login: pre-register the session row so issued_at is
+    // the true login time, not the first authed request.
+    let nonce = random_session_nonce();
+    if let Err(e) = db::check_session(&state.pool, &nonce, &user.id).await {
+        return db_error(e);
+    }
+
+    // Secure + Path=/ + no Domain are mandatory for the __Host- name; Secure
+    // is fine in dev — localhost is a secure context.
+    let cookie = Cookie::build((COOKIE_NAME, format!("{}:{nonce}", user.id)))
         .http_only(true)
+        .secure(true)
         .same_site(SameSite::Lax)
         .path("/")
+        .max_age(cookie::time::Duration::seconds(COOKIE_MAX_AGE_SECS))
         .build();
 
     (jar.add(cookie), Json(user)).into_response()
@@ -363,8 +502,21 @@ async fn set_my_timezone(
     }
 }
 
-async fn logout(jar: SignedCookieJar) -> Response {
-    let removal = Cookie::build((COOKIE_NAME, "")).path("/").build();
+/// Revokes the caller's session row (the same cookie stops verifying) and
+/// clears the browser cookie.
+async fn logout(
+    State(state): State<AppState>,
+    axum::Extension(SessionNonce(nonce)): axum::Extension<SessionNonce>,
+    jar: SignedCookieJar,
+) -> Response {
+    if let Err(e) = db::revoke_session(&state.pool, &nonce).await {
+        return db_error(e);
+    }
+    // Secure + Path=/ keep the removal cookie __Host--valid.
+    let removal = Cookie::build((COOKIE_NAME, ""))
+        .path("/")
+        .secure(true)
+        .build();
     (jar.remove(removal), Json(serde_json::json!({ "ok": true }))).into_response()
 }
 
