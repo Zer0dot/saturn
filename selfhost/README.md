@@ -3,10 +3,44 @@
 Run the Saturn visualizer as a **local libkrun microVM** — the same OCI image we
 deploy to Fly, booted in a microVM (libkrun standing in for Fly's Firecracker),
 with persistent state on the host and the agent-unreadable `/data/state` DB
-layout. This is the shell **stand-in / behavioral spec** for the eventual single
-compiled executable.
+layout. The compiled engine lives at `crates/saturn-selfhost`; the shell script
+here remains its **behavioral spec**.
 
-## Quick start (Linux, x86_64)
+## Packaged release (Linux, x86_64)
+
+End users install the packaged build — no nix, no Docker, no root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/install.sh | bash
+saturn up
+```
+
+The AppImage/tarball bundles `libkrun.so` (BLK=1), `libkrunfw.so.5`, and
+`mkfs.ext4`; `saturn up` preflights `/dev/kvm` + user-namespace availability and
+prints the exact fix for anything missing. Escape hatches: `SATURN_MKFS_EXT4`
+(explicit mkfs binary), `SATURN_FORCE_TARBALL=1` (installer skips the AppImage),
+`SATURN_VERSION` / `SATURN_INSTALL_DIR` on the installer.
+
+### Building the artifacts
+
+- `package/build-in-docker.sh` — local clean-room build inside the pinned
+  `ubuntu:22.04` (the artifact's glibc floor). Outputs to `dist/`.
+- `package/build-appdir.sh` — the underlying builder (CI runs it in a
+  `ubuntu:22.04` container). All version pins live in `package/versions.env`.
+
+### Release runbook
+
+1. Prereqs (once): public repo `Zer0dot/saturn-selfhost` exists; monorepo secret
+   `SELFHOST_RELEASE_PAT` (fine-grained PAT, Contents rw on that repo only).
+2. Per release: dispatch `tenant-image.yml` with tag `selfhost-vX.Y.Z` (the
+   image ref the release notes pin), make sure the ghcr package is public, then
+   dispatch `selfhost-release.yml` with `version=X.Y.Z`. Use `dry_run=true` to
+   exercise test→build→smoke without publishing.
+3. The workflow creates GitHub Release `selfhost-vX.Y.Z` on the public repo
+   (AppImage + tarball + SHA256SUMS + GPL corresponding-source notes) and syncs
+   `install.sh` there.
+
+## Reference script quick start (Linux, x86_64)
 
 ```sh
 ./saturn-selfhost up        # build image if needed → boot → prints http://localhost:8080

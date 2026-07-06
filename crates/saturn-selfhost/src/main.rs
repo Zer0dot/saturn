@@ -1,0 +1,122 @@
+//! `saturn-selfhost` — run Saturn locally as a single command.
+//!
+//! Boots the same tenant OCI image we deploy to Fly inside a libkrun microVM,
+//! reproducing Fly's Firecracker isolation on the user's own machine. The
+//! `selfhost/saturn-selfhost` shell script is the behavioral spec; this binary
+//! replaces its shell-out toolchain (krunvm/buildah/skopeo) with direct image
+//! pull + libkrun calls.
+
+mod browser;
+mod commands;
+mod config;
+mod disk;
+mod health;
+mod image;
+#[cfg(feature = "libkrun")]
+mod libkrun;
+mod preflight;
+mod proc;
+mod runtime;
+mod secrets;
+mod userns;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use config::Config;
+
+#[derive(Parser)]
+#[command(
+    name = "saturn-selfhost",
+    version,
+    about = "Run Saturn locally in a microVM"
+)]
+struct Cli {
+    /// Host port forwarded to the guest (overrides SATURN_PORT).
+    #[arg(long, global = true)]
+    port: Option<u16>,
+    /// OCI image to pull and boot (overrides SATURN_IMAGE).
+    #[arg(long, global = true)]
+    image: Option<String>,
+    /// Guest vCPUs (overrides SATURN_CPUS).
+    #[arg(long, global = true)]
+    cpus: Option<u32>,
+    /// Guest RAM in MiB (overrides SATURN_MEM_MIB).
+    #[arg(long = "mem", global = true)]
+    mem_mib: Option<u32>,
+    /// Host dir mounted at the guest's /data (overrides SATURN_HOME).
+    #[arg(long = "data-dir", global = true)]
+    data_dir: Option<PathBuf>,
+    /// Don't auto-open the browser after boot (also honored via SATURN_NO_OPEN).
+    #[arg(long = "no-open", global = true)]
+    no_open: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Pull (if needed) + boot, wait, print the URL. Default when omitted.
+    Up,
+    /// Stop the microVM.
+    Down,
+    /// Show running state, paths, and what's provisioned.
+    Status,
+    /// Tail the guest console log.
+    Logs,
+    /// Re-pull the image to the latest published bytes.
+    Update,
+    /// Stop + delete persistent state and secrets (clean slate).
+    Nuke,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Flags win over env, which wins over defaults.
+    let mut cfg = Config::from_env()?;
+    cfg.apply_overrides(cli.port, cli.image, cli.cpus, cli.mem_mib, cli.data_dir)?;
+
+    // No subcommand → `up`, matching the reference script.
+    match cli.command.unwrap_or(Command::Up) {
+        // `up` boots the guest and `nuke` deletes guest-written (subuid-owned)
+        // files; both need the rootless user-namespace mapping. reenter() either
+        // returns here (already inside it) or re-execs us into it. Done before any
+        // async runtime exists so the fork it performs is single-threaded.
+        Command::Up => {
+            // Probe KVM + userns availability first: a fresh machine gets every
+            // problem with its fix in one report, instead of a raw EPERM from the
+            // unshare below or a wasted image pull.
+            preflight::check_up()?;
+            // Gate on port/running state BEFORE forking the opener — a busy port
+            // or an already-up VM must not strand a detached 180s health-poller.
+            match commands::precheck_up(&cfg)? {
+                commands::Precheck::AlreadyRunning => Ok(()),
+                commands::Precheck::Proceed => {
+                    // Fork the browser opener BEFORE entering the user namespace: it
+                    // must launch as the real user, because inside the namespace we
+                    // are uid 0 and browsers refuse to run as root. The child waits
+                    // for health, the parent boots the VM.
+                    browser::open_when_healthy(
+                        &format!("http://localhost:{}", cfg.port),
+                        cfg.port,
+                        cli.no_open,
+                    );
+                    userns::reenter()?;
+                    commands::up(&cfg)
+                }
+            }
+        }
+        Command::Nuke => {
+            userns::reenter()?;
+            commands::nuke(&cfg)
+        }
+        Command::Down => commands::down(&cfg),
+        Command::Status => commands::status(&cfg),
+        Command::Logs => commands::logs(&cfg),
+        Command::Update => commands::update(&cfg),
+    }
+}

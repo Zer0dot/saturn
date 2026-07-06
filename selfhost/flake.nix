@@ -18,6 +18,11 @@
     in {
       devShells = forAllSystems (pkgs:
         let
+          # nixpkgs builds libkrun without virtio-blk, so it lacks krun_add_disk
+          # (which the /data block device needs). Enable it via `make BLK=1`.
+          libkrun = pkgs.libkrun.overrideAttrs (old: {
+            makeFlags = (old.makeFlags or [ ]) ++ [ "BLK=1" ];
+          });
           krunvm = pkgs.krunvm.overrideAttrs (_: {
             postInstall = ''
               mkdir -p $out/share/krunvm/containers
@@ -37,7 +42,22 @@
               pkgs.openssl
               pkgs.iproute2
               pkgs.curl
+              pkgs.e2fsprogs # mkfs.ext4 for the /data block image
             ];
+
+            # Build inputs for `cargo build -p saturn-selfhost --features libkrun`.
+            # krun-sys bindgens against libkrun.h (needs libclang) and locates +
+            # links libkrun via pkg-config; its setup hook puts libkrun's .pc
+            # (from buildInputs) on PKG_CONFIG_PATH.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ libkrun ];
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            # libkrun.h plus the libc headers bindgen's libclang needs (its builtin
+            # inttypes.h #include_next's the glibc one, absent without this).
+            BINDGEN_EXTRA_CLANG_ARGS =
+              "-I${pkgs.lib.getDev libkrun}/include -isystem ${pkgs.glibc.dev}/include";
+            # So the built binary finds libkrun.so (which pulls in libkrunfw) at run time.
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ libkrun ];
           };
         });
     };

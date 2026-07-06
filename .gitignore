@@ -15,3 +15,7 @@ viz-server.db
 
 # Local-only scratch (postmortems, notes) — never committed
 .local/
+
+# Self-host packaging outputs (build-appdir.sh)
+/dist/
+selfhost/package/.build/

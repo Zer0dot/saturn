@@ -1,0 +1,10 @@
+#!/bin/sh
+# AppImage/AppDir entrypoint. The AppImage runtime sets APPDIR; derive it when
+# running from an extracted tarball so the bundled mkfs.ext4 is still found.
+# Deliberately NO LD_LIBRARY_PATH: the binary and bundled libs carry $ORIGIN
+# RUNPATHs, so spawned processes inherit a clean environment.
+if [ -z "${APPDIR:-}" ]; then
+    APPDIR="$(dirname "$(readlink -f "$0")")"
+    export APPDIR
+fi
+exec "$APPDIR/usr/bin/saturn-selfhost" "$@"

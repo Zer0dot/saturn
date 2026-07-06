@@ -1,0 +1,774 @@
+//! Pull the tenant OCI image and unpack it to a bootable rootfs.
+//!
+//! Replaces the reference script's `buildah build` + `skopeo copy` into
+//! containers-storage: the binary pulls layers directly via `oci-client` and
+//! applies them — in order, honoring overlay whiteouts — into a plain directory
+//! that libkrun boots with `krun_set_root`.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
+use indicatif::{ProgressBar, ProgressStyle};
+use oci_client::client::{current_platform_resolver, ClientConfig, ImageLayer};
+use oci_client::manifest::OciDescriptor;
+use oci_client::secrets::RegistryAuth;
+use oci_client::{manifest, Client, Reference};
+
+/// Pull `image_ref` and unpack its layers into `dest` as a rootfs, replacing any
+/// existing tree (a re-pull / `update` gets a clean slate, never a stale blend).
+pub fn pull_and_unpack(image_ref: &str, dest: &Path) -> Result<()> {
+    let reference: Reference = image_ref
+        .parse()
+        .with_context(|| format!("invalid image reference {image_ref:?}"))?;
+    let auth = resolve_auth(&reference);
+    // Even a single-platform image from buildx provenance is pushed as an image
+    // *index*; resolve the running platform's manifest instead of guessing.
+    //
+    // max_concurrent_download = 1 is load-bearing, not a perf knob: oci-client
+    // collects layers with `buffer_unordered`, so any concurrency yields layers
+    // in *download-completion* order, not manifest order. (We now drive blob
+    // fetches ourselves in manifest order below, so the serial guarantee no
+    // longer rides on this knob — but keep it: it preserves the invariant for any
+    // oci-client-internal pull path too.)
+    let config = ClientConfig {
+        platform_resolver: Some(Box::new(current_platform_resolver)),
+        max_concurrent_download: 1,
+        ..Default::default()
+    };
+    let client = Client::new(config);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting async runtime")?;
+
+    // Clean slate before fetching: a re-pull / update must never blend new layers
+    // onto a stale tree.
+    if dest.exists() {
+        fs::remove_dir_all(dest).with_context(|| format!("clearing {}", dest.display()))?;
+    }
+    fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
+
+    let result = rt.block_on(fetch_and_apply(&client, &reference, &auth, dest));
+    clear_on_failure(dest, result).with_context(|| format!("pulling {image_ref}"))
+}
+
+/// Pass `result` through, but on `Err` clear the partial rootfs first. Streaming
+/// applies layers in place, so a mid-pull failure leaves a partial tree;
+/// `is_rootfs_present` treats any non-empty dir as a finished pull, so that
+/// partial would be booted (and never re-pulled) on the next `up`. An
+/// absent/empty dir forces a clean re-pull next run.
+fn clear_on_failure(dest: &Path, result: Result<()>) -> Result<()> {
+    if result.is_err() {
+        let _ = fs::remove_dir_all(dest);
+    }
+    result
+}
+
+/// Resolve the platform manifest, then fetch each layer's blob in manifest order
+/// — streaming bytes through a progress bar — and apply it. Applying in manifest
+/// order is the rootfs-correctness invariant: a base layer landing after a higher
+/// one would overwrite its files (e.g. the agent user vanishing from /etc/passwd).
+async fn fetch_and_apply(
+    client: &Client,
+    reference: &Reference,
+    auth: &RegistryAuth,
+    dest: &Path,
+) -> Result<()> {
+    // pull_image_manifest resolves an image index to the running platform's
+    // manifest AND caches the bearer token, so the blob pulls below reuse auth.
+    let (manifest, _digest) = client
+        .pull_image_manifest(reference, auth)
+        .await
+        .context("resolving image manifest")?;
+
+    let total = total_layer_bytes(&manifest.layers);
+    let bar = progress_bar(total);
+
+    for layer in &manifest.layers {
+        let mut sized = client
+            .pull_blob_stream(reference, layer)
+            .await
+            .with_context(|| format!("opening blob stream for {}", layer.digest))?;
+        let mut buf = Vec::with_capacity(layer.size.max(0) as usize);
+        while let Some(chunk) = sized.next().await {
+            let chunk = chunk.with_context(|| format!("reading blob {}", layer.digest))?;
+            bar.inc(chunk.len() as u64);
+            buf.extend_from_slice(&chunk);
+        }
+        let image_layer = ImageLayer {
+            data: buf.into(),
+            media_type: layer.media_type.clone(),
+            annotations: None,
+        };
+        apply_layer(&image_layer, dest)?;
+    }
+    bar.finish_and_clear();
+    Ok(())
+}
+
+/// Sum of layer sizes (a negative `size`, which is legal in the descriptor type
+/// but never valid, clamps to 0) — the progress-bar total in bytes.
+fn total_layer_bytes(layers: &[OciDescriptor]) -> u64 {
+    layers.iter().map(|l| l.size.max(0) as u64).sum()
+}
+
+/// Saturn-branded progress styling: the planet's pale-gold over a dim track, fill
+/// and text in one color (256-color, degrades gracefully on lesser terminals). A
+/// typo'd color token would make `with_template` fail and silently drop all
+/// styling, so the templates are unit-tested for validity.
+const BAR_TEMPLATE: &str =
+    "{spinner:.222} {bytes:.222}/{total_bytes:.222} {wide_bar:.222/238} {eta:.222}";
+const SPINNER_TEMPLATE: &str = "{spinner:.222} {bytes:.222} downloaded";
+
+/// A byte-style bar when the total is known, a bare spinner otherwise. indicatif's
+/// default stderr target auto-hides when stderr is not a TTY, so piped/CI output
+/// stays clean without any explicit guard.
+fn progress_bar(total: u64) -> ProgressBar {
+    if total == 0 {
+        let bar = ProgressBar::new_spinner();
+        if let Ok(style) = ProgressStyle::with_template(SPINNER_TEMPLATE) {
+            bar.set_style(style);
+        }
+        return bar;
+    }
+    let bar = ProgressBar::new(total);
+    if let Ok(style) = ProgressStyle::with_template(BAR_TEMPLATE) {
+        // Default block chars (█) — the thicker bar; only the color is themed.
+        bar.set_style(style);
+    }
+    bar
+}
+
+/// Registry credentials as `docker login` left them (plain auths or a credential
+/// helper). Anonymous when none — correct for a public image.
+fn resolve_auth(reference: &Reference) -> RegistryAuth {
+    match docker_credential::get_credential(reference.resolve_registry()) {
+        Ok(docker_credential::DockerCredential::UsernamePassword(user, pass)) => {
+            RegistryAuth::Basic(user, pass)
+        }
+        Ok(docker_credential::DockerCredential::IdentityToken(token)) => {
+            RegistryAuth::Bearer(token)
+        }
+        Err(_) => RegistryAuth::Anonymous,
+    }
+}
+
+/// Decompress one layer per its media type, then apply its tar to `dest`.
+fn apply_layer(layer: &ImageLayer, dest: &Path) -> Result<()> {
+    let mt = layer.media_type.as_str();
+    let tar_bytes = if is_gzip(mt) {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(layer.data.as_ref())
+            .read_to_end(&mut out)
+            .context("gunzip layer")?;
+        out
+    } else if is_tar(mt) {
+        layer.data.to_vec()
+    } else {
+        // zstd-compressed layers aren't produced by our gzip-default buildx; fail
+        // loud rather than write a corrupt rootfs from undecompressed bytes.
+        bail!("unsupported layer media type {mt:?} (expected gzip or tar)");
+    };
+    apply_tar(&tar_bytes, dest)
+}
+
+fn is_gzip(mt: &str) -> bool {
+    mt == manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
+        || mt == manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE
+}
+
+fn is_tar(mt: &str) -> bool {
+    mt == manifest::IMAGE_LAYER_MEDIA_TYPE || mt == manifest::IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE
+}
+
+/// Apply one layer's tar onto `dest`, honoring OCI overlay whiteouts:
+/// `.wh.<name>` deletes `<name>`, `.wh..wh..opq` empties the directory. Regular
+/// entries are unpacked via `unpack_in`, which refuses paths escaping `dest`.
+fn apply_tar(tar_bytes: &[u8], dest: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(tar_bytes);
+    archive.set_preserve_permissions(true);
+    for entry in archive.entries().context("reading layer tar")? {
+        let mut entry = entry.context("reading tar entry")?;
+        let path = entry.path().context("tar entry path")?.into_owned();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+
+        if let Some(stripped) = name.strip_prefix(".wh.") {
+            apply_whiteout(dest, &path, stripped)?;
+            continue;
+        }
+        // Overlay semantics: an upper entry replaces whatever a lower layer left
+        // at its path (dir-over-dir merges). tar-rs overwrites plain files but
+        // hard/symlink entries fail EEXIST, so clear the conflict ourselves.
+        clear_conflicting(dest, &path, entry.header().entry_type().is_dir());
+        // `unpack_in` returns Ok(false) and skips when the entry path would escape
+        // dest (path-traversal guard) — a malicious layer can't write outside.
+        entry
+            .unpack_in(dest)
+            .with_context(|| format!("unpacking {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Delete whatever occupies `path` under `dest` so an incoming layer entry can
+/// land, keeping dir-over-dir merges. Deletes use the whiteout containment
+/// rules: lexical escapes and symlinked-out parents are skipped, not followed.
+fn clear_conflicting(dest: &Path, path: &Path, entry_is_dir: bool) {
+    let Some(joined) = safe_join(dest, path) else {
+        return;
+    };
+    // Fast path: nothing at the target — the common case for every fresh entry.
+    let Ok(meta) = fs::symlink_metadata(&joined) else {
+        return;
+    };
+    if meta.is_dir() && entry_is_dir {
+        return;
+    }
+    let Some(parent) = joined.parent() else {
+        return;
+    };
+    let Some(parent) = contained(dest, parent) else {
+        return;
+    };
+    if let Some(name) = joined.file_name() {
+        remove_any(&parent.join(name));
+    }
+}
+
+fn apply_whiteout(dest: &Path, wh_path: &Path, stripped: &str) -> Result<()> {
+    let parent = wh_path.parent().unwrap_or_else(|| Path::new(""));
+    // A whiteout's directory part is attacker-controlled. `unpack_in` guards
+    // normal entries, but whiteouts bypass it and feed a joined path straight to
+    // deletion — so a `../../etc/.wh.shadow` would escape and delete host files.
+    // Resolve the parent safely under dest; refuse (skip) anything that climbs out.
+    let Some(dir) = safe_join(dest, parent) else {
+        return Ok(());
+    };
+    // `safe_join` only rejects *lexical* escapes. A lower layer could have planted
+    // a symlink among `dir`'s components pointing outside the rootfs (`dest/evil ->
+    // /`), so deleting through it would still escape. Canonicalize and require the
+    // resolved dir to stay within the resolved rootfs before removing anything.
+    // A non-existent dir resolves to an error — nothing to delete, so skip.
+    let Some(dir) = contained(dest, &dir) else {
+        return Ok(());
+    };
+    if stripped == ".wh..opq" {
+        // Opaque marker: a lower layer's contents of this dir are masked. Skip a
+        // malformed non-dir target rather than erroring the whole pull.
+        if dir.is_dir() {
+            for e in fs::read_dir(&dir).with_context(|| format!("opaque {}", dir.display()))? {
+                remove_any(&e?.path());
+            }
+        }
+    } else {
+        remove_any(&dir.join(stripped));
+    }
+    Ok(())
+}
+
+/// The fully-resolved `dir` iff it exists and stays inside the resolved `dest`
+/// (no symlink component climbs out). `None` ⇒ absent or escaping; either way the
+/// caller deletes nothing.
+fn contained(dest: &Path, dir: &Path) -> Option<PathBuf> {
+    let canon_dest = dest.canonicalize().ok()?;
+    let canon_dir = dir.canonicalize().ok()?;
+    canon_dir.starts_with(&canon_dest).then_some(canon_dir)
+}
+
+/// Join `rel` onto `base`, returning `None` if any component would escape `base`
+/// (a `..`, an absolute root, or a path prefix). `.` components are ignored.
+fn safe_join(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut out = base.to_path_buf();
+    for c in rel.components() {
+        match c {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Remove a file, dir, or symlink if present; absence is fine (whiteout for an
+/// entry not in any lower layer we've applied).
+fn remove_any(p: &Path) {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => {
+            let _ = fs::remove_dir_all(p);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(p);
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn scratch() -> std::path::PathBuf {
+        let mut s = [0u8; 8];
+        getrandom::fill(&mut s).unwrap();
+        let dir = std::env::temp_dir().join(format!("selfhost-image-test-{}", hex::encode(s)));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Build an in-memory tar from (path, contents) pairs.
+    fn tar_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, path, *data).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    /// Hand-build a ustar archive that may contain `..`/absolute paths — the
+    /// `tar` crate's *writer* refuses those, but a malicious image's tar (built by
+    /// any tool) can carry them, which is exactly the traversal we defend against.
+    fn raw_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in entries {
+            let mut h = [0u8; 512];
+            let nb = name.as_bytes();
+            h[..nb.len()].copy_from_slice(nb);
+            h[100..108].copy_from_slice(b"0000644\0");
+            h[108..116].copy_from_slice(b"0000000\0");
+            h[116..124].copy_from_slice(b"0000000\0");
+            h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            h[136..148].copy_from_slice(b"00000000000\0");
+            h[156] = b'0'; // regular file
+            h[257..263].copy_from_slice(b"ustar\0");
+            h[263..265].copy_from_slice(b"00");
+            // Checksum: sum all bytes with the chksum field treated as spaces.
+            for b in &mut h[148..156] {
+                *b = b' ';
+            }
+            let sum: u32 = h.iter().map(|&b| b as u32).sum();
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            out.extend_from_slice(&h);
+            out.extend_from_slice(data);
+            let pad = (512 - data.len() % 512) % 512;
+            out.resize(out.len() + pad, 0);
+        }
+        out.resize(out.len() + 1024, 0); // two zero blocks end the archive
+        out
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn layer(media_type: &str, data: Vec<u8>) -> ImageLayer {
+        ImageLayer {
+            data: data.into(),
+            media_type: media_type.to_string(),
+            annotations: None,
+        }
+    }
+
+    #[test]
+    fn unpacks_a_plain_tar_layer() {
+        let dest = scratch();
+        let l = layer(
+            manifest::IMAGE_LAYER_MEDIA_TYPE,
+            tar_with(&[("etc/hello", b"hi")]),
+        );
+        apply_layer(&l, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("etc/hello")).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn unpacks_a_gzip_layer() {
+        let dest = scratch();
+        let l = layer(
+            manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
+            gzip(&tar_with(&[("etc/hello", b"hi")])),
+        );
+        apply_layer(&l, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("etc/hello")).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn later_layer_overwrites_earlier_file() {
+        // The fetch loop applies layers in manifest order, and the rootfs-
+        // correctness invariant is last-writer-wins: a later layer must override
+        // an earlier one. This is the exact scenario that breaks if the apply
+        // sequence is ever reordered — a base layer landing after the layer that
+        // `useradd`s the agent would revert /etc/passwd to the agent-less base.
+        let dest = scratch();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("etc/passwd", b"root:x:0:0:::")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("etc/passwd", b"root:x:0:0:::\nagent:x:1001:1001:::")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(dest.join("etc/passwd")).unwrap(),
+            b"root:x:0:0:::\nagent:x:1001:1001:::",
+            "the later layer must win — a reordered apply would corrupt the rootfs"
+        );
+    }
+
+    fn append_file(b: &mut tar::Builder<Vec<u8>>, path: &str, data: &[u8]) {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, path, data).unwrap();
+    }
+
+    fn append_link(b: &mut tar::Builder<Vec<u8>>, kind: tar::EntryType, path: &str, target: &str) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(0);
+        h.set_mode(0o755);
+        h.set_cksum();
+        b.append_link(&mut h, path, target).unwrap();
+    }
+
+    fn append_dir(b: &mut tar::Builder<Vec<u8>>, path: &str) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o755);
+        h.set_cksum();
+        b.append_data(&mut h, path, &[][..]).unwrap();
+    }
+
+    #[test]
+    fn hard_link_entry_replaces_lower_layer_file() {
+        // dpkg layers ship e.g. `perl5.38.2` as a hard link to `perl` while a
+        // lower layer has both as plain files — fs::hard_link EEXISTs unless the
+        // conflicting path is cleared first.
+        let dest = scratch();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("usr/bin/perl", b"old"), ("usr/bin/perl5.38.2", b"old")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        append_file(&mut b, "usr/bin/perl", b"new");
+        append_link(
+            &mut b,
+            tar::EntryType::Link,
+            "usr/bin/perl5.38.2",
+            "usr/bin/perl",
+        );
+        apply_layer(
+            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("usr/bin/perl5.38.2")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn symlink_entry_replaces_lower_layer_file() {
+        let dest = scratch();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("etc/editor", b"vi"), ("etc/vim", b"vim")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        append_link(&mut b, tar::EntryType::Symlink, "etc/editor", "vim");
+        apply_layer(
+            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
+            &dest,
+        )
+        .unwrap();
+        let meta = fs::symlink_metadata(dest.join("etc/editor")).unwrap();
+        assert!(meta.file_type().is_symlink());
+    }
+
+    #[test]
+    fn file_entry_replaces_lower_layer_symlink_without_following() {
+        // The upper file must land at the symlink's own path — writing through
+        // the link would clobber its target instead.
+        let dest = scratch();
+        let mut b = tar::Builder::new(Vec::new());
+        append_file(&mut b, "data/real", b"keep");
+        append_link(&mut b, tar::EntryType::Symlink, "data/alias", "real");
+        apply_layer(
+            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
+            &dest,
+        )
+        .unwrap();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("data/alias", b"new")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        assert!(!fs::symlink_metadata(dest.join("data/alias"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(dest.join("data/alias")).unwrap(), b"new");
+        assert_eq!(fs::read(dest.join("data/real")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn dir_entry_merges_with_lower_layer_dir() {
+        // Overlay dirs merge: an upper layer's directory entry must NOT wipe the
+        // lower layer's contents (only whiteouts delete).
+        let dest = scratch();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("opt/app/keep", b"k")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        append_dir(&mut b, "opt/app/");
+        append_file(&mut b, "opt/app/new", b"n");
+        apply_layer(
+            &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, b.into_inner().unwrap()),
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("opt/app/keep")).unwrap(), b"k");
+        assert_eq!(fs::read(dest.join("opt/app/new")).unwrap(), b"n");
+    }
+
+    #[test]
+    fn whiteout_deletes_a_lower_layer_file() {
+        let dest = scratch();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("var/keep", b"x")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        // Upper layer whiteouts var/keep.
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("var/.wh.keep", b"")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        assert!(
+            !dest.join("var/keep").exists(),
+            "whiteout must delete the file"
+        );
+    }
+
+    #[test]
+    fn opaque_whiteout_empties_directory() {
+        let dest = scratch();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("opt/a", b"1"), ("opt/b", b"2")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                tar_with(&[("opt/.wh..wh..opq", b"")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        assert!(!dest.join("opt/a").exists());
+        assert!(!dest.join("opt/b").exists());
+    }
+
+    #[test]
+    fn malicious_whiteout_cannot_delete_outside_rootfs() {
+        // A layer whose whiteout climbs out of the rootfs must not touch the host.
+        let base = scratch();
+        let dest = base.join("rootfs");
+        fs::create_dir_all(&dest).unwrap();
+        let sentinel = base.join("SENTINEL"); // sibling of dest, i.e. dest/../SENTINEL
+        fs::write(&sentinel, b"precious").unwrap();
+
+        // Entry "../.wh.SENTINEL" → parent "..", would resolve to base/SENTINEL.
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                raw_tar(&[("../.wh.SENTINEL", b"")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        assert!(
+            sentinel.exists(),
+            "whiteout escaped the rootfs and deleted a host file"
+        );
+    }
+
+    #[test]
+    fn malicious_opaque_whiteout_cannot_wipe_outside_rootfs() {
+        let base = scratch();
+        let dest = base.join("rootfs");
+        fs::create_dir_all(&dest).unwrap();
+        let sibling = base.join("other");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("keep"), b"x").unwrap();
+
+        // "../other/.wh..wh..opq" → opaque on base/other would wipe its contents.
+        apply_layer(
+            &layer(
+                manifest::IMAGE_LAYER_MEDIA_TYPE,
+                raw_tar(&[("../other/.wh..wh..opq", b"")]),
+            ),
+            &dest,
+        )
+        .unwrap();
+        assert!(
+            sibling.join("keep").exists(),
+            "opaque whiteout wiped a host dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whiteout_cannot_escape_through_a_symlinked_component() {
+        // A prior layer plants a symlink inside the rootfs pointing out; a later
+        // whiteout must not delete through it. Lexical checks alone miss this.
+        let base = scratch();
+        let dest = base.join("rootfs");
+        fs::create_dir_all(&dest).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("target"), b"precious").unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("evil")).unwrap();
+
+        // File + opaque whiteouts that resolve through the symlink to `outside`.
+        for entry in ["evil/.wh.target", "evil/.wh..wh..opq"] {
+            apply_layer(
+                &layer(manifest::IMAGE_LAYER_MEDIA_TYPE, raw_tar(&[(entry, b"")])),
+                &dest,
+            )
+            .unwrap();
+        }
+        assert!(
+            outside.join("target").exists(),
+            "whiteout followed a symlink out of the rootfs"
+        );
+    }
+
+    #[test]
+    fn safe_join_rejects_escapes_allows_normal() {
+        let base = Path::new("/root");
+        assert_eq!(
+            safe_join(base, Path::new("a/b")),
+            Some(PathBuf::from("/root/a/b"))
+        );
+        assert_eq!(
+            safe_join(base, Path::new("./a")),
+            Some(PathBuf::from("/root/a"))
+        );
+        assert_eq!(safe_join(base, Path::new("../etc")), None);
+        assert_eq!(safe_join(base, Path::new("a/../../etc")), None);
+        assert_eq!(safe_join(base, Path::new("/etc")), None);
+    }
+
+    fn descriptor(size: i64) -> OciDescriptor {
+        OciDescriptor {
+            size,
+            digest: "sha256:00".into(),
+            media_type: manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn total_layer_bytes_sums_and_clamps_negatives() {
+        assert_eq!(total_layer_bytes(&[]), 0);
+        assert_eq!(
+            total_layer_bytes(&[descriptor(10), descriptor(20), descriptor(5)]),
+            35
+        );
+        // A negative size (legal in the type, never valid) clamps to 0, so the bar
+        // total can't underflow.
+        assert_eq!(total_layer_bytes(&[descriptor(10), descriptor(-99)]), 10);
+    }
+
+    #[test]
+    fn progress_templates_are_valid() {
+        // A bad color/attribute token makes with_template Err, which would silently
+        // drop all styling — so guard both templates parse.
+        assert!(ProgressStyle::with_template(BAR_TEMPLATE).is_ok());
+        assert!(ProgressStyle::with_template(SPINNER_TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn progress_bar_tracks_total_or_spins() {
+        assert_eq!(progress_bar(4096).length(), Some(4096));
+        // A zero total has no known length — it's a bare spinner.
+        assert_eq!(progress_bar(0).length(), None);
+    }
+
+    #[test]
+    fn clear_on_failure_removes_partial_rootfs() {
+        // A failed pull must leave nothing behind: a partial tree would be seen
+        // as "present" and booted (never re-pulled) on the next run.
+        let dest = scratch();
+        fs::write(dest.join("partial-layer-file"), b"x").unwrap();
+        let err = clear_on_failure(&dest, Err(anyhow::anyhow!("layer 2 truncated")));
+        assert!(err.is_err());
+        assert!(!dest.exists(), "partial rootfs must be cleared on failure");
+    }
+
+    #[test]
+    fn clear_on_failure_keeps_rootfs_on_success() {
+        let dest = scratch();
+        fs::write(dest.join("etc-passwd"), b"x").unwrap();
+        clear_on_failure(&dest, Ok(())).unwrap();
+        assert!(
+            dest.join("etc-passwd").exists(),
+            "a successful pull must keep the unpacked rootfs"
+        );
+    }
+
+    #[test]
+    fn unsupported_media_type_errors() {
+        let dest = scratch();
+        let l = layer("application/vnd.oci.image.layer.v1.tar+zstd", vec![1, 2, 3]);
+        let err = apply_layer(&l, &dest).unwrap_err();
+        assert!(err.to_string().contains("unsupported"));
+    }
+}

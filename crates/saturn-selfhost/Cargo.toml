@@ -1,0 +1,50 @@
+[package]
+name = "saturn-selfhost"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Run Saturn locally as a single command — boots the tenant OCI image in a libkrun microVM."
+
+[[bin]]
+name = "saturn-selfhost"
+path = "src/main.rs"
+
+[dependencies]
+# CLI. Verified on crates.io sparse index (clap 4.5.60).
+clap = { version = "4", features = ["derive"] }
+# Error context. Verified on crates.io (anyhow 1.0.101).
+anyhow = "1"
+# Hex-encode the generated secrets. Verified on crates.io (hex 0.4.3).
+hex = "0.4"
+# OS CSPRNG for secret generation — 0.4 API is getrandom::fill. Verified on crates.io (getrandom 0.4.2).
+getrandom = "0.4"
+# XDG base/config/runtime directory resolution. Verified on crates.io (directories 6.0.0).
+directories = "6"
+# OCI image pull (replaces buildah/skopeo). Verified on crates.io (oci-client 0.17.0).
+oci-client = "0.17"
+# Registry creds the way `docker login` stored them. Verified on crates.io (docker_credential 1.4.0).
+docker_credential = "1"
+# Async runtime for the pull (oci-client is async); CLI stays sync via block_on.
+tokio = { version = "1", features = ["rt", "net", "time"] }
+# Layer decompression + unpack. Verified on crates.io (flate2 1.1.9, tar 0.4.46).
+flate2 = "1"
+tar = "0.4"
+# Consume oci-client's blob byte stream (StreamExt::next). Already a transitive
+# dep of oci-client; pinned to the version in Cargo.lock (futures-util 0.3.32).
+futures-util = "0.3.32"
+# Byte-accurate pull progress bar; auto-hides off a TTY. Verified on crates.io (indicatif 0.18.4).
+indicatif = "0.18"
+# Open the URL in the user's browser after boot; handles WSL via is-wsl. Verified on crates.io (open 5.3.5).
+open = "5"
+# Process liveness/signalling for the VM pidfile lifecycle. Verified on crates.io (libc 0.2.186).
+libc = "0.2"
+# libkrun FFI for the actual microVM boot. Optional: it links libkrun.so at build
+# time, so it's only buildable inside the selfhost nix devShell. Verified on
+# crates.io (krun-sys 1.10.1; "Rust bindings for libkrun").
+krun-sys = { version = "1", optional = true }
+
+[features]
+# Enables the real libkrun boot path. Off by default so `cargo build`/test/clippy
+# run anywhere without libkrun.so; the default build's `boot` returns a clear
+# "rebuild with --features libkrun" error.
+libkrun = ["dep:krun-sys"]

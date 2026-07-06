@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, selfhost-engine]
   pull_request:
 
 concurrency:

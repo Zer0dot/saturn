@@ -5,6 +5,7 @@ members = [
     "crates/saturn-app-client",
     "crates/saturn-app-edge",
     "crates/saturn-app-server",
+    "crates/saturn-selfhost",
 ]
 # The Saturn runtime is a self-contained cargo root with its own lockfile and
 # native-only deps — keeping it out of this (wasm-heavy) workspace means

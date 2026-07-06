@@ -190,7 +190,10 @@ jobs:
           export IMAGE_REF="ghcr.io/zer0dot/saturn-tenant:selfhost-v${VERSION}"
           export E2FSPROGS_VERSION="$(tar -xzOf dist/saturn-x86_64.tar.gz \
             saturn/usr/share/licenses/MANIFEST.txt | grep -oP 'e2fsprogs \K[^ ]+')"
-          envsubst < selfhost/package/release-notes.md.tmpl > notes.md
+          # Restrict expansion to our vars — a bare envsubst would also eat the
+          # literal $USER in the `usermod -aG kvm $USER` install instruction.
+          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $E2FSPROGS_VERSION' \
+            < selfhost/package/release-notes.md.tmpl > notes.md
           cat notes.md
       - name: Create release
         # An existing selfhost-v${VERSION} tag makes this fail — that IS the
