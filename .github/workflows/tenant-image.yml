@@ -12,10 +12,10 @@
 # rather than on every push to main.
 #
 # Caveats:
-#   - linux/amd64 only. Free arm64 runners are public-repo-only; arm64 (for
-#     the Apple Silicon self-host leg) is tracked in the binary-roadmap spec.
-#   - While the repo is private the ghcr package is private too — pulls need a
-#     token. Package visibility is flipped deliberately at release time.
+#   - linux/amd64 only. Free arm64 runners are public-repo-only (this repo is
+#     private); arm64 waits on an arm64 guest image for the Mac self-host leg.
+#   - The ghcr package is PUBLIC (self-host installs pull it anonymously) even
+#     though this repo is private — don't flip it back without breaking them.
 
 name: tenant-image
 
