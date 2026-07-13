@@ -265,7 +265,7 @@ pub enum SseEvent {
 
     /// Tier alias changed; `model` is `Some` on POST, `None` on DELETE
     /// (revert to default — refetch GET).
-    #[serde(rename = "tier_models_updated")]
+    #[serde(rename = "settings_tier_models_updated")]
     TierModelsUpdated {
         tier: String,
         #[serde(default)]
@@ -275,7 +275,7 @@ pub enum SseEvent {
     },
 
     /// Default tier selector changed via `POST /settings/models/default`.
-    #[serde(rename = "default_tier_updated")]
+    #[serde(rename = "settings_default_tier_updated")]
     DefaultTierUpdated {
         tier: String,
         #[serde(default)]
@@ -283,7 +283,7 @@ pub enum SseEvent {
     },
 
     /// Global default reasoning effort changed via `/settings/reasoning-effort`.
-    #[serde(rename = "reasoning_effort_updated")]
+    #[serde(rename = "settings_reasoning_effort_updated")]
     ReasoningEffortUpdated {
         #[serde(default)]
         value: String,
@@ -298,4 +298,70 @@ pub enum SseEvent {
         #[serde(default)]
         provider: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tier_models_updated_deserializes_server_tag() {
+        let json = r#"{"type":"settings_tier_models_updated","tier":"cheap","model":"haiku","set_by_user_id":"u1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::TierModelsUpdated {
+                tier,
+                model,
+                set_by_user_id,
+            } => {
+                assert_eq!(tier, "cheap");
+                assert_eq!(model.as_deref(), Some("haiku"));
+                assert_eq!(set_by_user_id, "u1");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_tier_models_updated_delete_path_has_null_model() {
+        let json = r#"{"type":"settings_tier_models_updated","tier":"powerful","model":null,"set_by_user_id":"u1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::TierModelsUpdated { tier, model, .. } => {
+                assert_eq!(tier, "powerful");
+                assert_eq!(model, None);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_default_tier_updated_deserializes_server_tag() {
+        let json =
+            r#"{"type":"settings_default_tier_updated","tier":"normal","set_by_user_id":"u2"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::DefaultTierUpdated {
+                tier,
+                set_by_user_id,
+            } => {
+                assert_eq!(tier, "normal");
+                assert_eq!(set_by_user_id, "u2");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_reasoning_effort_updated_deserializes_server_tag() {
+        let json =
+            r#"{"type":"settings_reasoning_effort_updated","value":"high","set_by_user_id":"u3"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::ReasoningEffortUpdated {
+                value,
+                set_by_user_id,
+            } => {
+                assert_eq!(value, "high");
+                assert_eq!(set_by_user_id, "u3");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
 }
