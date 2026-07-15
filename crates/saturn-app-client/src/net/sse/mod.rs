@@ -52,6 +52,8 @@ pub struct SseSignals {
     pub provider_keys: Signal<ProviderKeysState>,
     pub tier_models: Signal<TierModelsState>,
     pub models_registry: Signal<ModelsState>,
+    pub presence: Signal<PresenceState>,
+    pub ws_socket: Signal<Option<web_sys::WebSocket>>,
 }
 
 const EVENT_NAMES: &[&str] = &[

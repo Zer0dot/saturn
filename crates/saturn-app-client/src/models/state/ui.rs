@@ -190,6 +190,21 @@ impl UiState {
     pub fn card_tab(&self, id: &str) -> Option<String> {
         self.cards.get(id).and_then(|c| c.tab.clone())
     }
+
+    /// Migrate per-node UI state from a draft id to its server id. Includes
+    /// `dragging_node`: a save landing mid-drag would otherwise leave the
+    /// release unpin under the stale id, freezing remotes' nodes pinned.
+    pub fn rekey_node(&mut self, old_id: &str, new_id: &str) {
+        if self.selected_node.as_deref() == Some(old_id) {
+            self.selected_node = Some(new_id.to_string());
+        }
+        if self.dragging_node.as_deref() == Some(old_id) {
+            self.dragging_node = Some(new_id.to_string());
+        }
+        if let Some(card) = self.cards.remove(old_id) {
+            self.cards.insert(new_id.to_string(), card);
+        }
+    }
 }
 
 /// Outcome of a request to toggle the docked agent panel.
@@ -249,6 +264,35 @@ pub fn resolve_create_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rekey_node_migrates_selection_drag_and_card() {
+        let mut ui = UiState {
+            selected_node: Some("local-1".into()),
+            dragging_node: Some("local-1".into()),
+            ..Default::default()
+        };
+        ui.card_mut("local-1").just_saved = true;
+        ui.rekey_node("local-1", "uuid-1");
+        assert_eq!(ui.selected_node.as_deref(), Some("uuid-1"));
+        // Mid-drag save: release must unpin under the server id, not local-1.
+        assert_eq!(ui.dragging_node.as_deref(), Some("uuid-1"));
+        assert!(!ui.cards.contains_key("local-1"));
+        assert!(ui.cards["uuid-1"].just_saved);
+    }
+
+    #[test]
+    fn rekey_node_leaves_unrelated_state_alone() {
+        let mut ui = UiState {
+            selected_node: Some("other".into()),
+            dragging_node: Some("other".into()),
+            ..Default::default()
+        };
+        ui.rekey_node("local-1", "uuid-1");
+        assert_eq!(ui.selected_node.as_deref(), Some("other"));
+        assert_eq!(ui.dragging_node.as_deref(), Some("other"));
+        assert!(ui.cards.is_empty());
+    }
 
     #[test]
     fn create_agent_byok_gate_toasts_when_modal_closed() {

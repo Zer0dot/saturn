@@ -247,6 +247,13 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let positions = use_context::<Signal<crate::models::NodePositions>>();
+    let save_signals = crate::components::card::config::SaveSignals {
+        graph,
+        ui,
+        positions,
+        ws_socket,
+    };
     let mut ask_user = use_context::<Signal<AskUserState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
 
@@ -357,7 +364,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                             match evt.key() {
                                 Key::Enter => {
                                     evt.prevent_default();
-                                    commit_draft_name(naming, graph, ui, toasts, commit_id_key.clone());
+                                    commit_draft_name(naming, save_signals, toasts, commit_id_key.clone());
                                 }
                                 Key::Escape => {
                                     evt.prevent_default();
@@ -367,7 +374,7 @@ pub fn MessageInput(agent_id: String) -> Element {
                             }
                         },
                         onblur: move |_| {
-                            commit_draft_name(naming, graph, ui, toasts, commit_id_blur.clone());
+                            commit_draft_name(naming, save_signals, toasts, commit_id_blur.clone());
                         },
                     }
                 } else {
@@ -774,8 +781,7 @@ fn set_node_title(state: &mut GraphState, id: &str, name: &str) {
 /// blur right after Enter doesn't double-fire.
 fn commit_draft_name(
     mut naming: Signal<bool>,
-    graph: Signal<GraphState>,
-    mut ui: Signal<UiState>,
+    sig: crate::components::card::config::SaveSignals,
     mut toasts: Signal<ToastState>,
     id: String,
 ) {
@@ -783,7 +789,8 @@ fn commit_draft_name(
         return;
     }
     naming.set(false);
-    let is_empty = graph
+    let is_empty = sig
+        .graph
         .read()
         .nodes
         .get(&id)
@@ -792,8 +799,9 @@ fn commit_draft_name(
     if is_empty {
         return;
     }
+    let mut ui = sig.ui;
     wasm_bindgen_futures::spawn_local(async move {
-        match crate::components::card::config::save_agent(graph, ui, id).await {
+        match crate::components::card::config::save_agent(sig, id).await {
             // Draft just created — focus the now-enabled chat composer.
             Ok(Some(new_id)) => {
                 if let Ok(mut u) = ui.try_write() {

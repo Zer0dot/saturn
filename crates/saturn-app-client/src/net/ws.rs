@@ -5,6 +5,7 @@
 //! cookie automatically (same-origin).
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
@@ -14,7 +15,8 @@ use wasm_bindgen::JsCast;
 
 use crate::helpers::color::user_color;
 use crate::models::{
-    GraphState, NodePositions, PresenceState, RemoteCursor, TypingInfo, UiState, UsersState,
+    GraphState, NodePositions, PresenceState, RemoteCursor, SimState, TypingInfo, UiState,
+    UsersState,
 };
 
 /// Derive the viz-server WebSocket URL from the current page location.
@@ -115,6 +117,7 @@ pub struct WsSignals {
     pub graph: Signal<GraphState>,
     pub positions: Signal<NodePositions>,
     pub ui: Signal<UiState>,
+    pub sim: Signal<SimState>,
 }
 
 /// Open a WebSocket connection to viz-server. Handles reconnection with
@@ -154,6 +157,7 @@ fn do_connect(
         graph,
         positions,
         ui,
+        sim,
     } = ctx;
 
     let url = viz_ws_url();
@@ -190,7 +194,7 @@ fn do_connect(
                 let Ok(msg) = serde_json::from_str::<ServerMessage>(&text) else {
                     return;
                 };
-                handle_message(msg, presence, users, graph, positions, ui);
+                handle_message(msg, presence, users, graph, positions, ui, sim);
             });
         ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
         onmessage.forget();
@@ -228,6 +232,7 @@ fn handle_message(
     graph: Signal<GraphState>,
     mut positions: Signal<NodePositions>,
     ui: Signal<UiState>,
+    mut sim: Signal<SimState>,
 ) {
     match msg {
         ServerMessage::Welcome {
@@ -238,28 +243,32 @@ fn handle_message(
             // Remember our own id so the PositionUpdate arm can drop the
             // server's rebroadcast of our own moves.
             presence.write().local_user_id = Some(user_id);
-            // Apply positions only on first Welcome (`seeded` gate) — reconnects land
-            // after the sim drifts nodes, re-applying would snap them back. Still flip
-            // `authoritative` every time so GraphLayer renders and auto-fit can fire.
-            {
+            let dragging = ui.peek().dragging_node.clone();
+            let (first_welcome, any_uncovered) = {
                 let g = graph.read();
-                let dragging = ui.peek().dragging_node.clone();
                 let mut pos_w = positions.write();
-                let seeded = pos_w.seeded;
-                // Welcome can race the SSE spawn burst and land before any node exists;
-                // mark `seeded` only once a position applies, or the gate burns empty
-                // and the layout never restores.
-                let mut applied_any = false;
-                for pos in server_positions {
-                    let in_graph = g.nodes.contains_key(&pos.node_id);
-                    let is_dragging = dragging.as_deref() == Some(pos.node_id.as_str());
-                    if should_apply_welcome_position(seeded, in_graph, is_dragging) {
-                        pos_w.upsert_xy(pos.node_id, pos.x, pos.y);
-                        applied_any = true;
-                    }
+                let first = !pos_w.seeded;
+                let covered = apply_welcome_positions(
+                    &mut pos_w,
+                    server_positions,
+                    |id| g.nodes.contains_key(id),
+                    dragging.as_deref(),
+                );
+                let uncovered = first
+                    && should_wake_sim_after_welcome(g.nodes.keys().map(String::as_str), &covered);
+                (first, uncovered)
+            };
+            // A restored layout is settled by definition: run the sim only to
+            // relax uncovered ring-seeded nodes, never against the snapshot.
+            if first_welcome {
+                let running = sim_running_after_welcome(
+                    any_uncovered,
+                    dragging.is_some(),
+                    sim.peek().running,
+                );
+                if sim.peek().running != running {
+                    sim.write().running = running;
                 }
-                pos_w.seeded = seeded || applied_any;
-                pos_w.authoritative = true;
             }
             let has_unknown = connected
                 .iter()
@@ -417,12 +426,14 @@ fn handle_message(
                 return;
             }
             let mut pos_w = positions.write();
-            let entry = pos_w.positions.entry(node_id).or_default();
-            entry.x = x;
-            entry.y = y;
-            // Mirror the sender's local pinned state: pinned during live-drag so
-            // observers' sims don't fight, unpinned on release to resume normal forces.
-            entry.pinned = pinned;
+            // upsert_xy (not snap_xy): mid-session remote drags keep local
+            // sim velocity so neighbors settle instead of freezing.
+            pos_w.upsert_xy(node_id.clone(), x, y);
+            if let Some(entry) = pos_w.positions.get_mut(&node_id) {
+                // Mirror the sender's local pinned state: pinned during live-drag so
+                // observers' sims don't fight, unpinned on release to resume normal forces.
+                entry.pinned = pinned;
+            }
         }
         ServerMessage::Unknown => {}
     }
@@ -435,18 +446,54 @@ fn should_apply_welcome_position(seeded: bool, node_in_graph: bool, is_dragging:
     !seeded && node_in_graph && !is_dragging
 }
 
-/// Replays the first-Welcome seed loop over `positions` (each entry
-/// `(node_in_graph, is_dragging)`), returning `(applied_count, new_seeded)`.
-/// Mirrors `handle_message`'s Welcome arm; `seeded` flips only once something applies.
-#[cfg(test)]
-fn welcome_seed_outcome(seeded: bool, positions: &[(bool, bool)]) -> (usize, bool) {
-    let applied = positions
-        .iter()
-        .filter(|&&(in_graph, is_dragging)| {
-            should_apply_welcome_position(seeded, in_graph, is_dragging)
-        })
-        .count();
-    (applied, seeded || applied > 0)
+/// Restore the saved layout from a Welcome snapshot. First Welcome only —
+/// reconnects land after sim drift and re-applying would snap nodes back.
+/// snap_xy (not upsert_xy) so ring-era velocity dies with the snap. `seeded`
+/// closes unconditionally: the first Welcome is the only restore chance
+/// (connect_ws runs after the graph fetch, so the graph is already populated),
+/// and an open gate would let a reconnect Welcome snap back the raw seed
+/// coords broadcast mid-session. `authoritative` always flips so GraphLayer
+/// renders and auto-fit can fire. Returns the in-graph ids the snapshot
+/// covered (empty on reconnects) for the caller's sim-wake decision.
+fn apply_welcome_positions(
+    pos_w: &mut NodePositions,
+    server_positions: Vec<Position>,
+    in_graph: impl Fn(&str) -> bool,
+    dragging: Option<&str>,
+) -> HashSet<String> {
+    let seeded = pos_w.seeded;
+    let mut covered = HashSet::new();
+    for pos in server_positions {
+        let node_in_graph = in_graph(&pos.node_id);
+        let is_dragging = dragging == Some(pos.node_id.as_str());
+        if should_apply_welcome_position(seeded, node_in_graph, is_dragging) {
+            pos_w.snap_xy(pos.node_id.clone(), pos.x, pos.y);
+        }
+        // A drag-skipped node is still covered: it has a stored position and
+        // needs no ring-relax wake.
+        if !seeded && node_in_graph {
+            covered.insert(pos.node_id);
+        }
+    }
+    pos_w.seeded = true;
+    pos_w.authoritative = true;
+    covered
+}
+
+/// True when some in-graph node got no stored position from the snapshot —
+/// it sits on a local ring seed and needs the sim to relax it.
+fn should_wake_sim_after_welcome<'a>(
+    graph_ids: impl IntoIterator<Item = &'a str>,
+    covered: &HashSet<String>,
+) -> bool {
+    graph_ids.into_iter().any(|id| !covered.contains(id))
+}
+
+/// Sim `running` after the first Welcome. A restored layout is settled by
+/// definition — run only to relax uncovered ring-seeded nodes, and never
+/// clear a live drag's wake.
+fn sim_running_after_welcome(any_uncovered: bool, dragging: bool, was_running: bool) -> bool {
+    any_uncovered || (dragging && was_running)
 }
 
 /// True when an inbound `PositionUpdate` is the server rebroadcasting our own
@@ -494,6 +541,24 @@ mod tests {
     // The WS plumbing (closures, set_timeout, signal writes) is integration-
     // only; these cover the extracted pure decisions.
 
+    fn wire(node_id: &str, x: f64, y: f64) -> Position {
+        Position {
+            node_id: node_id.into(),
+            x,
+            y,
+        }
+    }
+
+    fn moving(x: f64, y: f64) -> crate::models::Position {
+        crate::models::Position {
+            x,
+            y,
+            vx: 3.0,
+            vy: -2.0,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn welcome_seeds_only_on_first_connect() {
         // First Welcome: node present, not dragged → apply.
@@ -503,36 +568,146 @@ mod tests {
     }
 
     #[test]
-    fn welcome_race_does_not_burn_seed_gate_on_empty_graph() {
-        // Welcome races ahead of the SSE graph build: positions exist, no node
-        // yet, so nothing applies; `seeded` stays false so the next Welcome can restore.
-        let (applied, seeded) = welcome_seed_outcome(false, &[(false, false), (false, false)]);
-        assert_eq!(applied, 0);
-        assert!(!seeded);
-
-        // The reconnect Welcome now finds the nodes present → applies and seeds.
-        let (applied, seeded) = welcome_seed_outcome(false, &[(true, false), (true, false)]);
-        assert_eq!(applied, 2);
-        assert!(seeded);
-
-        // Once seeded, a later Welcome applies nothing and stays seeded.
-        let (applied, seeded) = welcome_seed_outcome(true, &[(true, false)]);
-        assert_eq!(applied, 0);
-        assert!(seeded);
-
-        // No saved layout at all → empty positions leave `seeded` false (nothing
-        // to rubber-band), and the authoritative flip happens regardless.
-        let (applied, seeded) = welcome_seed_outcome(false, &[]);
-        assert_eq!(applied, 0);
-        assert!(!seeded);
+    fn first_welcome_snaps_layout_and_zeroes_velocity() {
+        let mut np = NodePositions::default();
+        np.insert("a".into(), moving(1.0, 2.0));
+        apply_welcome_positions(&mut np, vec![wire("a", 10.0, 20.0)], |_| true, None);
+        let p = &np.positions["a"];
+        assert_eq!((p.x, p.y), (10.0, 20.0));
+        // Reverting the apply to upsert_xy keeps ring-era velocity — fails here.
+        assert_eq!((p.vx, p.vy), (0.0, 0.0));
+        assert!(np.seeded);
+        assert!(np.authoritative);
     }
 
     #[test]
-    fn welcome_skips_missing_and_dragged_nodes() {
-        // Node no longer in graph → skip.
-        assert!(!should_apply_welcome_position(false, false, false));
-        // Node currently being dragged → skip so the live drag wins.
-        assert!(!should_apply_welcome_position(false, true, true));
+    fn reconnect_welcome_applies_nothing() {
+        let mut np = NodePositions {
+            seeded: true,
+            ..Default::default()
+        };
+        np.insert("a".into(), moving(1.0, 2.0));
+        let covered = apply_welcome_positions(&mut np, vec![wire("a", 10.0, 20.0)], |_| true, None);
+        assert_eq!(np.xy("a"), Some((1.0, 2.0)));
+        // Reconnects restore nothing, so they also report no coverage.
+        assert!(covered.is_empty());
+        assert!(np.seeded);
+        assert!(np.authoritative);
+    }
+
+    #[test]
+    fn zero_agent_boot_reconnect_does_not_snap_to_seed_coords() {
+        // First Welcome on a zero-agent boot: nothing to restore, gate closes.
+        let mut np = NodePositions::default();
+        apply_welcome_positions(&mut np, vec![], |_| false, None);
+        assert!(np.seeded);
+        assert!(np.authoritative);
+
+        // Agents spawned mid-session broadcast raw seed coords, then sim-drift;
+        // the reconnect Welcome must not rubber-band them back to the seeds.
+        np.insert("a".into(), moving(100.0, 200.0));
+        apply_welcome_positions(&mut np, vec![wire("a", 10.0, 20.0)], |_| true, None);
+        assert_eq!(np.xy("a"), Some((100.0, 200.0)));
+    }
+
+    #[test]
+    fn empty_snapshot_on_populated_graph_closes_seed_gate() {
+        // Fresh layout: nothing to restore, ever — leaving the gate open would
+        // let a reconnect Welcome snap back seeds broadcast mid-session.
+        let mut np = NodePositions::default();
+        apply_welcome_positions(&mut np, vec![], |_| true, None);
+        assert!(np.seeded);
+        assert!(np.authoritative);
+    }
+
+    #[test]
+    fn reconnect_after_empty_first_welcome_does_not_snap() {
+        let mut np = NodePositions::default();
+        apply_welcome_positions(&mut np, vec![], |_| true, None);
+        // Mid-session spawn seeds populated the server snapshot; the settled
+        // node must not rubber-band to raw seed coords on reconnect.
+        np.insert("a".into(), moving(100.0, 200.0));
+        apply_welcome_positions(&mut np, vec![wire("a", 10.0, 20.0)], |_| true, None);
+        assert_eq!(np.xy("a"), Some((100.0, 200.0)));
+    }
+
+    #[test]
+    fn stale_terminated_rows_do_not_hold_gate_open() {
+        // The server snapshot keeps rows for terminated agents the graph API
+        // excludes; those must not keep the gate open past the first Welcome.
+        let mut np = NodePositions::default();
+        np.insert("live".into(), moving(1.0, 2.0));
+        let covered = apply_welcome_positions(
+            &mut np,
+            vec![wire("dead", 5.0, 6.0), wire("live", 10.0, 20.0)],
+            |id| id == "live",
+            None,
+        );
+        assert_eq!(np.xy("live"), Some((10.0, 20.0)));
+        assert!(!np.positions.contains_key("dead"));
+        // Coverage counts in-graph rows only; stale rows don't mask a wake.
+        assert_eq!(covered, HashSet::from(["live".to_string()]));
+        assert!(np.seeded);
+    }
+
+    #[test]
+    fn welcome_skips_dragged_node_but_applies_the_rest() {
+        let mut np = NodePositions::default();
+        np.insert("a".into(), moving(1.0, 2.0));
+        np.insert("b".into(), moving(3.0, 4.0));
+        let covered = apply_welcome_positions(
+            &mut np,
+            vec![wire("a", 10.0, 20.0), wire("b", 30.0, 40.0)],
+            |_| true,
+            Some("a"),
+        );
+        // Live drag wins over the snapshot for the dragged node only.
+        assert_eq!(np.xy("a"), Some((1.0, 2.0)));
+        assert_eq!(np.xy("b"), Some((30.0, 40.0)));
+        // The dragged node still counts as covered — it needs no relax wake.
+        assert_eq!(covered, HashSet::from(["a".to_string(), "b".to_string()]));
+        assert!(np.seeded);
+    }
+
+    #[test]
+    fn full_coverage_keeps_sim_asleep_after_welcome() {
+        let covered = HashSet::from(["a".to_string(), "b".to_string()]);
+        assert!(!should_wake_sim_after_welcome(["a", "b"], &covered));
+    }
+
+    #[test]
+    fn partial_coverage_wakes_sim_after_welcome() {
+        let covered = HashSet::from(["a".to_string()]);
+        assert!(should_wake_sim_after_welcome(["a", "b"], &covered));
+    }
+
+    #[test]
+    fn empty_graph_never_wakes_sim_after_welcome() {
+        assert!(!should_wake_sim_after_welcome(
+            std::iter::empty(),
+            &HashSet::new()
+        ));
+    }
+
+    #[test]
+    fn restored_layout_stops_a_fallback_woken_sim() {
+        // Full coverage: the restored layout is settled; the 1.5s-fallback
+        // wake must not keep pulling satellites toward their hubs.
+        assert!(!sim_running_after_welcome(false, false, true));
+        assert!(!sim_running_after_welcome(false, false, false));
+    }
+
+    #[test]
+    fn uncovered_nodes_wake_sim_after_welcome() {
+        assert!(sim_running_after_welcome(true, false, false));
+        assert!(sim_running_after_welcome(true, true, true));
+    }
+
+    #[test]
+    fn live_drag_wake_survives_welcome() {
+        assert!(sim_running_after_welcome(false, true, true));
+        // Dragging with the sim asleep stays asleep — the next move wakes it.
+        assert!(!sim_running_after_welcome(false, true, false));
     }
 
     #[test]

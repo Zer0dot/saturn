@@ -173,3 +173,9 @@
 .rounded {
     border-radius: 2px;
 }
+
+/* Releases half of index.html's pre-stylesheet hide; main.css releases
+   visibility, so the app paints only once both sheets parsed. */
+#main {
+    display: block;
+}

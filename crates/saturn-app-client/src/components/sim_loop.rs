@@ -18,10 +18,6 @@ pub fn SimLoop() -> Element {
     let mut particles = use_context::<Signal<ParticleState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
 
-    use_effect(move || {
-        sim_state.write().running = true;
-    });
-
     // Hoisted so use_drop can clean them up.
     let cb: RafCallback = use_hook(|| Rc::new(RefCell::new(None)));
     let raf_id = use_hook(|| Rc::new(Cell::new(0i32)));
@@ -75,9 +71,11 @@ pub fn SimLoop() -> Element {
                     return;
                 }
 
+                let authoritative = positions.read().authoritative;
+
                 // Block-scoped so signal guards drop before the orbit step
                 // re-acquires them (double-borrow trap).
-                if is_running {
+                if should_tick_forces(is_running, authoritative) {
                     let dragging = ui.read().dragging_node.is_some();
 
                     // Own signal so 60Hz writes don't invalidate topology-only
@@ -159,6 +157,14 @@ pub fn SimLoop() -> Element {
     rsx! {}
 }
 
+/// Agent forces wait for the authoritative layout (Welcome or the bootstrap
+/// timeout); ticking on clustered ring seeds visibly pulls nodes together
+/// before the saved layout snaps in. `running` stays true while gated, so the
+/// first authoritative frame ticks without a wake.
+fn should_tick_forces(running: bool, authoritative: bool) -> bool {
+    running && authoritative
+}
+
 fn schedule_next_frame(cb: &RafCallback, raf_id: &Rc<Cell<i32>>) {
     if let Some(window) = web_sys::window() {
         let cb_ref = cb.borrow();
@@ -167,5 +173,27 @@ fn schedule_next_frame(cb: &RafCallback, raf_id: &Rc<Cell<i32>>) {
                 raf_id.set(id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_tick_forces;
+
+    #[test]
+    fn forces_gated_until_authoritative() {
+        assert!(!should_tick_forces(true, false));
+    }
+
+    #[test]
+    fn forces_tick_once_authoritative_via_either_path() {
+        // Welcome and the bootstrap timeout both flip the same flag.
+        assert!(should_tick_forces(true, true));
+    }
+
+    #[test]
+    fn stopped_sim_never_ticks() {
+        assert!(!should_tick_forces(false, true));
+        assert!(!should_tick_forces(false, false));
     }
 }

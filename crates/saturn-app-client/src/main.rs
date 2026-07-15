@@ -10,7 +10,7 @@ mod net;
 mod settings;
 mod sim;
 
-use bootstrap::{fit_to_viewport, github_error_toast, mock_graph};
+use bootstrap::{fit_to_viewport, github_error_toast, mock_graph, should_auto_fit};
 use components::agent_launcher::AgentLauncher;
 use components::agent_panel::RightDrawer;
 use components::canvas::Canvas;
@@ -37,6 +37,11 @@ use net::api::AuthError;
 use settings::{
     DevSettings, SimSettings, UiSettings, DEV_SETTINGS_KEY, SIM_SETTINGS_KEY, UI_SETTINGS_KEY,
 };
+
+/// Retry cadence/cap for auto-fit while `#canvas` has no laid-out area yet
+/// (0×0 until styles apply); the cap force-latches so rendering can't stall.
+const AUTO_FIT_RETRY_MS: u32 = 100;
+const AUTO_FIT_MAX_RETRIES: u32 = 40;
 
 const FAVICON: Asset = asset!("/assets/favicon.svg");
 const MAIN_CSS: Asset = asset!("/assets/main.css");
@@ -446,6 +451,8 @@ fn App() -> Element {
             provider_keys,
             tier_models,
             models_registry,
+            presence,
+            ws_socket,
         });
 
         // Sibling task to the graph fetch (not nested in its Ok arm), so it still runs
@@ -561,7 +568,9 @@ fn App() -> Element {
                         ),
                     }
 
-                    // Must run after fetch_users() so Welcome can resolve display names.
+                    // Must run after fetch_users() (Welcome resolves display names)
+                    // and after the graph write: the first Welcome is the only
+                    // saved-layout restore, so the graph must exist to receive it.
                     net::ws::connect_ws(
                         net::ws::WsSignals {
                             presence,
@@ -569,22 +578,10 @@ fn App() -> Element {
                             graph,
                             positions,
                             ui,
+                            sim,
                         },
                         ws_socket,
                     );
-
-                    // Flips authoritative at 1.5s if no Welcome yet, unblocking auto-fit.
-                    {
-                        let mut positions = positions;
-                        wasm_bindgen_futures::spawn_local(async move {
-                            gloo_timers::future::TimeoutFuture::new(1500).await;
-                            if let Ok(mut p) = positions.try_write() {
-                                if !p.authoritative {
-                                    p.authoritative = true;
-                                }
-                            }
-                        });
-                    }
 
                     match net::api::fetch_workstreams().await {
                         Ok(ws_data) => {
@@ -666,10 +663,33 @@ fn App() -> Element {
                         let (mock_g, mock_pos) = mock_graph();
                         *graph.write() = mock_g;
                         *positions.write() = mock_pos;
+                        // Dev-only mock: no Welcome comes, so relax the layout here.
+                        sim.write().running = true;
                     }
                 }
             }
-            sim.write().running = true;
+            // Flips authoritative at 1.5s if no Welcome yet, unblocking auto-fit
+            // and the sim gate; runs on both fetch arms so a failed fetch (mock
+            // graph) doesn't leave the layout gated forever. Ring seeds aren't a
+            // settled layout, so the fallback also wakes the sim to relax them;
+            // when the Welcome won the race the restored layout stays asleep.
+            {
+                let mut positions = positions;
+                let mut sim = sim;
+                wasm_bindgen_futures::spawn_local(async move {
+                    gloo_timers::future::TimeoutFuture::new(1500).await;
+                    let fell_back = match positions.try_write() {
+                        Ok(mut p) if !p.authoritative => {
+                            p.authoritative = true;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if fell_back {
+                        sim.write().running = true;
+                    }
+                });
+            }
         });
     });
 
@@ -679,22 +699,37 @@ fn App() -> Element {
         net::ws::send_message(&ws_socket, &net::ws::ClientMessage::Focus { agent_id });
     });
 
-    // Auto-fits on first load once positions.authoritative is set (fits the saved
-    // layout, not the seeded fallback); flips display_ready same tick for atomic render.
-    let mut auto_fit_done = use_signal(|| false);
+    // Auto-fits on first load; latches only after a valid fit (canvas laid
+    // out), and a fallback fit re-arms once when the first Welcome restores
+    // the stored layout. Flips display_ready same tick for atomic render.
+    let mut auto_fit: Signal<Option<bool>> = use_signal(|| None);
+    let mut auto_fit_retry = use_signal(|| 0u32);
+    let mut auto_fit_retry_scheduled = use_signal(|| false);
     use_effect(move || {
-        if auto_fit_done() {
-            return;
-        }
+        let attempts = auto_fit_retry();
         let p = positions.read();
-        if !p.authoritative || p.positions.is_empty() {
+        let (authoritative, empty, seeded) = (p.authoritative, p.positions.is_empty(), p.seeded);
+        drop(p);
+        if !should_auto_fit(auto_fit(), authoritative, empty, seeded) {
             return;
         }
-        drop(p);
-        auto_fit_done.set(true);
-        fit_to_viewport(&positions, &mut ui);
-        if let Ok(mut p) = positions.try_write() {
-            p.display_ready = true;
+        // No positions write may ever come again, so a failed fit re-arms on
+        // a timer; the cap force-latches so display_ready can't stall false.
+        if fit_to_viewport(&positions, &mut ui) || attempts >= AUTO_FIT_MAX_RETRIES {
+            auto_fit.set(Some(seeded));
+            if let Ok(mut p) = positions.try_write() {
+                p.display_ready = true;
+            }
+        } else if !*auto_fit_retry_scheduled.peek() {
+            // One timer chain: positions writes rerun this effect far faster
+            // than the retry cadence; a spawn per rerun would burn the cap in
+            // well under AUTO_FIT_MAX_RETRIES * AUTO_FIT_RETRY_MS of realtime.
+            auto_fit_retry_scheduled.set(true);
+            wasm_bindgen_futures::spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(AUTO_FIT_RETRY_MS).await;
+                auto_fit_retry_scheduled.set(false);
+                auto_fit_retry += 1;
+            });
         }
     });
 

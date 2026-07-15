@@ -47,6 +47,9 @@ html, body {
 #main {
     width: 100%;
     height: 100%;
+    /* Releases half of index.html's pre-stylesheet hide; tailwind.css
+       releases display, so the app paints only once both sheets parsed. */
+    visibility: visible;
 }
 
 /* SVG node labels */

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Left empty: dx appends Dioxus.toml's [web.app] title into this tag
+         (and injects nothing when the tag is absent). -->
+    <title></title>
+    <!-- Pre-WASM critical CSS. The app injects its stylesheets only after the
+         WASM boots, so the page must be Saturn-dark on first paint and #main
+         must stay hidden until styling is live: main.css releases visibility,
+         tailwind.css releases display — the app paints only when BOTH parsed. -->
+    <style>
+        html,
+        body {
+            height: 100%;
+            margin: 0;
+            background: #0a0d12;
+        }
+
+        #main {
+            display: none;
+            visibility: hidden;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="main"></div>
+</body>
+
+</html>

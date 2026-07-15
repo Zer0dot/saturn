@@ -17,6 +17,13 @@ pub fn CardHeader(
     let mut graph = use_context::<Signal<GraphState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
+    let save_signals = crate::components::card::config::SaveSignals {
+        graph,
+        ui,
+        positions,
+        ws_socket,
+    };
 
     // Status pill: tinted text + faint matching border + low-opacity bg.
     let (status_text_col, status_border_col, status_bg_col) = match status {
@@ -109,7 +116,7 @@ pub fn CardHeader(
                                 match evt.key() {
                                     Key::Enter => {
                                         evt.prevent_default();
-                                        commit_name(editing_name, draft_name, graph, ui, toasts, name_enter_id.clone());
+                                        commit_name(editing_name, draft_name, save_signals, toasts, name_enter_id.clone());
                                     }
                                     Key::Escape => {
                                         evt.prevent_default();
@@ -119,7 +126,7 @@ pub fn CardHeader(
                                 }
                             },
                             onblur: move |_| {
-                                commit_name(editing_name, draft_name, graph, ui, toasts, name_blur_id.clone());
+                                commit_name(editing_name, draft_name, save_signals, toasts, name_blur_id.clone());
                             },
                         }
                         // preventDefault on mousedown keeps focus so onblur can't fire
@@ -130,7 +137,7 @@ pub fn CardHeader(
                             title: "Save name",
                             onmousedown: move |evt| evt.prevent_default(),
                             onclick: move |_| {
-                                commit_name(editing_name, draft_name, graph, ui, toasts, name_save_id.clone());
+                                commit_name(editing_name, draft_name, save_signals, toasts, name_save_id.clone());
                             },
                             "SAVE"
                         }
@@ -351,8 +358,7 @@ pub fn CardHeader(
 fn commit_name(
     mut editing_name: Signal<bool>,
     draft_name: Signal<String>,
-    mut graph: Signal<GraphState>,
-    mut ui: Signal<UiState>,
+    sig: crate::components::card::config::SaveSignals,
     mut toasts: Signal<ToastState>,
     id: String,
 ) {
@@ -365,11 +371,13 @@ fn commit_name(
     if name.is_empty() {
         return;
     }
+    let mut graph = sig.graph;
+    let mut ui = sig.ui;
     if let Some(node) = graph.write().nodes.get_mut(&id) {
         node.title = name;
     }
     wasm_bindgen_futures::spawn_local(async move {
-        match crate::components::card::config::save_agent(graph, ui, id).await {
+        match crate::components::card::config::save_agent(sig, id).await {
             // Draft just created — focus the now-enabled chat composer.
             Ok(Some(new_id)) => {
                 if let Ok(mut u) = ui.try_write() {

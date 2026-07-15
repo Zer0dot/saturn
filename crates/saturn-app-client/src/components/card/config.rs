@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, ModelsState, TierModelsState, ToastState, UiState};
-use crate::net::api;
+use crate::models::{GraphState, ModelsState, NodePositions, TierModelsState, ToastState, UiState};
+use crate::net::{api, ws};
 
 const DEBOUNCE_MS: u32 = 1000;
 /// How long the first-save "Saved!" flash stays up before reverting to "Save".
@@ -31,12 +31,30 @@ enum SaveMode {
     Immediate,
 }
 
+/// Signals [`save_agent`] needs: graph/ui for the local-N → UUID re-key,
+/// positions + ws for persisting the draft's placement.
+#[derive(Clone, Copy)]
+pub(crate) struct SaveSignals {
+    pub graph: Signal<GraphState>,
+    pub ui: Signal<UiState>,
+    pub positions: Signal<NodePositions>,
+    pub ws_socket: Signal<Option<web_sys::WebSocket>>,
+}
+
 #[component]
 pub fn ConfigView(agent_id: String) -> Element {
     let mut graph = use_context::<Signal<GraphState>>();
     let mut ui = use_context::<Signal<UiState>>();
     let models_registry = use_context::<Signal<ModelsState>>();
     let tier_models = use_context::<Signal<TierModelsState>>();
+    let positions = use_context::<Signal<NodePositions>>();
+    let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
+    let save_signals = SaveSignals {
+        graph,
+        ui,
+        positions,
+        ws_socket,
+    };
 
     // Ticket bumped per edit (Debounced) or Enter/Save (Immediate); the save
     // effect sleeps if Debounced then rechecks the ticket for supersession.
@@ -153,7 +171,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                         // Unmounted mid-debounce: call save_agent directly
                         // (unmount-safe); claim_unmount_flush dedups timers.
                         if crate::helpers::hooks::claim_unmount_flush(&flushed_on_unmount) {
-                            let _ = save_agent(graph, ui, aid_for_save).await;
+                            let _ = save_agent(save_signals, aid_for_save).await;
                         }
                         return;
                     }
@@ -167,8 +185,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
                 last_save_ticket.set(ticket);
                 perform_save(
-                    graph,
-                    ui,
+                    save_signals,
                     save_status,
                     error_msg,
                     current_config_agent,
@@ -206,8 +223,7 @@ pub fn ConfigView(agent_id: String) -> Element {
             let mounted = mounted.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 perform_save(
-                    graph,
-                    ui,
+                    save_signals,
                     save_status,
                     error_msg,
                     current_config_agent,
@@ -476,11 +492,8 @@ pub fn ConfigView(agent_id: String) -> Element {
 /// Persist the agent's graph-node state: create if local (re-keys local-N →
 /// UUID, stashes `just_saved`) else update; no-op on empty title. Context-only,
 /// safe post-unmount. `Ok(Some(new_id))` on create, `Ok(None)` no-op/update.
-pub(crate) async fn save_agent(
-    mut graph: Signal<GraphState>,
-    mut ui: Signal<UiState>,
-    id: String,
-) -> Result<Option<String>, String> {
+pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<String>, String> {
+    let SaveSignals { graph, mut ui, .. } = sig;
     let (title, addendum, model, reasoning_effort) = {
         let g = graph.read();
         match g.nodes.get(&id) {
@@ -522,7 +535,7 @@ pub(crate) async fn save_agent(
     match result {
         Ok(resp) => {
             if is_local {
-                replace_node_id(&mut graph, &mut ui, &id, &resp.id);
+                replace_node_id(sig, &id, &resp.id);
                 // Stash a transient marker on the new UUID's card: replace_node_id
                 // unmounts this view; the re-seeded ConfigView reads it to flash once.
                 if let Ok(mut ui_w) = ui.try_write() {
@@ -549,8 +562,7 @@ pub(crate) async fn save_agent(
 /// Drives the Save button's status label around [`save_agent`]; called from
 /// both the debounced and immediate (Enter/Save click) save paths.
 async fn perform_save(
-    graph: Signal<GraphState>,
-    ui: Signal<UiState>,
+    sig: SaveSignals,
     mut save_status: Signal<&'static str>,
     mut error_msg: Signal<Option<String>>,
     current_config_agent: Signal<String>,
@@ -559,7 +571,7 @@ async fn perform_save(
     let id = current_config_agent.read().clone();
     // Don't flash "Saving..." for an empty-title no-op (an unsaved local draft).
     let empty = {
-        let g = graph.read();
+        let g = sig.graph.read();
         g.nodes
             .get(&id)
             .map(|n| n.title.trim().is_empty())
@@ -572,7 +584,7 @@ async fn perform_save(
     save_status.set("Saving...");
     error_msg.set(None);
 
-    let result = save_agent(graph, ui, id).await;
+    let result = save_agent(sig, id).await;
 
     // save_agent may re-key local-N → UUID, unmounting this view — guard before use.
     if !mounted.get() {
@@ -587,13 +599,15 @@ async fn perform_save(
     }
 }
 
-/// Replace a local node ID with a server-assigned UUID across all state.
-fn replace_node_id(
-    graph: &mut Signal<GraphState>,
-    ui: &mut Signal<UiState>,
-    old_id: &str,
-    new_id: &str,
-) {
+/// Replace a local node ID with a server-assigned UUID across all state, then
+/// broadcast the placement so it persists across refreshes.
+fn replace_node_id(sig: SaveSignals, old_id: &str, new_id: &str) {
+    let SaveSignals {
+        mut graph,
+        mut ui,
+        mut positions,
+        ws_socket,
+    } = sig;
     let mut g = graph.write();
     if let Some(mut node) = g.nodes.remove(old_id) {
         node.id = new_id.to_string();
@@ -601,13 +615,20 @@ fn replace_node_id(
     }
     drop(g);
 
-    let mut ui_w = ui.write();
-    if ui_w.selected_node.as_deref() == Some(old_id) {
-        ui_w.selected_node = Some(new_id.to_string());
+    let placement = positions.write().rekey_for_broadcast(old_id, new_id);
+    if let Some((x, y, pinned)) = placement {
+        ws::send_message(
+            &ws_socket,
+            &ws::ClientMessage::PositionUpdate {
+                node_id: new_id.to_string(),
+                x,
+                y,
+                pinned,
+            },
+        );
     }
-    if let Some(card) = ui_w.cards.remove(old_id) {
-        ui_w.cards.insert(new_id.to_string(), card);
-    }
+
+    ui.write().rekey_node(old_id, new_id);
 }
 
 #[cfg(test)]

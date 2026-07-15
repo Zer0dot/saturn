@@ -2791,3 +2791,6 @@
     }
   }
 }
+#main {
+  display: block;
+}
