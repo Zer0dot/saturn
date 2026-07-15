@@ -307,11 +307,18 @@ pub fn MessageInput(agent_id: String) -> Element {
 
         let id = aid.read().clone();
         let priority = is_priority();
+        // Capture executing-at-send once; push() derives the queued style from
+        // it, so the agent flipping to executing on THIS send can't restyle it.
+        let executing = graph
+            .read()
+            .nodes
+            .get(&id)
+            .is_some_and(|n| matches!(n.status, AgentStatus::Executing));
 
-        // Optimistic bubble; id ties it to this send so a failure flips the right one. The priority flag drives a queued "Sending…" state when a standard send targets an executing agent (waits in inbox until next turn).
+        // Optimistic bubble; id ties it to this send so a failure flips the right one.
         let send_id = pending_sends
             .write()
-            .push(id.clone(), payload.clone(), priority);
+            .push(id.clone(), payload.clone(), priority, executing);
         wasm_bindgen_futures::spawn_local(async move {
             let result = if priority {
                 api::send_priority_message(&id, &payload, &attachments, None).await

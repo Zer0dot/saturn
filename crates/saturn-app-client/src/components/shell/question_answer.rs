@@ -200,14 +200,18 @@ pub(crate) fn submit_user_answer(
         return;
     }
     sending.set(true);
-    // Never put a raw secret in the optimistic bubble; the drain matches by
-    // agent_id, so a masked placeholder is safe.
+    // Never put a raw secret in the optimistic bubble; the finalized row is
+    // reframed/redacted server-side, so the drain's unmatched-row fallback
+    // (not text equality) releases this bubble.
     let bubble = if is_credential {
         format!("\u{1F512} {}", "\u{2022}".repeat(8))
     } else {
         answer.clone()
     };
-    let send_id = pending_sends.write().push(agent_id.clone(), bubble, true);
+    // Priority send: never queued, so executing-at-send is irrelevant.
+    let send_id = pending_sends
+        .write()
+        .push(agent_id.clone(), bubble, true, false);
     wasm_bindgen_futures::spawn_local(async move {
         match crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
             .await
@@ -387,9 +391,13 @@ pub(crate) fn submit_batched_answer(
     }
     sending.set(true);
     let payload = build_batched_answer_payload(&subs, &answers);
-    // Optimistic bubble summarizes the batch rather than dumping raw JSON.
+    // Summary bubble, not raw JSON; the finalized row is a framed Q/A block,
+    // so the drain's unmatched-row fallback releases it, not text equality.
     let bubble = format!("Answered {} questions", subs.len());
-    let send_id = pending_sends.write().push(agent_id.clone(), bubble, true);
+    // Priority send: never queued, so executing-at-send is irrelevant.
+    let send_id = pending_sends
+        .write()
+        .push(agent_id.clone(), bubble, true, false);
     wasm_bindgen_futures::spawn_local(async move {
         match crate::net::api::send_priority_message(&agent_id, &payload, &[], Some(&callback_id))
             .await

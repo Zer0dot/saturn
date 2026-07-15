@@ -41,6 +41,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let scroll_id = format!("history-scroll-{}", agent_id);
     let streaming = use_context::<Signal<StreamingState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
+    let current_user = use_context::<Signal<CurrentUserState>>();
     // Two-buffer typewriter: `stream_target` = full SSE text so far,
     // `stream_visible_len` (chars) = what's rendered; `typewriter_anim_id` is
     // the rAF loop's cancellation token.
@@ -114,11 +115,19 @@ pub fn HistoryView(agent_id: String) -> Element {
                     }
                     // Drain SSE entries that arrived while REST was in flight; the seq-aware merge dedups against REST and slots stragglers into insertion order, closing the race where an SSE event outruns its own REST persistence.
                     let pending = history_stream.write().take(&id);
+                    // Rows evicted/invalidated while the card was closed are
+                    // fresh evidence too — reconcile-only, never merged.
+                    let lost = history_stream.write().take_lost_fresh(&id);
+                    let evidence: Vec<HistoryEntry> =
+                        lost.into_iter().chain(pending.iter().cloned()).collect();
+                    let own_id = current_user.peek().user.as_ref().map(|u| u.id.clone());
+                    let (fresh_texts, stale_texts) =
+                        split_reconcile_texts(&batch, &evidence, own_id.as_deref());
                     merge_history_entries(&mut batch, pending);
-                    // Reconcile optimistic bubbles against the finalized user rows actually present in this batch, matched by body text. A whole-batch count would clear a still-queued standard send (no history row until its turn runs) that persists across a card re-open; matching drops only bubbles whose row landed — including one POSTed just before open that REST already returned.
-                    let row_texts = user_row_texts(&batch);
-                    if !row_texts.is_empty() {
-                        pending_sends.write().reconcile_matching(&id, &row_texts);
+                    if !stale_texts.is_empty() || !fresh_texts.is_empty() {
+                        pending_sends
+                            .write()
+                            .reconcile_initial(&id, &fresh_texts, &stale_texts);
                     }
                     // Populate FilesState from fetched entries; SSE covers live
                     // entries, this covers pre-session history on card open.
@@ -216,10 +225,16 @@ pub fn HistoryView(agent_id: String) -> Element {
                 let mut merged = entries.read().clone();
                 let fresh: Vec<HistoryEntry> = merge_history_entries(&mut merged, pending);
                 if !fresh.is_empty() {
-                    // Drain releases one bubble per freshly-arrived user row only (the REST batch was already reconciled on initial load).
-                    let user_msg_count = count_user_entries(&fresh);
-                    if user_msg_count > 0 {
-                        pending_sends.write().reconcile(&aid_effect, user_msg_count);
+                    // Match bubbles to fresh rows by body text: a delivered send's
+                    // row can land before an older queued send's, so a count-based
+                    // FIFO drop would release the wrong bubble. Server-reframed rows
+                    // never text-match; reconcile_fresh releases those by fallback.
+                    let own_id = current_user.peek().user.as_ref().map(|u| u.id.clone());
+                    let row_texts = user_row_texts(&fresh, own_id.as_deref());
+                    if !row_texts.is_empty() {
+                        pending_sends
+                            .write()
+                            .reconcile_fresh(&aid_effect, &row_texts);
                     }
 
                     let new_count = fresh.len() as u32;
@@ -368,6 +383,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     // tracking silently fails and the "Sending…" bubble only updates on
     // unrelated re-renders.
     let pending_for_agent: Vec<PendingSend> = pending_sends.read().for_agent(&agent_id);
+    let (delivered_sends, queued_sends) = partition_pending(&pending_for_agent);
     // `char_indices().nth(n)` gives a UTF-8-safe byte boundary at char `n`.
     // `None` = no active stream.
     let stream_text = {
@@ -389,7 +405,6 @@ pub fn HistoryView(agent_id: String) -> Element {
     let expanded_snapshot = expanded_set.read().clone();
 
     // Resolve current user info for sender attribution on human-sent messages.
-    let current_user = use_context::<Signal<CurrentUserState>>();
     let sender_info = {
         let cu = current_user.read();
         match cu.user.as_ref() {
@@ -481,6 +496,18 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
+            // Delivered sends sit above the activity indicator: the turn in
+            // flight is the agent's reply to them.
+            for send in delivered_sends.iter() {
+                PendingSendBubble {
+                    key: "pending-{send.id}",
+                    send: send.clone(),
+                    sender_name: optimistic_name.clone(),
+                    sender_color: optimistic_color.clone(),
+                    queued: send.queued,
+                }
+            }
+
             // Activity indicator. Compacting takes priority over generic executing (which hides while StreamingPreview takes over); amber matches the compaction ring on the node.
             if agent_compacting {
                 div {
@@ -509,14 +536,15 @@ pub fn HistoryView(agent_id: String) -> Element {
                 }
             }
 
-            // Optimistic sends render BELOW the activity indicator + streaming preview so on-screen order matches the conversation: a mid-turn send queues in the inbox and lands after the reply in flight. Non-priority sends to an executing agent show a dimmed "Sending…" bubble; idle-target and priority sends keep the instant sent look; failed POSTs flip to an inline error in place.
-            for send in pending_for_agent.iter() {
+            // Queued sends render below the indicator + preview: they wait in
+            // the inbox and land after the reply in flight.
+            for send in queued_sends.iter() {
                 PendingSendBubble {
                     key: "pending-{send.id}",
                     send: send.clone(),
                     sender_name: optimistic_name.clone(),
                     sender_color: optimistic_color.clone(),
-                    queued: send_is_queued(send.priority, agent_executing),
+                    queued: send.queued,
                 }
             }
         }
@@ -544,21 +572,77 @@ fn scroll_to_bottom(id: &str) {
     }
 }
 
-/// Count entries authored by a human user (`from` = `"user:<id>:<name>"`). Each user row that lands releases one optimistic "sent" bubble via `PendingSendsState::reconcile`.
-fn count_user_entries(entries: &[HistoryEntry]) -> usize {
+/// Envelope-stripped body text of each own-user row, for matching optimistic
+/// bubbles to their finalized rows by payload. Match-only passes leave
+/// still-queued bubbles standing; fresh passes may fallback-release
+/// (`PendingSendsState::reconcile_fresh`).
+fn user_row_texts<'a>(
+    entries: impl IntoIterator<Item = &'a HistoryEntry>,
+    own_id: Option<&str>,
+) -> Vec<String> {
     entries
-        .iter()
-        .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
-        .count()
+        .into_iter()
+        .filter(|e| {
+            e.from
+                .as_deref()
+                .is_some_and(|f| is_own_user_row(f, own_id))
+        })
+        // Text-less user rows (attachment-only) yield "" so a fresh one still
+        // counts as a leftover and fallback-releases its bubble.
+        .map(|e| user_row_body(&e.content).unwrap_or_default())
+        .collect()
 }
 
-/// Envelope-stripped body text of each human-authored row, for correlating optimistic "sent" bubbles to their finalized history rows by payload. A standard send still queued in the inbox has no row here yet, so its bubble is left standing.
-fn user_row_texts(entries: &[HistoryEntry]) -> Vec<String> {
-    entries
+/// Reconcile evidence must be authored by this client's user: another user's
+/// row never matches our bubbles, so as a leftover it would fallback-release
+/// one wrongly. Bare "user" rows and an unknown own id stay permissive
+/// (bootstrap window; single-player histories).
+fn is_own_user_row(from: &str, own_id: Option<&str>) -> bool {
+    let Some(id) = own_id else {
+        return from.starts_with("user");
+    };
+    from == "user"
+        || from
+            .strip_prefix("user:")
+            .and_then(|rest| rest.strip_prefix(id))
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Card-open reconcile inputs: drained SSE rows (seq-deduped) are fresh and
+/// may fallback-release bubbles; REST copies of rows the drain also returned
+/// drop out (by seq, or struct equality for legacy seq-less rows) so one
+/// physical row can't consume two bubbles — the rest are match-only.
+fn split_reconcile_texts(
+    batch: &[HistoryEntry],
+    pending: &[HistoryEntry],
+    own_id: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let deduped: Vec<&HistoryEntry> = pending
         .iter()
-        .filter(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")))
-        .filter_map(|e| user_row_body(&e.content))
-        .collect()
+        .filter(|e| e.seq.is_none_or(|s| seen.insert(s)))
+        .collect();
+    // Each legacy drained row knocks out at most one equal REST copy.
+    let mut legacy: Vec<&HistoryEntry> = deduped
+        .iter()
+        .copied()
+        .filter(|e| e.seq.is_none())
+        .collect();
+    let stale_texts = user_row_texts(
+        batch.iter().filter(|e| match e.seq {
+            Some(s) => !seen.contains(&s),
+            None => match legacy.iter().position(|p| *p == *e) {
+                Some(i) => {
+                    legacy.remove(i);
+                    false
+                }
+                None => true,
+            },
+        }),
+        own_id,
+    );
+    let fresh_texts = user_row_texts(deduped, own_id);
+    (fresh_texts, stale_texts)
 }
 
 /// Extract a user row's message body: the first text part, stripped of the
@@ -573,9 +657,10 @@ fn user_row_body(content: &serde_json::Value) -> Option<String> {
     Some(items::strip_envelope(raw).trim().to_string())
 }
 
-/// Whether an optimistic send renders in the queued "Sending…" style: a non-priority send to an executing agent waits in the inbox until the next turn, so showing it delivered would misrepresent order. Priority sends and any idle-target send dispatch immediately, keeping the instant sent look.
-fn send_is_queued(priority: bool, agent_executing: bool) -> bool {
-    !priority && agent_executing
+/// Split pending sends into (delivered, queued), each in send order. Delivered
+/// bubbles render above the activity indicator, queued ones below it.
+fn partition_pending(sends: &[PendingSend]) -> (Vec<PendingSend>, Vec<PendingSend>) {
+    sends.iter().cloned().partition(|s| !s.queued)
 }
 
 /// One optimistic-send bubble; renders as a normal self-sent bubble (matching `ChatBubbleHuman`/is_me chrome) until the finalized history row swaps in. `queued` swaps the footer for a dimmed "Sending…" state; a failed POST shows an inline error with Dismiss (failed bubbles never reconcile, so Dismiss is the only way to clear one).
@@ -642,59 +727,40 @@ fn PendingSendBubble(
 }
 
 #[cfg(test)]
-mod queued_predicate_tests {
-    use super::send_is_queued;
+mod pending_partition_tests {
+    use super::partition_pending;
+    use crate::models::PendingSend;
 
-    #[test]
-    fn queued_only_for_standard_sends_to_an_executing_agent() {
-        // (priority, executing) truth table — queued iff standard × executing.
-        assert!(send_is_queued(false, true));
-        assert!(!send_is_queued(false, false), "idle target sends instantly");
-        assert!(
-            !send_is_queued(true, true),
-            "priority interrupts, not queues"
-        );
-        assert!(!send_is_queued(true, false));
-    }
-}
-
-#[cfg(test)]
-mod reconcile_count_tests {
-    use super::count_user_entries;
-    use crate::models::HistoryEntry;
-
-    fn entry(from: &str) -> HistoryEntry {
-        HistoryEntry {
-            role: "user".to_string(),
-            content: serde_json::Value::String("m".to_string()),
-            created_at: 100.0,
-            seq: Some(1),
-            from: Some(from.to_string()),
+    fn send(id: u64, queued: bool) -> PendingSend {
+        PendingSend {
+            id,
+            agent_id: "a".to_string(),
+            payload: "p".to_string(),
+            priority: false,
+            failed: false,
+            queued,
         }
     }
 
     #[test]
-    fn counts_user_rows_from_the_whole_batch_not_just_the_backfill() {
-        // Initial-load regression: the finalized user row REST returned (not the
-        // SSE backfill) must still be counted, else its optimistic bubble sticks.
-        let batch = vec![
-            entry("user:u1:Alice"),
-            entry("self"),
-            entry("system"),
-            entry("user:u2:Bob"),
-            entry("agent-xyz:Helper"),
-        ];
-        assert_eq!(count_user_entries(&batch), 2);
-        assert_eq!(count_user_entries(&[]), 0);
-        assert_eq!(count_user_entries(&[entry("self")]), 0);
+    fn partition_splits_on_stored_queued_flag_preserving_send_order() {
+        let sends = vec![send(0, false), send(1, true), send(2, false), send(3, true)];
+        let (delivered, queued) = partition_pending(&sends);
+        let ids = |v: &[PendingSend]| v.iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(&delivered), vec![0, 2]);
+        assert_eq!(ids(&queued), vec![1, 3]);
+        assert_eq!(partition_pending(&[]), (vec![], vec![]));
     }
 }
 
 #[cfg(test)]
 mod reconcile_match_tests {
-    use super::{user_row_texts, HistoryEntry};
-    use crate::models::PendingSendsState;
+    use super::{split_reconcile_texts, user_row_texts, HistoryEntry};
+    use crate::models::{HistoryStreamState, PendingSendsState};
     use serde_json::json;
+
+    // Matches user_entry's `from: user:u1:Alice`.
+    const OWN: Option<&str> = Some("u1");
 
     fn user_entry(body_with_envelope: &str) -> HistoryEntry {
         HistoryEntry {
@@ -706,12 +772,61 @@ mod reconcile_match_tests {
         }
     }
 
+    fn user_entry_seq(body: &str, seq: i64) -> HistoryEntry {
+        HistoryEntry {
+            seq: Some(seq),
+            ..user_entry(body)
+        }
+    }
+
     #[test]
     fn user_row_texts_strips_the_message_envelope() {
         let batch = vec![user_entry(
             "[2026-07-04 10:00:00]\nFrom: Alice (human user)\nType: Standard\n\nhello world",
         )];
-        assert_eq!(user_row_texts(&batch), vec!["hello world".to_string()]);
+        assert_eq!(user_row_texts(&batch, OWN), vec!["hello world".to_string()]);
+    }
+
+    #[test]
+    fn foreign_user_rows_are_not_reconcile_evidence() {
+        let batch = vec![
+            user_entry("[t]\nFrom: Alice (human user)\nType: Standard\n\nmine"),
+            HistoryEntry {
+                from: Some("user:u2:Bob".to_string()),
+                ..user_entry("[t]\nFrom: Bob (human user)\nType: Standard\n\ntheirs")
+            },
+            HistoryEntry {
+                from: Some("user".to_string()),
+                ..user_entry("[t]\nFrom: ? (human user)\nType: Standard\n\nlegacy")
+            },
+            // Prefix-colliding id (u1 vs u12) must not match.
+            HistoryEntry {
+                from: Some("user:u12:Eve".to_string()),
+                ..user_entry("[t]\nFrom: Eve (human user)\nType: Standard\n\ncollide")
+            },
+        ];
+        assert_eq!(
+            user_row_texts(&batch, OWN),
+            vec!["mine".to_string(), "legacy".to_string()]
+        );
+        // Unknown identity stays permissive (bootstrap window, single-player).
+        assert_eq!(user_row_texts(&batch, None).len(), 4);
+    }
+
+    #[test]
+    fn foreign_fresh_row_does_not_fallback_release_own_bubble() {
+        // Another user's message to the same agent never text-matches ours; as
+        // a leftover it would wrongly fallback-release our delivered bubble.
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "my pending".into(), true, false);
+        let fresh = vec![HistoryEntry {
+            from: Some("user:u2:Bob".to_string()),
+            ..user_entry("[t]\nFrom: Bob (human user)\nType: Standard\n\nsomething else")
+        }];
+        let texts = user_row_texts(&fresh, OWN);
+        assert!(texts.is_empty());
+        assert_eq!(sends.reconcile_fresh("a", &texts), 0);
+        assert_eq!(sends.for_agent("a").len(), 1);
     }
 
     #[test]
@@ -722,11 +837,235 @@ mod reconcile_match_tests {
         let batch = vec![user_entry(
             "[t]\nFrom: Alice (human user)\nType: Standard\n\nearlier message",
         )];
-        let texts = user_row_texts(&batch);
+        let texts = user_row_texts(&batch, OWN);
         let mut sends = PendingSendsState::default();
-        sends.push("a".into(), "queued message".into(), false);
-        assert_eq!(sends.reconcile_matching("a", &texts), 0);
+        sends.push("a".into(), "queued message".into(), false, false);
+        assert_eq!(sends.reconcile_initial("a", &[], &texts), 0);
         assert_eq!(sends.for_agent("a").len(), 1);
+    }
+
+    #[test]
+    fn drain_releases_the_delivered_bubble_not_the_older_queued_one() {
+        // SSE drain regression: a priority send lands its row mid-turn while an
+        // older queued send is still in the inbox. Text matching must release
+        // the delivered bubble; count-based FIFO dropped the queued one.
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "queued first".into(), false, true);
+        sends.push("a".into(), "delivered second".into(), true, false);
+        let fresh = vec![
+            user_entry(
+                "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\ndelivered second",
+            ),
+            HistoryEntry {
+                from: Some("self".to_string()),
+                ..user_entry("not a user row")
+            },
+        ];
+        let texts = user_row_texts(&fresh, OWN);
+        assert_eq!(texts.len(), 1, "non-user rows don't release bubbles");
+        assert_eq!(sends.reconcile_fresh("a", &texts), 1);
+        let left = sends.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].payload, "queued first");
+        assert!(left[0].queued, "the still-queued bubble keeps Sending…");
+    }
+
+    #[test]
+    fn drain_releases_attachment_marker_bubble_via_fallback() {
+        // The runtime splits marker-bearing text into parts with the markers
+        // removed, so the finalized row's first text part is only the
+        // pre-marker prefix — the drain's fallback releases the bubble.
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "see [attachment:1] please".into(), true, false);
+        let fresh = vec![user_entry(
+            "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nsee",
+        )];
+        let texts = user_row_texts(&fresh, OWN);
+        assert_eq!(sends.reconcile_fresh("a", &texts), 1);
+        assert!(sends.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn drain_releases_masked_credential_bubble_via_fallback() {
+        // Credential rows are redacted + Q/A-framed server-side and never
+        // equal the masked bubble; the drain must still reconcile it.
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "\u{1F512} \u{2022}\u{2022}".into(), true, false);
+        let fresh = vec![user_entry(
+            "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
+        )];
+        let texts = user_row_texts(&fresh, OWN);
+        assert_eq!(sends.reconcile_fresh("a", &texts), 1);
+        assert!(sends.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn reopen_releases_reframed_answer_row_drained_while_card_closed() {
+        // Card-closed answer: on reopen the reframed row comes out of the SSE
+        // buffer (fresh) amid old REST rows (stale). reconcile_initial must
+        // release the masked bubble; a match-only pass would ghost it forever.
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "\u{1F512} \u{2022}\u{2022}".into(), true, false);
+        let rest_batch = vec![user_entry(
+            "[t]\nFrom: Alice (human user)\nType: Standard\n\nearlier message",
+        )];
+        let drained = vec![user_entry(
+            "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
+        )];
+        let stale = user_row_texts(&rest_batch, OWN);
+        let fresh = user_row_texts(&drained, OWN);
+        assert_eq!(sends.reconcile_initial("a", &fresh, &stale), 1);
+        assert!(sends.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn split_partitions_rest_rows_stale_and_drained_rows_fresh() {
+        let batch = vec![user_entry_seq("old row", 1)];
+        let pending = vec![user_entry_seq("new row", 2)];
+        let (fresh, stale) = split_reconcile_texts(&batch, &pending, OWN);
+        assert_eq!(fresh, vec!["new row".to_string()]);
+        assert_eq!(stale, vec!["old row".to_string()]);
+    }
+
+    #[test]
+    fn split_drops_rest_copy_of_a_row_the_drain_also_returned() {
+        // REST already holds the drained row (same seq): only the fresh copy
+        // survives, so one physical row can't consume two identical bubbles.
+        let batch = vec![user_entry_seq("hello", 5), user_entry_seq("old", 1)];
+        let pending = vec![user_entry_seq("hello", 5)];
+        let (fresh, stale) = split_reconcile_texts(&batch, &pending, OWN);
+        assert_eq!(fresh, vec!["hello".to_string()]);
+        assert_eq!(stale, vec!["old".to_string()]);
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "hello".into(), true, false);
+        sends.push("a".into(), "hello".into(), false, true);
+        assert_eq!(sends.reconcile_initial("a", &fresh, &stale), 1);
+        let left = sends.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert!(left[0].queued, "the still-queued duplicate survives");
+    }
+
+    #[test]
+    fn split_dedups_same_seq_duplicates_within_the_drain() {
+        // Double-emitted SSE row: one fresh copy, so a replay can't trigger an
+        // extra fallback release of an unrelated bubble.
+        let pending = vec![user_entry_seq("hi", 7), user_entry_seq("hi", 7)];
+        let (fresh, stale) = split_reconcile_texts(&[], &pending, OWN);
+        assert_eq!(fresh, vec!["hi".to_string()]);
+        assert!(stale.is_empty());
+    }
+
+    #[test]
+    fn split_keeps_distinct_none_seq_rows_on_both_sides() {
+        // None-seq drained duplicates (older runtimes) have no identity to
+        // dedup on: both stay fresh; a non-equal REST row stays stale.
+        let batch = vec![HistoryEntry {
+            seq: None,
+            ..user_entry("old")
+        }];
+        let pending = vec![
+            HistoryEntry {
+                seq: None,
+                ..user_entry("new")
+            },
+            HistoryEntry {
+                seq: None,
+                ..user_entry("new")
+            },
+        ];
+        let (fresh, stale) = split_reconcile_texts(&batch, &pending, OWN);
+        assert_eq!(fresh, vec!["new".to_string(), "new".to_string()]);
+        assert_eq!(stale, vec!["old".to_string()]);
+    }
+
+    #[test]
+    fn split_drops_rest_copy_of_a_legacy_row_the_drain_also_returned() {
+        // Legacy seq-less runtime: the same physical row in REST and the drain
+        // must yield one fresh text — one row consumed by equality per drained
+        // copy, so identical bubbles can't be double-consumed.
+        let row = HistoryEntry {
+            seq: None,
+            ..user_entry("hello")
+        };
+        let batch = vec![
+            row.clone(),
+            row.clone(),
+            HistoryEntry {
+                seq: None,
+                ..user_entry("old")
+            },
+        ];
+        let pending = vec![row.clone()];
+        let (fresh, stale) = split_reconcile_texts(&batch, &pending, OWN);
+        assert_eq!(fresh, vec!["hello".to_string()]);
+        assert_eq!(
+            stale,
+            vec!["hello".to_string(), "old".to_string()],
+            "only one REST copy is knocked out per drained row"
+        );
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "hello".into(), true, false);
+        sends.push("a".into(), "hello".into(), false, true);
+        assert_eq!(
+            sends.reconcile_initial("a", &fresh, &["old".to_string()]),
+            1
+        );
+        assert!(
+            sends.for_agent("a")[0].queued,
+            "the still-queued duplicate bubble survives"
+        );
+    }
+
+    #[test]
+    fn reopen_releases_reframed_bubble_invalidated_while_card_closed() {
+        // Compaction with the card closed clears the SSE buffer; the reframed
+        // row's fresh evidence must survive via lost_fresh or the masked
+        // bubble ghosts forever (not failed, so no Dismiss).
+        let mut stream = HistoryStreamState::default();
+        stream.push(
+            "a".into(),
+            user_entry_seq(
+                "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
+                42,
+            ),
+        );
+        stream.invalidate("a");
+        let pending = stream.take("a");
+        assert!(pending.is_empty(), "invalidation cleared the buffer");
+        let evidence: Vec<HistoryEntry> = stream
+            .take_lost_fresh("a")
+            .into_iter()
+            .chain(pending)
+            .collect();
+        // Post-compaction REST no longer contains the reframed row.
+        let batch = vec![user_entry_seq(
+            "[t]\nFrom: Alice (human user)\nType: Standard\n\nearlier message",
+            50,
+        )];
+        let (fresh, stale) = split_reconcile_texts(&batch, &evidence, OWN);
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "\u{1F512} \u{2022}\u{2022}".into(), true, false);
+        assert_eq!(sends.reconcile_initial("a", &fresh, &stale), 1);
+        assert!(sends.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn user_row_without_text_part_still_counts_and_reconciles() {
+        // Attachment-only rows have no text part; they must still count as a
+        // fresh row so their bubble releases instead of ghosting.
+        let entry = HistoryEntry {
+            role: "user".to_string(),
+            content: json!([{ "Binary": { "filename": "shot.png" } }]),
+            created_at: 100.0,
+            seq: Some(9),
+            from: Some("user:u1:Alice".to_string()),
+        };
+        let texts = user_row_texts(&[entry], OWN);
+        assert_eq!(texts, vec![String::new()]);
+        let mut sends = PendingSendsState::default();
+        sends.push("a".into(), "[attachment:1]".into(), true, false);
+        assert_eq!(sends.reconcile_fresh("a", &texts), 1);
+        assert!(sends.for_agent("a").is_empty());
     }
 
     #[test]
@@ -734,10 +1073,10 @@ mod reconcile_match_tests {
         let batch = vec![user_entry(
             "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nhi there",
         )];
-        let texts = user_row_texts(&batch);
+        let texts = user_row_texts(&batch, OWN);
         let mut sends = PendingSendsState::default();
-        sends.push("a".into(), "hi there".into(), true);
-        assert_eq!(sends.reconcile_matching("a", &texts), 1);
+        sends.push("a".into(), "hi there".into(), true, false);
+        assert_eq!(sends.reconcile_initial("a", &[], &texts), 1);
         assert!(sends.for_agent("a").is_empty());
     }
 }

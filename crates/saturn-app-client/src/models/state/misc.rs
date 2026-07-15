@@ -62,9 +62,13 @@ pub struct PendingSend {
     pub id: u64,
     pub agent_id: String,
     pub payload: String,
-    /// Targets the priority endpoint. Priority sends render as instantly sent; a non-priority send to an executing agent queues in the inbox until the next turn, so its bubble shows a dimmed "Sending…" state.
+    /// Targets the priority endpoint.
     pub priority: bool,
     pub failed: bool,
+    /// Standard send to a then-executing agent: waits in the inbox, so its
+    /// bubble renders as dimmed "Sending…" below the activity indicator.
+    /// Captured at push so the send's own pickup can't restyle the bubble.
+    pub queued: bool,
 }
 
 /// Optimistic send feedback — sent messages not yet echoed back as history.
@@ -76,8 +80,17 @@ pub struct PendingSendsState {
 }
 
 impl PendingSendsState {
-    /// Record an optimistic send; returns its id so a later POST failure can target this exact bubble.
-    pub fn push(&mut self, agent_id: String, payload: String, priority: bool) -> u64 {
+    /// Record an optimistic send; returns its id so a later POST failure can
+    /// target this exact bubble. `agent_executing` is the target's status at
+    /// send time: only a standard send to an executing agent is queued —
+    /// priority sends interrupt and idle-target sends dispatch immediately.
+    pub fn push(
+        &mut self,
+        agent_id: String,
+        payload: String,
+        priority: bool,
+        agent_executing: bool,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.messages.push(PendingSend {
@@ -86,6 +99,7 @@ impl PendingSendsState {
             payload,
             priority,
             failed: false,
+            queued: !priority && agent_executing,
         });
         id
     }
@@ -110,48 +124,100 @@ impl PendingSendsState {
         self.messages.len() != before
     }
 
-    /// Drop up to `count` oldest non-failed bubbles for this agent as their
-    /// finalized rows arrive; failed bubbles are left alone (no history entry).
-    pub fn reconcile(&mut self, agent_id: &str, count: usize) -> usize {
-        let mut removed = 0;
-        while removed < count {
-            match self
-                .messages
-                .iter()
-                .position(|s| !s.failed && s.agent_id == agent_id)
-            {
-                Some(idx) => {
-                    self.messages.remove(idx);
-                    removed += 1;
-                }
-                None => break,
-            }
-        }
-        removed
+    /// Drain reconcile for freshly-arrived rows only: exact text matches
+    /// consume first, then each leftover row releases the oldest unmatched
+    /// non-failed bubble, delivered before queued. The server reframes some
+    /// payloads (ask_user Q/A framing, credential redaction, attachment-marker
+    /// splitting) so their rows never text-match; without the fallback those
+    /// bubbles would stand forever. Returns the number removed.
+    pub fn reconcile_fresh(&mut self, agent_id: &str, row_texts: &[String]) -> usize {
+        self.reconcile_inner(agent_id, row_texts, &[])
     }
 
-    /// Reconcile bubbles against the finalized user-row bodies actually present
-    /// in a batch: drop each non-failed bubble whose payload matches an
-    /// as-yet-unconsumed row text (oldest bubble first), consuming one row per
-    /// bubble. A send still queued in the inbox has no row here yet, so its
-    /// bubble is left standing instead of being cleared by a whole-batch count.
-    /// Returns the number removed.
-    pub fn reconcile_matching(&mut self, agent_id: &str, row_texts: &[String]) -> usize {
-        let mut consumed = vec![false; row_texts.len()];
+    /// Card-(re)open reconcile: `stale_texts` (the REST batch) are match-only,
+    /// while `fresh_texts` (SSE rows drained on open, which landed while the
+    /// card was closed) also fallback like [`Self::reconcile_fresh`] — so a
+    /// reframed answer row arriving with the card closed still releases its
+    /// bubble instead of persisting forever. Returns the number removed.
+    pub fn reconcile_initial(
+        &mut self,
+        agent_id: &str,
+        fresh_texts: &[String],
+        stale_texts: &[String],
+    ) -> usize {
+        self.reconcile_inner(agent_id, fresh_texts, stale_texts)
+    }
+
+    fn reconcile_inner(
+        &mut self,
+        agent_id: &str,
+        fresh_texts: &[String],
+        stale_texts: &[String],
+    ) -> usize {
+        // Fresh rows first: an exact match consumes the fresh copy over a
+        // stale duplicate, so a matched fresh row never reaches the fallback.
+        let texts: Vec<&String> = fresh_texts.iter().chain(stale_texts.iter()).collect();
+        let mut consumed = vec![false; texts.len()];
         let mut remove_ids: Vec<u64> = Vec::new();
+        // Delivered bubbles match first: an identical-text row landing mid-turn
+        // belongs to the delivered send — a queued row only lands at its turn.
+        for queued_pass in [false, true] {
+            for send in self
+                .messages
+                .iter()
+                .filter(|s| !s.failed && s.agent_id == agent_id && s.queued == queued_pass)
+            {
+                let payload = send.payload.trim();
+                if let Some(idx) = texts
+                    .iter()
+                    .enumerate()
+                    .position(|(i, t)| !consumed[i] && t.trim() == payload)
+                {
+                    consumed[idx] = true;
+                    remove_ids.push(send.id);
+                }
+            }
+        }
+        // A failed bubble's row can still land (POST errored client-side only);
+        // absorb its fresh text so it can't fallback-release another bubble.
+        // The failed bubble itself stays — Dismiss is its only exit.
         for send in self
             .messages
             .iter()
-            .filter(|s| !s.failed && s.agent_id == agent_id)
+            .filter(|s| s.failed && s.agent_id == agent_id)
         {
             let payload = send.payload.trim();
-            if let Some(idx) = row_texts
+            if let Some(idx) = texts[..fresh_texts.len()]
                 .iter()
                 .enumerate()
                 .position(|(i, t)| !consumed[i] && t.trim() == payload)
             {
                 consumed[idx] = true;
-                remove_ids.push(send.id);
+            }
+        }
+        // Only leftover FRESH rows release unmatched bubbles; stale leftovers
+        // are just old history and must not clear a still-queued bubble.
+        let mut leftover = consumed[..fresh_texts.len()]
+            .iter()
+            .filter(|c| !**c)
+            .count();
+        // Delivered bubbles first: a queued send's row only lands at its
+        // own turn, so a mid-turn reframed row belongs to a delivered one.
+        for queued_pass in [false, true] {
+            while leftover > 0 {
+                let next = self.messages.iter().find(|s| {
+                    !s.failed
+                        && s.agent_id == agent_id
+                        && s.queued == queued_pass
+                        && !remove_ids.contains(&s.id)
+                });
+                match next {
+                    Some(s) => {
+                        remove_ids.push(s.id);
+                        leftover -= 1;
+                    }
+                    None => break,
+                }
             }
         }
         self.messages.retain(|s| !remove_ids.contains(&s.id));
@@ -331,10 +397,10 @@ mod pending_sends_tests {
     #[test]
     fn push_assigns_unique_ids_and_for_agent_filters() {
         let mut s = PendingSendsState::default();
-        let id0 = s.push("a".into(), "hi".into(), false);
-        let id1 = s.push("a".into(), "hi".into(), false);
+        let id0 = s.push("a".into(), "hi".into(), false, false);
+        let id1 = s.push("a".into(), "hi".into(), false, false);
         assert_ne!(id0, id1, "duplicate text still gets distinct ids");
-        s.push("b".into(), "other".into(), false);
+        s.push("b".into(), "other".into(), false, false);
         let a = s.for_agent("a");
         assert_eq!(a.len(), 2);
         assert!(a.iter().all(|x| !x.failed));
@@ -345,11 +411,28 @@ mod pending_sends_tests {
     #[test]
     fn push_stores_priority_flag() {
         let mut s = PendingSendsState::default();
-        let p = s.push("a".into(), "urgent".into(), true);
-        let n = s.push("a".into(), "normal".into(), false);
+        let p = s.push("a".into(), "urgent".into(), true, false);
+        let n = s.push("a".into(), "normal".into(), false, false);
         let sends = s.for_agent("a");
         assert!(sends.iter().find(|x| x.id == p).unwrap().priority);
         assert!(!sends.iter().find(|x| x.id == n).unwrap().priority);
+    }
+
+    #[test]
+    fn push_captures_queued_from_priority_and_executing_at_send_time() {
+        // Truth table — queued iff standard × executing-at-send.
+        let mut s = PendingSendsState::default();
+        let busy = s.push("a".into(), "standard-to-busy".into(), false, true);
+        let idle = s.push("a".into(), "standard-to-idle".into(), false, false);
+        let p_busy = s.push("a".into(), "priority-to-busy".into(), true, true);
+        let p_idle = s.push("a".into(), "priority-to-idle".into(), true, false);
+        let find = |s: &PendingSendsState, id: u64| {
+            s.for_agent("a").iter().find(|x| x.id == id).unwrap().queued
+        };
+        assert!(find(&s, busy));
+        assert!(!find(&s, idle), "idle target sends instantly");
+        assert!(!find(&s, p_busy), "priority interrupts, not queues");
+        assert!(!find(&s, p_idle));
     }
 
     #[test]
@@ -357,8 +440,8 @@ mod pending_sends_tests {
         // Regression: identical-text sends resolving out of order must flip
         // the actually-failed bubble, not the oldest same-text one.
         let mut s = PendingSendsState::default();
-        let first = s.push("a".into(), "dup".into(), false);
-        let second = s.push("a".into(), "dup".into(), false);
+        let first = s.push("a".into(), "dup".into(), false, false);
+        let second = s.push("a".into(), "dup".into(), false, false);
         assert!(s.mark_failed(second));
         let b = s.for_agent("a");
         assert_eq!(b[0].id, first);
@@ -373,8 +456,8 @@ mod pending_sends_tests {
     #[test]
     fn dismiss_removes_only_the_named_bubble() {
         let mut s = PendingSendsState::default();
-        let a = s.push("x".into(), "one".into(), false);
-        let b = s.push("x".into(), "two".into(), false);
+        let a = s.push("x".into(), "one".into(), false, false);
+        let b = s.push("x".into(), "two".into(), false, false);
         s.mark_failed(a);
         assert!(s.dismiss(a));
         let left = s.for_agent("x");
@@ -384,53 +467,12 @@ mod pending_sends_tests {
     }
 
     #[test]
-    fn reconcile_removes_oldest_unfailed_and_skips_failed() {
-        // Failed bubbles survive reconciliation (never get a history entry);
-        // only live ones are replaced by real rows.
-        let mut s = PendingSendsState::default();
-        let failed = s.push("a".into(), "failed".into(), false);
-        s.mark_failed(failed);
-        s.push("a".into(), "live1".into(), false);
-        s.push("a".into(), "live2".into(), false);
-
-        assert_eq!(s.reconcile("a", 1), 1);
-        let b = s.for_agent("a");
-        assert_eq!(b.len(), 2);
-        assert_eq!(b[0].id, failed, "failed bubble retained");
-        assert!(b[0].failed);
-        assert_eq!(b[1].payload, "live2", "oldest live one removed first");
-    }
-
-    #[test]
-    fn reconcile_stops_when_no_more_unfailed_and_ignores_other_agents() {
-        let mut s = PendingSendsState::default();
-        s.push("a".into(), "a-live".into(), false);
-        let af = s.push("a".into(), "a-failed".into(), false);
-        s.mark_failed(af);
-        s.push("b".into(), "b-live".into(), false);
-
-        // Requesting more than available caps at what exists; other agents untouched.
-        assert_eq!(s.reconcile("a", 5), 1);
-        assert_eq!(s.for_agent("a").len(), 1);
-        assert!(s.for_agent("a")[0].failed);
-        assert_eq!(s.for_agent("b").len(), 1, "other agent's queue untouched");
-    }
-
-    #[test]
-    fn reconcile_zero_is_a_noop() {
-        let mut s = PendingSendsState::default();
-        s.push("a".into(), "x".into(), false);
-        assert_eq!(s.reconcile("a", 0), 0);
-        assert_eq!(s.for_agent("a").len(), 1);
-    }
-
-    #[test]
     fn mark_failed_after_reconcile_still_targets_surviving_send() {
         let mut s = PendingSendsState::default();
-        let one = s.push("a".into(), "one".into(), false);
-        let two = s.push("a".into(), "two".into(), false);
-        // `one`'s history row arrives → reconcile drops the oldest live (one).
-        assert_eq!(s.reconcile("a", 1), 1);
+        let one = s.push("a".into(), "one".into(), false, false);
+        let two = s.push("a".into(), "two".into(), false, false);
+        // `one`'s history row arrives → reconcile drops it.
+        assert_eq!(s.reconcile_initial("a", &[], &["one".to_string()]), 1);
         assert!(s.mark_failed(two));
         assert!(!s.mark_failed(one), "reconciled-away send can't be flipped");
         let b = s.for_agent("a");
@@ -440,52 +482,242 @@ mod pending_sends_tests {
     }
 
     #[test]
-    fn reconcile_matching_keeps_bubbles_with_no_matching_row() {
-        // Re-open mid-turn: batch holds a prior user row but NOT the still-queued
-        // send's row. Matching by body text leaves the queued bubble standing.
+    fn reconcile_with_empty_inputs_removes_nothing() {
         let mut s = PendingSendsState::default();
-        s.push("a".into(), "queued message".into(), false);
-        let rows = vec!["earlier message".to_string()];
-        assert_eq!(s.reconcile_matching("a", &rows), 0);
+        s.push("a".into(), "hi".into(), false, true);
+        assert_eq!(s.reconcile_fresh("a", &[]), 0);
+        assert_eq!(s.reconcile_initial("a", &[], &[]), 0);
         assert_eq!(s.for_agent("a").len(), 1);
     }
 
     #[test]
-    fn reconcile_matching_drops_only_bubbles_whose_row_landed() {
+    fn reconcile_initial_stale_keeps_bubbles_with_no_matching_row() {
+        // Re-open mid-turn: batch holds a prior user row but NOT the still-queued
+        // send's row. Matching by body text leaves the queued bubble standing.
         let mut s = PendingSendsState::default();
-        s.push("a".into(), "delivered".into(), true);
-        s.push("a".into(), "queued".into(), false);
+        s.push("a".into(), "queued message".into(), false, false);
+        let rows = vec!["earlier message".to_string()];
+        assert_eq!(s.reconcile_initial("a", &[], &rows), 0);
+        assert_eq!(s.for_agent("a").len(), 1);
+    }
+
+    #[test]
+    fn reconcile_initial_stale_drops_only_bubbles_whose_row_landed() {
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "delivered".into(), true, false);
+        s.push("a".into(), "queued".into(), false, false);
         // Only "delivered" has a finalized row in the batch.
         let rows = vec!["delivered".to_string(), "unrelated".to_string()];
-        assert_eq!(s.reconcile_matching("a", &rows), 1);
+        assert_eq!(s.reconcile_initial("a", &[], &rows), 1);
         let left = s.for_agent("a");
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].payload, "queued", "queued bubble survives");
     }
 
     #[test]
-    fn reconcile_matching_consumes_one_row_per_bubble_for_duplicates() {
+    fn reconcile_initial_stale_consumes_one_row_per_bubble_for_duplicates() {
         // Two identical payloads but only one matching row → drop exactly one.
         let mut s = PendingSendsState::default();
-        s.push("a".into(), "dup".into(), false);
-        let second = s.push("a".into(), "dup".into(), false);
+        s.push("a".into(), "dup".into(), false, false);
+        let second = s.push("a".into(), "dup".into(), false, false);
         let rows = vec!["dup".to_string()];
-        assert_eq!(s.reconcile_matching("a", &rows), 1);
+        assert_eq!(s.reconcile_initial("a", &[], &rows), 1);
         let left = s.for_agent("a");
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, second, "oldest matching bubble removed first");
     }
 
     #[test]
-    fn reconcile_matching_skips_failed_and_other_agents() {
+    fn reconcile_initial_stale_skips_failed_and_other_agents() {
         let mut s = PendingSendsState::default();
-        let failed = s.push("a".into(), "boom".into(), false);
+        let failed = s.push("a".into(), "boom".into(), false, false);
         s.mark_failed(failed);
-        s.push("b".into(), "boom".into(), false);
+        s.push("b".into(), "boom".into(), false, false);
         // A row matching a failed bubble's text must not clear it, nor touch other agents.
         let rows = vec!["boom".to_string()];
-        assert_eq!(s.reconcile_matching("a", &rows), 0);
+        assert_eq!(s.reconcile_initial("a", &[], &rows), 0);
         assert!(s.for_agent("a")[0].failed);
         assert_eq!(s.for_agent("b").len(), 1);
+    }
+
+    #[test]
+    fn reconcile_initial_stale_never_falls_back_on_unmatched_rows() {
+        // Initial-load variant: the full-history batch is mostly old rows, so
+        // leftover rows must not release a still-pending bubble on re-open.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "\u{1F512} masked".into(), true, false);
+        let rows = vec!["old row one".to_string(), "old row two".to_string()];
+        assert_eq!(s.reconcile_initial("a", &[], &rows), 0);
+        assert_eq!(s.for_agent("a").len(), 1);
+    }
+
+    #[test]
+    fn reconcile_fresh_fallback_releases_reframed_delivered_bubble() {
+        // Credential answers: masked client-side, redacted + Q/A-framed
+        // server-side — the row can never text-match the bubble.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "\u{1F512} \u{2022}\u{2022}".into(), true, false);
+        let rows = vec!["Question: token?\n\nAnswer: [credential provided]".to_string()];
+        assert_eq!(s.reconcile_fresh("a", &rows), 1);
+        assert!(s.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn reconcile_fresh_fallback_prefers_delivered_over_queued() {
+        // A queued send's row only lands at its own turn, so a mid-turn
+        // reframed row must take the delivered bubble, not the queued one.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "queued standard".into(), false, true);
+        s.push("a".into(), "Answered 3 questions".into(), true, false);
+        let rows = vec!["Q: a\nA: 1\nQ: b\nA: 2".to_string()];
+        assert_eq!(s.reconcile_fresh("a", &rows), 1);
+        let left = s.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].payload, "queued standard");
+        assert!(left[0].queued, "queued bubble keeps its Sending… state");
+    }
+
+    #[test]
+    fn reconcile_fresh_fallback_takes_queued_bubble_when_no_delivered_left() {
+        // Marker-bearing text is split server-side with markers removed, so a
+        // queued attachment send's row never matches; it must still reconcile.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "see [attachment:1]".into(), false, true);
+        let rows = vec!["see".to_string()];
+        assert_eq!(s.reconcile_fresh("a", &rows), 1);
+        assert!(s.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn reconcile_fresh_exact_match_beats_fallback_preference() {
+        // A row text-matching a queued bubble releases that bubble, not the
+        // older delivered-but-reframed one the fallback would prefer.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "Answered 2 questions".into(), true, false);
+        s.push("a".into(), "hello".into(), false, true);
+        assert_eq!(s.reconcile_fresh("a", &["hello".to_string()]), 1);
+        let left = s.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].payload, "Answered 2 questions");
+    }
+
+    #[test]
+    fn reconcile_fresh_fallback_releases_oldest_delivered_first() {
+        let mut s = PendingSendsState::default();
+        let older = s.push("a".into(), "\u{1F512} first".into(), true, false);
+        let newer = s.push("a".into(), "\u{1F512} second".into(), true, false);
+        assert_eq!(s.reconcile_fresh("a", &["reframed row".to_string()]), 1);
+        let left = s.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, newer, "oldest delivered bubble goes first");
+        assert!(!s.messages.iter().any(|b| b.id == older));
+    }
+
+    #[test]
+    fn reconcile_fresh_fallback_releases_one_bubble_per_leftover_row() {
+        // Two leftover rows must release the two oldest delivered bubbles in
+        // one call, leaving the queued bubble (and nothing more) standing.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "delivered old".into(), true, false);
+        s.push("a".into(), "delivered new".into(), true, false);
+        s.push("a".into(), "queued".into(), false, true);
+        let rows = vec!["reframed one".to_string(), "reframed two".to_string()];
+        assert_eq!(s.reconcile_fresh("a", &rows), 2);
+        let left = s.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].payload, "queued");
+    }
+
+    #[test]
+    fn reconcile_fresh_fallback_crosses_into_queued_pass_for_extra_leftovers() {
+        // More leftovers than delivered bubbles: the delivered pass exhausts,
+        // then the queued pass releases the rest.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "delivered".into(), true, false);
+        s.push("a".into(), "queued".into(), false, true);
+        let rows = vec!["reframed one".to_string(), "reframed two".to_string()];
+        assert_eq!(s.reconcile_fresh("a", &rows), 2);
+        assert!(s.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn reconcile_fresh_fallback_skips_failed_bubbles_and_other_agents() {
+        let mut s = PendingSendsState::default();
+        let failed = s.push("a".into(), "boom".into(), false, false);
+        s.mark_failed(failed);
+        s.push("b".into(), "other".into(), false, false);
+        assert_eq!(s.reconcile_fresh("a", &["unmatched row".to_string()]), 0);
+        assert!(s.for_agent("a")[0].failed, "failed bubble untouched");
+        assert_eq!(s.for_agent("b").len(), 1, "other agent's queue untouched");
+    }
+
+    #[test]
+    fn reconcile_initial_releases_reframed_bubble_from_drained_fresh_row() {
+        // Answer sent with the card closed: on reopen the reframed row arrives
+        // via the SSE drain (fresh) amid old REST rows (stale) — the masked
+        // bubble must still release instead of ghosting until page reload.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "\u{1F512} \u{2022}\u{2022}".into(), true, false);
+        let stale = vec!["old row one".to_string(), "old row two".to_string()];
+        let fresh = vec!["Question: token?\n\nAnswer: [credential provided]".to_string()];
+        assert_eq!(s.reconcile_initial("a", &fresh, &stale), 1);
+        assert!(s.for_agent("a").is_empty());
+    }
+
+    #[test]
+    fn reconcile_initial_stale_leftovers_never_release_a_bubble() {
+        // REST rows are old history; unmatched ones must not clear a
+        // still-queued bubble persisting across a card re-open.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "queued message".into(), false, true);
+        let stale = vec!["old row".to_string()];
+        assert_eq!(s.reconcile_initial("a", &[], &stale), 0);
+        assert_eq!(s.for_agent("a").len(), 1);
+    }
+
+    #[test]
+    fn fresh_row_matching_failed_bubble_does_not_fallback_release_another() {
+        // POST errored client-side but landed server-side: the failed bubble's
+        // row arrives fresh. It must be absorbed (bubble kept, Dismiss-only),
+        // not left over to fallback-release an unrelated live bubble.
+        let mut s = PendingSendsState::default();
+        let failed = s.push("a".into(), "boom".into(), false, false);
+        s.mark_failed(failed);
+        s.push("a".into(), "still queued".into(), false, true);
+        assert_eq!(s.reconcile_fresh("a", &["boom".to_string()]), 0);
+        let left = s.for_agent("a");
+        assert_eq!(left.len(), 2, "failed and queued bubbles both survive");
+        assert!(left.iter().any(|b| b.failed));
+        assert!(left.iter().any(|b| b.queued && !b.failed));
+    }
+
+    #[test]
+    fn exact_match_prefers_delivered_bubble_over_older_queued_duplicate() {
+        // Identical text on an older queued and a newer delivered bubble: a
+        // mid-turn row belongs to the delivered send, so the queued bubble
+        // must keep its Sending… state until its own row lands.
+        let mut s = PendingSendsState::default();
+        let queued = s.push("a".into(), "dup".into(), false, true);
+        s.push("a".into(), "dup".into(), true, false);
+        assert_eq!(s.reconcile_fresh("a", &["dup".to_string()]), 1);
+        let left = s.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, queued);
+        assert!(left[0].queued, "queued bubble keeps Sending…");
+    }
+
+    #[test]
+    fn reconcile_initial_match_consumes_fresh_copy_over_stale_duplicate() {
+        // The echo row text-equals an older stale row: the match must consume
+        // the fresh copy so no leftover fallback-releases the queued bubble.
+        let mut s = PendingSendsState::default();
+        s.push("a".into(), "hi".into(), true, false);
+        s.push("a".into(), "queued message".into(), false, true);
+        let stale = vec!["hi".to_string()];
+        let fresh = vec!["hi".to_string()];
+        assert_eq!(s.reconcile_initial("a", &fresh, &stale), 1);
+        let left = s.for_agent("a");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].payload, "queued message");
     }
 }

@@ -10,6 +10,8 @@ pub const HISTORY_BUFFER_LOW: usize = 100;
 pub const INBOX_BUFFER_HIGH: usize = 200;
 /// Inbox buffer low watermark: drain down to this many.
 pub const INBOX_BUFFER_LOW: usize = 100;
+/// Cap on preserved-evidence user rows per agent (see `lost_fresh`).
+const LOST_FRESH_CAP: usize = 100;
 
 /// Per-agent SSE history buffer; partitioned so a chatty agent can't evict
 /// another's queued entries. `invalidations` counts structural rewrites
@@ -18,17 +20,44 @@ pub const INBOX_BUFFER_LOW: usize = 100;
 pub struct HistoryStreamState {
     pub buffers: HashMap<String, Vec<HistoryEntry>>,
     pub invalidations: HashMap<String, u64>,
+    /// User rows evicted or invalidated before any drain: kept as reconcile
+    /// evidence (never re-merged) so their pending bubbles can still release.
+    pub lost_fresh: HashMap<String, Vec<HistoryEntry>>,
 }
 
 impl HistoryStreamState {
     /// Push an entry into the target agent's bucket, applying the per-agent cap.
     pub fn push(&mut self, agent_id: String, entry: HistoryEntry) {
-        let bucket = self.buffers.entry(agent_id).or_default();
+        let bucket = self.buffers.entry(agent_id.clone()).or_default();
         bucket.push(entry);
         if bucket.len() > HISTORY_BUFFER_HIGH {
             let excess = bucket.len() - HISTORY_BUFFER_LOW;
+            let evicted: Vec<HistoryEntry> = bucket.drain(..excess).collect();
+            self.preserve_lost_fresh(agent_id, evicted);
+        }
+    }
+
+    fn preserve_lost_fresh(&mut self, agent_id: String, dropped: Vec<HistoryEntry>) {
+        let mut user_rows = dropped;
+        user_rows.retain(|e| e.from.as_deref().is_some_and(|f| f.starts_with("user")));
+        if user_rows.is_empty() {
+            return;
+        }
+        let bucket = self.lost_fresh.entry(agent_id).or_default();
+        bucket.extend(user_rows);
+        if bucket.len() > LOST_FRESH_CAP {
+            let excess = bucket.len() - LOST_FRESH_CAP;
             bucket.drain(..excess);
         }
+    }
+
+    /// Drain preserved user rows whose buffer copy died undrained (eviction or
+    /// invalidation). Reconcile-only evidence — never merge into the view.
+    pub fn take_lost_fresh(&mut self, agent_id: &str) -> Vec<HistoryEntry> {
+        self.lost_fresh
+            .get_mut(agent_id)
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Remove and return all queued entries for an agent (empty Vec if none).
@@ -46,8 +75,12 @@ impl HistoryStreamState {
 
     /// Marks an agent's cached history stale: clears queued SSE entries (would
     /// be pre-rewrite garbage) and bumps the counter so HistoryView refetches.
+    /// Cleared user rows survive as `lost_fresh` — the sends they finalize
+    /// still happened, so their bubbles must still reconcile on reopen.
     pub fn invalidate(&mut self, agent_id: &str) {
-        self.buffers.remove(agent_id);
+        if let Some(dropped) = self.buffers.remove(agent_id) {
+            self.preserve_lost_fresh(agent_id.to_string(), dropped);
+        }
         let counter = self.invalidations.entry(agent_id.to_string()).or_insert(0);
         *counter += 1;
     }
@@ -162,6 +195,65 @@ impl InboxStreamState {
     pub fn invalidate_agent(&mut self, agent_id: &str) {
         let n = self.invalidations.entry(agent_id.to_string()).or_insert(0);
         *n += 1;
+    }
+}
+
+#[cfg(test)]
+mod lost_fresh_tests {
+    use super::{HistoryStreamState, HISTORY_BUFFER_HIGH, LOST_FRESH_CAP};
+    use crate::models::HistoryEntry;
+
+    fn row(from: &str, content: &str, seq: i64) -> HistoryEntry {
+        HistoryEntry {
+            role: "user".to_string(),
+            content: serde_json::Value::String(content.to_string()),
+            created_at: 100.0,
+            seq: Some(seq),
+            from: Some(from.to_string()),
+        }
+    }
+
+    #[test]
+    fn eviction_preserves_user_rows_as_lost_fresh() {
+        // Card closed long enough for the cap to evict a user row: its
+        // reconcile evidence must survive or its bubble ghosts forever.
+        let mut s = HistoryStreamState::default();
+        s.push("a".into(), row("user:u1:Alice", "answer", 0));
+        for i in 1..=(HISTORY_BUFFER_HIGH as i64) {
+            s.push("a".into(), row("self", "agent chatter", i));
+        }
+        let lost = s.take_lost_fresh("a");
+        assert_eq!(lost.len(), 1, "only the evicted user row is preserved");
+        assert_eq!(lost[0].from.as_deref(), Some("user:u1:Alice"));
+        assert!(s.take_lost_fresh("a").is_empty(), "take drains");
+        assert!(s.has_pending("a"), "surviving buffer rows untouched");
+    }
+
+    #[test]
+    fn invalidate_preserves_user_rows_as_lost_fresh() {
+        let mut s = HistoryStreamState::default();
+        s.push("a".into(), row("user:u1:Alice", "answer", 1));
+        s.push("a".into(), row("self", "reply", 2));
+        s.invalidate("a");
+        assert!(s.take("a").is_empty(), "buffer cleared by invalidation");
+        let lost = s.take_lost_fresh("a");
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].from.as_deref(), Some("user:u1:Alice"));
+    }
+
+    #[test]
+    fn lost_fresh_is_capped_dropping_oldest() {
+        let mut s = HistoryStreamState::default();
+        for i in 0..=(HISTORY_BUFFER_HIGH as i64) {
+            s.push("a".into(), row("user:u1:Alice", &format!("m{i}"), i));
+        }
+        let lost = s.take_lost_fresh("a");
+        assert_eq!(lost.len(), LOST_FRESH_CAP);
+        assert_eq!(
+            lost[0].content,
+            serde_json::Value::String("m1".into()),
+            "oldest evidence row dropped once over the cap"
+        );
     }
 }
 
