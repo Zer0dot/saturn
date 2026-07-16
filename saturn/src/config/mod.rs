@@ -17,8 +17,8 @@ pub use auth::{
     resolve_dispatch_provider, resolve_required_byok_provider,
 };
 pub use model_context::{
-    effective_context_config, ModelContextOverride, ModelContextOverrides, MIN_CONTEXT_TOKENS,
-    RETAIN_PERCENT_RANGE,
+    discovered_threshold, effective_context_config, ModelContextOverride, ModelContextOverrides,
+    MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
 };
 pub use models::{
     build_models_overrides, model_supports_thinking_disable, overlay_custom_models,
@@ -87,6 +87,9 @@ pub struct Config {
     /// Procedural skills config: storage, metadata caps, file types, skill-scout.
     #[serde(default)]
     pub skills: SkillsConfig,
+    /// Provider model-discovery endpoints (Anthropic Models API).
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
 }
 
 impl Config {

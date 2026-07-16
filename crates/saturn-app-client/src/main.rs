@@ -527,6 +527,7 @@ fn App() -> Element {
                     let mut st = model_context.write();
                     st.overrides = resp.overrides;
                     st.global = resp.global;
+                    st.discovered = resp.discovered;
                     st.loaded = true;
                 }
                 Err(e) => {

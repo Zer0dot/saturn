@@ -426,6 +426,31 @@ One env var the watcher's `poll_command` will see, sourced from the `credentials
 
 **Reference, not snapshot**: rotation in the source MCP propagates; deletion of the source MCP causes the next poll to error cleanly with the named env var so the agent can fix the reference.
 
+## ModelEntry
+
+One element of the `models` array returned by `GET /models` (full endpoint semantics in [http.md](http.md#model-discovery)).
+
+```json
+{
+  "id": "string",
+  "genai_name": "string",
+  "provider": "string",
+  "label": "string",
+  "group": "string",
+  "source": "builtin | discovered | custom",
+  "tier_hint": "string | null",
+  "recommended": "bool",
+  "is_alias": "bool",
+  "dispatchable": "bool",
+  "max_input_tokens": "u64 | absent",
+  "max_output_tokens": "u64 | absent"
+}
+```
+
+- `id`: what agent/tier/context-override endpoints accept as a model value.
+- `source`: `builtin` (compile-time registry), `discovered` (Anthropic Models API discovery), or `custom` (DB-registered custom-provider model).
+- `max_input_tokens` / `max_output_tokens`: context metadata from Anthropic discovery; **absent** (not `null`) when unknown. Older Saturn versions omit these fields entirely — clients must serde-default them.
+
 ## GithubConnectionStatus
 
 The response shape of `GET /auth/github/status`.

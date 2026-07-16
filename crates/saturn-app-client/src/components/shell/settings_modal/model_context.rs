@@ -288,8 +288,15 @@ async fn save_loop(model: String, has_override: bool, sig: SaveSignals) {
         let max_s = max_input.read().clone();
         let threshold_s = threshold_input.read().clone();
         let retain_s = retain_input.read().clone();
-        let global_max = model_context.read().global.max_tokens;
-        match parse_override_inputs(&max_s, &threshold_s, &retain_s, global_max) {
+        // Blank-max fallback mirrors dispatch: discovered window, else global.
+        let fallback_max = {
+            let st = model_context.read();
+            st.discovered
+                .get(&model)
+                .map(|d| d.max_tokens)
+                .unwrap_or(st.global.max_tokens)
+        };
+        match parse_override_inputs(&max_s, &threshold_s, &retain_s, fallback_max) {
             Ok(ovr) => {
                 let all_unset = ovr.max_tokens.is_none()
                     && ovr.compact_threshold.is_none()
@@ -376,6 +383,7 @@ async fn finish_write(
                 if let Ok(mut st) = model_context.try_write() {
                     st.overrides = fresh.overrides;
                     st.global = fresh.global;
+                    st.discovered = fresh.discovered;
                     st.loaded = true;
                     if st.pending > 0 {
                         st.pending -= 1;

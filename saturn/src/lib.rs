@@ -13,6 +13,7 @@ pub mod github_app;
 pub mod interrupt;
 pub mod lifecycle;
 pub mod mcp;
+pub mod model_discovery;
 pub mod provider_keys;
 pub mod scheduler;
 pub mod skills;

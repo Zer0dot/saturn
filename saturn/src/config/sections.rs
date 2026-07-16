@@ -667,6 +667,27 @@ pub struct ContextConfig {
     pub compact_tail_tokens: usize,
 }
 
+/// Provider model-discovery endpoints; overridable so tests (and air-gapped
+/// deployments) can point at a local server.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DiscoveryConfig {
+    /// Anthropic Models API endpoint, paginated via `after_id`/`has_more`.
+    #[serde(default = "default_anthropic_models_url")]
+    pub anthropic_models_url: String,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            anthropic_models_url: default_anthropic_models_url(),
+        }
+    }
+}
+
+fn default_anthropic_models_url() -> String {
+    "https://api.anthropic.com/v1/models".into()
+}
+
 fn default_db_path() -> String {
     "data/saturn.db".into()
 }

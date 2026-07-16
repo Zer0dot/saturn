@@ -7,6 +7,7 @@ mod genai_error_catch;
 mod history_seq_emit;
 mod mcp_supervisor;
 mod model_context_settings;
+mod model_discovery;
 mod per_agent_model;
 mod system_prompt_notice;
 mod tier_heal;

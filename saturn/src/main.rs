@@ -260,10 +260,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("Invalid model configuration: {msg}").into());
     }
 
+    // BYOK provider keys: decrypt every system-scoped row into an in-memory
+    // Arc<RwLock> (genai resolver reads it per dispatch, provider-keys API
+    // writes it). MUST land before `build_client` — its closure captures the Arc.
+    let provider_keys = saturn::db::get_system_provider_keys(&pool, &credential_key).await?;
+    let provider_keys = std::sync::Arc::new(std::sync::RwLock::new(provider_keys));
+
+    let (events_tx, _) = broadcast::channel::<SystemEvent>(4096);
+
+    // Discovered Anthropic models from `settings`; loaded before tiers so a
+    // tier pinned to a discovered id still validates. Arc<RwLock> — a
+    // background refresh (spawned when an Anthropic key exists) swaps it live.
+    let discovered_models = saturn::model_discovery::init_discovered_models(
+        &pool,
+        &config.discovery.anthropic_models_url,
+        &provider_keys,
+        &events_tx,
+    )
+    .await?;
+
     // Tier-model overrides from `settings` (falls back per-key to
     // saturn.toml `[tiers]` / compile defaults). Arc<RwLock> so settings-API
     // mutations are visible to the dispatcher on the very next turn.
-    let initial_tiers = saturn::db::get_tier_settings(&pool, &config).await?;
+    let initial_tiers = {
+        let discovered = discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        saturn::db::get_tier_settings(&pool, &config, &discovered).await?
+    };
     tracing::info!(
         "Tiers: cheap={} (={}), normal={} (={}), powerful={} (={}), default={} (={})",
         initial_tiers.cheap_alias,
@@ -277,8 +302,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let default_model_for_cli = initial_tiers.default_model.clone();
     let resolved_tiers = std::sync::Arc::new(std::sync::RwLock::new(initial_tiers));
-
-    let (events_tx, _) = broadcast::channel::<SystemEvent>(4096);
 
     // CLI arg spawns a fresh agent and sends the message; else server-only mode.
     if let Some(message) = init_message {
@@ -396,12 +419,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // BYOK provider keys: decrypt every system-scoped row into an in-memory
-    // Arc<RwLock> (genai resolver reads it per dispatch, provider-keys API
-    // writes it). MUST land before `build_client` — its closure captures the Arc.
-    let provider_keys = saturn::db::get_system_provider_keys(&pool, &credential_key).await?;
-    let provider_keys = std::sync::Arc::new(std::sync::RwLock::new(provider_keys));
-
     // Merged-models overrides map, shared (same alias routing) by the genai
     // resolver and pre-LLM gate — else the gate could false-halt a built-in
     // alias like `kimi`. Arc<RwLock>: custom-provider CRUD rewrites it live.
@@ -504,6 +521,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         provider_keys: provider_keys.clone(),
         models_overrides: models_overrides.clone(),
         model_context: model_context.clone(),
+        discovered_models: discovered_models.clone(),
     };
     tokio::spawn(async move {
         run_dispatcher(dispatcher_deps).await;
@@ -525,6 +543,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         models_overrides,
         model_context,
         model_context_write: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        discovered_models,
     };
     // Keys/models may have shifted while down — re-point any tier stuck on a
     // model that can no longer dispatch before serving.

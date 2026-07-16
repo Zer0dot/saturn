@@ -63,7 +63,7 @@ pub(super) async fn create_agent_handler(
     // `model` is a tier alias, `adapter::model`, or `[models.*]` alias —
     // stored verbatim, resolved at turn time so config edits apply retroactively.
     if let Some(m) = body.model.as_deref() {
-        if !state.config.is_valid_model_value(m) {
+        if !state.is_valid_model_value(m) {
             return unknown_model_error(m);
         }
     }
@@ -156,7 +156,7 @@ pub(super) async fn update_agent_handler(
 
     // Reject model typos synchronously, not as an errored next dispatch.
     if let Some(m) = body.model.as_deref() {
-        if !state.config.is_valid_model_value(m) {
+        if !state.is_valid_model_value(m) {
             return unknown_model_error(m);
         }
     }

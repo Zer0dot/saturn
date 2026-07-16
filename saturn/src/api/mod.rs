@@ -80,6 +80,24 @@ pub struct AppState {
     /// Serializes the read-modify-write of the single overrides blob so
     /// concurrent POST/DELETE writes can't drop each other's entries.
     pub model_context_write: Arc<tokio::sync::Mutex<()>>,
+    /// Anthropic Models API discovery results; refreshed on startup and on
+    /// anthropic key set, read by `GET /models` + context-config resolution.
+    pub discovered_models: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
+}
+
+impl AppState {
+    /// Registry validation (`Config::is_valid_model_value`) extended with
+    /// runtime-discovered Anthropic ids, so new releases dispatch without a rebuild.
+    pub fn is_valid_model_value(&self, value: &str) -> bool {
+        if self.config.is_valid_model_value(value) {
+            return true;
+        }
+        let guard = self
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::model_discovery::find_discovered(&guard, value).is_some()
+    }
 }
 
 /// `axum_extra`'s `SignedCookieJar` extractor reads its `Key` from state via `FromRef`.

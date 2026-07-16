@@ -33,6 +33,14 @@ impl Default for GlobalContextConfig {
     }
 }
 
+/// Per-model defaults seeded from provider discovery — what the server
+/// applies when the model has no override; shown as placeholders.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DiscoveredContextDefaults {
+    pub max_tokens: u64,
+    pub compact_threshold: u64,
+}
+
 /// Wire shape of `GET /settings/model-context`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ModelContextResponse {
@@ -40,6 +48,9 @@ pub struct ModelContextResponse {
     pub overrides: HashMap<String, ModelContextOverride>,
     #[serde(default)]
     pub global: GlobalContextConfig,
+    /// Absent on older Saturn — degrades to global placeholders.
+    #[serde(default)]
+    pub discovered: HashMap<String, DiscoveredContextDefaults>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -47,9 +58,57 @@ pub struct ModelContextState {
     /// Keyed by resolved genai model string (the canonical override key).
     pub overrides: HashMap<String, ModelContextOverride>,
     pub global: GlobalContextConfig,
+    /// Discovery-seeded per-model defaults, keyed like `overrides`.
+    pub discovered: HashMap<String, DiscoveredContextDefaults>,
     pub loaded: bool,
     /// In-flight POST/DELETE counter; the SSE refetch skips while non-zero.
     pub pending: u32,
+}
+
+/// Effective blank-field defaults for one model's editor row. The max
+/// placeholder is the blank-max default (discovered window, else global); the
+/// threshold placeholder mirrors the server — seeded/clamped to 80% of the
+/// *effective* max with the server's `MIN_CONTEXT_TOKENS` clamp floor, so a
+/// saved max override keeps it accurate. The tail is not discovery-seeded and
+/// always stays global.
+pub fn placeholder_defaults_for(
+    global: &GlobalContextConfig,
+    discovered: Option<&DiscoveredContextDefaults>,
+    override_max: Option<u64>,
+) -> GlobalContextConfig {
+    let blank_max = discovered
+        .map(|d| d.max_tokens)
+        .unwrap_or(global.max_tokens);
+    let effective_max = override_max.unwrap_or(blank_max);
+    let mut compact_threshold = match discovered {
+        Some(_) => (effective_max as u128 * 4 / 5) as u64,
+        None => global.compact_threshold,
+    };
+    if compact_threshold >= effective_max {
+        compact_threshold = ((effective_max as u128 * 4 / 5) as u64)
+            .max(MIN_CONTEXT_TOKENS.min(effective_max.saturating_sub(1)));
+    }
+    GlobalContextConfig {
+        max_tokens: blank_max,
+        compact_threshold,
+        compact_tail_tokens: global.compact_tail_tokens,
+    }
+}
+
+/// Apply a refetched `GET /settings/model-context` payload; skipped while a
+/// local POST/DELETE is in flight (its own refetch supersedes this one).
+pub fn apply_model_context_refetch(
+    st: &mut ModelContextState,
+    fresh: ModelContextResponse,
+) -> bool {
+    if st.pending > 0 {
+        return false;
+    }
+    st.overrides = fresh.overrides;
+    st.global = fresh.global;
+    st.discovered = fresh.discovered;
+    st.loaded = true;
+    true
 }
 
 /// One settings row: a concrete dispatchable model plus the floating
@@ -122,7 +181,7 @@ pub fn parse_override_inputs(
     max_tokens: &str,
     compact_threshold: &str,
     retain_percent: &str,
-    global_max: u64,
+    fallback_max: u64,
 ) -> Result<ModelContextOverride, String> {
     let max_tokens = parse_field(max_tokens, "Context limit")?;
     let compact_threshold = parse_field(compact_threshold, "Compact threshold")?;
@@ -141,9 +200,10 @@ pub fn parse_override_inputs(
         None => None,
     };
     // Mirrors the server: POST replaces the whole override, so a
-    // threshold-only value resolves against the global max.
+    // threshold-only value pairs with the caller's fallback max (the model's
+    // discovered window, else the global default).
     if let Some(t) = compact_threshold {
-        let effective_max = max_tokens.unwrap_or(global_max);
+        let effective_max = max_tokens.unwrap_or(fallback_max);
         if t >= effective_max {
             return Err("Compact threshold must be below the context limit".into());
         }
@@ -281,16 +341,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_override_inputs_threshold_only_checks_global_max() {
-        // Threshold-only replaces the override, so it pairs with the global
-        // max; an explicit max in the same save wins over the global.
+    fn parse_override_inputs_threshold_only_checks_fallback_max() {
+        // Threshold-only replaces the override, so it pairs with the caller's
+        // fallback max (discovered window, else global); an explicit max in
+        // the same save wins over the fallback.
         assert!(parse_override_inputs("", "250000", "", 200_000).is_err());
         assert!(parse_override_inputs("", "150000", "", 200_000).is_ok());
         assert!(parse_override_inputs("300000", "250000", "", 200_000).is_ok());
+        // Discovered window as fallback admits thresholds past the global.
+        assert!(parse_override_inputs("", "250000", "", 400_000).is_ok());
     }
 
     #[test]
     fn deserializes_model_context_response() {
+        // No `discovered` key (older Saturn) — must default to empty.
         let json = r#"{
             "overrides": { "claude-sonnet-4-6": { "max_tokens": 300000, "retain_percent": 20 } },
             "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 }
@@ -301,5 +365,91 @@ mod tests {
         assert_eq!(ovr.compact_threshold, None);
         assert_eq!(ovr.retain_percent, Some(20));
         assert_eq!(resp.global.compact_tail_tokens, 30_000);
+        assert!(resp.discovered.is_empty());
+    }
+
+    #[test]
+    fn deserializes_discovered_defaults() {
+        let json = r#"{
+            "overrides": {},
+            "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 },
+            "discovered": { "claude-nova-1": { "max_tokens": 500000, "compact_threshold": 400000 } }
+        }"#;
+        let resp: ModelContextResponse = serde_json::from_str(json).unwrap();
+        let d = &resp.discovered["claude-nova-1"];
+        assert_eq!(d.max_tokens, 500_000);
+        assert_eq!(d.compact_threshold, 400_000);
+    }
+
+    #[test]
+    fn placeholder_defaults_prefer_discovered_and_keep_global_tail() {
+        let global = GlobalContextConfig::default();
+        let d = DiscoveredContextDefaults {
+            max_tokens: 500_000,
+            compact_threshold: 400_000,
+        };
+        let seeded = placeholder_defaults_for(&global, Some(&d), None);
+        assert_eq!(seeded.max_tokens, 500_000);
+        assert_eq!(seeded.compact_threshold, 400_000);
+        assert_eq!(seeded.compact_tail_tokens, global.compact_tail_tokens);
+        // No discovered entry falls back to the global placeholders wholesale.
+        assert_eq!(placeholder_defaults_for(&global, None, None), global);
+    }
+
+    #[test]
+    fn placeholder_threshold_tracks_saved_max_override() {
+        let global = GlobalContextConfig::default();
+        let d = DiscoveredContextDefaults {
+            max_tokens: 500_000,
+            compact_threshold: 400_000,
+        };
+        // Server seeds the threshold off the *effective* max (the override).
+        let seeded = placeholder_defaults_for(&global, Some(&d), Some(300_000));
+        assert_eq!(seeded.max_tokens, 500_000, "blank-max default unchanged");
+        assert_eq!(seeded.compact_threshold, 240_000);
+
+        // No discovery: an override max below the global threshold clamps the
+        // effective threshold to 80% of it, matching the server.
+        let seeded = placeholder_defaults_for(&global, None, Some(128_000));
+        assert_eq!(seeded.compact_threshold, 102_400);
+    }
+
+    #[test]
+    fn placeholder_clamp_floors_at_min_context_tokens() {
+        // Mirrors the server clamp floor: 80% of a tiny effective max is
+        // raised to MIN_CONTEXT_TOKENS (capped just below the max).
+        let global = GlobalContextConfig::default();
+        let seeded = placeholder_defaults_for(&global, None, Some(1000));
+        assert_eq!(seeded.compact_threshold, 999);
+        let seeded = placeholder_defaults_for(&global, None, Some(1200));
+        assert_eq!(seeded.compact_threshold, 1000);
+    }
+
+    #[test]
+    fn refetch_applies_only_when_no_local_write_pending() {
+        let fresh = ModelContextResponse {
+            overrides: HashMap::new(),
+            global: GlobalContextConfig::default(),
+            discovered: HashMap::from([(
+                "claude-nova-1".to_string(),
+                DiscoveredContextDefaults {
+                    max_tokens: 500_000,
+                    compact_threshold: 400_000,
+                },
+            )]),
+        };
+
+        let mut st = ModelContextState {
+            pending: 1,
+            ..Default::default()
+        };
+        assert!(!apply_model_context_refetch(&mut st, fresh.clone()));
+        assert!(st.discovered.is_empty());
+        assert!(!st.loaded);
+
+        st.pending = 0;
+        assert!(apply_model_context_refetch(&mut st, fresh));
+        assert_eq!(st.discovered["claude-nova-1"].max_tokens, 500_000);
+        assert!(st.loaded);
     }
 }

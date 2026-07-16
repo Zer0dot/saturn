@@ -37,23 +37,41 @@ impl ModelContextOverride {
 /// Resolved genai model string → override; whole map lives under one settings key.
 pub type ModelContextOverrides = HashMap<String, ModelContextOverride>;
 
-/// Per-field overlay of an override onto the global config. Enforces the
-/// `compact_threshold < max_tokens` invariant by clamping the effective
-/// threshold to 80% of the effective max when the mix contradicts it.
+/// Default compact threshold seeded from a discovered context window: 80%
+/// of the effective max. Shared with the settings API's placeholder payload.
+pub fn discovered_threshold(max_tokens: usize) -> usize {
+    // u128 math: max may be operator-overridden near usize::MAX.
+    (max_tokens as u128 * 4 / 5) as usize
+}
+
+/// Per-field overlay onto the global config: user override > discovered
+/// provider metadata > global. Enforces the `compact_threshold < max_tokens`
+/// invariant by clamping the effective threshold to 80% of the effective max
+/// when the mix contradicts it.
 pub fn effective_context_config(
     global: &ContextConfig,
     ovr: Option<&ModelContextOverride>,
+    discovered_max: Option<usize>,
 ) -> ContextConfig {
-    let Some(ovr) = ovr else {
+    if ovr.is_none() && discovered_max.is_none() {
         return global.clone();
-    };
-    let max_tokens = ovr.max_tokens.unwrap_or(global.max_tokens);
-    let mut compact_threshold = ovr.compact_threshold.unwrap_or(global.compact_threshold);
+    }
+    let empty = ModelContextOverride::default();
+    let ovr = ovr.unwrap_or(&empty);
+    let max_tokens = ovr
+        .max_tokens
+        .or(discovered_max)
+        .unwrap_or(global.max_tokens);
+    let mut compact_threshold = ovr
+        .compact_threshold
+        // Discovered metadata seeds the threshold off the *effective* max, so
+        // an overridden max keeps the 80% headroom rather than the global value.
+        .or_else(|| discovered_max.map(|_| discovered_threshold(max_tokens)))
+        .unwrap_or(global.compact_threshold);
     if compact_threshold >= max_tokens {
-        // u128 math: values are operator-controlled and may sit near usize::MAX.
         // Floor the clamp at MIN_CONTEXT_TOKENS (staying below max) so a small
         // max can't push the effective threshold into per-turn compaction.
-        compact_threshold = ((max_tokens as u128 * 4 / 5) as usize)
+        compact_threshold = discovered_threshold(max_tokens)
             .max(MIN_CONTEXT_TOKENS.min(max_tokens.saturating_sub(1)));
     }
     // u128 math: threshold is operator-controlled and may sit near usize::MAX.
@@ -86,7 +104,55 @@ mod tests {
 
     #[test]
     fn no_override_returns_global_unchanged() {
-        assert_eq!(effective_context_config(&global(), None), global());
+        assert_eq!(effective_context_config(&global(), None, None), global());
+    }
+
+    #[test]
+    fn discovered_max_seeds_window_and_80_percent_threshold() {
+        let eff = effective_context_config(&global(), None, Some(1_000_000));
+        assert_eq!(eff.max_tokens, 1_000_000);
+        assert_eq!(eff.compact_threshold, 800_000);
+        assert_eq!(eff.compact_tail_tokens, 30_000);
+    }
+
+    #[test]
+    fn override_beats_discovered_beats_global_per_field() {
+        // max: override wins over discovered; threshold: no override, so the
+        // discovered seed (80% of the *effective* max) beats the global value.
+        let ovr = ModelContextOverride {
+            max_tokens: Some(500_000),
+            ..Default::default()
+        };
+        let eff = effective_context_config(&global(), Some(&ovr), Some(1_000_000));
+        assert_eq!(eff.max_tokens, 500_000);
+        assert_eq!(eff.compact_threshold, 400_000);
+
+        // threshold override wins over the discovered seed.
+        let ovr = ModelContextOverride {
+            compact_threshold: Some(120_000),
+            ..Default::default()
+        };
+        let eff = effective_context_config(&global(), Some(&ovr), Some(1_000_000));
+        assert_eq!(eff.max_tokens, 1_000_000);
+        assert_eq!(eff.compact_threshold, 120_000);
+    }
+
+    #[test]
+    fn discovered_seed_keeps_retain_percent_and_global_tail_rules() {
+        // retain_percent applies to the discovered-seeded threshold.
+        let ovr = ModelContextOverride {
+            retain_percent: Some(10),
+            ..Default::default()
+        };
+        let eff = effective_context_config(&global(), Some(&ovr), Some(400_000));
+        assert_eq!(eff.compact_threshold, 320_000);
+        assert_eq!(eff.compact_tail_tokens, 32_000);
+
+        // Global absolute tail still clamps under a small discovered window.
+        let eff = effective_context_config(&global(), None, Some(32_000));
+        assert_eq!(eff.compact_threshold, 25_600);
+        assert_eq!(eff.compact_tail_tokens, 25_600 * 9 / 10);
+        assert!(eff.compact_tail_tokens < eff.compact_threshold);
     }
 
     #[test]
@@ -95,7 +161,7 @@ mod tests {
             max_tokens: Some(1_000_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 1_000_000);
         assert_eq!(eff.compact_threshold, 160_000);
         assert_eq!(eff.compact_tail_tokens, 30_000);
@@ -104,7 +170,7 @@ mod tests {
             compact_threshold: Some(100_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 200_000);
         assert_eq!(eff.compact_threshold, 100_000);
         assert_eq!(eff.compact_tail_tokens, 30_000);
@@ -117,7 +183,7 @@ mod tests {
             retain_percent: Some(20),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.compact_tail_tokens, 20_000);
     }
 
@@ -130,7 +196,7 @@ mod tests {
             retain_percent: Some(10),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 128_000);
         assert_eq!(eff.compact_threshold, 102_400);
         assert_eq!(eff.compact_tail_tokens, 10_240);
@@ -142,7 +208,7 @@ mod tests {
             max_tokens: Some(128_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, 102_400);
         assert!(eff.compact_threshold < eff.max_tokens);
     }
@@ -155,7 +221,7 @@ mod tests {
             max_tokens: Some(32_000),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, 25_600);
         assert_eq!(eff.compact_tail_tokens, 25_600 * 9 / 10);
         assert!(eff.compact_tail_tokens < eff.compact_threshold);
@@ -170,7 +236,7 @@ mod tests {
             max_tokens: Some(MIN_CONTEXT_TOKENS),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, MIN_CONTEXT_TOKENS - 1);
         assert!(eff.compact_threshold < eff.max_tokens);
         assert!(eff.compact_tail_tokens < eff.compact_threshold);
@@ -185,7 +251,7 @@ mod tests {
             compact_threshold: Some(usize::MAX),
             ..Default::default()
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.compact_threshold, (usize::MAX as u128 * 4 / 5) as usize);
         assert!(eff.compact_threshold < eff.max_tokens);
     }
@@ -197,7 +263,7 @@ mod tests {
             compact_threshold: Some(usize::MAX - 1),
             retain_percent: Some(90),
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(
             eff.compact_tail_tokens,
             ((usize::MAX - 1) as u128 * 90 / 100) as usize
@@ -212,7 +278,7 @@ mod tests {
             compact_threshold: Some(800_000),
             retain_percent: Some(25),
         };
-        let eff = effective_context_config(&global(), Some(&ovr));
+        let eff = effective_context_config(&global(), Some(&ovr), None);
         assert_eq!(eff.max_tokens, 1_000_000);
         assert_eq!(eff.compact_threshold, 800_000);
         assert_eq!(eff.compact_tail_tokens, 200_000);

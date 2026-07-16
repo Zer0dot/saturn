@@ -43,13 +43,19 @@ pub fn resolve_agent_model(stored: Option<&str>, config: &Config, tier_default: 
 }
 
 /// Effective per-turn context config: the agent's *resolved* model looked up
-/// in the per-model overrides, per-field fallback to the global `[context]`.
+/// in the per-model overrides and discovered provider metadata, per-field
+/// precedence override > discovered > global `[context]`.
 pub fn resolve_agent_context_config(
     resolved_model: &str,
     overrides: &crate::config::ModelContextOverrides,
+    discovered: &crate::model_discovery::DiscoveredModels,
     global: &crate::config::ContextConfig,
 ) -> crate::config::ContextConfig {
-    crate::config::effective_context_config(global, overrides.get(resolved_model))
+    // Dated-snapshot fallback: live ids may date-suffix the resolved name.
+    let discovered_max =
+        crate::model_discovery::find_discovered_for_model(discovered, resolved_model)
+            .and_then(|m| m.max_input_tokens);
+    crate::config::effective_context_config(global, overrides.get(resolved_model), discovered_max)
 }
 
 /// Per-agent reasoning-effort override wins (incl. explicit `"off"`);
@@ -137,6 +143,8 @@ pub struct DispatcherDeps {
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
     /// Per-model context overrides; settings writes propagate live, read per dispatch.
     pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
+    /// Discovered Anthropic models; refreshes propagate live, read per dispatch.
+    pub discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
 }
 
 /// Dispatch slots this tick. Parked sync-`use_skill` callers are excluded
@@ -161,6 +169,7 @@ struct TurnDeps {
     provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
     models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
     model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
+    discovered_models: Arc<std::sync::RwLock<crate::model_discovery::DiscoveredModels>>,
     scout_tracker: crate::skills::scout::ScoutTracker,
     skills_prompt_cache: crate::skills::prompt_cache::SkillsPromptCache,
     sync_parked: crate::skills::sync_wait::SyncParked,
@@ -195,7 +204,11 @@ fn build_turn_context(
             .model_context
             .read()
             .expect("model_context RwLock poisoned");
-        resolve_agent_context_config(&agent_model, &overrides, &turn.config.context)
+        let discovered = turn
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        resolve_agent_context_config(&agent_model, &overrides, &discovered, &turn.config.context)
     };
     ExecutorContext {
         pool: turn.pool.clone(),
@@ -248,6 +261,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         provider_keys,
         models_overrides,
         model_context,
+        discovered_models,
     } = deps;
     // Skill-scout fire tracker — process-lifetime, in-memory (resets on restart).
     let scout_tracker = crate::skills::scout::new_tracker();
@@ -272,6 +286,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         provider_keys: provider_keys.clone(),
         models_overrides: models_overrides.clone(),
         model_context: model_context.clone(),
+        discovered_models: discovered_models.clone(),
         scout_tracker: scout_tracker.clone(),
         skills_prompt_cache: skills_prompt_cache.clone(),
         sync_parked: sync_parked.clone(),
@@ -777,6 +792,7 @@ mod tests {
             provider_keys,
             models_overrides,
             model_context,
+            discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
             scout_tracker: crate::skills::scout::new_tracker(),
             skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
             sync_parked: crate::skills::sync_wait::new_parked(),
@@ -805,7 +821,7 @@ mod tests {
         .expect("create agent");
 
         let config = Arc::new(Config::default());
-        let tiers = crate::db::get_tier_settings(&pool, &config)
+        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new())
             .await
             .expect("tiers");
         let model_context = Arc::new(std::sync::RwLock::new(
@@ -853,7 +869,7 @@ mod tests {
         );
 
         let agent_model = resolve_agent_model(Some("kimi"), &cfg, "default-fallback");
-        let eff = resolve_agent_context_config(&agent_model, &overrides, &cfg.context);
+        let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
         assert_eq!(eff.max_tokens, 131_072);
         assert_eq!(eff.compact_threshold, 100_000);
         assert_eq!(eff.compact_tail_tokens, 20_000);
@@ -864,8 +880,27 @@ mod tests {
         let cfg = Config::default();
         let overrides = crate::config::ModelContextOverrides::new();
         let agent_model = resolve_agent_model(Some("opus"), &cfg, "default-fallback");
-        let eff = resolve_agent_context_config(&agent_model, &overrides, &cfg.context);
+        let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
         assert_eq!(eff, cfg.context);
+    }
+
+    #[test]
+    fn alias_agent_gets_discovered_context_seed_for_concrete_model() {
+        // Aliases resolve before context resolution, so an agent on `opus`
+        // picks up metadata discovered under the concrete id it points at.
+        let cfg = Config::default();
+        let overrides = crate::config::ModelContextOverrides::new();
+        let discovered = vec![crate::model_discovery::DiscoveredModel {
+            id: cfg.resolve_model("opus"),
+            display_name: "Claude Opus".to_string(),
+            max_input_tokens: Some(500_000),
+            max_output_tokens: Some(64_000),
+        }];
+        let agent_model = resolve_agent_model(Some("opus"), &cfg, "default-fallback");
+        let eff = resolve_agent_context_config(&agent_model, &overrides, &discovered, &cfg.context);
+        assert_eq!(eff.max_tokens, 500_000);
+        assert_eq!(eff.compact_threshold, 400_000);
+        assert_eq!(eff.compact_tail_tokens, cfg.context.compact_tail_tokens);
     }
 
     #[test]

@@ -8,9 +8,10 @@ use crate::helpers::format::truncate_text;
 use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
 use crate::helpers::provider_models::{label_for, PROVIDERS};
 use crate::models::{
-    builtin_row_visible, provider_search_view, CustomProvider, GlobalContextConfig,
-    ModelContextOverride, ModelContextRow, ModelContextState, ModelsState, PendingBuiltinKeysState,
-    ProviderKeysState, ToastKind, ToastState,
+    builtin_row_visible, placeholder_defaults_for, provider_search_view, CustomProvider,
+    DiscoveredContextDefaults, GlobalContextConfig, ModelContextOverride, ModelContextRow,
+    ModelContextState, ModelsState, PendingBuiltinKeysState, ProviderKeysState, ToastKind,
+    ToastState,
 };
 use crate::net::api;
 
@@ -57,9 +58,13 @@ pub fn ProvidersAndModelsSection() -> Element {
 
     let summary = provider_keys.read().summary.clone();
     let grouped = models_registry.read().model_context_rows_by_provider();
-    let (overrides, global) = {
+    let (overrides, global, discovered) = {
         let st = model_context.read();
-        (st.overrides.clone(), st.global.clone())
+        (
+            st.overrides.clone(),
+            st.global.clone(),
+            st.discovered.clone(),
+        )
     };
     let query = search.read().clone();
     let pending: Vec<&'static str> = pending_builtins.read().ids().to_vec();
@@ -164,6 +169,7 @@ pub fn ProvidersAndModelsSection() -> Element {
                         force_open: view.force_open,
                         overrides: overrides.clone(),
                         global: global.clone(),
+                        discovered: discovered.clone(),
                         on_removed: move |id: &'static str| {
                             pending_builtins.write().remove(id);
                         },
@@ -177,6 +183,7 @@ pub fn ProvidersAndModelsSection() -> Element {
                         force_open: view.force_open,
                         overrides: overrides.clone(),
                         global: global.clone(),
+                        discovered: discovered.clone(),
                         on_changed: move |_| { reload += 1; },
                     }
                 }
@@ -241,6 +248,7 @@ fn ProviderRow(
     force_open: bool,
     overrides: HashMap<String, ModelContextOverride>,
     global: GlobalContextConfig,
+    discovered: HashMap<String, DiscoveredContextDefaults>,
     on_removed: EventHandler<&'static str>,
 ) -> Element {
     let mut provider_keys = use_context::<Signal<ProviderKeysState>>();
@@ -318,7 +326,7 @@ fn ProviderRow(
                                     concrete_id: row.concrete_id.clone(),
                                     aliases: row.aliases.clone(),
                                     current: overrides.get(&row.key).cloned(),
-                                    global: global.clone(),
+                                    global: placeholder_defaults_for(&global, discovered.get(&row.key), overrides.get(&row.key).and_then(|o| o.max_tokens)),
                                 }
                             }
                         }
@@ -358,6 +366,7 @@ fn CustomProviderRow(
     force_open: bool,
     overrides: HashMap<String, ModelContextOverride>,
     global: GlobalContextConfig,
+    discovered: HashMap<String, DiscoveredContextDefaults>,
     on_changed: EventHandler<()>,
 ) -> Element {
     let mut open = use_signal(|| false);
@@ -478,7 +487,7 @@ fn CustomProviderRow(
                                     concrete_id: row.concrete_id.clone(),
                                     aliases: row.aliases.clone(),
                                     current: overrides.get(&row.key).cloned(),
-                                    global: global.clone(),
+                                    global: placeholder_defaults_for(&global, discovered.get(&row.key), overrides.get(&row.key).and_then(|o| o.max_tokens)),
                                 }
                             }
                         }

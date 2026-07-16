@@ -80,16 +80,72 @@ pub async fn set_model_context_overrides(
     set_setting(pool, MODEL_CONTEXT_KEY, &json).await
 }
 
+/// Settings key for the discovered-models blob (one JSON array).
+pub const DISCOVERED_MODELS_KEY: &str = "discovered_models";
+
+/// Discovered models from `settings`; a missing or unparseable blob degrades
+/// to an empty set (WARN) — the next successful refresh rebuilds it.
+pub async fn get_discovered_models(
+    pool: &SqlitePool,
+) -> Result<crate::model_discovery::DiscoveredModels, sqlx::Error> {
+    match get_setting(pool, DISCOVERED_MODELS_KEY).await? {
+        Some(json) => match serde_json::from_str(&json) {
+            Ok(models) => Ok(models),
+            Err(e) => {
+                tracing::warn!(
+                    "Stored {} is not valid JSON ({}); ignoring discovered models",
+                    DISCOVERED_MODELS_KEY,
+                    e
+                );
+                Ok(Default::default())
+            }
+        },
+        None => Ok(Default::default()),
+    }
+}
+
+pub async fn set_discovered_models(
+    pool: &SqlitePool,
+    models: &crate::model_discovery::DiscoveredModels,
+) -> Result<(), sqlx::Error> {
+    let json = serde_json::to_string(models)
+        .map_err(|e| sqlx::Error::Protocol(format!("discovered models serialization: {}", e)))?;
+    set_setting(pool, DISCOVERED_MODELS_KEY, &json).await
+}
+
 /// Tier overrides from `settings`, per-key fallback to `saturn.toml [tiers]`
 /// on miss or when a stored alias no longer resolves (WARN + fallback).
+/// `discovered` extends validity so a tier pinned to a discovered Anthropic
+/// model survives restart instead of silently reverting.
 pub async fn get_tier_settings(
     pool: &SqlitePool,
     config: &crate::config::Config,
+    discovered: &crate::model_discovery::DiscoveredModels,
 ) -> Result<crate::config::ResolvedTiers, sqlx::Error> {
-    let cheap = resolve_or_fallback(pool, TIER_KEY_CHEAP, &config.tiers.cheap, config).await?;
-    let normal = resolve_or_fallback(pool, TIER_KEY_NORMAL, &config.tiers.normal, config).await?;
-    let powerful =
-        resolve_or_fallback(pool, TIER_KEY_POWERFUL, &config.tiers.powerful, config).await?;
+    let cheap = resolve_or_fallback(
+        pool,
+        TIER_KEY_CHEAP,
+        &config.tiers.cheap,
+        config,
+        discovered,
+    )
+    .await?;
+    let normal = resolve_or_fallback(
+        pool,
+        TIER_KEY_NORMAL,
+        &config.tiers.normal,
+        config,
+        discovered,
+    )
+    .await?;
+    let powerful = resolve_or_fallback(
+        pool,
+        TIER_KEY_POWERFUL,
+        &config.tiers.powerful,
+        config,
+        discovered,
+    )
+    .await?;
     let default_tier = match get_setting(pool, TIER_KEY_DEFAULT).await? {
         Some(v) if matches!(v.as_str(), "cheap" | "normal" | "powerful") => v,
         Some(other) => {
@@ -137,10 +193,16 @@ async fn resolve_or_fallback(
     key: &str,
     config_default: &str,
     config: &crate::config::Config,
+    discovered: &crate::model_discovery::DiscoveredModels,
 ) -> Result<String, sqlx::Error> {
     let stored = get_setting(pool, key).await?;
     let alias = match stored {
-        Some(value) if config.is_valid_model_value(&value) => value,
+        Some(value)
+            if config.is_valid_model_value(&value)
+                || crate::model_discovery::find_discovered(discovered, &value).is_some() =>
+        {
+            value
+        }
         Some(stale) => {
             tracing::warn!(
                 "Stored {} = '{}' does not resolve against current models map; falling back to saturn.toml default '{}'",

@@ -29,6 +29,13 @@ pub struct ModelEntry {
     /// Floating tier shortcut (always-latest) vs pinned version/custom model.
     #[serde(default)]
     pub is_alias: bool,
+    /// Context window from provider discovery; absent on older Saturn or
+    /// models without discovered metadata.
+    #[serde(default)]
+    pub max_input_tokens: Option<u64>,
+    /// Max output tokens from provider discovery; same absence semantics.
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -175,6 +182,8 @@ mod tests {
             provider_id: None,
             dispatchable,
             is_alias: false,
+            max_input_tokens: None,
+            max_output_tokens: None,
         }
     }
 
@@ -194,6 +203,8 @@ mod tests {
             provider_id: None,
             dispatchable,
             is_alias,
+            max_input_tokens: None,
+            max_output_tokens: None,
         }
     }
 
@@ -617,5 +628,30 @@ mod tests {
         assert!(resp.models[0].dispatchable);
         assert_eq!(resp.models[1].provider, "moonshot");
         assert!(!resp.models[1].dispatchable);
+        // Old-shape payloads (no discovery metadata) must keep deserializing.
+        assert_eq!(resp.models[0].max_input_tokens, None);
+        assert_eq!(resp.models[0].max_output_tokens, None);
+    }
+
+    #[test]
+    fn deserializes_discovered_entry_with_context_metadata() {
+        let json = r#"{
+            "models": [
+                {
+                    "id": "claude-nova-1",
+                    "genai_name": "claude-nova-1",
+                    "provider": "anthropic",
+                    "label": "Claude Nova 1",
+                    "group": "Anthropic",
+                    "source": "discovered",
+                    "dispatchable": true,
+                    "max_input_tokens": 500000,
+                    "max_output_tokens": 64000
+                }
+            ]
+        }"#;
+        let resp: ModelsResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.models[0].max_input_tokens, Some(500_000));
+        assert_eq!(resp.models[0].max_output_tokens, Some(64_000));
     }
 }

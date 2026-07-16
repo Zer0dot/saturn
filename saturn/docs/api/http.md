@@ -1569,6 +1569,14 @@ Built-in model registry surfaced to the visualizer so it can render the spawn-pi
 
 DB-registered custom-provider models are also enumerated (`source: "custom"`). Operator `[models.*]` entries in `saturn.toml` are NOT enumerated.
 
+**Anthropic discovery:** when an Anthropic key is set, Saturn fetches the Anthropic Models API in the background (on startup and after a successful anthropic `POST /provider-keys`; pagination followed page-by-page up to a safety cap — a runaway cursor fails the refresh and keeps the previous set) and merges the result:
+
+- A discovered id not in the built-in registry appears as a new entry (`source: "discovered"`, provider `anthropic`, label from the provider's `display_name`, no tier hint, not recommended, not an alias) and is immediately dispatchable/valid everywhere a model value is accepted (`POST /agents`, tier settings, context overrides).
+- A discovered id already in the registry — exactly, or as a dated snapshot of a built-in genai name (`<genai_name>-YYYYMMDD`, the shape the Anthropic API uses for some generations) — keeps its built-in entry (aliases, tier hints, flags) but gains the context metadata (`max_input_tokens` / `max_output_tokens`); floating aliases pointing at that id carry the metadata too, and no duplicate `discovered` row appears. An exact-id match wins over a dated snapshot when both are listed.
+- A successful refresh **replaces** the previous discovered set — retired ids drop out (built-ins are never removed). A failed refresh keeps the last successful set, which persists across restarts.
+
+Discovery is Anthropic-only; other providers keep the static registry.
+
 ### GET /models
 
 **Response:**
@@ -1586,7 +1594,9 @@ DB-registered custom-provider models are also enumerated (`source: "custom"`). O
       "tier_hint": "powerful",
       "recommended": true,
       "is_alias": true,
-      "dispatchable": true
+      "dispatchable": true,
+      "max_input_tokens": 200000,
+      "max_output_tokens": 64000
     },
     {
       "id": "openai::glm-5.1",
@@ -1610,26 +1620,27 @@ DB-registered custom-provider models are also enumerated (`source: "custom"`). O
 - `provider` — BYOK slot that backs the entry, or `"custom"` for custom-provider models. For built-ins, matches the `provider` field on `/provider-keys`.
 - `label` — human-readable display name for the dropdown.
 - `group` — display grouping for the picker (provider family, or custom provider name).
-- `provider_id` — stable custom-provider id backing the entry; present only for `source: "custom"` (omitted for built-ins). Clients group custom rows by this id so two providers sharing a `group` (display name), or a renamed one, stay separate; group by `group` when it is absent (older Saturn).
-- `source` — `"builtin"` | `"custom"`.
+- `provider_id` — stable custom-provider id backing the entry; present only for `source: "custom"` (omitted for built-ins and discovered models). Clients group custom rows by this id so two providers sharing a `group` (display name), or a renamed one, stay separate; group by `group` when it is absent (older Saturn).
+- `source` — `"builtin"` | `"discovered"` | `"custom"`.
 - `tier_hint` — display grouping hint (`cheap` | `normal` | `powerful`) or `null`. Display-only; not the `[tiers]` system.
 - `recommended` — featured in the picker's "Recommended" section.
-- `is_alias` — `true` for a floating tier shortcut (always-latest), `false` for a pinned concrete version or a custom model. Lets the picker separate "latest" shortcuts from explicit version choices.
+- `is_alias` — `true` for a floating tier shortcut (always-latest), `false` for a pinned concrete version, a discovered model, or a custom model. Lets the picker separate "latest" shortcuts from explicit version choices.
 - `dispatchable` — `true` iff the entry's `provider` BYOK slot is populated. Server-computed snapshot at request time; cross-referenced against `GET /provider-keys`.
+- `max_input_tokens` / `max_output_tokens` — context window and output cap from Anthropic discovery; **absent** when unknown (custom models, non-discovered built-ins, older Saturn). Clients must treat missing fields as unknown.
 
-Order matches the compile-time registry: floating aliases first, then pinned versions grouped by family, then custom-provider models. Visualizer regroups for display.
+Order matches the compile-time registry: floating aliases first, then pinned versions grouped by family, then discovered-only Anthropic models, then custom-provider models. Visualizer regroups for display.
 
 **Status:** 200 on success, 401 without session.
 
 ### SSE: `models.updated`
 
-Fires alongside `provider_key.updated` on every `POST` / `DELETE` to `/provider-keys` — i.e. whenever the dispatchable set may have shifted. Payload:
+Fires alongside `provider_key.updated` on every `POST` / `DELETE` to `/provider-keys` — i.e. whenever the dispatchable set may have shifted. Also fires (provider `"anthropic"`) after any background Anthropic discovery refresh that changed the model set — including the startup refresh. Payload:
 
 ```json
 { "provider": "moonshot" }
 ```
 
-Names the BYOK slot whose mutation triggered the change. Visualizer re-fetches `GET /models` (or updates client-side entries whose `provider` matches). NOT fired on tier-settings writes (those don't change the model list) or on startup.
+Names the BYOK slot whose mutation triggered the change. Visualizer re-fetches `GET /models` (or updates client-side entries whose `provider` matches). NOT fired on tier-settings writes (those don't change the model list).
 
 ## Tier-model settings
 
@@ -1733,7 +1744,7 @@ A corrupt stored blob degrades to *no overrides* for reads and startup (WARN log
 
 Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value (alias, pinned version, namespaced genai name) and resolve it to the concrete key first, so an alias and its target share one override — set via `"kimi"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way.
 
-Per-field resolution at dispatch: each unset field falls back to the global `[context]` value. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies. If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction.
+Per-field resolution at dispatch: **user override > discovered metadata > global `[context]`**. For a model with Anthropic-discovered metadata and no override, the effective `max_tokens` is the discovered context window and the effective `compact_threshold` defaults to 80% of the effective max; without discovery, unset fields fall back to the global values. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies (the tail is never discovery-seeded). If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction. Aliases resolve to concrete ids before resolution, so agents pinned to a floating alias pick up discovered metadata automatically.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -1749,11 +1760,14 @@ Per-field resolution at dispatch: each unset field falls back to the global `[co
   "overrides": {
     "openai::kimi-k2.6": { "max_tokens": 131072, "retain_percent": 20 }
   },
-  "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 }
+  "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 },
+  "discovered": {
+    "claude-opus-4-8": { "max_tokens": 200000, "compact_threshold": 160000 }
+  }
 }
 ```
 
-Override objects are sparse — only stored fields appear. `global` carries the `saturn.toml [context]` values (fallbacks + UI placeholders).
+Override objects are sparse — only stored fields appear. `global` carries the `saturn.toml [context]` values (fallbacks + UI placeholders). `discovered` carries per-model defaults seeded from Anthropic discovery — the values applied when the model has no override (`compact_threshold` = 80% of the discovered window); models without a discovered window are omitted, and the map is empty when nothing was discovered. UI placeholders should prefer a model's `discovered` entry over `global`.
 
 **Status:** 200, 401.
 
@@ -1763,7 +1777,7 @@ Override objects are sparse — only stored fields appear. `global` carries the 
 
 Replaces `model`'s override with **exactly** the provided fields (omitted fields revert to global fallback — not merged with the previous override). `model` must resolve via the registry or `[models.*]`; it is resolved to the concrete key before storing. Because the key is the *resolved* string, an override stops applying (falls back to global) if an operator later re-points that alias at a different concrete model — re-create it under the new target.
 
-**Status:** 204 (success), 400 (`unknown_model`; `empty_override` — all three fields absent; `invalid_max_tokens` / `invalid_compact_threshold` — below 1000; `invalid_retain_percent` — outside 1–90; `contradictory_override` — `compact_threshold >= max_tokens`, checked against the override's `max_tokens` or the global default when unset), 401. Negative or fractional numeric fields fail JSON body deserialization before validation (4xx axum rejection, no `code`).
+**Status:** 204 (success), 400 (`unknown_model`; `empty_override` — all three fields absent; `invalid_max_tokens` / `invalid_compact_threshold` — below 1000; `invalid_retain_percent` — outside 1–90; `contradictory_override` — `compact_threshold >= max_tokens`, checked against the override's `max_tokens`, else the model's discovered window, else the global default), 401. Negative or fractional numeric fields fail JSON body deserialization before validation (4xx axum rejection, no `code`).
 
 ### DELETE /settings/model-context/{model}
 
@@ -1807,6 +1821,8 @@ Keys are stored canvas-globally (one row per provider; last writer wins) — the
 `provider` must be one of: `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, `deepseek`, `moonshot`. UPSERT semantics — re-POSTing the same provider replaces the stored value.
 
 The captured value is encrypted with `SATURN_CREDENTIALS__KEY` before persisting. The handler does not log the value; the response body is empty; no SSE event payload carries the value either.
+
+**Side effect:** a successful `anthropic` POST schedules a background Anthropic model-discovery refresh (see [Model discovery](#model-discovery)). The 204 does not wait for it; if the refresh changes the model set, a second `models.updated` event follows.
 
 **Status:** 204 (success), 400 (invalid provider name, empty value), 401 (no session).
 

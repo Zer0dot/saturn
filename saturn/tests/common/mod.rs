@@ -104,6 +104,7 @@ async fn build_app(
     SqlitePool,
     broadcast::Sender<SystemEvent>,
     saturn::watcher::WatcherRuntime,
+    AppState,
 ) {
     let mut cfg = config.unwrap_or_else(test_config);
     if cfg.session.secret.is_none() {
@@ -112,10 +113,16 @@ async fn build_app(
     if cfg.credentials.key.is_none() {
         cfg.credentials.key = Some(TEST_CREDENTIAL_KEY.to_string());
     }
+    // Keep tests hermetic: an anthropic key POST spawns a background model
+    // discovery — never let it reach the real API. Tests that exercise
+    // discovery override this with a local mock URL.
+    if cfg.discovery == saturn::config::DiscoveryConfig::default() {
+        cfg.discovery.anthropic_models_url = "http://127.0.0.1:1/unroutable".to_string();
+    }
     let pool = test_pool().await;
     let (events_tx, _) = broadcast::channel::<SystemEvent>(1024);
     let cfg = Arc::new(cfg);
-    let tiers = saturn::db::get_tier_settings(&pool, &cfg)
+    let tiers = saturn::db::get_tier_settings(&pool, &cfg, &Vec::new())
         .await
         .expect("get_tier_settings must succeed on a fresh test DB");
     let test_merged_models = cfg.merged_models();
@@ -143,32 +150,33 @@ async fn build_app(
             saturn::config::ModelContextOverrides::new(),
         )),
         model_context_write: Arc::new(tokio::sync::Mutex::new(())),
+        discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
     };
-    (router(state), pool, events_tx, watcher)
+    (router(state.clone()), pool, events_tx, watcher, state)
 }
 
 /// Build the API router backed by an isolated in-memory DB.
 pub async fn test_app() -> (Router, SqlitePool) {
-    let (router, pool, _, _) = build_app(None).await;
+    let (router, pool, _, _, _) = build_app(None).await;
     (router, pool)
 }
 
 /// Build the API router + broadcast sender for SSE testing.
 pub async fn test_app_with_events() -> (Router, SqlitePool, broadcast::Sender<SystemEvent>) {
-    let (router, pool, events, _) = build_app(None).await;
+    let (router, pool, events, _, _) = build_app(None).await;
     (router, pool, events)
 }
 
 /// Build the API router + `WatcherRuntime`, so a test can `tick()` and
 /// assert REST delete cancels it.
 pub async fn test_app_with_watcher() -> (Router, SqlitePool, saturn::watcher::WatcherRuntime) {
-    let (router, pool, _, watcher) = build_app(None).await;
+    let (router, pool, _, watcher, _) = build_app(None).await;
     (router, pool, watcher)
 }
 
 /// Build the API router with a custom config.
 pub async fn test_app_with_config(config: Config) -> (Router, SqlitePool) {
-    let (router, pool, _, _) = build_app(Some(config)).await;
+    let (router, pool, _, _, _) = build_app(Some(config)).await;
     (router, pool)
 }
 
@@ -176,8 +184,15 @@ pub async fn test_app_with_config(config: Config) -> (Router, SqlitePool) {
 pub async fn test_app_with_config_and_events(
     config: Config,
 ) -> (Router, SqlitePool, broadcast::Sender<SystemEvent>) {
-    let (router, pool, events, _) = build_app(Some(config)).await;
+    let (router, pool, events, _, _) = build_app(Some(config)).await;
     (router, pool, events)
+}
+
+/// Build the API router with a custom config, exposing the full `AppState`
+/// (e.g. to seed or observe the discovered-models store).
+pub async fn test_app_with_config_and_state(config: Config) -> (Router, AppState) {
+    let (router, _, _, _, state) = build_app(Some(config)).await;
+    (router, state)
 }
 
 /// Read a response body into a `serde_json::Value`.

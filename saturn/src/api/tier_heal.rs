@@ -89,7 +89,13 @@ pub async fn heal_broken_tiers(state: &AppState) {
         return;
     }
 
-    match db::get_tier_settings(&state.pool, &state.config).await {
+    // Snapshot: get_tier_settings awaits, so the guard can't be held across it.
+    let discovered = state
+        .discovered_models
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    match db::get_tier_settings(&state.pool, &state.config, &discovered).await {
         Ok(new_tiers) => {
             *state.tiers.write().expect("tiers RwLock poisoned") = new_tiers;
         }

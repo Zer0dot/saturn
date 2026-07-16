@@ -396,7 +396,9 @@ async fn get_tier_settings_falls_back_for_missing_keys() {
         .unwrap();
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config).await.unwrap();
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+        .await
+        .unwrap();
     assert_eq!(tiers.cheap_alias, "haiku");
     assert_eq!(tiers.normal_alias, "kimi"); // compile default
     assert_eq!(tiers.powerful_alias, "opus"); // compile default
@@ -417,7 +419,9 @@ async fn get_tier_settings_falls_back_for_unresolvable_alias() {
     .unwrap();
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config).await.unwrap();
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+        .await
+        .unwrap();
     assert_eq!(
         tiers.normal_alias, "kimi",
         "unresolvable stored alias must fall back to compile default"
@@ -433,7 +437,9 @@ async fn get_tier_settings_falls_back_for_invalid_default_tier() {
         .unwrap();
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config).await.unwrap();
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+        .await
+        .unwrap();
     assert_eq!(
         tiers.default_tier, "normal",
         "invalid stored default_tier must fall back to compile default"
@@ -461,7 +467,9 @@ async fn default_tier_routing_selects_correct_resolved_model() {
     .await;
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config).await.unwrap();
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+        .await
+        .unwrap();
     assert_eq!(tiers.default_tier, "powerful");
     assert_eq!(tiers.powerful_alias, "haiku");
     assert_eq!(tiers.powerful, "claude-haiku-4-5"); // haiku resolves to a bare genai name

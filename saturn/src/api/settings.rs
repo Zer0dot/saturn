@@ -190,7 +190,7 @@ async fn post_tier_models(
     }
 
     for (_, tier, value) in &updates {
-        if !state.config.is_valid_model_value(value) {
+        if !state.is_valid_model_value(value) {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "unknown_model",
@@ -356,6 +356,38 @@ async fn get_model_context(State(state): State<AppState>) -> Response {
         .read()
         .expect("model_context RwLock poisoned")
         .clone();
+    // Per-model defaults seeded from provider discovery — what applies when a
+    // model has no override; the UI shows these as placeholders.
+    let discovered: serde_json::Map<String, serde_json::Value> = {
+        let guard = state
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let seeded = |max: usize| {
+            serde_json::json!({
+                "max_tokens": max,
+                "compact_threshold": crate::config::discovered_threshold(max),
+            })
+        };
+        let mut map: serde_json::Map<String, serde_json::Value> = guard
+            .iter()
+            .filter_map(|m| m.max_input_tokens.map(|max| (m.id.clone(), seeded(max))))
+            .collect();
+        // Builtins seed under their undated genai name even when the live id
+        // is a dated snapshot — clients look defaults up by the canonical key.
+        for b in crate::config::BUILTIN_MODELS {
+            if map.contains_key(b.genai_name) {
+                continue;
+            }
+            if let Some(max) =
+                crate::model_discovery::find_discovered_for_model(&guard, b.genai_name)
+                    .and_then(|m| m.max_input_tokens)
+            {
+                map.insert(b.genai_name.to_string(), seeded(max));
+            }
+        }
+        map
+    };
     Json(serde_json::json!({
         "overrides": overrides,
         "global": {
@@ -363,6 +395,7 @@ async fn get_model_context(State(state): State<AppState>) -> Response {
             "compact_threshold": state.config.context.compact_threshold,
             "compact_tail_tokens": state.config.context.compact_tail_tokens,
         },
+        "discovered": discovered,
     }))
     .into_response()
 }
@@ -384,7 +417,7 @@ async fn post_model_context(
     CurrentUser(user): CurrentUser,
     Json(body): Json<PostModelContextRequest>,
 ) -> Response {
-    if !state.config.is_valid_model_value(&body.model) {
+    if !state.is_valid_model_value(&body.model) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "unknown_model",
@@ -435,22 +468,34 @@ async fn post_model_context(
             "`compact_threshold` must be at least 1000.",
         );
     }
-    // POST replaces the override, so a threshold-only body resolves against
-    // the global max — validate that pairing too, or the stored value is
-    // silently clamped at dispatch while GET reports it verbatim.
+    // Canonical key: an alias and its concrete target share one override.
+    let canonical = state.config.resolve_model(&body.model);
+
+    // POST replaces the override, so a threshold-only body must pair with the
+    // same max dispatch resolves: override, else the model's discovered
+    // window, else global — or the stored value is silently clamped at
+    // dispatch while GET reports it verbatim.
     if let Some(threshold) = ovr.compact_threshold {
-        let effective_max = ovr.max_tokens.unwrap_or(state.config.context.max_tokens);
+        let discovered_max = {
+            let guard = state
+                .discovered_models
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            crate::model_discovery::find_discovered_for_model(&guard, &canonical)
+                .and_then(|m| m.max_input_tokens)
+        };
+        let effective_max = ovr
+            .max_tokens
+            .or(discovered_max)
+            .unwrap_or(state.config.context.max_tokens);
         if threshold >= effective_max {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "contradictory_override",
-                "`compact_threshold` must be less than `max_tokens` (the override's, or the global default when unset).",
+                "`compact_threshold` must be less than `max_tokens` (the override's, else the discovered window, else the global default).",
             );
         }
     }
-
-    // Canonical key: an alias and its concrete target share one override.
-    let canonical = state.config.resolve_model(&body.model);
 
     let _write_guard = state.model_context_write.lock().await;
     let mut overrides = match db::get_model_context_overrides_strict(&state.pool).await {
@@ -523,7 +568,13 @@ fn swap_model_context(state: &AppState, overrides: crate::config::ModelContextOv
 
 /// Reloads tiers from DB and swaps into `AppState.tiers` under the write lock.
 async fn reload_and_swap_tiers(state: &AppState) -> Result<(), sqlx::Error> {
-    let new_tiers = db::get_tier_settings(&state.pool, &state.config).await?;
+    // Snapshot: get_tier_settings awaits, so the guard can't be held across it.
+    let discovered = state
+        .discovered_models
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let new_tiers = db::get_tier_settings(&state.pool, &state.config, &discovered).await?;
     let mut guard = state.tiers.write().expect("tiers RwLock poisoned");
     *guard = new_tiers;
     Ok(())

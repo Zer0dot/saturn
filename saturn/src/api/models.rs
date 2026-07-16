@@ -1,13 +1,15 @@
 //! `GET /api/v1/models` — model registry endpoint.
 //!
-//! Returns built-in aliases (`BUILTIN_MODELS`) plus DB-backed custom models;
-//! custom `id` is the full genai name, used verbatim as an agent's `model`.
+//! Returns built-in aliases (`BUILTIN_MODELS`), Anthropic-discovered models
+//! not in the registry, and DB-backed custom models; discovered/custom `id`
+//! is the full genai name, used verbatim as an agent's `model`.
 //! Dispatchability reads in-memory `ProviderKeys` only, never `std::env`,
 //! to close a prompt-injection path via provider env vars.
 
 use super::{db_error, AppState};
 use crate::config::BUILTIN_MODELS;
 use crate::db;
+use crate::model_discovery::{find_discovered_for_model, id_matches_model, DiscoveredModels};
 use crate::provider_keys::ProviderName;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -26,21 +28,27 @@ struct ModelEntry {
     label: String,
     /// Display grouping for the picker (provider family or custom name).
     group: String,
-    /// Stable custom-provider id backing this entry; `None` for built-ins.
-    /// Clients group custom rows by this id so same-named or renamed providers
-    /// stay separate.
+    /// Stable custom-provider id backing this entry; `None` for built-ins and
+    /// discovered models. Clients group custom rows by this id so same-named
+    /// or renamed providers stay separate.
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_id: Option<String>,
-    /// `builtin` | `custom`.
+    /// `builtin` | `discovered` | `custom`.
     source: &'static str,
     /// Display tier hint (`cheap`|`normal`|`powerful`); distinct from `[tiers]`.
     tier_hint: Option<String>,
     /// Featured in the picker's "Recommended" section.
     recommended: bool,
     /// `true` = floating tier shortcut (always-latest); `false` = pinned
-    /// concrete version or a custom model.
+    /// concrete version, a discovered model, or a custom model.
     is_alias: bool,
     dispatchable: bool,
+    /// Context window from provider discovery; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_input_tokens: Option<usize>,
+    /// Max output tokens from provider discovery; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<usize>,
 }
 
 /// Human-facing group label for a built-in model's BYOK provider.
@@ -57,16 +65,18 @@ fn provider_group_label(p: ProviderName) -> &'static str {
     }
 }
 
-async fn get_models(State(state): State<AppState>) -> Response {
-    // Scoped so the read guard drops before the `.await` below.
-    let mut models: Vec<ModelEntry> = {
-        let guard = state
-            .provider_keys
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        BUILTIN_MODELS
-            .iter()
-            .map(|m| ModelEntry {
+/// Built-in rows (metadata attached by discovered `genai_name` match) followed
+/// by discovered-only Anthropic rows, so they group with the other Anthropic models.
+fn builtin_and_discovered_entries(
+    keys: &crate::provider_keys::ProviderKeys,
+    discovered: &DiscoveredModels,
+) -> Vec<ModelEntry> {
+    let mut models: Vec<ModelEntry> = BUILTIN_MODELS
+        .iter()
+        .map(|m| {
+            // Live ids may be dated snapshots of the undated builtin name.
+            let meta = find_discovered_for_model(discovered, m.genai_name);
+            ModelEntry {
                 id: m.id.to_string(),
                 genai_name: m.genai_name.to_string(),
                 provider: m.provider.as_str().to_string(),
@@ -77,9 +87,52 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 tier_hint: m.tier_hint.map(String::from),
                 recommended: m.recommended,
                 is_alias: m.is_alias,
-                dispatchable: guard.get(m.provider).is_some(),
-            })
-            .collect()
+                dispatchable: keys.get(m.provider).is_some(),
+                max_input_tokens: meta.and_then(|d| d.max_input_tokens),
+                max_output_tokens: meta.and_then(|d| d.max_output_tokens),
+            }
+        })
+        .collect();
+
+    let anthropic_dispatchable = keys.get(ProviderName::Anthropic).is_some();
+    for d in discovered {
+        if BUILTIN_MODELS
+            .iter()
+            .any(|m| m.id == d.id || id_matches_model(&d.id, m.genai_name))
+        {
+            continue;
+        }
+        models.push(ModelEntry {
+            id: d.id.clone(),
+            genai_name: d.id.clone(),
+            provider: ProviderName::Anthropic.as_str().to_string(),
+            label: d.display_name.clone(),
+            group: provider_group_label(ProviderName::Anthropic).to_string(),
+            provider_id: None,
+            source: "discovered",
+            tier_hint: None,
+            recommended: false,
+            is_alias: false,
+            dispatchable: anthropic_dispatchable,
+            max_input_tokens: d.max_input_tokens,
+            max_output_tokens: d.max_output_tokens,
+        });
+    }
+    models
+}
+
+async fn get_models(State(state): State<AppState>) -> Response {
+    // Scoped so the read guards drop before the `.await` below.
+    let mut models: Vec<ModelEntry> = {
+        let keys = state
+            .provider_keys
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let discovered = state
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        builtin_and_discovered_entries(&keys, &discovered)
     };
 
     match db::list_custom_models_for_discovery(&state.pool).await {
@@ -97,6 +150,8 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     recommended: false,
                     is_alias: false,
                     dispatchable: row.has_key,
+                    max_input_tokens: None,
+                    max_output_tokens: None,
                 });
             }
         }

@@ -136,25 +136,23 @@ pub(super) fn handle_reasoning_effort_updated(ctx: SseSignals, _value: String) {
     });
 }
 
-pub(super) fn handle_model_context_updated(ctx: SseSignals) {
-    // Same gating as `handle_tier_models_updated`.
-    let SseSignals {
-        mut model_context, ..
-    } = ctx;
+/// Refetch `GET /settings/model-context`; gated like `handle_tier_models_updated`.
+fn refetch_model_context(mut model_context: Signal<ModelContextState>) {
     if model_context.read().pending > 0 {
         return;
     }
     wasm_bindgen_futures::spawn_local(async move {
         if let Ok(fresh) = crate::net::api::fetch_model_context().await {
             if let Ok(mut st) = model_context.try_write() {
-                if st.pending == 0 {
-                    st.overrides = fresh.overrides;
-                    st.global = fresh.global;
-                    st.loaded = true;
-                }
+                apply_model_context_refetch(&mut st, fresh);
             }
         }
     });
+}
+
+pub(super) fn handle_model_context_updated(ctx: SseSignals) {
+    let SseSignals { model_context, .. } = ctx;
+    refetch_model_context(model_context);
 }
 
 /// Toast copy for a tier-heal re-point. `None` for user-attributed changes
@@ -171,9 +169,12 @@ fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Op
 
 /// `models.updated` fires when the server-computed `dispatchable` set may have
 /// shifted; the payload's `provider` is only a hint, so re-fetch the whole list.
+/// A discovery refresh also reseeds the model-context `discovered` map without
+/// a settings write, so that payload is refetched too.
 pub(super) fn handle_models_updated(ctx: SseSignals) {
     let SseSignals {
         mut models_registry,
+        model_context,
         ..
     } = ctx;
     wasm_bindgen_futures::spawn_local(async move {
@@ -184,6 +185,7 @@ pub(super) fn handle_models_updated(ctx: SseSignals) {
             }
         }
     });
+    refetch_model_context(model_context);
 }
 
 #[cfg(test)]
