@@ -13,22 +13,17 @@ const WIRE_PROTOCOLS: &[(&str, &str)] = &[
     ("gemini", "Gemini"),
 ];
 
-/// `(label, base_url)` quick-fills; base_url includes the `/v1/` segment the
-/// discovery probe appends `models` onto. Editable, not enforced.
-const PRESETS: &[(&str, &str)] = &[
-    ("OpenCode Zen", "https://opencode.ai/zen/v1/"),
-    ("OpenCode Go", "https://opencode.ai/zen/go/v1/"),
-    ("OpenRouter", "https://openrouter.ai/api/v1/"),
-    // Only reachable with the SSRF bypass env (dev); hosted https-only guard rejects it.
-    ("Ollama (local)", "http://localhost:11434/v1/"),
-];
-
 #[component]
-pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) -> Element {
+pub fn AddProviderModal(
+    on_close: EventHandler<()>,
+    on_saved: EventHandler<()>,
+    #[props(default)] prefill_name: String,
+    #[props(default)] prefill_url: String,
+) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
 
-    let mut display_name = use_signal(String::new);
-    let mut base_url = use_signal(String::new);
+    let mut display_name = use_signal(|| prefill_name.clone());
+    let mut base_url = use_signal(|| prefill_url.clone());
     let mut wire_protocol = use_signal(|| "openai".to_string());
     let mut api_key = use_signal(String::new);
 
@@ -159,7 +154,7 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                         h3 {
                             class: "font-mono text-[11px] text-cream font-bold",
                             style: "letter-spacing: 0.22em;",
-                            "ADD CUSTOM PROVIDER"
+                            "ADD PROVIDER"
                         }
                     }
                     button {
@@ -172,26 +167,7 @@ pub fn AddProviderModal(on_close: EventHandler<()>, on_saved: EventHandler<()>) 
                     class: "flex-1 overflow-y-auto p-4 flex flex-col gap-3",
                     p {
                         class: "text-xs text-gray-500",
-                        "Register an OpenAI-compatible endpoint (OpenCode, OpenRouter, a cloud Ollama, …). Its key is stored separately from the API keys above."
-                    }
-
-                    div {
-                        class: "flex flex-wrap gap-1.5",
-                        for (label, url) in PRESETS {
-                            button {
-                                class: "text-[11px] px-2 py-1 rounded border border-gray-700 text-mute hover:text-cream hover:border-gold/50",
-                                onclick: {
-                                    let url = url.to_string();
-                                    let label = label.to_string();
-                                    // Preset overrides both name and URL (Zen then Go lands on Go).
-                                    move |_| {
-                                        base_url.set(url.clone());
-                                        display_name.set(label.clone());
-                                    }
-                                },
-                                "{label}"
-                            }
-                        }
+                        "Register an OpenAI-compatible endpoint (OpenCode, OpenRouter, a cloud Ollama, …). Its key is stored separately from built-in provider keys."
                     }
 
                     LabeledField { label: "Display name" }

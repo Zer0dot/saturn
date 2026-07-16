@@ -139,6 +139,10 @@ async fn build_app(
         models_overrides: Arc::new(std::sync::RwLock::new(
             saturn::config::build_models_overrides(&test_merged_models),
         )),
+        model_context: Arc::new(std::sync::RwLock::new(
+            saturn::config::ModelContextOverrides::new(),
+        )),
+        model_context_write: Arc::new(tokio::sync::Mutex::new(())),
     };
     (router(state), pool, events_tx, watcher)
 }

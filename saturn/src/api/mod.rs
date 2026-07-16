@@ -74,6 +74,12 @@ pub struct AppState {
     /// Live per-dispatch model override map, shared with the genai resolver;
     /// custom-provider CRUD rewrites it so new models dispatch with no restart.
     pub models_overrides: Arc<RwLock<crate::config::ModelOverridesMap>>,
+    /// Per-model context overrides keyed by resolved genai model string;
+    /// settings writes swap it live, dispatcher reads it per turn.
+    pub model_context: Arc<RwLock<crate::config::ModelContextOverrides>>,
+    /// Serializes the read-modify-write of the single overrides blob so
+    /// concurrent POST/DELETE writes can't drop each other's entries.
+    pub model_context_write: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// `axum_extra`'s `SignedCookieJar` extractor reads its `Key` from state via `FromRef`.

@@ -210,16 +210,27 @@ pub async fn list_custom_model_overrides(
     Ok(out)
 }
 
-/// Custom models for `GET /models`: `(group, has_key, genai_name, label,
-/// tier_hint)`. `genai_name` (`<wire_protocol>::<model_id>`) is what an
-/// agent's `model` field is set to; `has_key` drives `dispatchable`.
+/// One custom model as `GET /models` needs it. `provider_id` is the stable
+/// DB id used to group rows under the right provider even when two providers
+/// share a `group` (display_name) or a name is edited; `genai_name`
+/// (`<wire_protocol>::<model_id>`) is what an agent's `model` field is set to.
+pub struct CustomModelDiscovery {
+    pub provider_id: String,
+    pub group: String,
+    pub has_key: bool,
+    pub genai_name: String,
+    pub label: String,
+    pub tier_hint: Option<String>,
+}
+
+/// Custom models for `GET /models`, ordered by provider then model creation.
 /// rowid tiebreakers keep order deterministic — `created_at` is
 /// second-precision, and tier heal's fallback pick is order-sensitive.
 pub async fn list_custom_models_for_discovery(
     pool: &SqlitePool,
-) -> Result<Vec<(String, bool, String, String, Option<String>)>, sqlx::Error> {
-    let rows: Vec<(String, bool, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT p.display_name, (p.encrypted_key IS NOT NULL), p.wire_protocol, m.model_id, m.display_label, m.tier_hint \
+) -> Result<Vec<CustomModelDiscovery>, sqlx::Error> {
+    let rows: Vec<(String, String, bool, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT p.id, p.display_name, (p.encrypted_key IS NOT NULL), p.wire_protocol, m.model_id, m.display_label, m.tier_hint \
          FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
          ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
     )
@@ -227,14 +238,17 @@ pub async fn list_custom_models_for_discovery(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(group, has_key, wire, model_id, label, tier_hint)| {
-            (
-                group,
-                has_key,
-                format!("{}::{}", wire, model_id),
-                label,
-                tier_hint,
-            )
-        })
+        .map(
+            |(provider_id, group, has_key, wire, model_id, label, tier_hint)| {
+                CustomModelDiscovery {
+                    provider_id,
+                    group,
+                    has_key,
+                    genai_name: format!("{}::{}", wire, model_id),
+                    label,
+                    tier_hint,
+                }
+            },
+        )
         .collect())
 }

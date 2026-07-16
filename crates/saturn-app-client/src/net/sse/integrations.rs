@@ -136,6 +136,27 @@ pub(super) fn handle_reasoning_effort_updated(ctx: SseSignals, _value: String) {
     });
 }
 
+pub(super) fn handle_model_context_updated(ctx: SseSignals) {
+    // Same gating as `handle_tier_models_updated`.
+    let SseSignals {
+        mut model_context, ..
+    } = ctx;
+    if model_context.read().pending > 0 {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(fresh) = crate::net::api::fetch_model_context().await {
+            if let Ok(mut st) = model_context.try_write() {
+                if st.pending == 0 {
+                    st.overrides = fresh.overrides;
+                    st.global = fresh.global;
+                    st.loaded = true;
+                }
+            }
+        }
+    });
+}
+
 /// Toast copy for a tier-heal re-point. `None` for user-attributed changes
 /// (the settings UI already reflects those) or a model-less payload.
 fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Option<String> {

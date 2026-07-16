@@ -347,6 +347,15 @@ pub enum SystemEvent {
         value: String,
         set_by_user_id: String,
     },
+    /// Per-model context override set (POST) or removed (DELETE) via
+    /// `/api/v1/settings/model-context`; `override` is `null` on removal.
+    SettingsModelContextUpdated {
+        /// Resolved genai model string (canonical override key).
+        model: String,
+        #[serde(rename = "override")]
+        override_config: Option<crate::config::ModelContextOverride>,
+        set_by_user_id: String,
+    },
 }
 
 impl SystemEvent {
@@ -405,6 +414,7 @@ impl SystemEvent {
             Self::SettingsTierModelsUpdated { .. } => "settings.tier_models_updated",
             Self::SettingsDefaultTierUpdated { .. } => "settings.default_tier_updated",
             Self::SettingsReasoningEffortUpdated { .. } => "settings.reasoning_effort_updated",
+            Self::SettingsModelContextUpdated { .. } => "settings.model_context_updated",
         }
     }
 }
@@ -469,6 +479,42 @@ pub fn build_trigger_prefix(kind: &str, integration_id: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Locks the model-context settings event wire shape (SSE name + type
+    /// tag + sparse `override` object) — the visualizer keys off both.
+    #[test]
+    fn settings_model_context_updated_wire_shape() {
+        let event = SystemEvent::SettingsModelContextUpdated {
+            model: "openai::kimi-k2.6".to_string(),
+            override_config: Some(crate::config::ModelContextOverride {
+                max_tokens: Some(131_072),
+                compact_threshold: None,
+                retain_percent: Some(20),
+            }),
+            set_by_user_id: "user-xyz".to_string(),
+        };
+        assert_eq!(event.event_name(), "settings.model_context_updated");
+        let payload = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "type": "settings_model_context_updated",
+                "model": "openai::kimi-k2.6",
+                "override": { "max_tokens": 131072, "retain_percent": 20 },
+                "set_by_user_id": "user-xyz"
+            })
+        );
+
+        let removed = SystemEvent::SettingsModelContextUpdated {
+            model: "claude-sonnet-4-6".to_string(),
+            override_config: None,
+            set_by_user_id: "user-xyz".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&removed).unwrap()["override"],
+            serde_json::Value::Null
+        );
+    }
 
     /// Single serializer behind every `agent.history_updated` emit; the entry must carry the persisted row's `seq`/`created_at` verbatim, else it diverges from a later REST fetch and breaks client dedup.
     #[test]

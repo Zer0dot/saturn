@@ -28,10 +28,10 @@ use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
     ConnectionState, CurrentUserState, DispatcherState, Edge, EdgeKey, EscapeOutcome, FilesState,
     GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, IntegrationsState,
-    KeyBinding, Keymap, LightboxState, ModelsState, NodePositions, OverlayFlags, ParticleState,
-    PendingSendsState, PointerState, Position, PresenceState, ProviderKeysState, SimState,
-    StreamingState, TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState,
-    WorkstreamInfo, WorkstreamState,
+    KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState, NodePositions, OverlayFlags,
+    ParticleState, PendingBuiltinKeysState, PendingSendsState, PointerState, Position,
+    PresenceState, ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind,
+    ToastState, TutorialState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -79,8 +79,11 @@ fn App() -> Element {
     let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));
     let provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
+    let _pending_builtin_keys =
+        use_context_provider(|| Signal::new(PendingBuiltinKeysState::default()));
     let tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
     let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
+    let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
     let keymap = use_context_provider(|| Signal::new(Keymap::load()));
@@ -450,6 +453,7 @@ fn App() -> Element {
             provider_keys,
             tier_models,
             models_registry,
+            model_context,
             presence,
             ws_socket,
         });
@@ -513,6 +517,22 @@ fn App() -> Element {
                     Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch models", &e),
                 }
                 st.loaded = true;
+            }
+        });
+
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut model_context = model_context;
+            match net::api::fetch_model_context().await {
+                Ok(resp) => {
+                    let mut st = model_context.write();
+                    st.overrides = resp.overrides;
+                    st.global = resp.global;
+                    st.loaded = true;
+                }
+                Err(e) => {
+                    helpers::errors::report_api_error(&mut toasts, "Fetch model context", &e);
+                    model_context.write().loaded = true;
+                }
             }
         });
 

@@ -1,23 +1,567 @@
+use std::collections::HashMap;
+
 use dioxus::prelude::*;
 
+use crate::components::shell::AddProviderModal;
 use crate::helpers::errors::report_api_error;
+use crate::helpers::format::truncate_text;
+use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
 use crate::helpers::provider_models::{label_for, PROVIDERS};
-use crate::models::{ModelsState, ProviderKeysState, ToastKind, ToastState};
+use crate::models::{
+    builtin_row_visible, provider_search_view, CustomProvider, GlobalContextConfig,
+    ModelContextOverride, ModelContextRow, ModelContextState, ModelsState, PendingBuiltinKeysState,
+    ProviderKeysState, ToastKind, ToastState,
+};
 use crate::net::api;
 
-#[component]
-pub fn ProviderKeysSection() -> Element {
-    let provider_keys = use_context::<Signal<ProviderKeysState>>();
-    let models = use_context::<Signal<ModelsState>>();
-    let mut toasts = use_context::<Signal<ToastState>>();
+use super::model_context::ModelRowEditor;
 
-    let mut selected_provider = use_signal(|| PROVIDERS[0].id.to_string());
+/// Providers & Models: one unified section listing every *configured* provider —
+/// built-ins with a saved key (or just added, awaiting a key) plus every custom
+/// provider. Each expands to its dispatchable models and per-model context
+/// limits. Keyless built-ins are hidden; "+ Add provider" reveals the catalog.
+#[component]
+pub fn ProvidersAndModelsSection() -> Element {
+    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let models_registry = use_context::<Signal<ModelsState>>();
+    let model_context = use_context::<Signal<ModelContextState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut search = use_signal(String::new);
+    // Built-ins added from the catalog but not yet keyed. App-lifetime context so
+    // light-dismissing Settings mid-add doesn't drop the row.
+    let mut pending_builtins = use_context::<Signal<PendingBuiltinKeysState>>();
+    let mut show_catalog = use_signal(|| false);
+    // Prefill for the custom create flow; None = flow closed.
+    let mut add_prefill = use_signal(|| None::<(String, String)>);
+
+    // Custom providers: lazy-fetched, refetched on mutation.
+    let mut custom = use_signal(Vec::<CustomProvider>::new);
+    let mut custom_loaded = use_signal(|| false);
+    let mut reload = use_signal(|| 0u32);
+    use_effect(move || {
+        let _ = reload();
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::fetch_custom_providers().await {
+                Ok(list) => {
+                    if let Ok(mut c) = custom.try_write() {
+                        *c = list;
+                    }
+                }
+                Err(e) => report_api_error(&mut toasts, "Fetch custom providers", &e),
+            }
+            if let Ok(mut l) = custom_loaded.try_write() {
+                *l = true;
+            }
+        });
+    });
+
+    let summary = provider_keys.read().summary.clone();
+    let grouped = models_registry.read().model_context_rows_by_provider();
+    let (overrides, global) = {
+        let st = model_context.read();
+        (st.overrides.clone(), st.global.clone())
+    };
+    let query = search.read().clone();
+    let pending: Vec<&'static str> = pending_builtins.read().ids().to_vec();
+
+    let mut builtin_views: Vec<ProviderView> = Vec::new();
+    for p in PROVIDERS {
+        let has_key = summary.get(p.id);
+        let is_pending = pending.contains(&p.id);
+        if !builtin_row_visible(has_key, is_pending) {
+            continue;
+        }
+        let rows = grouped
+            .iter()
+            .find(|(pid, _)| pid == p.id)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if let Some((shown, force_open)) = provider_search_view(&rows, p.label, &query) {
+            builtin_views.push(ProviderView {
+                id: p.id,
+                label: p.label,
+                has_key,
+                rows: shown,
+                force_open,
+            });
+        }
+    }
+
+    let custom_list = custom.read().clone();
+    let mut custom_views: Vec<CustomView> = Vec::new();
+    for provider in &custom_list {
+        // Registry groups custom rows by provider id; fall back to display_name
+        // for older key-less payloads.
+        let rows = grouped
+            .iter()
+            .find(|(g, _)| g == &provider.id)
+            .or_else(|| grouped.iter().find(|(g, _)| g == &provider.display_name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if let Some((shown, force_open)) =
+            provider_search_view(&rows, &provider.display_name, &query)
+        {
+            custom_views.push(CustomView {
+                provider: provider.clone(),
+                rows: shown,
+                force_open,
+            });
+        }
+    }
+
+    let has_query = !query.trim().is_empty();
+    let nothing_configured =
+        builtin_views.is_empty() && custom_views.is_empty() && custom_loaded() && !has_query;
+    let no_matches = builtin_views.is_empty() && custom_views.is_empty() && has_query;
+
+    rsx! {
+        div {
+            class: "p-4 flex flex-col gap-3",
+            div {
+                class: "flex items-center justify-between gap-2",
+                h4 {
+                    class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
+                    "Providers & Models"
+                }
+                button {
+                    class: "text-[11px] px-2 py-0.5 rounded border border-gold/50 text-gold hover:bg-gold/10 flex-shrink-0",
+                    onclick: move |_| show_catalog.set(true),
+                    "+ Add provider"
+                }
+            }
+            p {
+                class: "text-xs text-gray-500",
+                if nothing_configured {
+                    "Saturn calls LLMs with your keys — encrypted at rest, never echoed."
+                } else {
+                    "Saturn calls LLMs with your keys — encrypted at rest, never echoed. Expand a provider for its usable models and per-model context limits."
+                }
+            }
+            if !nothing_configured {
+                input {
+                    class: "bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold",
+                    r#type: "text",
+                    placeholder: "Search providers & models…",
+                    value: "{query}",
+                    oninput: move |evt| search.set(evt.value()),
+                }
+            }
+            div {
+                class: "flex flex-col gap-1.5 pr-1",
+                if nothing_configured {
+                    p { class: "text-[11px] text-mute", "No providers configured yet. Add one to dispatch agents to its models." }
+                }
+                if no_matches {
+                    p { class: "text-[11px] text-mute", "No models match \"{query}\"." }
+                }
+                for view in builtin_views {
+                    ProviderRow {
+                        key: "{view.id}",
+                        provider_id: view.id,
+                        provider_label: view.label,
+                        has_key: view.has_key,
+                        rows: view.rows,
+                        force_open: view.force_open,
+                        overrides: overrides.clone(),
+                        global: global.clone(),
+                        on_removed: move |id: &'static str| {
+                            pending_builtins.write().remove(id);
+                        },
+                    }
+                }
+                for view in custom_views {
+                    CustomProviderRow {
+                        key: "{view.provider.id}",
+                        provider: view.provider.clone(),
+                        rows: view.rows,
+                        force_open: view.force_open,
+                        overrides: overrides.clone(),
+                        global: global.clone(),
+                        on_changed: move |_| { reload += 1; },
+                    }
+                }
+            }
+            if show_catalog() {
+                ProviderCatalogDialog {
+                    configured: PROVIDERS
+                        .iter()
+                        .filter(|p| summary.get(p.id) || pending.contains(&p.id))
+                        .map(|p| p.id)
+                        .collect::<Vec<_>>(),
+                    custom_names: custom_list
+                        .iter()
+                        .map(|c| c.display_name.clone())
+                        .collect::<Vec<_>>(),
+                    on_close: move |_| show_catalog.set(false),
+                    on_pick_builtin: move |id: &'static str| {
+                        show_catalog.set(false);
+                        pending_builtins.write().add(id);
+                    },
+                    on_pick_custom: move |(name, url): (String, String)| {
+                        show_catalog.set(false);
+                        add_prefill.set(Some((name, url)));
+                    },
+                }
+            }
+            if let Some((name, url)) = add_prefill.read().clone() {
+                AddProviderModal {
+                    prefill_name: name,
+                    prefill_url: url,
+                    on_close: move |_| add_prefill.set(None),
+                    on_saved: move |_| {
+                        add_prefill.set(None);
+                        reload += 1;
+                    },
+                }
+            }
+        }
+    }
+}
+
+struct ProviderView {
+    id: &'static str,
+    label: &'static str,
+    has_key: bool,
+    rows: Vec<ModelContextRow>,
+    force_open: bool,
+}
+
+struct CustomView {
+    provider: CustomProvider,
+    rows: Vec<ModelContextRow>,
+    force_open: bool,
+}
+
+#[component]
+fn ProviderRow(
+    provider_id: &'static str,
+    provider_label: &'static str,
+    has_key: bool,
+    rows: Vec<ModelContextRow>,
+    force_open: bool,
+    overrides: HashMap<String, ModelContextOverride>,
+    global: GlobalContextConfig,
+    on_removed: EventHandler<&'static str>,
+) -> Element {
+    let mut provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let mut pending_builtins = use_context::<Signal<PendingBuiltinKeysState>>();
+    let mut open = use_signal(|| false);
+    // Reveals the key-entry input for a keyed provider (zero-downtime rotation).
+    let mut show_update = use_signal(|| false);
+    // A pending built-in (no key yet) auto-expands to its key entry.
+    let expanded = open() || force_open || !has_key;
+    // Chevron toggles nothing while the row is force-expanded (search or
+    // keyless-pending) — dim it in those states.
+    let toggle_locked = force_open || !has_key;
+    let chevron = if expanded { "\u{25be}" } else { "\u{25b8}" };
+    let chevron_class = if toggle_locked {
+        "text-[10px] text-mute w-2 flex-shrink-0 opacity-30"
+    } else {
+        "text-[10px] text-mute w-2 flex-shrink-0"
+    };
+
+    rsx! {
+        div {
+            class: "flex flex-col rounded border border-gray-800 bg-gray-800/20",
+            div {
+                class: "flex items-center gap-2 px-2 py-1.5",
+                button {
+                    class: "flex items-center gap-2 min-w-0 flex-1 text-left",
+                    onclick: move |_| if !toggle_locked { open.toggle() },
+                    span { class: "{chevron_class}", "{chevron}" }
+                    span { class: "text-xs text-cream font-semibold truncate", "{provider_label}" }
+                }
+                if has_key {
+                    span {
+                        class: "flex items-center gap-1 text-[10px] text-mute flex-shrink-0",
+                        title: "Key set",
+                        span { class: "w-1.5 h-1.5 rounded-full bg-emerald-400" }
+                        "key ••••"
+                    }
+                } else {
+                    span {
+                        class: "flex items-center gap-1 text-[10px] text-mute flex-shrink-0",
+                        span { class: "w-1.5 h-1.5 rounded-full bg-amber-400" }
+                        "needs key"
+                    }
+                    // Pending keyless built-in: let the user drop it back to the catalog.
+                    button {
+                        class: "text-mute hover:text-cream text-sm leading-none flex-shrink-0",
+                        title: "Cancel",
+                        onclick: move |_| on_removed.call(provider_id),
+                        "\u{00d7}"
+                    }
+                }
+            }
+            if expanded {
+                div {
+                    class: "flex flex-col gap-1.5 px-2 pb-2 pt-0.5",
+                    if !has_key {
+                        // Save flips the row to keyed at once (no wait on SSE) and
+                        // prunes the now-stale pending entry.
+                        ProviderKeyInput {
+                            provider_id,
+                            provider_label,
+                            on_saved: move |_| {
+                                provider_keys.write().summary.set(provider_id, true);
+                                pending_builtins.write().remove(provider_id);
+                            },
+                        }
+                    } else {
+                        if rows.is_empty() {
+                            p { class: "text-[10px] text-mute", "No usable models from this provider yet." }
+                        } else {
+                            for row in rows {
+                                ModelRowEditor {
+                                    key: "{row.key}",
+                                    model_key: row.key.clone(),
+                                    concrete_id: row.concrete_id.clone(),
+                                    aliases: row.aliases.clone(),
+                                    current: overrides.get(&row.key).cloned(),
+                                    global: global.clone(),
+                                }
+                            }
+                        }
+                        if show_update() {
+                            ProviderKeyInput {
+                                provider_id,
+                                provider_label,
+                                on_saved: move |_| show_update.set(false),
+                            }
+                        }
+                        // Search force-open lists filtered models only — hide the
+                        // key actions so they can't read as a result.
+                        if !force_open {
+                            div {
+                                class: "flex justify-end gap-1 border-t border-gray-800 mt-1 pt-1.5",
+                                button {
+                                    class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800/60",
+                                    onclick: move |_| show_update.toggle(),
+                                    if show_update() { "Cancel update" } else { "Update key" }
+                                }
+                                KeyRemoveRow { provider_id, provider_label, on_removed }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Custom-provider row: its own key (URL + Remove), model-chip management, and
+/// per-model context editors — the full custom-provider surface in one place.
+#[component]
+fn CustomProviderRow(
+    provider: CustomProvider,
+    rows: Vec<ModelContextRow>,
+    force_open: bool,
+    overrides: HashMap<String, ModelContextOverride>,
+    global: GlobalContextConfig,
+    on_changed: EventHandler<()>,
+) -> Element {
+    let mut open = use_signal(|| false);
+    let mut removing = use_signal(|| false);
+    let mut show_update = use_signal(|| false);
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let expanded = open() || force_open;
+    let chevron = if expanded { "\u{25be}" } else { "\u{25b8}" };
+    let chevron_class = if force_open {
+        "text-[10px] text-mute w-2 flex-shrink-0 opacity-30"
+    } else {
+        "text-[10px] text-mute w-2 flex-shrink-0"
+    };
+
+    let pid = provider.id.clone();
+    let pname = provider.display_name.clone();
+    let on_remove = move |_| {
+        if removing() {
+            return;
+        }
+        let msg = format!(
+            "Remove provider “{pname}”? Its models leave the picker and agents pinned to them will error on the next dispatch."
+        );
+        let confirmed = web_sys::window()
+            .and_then(|w| w.confirm_with_message(&msg).ok())
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        removing.set(true);
+        let pid = pid.clone();
+        let pname = pname.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::delete_custom_provider(&pid).await {
+                Ok(()) => {
+                    toasts
+                        .write()
+                        .push(ToastKind::Info, format!("Removed “{pname}”"));
+                    on_changed.call(());
+                }
+                Err(e) => report_api_error(&mut toasts, "Remove custom provider", e),
+            }
+            if let Ok(mut r) = removing.try_write() {
+                *r = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "flex flex-col rounded border border-gray-800 bg-gray-800/20",
+            div {
+                class: "flex items-center gap-2 px-2 py-1.5",
+                button {
+                    class: "flex items-center gap-2 min-w-0 flex-1 text-left",
+                    onclick: move |_| if !force_open { open.toggle() },
+                    span { class: "{chevron_class}", "{chevron}" }
+                    span { class: "text-xs text-cream font-semibold truncate", "{provider.display_name}" }
+                }
+                if provider.has_key {
+                    span {
+                        class: "flex items-center gap-1 text-[10px] text-mute flex-shrink-0",
+                        title: "Key set",
+                        span { class: "w-1.5 h-1.5 rounded-full bg-emerald-400" }
+                        "key ••••"
+                    }
+                } else {
+                    span {
+                        class: "flex items-center gap-1 text-[10px] text-mute flex-shrink-0",
+                        title: "Needs key",
+                        span { class: "w-1.5 h-1.5 rounded-full bg-amber-400" }
+                        "needs key"
+                    }
+                }
+                span { class: "text-[10px] text-mute flex-shrink-0", "custom" }
+            }
+            if expanded {
+                div {
+                    class: "flex flex-col gap-2 px-2 pb-2 pt-0.5",
+                    span {
+                        class: "text-[10px] text-gray-600 truncate min-w-0",
+                        title: "{provider.base_url}",
+                        "{truncate_text(&provider.base_url, 40)}"
+                    }
+                    // Search force-open lists filtered context editors only —
+                    // hide chips, add-model, and key actions so none can read
+                    // as a search result (matches ProviderRow).
+                    if !force_open {
+                        if provider.models.is_empty() {
+                            span { class: "text-[10px] text-amber-400/70", "No models attached yet — add one by id below." }
+                        } else {
+                            span { class: "text-[10px] uppercase tracking-wide text-gray-400", "Attached models" }
+                            div {
+                                class: "flex flex-wrap gap-1",
+                                for m in provider.models.iter() {
+                                    CustomModelChip {
+                                        key: "{m.id}",
+                                        model_pk: m.id.clone(),
+                                        label: m.display_label.clone(),
+                                        on_changed,
+                                    }
+                                }
+                            }
+                        }
+                        AddCustomModelRow {
+                            provider_id: provider.id.clone(),
+                            on_changed,
+                        }
+                    }
+                    if !rows.is_empty() {
+                        div {
+                            class: "flex flex-col gap-1.5 border-t border-gray-800 pt-1.5",
+                            span { class: "text-[10px] uppercase tracking-wide text-gray-400", "Context limits" }
+                            for row in rows {
+                                ModelRowEditor {
+                                    key: "{row.key}",
+                                    model_key: row.key.clone(),
+                                    concrete_id: row.concrete_id.clone(),
+                                    aliases: row.aliases.clone(),
+                                    current: overrides.get(&row.key).cloned(),
+                                    global: global.clone(),
+                                }
+                            }
+                        }
+                    }
+                    if !force_open {
+                        if show_update() {
+                            CustomKeyUpdateRow {
+                                provider: provider.clone(),
+                                on_saved: move |_| show_update.set(false),
+                            }
+                        }
+                        div {
+                            class: "flex justify-end gap-1 border-t border-gray-800 pt-1.5",
+                            button {
+                                class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800/60",
+                                onclick: move |_| show_update.toggle(),
+                                if show_update() { "Cancel update" } else { "Update key" }
+                            }
+                            button {
+                                class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40 disabled:opacity-50",
+                                disabled: removing(),
+                                onclick: on_remove,
+                                if removing() { "Removing…" } else { "Remove provider" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn CustomModelChip(model_pk: String, label: String, on_changed: EventHandler<()>) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut removing = use_signal(|| false);
+
+    let on_delete = move |_| {
+        if removing() {
+            return;
+        }
+        removing.set(true);
+        let model_pk = model_pk.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::delete_custom_model(&model_pk).await {
+                Ok(()) => on_changed.call(()),
+                Err(e) => report_api_error(&mut toasts, "Remove custom model", e),
+            }
+            if let Ok(mut r) = removing.try_write() {
+                *r = false;
+            }
+        });
+    };
+
+    rsx! {
+        span {
+            class: "inline-flex items-center gap-1 text-[10px] text-mute bg-gray-800/60 border border-gray-700 rounded px-1.5 py-0.5",
+            span { class: "font-mono truncate max-w-[140px]", "{label}" }
+            button {
+                class: "text-rose-300/80 hover:text-rose-200 disabled:opacity-50 leading-none",
+                disabled: removing(),
+                onclick: on_delete,
+                "\u{00d7}"
+            }
+        }
+    }
+}
+
+/// Inline key rotation for a custom provider — PUTs the new key with the
+/// existing metadata so the attached model list survives (no delete-recreate).
+#[component]
+fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
     let mut key_input = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
-
-    let summary = provider_keys.read().summary.clone();
-    let any_set = summary.any_set();
+    let prop_provider = provider;
+    let mut provider = use_signal(|| prop_provider.clone());
+    // Component reuse: resync the stashed copy on prop change, or a rotation
+    // mid-edit PUTs the pre-reload base_url/wire_protocol back.
+    if *provider.peek() != prop_provider {
+        provider.set(prop_provider);
+    }
 
     let mut do_save = move || {
         if saving() {
@@ -28,29 +572,30 @@ pub fn ProviderKeysSection() -> Element {
             error_msg.set(Some("Paste a key first.".into()));
             return;
         }
-        let provider = selected_provider.read().clone();
-        // Snapshot old state first — server UPSERTs return 204 either way,
-        // so this is the only way to tell updated vs saved.
-        let was_set = provider_keys.read().summary.get(&provider);
         saving.set(true);
         error_msg.set(None);
-        // Local signals die if the modal unmounts mid-save; use try_write(),
-        // not .set(), to avoid a panic. `toasts` is context, .write() is safe.
+        let p = provider.peek().clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match api::set_provider_key(&provider, &value).await {
+            match api::update_custom_provider_key(
+                &p.id,
+                &p.display_name,
+                &p.base_url,
+                &p.wire_protocol,
+                &value,
+            )
+            .await
+            {
                 Ok(()) => {
                     if let Ok(mut k) = key_input.try_write() {
                         *k = String::new();
                     }
-                    let verb = if was_set { "updated" } else { "saved" };
                     toasts.write().push(
                         ToastKind::Success,
-                        format!("{} key {verb}", label_for(&provider)),
+                        format!("“{}” key updated", p.display_name),
                     );
+                    on_saved.call(());
                 }
                 Err(e) => {
-                    // error_msg is user-facing; log the raw wire error to console.
-                    web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
                     if let Ok(mut em) = error_msg.try_write() {
                         *em = Some(friendly_byok_error(&e));
                     }
@@ -64,74 +609,202 @@ pub fn ProviderKeysSection() -> Element {
 
     rsx! {
         div {
-            class: "p-4 flex flex-col gap-3",
-            h4 {
-                class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
-                "API Keys"
-            }
-            p {
-                class: "text-xs text-gray-500",
-                "Saturn calls LLMs with your keys. Encrypted at rest, never echoed back."
-            }
+            class: "flex flex-col gap-1.5",
             div {
-                class: "flex flex-col gap-2",
+                class: "flex gap-2",
+                input {
+                    r#type: "password",
+                    autocomplete: "off",
+                    spellcheck: "false",
+                    placeholder: "Paste new key…",
+                    class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
+                    value: "{key_input.read()}",
+                    oninput: move |evt| key_input.set(evt.value()),
+                    onkeydown: move |evt: KeyboardEvent| {
+                        if evt.key() == Key::Enter {
+                            evt.prevent_default();
+                            do_save();
+                        }
+                    },
+                }
+                button {
+                    class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
+                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
+                    disabled: saving(),
+                    onclick: move |_| do_save(),
+                    if saving() { "Saving…" } else { "Save" }
+                }
+            }
+            if let Some(ref err) = *error_msg.read() {
+                p { class: "text-xs text-red-400", "{err}" }
+            }
+        }
+    }
+}
+
+/// Inline "add model by id" for an expanded custom provider — attaches a model
+/// without the delete-and-recreate round trip. Label defaults to the id.
+#[component]
+fn AddCustomModelRow(provider_id: String, on_changed: EventHandler<()>) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut model_id = use_signal(String::new);
+    let mut adding = use_signal(|| false);
+    // Stash the id in a signal so both handlers can share one Copy closure.
+    let provider_id = use_signal(|| provider_id);
+
+    let mut do_add = move || {
+        if adding() {
+            return;
+        }
+        let id = model_id.read().trim().to_string();
+        if id.is_empty() {
+            return;
+        }
+        adding.set(true);
+        let pid = provider_id.peek().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::add_custom_model(&pid, &id, &id).await {
+                Ok(_) => {
+                    if let Ok(mut m) = model_id.try_write() {
+                        *m = String::new();
+                    }
+                    on_changed.call(());
+                }
+                Err(e) => report_api_error(&mut toasts, "Add custom model", &e),
+            }
+            if let Ok(mut a) = adding.try_write() {
+                *a = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "flex gap-2",
+            input {
+                r#type: "text",
+                autocomplete: "off",
+                spellcheck: "false",
+                placeholder: "Add model by id…",
+                class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-[11px] rounded px-2 py-1 font-mono focus:outline-none focus:border-gold",
+                value: "{model_id.read()}",
+                oninput: move |e| model_id.set(e.value()),
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key() == Key::Enter {
+                        e.prevent_default();
+                        do_add();
+                    }
+                },
+            }
+            button {
+                class: "text-[11px] px-2 py-1 rounded border border-gray-700 text-mute hover:text-cream hover:border-gray-600 disabled:opacity-50 flex-shrink-0",
+                disabled: adding(),
+                onclick: move |_| do_add(),
+                if adding() { "Adding…" } else { "Add" }
+            }
+        }
+    }
+}
+
+/// Searchable add-provider catalog: built-ins add a key row; presets and the
+/// manual option open the custom create flow prefilled.
+#[component]
+fn ProviderCatalogDialog(
+    configured: Vec<&'static str>,
+    custom_names: Vec<String>,
+    on_close: EventHandler<()>,
+    on_pick_builtin: EventHandler<&'static str>,
+    on_pick_custom: EventHandler<(String, String)>,
+) -> Element {
+    use crate::components::shell::ModalBackdrop;
+
+    let mut query = use_signal(String::new);
+    let custom_refs: Vec<&str> = custom_names.iter().map(String::as_str).collect();
+    let entries = search_catalog(&query.read(), &configured, &custom_refs);
+
+    rsx! {
+        ModalBackdrop {
+            on_close: move |_| on_close.call(()),
+            backdrop_class: "fixed inset-0 bg-black/50 z-[60] flex items-center justify-center".to_string(),
+            div {
+                class: "relative shadow-2xl w-[420px] max-h-[80vh] flex flex-col",
+                style: "background-color: rgba(20,26,36,0.92); backdrop-filter: blur(8px); border: 1px solid rgba(212,168,87,0.55); border-radius: 2px;",
+                span { class: "brk tl" }
+                span { class: "brk tr" }
+                span { class: "brk bl" }
+                span { class: "brk br" }
                 div {
-                    class: "flex gap-2",
-                    select {
-                        class: "flex-shrink-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold",
-                        value: "{selected_provider.read()}",
-                        onchange: move |evt| selected_provider.set(evt.value()),
-                        for p in PROVIDERS {
-                            option { value: "{p.id}", "{p.label}" }
+                    class: "flex items-center justify-between p-4 border-b border-gray-700",
+                    div {
+                        class: "flex items-center gap-2",
+                        span { class: "w-1.5 h-1.5 bg-gold", style: "border-radius: 1px;" }
+                        h3 {
+                            class: "font-mono text-[11px] text-cream font-bold",
+                            style: "letter-spacing: 0.22em;",
+                            "ADD PROVIDER"
                         }
                     }
-                    input {
-                        r#type: "password",
-                        autocomplete: "off",
-                        spellcheck: "false",
-                        placeholder: "Paste API key…",
-                        class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
-                        value: "{key_input.read()}",
-                        oninput: move |evt| key_input.set(evt.value()),
-                        onkeydown: move |evt: KeyboardEvent| {
-                            if evt.key() == Key::Enter {
-                                evt.prevent_default();
-                                do_save();
-                            }
-                        },
-                    }
                     button {
-                        class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
-                        class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
-                        disabled: saving(),
-                        onclick: move |_| do_save(),
-                        if saving() { "Saving…" } else { "Save" }
+                        class: "text-mute hover:text-cream text-lg leading-none",
+                        onclick: move |_| on_close.call(()),
+                        "\u{00d7}"
                     }
                 }
-                if let Some(ref err) = *error_msg.read() {
-                    p { class: "text-xs text-red-400", "{err}" }
-                }
-            }
-            if any_set {
                 div {
-                    class: "flex flex-col gap-1.5 pt-1",
-                    for p in PROVIDERS.iter().filter(|p| summary.get(p.id)) {
-                        ProviderKeyRow { provider_id: p.id, provider_label: p.label }
+                    class: "p-4 flex flex-col gap-2",
+                    input {
+                        class: "w-full bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 focus:outline-none focus:border-gold",
+                        r#type: "text",
+                        placeholder: "Search providers…",
+                        value: "{query.read()}",
+                        oninput: move |e| query.set(e.value()),
                     }
-                }
-            // A dispatchable custom provider keeps agents working keyless here.
-            } else if !models.read().any_dispatchable() {
-                p {
-                    class: "text-[11px] text-amber-400/80 pt-1",
-                    "No keys set. Agents will error on dispatch until you add one."
+                    div {
+                        class: "flex flex-col gap-1 overflow-y-auto max-h-[52vh]",
+                        if entries.is_empty() {
+                            p { class: "text-[11px] text-mute", "No providers match." }
+                        }
+                        for entry in entries {
+                            button {
+                                key: "{entry.label}",
+                                class: if entry.configured {
+                                    "flex items-center justify-between gap-2 text-left px-2 py-1.5 rounded border border-gray-800 opacity-50 cursor-default"
+                                } else {
+                                    "flex items-center justify-between gap-2 text-left px-2 py-1.5 rounded border border-gray-800 hover:border-gold/50 hover:bg-gray-800/40"
+                                },
+                                disabled: entry.configured,
+                                onclick: {
+                                    let action = entry.action.clone();
+                                    move |_| match &action {
+                                        CatalogAction::Builtin { id } => on_pick_builtin.call(id),
+                                        CatalogAction::Preset { name, base_url } => {
+                                            on_pick_custom.call((name.to_string(), base_url.to_string()))
+                                        }
+                                        CatalogAction::Custom => on_pick_custom.call((String::new(), String::new())),
+                                    }
+                                },
+                                span { class: "text-xs text-cream truncate", "{entry.label}" }
+                                span {
+                                    class: "text-[10px] text-mute flex-shrink-0",
+                                    if entry.configured { "Added" } else { "{entry.action.tag()}" }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+/// Destructive key removal, shown in a provider's expanded action row so the
+/// header stays a clean scan line of dot + `key ••••`.
 #[component]
-fn ProviderKeyRow(provider_id: &'static str, provider_label: &'static str) -> Element {
+fn KeyRemoveRow(
+    provider_id: &'static str,
+    provider_label: &'static str,
+    on_removed: EventHandler<&'static str>,
+) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut removing = use_signal(|| false);
 
@@ -151,12 +824,14 @@ fn ProviderKeyRow(provider_id: &'static str, provider_label: &'static str) -> El
         removing.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::delete_provider_key(provider_id).await {
-                Ok(()) => toasts
-                    .write()
-                    .push(ToastKind::Info, format!("{provider_label} key removed")),
+                Ok(()) => {
+                    toasts
+                        .write()
+                        .push(ToastKind::Info, format!("{provider_label} key removed"));
+                    on_removed.call(provider_id);
+                }
                 Err(e) => report_api_error(&mut toasts, "Remove provider key", e),
             }
-            // try_write — row may be unmounted by SSE re-render when any_set flips.
             if let Ok(mut r) = removing.try_write() {
                 *r = false;
             }
@@ -164,20 +839,102 @@ fn ProviderKeyRow(provider_id: &'static str, provider_label: &'static str) -> El
     };
 
     rsx! {
-        div {
-            class: "flex items-center justify-between gap-2 text-xs px-2 py-1.5 bg-gray-800/40 border border-gray-800 rounded",
-            div {
-                class: "flex items-center gap-2 min-w-0",
-                span {
-                    class: "w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0",
+        button {
+            class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40 disabled:opacity-50",
+            disabled: removing(),
+            onclick: on_remove,
+            if removing() { "Removing…" } else { "Remove key" }
+        }
+    }
+}
+
+#[component]
+fn ProviderKeyInput(
+    provider_id: &'static str,
+    provider_label: &'static str,
+    #[props(default)] on_saved: Option<EventHandler<()>>,
+) -> Element {
+    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut key_input = use_signal(String::new);
+    let mut saving = use_signal(|| false);
+    let mut error_msg = use_signal(|| None::<String>);
+
+    let mut do_save = move || {
+        if saving() {
+            return;
+        }
+        let value = key_input.read().trim().to_string();
+        if value.is_empty() {
+            error_msg.set(Some("Paste a key first.".into()));
+            return;
+        }
+        // Snapshot old state first — server UPSERTs return 204 either way,
+        // so this is the only way to tell updated vs saved.
+        let was_set = provider_keys.read().summary.get(provider_id);
+        saving.set(true);
+        error_msg.set(None);
+        // Local signals die if the modal unmounts mid-save; use try_write(),
+        // not .set(), to avoid a panic. `toasts` is context, .write() is safe.
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::set_provider_key(provider_id, &value).await {
+                Ok(()) => {
+                    if let Ok(mut k) = key_input.try_write() {
+                        *k = String::new();
+                    }
+                    let verb = if was_set { "updated" } else { "saved" };
+                    toasts.write().push(
+                        ToastKind::Success,
+                        format!("{} key {verb}", label_for(provider_id)),
+                    );
+                    if let Some(cb) = on_saved {
+                        cb.call(());
+                    }
                 }
-                span { class: "text-cream truncate", "{provider_label}" }
+                Err(e) => {
+                    // error_msg is user-facing; log the raw wire error to console.
+                    web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
+                    if let Ok(mut em) = error_msg.try_write() {
+                        *em = Some(friendly_byok_error(&e));
+                    }
+                }
             }
-            button {
-                class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40 disabled:opacity-50",
-                disabled: removing(),
-                onclick: on_remove,
-                if removing() { "Removing…" } else { "Remove" }
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
+        });
+    };
+
+    rsx! {
+        div {
+            class: "flex flex-col gap-1.5",
+            div {
+                class: "flex gap-2",
+                input {
+                    r#type: "password",
+                    autocomplete: "off",
+                    spellcheck: "false",
+                    placeholder: "Paste {provider_label} API key…",
+                    class: "flex-1 min-w-0 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
+                    value: "{key_input.read()}",
+                    oninput: move |evt| key_input.set(evt.value()),
+                    onkeydown: move |evt: KeyboardEvent| {
+                        if evt.key() == Key::Enter {
+                            evt.prevent_default();
+                            do_save();
+                        }
+                    },
+                }
+                button {
+                    class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
+                    class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
+                    disabled: saving(),
+                    onclick: move |_| do_save(),
+                    if saving() { "Saving…" } else { "Save" }
+                }
+            }
+            if let Some(ref err) = *error_msg.read() {
+                p { class: "text-xs text-red-400", "{err}" }
             }
         }
     }

@@ -33,6 +33,14 @@ pub fn routes() -> axum::Router<AppState> {
             "/settings/reasoning-effort",
             get(get_reasoning_effort).post(post_reasoning_effort),
         )
+        .route(
+            "/settings/model-context",
+            get(get_model_context).post(post_model_context),
+        )
+        .route(
+            "/settings/model-context/{model}",
+            delete(delete_model_context),
+        )
 }
 
 /// System-prompt-change notice; shared so append + dedup checks can't drift.
@@ -340,6 +348,177 @@ async fn post_reasoning_effort(
     );
 
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_model_context(State(state): State<AppState>) -> Response {
+    let overrides = state
+        .model_context
+        .read()
+        .expect("model_context RwLock poisoned")
+        .clone();
+    Json(serde_json::json!({
+        "overrides": overrides,
+        "global": {
+            "max_tokens": state.config.context.max_tokens,
+            "compact_threshold": state.config.context.compact_threshold,
+            "compact_tail_tokens": state.config.context.compact_tail_tokens,
+        },
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PostModelContextRequest {
+    model: String,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    compact_threshold: Option<usize>,
+    // u64 (not u8) so 91–255+ get the documented 400, not a serde reject.
+    #[serde(default)]
+    retain_percent: Option<u64>,
+}
+
+async fn post_model_context(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(body): Json<PostModelContextRequest>,
+) -> Response {
+    if !state.config.is_valid_model_value(&body.model) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "unknown_model",
+            &format!(
+                "Model `{}` {}. Configure it under `[models.*]` first or pick a built-in.",
+                body.model,
+                crate::config::UNKNOWN_MODEL_VALUE_DETAIL,
+            ),
+        );
+    }
+
+    let retain_percent = match body.retain_percent {
+        Some(p) => match u8::try_from(p) {
+            Ok(p) if crate::config::RETAIN_PERCENT_RANGE.contains(&p) => Some(p),
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_retain_percent",
+                    "`retain_percent` must be between 1 and 90.",
+                );
+            }
+        },
+        None => None,
+    };
+    let ovr = crate::config::ModelContextOverride {
+        max_tokens: body.max_tokens,
+        compact_threshold: body.compact_threshold,
+        retain_percent,
+    };
+    if ovr.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_override",
+            "Provide at least one of `max_tokens`, `compact_threshold`, `retain_percent` (DELETE removes an override).",
+        );
+    }
+    if matches!(ovr.max_tokens, Some(v) if v < crate::config::MIN_CONTEXT_TOKENS) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_max_tokens",
+            "`max_tokens` must be at least 1000.",
+        );
+    }
+    if matches!(ovr.compact_threshold, Some(v) if v < crate::config::MIN_CONTEXT_TOKENS) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_compact_threshold",
+            "`compact_threshold` must be at least 1000.",
+        );
+    }
+    // POST replaces the override, so a threshold-only body resolves against
+    // the global max — validate that pairing too, or the stored value is
+    // silently clamped at dispatch while GET reports it verbatim.
+    if let Some(threshold) = ovr.compact_threshold {
+        let effective_max = ovr.max_tokens.unwrap_or(state.config.context.max_tokens);
+        if threshold >= effective_max {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "contradictory_override",
+                "`compact_threshold` must be less than `max_tokens` (the override's, or the global default when unset).",
+            );
+        }
+    }
+
+    // Canonical key: an alias and its concrete target share one override.
+    let canonical = state.config.resolve_model(&body.model);
+
+    let _write_guard = state.model_context_write.lock().await;
+    let mut overrides = match db::get_model_context_overrides_strict(&state.pool).await {
+        Ok(map) => map,
+        Err(e) => return db_error(e),
+    };
+    overrides.insert(canonical.clone(), ovr.clone());
+    if let Err(e) = db::set_model_context_overrides(&state.pool, &overrides).await {
+        return db_error(e);
+    }
+    swap_model_context(&state, overrides);
+
+    events::emit(
+        &state.events,
+        SystemEvent::SettingsModelContextUpdated {
+            model: canonical,
+            override_config: Some(ovr),
+            set_by_user_id: user.id.clone(),
+        },
+    );
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn delete_model_context(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(model): Path<String>,
+) -> Response {
+    let canonical = state.config.resolve_model(&model);
+
+    let _write_guard = state.model_context_write.lock().await;
+    let mut overrides = match db::get_model_context_overrides_strict(&state.pool).await {
+        Ok(map) => map,
+        Err(e) => return db_error(e),
+    };
+    if overrides.remove(&canonical).is_none() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "no_override",
+            "No context override stored for this model.",
+        );
+    }
+    if let Err(e) = db::set_model_context_overrides(&state.pool, &overrides).await {
+        return db_error(e);
+    }
+    swap_model_context(&state, overrides);
+
+    events::emit(
+        &state.events,
+        SystemEvent::SettingsModelContextUpdated {
+            model: canonical,
+            override_config: None,
+            set_by_user_id: user.id.clone(),
+        },
+    );
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Swaps the freshly-persisted override map into `AppState.model_context`
+/// so the dispatcher sees it on the very next turn.
+fn swap_model_context(state: &AppState, overrides: crate::config::ModelContextOverrides) {
+    let mut guard = state
+        .model_context
+        .write()
+        .expect("model_context RwLock poisoned");
+    *guard = overrides;
 }
 
 /// Reloads tiers from DB and swaps into `AppState.tiers` under the write lock.

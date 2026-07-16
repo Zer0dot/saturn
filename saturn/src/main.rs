@@ -480,6 +480,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::warn!(error = %e, "failed to query orphaned skill forks"),
     }
 
+    // Per-model context overrides from `settings`; Arc<RwLock> so settings-API
+    // writes reach the dispatcher on the very next turn.
+    let model_context = saturn::db::get_model_context_overrides(&pool).await?;
+    let model_context = std::sync::Arc::new(std::sync::RwLock::new(model_context));
+
     // One Arc-backed WatcherRuntime shared between the dispatcher loop (spawns
     // polls) and AppState (cancels an in-flight poll on REST delete).
     let watcher = saturn::watcher::WatcherRuntime::new();
@@ -498,6 +503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatcher_control: dispatcher_control.clone(),
         provider_keys: provider_keys.clone(),
         models_overrides: models_overrides.clone(),
+        model_context: model_context.clone(),
     };
     tokio::spawn(async move {
         run_dispatcher(dispatcher_deps).await;
@@ -517,6 +523,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         provider_keys,
         tiers: resolved_tiers,
         models_overrides,
+        model_context,
+        model_context_write: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
     // Keys/models may have shifted while down — re-point any tier stuck on a
     // model that can no longer dispatch before serving.

@@ -26,6 +26,11 @@ struct ModelEntry {
     label: String,
     /// Display grouping for the picker (provider family or custom name).
     group: String,
+    /// Stable custom-provider id backing this entry; `None` for built-ins.
+    /// Clients group custom rows by this id so same-named or renamed providers
+    /// stay separate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
     /// `builtin` | `custom`.
     source: &'static str,
     /// Display tier hint (`cheap`|`normal`|`powerful`); distinct from `[tiers]`.
@@ -67,6 +72,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                 provider: m.provider.as_str().to_string(),
                 label: m.label.to_string(),
                 group: provider_group_label(m.provider).to_string(),
+                provider_id: None,
                 source: "builtin",
                 tier_hint: m.tier_hint.map(String::from),
                 recommended: m.recommended,
@@ -78,18 +84,19 @@ async fn get_models(State(state): State<AppState>) -> Response {
 
     match db::list_custom_models_for_discovery(&state.pool).await {
         Ok(rows) => {
-            for (group, has_key, genai_name, label, tier_hint) in rows {
+            for row in rows {
                 models.push(ModelEntry {
-                    id: genai_name.clone(),
-                    genai_name,
+                    id: row.genai_name.clone(),
+                    genai_name: row.genai_name,
                     provider: "custom".to_string(),
-                    label,
-                    group,
+                    label: row.label,
+                    group: row.group,
+                    provider_id: Some(row.provider_id),
                     source: "custom",
-                    tier_hint,
+                    tier_hint: row.tier_hint,
                     recommended: false,
                     is_alias: false,
-                    dispatchable: has_key,
+                    dispatchable: row.has_key,
                 });
             }
         }

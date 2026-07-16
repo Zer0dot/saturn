@@ -128,11 +128,9 @@ async fn candidate_rows(state: &AppState) -> Result<Vec<(String, Option<String>)
             }
         }
     }
-    for (_, has_key, genai_name, _, tier_hint) in
-        db::list_custom_models_for_discovery(&state.pool).await?
-    {
-        if has_key {
-            out.push((genai_name, tier_hint));
+    for m in db::list_custom_models_for_discovery(&state.pool).await? {
+        if m.has_key {
+            out.push((m.genai_name, m.tier_hint));
         }
     }
     Ok(out)

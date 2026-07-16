@@ -1,0 +1,305 @@
+use std::collections::HashMap;
+
+use serde::Deserialize;
+
+/// Sparse per-model override from `GET /settings/model-context`; unset
+/// fields fall back to the global `[context]` values server-side.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ModelContextOverride {
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub compact_threshold: Option<u64>,
+    #[serde(default)]
+    pub retain_percent: Option<u8>,
+}
+
+/// Global `[context]` values riding along on the GET — UI placeholders.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct GlobalContextConfig {
+    pub max_tokens: u64,
+    pub compact_threshold: u64,
+    pub compact_tail_tokens: u64,
+}
+
+impl Default for GlobalContextConfig {
+    fn default() -> Self {
+        // Server compile defaults; overwritten by the bootstrap fetch.
+        Self {
+            max_tokens: 200_000,
+            compact_threshold: 160_000,
+            compact_tail_tokens: 30_000,
+        }
+    }
+}
+
+/// Wire shape of `GET /settings/model-context`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ModelContextResponse {
+    #[serde(default)]
+    pub overrides: HashMap<String, ModelContextOverride>,
+    #[serde(default)]
+    pub global: GlobalContextConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelContextState {
+    /// Keyed by resolved genai model string (the canonical override key).
+    pub overrides: HashMap<String, ModelContextOverride>,
+    pub global: GlobalContextConfig,
+    pub loaded: bool,
+    /// In-flight POST/DELETE counter; the SSE refetch skips while non-zero.
+    pub pending: u32,
+}
+
+/// One settings row: a concrete dispatchable model plus the floating
+/// aliases that resolve to it. `key` is the canonical override key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelContextRow {
+    pub key: String,
+    pub concrete_id: String,
+    pub label: String,
+    pub aliases: Vec<String>,
+}
+
+impl ModelContextRow {
+    /// Case-insensitive match on id, label, canonical key, or any alias.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.concrete_id.to_lowercase().contains(&q)
+            || self.label.to_lowercase().contains(&q)
+            || self.key.to_lowercase().contains(&q)
+            || self.aliases.iter().any(|a| a.to_lowercase().contains(&q))
+    }
+}
+
+/// Search view for one provider's model rows: `None` hides the group (a
+/// non-empty query matched nothing here); `Some((rows, force_open))` gives the
+/// rows to show and whether the group must auto-expand. Empty query keeps every
+/// row and leaves expansion to the group's own toggle. A hit on the provider
+/// label keeps the whole group so "anthropic" surfaces the Anthropic models.
+pub fn provider_search_view(
+    rows: &[ModelContextRow],
+    provider_label: &str,
+    query: &str,
+) -> Option<(Vec<ModelContextRow>, bool)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some((rows.to_vec(), false));
+    }
+    if provider_label.to_lowercase().contains(&q) {
+        return Some((rows.to_vec(), true));
+    }
+    let matched: Vec<ModelContextRow> = rows
+        .iter()
+        .filter(|r| r.matches_query(query))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        None
+    } else {
+        Some((matched, true))
+    }
+}
+
+/// Whether a built-in BYOK provider's row should render. Rows show only for
+/// configured providers: a saved key, or an ephemeral pending entry (a built-in
+/// just added from the catalog, awaiting its first key save). Keyless built-ins
+/// are hidden — reachable again via "+ Add provider".
+pub fn builtin_row_visible(has_key: bool, pending: bool) -> bool {
+    has_key || pending
+}
+
+/// Server floor for override token fields (mirrors the POST 400 validation).
+const MIN_CONTEXT_TOKENS: u64 = 1000;
+
+/// Parse the three override inputs (empty = unset) and apply the same
+/// validation the server enforces, so bad values fail before the POST.
+pub fn parse_override_inputs(
+    max_tokens: &str,
+    compact_threshold: &str,
+    retain_percent: &str,
+    global_max: u64,
+) -> Result<ModelContextOverride, String> {
+    let max_tokens = parse_field(max_tokens, "Context limit")?;
+    let compact_threshold = parse_field(compact_threshold, "Compact threshold")?;
+    let retain = parse_field(retain_percent, "Retained history %")?;
+    if matches!(max_tokens, Some(v) if v < MIN_CONTEXT_TOKENS) {
+        return Err("Context limit must be at least 1000".into());
+    }
+    if matches!(compact_threshold, Some(v) if v < MIN_CONTEXT_TOKENS) {
+        return Err("Compact threshold must be at least 1000".into());
+    }
+    let retain_percent = match retain {
+        Some(p) if !(1..=90).contains(&p) => {
+            return Err("Retained history % must be between 1 and 90".into())
+        }
+        Some(p) => Some(p as u8),
+        None => None,
+    };
+    // Mirrors the server: POST replaces the whole override, so a
+    // threshold-only value resolves against the global max.
+    if let Some(t) = compact_threshold {
+        let effective_max = max_tokens.unwrap_or(global_max);
+        if t >= effective_max {
+            return Err("Compact threshold must be below the context limit".into());
+        }
+    }
+    Ok(ModelContextOverride {
+        max_tokens,
+        compact_threshold,
+        retain_percent,
+    })
+}
+
+fn parse_field(s: &str, name: &str) -> Result<Option<u64>, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    t.parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("{name} must be a whole number"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row() -> ModelContextRow {
+        ModelContextRow {
+            key: "openai::kimi-k2.6".into(),
+            concrete_id: "kimi-k2.6".into(),
+            label: "Kimi K2.6 (Moonshot)".into(),
+            aliases: vec!["kimi".into()],
+        }
+    }
+
+    #[test]
+    fn matches_query_hits_id_label_key_and_alias() {
+        assert!(row().matches_query("k2.6"));
+        assert!(row().matches_query("MOONSHOT"));
+        assert!(row().matches_query("openai::"));
+        assert!(row().matches_query("kimi"));
+        assert!(!row().matches_query("sonnet"));
+    }
+
+    #[test]
+    fn matches_query_empty_matches_everything() {
+        assert!(row().matches_query(""));
+        assert!(row().matches_query("   "));
+    }
+
+    fn rows() -> Vec<ModelContextRow> {
+        vec![
+            row(),
+            ModelContextRow {
+                key: "claude-opus-4-8".into(),
+                concrete_id: "claude-opus-4-8".into(),
+                label: "Claude Opus 4.8".into(),
+                aliases: vec!["opus".into()],
+            },
+        ]
+    }
+
+    #[test]
+    fn provider_search_view_empty_query_keeps_all_collapsed() {
+        let (shown, force) = provider_search_view(&rows(), "Anthropic", "  ").unwrap();
+        assert_eq!(shown.len(), 2);
+        assert!(!force);
+    }
+
+    #[test]
+    fn provider_search_view_filters_and_force_expands() {
+        let (shown, force) = provider_search_view(&rows(), "Anthropic", "opus").unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].key, "claude-opus-4-8");
+        assert!(force);
+    }
+
+    #[test]
+    fn provider_search_view_hides_group_on_no_match() {
+        assert!(provider_search_view(&rows(), "Anthropic", "gemini").is_none());
+    }
+
+    #[test]
+    fn provider_search_view_provider_label_hit_keeps_all_rows() {
+        let (shown, force) = provider_search_view(&rows(), "Anthropic", "anthropic").unwrap();
+        assert_eq!(shown.len(), 2);
+        assert!(force);
+    }
+
+    #[test]
+    fn provider_search_view_modelless_group_stays_visible_when_idle() {
+        // A visible group with no dispatchable models yet (e.g. keyed built-in
+        // awaiting its first model) still renders under an empty query.
+        assert_eq!(
+            provider_search_view(&[], "Anthropic", ""),
+            Some((Vec::new(), false))
+        );
+    }
+
+    #[test]
+    fn builtin_row_visible_only_for_configured() {
+        assert!(builtin_row_visible(true, false));
+        assert!(builtin_row_visible(false, true));
+        assert!(builtin_row_visible(true, true));
+        assert!(!builtin_row_visible(false, false));
+    }
+
+    #[test]
+    fn parse_override_inputs_empty_fields_are_unset() {
+        let ovr = parse_override_inputs("", "  ", "", 200_000).unwrap();
+        assert!(ovr.max_tokens.is_none());
+        assert!(ovr.compact_threshold.is_none());
+        assert!(ovr.retain_percent.is_none());
+    }
+
+    #[test]
+    fn parse_override_inputs_parses_and_validates() {
+        let ovr = parse_override_inputs("131072", "100000", "20", 200_000).unwrap();
+        assert_eq!(ovr.max_tokens, Some(131_072));
+        assert_eq!(ovr.compact_threshold, Some(100_000));
+        assert_eq!(ovr.retain_percent, Some(20));
+
+        assert!(parse_override_inputs("abc", "", "", 200_000).is_err());
+        assert!(parse_override_inputs("0", "", "", 200_000).is_err());
+        assert!(parse_override_inputs("", "0", "", 200_000).is_err());
+        // Server floor is 1000; 1–999 must fail locally, not as a server 400.
+        assert!(parse_override_inputs("999", "", "", 200_000).is_err());
+        assert!(parse_override_inputs("", "999", "", 200_000).is_err());
+        assert!(parse_override_inputs("1000", "", "", 200_000).is_ok());
+        assert!(parse_override_inputs("2000", "1000", "", 200_000).is_ok());
+        assert!(parse_override_inputs("", "", "0", 200_000).is_err());
+        assert!(parse_override_inputs("", "", "91", 200_000).is_err());
+        assert!(parse_override_inputs("", "", "300", 200_000).is_err());
+        assert!(parse_override_inputs("100000", "100000", "", 200_000).is_err());
+        assert!(parse_override_inputs("", "", "90", 200_000).is_ok());
+    }
+
+    #[test]
+    fn parse_override_inputs_threshold_only_checks_global_max() {
+        // Threshold-only replaces the override, so it pairs with the global
+        // max; an explicit max in the same save wins over the global.
+        assert!(parse_override_inputs("", "250000", "", 200_000).is_err());
+        assert!(parse_override_inputs("", "150000", "", 200_000).is_ok());
+        assert!(parse_override_inputs("300000", "250000", "", 200_000).is_ok());
+    }
+
+    #[test]
+    fn deserializes_model_context_response() {
+        let json = r#"{
+            "overrides": { "claude-sonnet-4-6": { "max_tokens": 300000, "retain_percent": 20 } },
+            "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 }
+        }"#;
+        let resp: ModelContextResponse = serde_json::from_str(json).unwrap();
+        let ovr = &resp.overrides["claude-sonnet-4-6"];
+        assert_eq!(ovr.max_tokens, Some(300_000));
+        assert_eq!(ovr.compact_threshold, None);
+        assert_eq!(ovr.retain_percent, Some(20));
+        assert_eq!(resp.global.compact_tail_tokens, 30_000);
+    }
+}

@@ -423,7 +423,9 @@ mod tests {
             provider: provider.into(),
             label: id.into(),
             group: provider.into(),
+            provider_id: None,
             dispatchable: true,
+            is_alias: false,
         }
     }
 

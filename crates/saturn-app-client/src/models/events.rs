@@ -298,6 +298,16 @@ pub enum SseEvent {
         #[serde(default)]
         provider: String,
     },
+
+    /// Per-model context override set or removed via
+    /// `/settings/model-context`; refetch the GET.
+    #[serde(rename = "settings_model_context_updated")]
+    ModelContextUpdated {
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        set_by_user_id: String,
+    },
 }
 
 #[cfg(test)]

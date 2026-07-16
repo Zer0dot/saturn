@@ -42,6 +42,16 @@ pub fn resolve_agent_model(stored: Option<&str>, config: &Config, tier_default: 
     }
 }
 
+/// Effective per-turn context config: the agent's *resolved* model looked up
+/// in the per-model overrides, per-field fallback to the global `[context]`.
+pub fn resolve_agent_context_config(
+    resolved_model: &str,
+    overrides: &crate::config::ModelContextOverrides,
+    global: &crate::config::ContextConfig,
+) -> crate::config::ContextConfig {
+    crate::config::effective_context_config(global, overrides.get(resolved_model))
+}
+
 /// Per-agent reasoning-effort override wins (incl. explicit `"off"`);
 /// `None`/`""` fall back to the global default.
 pub fn resolve_agent_reasoning_effort(stored: Option<&str>, global_default: &str) -> String {
@@ -125,6 +135,8 @@ pub struct DispatcherDeps {
     /// `[models.X]` override map, shared with the resolver so the pre-LLM
     /// BYOK gate sees custom `api_key_env` models and doesn't false-halt them.
     pub models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
+    /// Per-model context overrides; settings writes propagate live, read per dispatch.
+    pub model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
 }
 
 /// Dispatch slots this tick. Parked sync-`use_skill` callers are excluded
@@ -132,6 +144,90 @@ pub struct DispatcherDeps {
 /// resolve them (deadlock). Forks still count, preserving backpressure.
 fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked: usize) -> usize {
     max_concurrent.saturating_sub(executing.saturating_sub(parked))
+}
+
+/// Shared handles snapshotted once per `run_dispatcher`; the single source
+/// for every per-turn `ExecutorContext`.
+struct TurnDeps {
+    pool: SqlitePool,
+    config: Arc<Config>,
+    events: broadcast::Sender<SystemEvent>,
+    protected_paths: Arc<ProtectedPaths>,
+    client: Client,
+    interrupt_map: InterruptMap,
+    credential_key: Arc<crate::credentials::CredentialKey>,
+    mcp: crate::mcp::McpSupervisor,
+    watcher: crate::watcher::WatcherRuntime,
+    provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
+    models_overrides: Arc<std::sync::RwLock<crate::config::ModelOverridesMap>>,
+    model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
+    scout_tracker: crate::skills::scout::ScoutTracker,
+    skills_prompt_cache: crate::skills::prompt_cache::SkillsPromptCache,
+    sync_parked: crate::skills::sync_wait::SyncParked,
+    github_token_cache: crate::github_app::GithubTokenCache,
+}
+
+/// Builds the per-turn `ExecutorContext`. `context_config` is read from the
+/// live per-model overrides against the agent's *resolved* model, so a
+/// settings write is honored on the very next dispatched turn.
+fn build_turn_context(
+    turn: &TurnDeps,
+    agent: &Agent,
+    tiers_snapshot: ResolvedTiers,
+    agent_sandbox: Arc<SandboxPolicy>,
+    workspace_dir: Option<PathBuf>,
+    shared_dir: Option<PathBuf>,
+) -> ExecutorContext {
+    // Stored model is alias-shaped; resolve so genai gets a namespaced
+    // adapter::model and the pre-LLM key gate can extract the adapter.
+    let agent_model = resolve_agent_model(
+        agent.model.as_deref(),
+        &turn.config,
+        &tiers_snapshot.default_model,
+    );
+    // Per-agent override wins; genai no-ops for models that can't reason.
+    let agent_reasoning_effort = resolve_agent_reasoning_effort(
+        agent.reasoning_effort.as_deref(),
+        &tiers_snapshot.reasoning_effort,
+    );
+    let agent_context_config = {
+        let overrides = turn
+            .model_context
+            .read()
+            .expect("model_context RwLock poisoned");
+        resolve_agent_context_config(&agent_model, &overrides, &turn.config.context)
+    };
+    ExecutorContext {
+        pool: turn.pool.clone(),
+        model: Arc::new(agent_model),
+        reasoning_effort: Arc::new(agent_reasoning_effort),
+        tools_config: turn.config.tools.clone(),
+        workspace_config: turn.config.workspace.clone(),
+        limits_config: turn.config.limits.clone(),
+        skills_config: turn.config.skills.clone(),
+        mcp_config: turn.config.mcp.clone(),
+        api_config: turn.config.api.clone(),
+        context_config: agent_context_config,
+        uploads_dir: canonicalize_uploads_dir(&turn.config.uploads.dir),
+        events: turn.events.clone(),
+        sandbox: agent_sandbox,
+        protected_paths: turn.protected_paths.clone(),
+        client: turn.client.clone(),
+        resolved_tiers: Arc::new(tiers_snapshot),
+        workspace_dir,
+        shared_dir,
+        credential_key: turn.credential_key.clone(),
+        mcp: turn.mcp.clone(),
+        interrupt_map: turn.interrupt_map.clone(),
+        provider_keys: turn.provider_keys.clone(),
+        models_overrides: turn.models_overrides.clone(),
+        scout_tracker: turn.scout_tracker.clone(),
+        skills_prompt_cache: turn.skills_prompt_cache.clone(),
+        sync_parked: turn.sync_parked.clone(),
+        watcher_runtime: turn.watcher.clone(),
+        github_config: turn.config.github.clone(),
+        github_token_cache: turn.github_token_cache.clone(),
+    }
 }
 
 /// Main dispatcher loop. Runs forever until the process is killed.
@@ -151,6 +247,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         dispatcher_control,
         provider_keys,
         models_overrides,
+        model_context,
     } = deps;
     // Skill-scout fire tracker — process-lifetime, in-memory (resets on restart).
     let scout_tracker = crate::skills::scout::new_tracker();
@@ -162,6 +259,24 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
     let sync_parked = crate::skills::sync_wait::new_parked();
     // Process-lifetime GitHub-App token cache shared across agent turns.
     let github_token_cache = crate::github_app::GithubTokenCache::new();
+    let turn_deps = TurnDeps {
+        pool: pool.clone(),
+        config: config.clone(),
+        events: events.clone(),
+        protected_paths: protected_paths.clone(),
+        client: client.clone(),
+        interrupt_map: interrupt_map.clone(),
+        credential_key: credential_key.clone(),
+        mcp: mcp.clone(),
+        watcher: watcher.clone(),
+        provider_keys: provider_keys.clone(),
+        models_overrides: models_overrides.clone(),
+        model_context: model_context.clone(),
+        scout_tracker: scout_tracker.clone(),
+        skills_prompt_cache: skills_prompt_cache.clone(),
+        sync_parked: sync_parked.clone(),
+        github_token_cache: github_token_cache.clone(),
+    };
     let poll_interval = Duration::from_millis(config.dispatcher.poll_interval_ms);
     info!(
         "Dispatcher starting: poll={}ms, max_concurrent={}, default_model={}",
@@ -428,18 +543,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 .read()
                 .expect("tiers RwLock poisoned")
                 .clone();
-            // Stored model is alias-shaped; resolve so genai gets a namespaced
-            // adapter::model and the pre-LLM key gate can extract the adapter.
-            let agent_model = resolve_agent_model(
-                agent.model.as_deref(),
-                &config,
-                &tiers_snapshot.default_model,
-            );
-            // Per-agent override wins; genai no-ops for models that can't reason.
-            let agent_reasoning_effort = resolve_agent_reasoning_effort(
-                agent.reasoning_effort.as_deref(),
-                &tiers_snapshot.reasoning_effort,
-            );
 
             // Compute per-agent workspace directory and sandbox
             let (workspace_dir, shared_dir, agent_sandbox) = if config.workspace.enabled {
@@ -468,37 +571,14 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 (None, None, sandbox.clone())
             };
 
-            let ctx = ExecutorContext {
-                pool: pool.clone(),
-                model: Arc::new(agent_model),
-                reasoning_effort: Arc::new(agent_reasoning_effort),
-                tools_config: config.tools.clone(),
-                workspace_config: config.workspace.clone(),
-                limits_config: config.limits.clone(),
-                skills_config: config.skills.clone(),
-                mcp_config: config.mcp.clone(),
-                api_config: config.api.clone(),
-                context_config: config.context.clone(),
-                uploads_dir: canonicalize_uploads_dir(&config.uploads.dir),
-                events: events.clone(),
-                sandbox: agent_sandbox,
-                protected_paths: protected_paths.clone(),
-                client: client.clone(),
-                resolved_tiers: Arc::new(tiers_snapshot.clone()),
+            let ctx = build_turn_context(
+                &turn_deps,
+                &agent,
+                tiers_snapshot,
+                agent_sandbox,
                 workspace_dir,
                 shared_dir,
-                credential_key: credential_key.clone(),
-                mcp: mcp.clone(),
-                interrupt_map: interrupt_map.clone(),
-                provider_keys: provider_keys.clone(),
-                models_overrides: models_overrides.clone(),
-                scout_tracker: scout_tracker.clone(),
-                skills_prompt_cache: skills_prompt_cache.clone(),
-                sync_parked: sync_parked.clone(),
-                watcher_runtime: watcher.clone(),
-                github_config: config.github.clone(),
-                github_token_cache: github_token_cache.clone(),
-            };
+            );
             let agent_id_guard = agent.id.clone();
             let pool_guard = pool.clone();
             let interrupt_map_worker = interrupt_map.clone();
@@ -654,6 +734,138 @@ mod tests {
         assert_eq!(available_dispatch_slots(5, 2, 9), 5);
         // Saturating: more executing than the cap (forks counted) → zero, not panic.
         assert_eq!(available_dispatch_slots(5, 8, 0), 0);
+    }
+
+    async fn memory_pool() -> SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(":memory:")
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("in-memory pool");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        pool
+    }
+
+    fn test_turn_deps(
+        pool: SqlitePool,
+        config: Arc<Config>,
+        model_context: Arc<std::sync::RwLock<crate::config::ModelContextOverrides>>,
+    ) -> TurnDeps {
+        let provider_keys = Arc::new(std::sync::RwLock::new(
+            crate::provider_keys::ProviderKeys::empty(),
+        ));
+        let models_overrides = Arc::new(std::sync::RwLock::new(
+            crate::config::ModelOverridesMap::new(),
+        ));
+        let (events, _) = broadcast::channel::<SystemEvent>(16);
+        TurnDeps {
+            pool: pool.clone(),
+            config,
+            events,
+            protected_paths: Arc::new(ProtectedPaths::from_config(&[])),
+            client: crate::config::build_client(models_overrides.clone(), provider_keys.clone()),
+            interrupt_map: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            credential_key: Arc::new(crate::credentials::CredentialKey::from_secret(
+                "test_cred_key_test_cred_key_test_cred_key_00000000",
+            )),
+            mcp: crate::mcp::McpSupervisor::new(pool, Default::default()),
+            watcher: crate::watcher::WatcherRuntime::new(),
+            provider_keys,
+            models_overrides,
+            model_context,
+            scout_tracker: crate::skills::scout::new_tracker(),
+            skills_prompt_cache: crate::skills::prompt_cache::new_cache(),
+            sync_parked: crate::skills::sync_wait::new_parked(),
+            github_token_cache: crate::github_app::GithubTokenCache::new(),
+        }
+    }
+
+    /// A settings write through the shared `model_context` Arc must land in
+    /// the very next turn's `ExecutorContext.context_config` — reverting the
+    /// wiring to the global `config.context` fails here.
+    #[tokio::test]
+    async fn model_context_write_reaches_next_turn_executor_context() {
+        let pool = memory_pool().await;
+        let agent = crate::db::create_agent(
+            &pool,
+            "Turn",
+            None,
+            None,
+            None,
+            None,
+            Some("kimi"),
+            None,
+            false,
+        )
+        .await
+        .expect("create agent");
+
+        let config = Arc::new(Config::default());
+        let tiers = crate::db::get_tier_settings(&pool, &config)
+            .await
+            .expect("tiers");
+        let model_context = Arc::new(std::sync::RwLock::new(
+            crate::config::ModelContextOverrides::new(),
+        ));
+        let deps = test_turn_deps(pool, config.clone(), model_context.clone());
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+
+        let ctx = build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
+        assert_eq!(*ctx.model, "openai::kimi-k2.6");
+        assert_eq!(ctx.context_config, config.context);
+
+        // Settings-API-style write via a clone of the same Arc (AppState's view).
+        model_context.write().unwrap().insert(
+            "openai::kimi-k2.6".to_string(),
+            crate::config::ModelContextOverride {
+                max_tokens: Some(131_072),
+                compact_threshold: Some(100_000),
+                retain_percent: Some(20),
+            },
+        );
+
+        let ctx = build_turn_context(&deps, &agent, tiers, sandbox, None, None);
+        assert_eq!(ctx.context_config.max_tokens, 131_072);
+        assert_eq!(ctx.context_config.compact_threshold, 100_000);
+        assert_eq!(ctx.context_config.compact_tail_tokens, 20_000);
+    }
+
+    #[test]
+    fn alias_agent_gets_context_override_stored_under_concrete_model() {
+        // Override stored under the resolved concrete key must reach an agent
+        // whose stored model is the floating alias — same dispatch pipeline.
+        let cfg = Config::default();
+        let mut overrides = crate::config::ModelContextOverrides::new();
+        overrides.insert(
+            cfg.resolve_model("kimi-k2.6"),
+            crate::config::ModelContextOverride {
+                max_tokens: Some(131_072),
+                compact_threshold: Some(100_000),
+                retain_percent: Some(20),
+            },
+        );
+
+        let agent_model = resolve_agent_model(Some("kimi"), &cfg, "default-fallback");
+        let eff = resolve_agent_context_config(&agent_model, &overrides, &cfg.context);
+        assert_eq!(eff.max_tokens, 131_072);
+        assert_eq!(eff.compact_threshold, 100_000);
+        assert_eq!(eff.compact_tail_tokens, 20_000);
+    }
+
+    #[test]
+    fn unoverridden_model_gets_global_context_config() {
+        let cfg = Config::default();
+        let overrides = crate::config::ModelContextOverrides::new();
+        let agent_model = resolve_agent_model(Some("opus"), &cfg, "default-fallback");
+        let eff = resolve_agent_context_config(&agent_model, &overrides, &cfg.context);
+        assert_eq!(eff, cfg.context);
     }
 
     #[test]

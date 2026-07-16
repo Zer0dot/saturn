@@ -644,7 +644,7 @@ impl ApiConfig {
 /// A tool round can grow the prompt by ~`(N_tools × MAX_TOOL_RESPONSE_CHARS)
 /// / 4`; pick `max_tokens - compact_threshold` ≥ that worst case so one
 /// round can't blow the model max even when the threshold trips.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ContextConfig {
     /// Model's maximum context window in tokens.
     #[serde(default = "default_max_tokens")]

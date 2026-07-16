@@ -2,7 +2,8 @@ use serde::Deserialize;
 
 use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
 use crate::models::{
-    DefaultTierResponse, ModelEntry, ModelsResponse, ReasoningEffortResponse, TierModels, TierName,
+    DefaultTierResponse, ModelContextResponse, ModelEntry, ModelsResponse, ReasoningEffortResponse,
+    TierModels, TierName,
 };
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +133,74 @@ pub async fn set_default_reasoning_effort(value: &str) -> Result<(), String> {
     .await
 }
 
+pub async fn fetch_model_context() -> Result<ModelContextResponse, String> {
+    api_call(
+        get(&format!("{BASE_URL}/settings/model-context")),
+        None,
+        "fetch_model_context",
+        false,
+    )
+    .await
+}
+
+/// Replaces `model`'s override with exactly the provided fields; all-`None`
+/// errors locally (Saturn would 400 `empty_override`).
+pub async fn set_model_context(
+    model: &str,
+    max_tokens: Option<u64>,
+    compact_threshold: Option<u64>,
+    retain_percent: Option<u8>,
+) -> Result<(), String> {
+    if max_tokens.is_none() && compact_threshold.is_none() && retain_percent.is_none() {
+        return Err("set_model_context called with no fields".into());
+    }
+    let mut body = serde_json::json!({ "model": model });
+    if let Some(v) = max_tokens {
+        body["max_tokens"] = serde_json::json!(v);
+    }
+    if let Some(v) = compact_threshold {
+        body["compact_threshold"] = serde_json::json!(v);
+    }
+    if let Some(v) = retain_percent {
+        body["retain_percent"] = serde_json::json!(v);
+    }
+    api_call_unit(
+        post(&format!("{BASE_URL}/settings/model-context")),
+        Some(&body),
+        "set_model_context",
+        true,
+    )
+    .await
+}
+
+/// Percent-encode a single URL path segment (RFC 3986 unreserved chars pass
+/// through) — model keys can contain `/`, which would otherwise add a segment.
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub async fn delete_model_context(model: &str) -> Result<(), String> {
+    api_call_unit(
+        delete(&format!(
+            "{BASE_URL}/settings/model-context/{}",
+            encode_path_segment(model)
+        )),
+        None,
+        "delete_model_context",
+        false,
+    )
+    .await
+}
+
 pub async fn set_system_prompt(value: &str) -> Result<(), String> {
     let body = serde_json::json!({ "value": value });
     api_call_unit(
@@ -141,4 +210,25 @@ pub async fn set_system_prompt(value: &str) -> Result<(), String> {
         false,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_path_segment;
+
+    #[test]
+    fn encode_path_segment_escapes_slash_and_colon() {
+        assert_eq!(
+            encode_path_segment("openai::moonshotai/kimi-k2"),
+            "openai%3A%3Amoonshotai%2Fkimi-k2"
+        );
+    }
+
+    #[test]
+    fn encode_path_segment_passes_unreserved_through() {
+        assert_eq!(
+            encode_path_segment("claude-opus-4.8_x~"),
+            "claude-opus-4.8_x~"
+        );
+    }
 }

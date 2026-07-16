@@ -1589,13 +1589,14 @@ DB-registered custom-provider models are also enumerated (`source: "custom"`). O
       "dispatchable": true
     },
     {
-      "id": "claude-opus-4-7",
-      "genai_name": "claude-opus-4-7",
-      "provider": "anthropic",
-      "label": "Claude Opus 4.7",
-      "group": "Anthropic",
-      "source": "builtin",
-      "tier_hint": "powerful",
+      "id": "openai::glm-5.1",
+      "genai_name": "openai::glm-5.1",
+      "provider": "custom",
+      "label": "GLM 5.1",
+      "group": "OpenCode Go",
+      "provider_id": "b0f3…",
+      "source": "custom",
+      "tier_hint": null,
       "recommended": false,
       "is_alias": false,
       "dispatchable": true
@@ -1609,6 +1610,7 @@ DB-registered custom-provider models are also enumerated (`source: "custom"`). O
 - `provider` — BYOK slot that backs the entry, or `"custom"` for custom-provider models. For built-ins, matches the `provider` field on `/provider-keys`.
 - `label` — human-readable display name for the dropdown.
 - `group` — display grouping for the picker (provider family, or custom provider name).
+- `provider_id` — stable custom-provider id backing the entry; present only for `source: "custom"` (omitted for built-ins). Clients group custom rows by this id so two providers sharing a `group` (display name), or a renamed one, stay separate; group by `group` when it is absent (older Saturn).
 - `source` — `"builtin"` | `"custom"`.
 - `tier_hint` — display grouping hint (`cheap` | `normal` | `powerful`) or `null`. Display-only; not the `[tiers]` system.
 - `recommended` — featured in the picker's "Recommended" section.
@@ -1722,6 +1724,62 @@ Emitted on `POST /settings/reasoning-effort`. Payload:
 ```json
 { "value": "high", "set_by_user_id": "user-xyz" }
 ```
+
+## Per-model context overrides
+
+Per-model overrides for the global `[context]` config (`max_tokens` / `compact_threshold` / `compact_tail_tokens`). Stored as one JSON map under a single `settings` key, held in `AppState.model_context: Arc<RwLock<…>>` — writes reach the dispatcher on the very next agent turn.
+
+A corrupt stored blob degrades to *no overrides* for reads and startup (WARN log), but POST/DELETE return 500 instead of rebuilding the map from empty (which would silently discard every stored override). Recovery is manual: fix or delete the `model_context_overrides` row in the `settings` table.
+
+Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value (alias, pinned version, namespaced genai name) and resolve it to the concrete key first, so an alias and its target share one override — set via `"kimi"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way.
+
+Per-field resolution at dispatch: each unset field falls back to the global `[context]` value. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies. If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /settings/model-context | Read all overrides + the global `[context]` values |
+| POST | /settings/model-context | Replace one model's override |
+| DELETE | /settings/model-context/{model} | Remove one model's override |
+
+### GET /settings/model-context
+
+**Response:**
+```json
+{
+  "overrides": {
+    "openai::kimi-k2.6": { "max_tokens": 131072, "retain_percent": 20 }
+  },
+  "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 }
+}
+```
+
+Override objects are sparse — only stored fields appear. `global` carries the `saturn.toml [context]` values (fallbacks + UI placeholders).
+
+**Status:** 200, 401.
+
+### POST /settings/model-context
+
+**Body:** `{model: string, max_tokens?: number, compact_threshold?: number, retain_percent?: number}`.
+
+Replaces `model`'s override with **exactly** the provided fields (omitted fields revert to global fallback — not merged with the previous override). `model` must resolve via the registry or `[models.*]`; it is resolved to the concrete key before storing. Because the key is the *resolved* string, an override stops applying (falls back to global) if an operator later re-points that alias at a different concrete model — re-create it under the new target.
+
+**Status:** 204 (success), 400 (`unknown_model`; `empty_override` — all three fields absent; `invalid_max_tokens` / `invalid_compact_threshold` — below 1000; `invalid_retain_percent` — outside 1–90; `contradictory_override` — `compact_threshold >= max_tokens`, checked against the override's `max_tokens` or the global default when unset), 401. Negative or fractional numeric fields fail JSON body deserialization before validation (4xx axum rejection, no `code`).
+
+### DELETE /settings/model-context/{model}
+
+Resolves `{model}` (alias → concrete) and removes the override. `{model}` is one path segment — percent-encode keys containing `/` (e.g. `openai%3A%3Amoonshotai%2Fkimi-k2`).
+
+**Status:** 204 (success), 401, 404 (`no_override` — nothing stored for the resolved model).
+
+### SSE: `settings.model_context_updated`
+
+Emitted on every POST and DELETE. Payload:
+
+```json
+{ "model": "openai::kimi-k2.6", "override": { "max_tokens": 131072 }, "set_by_user_id": "user-xyz" }
+```
+
+`model` is the resolved concrete key. `override` is the stored object on POST, `null` on DELETE. Visualizer refetches `GET /settings/model-context`.
 
 ## Provider keys (BYOK)
 

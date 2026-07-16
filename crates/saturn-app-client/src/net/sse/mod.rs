@@ -52,6 +52,7 @@ pub struct SseSignals {
     pub provider_keys: Signal<ProviderKeysState>,
     pub tier_models: Signal<TierModelsState>,
     pub models_registry: Signal<ModelsState>,
+    pub model_context: Signal<ModelContextState>,
     pub presence: Signal<PresenceState>,
     pub ws_socket: Signal<Option<web_sys::WebSocket>>,
 }
@@ -102,6 +103,7 @@ const EVENT_NAMES: &[&str] = &[
     "settings.tier_models_updated",
     "settings.default_tier_updated",
     "settings.reasoning_effort_updated",
+    "settings.model_context_updated",
     "models.updated",
 ];
 
@@ -453,6 +455,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             handle_reasoning_effort_updated(ctx, value)
         }
         SseEvent::ModelsUpdated { .. } => handle_models_updated(ctx),
+        SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
     }
 }
 fn schedule_reconnect(ctx: SseSignals) {

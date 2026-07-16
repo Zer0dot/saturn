@@ -390,6 +390,54 @@ pub enum GithubAuthState {
     },
 }
 
+/// Built-ins added from the "+ Add provider" catalog but not yet keyed. Held
+/// app-lifetime (not in the Settings component) so light-dismissing Settings
+/// mid-add doesn't drop the row before its key is saved.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PendingBuiltinKeysState {
+    ids: Vec<&'static str>,
+}
+
+impl PendingBuiltinKeysState {
+    pub fn ids(&self) -> &[&'static str] {
+        &self.ids
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains(&id)
+    }
+
+    /// Idempotent — a second add of the same built-in is a no-op.
+    pub fn add(&mut self, id: &'static str) {
+        if !self.contains(id) {
+            self.ids.push(id);
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.ids.retain(|p| *p != id);
+    }
+}
+
+#[cfg(test)]
+mod pending_builtin_keys_tests {
+    use super::PendingBuiltinKeysState;
+
+    #[test]
+    fn add_is_idempotent_and_remove_prunes() {
+        let mut s = PendingBuiltinKeysState::default();
+        s.add("anthropic");
+        s.add("anthropic");
+        assert_eq!(s.ids(), &["anthropic"]);
+        assert!(s.contains("anthropic"));
+        s.add("openai");
+        assert_eq!(s.ids().len(), 2);
+        s.remove("anthropic");
+        assert!(!s.contains("anthropic"));
+        assert_eq!(s.ids(), &["openai"]);
+    }
+}
+
 #[cfg(test)]
 mod pending_sends_tests {
     use super::PendingSendsState;

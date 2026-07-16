@@ -7,6 +7,7 @@
 //! 4. CLI arguments (applied in main.rs)
 
 mod auth;
+mod model_context;
 mod models;
 mod sections;
 mod tiers;
@@ -14,6 +15,10 @@ mod tiers;
 pub use auth::{
     build_client, build_service_target_resolver, normalize_base_url, resolve_byok_auth,
     resolve_dispatch_provider, resolve_required_byok_provider,
+};
+pub use model_context::{
+    effective_context_config, ModelContextOverride, ModelContextOverrides, MIN_CONTEXT_TOKENS,
+    RETAIN_PERCENT_RANGE,
 };
 pub use models::{
     build_models_overrides, model_supports_thinking_disable, overlay_custom_models,

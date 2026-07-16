@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{api_call, api_call_unit, delete, get, post, BASE_URL};
+use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
 use crate::models::{CustomProvider, ListProvidersResponse, ProviderKeysSummary, TestResult};
 
 pub async fn fetch_provider_keys() -> Result<ProviderKeysSummary, String> {
@@ -72,6 +72,31 @@ pub async fn create_custom_provider(
     )
     .await?;
     Ok(resp.id)
+}
+
+/// Rotate a custom provider's key in place (PUT re-encrypts `api_key` when
+/// present); display_name/base_url/wire_protocol are re-sent unchanged so the
+/// attached model list survives.
+pub async fn update_custom_provider_key(
+    id: &str,
+    display_name: &str,
+    base_url: &str,
+    wire_protocol: &str,
+    api_key: &str,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "display_name": display_name,
+        "base_url": base_url,
+        "wire_protocol": wire_protocol,
+        "api_key": api_key,
+    });
+    api_call_unit(
+        put(&format!("{BASE_URL}/custom-providers/{id}")),
+        Some(&body),
+        "update_custom_provider_key",
+        true,
+    )
+    .await
 }
 
 pub async fn delete_custom_provider(id: &str) -> Result<(), String> {

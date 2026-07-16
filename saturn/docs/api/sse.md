@@ -81,6 +81,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `settings.tier_models_updated` | tier, model, set_by_user_id | Per-tier model alias was set (`model` = alias string) or reverted to `saturn.toml` default (`model = null`) via `POST/DELETE /settings/tier-models`, or re-pointed by the tier self-heal after a provider-key / custom-provider mutation (see http.md). Per-key delta — one event per modified tier. `set_by_user_id` is the acting user for direct POST/DELETE sets, and always `"system"` for heal re-points (clients surface system-attributed changes as a notice). |
 | `settings.default_tier_updated` | tier, set_by_user_id | Default-tier selector changed via `POST /settings/models/default`. `tier` is one of `cheap`/`normal`/`powerful`. |
 | `settings.reasoning_effort_updated` | value, set_by_user_id | Global default reasoning effort changed via `POST /settings/reasoning-effort`. `value` is one of `off`/`low`/`medium`/`high`. |
+| `settings.model_context_updated` | model, override, set_by_user_id | Per-model context override set (`override` = stored sparse object) or removed (`override = null`) via `POST/DELETE /settings/model-context`. `model` is the resolved concrete key. Visualizer refetches `GET /settings/model-context`. |
 
 ## Event Details
 

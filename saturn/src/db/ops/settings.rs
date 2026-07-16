@@ -35,6 +35,51 @@ pub const TIER_KEY_DEFAULT: &str = "default_tier";
 
 pub const REASONING_EFFORT_KEY: &str = "default_reasoning_effort";
 
+/// Settings key for the per-model context-override map (one JSON blob).
+pub const MODEL_CONTEXT_KEY: &str = "model_context_overrides";
+
+/// Per-model context overrides from `settings`; a missing or unparseable
+/// blob degrades to no overrides (WARN) rather than blocking startup.
+pub async fn get_model_context_overrides(
+    pool: &SqlitePool,
+) -> Result<crate::config::ModelContextOverrides, sqlx::Error> {
+    match get_setting(pool, MODEL_CONTEXT_KEY).await? {
+        Some(json) => match serde_json::from_str(&json) {
+            Ok(map) => Ok(map),
+            Err(e) => {
+                tracing::warn!(
+                    "Stored {} is not valid JSON ({}); ignoring all per-model context overrides",
+                    MODEL_CONTEXT_KEY,
+                    e
+                );
+                Ok(Default::default())
+            }
+        },
+        None => Ok(Default::default()),
+    }
+}
+
+/// Strict variant for the settings write path: a corrupt stored blob errors
+/// instead of degrading, so a write can't silently rebuild the map from empty.
+pub async fn get_model_context_overrides_strict(
+    pool: &SqlitePool,
+) -> Result<crate::config::ModelContextOverrides, sqlx::Error> {
+    match get_setting(pool, MODEL_CONTEXT_KEY).await? {
+        Some(json) => serde_json::from_str(&json)
+            .map_err(|e| sqlx::Error::Protocol(format!("corrupt {}: {}", MODEL_CONTEXT_KEY, e))),
+        None => Ok(Default::default()),
+    }
+}
+
+pub async fn set_model_context_overrides(
+    pool: &SqlitePool,
+    overrides: &crate::config::ModelContextOverrides,
+) -> Result<(), sqlx::Error> {
+    let json = serde_json::to_string(overrides)
+        .map_err(|e| sqlx::Error::Protocol(format!("model context serialization: {}", e)))?;
+    set_setting(pool, MODEL_CONTEXT_KEY, &json).await
+}
+
 /// Tier overrides from `settings`, per-key fallback to `saturn.toml [tiers]`
 /// on miss or when a stored alias no longer resolves (WARN + fallback).
 pub async fn get_tier_settings(

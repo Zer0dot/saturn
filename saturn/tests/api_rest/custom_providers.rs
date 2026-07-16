@@ -146,6 +146,47 @@ async fn add_model_appears_in_get_models_dispatchable() {
 }
 
 #[tokio::test]
+async fn get_models_exposes_provider_id_and_splits_same_named_providers() {
+    // Two providers share a display_name; each custom entry must carry its own
+    // stable provider_id so a client can group rows without merging them.
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let id_a = create_provider(&app, &cookie, "Gateway", "sk-a").await;
+    let id_b = create_provider(&app, &cookie, "Gateway", "sk-b").await;
+    assert_ne!(id_a, id_b);
+
+    for (pid, model_id) in [(&id_a, "glm-5.1"), (&id_b, "qwen")] {
+        let resp = post(
+            app.clone(),
+            &format!("{PROVIDERS}/{pid}/models"),
+            &cookie,
+            serde_json::json!({ "model_id": model_id, "display_label": model_id }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let body = crate::common::body_json(get(app, "/api/v1/models", &cookie).await).await;
+    let models = body["models"].as_array().unwrap();
+
+    let a = models
+        .iter()
+        .find(|m| m["genai_name"] == "openai::glm-5.1")
+        .expect("provider A model present");
+    assert_eq!(a["provider_id"], serde_json::json!(id_a));
+    assert_eq!(a["group"], "Gateway");
+
+    let b = models
+        .iter()
+        .find(|m| m["genai_name"] == "openai::qwen")
+        .expect("provider B model present");
+    assert_eq!(b["provider_id"], serde_json::json!(id_b));
+
+    // Built-ins never carry provider_id (skipped when None).
+    let opus = models.iter().find(|m| m["id"] == "opus").unwrap();
+    assert!(opus.get("provider_id").is_none());
+}
+
+#[tokio::test]
 async fn delete_provider_cascades_models_out_of_get_models() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let id = create_provider(&app, &cookie, "Zen", "sk-zen").await;
