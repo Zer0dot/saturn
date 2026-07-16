@@ -2,12 +2,13 @@ use dioxus::prelude::*;
 
 use crate::helpers::errors::report_api_error;
 use crate::helpers::provider_models::{label_for, PROVIDERS};
-use crate::models::{ProviderKeysState, ToastKind, ToastState};
+use crate::models::{ModelsState, ProviderKeysState, ToastKind, ToastState};
 use crate::net::api;
 
 #[component]
 pub fn ProviderKeysSection() -> Element {
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let models = use_context::<Signal<ModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
 
     let mut selected_provider = use_signal(|| PROVIDERS[0].id.to_string());
@@ -118,7 +119,8 @@ pub fn ProviderKeysSection() -> Element {
                         ProviderKeyRow { provider_id: p.id, provider_label: p.label }
                     }
                 }
-            } else {
+            // A dispatchable custom provider keeps agents working keyless here.
+            } else if !models.read().any_dispatchable() {
                 p {
                     class: "text-[11px] text-amber-400/80 pt-1",
                     "No keys set. Agents will error on dispatch until you add one."

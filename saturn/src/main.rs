@@ -518,6 +518,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tiers: resolved_tiers,
         models_overrides,
     };
+    // Keys/models may have shifted while down — re-point any tier stuck on a
+    // model that can no longer dispatch before serving.
+    api::heal_broken_tiers(&state).await;
     api::serve(state, &config.api.host, config.api.port).await;
 
     Ok(())

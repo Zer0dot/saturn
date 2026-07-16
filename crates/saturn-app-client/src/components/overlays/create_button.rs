@@ -9,7 +9,8 @@ use dioxus::prelude::*;
 
 use super::nodes_panel::{slide_left_px, PANEL_INSET_PX, PANEL_WIDTH_PX};
 use crate::models::{
-    resolve_create_agent, CreateAgentOutcome, ProviderKeysState, ToastKind, ToastState, UiState,
+    can_spawn_agents, resolve_create_agent, CreateAgentOutcome, ModelsState, ProviderKeysState,
+    ToastKind, ToastState, UiState,
 };
 
 const BTN_SIZE_PX: i32 = 32;
@@ -20,6 +21,7 @@ const GAP_PX: i32 = 16;
 pub fn CreateButton() -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let models = use_context::<Signal<ModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
 
     let ui_r = ui.read();
@@ -63,11 +65,8 @@ pub fn CreateButton() -> Element {
             title: "{tooltip}",
             aria_label: "{label}",
             onclick: move |_| {
-                let pk = provider_keys.read();
-                // `loaded` is set on every bootstrap outcome; `!loaded` only
-                // opens the gate during the initial fetch — after that, fail closed.
-                let has_keys = !pk.loaded || pk.summary.any_set();
-                drop(pk);
+                // Fails open while the bootstrap fetches are still in flight.
+                let has_keys = can_spawn_agents(&provider_keys.read(), &models.read());
                 let ui_r = ui.read();
                 let modal_already_open = ui_r.settings_modal_open;
                 let placing = ui_r.creating_node.is_some();

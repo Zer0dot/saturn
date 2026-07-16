@@ -221,6 +221,7 @@ async fn create_provider(
         return db_error(e);
     }
     emit_models_updated(&state);
+    super::heal_broken_tiers(&state).await;
     (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response()
 }
 
@@ -266,6 +267,7 @@ async fn update_provider(
         return db_error(e);
     }
     emit_models_updated(&state);
+    super::heal_broken_tiers(&state).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -285,6 +287,7 @@ async fn delete_provider(
         return db_error(e);
     }
     emit_models_updated(&state);
+    super::heal_broken_tiers(&state).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -342,6 +345,7 @@ async fn add_model(
         return db_error(e);
     }
     emit_models_updated(&state);
+    super::heal_broken_tiers(&state).await;
     (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response()
 }
 
@@ -361,6 +365,7 @@ async fn remove_model(
         return db_error(e);
     }
     emit_models_updated(&state);
+    super::heal_broken_tiers(&state).await;
     StatusCode::NO_CONTENT.into_response()
 }
 

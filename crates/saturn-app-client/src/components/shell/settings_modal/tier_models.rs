@@ -147,7 +147,7 @@ pub fn TierModelsSection() -> Element {
             if aliases.is_empty() {
                 p {
                     class: "text-[11px] text-amber-400/80",
-                    "No dispatchable models yet — add an Anthropic or Moonshot key above."
+                    "No dispatchable models yet — add an LLM key or custom provider above."
                 }
             } else if !broken_tiers.is_empty() {
                 // Tier-config drift after a BYOK change; Auto-prefill above
@@ -160,7 +160,7 @@ pub fn TierModelsSection() -> Element {
                         em { "Auto-prefill from keys" }
                         " above to fix, or pick a new model below."
                     } else {
-                        "Pick a new model below, or add an Anthropic or Moonshot key above."
+                        "Pick a new model below, or add an LLM key or custom provider above."
                     }
                 }
             }

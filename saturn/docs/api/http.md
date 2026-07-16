@@ -1635,6 +1635,8 @@ Per-tier model aliases (cheap/normal/powerful) and the default-tier selector liv
 
 Stored values are **alias strings as POSTed** (e.g. `"kimi"`, `"haiku"`, or a raw namespaced `"openai::gpt-4o"`). The runtime resolves aliases to genai model strings via the merged-built-ins-plus-`[models.*]` map.
 
+**Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed at a dispatchable one — built-in aliases whose BYOK slot is set first, then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Each re-pointed tier persists to `settings` and emits `settings.tier_models_updated`. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
+
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /settings/tier-models | Read current per-tier aliases |
@@ -1685,13 +1687,13 @@ Idempotent — DELETEing a tier that was never POSTed still returns 204.
 
 ### SSE: `settings.tier_models_updated`
 
-Emitted on every `POST /settings/tier-models` (per tier — one event per modified key) and on every `DELETE /settings/tier-models/{tier}`. Payload:
+Emitted on every `POST /settings/tier-models` (per tier — one event per modified key), on every `DELETE /settings/tier-models/{tier}`, and per tier re-pointed by the tier self-heal after a provider-key / custom-provider mutation. Payload:
 
 ```json
 { "tier": "normal", "model": "haiku", "set_by_user_id": "user-xyz" }
 ```
 
-`model` is the alias string as POSTed. On DELETE, `model` is `null` — signal to the visualizer that the tier reverted to its `saturn.toml`/compile default.
+`model` is the alias string as POSTed. On DELETE, `model` is `null` — signal to the visualizer that the tier reverted to its `saturn.toml`/compile default. Direct POST/DELETE events carry the acting user's id in `set_by_user_id`; self-heal re-points always carry `"system"` (clients key their heal notice on that attribution).
 
 ### SSE: `settings.default_tier_updated`
 
@@ -1769,6 +1771,8 @@ Emitted on both POST (`kind: "set"`) and DELETE (`kind: "removed"`). Payload:
 ```
 
 Visualizer should subscribe to refresh the settings panel inline without re-polling `GET /provider-keys`.
+
+Every key mutation also runs the tier self-heal (see [Tier-model settings](#tier-model-settings)) — expect follow-up `settings.tier_models_updated` events when tiers pointed at models the mutation made un-dispatchable (or newly dispatchable alternatives exist).
 
 ---
 

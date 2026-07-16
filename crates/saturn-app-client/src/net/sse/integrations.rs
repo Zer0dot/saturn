@@ -66,12 +66,24 @@ pub(super) fn handle_provider_key_updated(ctx: SseSignals, provider: String, kin
     provider_keys.write().summary.set(&provider, value);
 }
 
-pub(super) fn handle_tier_models_updated(ctx: SseSignals, _tier: String, _model: Option<String>) {
+pub(super) fn handle_tier_models_updated(
+    ctx: SseSignals,
+    tier: String,
+    model: Option<String>,
+    set_by_user_id: String,
+) {
     // Payload's `model` may be stale; always refetch. Skip if a POST already
     // has a refetch pending, and recheck after `.await` for started races.
     let SseSignals {
-        mut tier_models, ..
+        mut tier_models,
+        mut toasts,
+        ..
     } = ctx;
+    // Surface heal re-points: a system-attributed change is never an echo of
+    // this client's own settings POST, so the toast can't self-notify.
+    if let Some(msg) = tier_heal_notice(&tier, model.as_deref(), &set_by_user_id) {
+        toasts.write().push(crate::models::ToastKind::Info, msg);
+    }
     if tier_models.read().tier_models_pending > 0 {
         return;
     }
@@ -124,6 +136,18 @@ pub(super) fn handle_reasoning_effort_updated(ctx: SseSignals, _value: String) {
     });
 }
 
+/// Toast copy for a tier-heal re-point. `None` for user-attributed changes
+/// (the settings UI already reflects those) or a model-less payload.
+fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Option<String> {
+    if set_by_user_id != "system" {
+        return None;
+    }
+    let model = model?;
+    Some(format!(
+        "{tier} tier auto-switched to {model} — its previous model can no longer dispatch"
+    ))
+}
+
 /// `models.updated` fires when the server-computed `dispatchable` set may have
 /// shifted; the payload's `provider` is only a hint, so re-fetch the whole list.
 pub(super) fn handle_models_updated(ctx: SseSignals) {
@@ -139,4 +163,28 @@ pub(super) fn handle_models_updated(ctx: SseSignals) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tier_heal_notice_tests {
+    use super::tier_heal_notice;
+
+    #[test]
+    fn system_repoint_toasts_with_tier_and_model() {
+        let msg = tier_heal_notice("normal", Some("openai::glm-5"), "system").unwrap();
+        assert!(msg.contains("normal"));
+        assert!(msg.contains("openai::glm-5"));
+    }
+
+    #[test]
+    fn user_attributed_change_is_silent() {
+        // Direct POST/DELETE echoes carry the acting user's id, never "system".
+        assert_eq!(tier_heal_notice("cheap", Some("kimi"), "u1"), None);
+        assert_eq!(tier_heal_notice("cheap", Some("kimi"), ""), None);
+    }
+
+    #[test]
+    fn model_less_payload_is_silent() {
+        assert_eq!(tier_heal_notice("cheap", None, "system"), None);
+    }
 }

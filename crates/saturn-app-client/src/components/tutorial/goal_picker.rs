@@ -6,7 +6,9 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::provider_models::{label_for, PROVIDERS};
-use crate::models::{ModelEntry, ModelsState, ProviderKeysState, TierModelsState};
+use crate::models::{
+    can_spawn_agents, ModelEntry, ModelsState, ProviderKeysState, TierModelsState,
+};
 use crate::net::api;
 
 const CUSTOM_GOAL_ID: &str = "tutorial-goal-custom";
@@ -90,6 +92,7 @@ fn GoalPhase(
     let mut text = text;
     let mut phase = phase;
     let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let models = use_context::<Signal<ModelsState>>();
     // First preset pre-selected so Spawn works in one click.
     let mut selected = use_signal(|| Pick::Preset(0));
     let mut custom = use_signal(String::new);
@@ -162,8 +165,9 @@ fn GoalPhase(
                         };
                         // Stage the goal so the gate phase reads the right text.
                         text.set(prompt.clone());
-                        // Key set → default tier; no key → BYOK gate.
-                        if provider_keys.read().summary.any_set() {
+                        // Any dispatchable model (BYOK or custom provider) →
+                        // default tier; nothing dispatchable → BYOK gate.
+                        if can_spawn_agents(&provider_keys.read(), &models.read()) {
                             on_spawn.call(SpawnRequest { prompt, model: None });
                         } else {
                             phase.set(Phase::Gate);

@@ -89,6 +89,7 @@ async fn post_provider_key(
             provider: provider.as_str().to_string(),
         },
     );
+    super::heal_broken_tiers(&state).await;
 
     StatusCode::NO_CONTENT.into_response()
 }
@@ -146,6 +147,7 @@ async fn delete_provider_key(
             provider: parsed.as_str().to_string(),
         },
     );
+    super::heal_broken_tiers(&state).await;
 
     StatusCode::NO_CONTENT.into_response()
 }

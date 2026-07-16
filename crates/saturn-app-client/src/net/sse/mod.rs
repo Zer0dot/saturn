@@ -443,9 +443,11 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::ProviderKeyUpdated { provider, kind, .. } => {
             handle_provider_key_updated(ctx, provider, kind)
         }
-        SseEvent::TierModelsUpdated { tier, model, .. } => {
-            handle_tier_models_updated(ctx, tier, model)
-        }
+        SseEvent::TierModelsUpdated {
+            tier,
+            model,
+            set_by_user_id,
+        } => handle_tier_models_updated(ctx, tier, model, set_by_user_id),
         SseEvent::DefaultTierUpdated { tier, .. } => handle_default_tier_updated(ctx, tier),
         SseEvent::ReasoningEffortUpdated { value, .. } => {
             handle_reasoning_effort_updated(ctx, value)

@@ -16,6 +16,8 @@ mod models;
 mod provider_keys;
 mod settings;
 mod skills;
+mod tier_heal;
+pub use tier_heal::heal_broken_tiers;
 mod uploads;
 mod webhooks;
 mod workstreams;

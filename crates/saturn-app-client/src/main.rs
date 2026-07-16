@@ -242,10 +242,9 @@ fn App() -> Element {
                     ui.write().agent_launcher_open = !current;
                 }
                 Action::CreateAgent => {
-                    // `!loaded` gates mid-fetch only; fails closed once loaded.
-                    let pk = provider_keys.read();
-                    let has_keys = !pk.loaded || pk.summary.any_set();
-                    drop(pk);
+                    // Fails open mid-fetch only; fails closed once loaded.
+                    let has_keys =
+                        models::can_spawn_agents(&provider_keys.read(), &models_registry.read());
                     let ui_r = ui.read();
                     let modal_already_open = ui_r.settings_modal_open;
                     let placing = ui_r.creating_node.is_some();
@@ -455,8 +454,9 @@ fn App() -> Element {
             ws_socket,
         });
 
-        // Sibling task to the graph fetch (not nested in its Ok arm), so it still runs
-        // on fetch failure; `loaded=true` on every outcome keeps the BYOK gate fail-closed.
+        // Sibling task to the graph fetch (not nested in its Ok arm), so it still
+        // runs on fetch failure; `loaded=true` on every outcome closes the spawn
+        // gate's fail-open bootstrap window (keys AND dispatchable models).
         wasm_bindgen_futures::spawn_local(async move {
             let (pk_res, tm_res, dt_res, re_res, models_res) = futures_util::future::join5(
                 net::api::fetch_provider_keys(),

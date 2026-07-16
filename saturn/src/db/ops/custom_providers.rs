@@ -213,13 +213,15 @@ pub async fn list_custom_model_overrides(
 /// Custom models for `GET /models`: `(group, has_key, genai_name, label,
 /// tier_hint)`. `genai_name` (`<wire_protocol>::<model_id>`) is what an
 /// agent's `model` field is set to; `has_key` drives `dispatchable`.
+/// rowid tiebreakers keep order deterministic — `created_at` is
+/// second-precision, and tier heal's fallback pick is order-sensitive.
 pub async fn list_custom_models_for_discovery(
     pool: &SqlitePool,
 ) -> Result<Vec<(String, bool, String, String, Option<String>)>, sqlx::Error> {
     let rows: Vec<(String, bool, String, String, String, Option<String>)> = sqlx::query_as(
         "SELECT p.display_name, (p.encrypted_key IS NOT NULL), p.wire_protocol, m.model_id, m.display_label, m.tier_hint \
          FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
-         ORDER BY p.created_at, m.created_at",
+         ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
     )
     .fetch_all(pool)
     .await?;

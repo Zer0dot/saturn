@@ -118,6 +118,7 @@ async fn build_app(
     let tiers = saturn::db::get_tier_settings(&pool, &cfg)
         .await
         .expect("get_tier_settings must succeed on a fresh test DB");
+    let test_merged_models = cfg.merged_models();
     let watcher = saturn::watcher::WatcherRuntime::new();
     let state = AppState {
         pool: pool.clone(),
@@ -133,8 +134,10 @@ async fn build_app(
             saturn::provider_keys::ProviderKeys::empty(),
         )),
         tiers: Arc::new(std::sync::RwLock::new(tiers)),
+        // Mirror main.rs: built-in overlays (e.g. kimi → Moonshot BYOK slot)
+        // must be present or dispatchability checks route kimi to OpenAI.
         models_overrides: Arc::new(std::sync::RwLock::new(
-            saturn::config::ModelOverridesMap::new(),
+            saturn::config::build_models_overrides(&test_merged_models),
         )),
     };
     (router(state), pool, events_tx, watcher)

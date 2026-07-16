@@ -39,6 +39,11 @@ pub struct ModelsState {
 }
 
 impl ModelsState {
+    /// True once any entry (built-in or custom-provider) can dispatch.
+    pub fn any_dispatchable(&self) -> bool {
+        self.models.iter().any(|m| m.dispatchable)
+    }
+
     /// Ids of currently-dispatchable entries (provider's BYOK slot is set).
     pub fn dispatchable_ids(&self) -> Vec<String> {
         self.models
@@ -75,6 +80,12 @@ impl ModelsState {
             .find(|m| m.id == id)
             .map(|m| m.label.clone())
     }
+}
+
+/// Spawn-gate signal: a BYOK key is set or any model (incl. custom-provider)
+/// is dispatchable. Fails open while either bootstrap fetch is in flight.
+pub fn can_spawn_agents(pk: &super::ProviderKeysState, models: &ModelsState) -> bool {
+    !pk.loaded || !models.loaded || pk.summary.any_set() || models.any_dispatchable()
 }
 
 #[cfg(test)]
@@ -156,6 +167,68 @@ mod tests {
         };
         assert_eq!(state.label_for("kimi"), Some("kimi".to_string()));
         assert_eq!(state.label_for("nope"), None);
+    }
+
+    #[test]
+    fn can_spawn_with_custom_provider_model_but_no_builtin_key() {
+        // Regression: a custom-provider-only setup must pass the spawn gate.
+        let pk = crate::models::ProviderKeysState {
+            summary: Default::default(),
+            loaded: true,
+        };
+        let models = ModelsState {
+            models: vec![
+                entry("haiku", "anthropic", false),
+                entry("openai::glm-5.1", "custom", true),
+            ],
+            loaded: true,
+        };
+        assert!(can_spawn_agents(&pk, &models));
+    }
+
+    #[test]
+    fn cannot_spawn_when_nothing_dispatchable() {
+        let pk = crate::models::ProviderKeysState {
+            summary: Default::default(),
+            loaded: true,
+        };
+        let models = ModelsState {
+            models: vec![entry("haiku", "anthropic", false)],
+            loaded: true,
+        };
+        assert!(!can_spawn_agents(&pk, &models));
+    }
+
+    #[test]
+    fn can_spawn_fails_open_while_loading() {
+        let pk_unloaded = crate::models::ProviderKeysState::default();
+        let models_unloaded = ModelsState::default();
+        let pk_loaded = crate::models::ProviderKeysState {
+            summary: Default::default(),
+            loaded: true,
+        };
+        let models_loaded = ModelsState {
+            models: vec![],
+            loaded: true,
+        };
+        assert!(can_spawn_agents(&pk_unloaded, &models_loaded));
+        assert!(can_spawn_agents(&pk_loaded, &models_unloaded));
+        assert!(!can_spawn_agents(&pk_loaded, &models_loaded));
+    }
+
+    #[test]
+    fn can_spawn_with_builtin_key_even_before_models_refetch() {
+        // A just-saved key flips the summary before /models refetches.
+        let mut pk = crate::models::ProviderKeysState {
+            summary: Default::default(),
+            loaded: true,
+        };
+        pk.summary.set("openai", true);
+        let models = ModelsState {
+            models: vec![],
+            loaded: true,
+        };
+        assert!(can_spawn_agents(&pk, &models));
     }
 
     #[test]
