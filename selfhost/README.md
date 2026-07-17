@@ -15,11 +15,33 @@ curl -fsSL https://raw.githubusercontent.com/Zer0dot/saturn-selfhost/main/instal
 saturn up
 ```
 
-The AppImage/tarball bundles `libkrun.so` (BLK=1), `libkrunfw.so.5`, and
-`mkfs.ext4`; `saturn up` preflights `/dev/kvm` + user-namespace availability and
-prints the exact fix for anything missing. Escape hatches: `SATURN_MKFS_EXT4`
-(explicit mkfs binary), `SATURN_FORCE_TARBALL=1` (installer skips the AppImage),
+The AppImage/tarball bundles `libkrun.so` (BLK=1 NET=1), `libkrunfw.so.5`,
+`passt` (the userspace network backend), and `mkfs.ext4`; `saturn up` preflights
+`/dev/kvm` + user-namespace availability and prints the exact fix for anything
+missing. Escape hatches: `SATURN_MKFS_EXT4` (explicit mkfs binary), `SATURN_PASST`
+(explicit passt binary), `SATURN_FORCE_TARBALL=1` (installer skips the AppImage),
 `SATURN_VERSION` / `SATURN_INSTALL_DIR` on the installer.
+
+### Networking & isolation
+
+The guest runs on a real virtio-net device backed by host-side **passt**, not
+libkrun's default TSI. This matters: under TSI the guest has no TCP stack, so a
+guest `connect()` runs as a **host** connect with the address unchanged — guest
+`127.0.0.1` becomes the *host* loopback, letting any guest process (an agent's
+bash) reach arbitrary host-loopback services. The passt net device disables TSI
+and gives the guest its own network namespace, so `127.0.0.1` stays
+guest-internal. Egress (LLM/integration hosts) still works via passt's NAT, and
+`http://localhost:<port>` still reaches the guest via passt's host->guest forward.
+That forward binds `127.0.0.1` only, so the guest is reachable from the host, not
+the LAN; passt's default guest->host loopback/global-address mappings are disabled
+(`--map-host-loopback none` / `--map-guest-addr none`) so the guest can't reach
+host loopback via the gateway address either.
+
+Because that forward binds the host loopback port, `saturn up` **refuses to boot** when a
+conflicting host-loopback listener already holds it (e.g. a local `./dev.sh`
+Saturn on `:3000`, or a stray `dx serve`) — otherwise the host process would
+shadow the guest and serve host data on the Saturn tab. Stop the conflicting
+process or pass `--port <free port>`.
 
 ### Local workspace mounts (`--mount`)
 
@@ -88,12 +110,12 @@ commit for reproducible builds. Docker + buildx are used for the image build.
 
 | Script step | Compiled-binary equivalent |
 |---|---|
-| `nix shell …#krunvm` re-exec | bundle libkrun ≥1.17.4 + libkrunfw in the artifact |
+| `nix shell …#krunvm` re-exec | bundle libkrun ≥1.17.4 (BLK=1 NET=1) + libkrunfw + passt in the artifact |
 | `build-image.sh` + `skopeo copy` → containers-storage | bake the OCI image in; unpack to a rootfs on first run (the genuinely new piece) |
-| `krunvm create -v ~/.saturn:/data --port` | `krun_set_root` + virtiofs data mount + `krun_set_port_map` |
+| `krunvm create -v ~/.saturn:/data --port` | `krun_set_root` + virtiofs data mount + `krun_add_net_unixstream` (passt, disables TSI) + passt `-t` host->guest forward |
 | generate/persist secrets `0600` outside `/data` | same, in the app data dir |
-| `--env …/data/state/…` + `/etc/hosts` seed + entrypoint | staged `0600` env file on a `bootenv` virtio-fs share, sourced-then-unmounted by init + seed `/etc/hosts`+`/etc/resolv.conf` + `krun_set_exec` |
-| port-free check | same (no silent shadow by a stray `:8080` listener) |
+| `--env …/data/state/…` + `/etc/hosts` seed + entrypoint | staged `0600` env file on a `bootenv` virtio-fs share, sourced-then-unmounted by init + seed `/etc/hosts`+`/etc/resolv.conf` + guest netns setup + `krun_set_exec` |
+| port-free check | refuses boot on a conflicting host-loopback listener (the forwarded host port would shadow the guest) |
 
 Known shortcuts the compiled version removes: krunvm takes env via **argv**
 (visible in `ps`) — the launcher delivers env over a dedicated `bootenv`

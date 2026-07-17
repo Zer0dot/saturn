@@ -41,16 +41,38 @@ if ! compgen -G "${PREFIX}/lib*/libkrunfw.so.*" >/dev/null; then
     tar -xzf "${tgz}" -C "${PREFIX}"
 fi
 
-echo "→ libkrun ${LIBKRUN_REF} (source, BLK=1)"
+echo "→ libkrun ${LIBKRUN_REF} (source, BLK=1 NET=1)"
 stamp="${BUILD_DIR}/libkrun.stamp"
-if [ ! -f "${stamp}" ] || [ "$(cat "${stamp}")" != "${LIBKRUN_REF}" ]; then
+# NET=1 exports krun_add_net_unixstream (the passt device that disables TSI);
+# bumping this recipe must invalidate the cache, so key the stamp on the flags too.
+libkrun_stamp_key="${LIBKRUN_REF} BLK=1 NET=1"
+if [ ! -f "${stamp}" ] || [ "$(cat "${stamp}")" != "${libkrun_stamp_key}" ]; then
     rm -rf "${BUILD_DIR}/libkrun-src"
     git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${BUILD_DIR}/libkrun-src"
     # libkrun's Makefile expects cargo output at <src>/target — a CARGO_TARGET_DIR
     # from the environment (the wrapper sets one for OUR crate) breaks its cp.
-    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" BLK=1 PREFIX="${PREFIX}"
-    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" install BLK=1 PREFIX="${PREFIX}"
-    echo "${LIBKRUN_REF}" >"${stamp}"
+    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" BLK=1 NET=1 PREFIX="${PREFIX}"
+    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" install BLK=1 NET=1 PREFIX="${PREFIX}"
+    echo "${libkrun_stamp_key}" >"${stamp}"
+fi
+
+echo "→ passt ${PASST_VERSION} (source)"
+passt_stamp="${BUILD_DIR}/passt.stamp"
+passt_bin="${BUILD_DIR}/passt/passt"
+if [ ! -f "${passt_stamp}" ] || [ "$(cat "${passt_stamp}")" != "${PASST_VERSION}" ]; then
+    tgz="${BUILD_DIR}/passt-src.tar.gz"
+    curl -fL --retry 3 -o "${tgz}" "${PASST_SNAPSHOT_URL}"
+    echo "${PASST_SNAPSHOT_SHA256}  ${tgz}" | sha256sum -c -
+    rm -rf "${BUILD_DIR}/passt-src" "${BUILD_DIR}/passt"
+    mkdir -p "${BUILD_DIR}/passt-src"
+    tar -xzf "${tgz}" -C "${BUILD_DIR}/passt-src" --strip-components=1
+    # Dynamic build: passt links only glibc (the denylisted family every host
+    # ships), so the AppDir needs no extra bundled lib for it — simpler and more
+    # portable than a static link that assumes a static libc on the build host.
+    env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/passt-src" passt
+    mkdir -p "${BUILD_DIR}/passt"
+    cp "${BUILD_DIR}/passt-src/passt" "${passt_bin}"
+    echo "${PASST_VERSION}" >"${passt_stamp}"
 fi
 
 echo "→ cargo build (--features libkrun)"
@@ -64,9 +86,11 @@ echo "→ assemble AppDir"
 rm -rf "${APPDIR}"
 mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/lib" "${APPDIR}/usr/sbin" \
     "${APPDIR}/usr/share/licenses/libkrun" "${APPDIR}/usr/share/licenses/libkrunfw" \
-    "${APPDIR}/usr/share/licenses/e2fsprogs"
+    "${APPDIR}/usr/share/licenses/passt" "${APPDIR}/usr/share/licenses/e2fsprogs"
 
 cp "${TARGET_DIR}/release/saturn-selfhost" "${APPDIR}/usr/bin/saturn-selfhost"
+# passt: the binary finds it via APPDIR; its only dep is glibc (bundle-denied).
+cp "${passt_bin}" "${APPDIR}/usr/bin/passt"
 # Real files copied under the exact names the loader asks for: the binary's
 # DT_NEEDED says libkrun.so.1; libkrun dlopens libkrunfw.so.5 by bare soname.
 mapfile -t libkrun_so < <(compgen -G "${PREFIX}/lib*/libkrun.so.1")
@@ -91,7 +115,8 @@ for elf in "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/sbin/mkfs.ext4" "$
 done
 
 echo "→ patch RUNPATHs"
-patchelf --set-rpath '$ORIGIN/../lib' "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/sbin/mkfs.ext4"
+patchelf --set-rpath '$ORIGIN/../lib' \
+    "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/bin/passt" "${APPDIR}/usr/sbin/mkfs.ext4"
 for lib in "${APPDIR}"/usr/lib/*.so*; do
     patchelf --set-rpath '$ORIGIN' "${lib}"
 done
@@ -106,12 +131,20 @@ curl -fL --retry 3 -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
     "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE" ||
     curl -fL --retry 3 -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
         "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE-GPL-2.0-only"
+# passt LICENSES from the extracted source tree (present on a cold build; on a
+# warm passt cache the tree may be gone, so tolerate absence).
+if [ -d "${BUILD_DIR}/passt-src/LICENSES" ]; then
+    cp -r "${BUILD_DIR}/passt-src/LICENSES/." "${APPDIR}/usr/share/licenses/passt/"
+elif [ -f "${BUILD_DIR}/passt-src/COPYING" ]; then
+    cp "${BUILD_DIR}/passt-src/COPYING" "${APPDIR}/usr/share/licenses/passt/COPYING"
+fi
 cp /usr/share/doc/e2fsprogs/copyright "${APPDIR}/usr/share/licenses/e2fsprogs/copyright"
 e2fsprogs_version="$(dpkg-query -W -f='${Version}' e2fsprogs 2>/dev/null || echo unknown)"
 cat >"${APPDIR}/usr/share/licenses/MANIFEST.txt" <<EOF
 saturn-selfhost bundled components (${ARCH}):
-  libkrun    ${LIBKRUN_REF} (built from source, BLK=1) — Apache-2.0
+  libkrun    ${LIBKRUN_REF} (built from source, BLK=1 NET=1) — Apache-2.0
   libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt) — GPL-2.0-only, contains the Linux kernel
+  passt      ${PASST_VERSION} (built from source) — GPL-2.0-or-later / BSD-3-Clause
   mkfs.ext4  e2fsprogs ${e2fsprogs_version} (from ${UBUNTU_BASE}) — GPL-2.0
 Complete corresponding source: see the release notes of this version.
 EOF
@@ -126,7 +159,8 @@ readelf -d "${APPDIR}/usr/bin/saturn-selfhost" | grep -Eq 'R(UN)?PATH.*\$ORIGIN/
 # Every dep of every bundled ELF must resolve INSIDE the AppDir (or be glibc):
 # a dep that resolves from the build host's system paths means the bundle is
 # incomplete — it happens to work here and breaks on a host without that lib.
-for elf in "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/sbin/mkfs.ext4" "${APPDIR}"/usr/lib/*.so*; do
+for elf in "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/bin/passt" \
+    "${APPDIR}/usr/sbin/mkfs.ext4" "${APPDIR}"/usr/lib/*.so*; do
     while read -r dep; do
         base="$(basename "${dep}")"
         if [[ "${base}" =~ ${glibc_denylist} ]]; then continue; fi
@@ -141,6 +175,7 @@ for elf in "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/sbin/mkfs.ext4" "$
     fi
 done
 "${APPDIR}/usr/bin/saturn-selfhost" --version
+"${APPDIR}/usr/bin/passt" --version >/dev/null
 
 echo "→ appimagetool"
 tool="${BUILD_DIR}/appimagetool"

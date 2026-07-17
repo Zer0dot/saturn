@@ -18,10 +18,11 @@
     in {
       devShells = forAllSystems (pkgs:
         let
-          # nixpkgs builds libkrun without virtio-blk, so it lacks krun_add_disk
-          # (which the /data block device needs). Enable it via `make BLK=1`.
+          # nixpkgs builds libkrun without virtio-blk or virtio-net, so it lacks
+          # krun_add_disk (the /data block device) and krun_add_net_unixstream
+          # (the passt net device that disables TSI). Enable both via make flags.
           libkrun = pkgs.libkrun.overrideAttrs (old: {
-            makeFlags = (old.makeFlags or [ ]) ++ [ "BLK=1" ];
+            makeFlags = (old.makeFlags or [ ]) ++ [ "BLK=1" "NET=1" ];
           });
           krunvm = pkgs.krunvm.overrideAttrs (_: {
             postInstall = ''
@@ -43,6 +44,7 @@
               pkgs.iproute2
               pkgs.curl
               pkgs.e2fsprogs # mkfs.ext4 for the /data block image
+              pkgs.passt # userspace net backend (disables TSI, isolates loopback)
             ];
 
             # Build inputs for `cargo build -p saturn-selfhost --features libkrun`.

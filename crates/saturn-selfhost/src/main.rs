@@ -16,6 +16,7 @@ mod image;
 #[cfg(feature = "libkrun")]
 mod libkrun;
 mod mounts;
+mod netcfg;
 mod preflight;
 mod proc;
 mod runtime;

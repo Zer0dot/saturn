@@ -165,6 +165,22 @@ impl Config {
         self.run_dir.join("vm.pid")
     }
 
+    /// passt pidfile path — records the host-side userspace-network backend's PID
+    /// so `down`/`nuke` can stop it alongside the VM. passt outlives the `up`
+    /// process (orphaned to init), so it is not a child we can reap.
+    pub fn passt_pid_file(&self) -> PathBuf {
+        self.run_dir.join("passt.pid")
+    }
+
+    /// passt control-socket path. A unix socket path has a hard ~108-byte cap
+    /// (`sun_path`); the XDG run dir is normally short (`/run/user/<uid>/…`), but a
+    /// deep `XDG_RUNTIME_DIR` would overflow it, so fall back to a short per-user
+    /// path under the temp dir when the run-dir path would be too long.
+    pub fn passt_sock(&self) -> PathBuf {
+        let preferred = self.run_dir.join("passt.sock");
+        passt_sock_within_cap(preferred, std::env::temp_dir(), sock_uid())
+    }
+
     /// The `0700` boot-share dir under the tmpfs run dir. Holds only the `0600`
     /// guest env file, delivered over a dedicated virtio-fs share so the secrets
     /// never ride the guest kernel cmdline. Rewritten each `up`.
@@ -178,6 +194,32 @@ impl Config {
     pub fn data_image(&self) -> PathBuf {
         self.data_dir.join("data.img")
     }
+}
+
+/// Max usable unix-socket path length (`sun_path` is 108 bytes incl. NUL).
+const SOCK_PATH_MAX: usize = 107;
+
+/// The current uid for a per-user temp-fallback socket name; `0` where unavailable
+/// (the socket is still unique per boot via the fixed `saturn-selfhost` basename).
+fn sock_uid() -> u32 {
+    // SAFETY: getuid has no failure mode and no memory effects.
+    #[cfg(unix)]
+    {
+        unsafe { libc::getuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Keep the passt socket under the unix-socket path cap: use `preferred` when it
+/// fits, else a short `<tmp>/saturn-selfhost-<uid>.sock`. Pure for testing.
+fn passt_sock_within_cap(preferred: PathBuf, tmp: PathBuf, uid: u32) -> PathBuf {
+    if preferred.as_os_str().len() <= SOCK_PATH_MAX {
+        return preferred;
+    }
+    tmp.join(format!("saturn-selfhost-{uid}.sock"))
 }
 
 /// Parse a numeric env override, or fall back to `default`. An *present but
@@ -235,6 +277,15 @@ mod tests {
             c.image_dir,
             PathBuf::from("/home/u/.cache/saturn-selfhost/rootfs")
         );
+        // passt lifecycle files live in the (short) run dir alongside vm.pid.
+        assert_eq!(
+            c.passt_pid_file(),
+            PathBuf::from("/run/user/1000/saturn-selfhost/passt.pid")
+        );
+        assert_eq!(
+            c.passt_sock(),
+            PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock")
+        );
     }
 
     #[test]
@@ -252,6 +303,22 @@ mod tests {
         assert_eq!(c.image, "ghcr.io/zer0dot/saturn-tenant:abc123");
         assert_eq!(c.cpus, 8);
         assert_eq!(c.mem_mib, 8192);
+    }
+
+    #[test]
+    fn passt_sock_falls_back_to_tmp_when_run_dir_is_too_long() {
+        // A short run dir keeps the socket beside the pidfile.
+        let short = PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock");
+        assert_eq!(
+            passt_sock_within_cap(short.clone(), PathBuf::from("/tmp"), 1000),
+            short
+        );
+        // A run dir that would overflow sun_path (107 bytes) falls back to a short
+        // per-user temp path — passt rejects an over-long socket path outright.
+        let long_dir = PathBuf::from(format!("/{}/saturn-selfhost", "x".repeat(120)));
+        let got = passt_sock_within_cap(long_dir.join("passt.sock"), PathBuf::from("/tmp"), 1000);
+        assert_eq!(got, PathBuf::from("/tmp/saturn-selfhost-1000.sock"));
+        assert!(got.as_os_str().len() <= SOCK_PATH_MAX);
     }
 
     #[test]

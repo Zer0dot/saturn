@@ -44,6 +44,24 @@ pub struct Disk {
     pub read_only: bool,
 }
 
+/// Host-side passt userspace-network backend for one boot.
+///
+/// libkrun spawns nothing itself: the boot path spawns passt on the host, then
+/// hands libkrun a pre-connected fd to `sock`. `pid_file` records passt's PID so
+/// `down`/`nuke` can stop it (it is orphaned to init when `up` exits, not a
+/// reapable child).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasstSpec {
+    /// Resolved passt binary (bundled in the AppDir, else on PATH).
+    pub bin: PathBuf,
+    /// Control-socket path libkrun connects to.
+    pub sock: PathBuf,
+    /// Where passt writes/where we record its PID for lifecycle commands.
+    pub pid_file: PathBuf,
+    /// Guest console log for passt's own stderr.
+    pub log_file: PathBuf,
+}
+
 /// Everything libkrun needs to boot one guest. Built by the `up` command from
 /// the unpacked image rootfs, the resolved config, and the secret pair.
 ///
@@ -60,7 +78,13 @@ pub struct VmSpec {
     pub cpus: u32,
     pub mem_mib: u32,
     /// `(host, guest)` TCP forward — guest `:8080` (Caddy) reachable on the host.
+    /// Realized as a passt `-t` forward (a net device disables TSI, and
+    /// `krun_set_port_map` returns `-ENOTSUP` once passt is the backend).
     pub port_map: (u16, u16),
+    /// Host-side passt backend wiring. A real net device gives the guest its own
+    /// netns (so `127.0.0.1` stays guest-internal — no TSI host-loopback leak);
+    /// passt is the userspace backend libkrun connects to over `sock`.
+    pub passt: PasstSpec,
     /// Host→guest virtio-fs shares (optional local-workspace mounts).
     pub mounts: Vec<Mount>,
     /// Guest-owned block devices (the `/data` ext4 image).
@@ -103,11 +127,17 @@ pub struct KvmRuntime {
     /// Guest console log destination (consumed by the libkrun boot path).
     #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
     log_file: PathBuf,
+    /// passt's pidfile — stopped alongside the VM so no orphaned backend lingers.
+    passt_pid_file: PathBuf,
 }
 
 impl KvmRuntime {
-    pub fn new(pid_file: PathBuf, log_file: PathBuf) -> Self {
-        Self { pid_file, log_file }
+    pub fn new(pid_file: PathBuf, log_file: PathBuf, passt_pid_file: PathBuf) -> Self {
+        Self {
+            pid_file,
+            log_file,
+            passt_pid_file,
+        }
     }
 }
 
@@ -133,6 +163,12 @@ impl Runtime for KvmRuntime {
             crate::proc::terminate(pid)?;
         }
         crate::proc::clear(&self.pid_file);
+        // Stop the host-side passt backend too; it outlives `up` (orphaned to
+        // init) so it must be killed explicitly or it leaks a listener + fd.
+        if let Some(pid) = crate::proc::running_pid(&self.passt_pid_file) {
+            crate::proc::terminate(pid)?;
+        }
+        crate::proc::clear(&self.passt_pid_file);
         Ok(())
     }
 
@@ -150,6 +186,7 @@ mod tests {
         let rt = KvmRuntime::new(
             PathBuf::from("/nonexistent/pid"),
             PathBuf::from("/dev/null"),
+            PathBuf::from("/nonexistent/passt.pid"),
         );
         let err = rt
             .boot(&VmSpec {
@@ -158,6 +195,12 @@ mod tests {
                 cpus: 1,
                 mem_mib: 1,
                 port_map: (1, 1),
+                passt: PasstSpec {
+                    bin: PathBuf::from("passt"),
+                    sock: PathBuf::from("/run/passt.sock"),
+                    pid_file: PathBuf::from("/run/passt.pid"),
+                    log_file: PathBuf::from("/dev/null"),
+                },
                 mounts: vec![],
                 disks: vec![],
                 boot_share: Mount {
@@ -172,5 +215,22 @@ mod tests {
         // The no-backend message is user-facing install guidance; keep it
         // pointing at the packaged release, not a dev-only build environment.
         assert!(err.to_string().contains("packaged release"));
+    }
+
+    #[test]
+    fn shutdown_clears_the_passt_pidfile() {
+        // shutdown must not leave the passt pidfile behind (a stale one would make
+        // a later `down` try to signal a recycled PID). No live passt needed: a
+        // dead recorded PID clears cleanly.
+        let mut s = [0u8; 8];
+        getrandom::fill(&mut s).unwrap();
+        let dir = std::env::temp_dir().join(format!("selfhost-rt-test-{}", hex::encode(s)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vm_pid = dir.join("vm.pid");
+        let passt_pid = dir.join("passt.pid");
+        std::fs::write(&passt_pid, "2000000000 0").unwrap();
+        let rt = KvmRuntime::new(vm_pid, PathBuf::from("/dev/null"), passt_pid.clone());
+        rt.shutdown().unwrap();
+        assert!(!passt_pid.exists(), "passt pidfile must be cleared");
     }
 }

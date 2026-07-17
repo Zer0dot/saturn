@@ -156,7 +156,7 @@ jobs:
         run: |
           source selfhost/package/versions.env
           if ls selfhost/package/.build/prefix/lib*/libkrun.so.1* >/dev/null 2>&1; then
-            echo "${LIBKRUN_REF}" > selfhost/package/.build/libkrun.stamp
+            echo "${LIBKRUN_REF} BLK=1 NET=1" > selfhost/package/.build/libkrun.stamp
           fi
       - run: selfhost/package/build-appdir.sh
       - uses: actions/upload-artifact@v4

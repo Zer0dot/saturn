@@ -5,7 +5,13 @@
 //! packaging build). It reproduces, through the libkrun C API, the boot the
 //! reference `selfhost/saturn-selfhost` script performs via `krunvm`:
 //!   create ctx → vm config → root + extra mounts as virtiofs shares →
-//!   port-forward → env → exec the entrypoint → fork + `krun_start_enter`.
+//!   passt net device → env → exec the entrypoint → fork + `krun_start_enter`.
+//!
+//! Networking is a real virtio-net device backed by host-side passt, not TSI.
+//! Adding any net device disables libkrun's TSI backend, giving the guest its
+//! own netns — so guest `127.0.0.1` stays guest-internal instead of being
+//! executed as a HOST loopback connect (the TSI leak). passt does NAT + a
+//! host->guest TCP forward (its `-t`), replacing `krun_set_port_map`.
 //!
 //! `krun_start_enter` *becomes* the VM and never returns, so we fork: the child
 //! enters the VM (its stdio redirected to the log file); the parent records the
@@ -19,12 +25,15 @@
 
 use std::ffi::CString;
 use std::os::raw::c_char;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::runtime::VmSpec;
+use crate::runtime::{PasstSpec, VmSpec};
 
 /// libkrun's reserved virtiofs tag for the guest root filesystem.
 const ROOT_TAG: &str = "/dev/root";
@@ -102,12 +111,22 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         keepalive.push(host);
     }
 
-    // Port forwards as "hostport:guestport", NULL-terminated.
-    let (host_port, guest_port) = spec.port_map;
-    let port_entries = vec![CString::new(format!("{host_port}:{guest_port}"))?];
-    let port_ptrs = null_terminated(&port_entries);
-    checked("krun_set_port_map", unsafe {
-        krun_sys::krun_set_port_map(ctx, port_ptrs.as_ptr())
+    // Real networking via passt (disables TSI): spawn passt host-side, connect to
+    // its control socket ourselves, and hand libkrun the pre-connected fd. A net
+    // device gives the guest its own netns, so guest 127.0.0.1 no longer maps to
+    // the HOST loopback. Host->guest forward is passt's -t, not krun_set_port_map
+    // (which returns -ENOTSUP under passt).
+    let net_fd = spawn_passt_and_connect(&spec.passt, spec.port_map)?;
+    let mut mac = crate::netcfg::GUEST_MAC;
+    checked("krun_add_net_unixstream", unsafe {
+        krun_sys::krun_add_net_unixstream(
+            ctx,
+            std::ptr::null(),
+            net_fd,
+            mac.as_mut_ptr(),
+            crate::netcfg::COMPAT_NET_FEATURES,
+            0,
+        )
     })?;
 
     // envp: exactly ONE harmless sentinel, NULL-terminated. libkrun serializes
@@ -169,6 +188,70 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
 
     crate::proc::write(pid_file, pid)?;
     Ok(())
+}
+
+/// Spawn passt host-side, connect to its control socket, and return the raw fd
+/// libkrun's net device attaches to.
+///
+/// The fd is handed to libkrun pre-connected (not the socket path): the
+/// path-variant failed device activation with a vcpu `BadActivate` panic; the
+/// pre-connected fd + `COMPAT_NET_FEATURES` is what activates. We `mem::forget`
+/// the `UnixStream` so the fd is not closed on drop — it must survive the fork
+/// into the VM child (inherited across `fork`; there is no `exec`, so CLOEXEC is
+/// irrelevant). passt is recorded to its pidfile so `down` can stop it; it is
+/// orphaned to init when `up` exits, so it is not a child we reap.
+fn spawn_passt_and_connect(passt: &PasstSpec, port_map: (u16, u16)) -> Result<RawFd> {
+    // Stale socket from a prior boot would make passt fail to bind; clear it.
+    let _ = std::fs::remove_file(&passt.sock);
+    if let Some(parent) = passt.sock.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+
+    let sock = passt
+        .sock
+        .to_str()
+        .context("passt socket path is not UTF-8")?;
+    let args = crate::netcfg::passt_args(sock, &[port_map]);
+
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&passt.log_file)
+        .ok();
+    let mut cmd = Command::new(&passt.bin);
+    cmd.args(&args);
+    match log {
+        Some(f) => {
+            let err = f.try_clone().ok();
+            cmd.stdout(Stdio::from(f));
+            if let Some(err) = err {
+                cmd.stderr(Stdio::from(err));
+            }
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("spawning passt ({})", passt.bin.display()))?;
+    crate::proc::write(&passt.pid_file, child.id() as i32)?;
+
+    // passt creates the socket then accept()s; connect with a bounded retry so a
+    // slow start doesn't race us. 5s total (250 × 20ms).
+    let mut conn = None;
+    for _ in 0..250 {
+        if let Ok(s) = UnixStream::connect(&passt.sock) {
+            conn = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let conn =
+        conn.with_context(|| format!("connecting to passt socket {}", passt.sock.display()))?;
+    let fd = conn.as_raw_fd();
+    std::mem::forget(conn);
+    Ok(fd)
 }
 
 /// Point the child's stdout+stderr at the log file (best-effort: a failed

@@ -12,7 +12,7 @@ use anyhow::Result;
 
 use crate::config::{Config, VM_NAME};
 use crate::health;
-use crate::runtime::{Disk, KvmRuntime, Mount, Runtime, VmSpec};
+use crate::runtime::{Disk, KvmRuntime, Mount, PasstSpec, Runtime, VmSpec};
 use crate::secrets::Secrets;
 
 /// Guest port Caddy listens on inside the tenant image.
@@ -79,6 +79,19 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
         cpus: cfg.cpus,
         mem_mib: cfg.mem_mib,
         port_map: (cfg.port, GUEST_PORT),
+        passt: PasstSpec {
+            bin: resolve_passt(
+                |k| std::env::var(k).ok(),
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .as_deref(),
+                |p| p.is_file(),
+            ),
+            sock: cfg.passt_sock(),
+            pid_file: cfg.passt_pid_file(),
+            log_file: cfg.log_file(),
+        },
         entrypoint: vec![
             "/bin/sh".into(),
             "-c".into(),
@@ -89,6 +102,43 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
         boot_share,
         env,
     }
+}
+
+/// Locate `passt`, the host-side userspace-network backend. Resolution mirrors
+/// `disk::resolve_mkfs`: `SATURN_PASST` env override → the copy bundled in the
+/// packaged app (`$APPDIR/usr/bin`, set by the AppImage runtime / AppRun) → the
+/// same bundled copy relative to the running binary (extracted tarball) → each
+/// `PATH` entry → the bare name (preserving a plain "not found" failure).
+fn resolve_passt(
+    get_env: impl Fn(&str) -> Option<String>,
+    exe_dir: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(explicit) = get_env("SATURN_PASST") {
+        return PathBuf::from(explicit);
+    }
+    if let Some(appdir) = get_env("APPDIR") {
+        let bundled = Path::new(&appdir).join("usr/bin/passt");
+        if exists(&bundled) {
+            return bundled;
+        }
+    }
+    if let Some(dir) = exe_dir {
+        let sibling = dir.join("passt");
+        if exists(&sibling) {
+            return sibling;
+        }
+    }
+    for entry in get_env("PATH").unwrap_or_default().split(':') {
+        if entry.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(entry).join("passt");
+        if exists(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from("passt")
 }
 
 /// The tenant image's `agent` user uid/gid. A writable share's root must remap to
@@ -120,10 +170,15 @@ fn guest_init_script(disks: &[Disk], mounts: &[Mount]) -> String {
     // kernel cmdline) nor outlive this line. Missing/unmountable share aborts init.
     let boot_dir = crate::bootenv::GUEST_BOOT_DIR;
     let env_file = crate::bootenv::ENV_FILE_NAME;
+    let netcfg = crate::netcfg::SCRIPT_NAME;
+    // Bring the passt-backed netns up from the boot share (which also carries the
+    // netcfg script) before unmounting it. Best-effort — a failure only costs
+    // egress, so it must never abort boot. Carries no secret, unlike env.sh.
     s.push_str(&format!(
         "mkdir -p {boot_dir}; \
          mount -t virtiofs bootenv {boot_dir} -o ro || exit 1; \
          . {boot_dir}/{env_file} || exit 1; \
+         python3 {boot_dir}/{netcfg} 2>/dev/null || true; \
          umount {boot_dir} 2>/dev/null || true; "
     ));
     for (i, disk) in disks.iter().enumerate() {
@@ -168,8 +223,8 @@ fn guest_init_script(disks: &[Disk], mounts: &[Mount]) -> String {
     s.push_str("echo 127.0.0.1 localhost >> /etc/hosts; ");
     s.push_str("echo ::1 localhost >> /etc/hosts; ");
     // The image ships no resolver; seed public nameservers so the guest can
-    // resolve LLM/integration hosts. libkrun's TSI proxies the guest's outbound
-    // through the host, so any host-reachable resolver works.
+    // resolve LLM/integration hosts. passt NATs the guest's outbound egress, so
+    // any public resolver reachable from the host works.
     s.push_str("printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; ");
     s.push_str("exec /usr/local/bin/entrypoint.sh");
     s
@@ -242,6 +297,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Outcome of [`precheck_up`]: whether a boot should proceed.
+#[derive(Debug)]
 pub enum Precheck {
     Proceed,
     AlreadyRunning,
@@ -250,17 +306,23 @@ pub enum Precheck {
 /// Fast pre-boot gate. Run before the browser fork so we never strand a detached
 /// health-poller for a boot that won't happen (busy port, or already up).
 pub fn precheck_up(cfg: &Config) -> Result<Precheck> {
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file());
+    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
     if rt.is_running() {
         println!("already running → http://localhost:{}", cfg.port);
         return Ok(Precheck::AlreadyRunning);
     }
-    // Fail fast on a busy port (a stray `dx serve`) before the expensive pull —
-    // booting onto a taken port would just hang the health wait.
+    // Fail fast on a busy port before the expensive pull: booting onto a taken
+    // port would hang the health wait, and — because passt forwards the host port
+    // straight into the guest — a stray host-loopback listener there (e.g. a dev
+    // `./dev.sh` Saturn on :3000, or a `dx serve`) would shadow the guest and
+    // serve host data on the Saturn tab. Refuse with the fix.
     if health::port_in_use(cfg.port) {
         anyhow::bail!(
-            "port {} is in use — stop what's holding it or pass --port <free port>",
-            cfg.port
+            "port {p} is already held by a host process — stop it (e.g. the local \
+             dev stack on :{p}) or boot on another port with `--port <free port>`. \
+             The guest's port is forwarded from this host port, so a conflicting \
+             host-loopback listener would shadow the microVM.",
+            p = cfg.port
         );
     }
     Ok(Precheck::Proceed)
@@ -272,7 +334,7 @@ pub fn up(cfg: &Config) -> Result<()> {
     if let Precheck::AlreadyRunning = precheck_up(cfg)? {
         return Ok(());
     }
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file());
+    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
 
     // First run generates + persists the secret pair; later runs reuse it.
     let secrets = Secrets::ensure(&cfg.secrets_file)?;
@@ -292,6 +354,9 @@ pub fn up(cfg: &Config) -> Result<()> {
     // Stage the guest env (secrets included) into a 0600 file on the boot share
     // BEFORE boot — the guest sources it over virtio-fs, never off the cmdline.
     crate::bootenv::stage(&cfg.boot_dir(), &spec.env)?;
+    // Stage the guest netcfg script on the same share; the init preamble runs it
+    // to bring the passt-backed netns up before exec-ing the entrypoint.
+    crate::bootenv::stage_netcfg(&cfg.boot_dir(), &crate::netcfg::guest_script())?;
     for m in &spec.mounts {
         eprintln!("{}", mount_warning(m));
     }
@@ -350,7 +415,7 @@ fn is_rootfs_present(image_dir: &Path) -> bool {
 
 /// Stop the microVM if running.
 pub fn down(cfg: &Config) -> Result<()> {
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file());
+    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
     let was_running = rt.is_running();
     // shutdown() clears a stale pidfile too, so call it either way.
     rt.shutdown()?;
@@ -368,7 +433,7 @@ pub fn down(cfg: &Config) -> Result<()> {
 /// Report running state, paths, what's provisioned, a live health probe, and the
 /// image tag as a version proxy.
 pub fn status(cfg: &Config) -> Result<()> {
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file());
+    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
     let running = rt.is_running();
     println!("status   : {}", running_label(running));
     println!("url      : http://localhost:{}", cfg.port);
@@ -561,6 +626,69 @@ mod tests {
     fn spec_maps_host_port_to_guest_8080() {
         let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
         assert_eq!(spec.port_map, (9000, 8080));
+    }
+
+    #[test]
+    fn spec_wires_passt_sock_and_pidfile_from_config() {
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        assert_eq!(
+            spec.passt.sock,
+            PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock")
+        );
+        assert_eq!(
+            spec.passt.pid_file,
+            PathBuf::from("/run/user/1000/saturn-selfhost/passt.pid")
+        );
+    }
+
+    #[test]
+    fn init_script_configures_netns_before_unmounting_boot_share() {
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let script = spec.entrypoint.last().unwrap();
+        let source = script.find(". /run/saturn-boot/env.sh").unwrap();
+        let netcfg = script.find("python3 /run/saturn-boot/netcfg.py").unwrap();
+        let umount = script.find("umount /run/saturn-boot").unwrap();
+        // netcfg runs while the boot share is still mounted (after sourcing env,
+        // before the unmount) — best-effort, so it must never abort init.
+        assert!(source < netcfg && netcfg < umount);
+        let tail = &script[netcfg..umount];
+        assert!(
+            tail.contains("|| true"),
+            "netcfg failure must not abort boot"
+        );
+    }
+
+    #[test]
+    fn resolve_passt_prefers_env_then_appdir_then_path() {
+        // Explicit override wins verbatim.
+        let p = resolve_passt(
+            |k| (k == "SATURN_PASST").then(|| "/opt/passt".into()),
+            None,
+            |_| false,
+        );
+        assert_eq!(p, PathBuf::from("/opt/passt"));
+
+        // AppDir bundle preferred when present.
+        let p = resolve_passt(
+            |k| (k == "APPDIR").then(|| "/mnt".into()),
+            None,
+            |p| p == Path::new("/mnt/usr/bin/passt"),
+        );
+        assert_eq!(p, PathBuf::from("/mnt/usr/bin/passt"));
+
+        // Falls through to PATH.
+        let p = resolve_passt(
+            |k| (k == "PATH").then(|| "/usr/bin:/bin".into()),
+            None,
+            |p| p == Path::new("/usr/bin/passt"),
+        );
+        assert_eq!(p, PathBuf::from("/usr/bin/passt"));
+
+        // Bare name when nothing resolves (preserves a plain not-found failure).
+        assert_eq!(
+            resolve_passt(|_| None, None, |_| false),
+            PathBuf::from("passt")
+        );
     }
 
     #[test]
@@ -890,6 +1018,19 @@ mod tests {
         assert!(w.contains("read AND WRITE") && w.contains("/home/u/project"));
         let ro = mount_warning(&workspace_mount("/data/workspace/p", false));
         assert!(ro.contains("read ") && !ro.contains("WRITE"));
+    }
+
+    #[test]
+    fn precheck_refuses_a_held_port_and_names_the_loopback_shadow() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = Config { port, ..test_cfg() };
+        let err = precheck_up(&cfg).unwrap_err().to_string();
+        // The message must name the host-loopback shadow, not just "in use", so the
+        // fix (stop the dev stack / rebind) is actionable.
+        assert!(err.contains("host-loopback"), "message: {err}");
+        assert!(err.contains("--port"));
     }
 
     #[test]

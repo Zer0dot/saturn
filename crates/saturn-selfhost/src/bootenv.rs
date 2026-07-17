@@ -124,10 +124,23 @@ pub fn stage(dir: &Path, env: &[(String, String)]) -> Result<std::path::PathBuf>
     Ok(path)
 }
 
-/// Delete the staged env file once boot has reached health; best-effort — a fresh
-/// `up` rewrites it, and the guest already unmounted its copy.
+/// Stage the guest netcfg script on the boot share (it rides the same share as
+/// `env.sh` but carries no secret). Written `0644` — the guest runs it as root
+/// during init; there is nothing sensitive to hide from the agent, and the whole
+/// share is unmounted before the agent can run anyway.
+pub fn stage_netcfg(dir: &Path, script: &str) -> Result<std::path::PathBuf> {
+    fs::create_dir_all(dir)?;
+    set_mode(dir, 0o700)?;
+    let path = dir.join(crate::netcfg::SCRIPT_NAME);
+    fs::write(&path, script)?;
+    Ok(path)
+}
+
+/// Delete the staged boot-share files once boot has reached health; best-effort —
+/// a fresh `up` rewrites them, and the guest already unmounted its copy.
 pub fn cleanup(dir: &Path) {
     let _ = fs::remove_file(dir.join(ENV_FILE_NAME));
+    let _ = fs::remove_file(dir.join(crate::netcfg::SCRIPT_NAME));
 }
 
 #[cfg(unix)]
@@ -311,6 +324,19 @@ mod tests {
         let dir = scratch().join("boot");
         stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
         cleanup(&dir);
+        assert!(!dir.join(ENV_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn stage_netcfg_writes_the_script_and_cleanup_removes_it() {
+        let dir = scratch().join("boot");
+        let path = stage_netcfg(&dir, "print('hi')\n").unwrap();
+        assert_eq!(path.file_name().unwrap(), crate::netcfg::SCRIPT_NAME);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "print('hi')\n");
+        // cleanup removes both the env file and the netcfg script.
+        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
+        cleanup(&dir);
+        assert!(!path.exists());
         assert!(!dir.join(ENV_FILE_NAME).exists());
     }
 
