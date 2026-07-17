@@ -45,6 +45,61 @@ async fn restore_revives_terminated_agent_to_idle() {
 }
 
 #[tokio::test]
+async fn restore_makes_agent_immortal() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let agent = crate::common::create_test_agent(&pool, "revenant", None).await;
+    sqlx::query("UPDATE agents SET idle_timeout_secs = 1 WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
+    assert_eq!(
+        row.idle_timeout_secs,
+        Some(0),
+        "restore clears the idle timeout so the agent isn't auto-reaped again"
+    );
+}
+
+#[tokio::test]
+async fn restored_idle_agent_is_not_re_terminated() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let agent = crate::common::create_test_agent(&pool, "lazarus", None).await;
+    sqlx::query("UPDATE agents SET idle_timeout_secs = 1 WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    db::force_terminate_agent(&pool, &agent.id).await.unwrap();
+    app.clone()
+        .oneshot(restore_req(&agent.id, &cookie))
+        .await
+        .unwrap();
+
+    // "Later": the restored agent has sat idle well past its old timeout.
+    sqlx::query("UPDATE agents SET last_activity = 0 WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let due = db::list_agents_for_termination(&pool, 300).await.unwrap();
+    assert!(
+        !due.iter().any(|a| a.id == agent.id),
+        "a manually-restored agent must not be auto-terminated again"
+    );
+}
+
+#[tokio::test]
 async fn restore_preserves_history() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let agent = crate::common::create_test_agent(&pool, "rememberer", None).await;

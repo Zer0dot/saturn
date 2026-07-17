@@ -524,11 +524,13 @@ pub async fn force_terminate_agent(pool: &SqlitePool, id: &str) -> Result<bool, 
 }
 
 /// Revive a terminated agent: `terminated` → `idle`, clear stale error, bump
-/// `last_activity` so the idle-timeout clock restarts. Atomic + idempotent
-/// (false if not terminated). Caller pre-checks shape + name availability.
+/// `last_activity`, and clear the idle timeout (`idle_timeout_secs = 0`) so a
+/// manual restore sticks — an agent the user resurrected is never auto-reaped
+/// again. Idempotent (false if not terminated). Caller pre-checks shape + name.
 pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
-        "UPDATE agents SET status = 'idle', error_message = NULL, last_activity = ?
+        "UPDATE agents SET status = 'idle', error_message = NULL, last_activity = ?,
+             idle_timeout_secs = 0
          WHERE id = ? AND status = 'terminated'",
     )
     .bind(now())

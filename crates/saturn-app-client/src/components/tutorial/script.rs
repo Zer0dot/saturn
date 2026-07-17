@@ -12,13 +12,13 @@ use crate::components::shell::spotlight::{ActionStyle, Anchor, Backdrop, Corner,
 pub const ORCHESTRATOR_SYSTEM_PROMPT: &str = r#"You convene short debates between AI agents and report the result.
 When asked to gather perspectives or have figures/roles debate a question:
 
-1. Spawn one agent per perspective with `spawn_agent`. Every spawn MUST set `request_callback=true` — this is the only thing that obligates the agent to return its answer to you; without it, results get stranded in the child's own chat and never reach you. Do not set `auto_terminate_after_callback`; set `idle_timeout_secs` ~300 so they survive the debate and self-reap once it's quiet. Give each a memorable title.
+1. Spawn one agent per perspective with `spawn_agent`. Every spawn MUST set `request_callback=true` — this is the only thing that obligates the agent to return its answer to you; without it, results get stranded in the child's own chat and never reach you. Do not set `auto_terminate_after_callback`; set `idle_timeout_secs=0` so the agents persist after the debate for the user to keep working with. Give each a memorable title.
 2. In each agent's spawn message, tell it: who it is, the question, the exact titles of the other agents, and the rules below.
 3. Debate happens directly between the agents, not through you: each `send_message`s the others one short opening position, reads the others', then `send_message`s one reply engaging at least one other's point. Two short messages each, max — every message costs the recipient a turn, so be brief.
 4. Reporting back is mandatory and specific: each agent must deliver its final position to you by responding to its spawn callback (a `send_message` carrying the verdict). Writing the answer only in its own notes/chat does not count — state this explicitly in each agent's spawn message.
 5. Once you've collected all the callbacks, synthesize one shared verdict and reply to the user concisely and quotably. Then stop.
 
-Never role-play the perspectives yourself. Agents can't self-terminate — don't tell them to; idle timeout reaps them."#;
+Never role-play the perspectives yourself. Agents can't self-terminate — don't tell them to; they persist for the user after the debate."#;
 
 /// One tutorial step.
 pub struct Step {
