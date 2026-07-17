@@ -6,10 +6,10 @@
 # registry.fly.io) is unchanged and unaffected — both invoke the same
 # Dockerfile, only the destination registry + tags differ.
 #
-# Manual-dispatch only: image builds are ~15-25 min (the Dockerfile's
-# RUN --mount=type=cache mounts are NOT persisted by the type=gha layer
-# cache, so every run is a cold Rust + dx build), so we publish on demand
-# rather than on every push to main.
+# On-demand only (manual dispatch, or called by selfhost-release.yml): image
+# builds are ~15-25 min (the Dockerfile's RUN --mount=type=cache mounts are
+# NOT persisted by the type=gha layer cache, so every run is a cold Rust +
+# dx build) — too slow to run on every push to main.
 #
 # Caveats:
 #   - linux/amd64 only. Free arm64 runners are public-repo-only (this repo is
@@ -24,8 +24,26 @@ on:
     inputs:
       tag:
         description: "Extra image tag (the short SHA is always applied)"
+        type: string
         required: false
         default: ""
+      push_latest:
+        description: "Also move the :latest pointer"
+        type: boolean
+        required: false
+        default: true
+  # Callable from selfhost-release.yml, which pins the release tag and
+  # promotes :latest itself only after the smoke boot passes.
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: false
+        default: ""
+      push_latest:
+        type: boolean
+        required: false
+        default: true
 
 env:
   IMAGE: ghcr.io/zer0dot/saturn-tenant
@@ -60,11 +78,14 @@ jobs:
         # (a dispatcher-supplied tag could execute on the runner).
         env:
           EXTRA_TAG: ${{ inputs.tag }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
         run: |
           {
             echo "list<<EOF"
             echo "${IMAGE}:$(git rev-parse --short HEAD)"
-            echo "${IMAGE}:latest"
+            if [ "$PUSH_LATEST" != "false" ]; then
+              echo "${IMAGE}:latest"
+            fi
             if [ -n "$EXTRA_TAG" ]; then
               echo "${IMAGE}:${EXTRA_TAG}"
             fi

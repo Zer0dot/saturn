@@ -1,14 +1,19 @@
 # Builds and publishes the self-host release: an AppImage + tarball bundling
 # saturn-selfhost + libkrun (BLK=1) + libkrunfw + mkfs.ext4.
 #
-# Pipeline: test → build (in the pinned glibc-floor container) → smoke (boots
-# the real artifact on a KVM-capable runner) → publish. Publishing pushes a
-# GitHub Release to the SEPARATE public repo (Zer0dot/saturn-selfhost) via the
-# SELFHOST_RELEASE_PAT secret — this monorepo stays private, the release repo
-# carries install.sh + assets.
+# One dispatch = the whole release: image (fresh saturn-tenant build, release
+# tag only — :latest NOT moved yet) → test → build (in the pinned glibc-floor
+# container) → smoke (boots the real artifact against the NEW image on a
+# KVM-capable runner) → promote (:latest moves only after smoke passes) +
+# changelog (git-cliff over commits since the last selfhost-v* monorepo tag)
+# → publish. Publishing creates a DRAFT GitHub Release on the SEPARATE public
+# repo (Zer0dot/saturn-selfhost) via the SELFHOST_RELEASE_PAT secret — review
+# the generated notes, then publish from the GitHub UI. This monorepo stays
+# private; the release repo carries install.sh + assets. The monorepo gets
+# tag selfhost-v<version> at publish — the next changelog's anchor.
 #
-# Manual-dispatch only, mirroring tenant-image.yml. Dispatch with dry_run=true
-# to exercise test/build/smoke from any branch without publishing.
+# Dispatch with dry_run=true to exercise test/build/smoke/changelog from any
+# branch without touching image tags or publishing.
 
 name: selfhost-release
 
@@ -22,7 +27,7 @@ on:
         description: "Release version (X.Y.Z, no leading v)"
         required: true
       dry_run:
-        description: "Skip the publish job"
+        description: "Skip image push, promote, and publish"
         type: boolean
         default: false
   pull_request:
@@ -30,6 +35,13 @@ on:
       - "crates/saturn-selfhost/**"
       - "selfhost/package/**"
       - ".github/workflows/selfhost-release.yml"
+      - ".github/workflows/tenant-image.yml"
+
+# Serialize dispatches (queued, not cancelled) so two release runs can't race
+# past the publish existence guard; PR runs keep per-ref groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'release' || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -51,6 +63,37 @@ jobs:
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
+      # Fail fast before the ~30 min image build: bad version strings never
+      # reach a tag, and a re-dispatched version dies here, not in publish.
+      - name: Validate version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! echo "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '${VERSION}' is not X.Y.Z"
+            exit 1
+          fi
+          if git ls-remote --exit-code origin "refs/tags/selfhost-v${VERSION}" >/dev/null 2>&1; then
+            echo "::error::monorepo tag selfhost-v${VERSION} already exists"
+            exit 1
+          fi
+
+  # Fresh image for this release, pushed as :<short-sha> + :selfhost-v<version>
+  # only. :latest is promoted by the promote job after smoke passes — a bad
+  # image must never reach installed binaries (`saturn update` pulls :latest).
+  image:
+    needs: gate
+    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && needs.gate.outputs.present == 'true'
+    # Caller permissions cap the called workflow's — packages:write must be
+    # granted here (the workflow-level default is read-only).
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/tenant-image.yml
+    with:
+      tag: selfhost-v${{ inputs.version }}
+      push_latest: false
 
   test:
     needs: gate
@@ -123,11 +166,18 @@ jobs:
           if-no-files-found: error
 
   smoke:
-    needs: build
+    needs: [build, image]
+    # Runs when build succeeded and image either succeeded or was skipped
+    # (PR / dry runs boot the current :latest instead).
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.image.result == 'success' || needs.image.result == 'skipped') }}
     # Real VM (not a container): /dev/kvm access, and the distro where the
     # AppArmor userns restriction actually exists — so the boot exercises the
     # same conditions a user hits.
     runs-on: ubuntu-24.04
+    env:
+      # Set only when the image job ran: smoke then boots the exact image the
+      # release will pin, not whatever :latest currently points at.
+      RELEASE_IMAGE: ${{ needs.image.result == 'success' && format('ghcr.io/zer0dot/saturn-tenant:selfhost-v{0}', inputs.version) || '' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -148,7 +198,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Boot AppImage
+        # Empty SATURN_IMAGE would override the default with "" — export only
+        # when a release image was actually built.
         run: |
+          if [ -n "${RELEASE_IMAGE}" ]; then export SATURN_IMAGE="${RELEASE_IMAGE}"; fi
           chmod +x saturn-x86_64.AppImage
           SATURN_NO_OPEN=1 timeout 600 ./saturn-x86_64.AppImage up --port 18080
           curl -fsS http://localhost:18080/health
@@ -158,6 +211,7 @@ jobs:
         # Second boot is cheap: the rootfs cache and /data image persist on the
         # runner from the AppImage leg.
         run: |
+          if [ -n "${RELEASE_IMAGE}" ]; then export SATURN_IMAGE="${RELEASE_IMAGE}"; fi
           tar -xzf saturn-x86_64.tar.gz
           SATURN_NO_OPEN=1 timeout 300 ./saturn/AppRun up --port 18080
           curl -fsS http://localhost:18080/health
@@ -166,12 +220,70 @@ jobs:
         if: always()
         run: cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/saturn-selfhost/vm.log" || true
 
-  publish:
+  # Move :latest to the smoke-tested release image. Manifest-only retag — no
+  # rebuild, so the bytes smoke booted are exactly what installs will pull.
+  promote:
     needs: smoke
+    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/zer0dot/saturn-tenant
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote :latest
+        run: docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:selfhost-v${VERSION}"
+
+  # Raw material for the release notes: commits since the last selfhost-v*
+  # monorepo tag, path-split into Saturn / Self-host CLI sections. Runs on PR
+  # and dry runs too — the artifact is the pre-release preview.
+  changelog:
+    needs: gate
+    if: needs.gate.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # git-cliff needs every commit and tag to anchor + path-filter.
+          fetch-depth: 0
+      - name: Install pinned git-cliff
+        run: |
+          source selfhost/package/versions.env
+          curl -fsSL -o git-cliff.tar.gz \
+            "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/git-cliff-${GIT_CLIFF_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${GIT_CLIFF_SHA256}  git-cliff.tar.gz" | sha256sum -c -
+          tar -xzf git-cliff.tar.gz
+          echo "${PWD}/git-cliff-${GIT_CLIFF_VERSION}" >> "$GITHUB_PATH"
+      - name: Generate changelog
+        env:
+          # PR runs have no version input; the label is cosmetic there.
+          VERSION: ${{ inputs.version || '0.0.0' }}
+        run: |
+          selfhost/package/generate-changelog.sh "${VERSION}" | tee changelog.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: changelog
+          path: changelog.md
+          if-no-files-found: error
+
+  publish:
+    needs: [smoke, promote, changelog]
     # Dispatch-only: on pull_request events `inputs` is empty and `!inputs.dry_run`
     # would evaluate true — the event check keeps PR runs from ever publishing.
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
     runs-on: ubuntu-latest
+    # contents:write on THIS repo: publish pushes the selfhost-v<version>
+    # anchor tag here. Releases on the public repo go through the PAT.
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ secrets.SELFHOST_RELEASE_PAT }}
       RELEASE_REPO: Zer0dot/saturn-selfhost
@@ -182,6 +294,17 @@ jobs:
         with:
           name: selfhost-dist
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: changelog
+      - name: Release must not already exist
+        # A draft leaves no tag behind, so `gh release create` alone would
+        # happily stack duplicate drafts — check first (view finds drafts too).
+        run: |
+          if gh release view "selfhost-v${VERSION}" --repo "${RELEASE_REPO}" --json isDraft >/dev/null 2>&1; then
+            echo "::error::release selfhost-v${VERSION} already exists on ${RELEASE_REPO} (draft or published)"
+            exit 1
+          fi
       - name: Render release notes
         run: |
           source selfhost/package/versions.env
@@ -193,18 +316,28 @@ jobs:
           # Restrict expansion to our vars — a bare envsubst would also eat the
           # literal $USER in the `usermod -aG kvm $USER` install instruction.
           envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $E2FSPROGS_VERSION' \
-            < selfhost/package/release-notes.md.tmpl > notes.md
+            < selfhost/package/release-notes.md.tmpl > notes-rendered.md
+          # Splice the generated changelog in at the template marker.
+          awk -v f=changelog.md \
+            '/<!-- WHATS-NEW -->/ { while ((getline line < f) > 0) print line; next } { print }' \
+            notes-rendered.md > notes.md
           cat notes.md
-      - name: Create release
-        # An existing selfhost-v${VERSION} tag makes this fail — that IS the
-        # idempotency guard against double-publishing a version.
+      - name: Create draft release
+        # Draft: the generated notes are review material — polish in the UI,
+        # then publish (tag + latest are applied on publish).
         run: |
           gh release create "selfhost-v${VERSION}" \
             --repo "${RELEASE_REPO}" \
             --title "Saturn self-host v${VERSION}" \
-            --latest \
+            --draft \
             --notes-file notes.md \
             dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz dist/SHA256SUMS
+      - name: Tag monorepo
+        # The anchor the next release's changelog counts from. GITHUB_TOKEN
+        # pushes don't trigger other workflows.
+        run: |
+          git tag "selfhost-v${VERSION}"
+          git push origin "selfhost-v${VERSION}"
       - name: Sync install.sh
         run: |
           new="$(base64 -w0 selfhost/package/install.sh)"
