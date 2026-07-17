@@ -165,6 +165,13 @@ impl Config {
         self.run_dir.join("vm.pid")
     }
 
+    /// The `0700` boot-share dir under the tmpfs run dir. Holds only the `0600`
+    /// guest env file, delivered over a dedicated virtio-fs share so the secrets
+    /// never ride the guest kernel cmdline. Rewritten each `up`.
+    pub fn boot_dir(&self) -> PathBuf {
+        self.run_dir.join("boot")
+    }
+
     /// The `/data` filesystem image — a guest-owned ext4 block device, so the
     /// guest's `agent` user can own files without a host subuid range. Lives in
     /// `data_dir` (which persists across boots).

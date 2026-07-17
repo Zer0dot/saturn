@@ -1,0 +1,289 @@
+//! Guest boot environment, delivered as a sourced file rather than argv/envp.
+//!
+//! libkrun serializes `krun_set_exec`'s argv AND envp onto the guest kernel
+//! cmdline. `/proc/cmdline` is world-readable in the guest, so anything passed
+//! that way — including `SATURN_SESSION__SECRET` and `SATURN_CREDENTIALS__KEY` —
+//! is readable by the unprivileged agent user, defeating the `0700 /data/state`
+//! design. Instead we stage the full guest env as an `export KEY=value` file on a
+//! `0600` path inside a `0700` dir on the host (tmpfs run dir), hand it to the
+//! guest over a dedicated virtio-fs share, and have the init preamble source then
+//! unmount it before any Saturn process starts — so no secret ever touches the
+//! cmdline and the file is gone from the guest before the agent can run.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{bail, Result};
+
+/// Guest path the boot share mounts at; the init preamble sources `env.sh` from
+/// here, then unmounts it before exec-ing the entrypoint.
+pub const GUEST_BOOT_DIR: &str = "/run/saturn-boot";
+/// The env file's basename inside [`GUEST_BOOT_DIR`].
+pub const ENV_FILE_NAME: &str = "env.sh";
+
+/// Render the guest env list as sourceable `export KEY=value` lines.
+///
+/// Values ride unquoted, so every value must be a bare shell word (no whitespace,
+/// quotes, or metacharacters). Saturn's env is all hex secrets and absolute paths,
+/// which qualify; anything else is rejected rather than silently mis-sourced.
+pub fn render_env_file(env: &[(String, String)]) -> Result<String> {
+    let mut out = String::new();
+    for (k, v) in env {
+        if !is_shell_word_key(k) {
+            bail!("boot env key {k:?} is not a bare shell identifier");
+        }
+        if !is_shell_word_value(v) {
+            bail!("boot env value for {k} is not shell-safe (needs quoting/metachars): {v:?}");
+        }
+        out.push_str("export ");
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// A key must be a POSIX-ish env identifier: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_shell_word_key(k: &str) -> bool {
+    let mut chars = k.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A value safe to place after `=` unquoted: printable ASCII with no whitespace
+/// and none of the shell metacharacters that would need quoting to stay inert.
+fn is_shell_word_value(v: &str) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    v.chars().all(|c| {
+        c.is_ascii_graphic()
+            && !matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '~'
+                    | '#'
+                    | '!'
+            )
+    })
+}
+
+/// Stage the env file for a boot: (re)create `dir` as `0700`, write `env.sh`
+/// `0600` inside it (overwriting any prior staging), return the file path. The
+/// dir is a virtio-fs share root, so it holds only this one file.
+pub fn stage(dir: &Path, env: &[(String, String)]) -> Result<std::path::PathBuf> {
+    let body = render_env_file(env)?;
+    fs::create_dir_all(dir)?;
+    set_mode(dir, 0o700)?;
+    let path = dir.join(ENV_FILE_NAME);
+    write_private(&path, body.as_bytes())?;
+    Ok(path)
+}
+
+/// Delete the staged env file once boot has reached health; best-effort — a fresh
+/// `up` rewrites it, and the guest already unmounted its copy.
+pub fn cleanup(dir: &Path) {
+    let _ = fs::remove_file(dir.join(ENV_FILE_NAME));
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
+    Ok(())
+}
+
+/// Write `bytes` to `path` `0600` with no umask-readable window: truncate-create
+/// at mode `0600`, or set the mode explicitly on a reused file.
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // create() honors mode only on first creation; force it on a reused file.
+    set_mode(path, 0o600)?;
+    f.write_all(bytes)?;
+    f.sync_all().ok();
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("saturn-bootenv-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn renders_exact_export_lines() {
+        let body = render_env_file(&env(&[
+            ("ROLE", "tenant"),
+            ("SATURN_SESSION__SECRET", &"aa".repeat(32)),
+            ("SATURN_DATABASE__PATH", "/data/state/saturn.db"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            body,
+            format!(
+                "export ROLE=tenant\n\
+                 export SATURN_SESSION__SECRET={}\n\
+                 export SATURN_DATABASE__PATH=/data/state/saturn.db\n",
+                "aa".repeat(32)
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_values_needing_quotes() {
+        for bad in [
+            "a b",        // whitespace
+            "a\"b",       // double quote
+            "a'b",        // single quote
+            "a;rm -rf /", // command separator
+            "$(whoami)",  // command substitution
+            "a`id`",      // backtick
+            "a|b",        // pipe
+            "a>b",        // redirect
+            "a\\b",       // backslash
+            "a*b",        // glob
+            "",           // empty
+        ] {
+            let err = render_env_file(&env(&[("K", bad)])).unwrap_err();
+            assert!(
+                err.to_string().contains("shell-safe") || err.to_string().contains("shell"),
+                "value {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_hex_and_absolute_paths() {
+        assert!(render_env_file(&env(&[
+            ("SATURN_CREDENTIALS__KEY", &"bb".repeat(32)),
+            ("SATURN_WORKSPACE__ROOT", "/data/workspace"),
+            ("VIZ_DB_PATH", "/data/state/viz.db"),
+        ]))
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_non_identifier_keys() {
+        for bad in ["1ROLE", "RO LE", "RO-LE", ""] {
+            assert!(render_env_file(&env(&[(bad, "v")])).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_file_is_0600_in_0700_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch().join("boot");
+        let path = stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
+        let fmode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fmode, 0o600, "env file must be owner-only");
+        assert_eq!(dmode, 0o700, "boot dir must be owner-only");
+        assert_eq!(path.file_name().unwrap(), ENV_FILE_NAME);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_overwrites_and_stays_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch().join("boot");
+        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
+        let path = stage(
+            &dir,
+            &env(&[("ROLE", "tenant"), ("VIZ_DB_PATH", "/data/state/viz.db")]),
+        )
+        .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "rewrite must keep owner-only perms");
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(body.contains("VIZ_DB_PATH"));
+    }
+
+    #[test]
+    fn cleanup_removes_the_env_file() {
+        let dir = scratch().join("boot");
+        stage(&dir, &env(&[("ROLE", "tenant")])).unwrap();
+        cleanup(&dir);
+        assert!(!dir.join(ENV_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn cleanup_leaves_no_secrets_after_a_boot_that_never_reached_health() {
+        let dir = scratch().join("boot");
+        let path = stage(
+            &dir,
+            &env(&[
+                ("SATURN_SESSION__SECRET", &"aa".repeat(32)),
+                ("SATURN_CREDENTIALS__KEY", &"bb".repeat(32)),
+            ]),
+        )
+        .unwrap();
+        cleanup(&dir);
+        assert!(!path.exists(), "staged secrets must not linger past boot");
+    }
+
+    #[test]
+    fn cleanup_is_idempotent_with_no_staged_file() {
+        let dir = scratch().join("boot");
+        cleanup(&dir);
+        cleanup(&dir);
+        assert!(!dir.join(ENV_FILE_NAME).exists());
+    }
+}

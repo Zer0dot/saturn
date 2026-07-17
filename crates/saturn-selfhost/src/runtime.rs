@@ -65,9 +65,14 @@ pub struct VmSpec {
     pub mounts: Vec<Mount>,
     /// Guest-owned block devices (the `/data` ext4 image).
     pub disks: Vec<Disk>,
+    /// Dedicated virtio-fs share carrying the `0600` boot env file. Its guest dir
+    /// is sourced then unmounted by the init preamble before any Saturn process
+    /// starts, so the secrets never reach the world-readable guest cmdline.
+    pub boot_share: Mount,
     /// Guest environment (`ROLE`, the two secrets, the `/data/state` DB paths …),
-    /// injected via `krun_set_env` rather than argv so it never shows up in a
-    /// host `ps` listing.
+    /// staged into an `export KEY=value` file on [`Self::boot_share`] and sourced
+    /// by the guest — never handed to `krun_set_exec`, whose envp libkrun leaks
+    /// onto the world-readable guest kernel cmdline.
     pub env: Vec<(String, String)>,
     /// Guest entrypoint argv. Kept to a single `/bin/sh -c "…"` string because
     /// libkrun rejects multi-line argv (InvalidAscii); the shell seeds
@@ -155,6 +160,11 @@ mod tests {
                 port_map: (1, 1),
                 mounts: vec![],
                 disks: vec![],
+                boot_share: Mount {
+                    host: PathBuf::from("/run/boot"),
+                    guest: PathBuf::from("/run/saturn-boot"),
+                    writable: false,
+                },
                 env: vec![],
                 entrypoint: vec![],
             })

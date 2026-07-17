@@ -92,14 +92,19 @@ commit for reproducible builds. Docker + buildx are used for the image build.
 | `build-image.sh` + `skopeo copy` → containers-storage | bake the OCI image in; unpack to a rootfs on first run (the genuinely new piece) |
 | `krunvm create -v ~/.saturn:/data --port` | `krun_set_root` + virtiofs data mount + `krun_set_port_map` |
 | generate/persist secrets `0600` outside `/data` | same, in the app data dir |
-| `--env …/data/state/…` + `/etc/hosts` seed + entrypoint | `krun_set_env` + seed `/etc/hosts`+`/etc/resolv.conf` + `krun_set_exec` |
+| `--env …/data/state/…` + `/etc/hosts` seed + entrypoint | staged `0600` env file on a `bootenv` virtio-fs share, sourced-then-unmounted by init + seed `/etc/hosts`+`/etc/resolv.conf` + `krun_set_exec` |
 | port-free check | same (no silent shadow by a stray `:8080` listener) |
 
 Known shortcuts the compiled version removes: krunvm takes env via **argv**
-(visible in `ps`) — the launcher will use `krun_set_env`; and we wrap the
-entrypoint with a one-line `/etc/hosts` seed because krunvm doesn't auto-run the
-image `ENTRYPOINT` and the guest has no `localhost` — the launcher does both
-natively.
+(visible in `ps`) — the launcher delivers env over a dedicated `bootenv`
+virtio-fs share, never argv/envp (libkrun serializes both onto the world-readable
+guest kernel cmdline, where `/proc/cmdline` would leak the secrets to the agent
+user); the init preamble mounts the share, sources the `0600` env file, and
+unmounts it before any Saturn process starts. `krun_set_exec` gets one harmless
+non-secret env var (a NULL envp would fall back to the full host env). We also
+wrap the entrypoint with a one-line `/etc/hosts` seed because krunvm doesn't
+auto-run the image `ENTRYPOINT` and the guest has no `localhost` — the launcher
+does both natively.
 
 ## Mac (Apple Silicon) validation
 

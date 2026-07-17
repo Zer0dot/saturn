@@ -6,6 +6,7 @@
 //! replaces its shell-out toolchain (krunvm/buildah/skopeo) with direct image
 //! pull + libkrun calls.
 
+mod bootenv;
 mod browser;
 mod commands;
 mod config;

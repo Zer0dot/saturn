@@ -24,10 +24,15 @@ const GUEST_PORT: u16 = 8080;
 /// image: `ROLE=tenant` selects the supervisor path, the DB paths point into the
 /// root-only `/data/state` dir (agent-unreadable). `/data` is a guest-owned ext4
 /// block device (so the `agent` user can own files rootless); the entrypoint
-/// mounts it, makes `/tmp` a tmpfs (agent-writable without touching the read-only
-/// virtiofs rootfs), and seeds `localhost` into `/etc/hosts` (the guest has none)
-/// before exec-ing the image entrypoint. A single `/bin/sh -c` string because
-/// libkrun rejects multi-line argv.
+/// sources the boot env share, mounts `/data`, makes `/tmp` a tmpfs
+/// (agent-writable without touching the read-only virtiofs rootfs), and seeds
+/// `localhost` into `/etc/hosts` (the guest has none) before exec-ing the image
+/// entrypoint. A single `/bin/sh -c` string because libkrun rejects multi-line
+/// argv.
+///
+/// The env never rides argv/envp: libkrun serializes both onto the world-readable
+/// guest kernel cmdline, so the secrets are staged into a `0600` file on
+/// [`VmSpec::boot_share`] and sourced by the init preamble instead.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
     // libkrun gives the guest workload no PATH; without it, exec falls back to
     // /bin:/usr/bin and misses runuser (Ubuntu ships it in /usr/sbin).
@@ -58,6 +63,11 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
         read_only: false,
     }];
     let mounts = cfg.mounts.clone();
+    let boot_share = Mount {
+        host: cfg.boot_dir(),
+        guest: PathBuf::from(crate::bootenv::GUEST_BOOT_DIR),
+        writable: false,
+    };
 
     VmSpec {
         name: VM_NAME.to_string(),
@@ -72,6 +82,7 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
         ],
         mounts,
         disks,
+        boot_share,
         env,
     }
 }
@@ -87,16 +98,30 @@ const AGENT_UID: &str = "1001";
 /// absent the share can't attach the idmapping and falls back to read-only.
 const MOUNT_IDMAP: &str = "b:0:1001:1";
 
-/// The guest's `/bin/sh -c` line: mount each block disk at its guest path (first
-/// disk = `/dev/vda`, in add order), mount each virtio-fs share (idmapped so the
-/// agent can write, else read-only), give `/tmp` a tmpfs, seed `/etc/hosts`, then
-/// exec the image entrypoint. A share that can't mount even read-only aborts init.
+/// The guest's `/bin/sh -c` line: source the boot env share (then unmount it so no
+/// secret outlives init), mount each block disk at its guest path (first disk =
+/// `/dev/vda`, in add order), mount each virtio-fs share (idmapped so the agent
+/// can write, else read-only), give `/tmp` a tmpfs, seed `/etc/hosts`, then exec
+/// the image entrypoint. A share that can't mount even read-only aborts init.
 ///
-/// Share tags (`mnt0`, `mnt1`, …) must match the add order in the libkrun boot.
-/// The script must stay free of `"`: libkrun ships argv on the kernel cmdline
-/// wrapped in unescaped quotes, so an embedded quote truncates the script.
+/// The boot env share is tagged `bootenv`; the user share tags (`mnt0`, `mnt1`,
+/// …) must match the add order in the libkrun boot. The script must stay free of
+/// `"`: libkrun ships argv on the kernel cmdline wrapped in unescaped quotes, so
+/// an embedded quote truncates the script.
 fn guest_init_script(disks: &[Disk], mounts: &[Mount]) -> String {
     let mut s = String::new();
+    // Boot env preamble: mount the 0600 env file's share, source it, unmount —
+    // closing the window before any Saturn process (or the agent) can start. The
+    // secrets thus never reach argv/envp (which libkrun leaks onto the guest
+    // kernel cmdline) nor outlive this line. Missing/unmountable share aborts init.
+    let boot_dir = crate::bootenv::GUEST_BOOT_DIR;
+    let env_file = crate::bootenv::ENV_FILE_NAME;
+    s.push_str(&format!(
+        "mkdir -p {boot_dir}; \
+         mount -t virtiofs bootenv {boot_dir} -o ro || exit 1; \
+         . {boot_dir}/{env_file} || exit 1; \
+         umount {boot_dir} 2>/dev/null || true; "
+    ));
     for (i, disk) in disks.iter().enumerate() {
         let dev = format!("/dev/vd{}", (b'a' + i as u8) as char);
         let guest = disk.guest.display();
@@ -153,11 +178,15 @@ const CMDLINE_OVERHEAD: usize = 256;
 
 /// Fail before boot when the spec would overflow the guest kernel cmdline — the
 /// kernel truncates it silently and the guest init then never runs.
+///
+/// The env is delivered over the boot share, not argv/envp, so only the init
+/// script (the sole argv entry) rides the cmdline — the budget shrinks
+/// accordingly and mounts only cost their guest-path bytes in the init script.
 pub(crate) fn check_cmdline_budget(spec: &VmSpec) -> Result<()> {
-    // Each env entry rides as `"K=V" ` (+4); each argv entry as `"arg" ` (+3).
-    let env: usize = spec.env.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    // Each argv entry rides as `"arg" ` (+3). Only the one sentinel envp entry
+    // still rides the cmdline; its bytes are folded into CMDLINE_OVERHEAD.
     let args: usize = spec.entrypoint.iter().skip(1).map(|a| a.len() + 3).sum();
-    let total = CMDLINE_OVERHEAD + env + args;
+    let total = CMDLINE_OVERHEAD + args;
     if total > CMDLINE_MAX {
         anyhow::bail!(
             "boot configuration needs ~{total} bytes of guest kernel cmdline \
@@ -231,6 +260,9 @@ pub fn up(cfg: &Config) -> Result<()> {
 
     let spec = build_vm_spec(cfg, &secrets, &cfg.image_dir);
     check_cmdline_budget(&spec)?;
+    // Stage the guest env (secrets included) into a 0600 file on the boot share
+    // BEFORE boot — the guest sources it over virtio-fs, never off the cmdline.
+    crate::bootenv::stage(&cfg.boot_dir(), &spec.env)?;
     for m in &spec.mounts {
         eprintln!("{}", mount_warning(m));
     }
@@ -243,7 +275,12 @@ pub fn up(cfg: &Config) -> Result<()> {
     rt.boot(&spec)?;
 
     println!("booting — waiting for http://localhost:{}…", cfg.port);
-    if health::wait_healthy(cfg.port, "/health", HEALTH_TIMEOUT, HEALTH_INTERVAL) {
+    let healthy = await_health_then_cleanup(
+        &cfg.boot_dir(),
+        || health::wait_healthy(cfg.port, "/health", HEALTH_TIMEOUT, HEALTH_INTERVAL),
+        crate::bootenv::cleanup,
+    );
+    if healthy {
         // The browser opener was already forked (before the user-namespace switch)
         // and is waiting on this same health signal — nothing to launch here.
         println!("up → http://localhost:{}", cfg.port);
@@ -254,6 +291,23 @@ pub fn up(cfg: &Config) -> Result<()> {
             cfg.log_file().display()
         );
     }
+}
+
+/// Wait for the guest to source its boot-env share, then delete the host stage.
+///
+/// `rt.boot` only forks the VM child, so the host `env.sh` must survive until the
+/// guest's init has sourced it — cleaning before health resolves races the guest
+/// and it sees "No such file". `cleanup` runs on both the healthy and timeout
+/// paths so a stalled boot never leaves plaintext secrets staged. Returns whether
+/// the guest became healthy.
+fn await_health_then_cleanup(
+    boot_dir: &Path,
+    wait_healthy: impl FnOnce() -> bool,
+    cleanup: impl FnOnce(&Path),
+) -> bool {
+    let healthy = wait_healthy();
+    cleanup(boot_dir);
+    healthy
 }
 
 /// A rootfs we can boot: the dir exists and isn't empty. A partial/interrupted
@@ -556,7 +610,8 @@ mod tests {
         let check = script
             .find("[ x$(stat -c %u '/data/workspace/project' 2>/dev/null) = x1001 ]")
             .unwrap();
-        let abort = script.find("|| exit 1").unwrap();
+        // The share's abort clause, not the boot preamble's earlier `|| exit 1`.
+        let abort = check + script[check..].find("|| exit 1").unwrap();
         let tmpfs = script.find("mount -t tmpfs tmpfs /tmp").unwrap();
         let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
         // Plain mount before the idmapped bind (attach on a fresh superblock races
@@ -634,6 +689,70 @@ mod tests {
     }
 
     #[test]
+    fn every_spec_env_value_renders_shell_safe() {
+        // The real env (ROLE, hex secrets, /data/state paths) must all pass the
+        // boot-file renderer — no value needs quoting, so the sourced file is safe.
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        assert!(crate::bootenv::render_env_file(&spec.env).is_ok());
+    }
+
+    #[test]
+    fn spec_carries_a_readonly_boot_share_at_the_boot_dir() {
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        assert_eq!(
+            spec.boot_share.host,
+            PathBuf::from("/run/user/1000/saturn-selfhost/boot")
+        );
+        assert_eq!(spec.boot_share.guest, PathBuf::from("/run/saturn-boot"));
+        assert!(!spec.boot_share.writable, "boot share must be read-only");
+    }
+
+    #[test]
+    fn init_script_sources_then_umounts_boot_env_before_any_work() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let script = spec.entrypoint.last().unwrap();
+        let mount_boot = script
+            .find("mount -t virtiofs bootenv /run/saturn-boot -o ro || exit 1")
+            .unwrap();
+        let source = script.find(". /run/saturn-boot/env.sh || exit 1").unwrap();
+        let umount = script.find("umount /run/saturn-boot").unwrap();
+        let mount_data = script.find("mount /dev/vda /data").unwrap();
+        let share = script.find("mount -t virtiofs mnt0").unwrap();
+        let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
+        // mount → source → umount, and all of it before /data, the user share,
+        // and the entrypoint exec — the secret file is gone before Saturn starts.
+        assert!(mount_boot < source && source < umount);
+        assert!(umount < mount_data && mount_data < share && share < exec);
+    }
+
+    #[test]
+    fn init_script_has_no_secret_material() {
+        // The init script IS the sole cmdline argv; no secret value may appear in
+        // it (they ride the sourced boot file, never the world-readable cmdline).
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let script = spec.entrypoint.last().unwrap();
+        assert!(!script.contains(&"aa".repeat(32)), "session secret leaked");
+        assert!(!script.contains(&"bb".repeat(32)), "credentials key leaked");
+        assert!(!script.contains("SATURN_SESSION__SECRET"));
+        assert!(!script.contains("SATURN_CREDENTIALS__KEY"));
+    }
+
+    #[test]
+    fn no_argv_entry_carries_secret_material() {
+        // Belt-and-suspenders over the whole argv (what libkrun serializes onto
+        // the guest kernel cmdline): grep every entry for the secret values.
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        for arg in &spec.entrypoint {
+            assert!(!arg.contains(&"aa".repeat(32)));
+            assert!(!arg.contains(&"bb".repeat(32)));
+        }
+    }
+
+    #[test]
     fn cmdline_budget_accepts_a_two_mount_spec() {
         let spec = build_vm_spec(
             &cfg_with_mounts(vec![
@@ -680,10 +799,12 @@ mod tests {
     }
 
     #[test]
-    fn init_script_has_no_share_lines_without_mounts() {
+    fn init_script_has_no_user_share_lines_without_mounts() {
         let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
         let script = spec.entrypoint.last().unwrap();
-        assert!(!script.contains("virtiofs"));
+        // The bootenv share is always present; only user shares (mnt*/proc) are
+        // absent with no --mount.
+        assert!(!script.contains("mnt0"));
         assert!(!script.contains("mount -t proc"));
     }
 
@@ -759,5 +880,36 @@ mod tests {
             Path::new("/home/u/.saturn"),
             Some(home)
         ));
+    }
+
+    #[test]
+    fn boot_env_is_cleaned_only_after_health_resolves() {
+        use std::cell::RefCell;
+        // Records the order of "health" vs "cleanup"; the guest sources env.sh
+        // during boot, so cleanup must never precede the health probe.
+        let events: RefCell<Vec<&str>> = RefCell::new(Vec::new());
+        let healthy = await_health_then_cleanup(
+            Path::new("/run/boot"),
+            || {
+                events.borrow_mut().push("health");
+                true
+            },
+            |_| events.borrow_mut().push("cleanup"),
+        );
+        assert!(healthy);
+        assert_eq!(*events.borrow(), ["health", "cleanup"]);
+    }
+
+    #[test]
+    fn boot_env_is_cleaned_even_when_health_times_out() {
+        use std::cell::Cell;
+        let cleaned = Cell::new(false);
+        let healthy =
+            await_health_then_cleanup(Path::new("/run/boot"), || false, |_| cleaned.set(true));
+        assert!(!healthy, "timeout path must report unhealthy");
+        assert!(
+            cleaned.get(),
+            "secrets must be dropped on the timeout path too"
+        );
     }
 }

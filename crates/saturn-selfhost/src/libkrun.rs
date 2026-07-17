@@ -77,6 +77,19 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         keepalive.push(path);
     }
 
+    // Boot env share (tag `bootenv`): the init preamble mounts it first, sources
+    // env.sh, then unmounts. Registered before the user mounts so their `mnt{i}`
+    // indices stay stable and the add order matches the init-script mount order.
+    {
+        let tag = CString::new("bootenv")?;
+        let host = cpath(&spec.boot_share.host)?;
+        checked("krun_add_virtiofs(bootenv)", unsafe {
+            krun_sys::krun_add_virtiofs(ctx, tag.as_ptr(), host.as_ptr())
+        })?;
+        keepalive.push(tag);
+        keepalive.push(host);
+    }
+
     // Extra virtiofs shares (local-workspace mounts), tagged mnt0, mnt1, … The
     // guest-side mounts for these are emitted by build_vm_spec's init script.
     for (i, m) in spec.mounts.iter().enumerate() {
@@ -97,18 +110,14 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         krun_sys::krun_set_port_map(ctx, port_ptrs.as_ptr())
     })?;
 
-    // Environment: KEY=VALUE, NULL-terminated. Passed to krun_set_exec's envp
-    // (NOT a separate krun_set_env): libkrun's set_exec with a NULL envp falls
-    // back to the *host* env (env::vars()), which would both leak host vars into
-    // the guest and, since any one host value with a byte >= 128 fails the kernel
-    // cmdline's ASCII check, abort the boot with InvalidAscii. Passing our own
-    // all-ASCII env explicitly is the fix. Injected via env (not argv) so the
-    // secrets never appear in a host `ps`.
-    let env_entries: Vec<CString> = spec
-        .env
-        .iter()
-        .map(|(k, v)| CString::new(format!("{k}={v}")))
-        .collect::<std::result::Result<_, _>>()?;
+    // envp: exactly ONE harmless sentinel, NULL-terminated. libkrun serializes
+    // krun_set_exec's envp onto the world-readable guest kernel cmdline, so the
+    // real env (ROLE, both secrets, DB paths) is delivered over the boot share and
+    // sourced by the guest instead — never here. A NULL envp is not an option: it
+    // makes libkrun fall back to passing the FULL host env (leaking host vars and,
+    // on any byte >= 128, aborting boot with InvalidAscii), so pass one all-ASCII
+    // non-secret var to force an explicit, minimal environment.
+    let env_entries: Vec<CString> = vec![CString::new("container=libkrun")?];
     let env_ptrs = null_terminated(&env_entries);
 
     // Entrypoint: spec.entrypoint is the full argv (`/bin/sh -c "<init script>"`),
