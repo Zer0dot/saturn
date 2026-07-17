@@ -96,6 +96,9 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          # Public image = the edge-free stage; edge ships only via the Fly
+          # registry path (scripts/build-image.sh, no --target → full image).
+          target: tenant
           platforms: linux/amd64
           push: true
           tags: ${{ steps.tags.outputs.list }}

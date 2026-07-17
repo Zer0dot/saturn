@@ -1,12 +1,16 @@
 # syntax=docker/dockerfile:1.7
 #
-# Saturn-tenant image — single image baked once, deployed to both Fly apps:
-#   edge-app   (public OAuth + tenant routing layer)
-#   tenant-app (tenant Machine pool, internal-only)
+# Saturn-tenant image, two shippable stages:
+#   tenant (default for ghcr) — runtime + visualizer, NO edge binaries. This
+#     is the public image selfhosters pull; edge stays out of the OSS surface.
+#   edge (final stage, default build) — tenant + saturn-app-edge + provision.
+#     Fly-only: one image for both Fly apps (edge-app + tenant Machines).
 #
-# Role-dispatch happens at runtime via docker/entrypoint.sh on $ROLE.
+# Role-dispatch happens at runtime via docker/entrypoint.sh on $ROLE; the
+# tenant stage cannot serve ROLE=edge (binary absent by design).
 #
-# Build with scripts/build-image.sh. Manual:
+# Build with scripts/build-image.sh (Fly, full) or tenant-image.yml (ghcr,
+# --target tenant). Manual:
 #   docker buildx build \
 #     --tag registry.example.com/app:<sha> \
 #     --platform linux/amd64 \
@@ -14,10 +18,11 @@
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust + dx WASM builder.
-# Builds all four artifacts:
+# Builds all artifacts:
 #   /usr/local/bin/saturn               (from saturn/ in this repo)
-#   /usr/local/bin/saturn-app-edge      (this workspace)
 #   /usr/local/bin/saturn-app-server    (this workspace)
+#   /usr/local/bin/saturn-app-edge      (this workspace; edge stage only)
+#   /usr/local/bin/provision            (edge crate bin; edge stage only)
 #   /app/static/web/public/             (dx WASM bundle for the client)
 #
 # Cache mounts on /usr/local/cargo/registry and per-workspace target dirs
@@ -58,10 +63,17 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/visualizer/target,id=viz-target \
-    cargo build --release -p saturn-app-edge -p saturn-app-server \
-    && cp target/release/saturn-app-edge   /usr/local/bin/saturn-app-edge \
-    && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server \
-    && cp target/release/provision         /usr/local/bin/provision
+    cargo build --release -p saturn-app-server \
+    && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server
+
+# Edge binaries built separately: the tenant stage must not depend on the
+# edge crate (kept out of the public/OSS image surface).
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
+    --mount=type=cache,target=/build/visualizer/target,id=viz-target \
+    cargo build --release -p saturn-app-edge \
+    && cp target/release/saturn-app-edge /usr/local/bin/saturn-app-edge \
+    && cp target/release/provision       /usr/local/bin/provision
 
 # --- Visualizer WASM bundle ---
 # Shares the viz-target cache with the cargo build above so dx warm-loads.
@@ -79,12 +91,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
 
 # -----------------------------------------------------------------------------
-# Stage 2: Ubuntu 24.04 runtime.
+# Stage 2: tenant — Ubuntu 24.04 runtime, edge-free (the public ghcr image).
 # Mirrors the Saturn runtime image's security model (unprivileged `agent` user,
 # scoped sudoers, gh + node + python toolchains) plus Caddy for the tenant-role
 # reverse proxy + static serving.
 # -----------------------------------------------------------------------------
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS tenant
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -134,14 +146,9 @@ RUN ARCH="$(dpkg --print-architecture)" \
 
 WORKDIR /app
 
-# Binaries from the builder stage. `provision` is the tenant-row INSERT tool;
-# baked into the edge image so scripts/provision-tenant.sh can `fly ssh
-# console -C` it (the only place that has both Fly-network reachability to
-# MPG and the DATABASE_URL secret in its env).
+# Binaries from the builder stage — edge binaries live in the edge stage only.
 COPY --from=builder /usr/local/bin/saturn            /usr/local/bin/saturn
-COPY --from=builder /usr/local/bin/saturn-app-edge   /usr/local/bin/saturn-app-edge
 COPY --from=builder /usr/local/bin/saturn-app-server /usr/local/bin/saturn-app-server
-COPY --from=builder /usr/local/bin/provision         /usr/local/bin/provision
 
 # Static WASM bundle (served by Caddy in tenant role).
 COPY --from=builder /app/static /app/static
@@ -194,3 +201,15 @@ VOLUME ["/data"]
 EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+# -----------------------------------------------------------------------------
+# Stage 3: edge — tenant + the Fly-only binaries. Last stage, so a bare build
+# (scripts/build-image.sh) ships it; ghcr builds pass --target tenant instead.
+# `provision` is the tenant-row INSERT tool; baked in so provision-tenant.sh
+# can `fly ssh console -C` it (the only place with both Fly-network
+# reachability to MPG and the DATABASE_URL secret in its env).
+# -----------------------------------------------------------------------------
+FROM tenant AS edge
+
+COPY --from=builder /usr/local/bin/saturn-app-edge /usr/local/bin/saturn-app-edge
+COPY --from=builder /usr/local/bin/provision       /usr/local/bin/provision
