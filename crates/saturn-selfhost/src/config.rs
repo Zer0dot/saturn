@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::runtime::Mount;
+
 /// Default published image. The self-host binary pulls this; it does not build
 /// from source the way the reference script does.
 pub const DEFAULT_IMAGE: &str = "ghcr.io/zer0dot/saturn-tenant:latest";
@@ -37,6 +39,9 @@ pub struct Config {
     pub image: String,
     pub cpus: u32,
     pub mem_mib: u32,
+    /// Opt-in host→guest virtio-fs shares (from `--mount` / `SATURN_MOUNTS`).
+    /// Empty by default — never mount host files unless asked.
+    pub mounts: Vec<Mount>,
 }
 
 impl Config {
@@ -77,6 +82,11 @@ impl Config {
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| std::env::temp_dir().join("saturn-selfhost"));
 
+        let mounts = match get("SATURN_MOUNTS") {
+            Some(raw) => crate::mounts::parse_env_list(&raw)?,
+            None => Vec::new(),
+        };
+
         let cfg = Config {
             port: parse_or("SATURN_PORT", DEFAULT_PORT, &get)?,
             data_dir,
@@ -86,6 +96,7 @@ impl Config {
             image: get("SATURN_IMAGE").unwrap_or_else(|| DEFAULT_IMAGE.to_string()),
             cpus: parse_or("SATURN_CPUS", DEFAULT_CPUS, &get)?,
             mem_mib: parse_or("SATURN_MEM_MIB", DEFAULT_MEM_MIB, &get)?,
+            mounts,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -100,6 +111,7 @@ impl Config {
         cpus: Option<u32>,
         mem_mib: Option<u32>,
         data_dir: Option<PathBuf>,
+        mounts: Vec<String>,
     ) -> Result<()> {
         if let Some(p) = port {
             self.port = p;
@@ -115,6 +127,14 @@ impl Config {
         }
         if let Some(d) = data_dir {
             self.data_dir = d;
+        }
+        // Flag wins over env: any `--mount` replaces the SATURN_MOUNTS list whole.
+        if !mounts.is_empty() {
+            self.mounts = mounts
+                .iter()
+                .map(|s| crate::mounts::parse_spec(s))
+                .collect::<Result<Vec<_>>>()?;
+            crate::mounts::check_no_duplicate_guests(&self.mounts)?;
         }
         self.validate()
     }
@@ -259,7 +279,7 @@ mod tests {
     #[test]
     fn flags_win_over_env() {
         let mut c = cfg(&[("SATURN_PORT", "9000"), ("SATURN_CPUS", "8")]).unwrap();
-        c.apply_overrides(Some(7000), None, None, None, None)
+        c.apply_overrides(Some(7000), None, None, None, None, vec![])
             .unwrap();
         assert_eq!(c.port, 7000, "flag must override env");
         assert_eq!(c.cpus, 8, "untouched knob keeps its env value");
@@ -268,7 +288,62 @@ mod tests {
     #[test]
     fn zero_flag_override_is_rejected() {
         let mut c = cfg(&[]).unwrap();
-        assert!(c.apply_overrides(Some(0), None, None, None, None).is_err());
+        assert!(c
+            .apply_overrides(Some(0), None, None, None, None, vec![])
+            .is_err());
+    }
+
+    fn scratch() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("saturn-cfg-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn env_mounts_are_parsed() {
+        let host = scratch();
+        let c = cfg(&[("SATURN_MOUNTS", host.to_str().unwrap())]).unwrap();
+        assert_eq!(c.mounts.len(), 1);
+        assert_eq!(c.mounts[0].host, host);
+    }
+
+    #[test]
+    fn flag_mounts_win_over_env_mounts() {
+        let env_host = scratch();
+        let flag_host = scratch();
+        let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![flag_host.to_str().unwrap().to_string()],
+        )
+        .unwrap();
+        assert_eq!(c.mounts.len(), 1);
+        assert_eq!(
+            c.mounts[0].host, flag_host,
+            "flag mount must replace env mounts"
+        );
+    }
+
+    #[test]
+    fn no_flag_mounts_keeps_env_mounts() {
+        let env_host = scratch();
+        let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
+        c.apply_overrides(None, None, None, None, None, vec![])
+            .unwrap();
+        assert_eq!(c.mounts.len(), 1);
+        assert_eq!(c.mounts[0].host, env_host);
+    }
+
+    #[test]
+    fn no_mounts_by_default() {
+        assert!(cfg(&[]).unwrap().mounts.is_empty());
     }
 
     #[test]

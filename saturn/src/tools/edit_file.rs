@@ -1,5 +1,6 @@
 //! edit_file tool - surgical find-and-replace with optimistic concurrency.
 
+use super::agent_fs::with_agent_fs;
 use super::file_lock;
 use super::protected::validate_tool_path;
 use super::read_file::{resolve_path, sha256_hex};
@@ -93,8 +94,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     };
 
-    let contents = match tokio::fs::read_to_string(&path).await {
-        Ok(c) => c,
+    let fs_user = ctx.config.bash.user.clone();
+    let read_path = path.clone();
+    let contents = match with_agent_fs(fs_user.as_deref(), move || {
+        std::fs::read_to_string(&read_path)
+    })
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
         Err(e) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
     };
 
@@ -127,8 +135,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let replacements = count;
 
-    if let Err(e) = tokio::fs::write(&path, &new_contents).await {
-        return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e));
+    let write_path = path.clone();
+    let to_write = new_contents.clone();
+    let write_res = with_agent_fs(fs_user.as_deref(), move || {
+        std::fs::write(&write_path, to_write.as_bytes())
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e)),
+        Err(e) => return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e)),
     }
 
     let new_hash = sha256_hex(&new_contents);

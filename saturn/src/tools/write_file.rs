@@ -1,5 +1,6 @@
 //! write_file tool - create new files or overwrite existing ones with optimistic concurrency.
 
+use super::agent_fs::with_agent_fs;
 use super::file_lock;
 use super::protected::validate_tool_path;
 use super::read_file::{resolve_path, sha256_hex};
@@ -63,6 +64,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let lock = file_lock(&abs_path);
     let _guard = lock.lock().await;
 
+    let fs_user = ctx.config.bash.user.clone();
     let file_exists = path.exists();
 
     if file_exists {
@@ -87,8 +89,16 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             }
         };
 
-        let current_contents = match tokio::fs::read_to_string(&path).await {
-            Ok(c) => c,
+        let read_path = path.clone();
+        let current_contents = match with_agent_fs(fs_user.as_deref(), move || {
+            std::fs::read_to_string(&read_path)
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e))
+            }
             Err(e) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
         };
 
@@ -99,22 +109,25 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 expected, current_hash
             ));
         }
-    } else {
-        // New file: create parent directories
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                    return ToolResult::Error(format!(
-                        "Failed to create parent directories for '{}': {}",
-                        path_str, e
-                    ));
+    }
+
+    let write_path = path.clone();
+    let content_owned = content.to_string();
+    let write_res = with_agent_fs(fs_user.as_deref(), move || {
+        if !file_exists {
+            if let Some(parent) = write_path.parent() {
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
                 }
             }
         }
-    }
-
-    if let Err(e) = tokio::fs::write(&path, content).await {
-        return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e));
+        std::fs::write(&write_path, content_owned.as_bytes())
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e)),
+        Err(e) => return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e)),
     }
 
     let new_hash = sha256_hex(content);

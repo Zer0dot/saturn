@@ -1,6 +1,7 @@
 //! read_file tool: reads contents with hash tracking for optimistic
 //! concurrency. Supports text and binary files (images, PDFs).
 
+use super::agent_fs::with_agent_fs;
 use super::protected::validate_tool_path;
 use super::{ToolContext, ToolResult};
 use crate::db;
@@ -74,7 +75,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return read_binary(ctx, &path, path_str).await;
     }
 
-    match tokio::fs::read_to_string(&path).await {
+    let fs_user = ctx.config.bash.user.clone();
+    let read_path = path.clone();
+    let read_res = match with_agent_fs(fs_user.as_deref(), move || {
+        std::fs::read_to_string(&read_path)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
+    };
+
+    match read_res {
         Ok(contents) => {
             let file_hash = sha256_hex(&contents);
 
@@ -200,11 +212,17 @@ fn read_text(
 async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> ToolResult {
     let abs_path = path.to_string_lossy();
 
-    let metadata = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
+    let fs_user = ctx.config.bash.user.clone();
+    let stat_path = path.to_path_buf();
+    let size_bytes = match with_agent_fs(fs_user.as_deref(), move || {
+        std::fs::metadata(&stat_path).map(|m| m.len())
+    })
+    .await
+    {
+        Ok(Ok(size)) => size,
+        Ok(Err(e)) => return ToolResult::Error(format!("Failed to stat '{}': {}", path_str, e)),
         Err(e) => return ToolResult::Error(format!("Failed to stat '{}': {}", path_str, e)),
     };
-    let size_bytes = metadata.len();
 
     let max_bytes = ctx.config.read_file.max_binary_read_bytes as u64;
     if size_bytes > max_bytes {
@@ -215,8 +233,16 @@ async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> Tool
     }
 
     // genai handles read, MIME detection, and base64.
-    let binary_part = match ContentPart::from_binary_file(path) {
-        Ok(p) => p,
+    let read_path = path.to_path_buf();
+    let binary_part = match with_agent_fs(fs_user.as_deref(), move || {
+        ContentPart::from_binary_file(&read_path)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            return ToolResult::Error(format!("Failed to read binary '{}': {}", path_str, e))
+        }
         Err(e) => return ToolResult::Error(format!("Failed to read binary '{}': {}", path_str, e)),
     };
 

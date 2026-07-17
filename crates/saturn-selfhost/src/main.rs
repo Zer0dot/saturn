@@ -14,6 +14,7 @@ mod health;
 mod image;
 #[cfg(feature = "libkrun")]
 mod libkrun;
+mod mounts;
 mod preflight;
 mod proc;
 mod runtime;
@@ -52,6 +53,11 @@ struct Cli {
     /// Don't auto-open the browser after boot (also honored via SATURN_NO_OPEN).
     #[arg(long = "no-open", global = true)]
     no_open: bool,
+    /// Share a host dir into the guest via virtio-fs (repeatable; overrides
+    /// SATURN_MOUNTS). HOST[:GUEST][:ro] — GUEST defaults to
+    /// /data/workspace/<basename>, :ro makes it read-only.
+    #[arg(long = "mount", global = true, value_name = "HOST[:GUEST][:ro]")]
+    mount: Vec<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -78,7 +84,14 @@ fn main() -> Result<()> {
 
     // Flags win over env, which wins over defaults.
     let mut cfg = Config::from_env()?;
-    cfg.apply_overrides(cli.port, cli.image, cli.cpus, cli.mem_mib, cli.data_dir)?;
+    cfg.apply_overrides(
+        cli.port,
+        cli.image,
+        cli.cpus,
+        cli.mem_mib,
+        cli.data_dir,
+        cli.mount,
+    )?;
 
     // No subcommand → `up`, matching the reference script.
     match cli.command.unwrap_or(Command::Up) {

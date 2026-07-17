@@ -37,7 +37,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(format!("Upload not found: {}", filename));
     }
 
-    match super::read_file::read_as_content_parts(&path) {
+    let fs_user = ctx.config.bash.user.clone();
+    let read_path = path.clone();
+    let parts_res = match super::agent_fs::with_agent_fs(fs_user.as_deref(), move || {
+        super::read_file::read_as_content_parts(&read_path)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return ToolResult::Error(format!("Failed to read upload: {}", e)),
+    };
+
+    match parts_res {
         Ok(parts) => {
             let has_binary = parts
                 .iter()

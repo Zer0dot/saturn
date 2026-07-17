@@ -21,6 +21,31 @@ prints the exact fix for anything missing. Escape hatches: `SATURN_MKFS_EXT4`
 (explicit mkfs binary), `SATURN_FORCE_TARBALL=1` (installer skips the AppImage),
 `SATURN_VERSION` / `SATURN_INSTALL_DIR` on the installer.
 
+### Local workspace mounts (`--mount`)
+
+By default the guest sees no host files — agents work inside the isolated `/data`
+volume. Opt in to sharing a real host directory over virtio-fs:
+
+```sh
+saturn up --mount ~/code                         # → /data/workspace/code (rw)
+saturn up --mount ~/code:/data/workspace/proj    # explicit guest path
+saturn up --mount ~/notes:ro                      # read-only share
+saturn up --mount ~/a --mount ~/b                  # repeatable
+```
+
+Env equivalent: `SATURN_MOUNTS` (comma-separated entries of the same syntax); any
+`--mount` flag replaces the env list entirely. Forms: `HOST`, `HOST:GUEST`,
+`HOST:ro`, `HOST:GUEST:ro`. GUEST defaults to `/data/workspace/<basename-of-HOST>`
+and must be absolute; HOST must exist and be a directory. Paths containing `:`
+(or `,` via the env var) are unsupported.
+
+> ⚠️ **This drops the microVM's file isolation for the shared directory.** Every
+> `--mount` prints a loud warning on boot: agents can read (and, unless `:ro`,
+> write) real host files there. The share boundary still holds against symlink
+> traversal — a symlink inside the share cannot reach host files outside it. Only
+> host files owned by the user running `saturn` round-trip cleanly; files owned by
+> another user appear as `nobody` (65534) in the guest and are unwritable.
+
 ### Building the artifacts
 
 - `package/build-in-docker.sh` — local clean-room build inside the pinned

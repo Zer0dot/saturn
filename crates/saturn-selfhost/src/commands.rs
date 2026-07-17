@@ -12,7 +12,7 @@ use anyhow::Result;
 
 use crate::config::{Config, VM_NAME};
 use crate::health;
-use crate::runtime::{Disk, KvmRuntime, Runtime, VmSpec};
+use crate::runtime::{Disk, KvmRuntime, Mount, Runtime, VmSpec};
 use crate::secrets::Secrets;
 
 /// Guest port Caddy listens on inside the tenant image.
@@ -29,7 +29,15 @@ const GUEST_PORT: u16 = 8080;
 /// before exec-ing the image entrypoint. A single `/bin/sh -c` string because
 /// libkrun rejects multi-line argv.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
-    let mut env: Vec<(String, String)> = vec![("ROLE".into(), "tenant".into())];
+    // libkrun gives the guest workload no PATH; without it, exec falls back to
+    // /bin:/usr/bin and misses runuser (Ubuntu ships it in /usr/sbin).
+    let mut env: Vec<(String, String)> = vec![
+        (
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        ),
+        ("ROLE".into(), "tenant".into()),
+    ];
     for (k, v) in secrets.as_env() {
         env.push((k.to_string(), v.to_string()));
     }
@@ -49,6 +57,7 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
         guest: PathBuf::from("/data"),
         read_only: false,
     }];
+    let mounts = cfg.mounts.clone();
 
     VmSpec {
         name: VM_NAME.to_string(),
@@ -56,22 +65,75 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
         cpus: cfg.cpus,
         mem_mib: cfg.mem_mib,
         port_map: (cfg.port, GUEST_PORT),
-        mounts: vec![], // local-workspace virtiofs mounts append here later
-        entrypoint: vec!["/bin/sh".into(), "-c".into(), guest_init_script(&disks)],
+        entrypoint: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            guest_init_script(&disks, &mounts),
+        ],
+        mounts,
         disks,
         env,
     }
 }
 
+/// The tenant image's `agent` user uid/gid. A writable share's root must remap to
+/// this id for the agent to own host files; must match the upper id in
+/// [`MOUNT_IDMAP`].
+const AGENT_UID: &str = "1001";
+
+/// Idmap that lets the guest `agent` user (uid/gid 1001 in the tenant image) write
+/// a share through as guest-root, which our single host uid_map maps to the host
+/// user. Requires guest-kernel virtiofs idmapped-mount support; where that's
+/// absent the share can't attach the idmapping and falls back to read-only.
+const MOUNT_IDMAP: &str = "b:0:1001:1";
+
 /// The guest's `/bin/sh -c` line: mount each block disk at its guest path (first
-/// disk = `/dev/vda`, in add order), give `/tmp` a tmpfs, seed `/etc/hosts`, then
-/// exec the image entrypoint.
-fn guest_init_script(disks: &[Disk]) -> String {
+/// disk = `/dev/vda`, in add order), mount each virtio-fs share (idmapped so the
+/// agent can write, else read-only), give `/tmp` a tmpfs, seed `/etc/hosts`, then
+/// exec the image entrypoint. A share that can't mount even read-only aborts init.
+///
+/// Share tags (`mnt0`, `mnt1`, …) must match the add order in the libkrun boot.
+/// The script must stay free of `"`: libkrun ships argv on the kernel cmdline
+/// wrapped in unescaped quotes, so an embedded quote truncates the script.
+fn guest_init_script(disks: &[Disk], mounts: &[Mount]) -> String {
     let mut s = String::new();
     for (i, disk) in disks.iter().enumerate() {
         let dev = format!("/dev/vd{}", (b'a' + i as u8) as char);
         let guest = disk.guest.display();
         s.push_str(&format!("mkdir -p {guest}; mount {dev} {guest}; "));
+    }
+    if !mounts.is_empty() {
+        // util-linux applies the idmap through a userns it opens via /proc.
+        s.push_str("mount -t proc proc /proc 2>/dev/null || true; ");
+        for (i, m) in mounts.iter().enumerate() {
+            // UTF-8-validated at parse time; single-quote-escaped so a host-derived
+            // guest path cannot inject shell commands here.
+            let guest = crate::mounts::sh_quote(m.guest.to_str().unwrap());
+            if m.writable {
+                // FUSE INIT is async: a direct idmapped mount races SB_I_NOIDMAP on
+                // the fresh superblock, so mount plain, then bind-attach the idmap.
+                // Verify root uid; else visible ro fallback (stacked: 2 umounts).
+                s.push_str(&format!(
+                    "mkdir -p {guest}; \
+                     mount -t virtiofs mnt{i} {guest} 2>/dev/null \
+                     && mount --bind {guest} {guest} -o X-mount.idmap={MOUNT_IDMAP} \
+                     2>/dev/null \
+                     && [ x$(stat -c %u {guest} 2>/dev/null) = x{AGENT_UID} ] \
+                     || {{ umount {guest} 2>/dev/null; umount {guest} 2>/dev/null; \
+                     mount -t virtiofs mnt{i} {guest} -o ro; }} \
+                     || exit 1; "
+                ));
+            } else {
+                // Read-only shares work without the idmap (reads via file perms);
+                // the idmapped bind is best-effort so listings show agent uids.
+                s.push_str(&format!(
+                    "mkdir -p {guest}; \
+                     mount -t virtiofs mnt{i} {guest} -o ro || exit 1; \
+                     mount --bind {guest} {guest} -o ro,X-mount.idmap={MOUNT_IDMAP} \
+                     2>/dev/null || true; "
+                ));
+            }
+        }
     }
     s.push_str("mount -t tmpfs tmpfs /tmp; ");
     s.push_str("echo 127.0.0.1 localhost >> /etc/hosts; ");
@@ -82,6 +144,38 @@ fn guest_init_script(disks: &[Disk]) -> String {
     s.push_str("printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; ");
     s.push_str("exec /usr/local/bin/entrypoint.sh");
     s
+}
+
+/// x86 kernel cmdline size limit; libkrun ships the init script + env through it.
+const CMDLINE_MAX: usize = 2048;
+/// Base cmdline + `init=` + `KRUN_INIT=` + separators, measured with margin.
+const CMDLINE_OVERHEAD: usize = 256;
+
+/// Fail before boot when the spec would overflow the guest kernel cmdline — the
+/// kernel truncates it silently and the guest init then never runs.
+pub(crate) fn check_cmdline_budget(spec: &VmSpec) -> Result<()> {
+    // Each env entry rides as `"K=V" ` (+4); each argv entry as `"arg" ` (+3).
+    let env: usize = spec.env.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    let args: usize = spec.entrypoint.iter().skip(1).map(|a| a.len() + 3).sum();
+    let total = CMDLINE_OVERHEAD + env + args;
+    if total > CMDLINE_MAX {
+        anyhow::bail!(
+            "boot configuration needs ~{total} bytes of guest kernel cmdline \
+             (limit {CMDLINE_MAX}) — remove --mount entries or shorten guest paths"
+        );
+    }
+    Ok(())
+}
+
+/// The loud per-mount boot warning: local shares are never default-on, so make
+/// each one impossible to miss.
+fn mount_warning(m: &Mount) -> String {
+    let verb = if m.writable { "read AND WRITE" } else { "read" };
+    format!(
+        "WARNING: agents can now {verb} the host directory {} (mounted at {} in the guest)",
+        m.host.display(),
+        m.guest.display()
+    )
 }
 
 /// Boot health-poll budget. Cold boot + Saturn migrations + Caddy can take a
@@ -136,6 +230,16 @@ pub fn up(cfg: &Config) -> Result<()> {
     crate::disk::ensure_ext4(&cfg.data_image())?;
 
     let spec = build_vm_spec(cfg, &secrets, &cfg.image_dir);
+    check_cmdline_budget(&spec)?;
+    for m in &spec.mounts {
+        eprintln!("{}", mount_warning(m));
+    }
+    if !spec.mounts.is_empty() {
+        eprintln!(
+            "  note: agents can always read a share; writing it back to the host needs \
+             guest-kernel idmapped-mount support, else the share mounts read-only."
+        );
+    }
     rt.boot(&spec)?;
 
     println!("booting — waiting for http://localhost:{}…", cfg.port);
@@ -190,6 +294,14 @@ pub fn status(cfg: &Config) -> Result<()> {
     let healthy = health::is_healthy(cfg.port, "/health");
     println!("health   : {}", health_label(healthy));
     println!("data dir : {}", cfg.data_dir.display());
+    for m in &cfg.mounts {
+        println!(
+            "mount    : {} → {} ({})",
+            m.host.display(),
+            m.guest.display(),
+            if m.writable { "rw" } else { "ro" }
+        );
+    }
     println!(
         "secrets  : {} ({})",
         cfg.secrets_file.display(),
@@ -319,6 +431,14 @@ mod tests {
             image: "ghcr.io/zer0dot/saturn-tenant:latest".into(),
             cpus: 4,
             mem_mib: 4096,
+            mounts: vec![],
+        }
+    }
+
+    fn cfg_with_mounts(mounts: Vec<Mount>) -> Config {
+        Config {
+            mounts,
+            ..test_cfg()
         }
     }
 
@@ -335,6 +455,12 @@ mod tests {
         let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
 
         assert_eq!(env["ROLE"], "tenant");
+        // runuser lives in /usr/sbin; without PATH the guest bash tool can't
+        // resolve it and every command ENOENTs.
+        assert_eq!(
+            env["PATH"],
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        );
         assert_eq!(env["SATURN_SESSION__SECRET"], "aa".repeat(32));
         assert_eq!(env["SATURN_CREDENTIALS__KEY"], "bb".repeat(32));
         // DBs must live in the root-only /data/state dir, not the volume root —
@@ -385,6 +511,204 @@ mod tests {
         let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
         assert!(mount_data < exec && tmpfs < exec && v4 < exec && v6 < exec && resolv < exec);
         assert!(mount_data < v4, "mounts come before the hosts seed");
+    }
+
+    fn workspace_mount(guest: &str, writable: bool) -> Mount {
+        Mount {
+            host: PathBuf::from("/home/u/project"),
+            guest: PathBuf::from(guest),
+            writable,
+        }
+    }
+
+    #[test]
+    fn spec_populates_mounts_from_config() {
+        let m = workspace_mount("/data/workspace/project", true);
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![m.clone()]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        assert_eq!(spec.mounts, vec![m]);
+        // /data stays a block disk regardless of extra virtio-fs shares.
+        assert_eq!(spec.disks[0].guest, PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn init_script_mounts_share_plain_then_idmapped_bind_before_exec() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let script = spec.entrypoint.last().unwrap();
+        let data = script.find("mount /dev/vda /data").unwrap();
+        let proc = script.find("mount -t proc proc /proc").unwrap();
+        let share = script
+            .find("mount -t virtiofs mnt0 '/data/workspace/project' 2>/dev/null")
+            .unwrap();
+        let bind = script
+            .find(
+                "mount --bind '/data/workspace/project' '/data/workspace/project' \
+                 -o X-mount.idmap=b:0:1001:1",
+            )
+            .unwrap();
+        let check = script
+            .find("[ x$(stat -c %u '/data/workspace/project' 2>/dev/null) = x1001 ]")
+            .unwrap();
+        let abort = script.find("|| exit 1").unwrap();
+        let tmpfs = script.find("mount -t tmpfs tmpfs /tmp").unwrap();
+        let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
+        // Plain mount before the idmapped bind (attach on a fresh superblock races
+        // the async FUSE INIT), bind before the uid check, all before tmpfs + exec.
+        assert!(data < proc && proc < share, "proc mount precedes the share");
+        assert!(share < bind && bind < check && check < abort);
+        assert!(abort < tmpfs && tmpfs < exec);
+        // The inverted idmap direction (EOVERFLOW) must never be emitted.
+        assert!(!script.contains("b:1001:0:1"));
+    }
+
+    #[test]
+    fn init_script_share_falls_back_to_read_only_when_idmap_fails() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let script = spec.entrypoint.last().unwrap();
+        // A failed bind or a root uid that doesn't remap falls back to a visible
+        // read-only share; the double umount clears the possibly-stacked pair.
+        // Only a wholly-unmountable share aborts init.
+        assert!(script.contains(
+            "mount -t virtiofs mnt0 '/data/workspace/project' 2>/dev/null \
+             && mount --bind '/data/workspace/project' '/data/workspace/project' \
+             -o X-mount.idmap=b:0:1001:1 2>/dev/null \
+             && [ x$(stat -c %u '/data/workspace/project' 2>/dev/null) = x1001 ] \
+             || { umount '/data/workspace/project' 2>/dev/null; \
+             umount '/data/workspace/project' 2>/dev/null; \
+             mount -t virtiofs mnt0 '/data/workspace/project' -o ro; } || exit 1"
+        ));
+    }
+
+    #[test]
+    fn init_script_writable_share_verifies_idmap_root_uid() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let script = spec.entrypoint.last().unwrap();
+        // An attach that silently doesn't take leaves a mounted-but-unwritable rw
+        // share; the root-uid check turns that into a visible read-only fallback.
+        assert!(script.contains("[ x$(stat -c %u '/data/workspace/project' 2>/dev/null) = x1001 ]"));
+    }
+
+    #[test]
+    fn init_script_ro_share_mounts_ro_then_best_effort_idmap_bind() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![workspace_mount("/data/workspace/docs", false)]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let script = spec.entrypoint.last().unwrap();
+        assert!(script.contains(
+            "mount -t virtiofs mnt0 '/data/workspace/docs' -o ro || exit 1; \
+             mount --bind '/data/workspace/docs' '/data/workspace/docs' \
+             -o ro,X-mount.idmap=b:0:1001:1 2>/dev/null || true"
+        ));
+    }
+
+    #[test]
+    fn init_script_contains_no_double_quotes() {
+        // libkrun ships argv via the kernel cmdline wrapped in unescaped quotes;
+        // an embedded `"` re-splits argv and truncates the init script.
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![
+                workspace_mount("/data/workspace/project", true),
+                workspace_mount("/data/workspace/docs", false),
+            ]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        assert!(!spec.entrypoint.last().unwrap().contains('"'));
+    }
+
+    #[test]
+    fn cmdline_budget_accepts_a_two_mount_spec() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![
+                workspace_mount("/data/workspace/project", true),
+                workspace_mount("/data/workspace/docs", false),
+            ]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        check_cmdline_budget(&spec).unwrap();
+    }
+
+    #[test]
+    fn cmdline_budget_rejects_an_oversized_mount_set() {
+        // The kernel silently truncates an overlong cmdline and the guest init
+        // never runs — the guard must fail loud before boot instead.
+        let long = "x".repeat(48);
+        let mounts = (0..6)
+            .map(|n| workspace_mount(&format!("/data/workspace/{long}-{n}"), true))
+            .collect();
+        let spec = build_vm_spec(
+            &cfg_with_mounts(mounts),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let err = check_cmdline_budget(&spec).unwrap_err();
+        assert!(err.to_string().contains("--mount"));
+    }
+
+    #[test]
+    fn init_script_tags_shares_in_add_order() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![
+                workspace_mount("/data/workspace/a", true),
+                workspace_mount("/data/workspace/b", true),
+            ]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let script = spec.entrypoint.last().unwrap();
+        let m0 = script.find("mnt0 '/data/workspace/a'").unwrap();
+        let m1 = script.find("mnt1 '/data/workspace/b'").unwrap();
+        assert!(m0 < m1, "tag order must match libkrun add order");
+    }
+
+    #[test]
+    fn init_script_has_no_share_lines_without_mounts() {
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let script = spec.entrypoint.last().unwrap();
+        assert!(!script.contains("virtiofs"));
+        assert!(!script.contains("mount -t proc"));
+    }
+
+    #[test]
+    fn hostile_guest_path_is_quoted_not_executed() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![workspace_mount(
+                "/data/workspace/x;touch /pwned",
+                true,
+            )]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let script = spec.entrypoint.last().unwrap();
+        // The metacharacters survive only inside single quotes — never as a command.
+        assert!(script.contains("'/data/workspace/x;touch /pwned'"));
+        assert!(!script.contains("; touch /pwned"));
+    }
+
+    #[test]
+    fn mount_warning_states_write_access() {
+        let w = mount_warning(&workspace_mount("/data/workspace/p", true));
+        assert!(w.contains("read AND WRITE") && w.contains("/home/u/project"));
+        let ro = mount_warning(&workspace_mount("/data/workspace/p", false));
+        assert!(ro.contains("read ") && !ro.contains("WRITE"));
     }
 
     #[test]
