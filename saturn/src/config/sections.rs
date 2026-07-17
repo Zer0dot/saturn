@@ -574,6 +574,11 @@ pub struct WorkspaceConfig {
     /// Root directory for all workspaces.
     #[serde(default = "default_workspace_root")]
     pub root: String,
+    /// Opaque operator text appended to the system prompt as its own paragraph
+    /// (e.g. a note that host directories are mounted at fixed absolute paths).
+    /// `None` = byte-identical prompts. Set via `SATURN_WORKSPACE__MOUNTS_NOTE`.
+    #[serde(default)]
+    pub mounts_note: Option<String>,
 }
 
 /// HTTP API server configuration.
@@ -1020,6 +1025,7 @@ impl Default for WorkspaceConfig {
         Self {
             enabled: default_workspace_enabled(),
             root: default_workspace_root(),
+            mounts_note: None,
         }
     }
 }

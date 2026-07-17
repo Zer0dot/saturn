@@ -52,6 +52,7 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
     let workspace = saturn::config::WorkspaceConfig {
         enabled: false,
         root: "data/workspace".into(),
+        ..Default::default()
     };
 
     // Raw model alias must be stored verbatim on the fork so the dispatcher
@@ -116,6 +117,7 @@ async fn has_live_scout_clears_after_termination() {
     let workspace = saturn::config::WorkspaceConfig {
         enabled: false,
         root: "data/workspace".into(),
+        ..Default::default()
     };
 
     let scout_id = scout::spawn_scout_fork(

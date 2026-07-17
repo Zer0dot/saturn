@@ -14,6 +14,7 @@ fn workspace_disabled() -> WorkspaceConfig {
     WorkspaceConfig {
         enabled: false,
         root: "/tmp/saturn-test-workspace".into(),
+        ..Default::default()
     }
 }
 

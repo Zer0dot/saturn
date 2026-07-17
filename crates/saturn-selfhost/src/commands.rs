@@ -55,6 +55,10 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
     ] {
         env.push((k.to_string(), v.to_string()));
     }
+    // Tell agents about active host mounts; absent key => note vanishes next boot.
+    if let Some(note) = mounts_note(&cfg.mounts) {
+        env.push(("SATURN_WORKSPACE__MOUNTS_NOTE".into(), note));
+    }
 
     let disks = vec![Disk {
         id: "data".into(),
@@ -194,6 +198,31 @@ pub(crate) fn check_cmdline_budget(spec: &VmSpec) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Compose the operator note surfaced to agents in their system prompt, listing
+/// each active host mount at its guest path with its read/write mode. `None` when
+/// there are no mounts, so the note key stays absent and the prompt is unchanged.
+fn mounts_note(mounts: &[Mount]) -> Option<String> {
+    if mounts.is_empty() {
+        return None;
+    }
+    let list = mounts
+        .iter()
+        .map(|m| {
+            let mode = if m.writable {
+                "read-write"
+            } else {
+                "read-only"
+            };
+            format!("{} ({mode})", m.guest.display())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Real host directories from the operator machine are mounted at: {list}. \
+         You can read and write them directly at those absolute paths."
+    ))
 }
 
 /// The loud per-mount boot warning: local shares are never default-on, so make
@@ -586,6 +615,37 @@ mod tests {
         assert_eq!(spec.mounts, vec![m]);
         // /data stays a block disk regardless of extra virtio-fs shares.
         assert_eq!(spec.disks[0].guest, PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn no_mounts_omits_the_mounts_note_key() {
+        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        assert!(
+            !spec
+                .env
+                .iter()
+                .any(|(k, _)| k == "SATURN_WORKSPACE__MOUNTS_NOTE"),
+            "no mounts => no note key => byte-identical prompt"
+        );
+    }
+
+    #[test]
+    fn mounts_note_lists_guest_paths_with_rw_ro_wording() {
+        let spec = build_vm_spec(
+            &cfg_with_mounts(vec![
+                workspace_mount("/data/workspace/pr80-share", true),
+                workspace_mount("/data/workspace/docs", false),
+            ]),
+            &fixed_secrets(),
+            Path::new("/rootfs"),
+        );
+        let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
+        let note = &env["SATURN_WORKSPACE__MOUNTS_NOTE"];
+        assert!(note.contains("/data/workspace/pr80-share (read-write)"));
+        assert!(note.contains("/data/workspace/docs (read-only)"));
+        assert!(note.contains("absolute paths"));
+        // The composed note must survive the boot-env renderer's quoting rules.
+        assert!(crate::bootenv::render_env_file(&spec.env).is_ok());
     }
 
     #[test]

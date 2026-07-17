@@ -27,18 +27,16 @@ impl ExecutorContext {
             github,
             &self.uploads_dir,
         );
-        if let Ok(Some(addendum)) = db::get_setting(&self.pool, "system_prompt_addendum").await {
-            if !addendum.is_empty() {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(&addendum);
-            }
-        }
-        if let Some(agent_prompt) = &agent.system_prompt {
-            if !agent_prompt.is_empty() {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(agent_prompt);
-            }
-        }
+        let settings_addendum = db::get_setting(&self.pool, "system_prompt_addendum")
+            .await
+            .ok()
+            .flatten();
+        append_operator_paragraphs(
+            &mut system_prompt,
+            settings_addendum.as_deref(),
+            self.workspace_config.mounts_note.as_deref(),
+            agent.system_prompt.as_deref(),
+        );
         // Skills section frozen per agent (fork = parent key) for prompt-cache stability.
         if self.skills_config.enabled {
             use crate::skills::prompt_cache;
@@ -137,6 +135,26 @@ impl ExecutorContext {
     }
 }
 
+/// Append the operator-controlled prompt paragraphs in fixed order: global
+/// settings addendum, operator mounts note, per-agent addendum. Each empty or
+/// absent value is skipped so the prompt stays byte-identical when unset.
+fn append_operator_paragraphs(
+    prompt: &mut String,
+    settings_addendum: Option<&str>,
+    mounts_note: Option<&str>,
+    agent_prompt: Option<&str>,
+) {
+    for section in [settings_addendum, mounts_note, agent_prompt]
+        .into_iter()
+        .flatten()
+    {
+        if !section.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(section);
+        }
+    }
+}
+
 /// Idempotency filter: FIFO indices of batch items not already in history.
 async fn select_batch_items_to_append(
     pool: &sqlx::SqlitePool,
@@ -197,6 +215,35 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn no_mounts_note_leaves_prompt_unchanged() {
+        let mut prompt = String::from("BASE");
+        append_operator_paragraphs(&mut prompt, None, None, None);
+        assert_eq!(prompt, "BASE", "absent operator text must not touch prompt");
+
+        let mut empty = String::from("BASE");
+        append_operator_paragraphs(&mut empty, Some(""), Some(""), Some(""));
+        assert_eq!(empty, "BASE", "empty operator text must not touch prompt");
+    }
+
+    #[test]
+    fn mounts_note_appended_verbatim_as_paragraph() {
+        let note = "Host dirs mounted at /data/workspace/docs (read-only).";
+        let mut prompt = String::from("BASE");
+        append_operator_paragraphs(&mut prompt, None, Some(note), None);
+        assert_eq!(prompt, format!("BASE\n\n{note}"));
+    }
+
+    #[test]
+    fn mounts_note_coexists_with_settings_and_agent_addenda() {
+        let mut prompt = String::from("BASE");
+        append_operator_paragraphs(&mut prompt, Some("SETTINGS"), Some("MOUNTS"), Some("AGENT"));
+        assert_eq!(
+            prompt, "BASE\n\nSETTINGS\n\nMOUNTS\n\nAGENT",
+            "order is settings addendum, mounts note, per-agent prompt"
+        );
     }
 
     #[tokio::test]

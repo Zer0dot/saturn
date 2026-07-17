@@ -185,6 +185,25 @@ mod tests {
     }
 
     #[test]
+    fn env_var_populates_workspace_mounts_note() {
+        let note = "Host dirs mounted at /data/workspace/docs (read-only).";
+        // SAFETY: env vars require single-threaded test execution.
+        unsafe {
+            std::env::set_var("SATURN_WORKSPACE__MOUNTS_NOTE", note);
+        }
+        let config = Config::load().expect("Config::load() should succeed");
+        unsafe {
+            std::env::remove_var("SATURN_WORKSPACE__MOUNTS_NOTE");
+        }
+        assert_eq!(config.workspace.mounts_note.as_deref(), Some(note));
+    }
+
+    #[test]
+    fn workspace_mounts_note_defaults_none() {
+        assert!(WorkspaceConfig::default().mounts_note.is_none());
+    }
+
+    #[test]
     fn resolved_key_picks_active_provider() {
         let mut cfg = WebSearchConfig {
             provider: "exa".into(),

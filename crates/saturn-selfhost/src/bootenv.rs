@@ -23,25 +23,49 @@ pub const ENV_FILE_NAME: &str = "env.sh";
 
 /// Render the guest env list as sourceable `export KEY=value` lines.
 ///
-/// Values ride unquoted, so every value must be a bare shell word (no whitespace,
-/// quotes, or metacharacters). Saturn's env is all hex secrets and absolute paths,
-/// which qualify; anything else is rejected rather than silently mis-sourced.
+/// Bare shell words ride unquoted (hex secrets, absolute paths); anything with
+/// whitespace or metacharacters is POSIX single-quoted so the guest dash sources
+/// it verbatim. A double-quote is rejected outright: the file never emits one, so
+/// no value can ever leak onto the kernel cmdline's `"`-splitting transport.
 pub fn render_env_file(env: &[(String, String)]) -> Result<String> {
     let mut out = String::new();
     for (k, v) in env {
         if !is_shell_word_key(k) {
             bail!("boot env key {k:?} is not a bare shell identifier");
         }
-        if !is_shell_word_value(v) {
-            bail!("boot env value for {k} is not shell-safe (needs quoting/metachars): {v:?}");
-        }
+        let rendered = render_value(v)
+            .ok_or_else(|| anyhow::anyhow!("boot env value for {k} is not renderable: {v:?}"))?;
         out.push_str("export ");
         out.push_str(k);
         out.push('=');
-        out.push_str(v);
+        out.push_str(&rendered);
         out.push('\n');
     }
     Ok(out)
+}
+
+/// Render one value for `export KEY=<here>`. Bare shell words pass through; other
+/// values are POSIX single-quoted (each embedded `'` becomes `'\''`). Returns
+/// `None` for values that must never appear: empty, containing a NUL/newline, or
+/// containing a double-quote (kept out so the file never emits one).
+fn render_value(v: &str) -> Option<String> {
+    if v.is_empty() || v.contains('"') || v.contains('\0') || v.contains('\n') {
+        return None;
+    }
+    if is_shell_word_value(v) {
+        return Some(v.to_string());
+    }
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('\'');
+    for c in v.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    Some(out)
 }
 
 /// A key must be a POSIX-ish env identifier: `[A-Za-z_][A-Za-z0-9_]*`.
@@ -187,26 +211,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_values_needing_quotes() {
+    fn rejects_unrenderable_values() {
         for bad in [
-            "a b",        // whitespace
-            "a\"b",       // double quote
-            "a'b",        // single quote
-            "a;rm -rf /", // command separator
-            "$(whoami)",  // command substitution
-            "a`id`",      // backtick
-            "a|b",        // pipe
-            "a>b",        // redirect
-            "a\\b",       // backslash
-            "a*b",        // glob
-            "",           // empty
+            "a\"b",    // double quote — never emitted
+            "",        // empty
+            "a\nb",    // newline would break the line-per-export format
+            "a\u{0}b", // NUL
         ] {
             let err = render_env_file(&env(&[("K", bad)])).unwrap_err();
             assert!(
-                err.to_string().contains("shell-safe") || err.to_string().contains("shell"),
+                err.to_string().contains("not renderable"),
                 "value {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn single_quotes_values_with_spaces_and_metachars() {
+        let note = "Mounted at /data/workspace/docs (read-only), and /x (read-write).";
+        let body = render_env_file(&env(&[("SATURN_WORKSPACE__MOUNTS_NOTE", note)])).unwrap();
+        assert_eq!(
+            body,
+            format!("export SATURN_WORKSPACE__MOUNTS_NOTE='{note}'\n"),
+            "spaces/parens/commas force POSIX single-quoting"
+        );
+        assert!(!body.contains('"'), "no value may ever emit a double-quote");
+    }
+
+    #[test]
+    fn embedded_single_quote_is_posix_escaped() {
+        let body = render_env_file(&env(&[("K", "it's a mount")])).unwrap();
+        assert_eq!(body, "export K='it'\\''s a mount'\n");
+        assert!(!body.contains('"'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dash_sources_quoted_value_verbatim() {
+        let note = "Mounted at /data/workspace/docs (read-only) — it's here.";
+        let body = render_env_file(&env(&[("MOUNTS", note)])).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{body}printf '%s' \"$MOUNTS\""))
+            .output()
+            .expect("sh must run");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), note);
     }
 
     #[test]
