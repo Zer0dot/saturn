@@ -13,7 +13,7 @@ members = [
 exclude = ["saturn"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.1"
 authors = ["zer0dot <zer0dot.dev@gmail.com>"]
 edition = "2021"
 

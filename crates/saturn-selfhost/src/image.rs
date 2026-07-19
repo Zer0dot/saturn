@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
-use oci_client::client::{current_platform_resolver, ClientConfig, ImageLayer};
+use oci_client::client::{ClientConfig, ImageLayer};
 use oci_client::manifest::OciDescriptor;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{manifest, Client, Reference};
@@ -25,7 +25,7 @@ pub fn pull_and_unpack(image_ref: &str, dest: &Path) -> Result<()> {
         .with_context(|| format!("invalid image reference {image_ref:?}"))?;
     let auth = resolve_auth(&reference);
     // Even a single-platform image from buildx provenance is pushed as an image
-    // *index*; resolve the running platform's manifest instead of guessing.
+    // *index*; resolve the guest platform's manifest instead of guessing.
     //
     // max_concurrent_download = 1 is load-bearing, not a perf knob: oci-client
     // collects layers with `buffer_unordered`, so any concurrency yields layers
@@ -34,7 +34,7 @@ pub fn pull_and_unpack(image_ref: &str, dest: &Path) -> Result<()> {
     // longer rides on this knob — but keep it: it preserves the invariant for any
     // oci-client-internal pull path too.)
     let config = ClientConfig {
-        platform_resolver: Some(Box::new(current_platform_resolver)),
+        platform_resolver: Some(Box::new(guest_platform_resolver)),
         max_concurrent_download: 1,
         ..Default::default()
     };
@@ -297,6 +297,29 @@ fn safe_join(base: &Path, rel: &Path) -> Option<PathBuf> {
 
 /// Remove a file, dir, or symlink if present; absence is fine (whiteout for an
 /// entry not in any lower layer we've applied).
+/// The guest is always Linux regardless of host OS: a darwin host would match
+/// nothing in a linux-only index under the host-platform resolver.
+fn guest_platform_resolver(entries: &[manifest::ImageIndexEntry]) -> Option<String> {
+    select_guest_manifest(entries, std::env::consts::ARCH)
+}
+
+fn select_guest_manifest(entries: &[manifest::ImageIndexEntry], host_arch: &str) -> Option<String> {
+    use oci_spec::image::{Arch, Os};
+    let want = match host_arch {
+        "aarch64" => Arch::ARM64,
+        "x86_64" => Arch::Amd64,
+        _ => return None,
+    };
+    entries
+        .iter()
+        .find(|e| {
+            e.platform
+                .as_ref()
+                .is_some_and(|p| p.os == Os::Linux && p.architecture == want)
+        })
+        .map(|e| e.digest.clone())
+}
+
 fn remove_any(p: &Path) {
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => {
@@ -313,6 +336,48 @@ fn remove_any(p: &Path) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn index_entry(
+        os: oci_spec::image::Os,
+        arch: oci_spec::image::Arch,
+        digest: &str,
+    ) -> manifest::ImageIndexEntry {
+        manifest::ImageIndexEntry {
+            media_type: manifest::IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+            digest: digest.to_string(),
+            size: 1,
+            platform: Some(manifest::Platform {
+                architecture: arch,
+                os,
+                os_version: None,
+                os_features: None,
+                variant: None,
+                features: None,
+            }),
+            annotations: None,
+            artifact_type: None,
+        }
+    }
+
+    #[test]
+    fn guest_resolver_picks_linux_arch_never_host_os() {
+        use oci_spec::image::{Arch, Os};
+        let entries = vec![
+            index_entry(Os::Linux, Arch::Amd64, "sha256:amd"),
+            index_entry(Os::Linux, Arch::ARM64, "sha256:arm"),
+        ];
+        assert_eq!(
+            select_guest_manifest(&entries, "aarch64").as_deref(),
+            Some("sha256:arm")
+        );
+        assert_eq!(
+            select_guest_manifest(&entries, "x86_64").as_deref(),
+            Some("sha256:amd")
+        );
+        let amd_only = vec![index_entry(Os::Linux, Arch::Amd64, "sha256:amd")];
+        assert_eq!(select_guest_manifest(&amd_only, "aarch64"), None);
+        assert_eq!(select_guest_manifest(&entries, "riscv64"), None);
+    }
 
     fn scratch() -> std::path::PathBuf {
         let mut s = [0u8; 8];

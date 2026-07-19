@@ -22,6 +22,8 @@ getrandom = "0.4"
 directories = "6"
 # OCI image pull (replaces buildah/skopeo). Verified on crates.io (oci-client 0.17.0).
 oci-client = "0.17"
+# Platform enums for manifest-index resolution; oci-client's transitive dep.
+oci-spec = "0.9"
 # Registry creds the way `docker login` stored them. Verified on crates.io (docker_credential 1.4.0).
 docker_credential = "1"
 # Async runtime for the pull (oci-client is async); CLI stays sync via block_on.

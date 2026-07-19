@@ -91,6 +91,7 @@ and must be absolute; HOST must exist and be a directory. Paths containing `:`
 
 ```sh
 brew tap zer0dot/saturn
+brew trust zer0dot/saturn   # newer brew gates third-party taps
 brew install saturn
 saturn up
 ```
