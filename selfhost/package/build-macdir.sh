@@ -88,15 +88,13 @@ stage_libkrunfw() {
 # libkrun: build from source with NET=1 BLK=1. Its Makefile cross-compiles a
 # Linux sysroot (needs lld) and installs libkrun.<abi>.dylib + symlinks. Key the
 # stamp on the flag set so a recipe change invalidates the warm cache.
-stage_libkrun() {
-    echo "→ libkrun ${LIBKRUN_REF} (source, BLK=1 NET=1)"
-    local stamp="${BUILD_DIR}/libkrun.stamp"
-    local key="${LIBKRUN_REF} BLK=1 NET=1"
-    if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${key}" ]; then return 0; fi
-    rm -rf "${BUILD_DIR}/libkrun-src"
-    git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${BUILD_DIR}/libkrun-src"
-    # libkrun's krun-input build script runs bindgen, which dlopens
-    # libclang.dylib; it isn't on dyld's default search path on macOS.
+# bindgen (in libkrun's crates AND our krun-sys dep) dlopens libclang.dylib,
+# which isn't on dyld's default search path on macOS; its build scripts load it
+# via @rpath at RUN time and DYLD_* env can't reach them (SIP strips it across
+# /usr/bin/make). ~/lib is on dyld's built-in fallback path, so a symlink there
+# is the reliable delivery. Must run unconditionally: stage_cargo needs it even
+# when stage_libkrun is stamp-skipped by a warm cache.
+stage_libclang() {
     if [ -z "${LIBCLANG_PATH:-}" ]; then
         local xcp; xcp="$(xcode-select -p)"
         for d in "${xcp}/Toolchains/XcodeDefault.xctoolchain/usr/lib" "${xcp}/usr/lib" \
@@ -105,13 +103,20 @@ stage_libkrun() {
         done
         [ -n "${LIBCLANG_PATH:-}" ] || { echo "ERROR: libclang.dylib not found — install Xcode CLT or brew install llvm" >&2; exit 1; }
     fi
-    # bindgen's build scripts load libclang via @rpath at RUN time; DYLD_* env
-    # can't reach them (SIP strips it across /usr/bin/make). ~/lib is on dyld's
-    # built-in fallback path, so a symlink there is the reliable delivery.
     if [ ! -e "${HOME}/lib/libclang.dylib" ]; then
         mkdir -p "${HOME}/lib"
         ln -sf "${LIBCLANG_PATH}/libclang.dylib" "${HOME}/lib/libclang.dylib"
     fi
+    echo "→ libclang: ${LIBCLANG_PATH}"
+}
+
+stage_libkrun() {
+    echo "→ libkrun ${LIBKRUN_REF} (source, BLK=1 NET=1)"
+    local stamp="${BUILD_DIR}/libkrun.stamp"
+    local key="${LIBKRUN_REF} BLK=1 NET=1"
+    if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${key}" ]; then return 0; fi
+    rm -rf "${BUILD_DIR}/libkrun-src"
+    git clone --depth 1 --branch "${LIBKRUN_REF}" "${LIBKRUN_REPO}" "${BUILD_DIR}/libkrun-src"
     # libkrun's Makefile expects cargo output at <src>/target; an inherited
     # CARGO_TARGET_DIR (the wrapper sets one for OUR crate) breaks its copy.
     env -u CARGO_TARGET_DIR make -C "${BUILD_DIR}/libkrun-src" BLK=1 NET=1 PREFIX="${PREFIX}"
@@ -314,6 +319,7 @@ stage_package() {
 
 STAGES=(
     require_macos_arm64
+    stage_libclang
     stage_libkrunfw
     stage_libkrun
     stage_gvproxy
