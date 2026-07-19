@@ -87,6 +87,32 @@ and must be absolute; HOST must exist and be a directory. Paths containing `:`
    (AppImage + tarball + SHA256SUMS + GPL corresponding-source notes) and syncs
    `install.sh` there.
 
+## Packaged release (macOS, Apple Silicon)
+
+```sh
+brew tap zer0dot/saturn
+brew install saturn
+saturn up
+```
+
+**Requirements:** Apple Silicon (aarch64) + macOS 14 Sonoma or newer (the
+`com.apple.security.hypervisor` entitlement path libkrun uses). Intel Macs are
+unsupported.
+
+Same isolation contract as Linux: the guest runs on a real virtio-net device —
+here **gvproxy** (`krun_add_net_unixgram` + VFKIT) instead of Linux's passt — so
+guest `127.0.0.1` stays guest-internal and can't reach host loopback. gvproxy's
+host-access conveniences (`host.containers.internal`, gateway forwarding) are not
+wired. `http://localhost:<port>` reaches the guest via gvproxy's forwarder;
+`saturn up` still refuses to boot on a conflicting host-loopback listener.
+`--mount` / `SATURN_MOUNTS` work identically (same syntax, same isolation
+caveats).
+
+The tap's `Formula/saturn.rb` is CI-synced from
+`selfhost/package/homebrew/Formula/saturn.rb` in this repo; it installs the signed
+bundle into `libexec` and wraps `bin/saturn` with an exec-script so Homebrew never
+re-signs the Mach-O.
+
 ## Reference script quick start (Linux, x86_64)
 
 ```sh
@@ -128,7 +154,11 @@ wrap the entrypoint with a one-line `/etc/hosts` seed because krunvm doesn't
 auto-run the image `ENTRYPOINT` and the guest has no `localhost` — the launcher
 does both natively.
 
-## Mac (Apple Silicon) validation
+## Mac (Apple Silicon) validation — krunvm spike runbook
+
+> **Superseded for end users** by `brew install saturn` above. This remains the
+> manual `krunvm` spike runbook — the boots/serves/isolation checks against the
+> raw image, without the packaged launcher.
 
 Goal: confirm the same image boots + serves + keeps the DB agent-unreadable on
 **Hypervisor.framework** (a different memory path than Linux KVM, so the

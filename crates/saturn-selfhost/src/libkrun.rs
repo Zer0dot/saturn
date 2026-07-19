@@ -1,17 +1,19 @@
-//! libkrun boot path (Linux/KVM), behind the `libkrun` feature.
+//! libkrun boot path, behind the `libkrun` feature.
 //!
-//! Links `libkrun.so` (via `krun-sys`), so this module only compiles where
-//! libkrun and its headers are available (the selfhost nix devShell, or the
-//! packaging build). It reproduces, through the libkrun C API, the boot the
-//! reference `selfhost/saturn-selfhost` script performs via `krunvm`:
+//! Links libkrun (via `krun-sys`), so this module only compiles where libkrun
+//! and its headers are available (the selfhost nix devShell, or the packaging
+//! build). It reproduces, through the libkrun C API, the boot the reference
+//! `selfhost/saturn-selfhost` script performs via `krunvm`:
 //!   create ctx → vm config → root + extra mounts as virtiofs shares →
-//!   passt net device → env → exec the entrypoint → fork + `krun_start_enter`.
+//!   net device → env → exec the entrypoint → fork + `krun_start_enter`.
 //!
-//! Networking is a real virtio-net device backed by host-side passt, not TSI.
-//! Adding any net device disables libkrun's TSI backend, giving the guest its
-//! own netns — so guest `127.0.0.1` stays guest-internal instead of being
-//! executed as a HOST loopback connect (the TSI leak). passt does NAT + a
-//! host->guest TCP forward (its `-t`), replacing `krun_set_port_map`.
+//! Networking is a real virtio-net device backed by a host-side userspace
+//! proxy, not TSI. Adding any net device disables libkrun's TSI backend, giving
+//! the guest its own netns — so guest `127.0.0.1` stays guest-internal instead
+//! of being executed as a HOST loopback connect (the TSI leak). The backend is
+//! passt on Linux (pre-connected unixstream fd, `-t` host->guest forward) and
+//! gvproxy on macOS (vfkit unixgram socket, forward via its expose API); both
+//! replace `krun_set_port_map`, which returns `-ENOTSUP` with a net device.
 //!
 //! `krun_start_enter` *becomes* the VM and never returns, so we fork: the child
 //! enters the VM (its stdio redirected to the log file); the parent records the
@@ -24,6 +26,7 @@
 //! shell line before exec-ing the image entrypoint.
 
 use std::ffi::CString;
+use std::io::{Read, Write};
 use std::os::raw::c_char;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -33,7 +36,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::runtime::{PasstSpec, VmSpec};
+use crate::runtime::{GvproxySpec, NetSpec, PasstSpec, VmSpec};
 
 /// libkrun's reserved virtiofs tag for the guest root filesystem.
 const ROOT_TAG: &str = "/dev/root";
@@ -49,6 +52,15 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
     let vcpus = u8::try_from(spec.cpus).context("cpus exceeds libkrun's 255 vCPU limit")?;
     checked("krun_set_vm_config", unsafe {
         krun_sys::krun_set_vm_config(ctx, vcpus, spec.mem_mib)
+    })?;
+
+    // Guest console → log file. libkrun no longer writes the console to an
+    // inherited stdout (non-tty output goes to its logger), so without this
+    // `saturn logs` would show nothing. libkrun truncates this file at VM
+    // start, so the net backend must log to its own file (see Config).
+    let console_path = cpath(log_file)?;
+    checked("krun_set_console_output", unsafe {
+        krun_sys::krun_set_console_output(ctx, console_path.as_ptr())
     })?;
 
     // Root filesystem.
@@ -111,23 +123,46 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         keepalive.push(host);
     }
 
-    // Real networking via passt (disables TSI): spawn passt host-side, connect to
-    // its control socket ourselves, and hand libkrun the pre-connected fd. A net
-    // device gives the guest its own netns, so guest 127.0.0.1 no longer maps to
-    // the HOST loopback. Host->guest forward is passt's -t, not krun_set_port_map
-    // (which returns -ENOTSUP under passt).
-    let net_fd = spawn_passt_and_connect(&spec.passt, spec.port_map)?;
+    // Real networking via the userspace backend (disables TSI): a net device
+    // gives the guest its own netns, so guest 127.0.0.1 no longer maps to the
+    // HOST loopback. The host->guest forward rides the backend (passt -t /
+    // gvproxy expose), not krun_set_port_map (-ENOTSUP with a net device).
     let mut mac = crate::netcfg::GUEST_MAC;
-    checked("krun_add_net_unixstream", unsafe {
-        krun_sys::krun_add_net_unixstream(
-            ctx,
-            std::ptr::null(),
-            net_fd,
-            mac.as_mut_ptr(),
-            crate::netcfg::COMPAT_NET_FEATURES,
-            0,
-        )
-    })?;
+    match &spec.net {
+        NetSpec::Passt(passt) => {
+            // Spawn passt host-side, connect to its control socket ourselves,
+            // and hand libkrun the pre-connected fd.
+            let net_fd = spawn_passt_and_connect(passt, spec.port_map)?;
+            checked("krun_add_net_unixstream", unsafe {
+                krun_sys::krun_add_net_unixstream(
+                    ctx,
+                    std::ptr::null(),
+                    net_fd,
+                    mac.as_mut_ptr(),
+                    crate::netcfg::COMPAT_NET_FEATURES,
+                    0,
+                )
+            })?;
+        }
+        NetSpec::Gvproxy(gvproxy) => {
+            // Spawn gvproxy host-side and expose the forward over its API; the
+            // net device attaches to its vfkit unixgram socket by path (VFKIT
+            // flag sends the magic gvproxy's endpoint expects).
+            spawn_gvproxy_and_expose(gvproxy, spec.port_map)?;
+            let vfkit_sock = cpath(&gvproxy.vfkit_sock)?;
+            checked("krun_add_net_unixgram", unsafe {
+                krun_sys::krun_add_net_unixgram(
+                    ctx,
+                    vfkit_sock.as_ptr(),
+                    -1,
+                    mac.as_mut_ptr(),
+                    crate::netcfg::COMPAT_NET_FEATURES,
+                    crate::netcfg::NET_FLAG_VFKIT,
+                )
+            })?;
+            keepalive.push(vfkit_sock);
+        }
+    }
 
     // envp: exactly ONE harmless sentinel, NULL-terminated. libkrun serializes
     // krun_set_exec's envp onto the world-readable guest kernel cmdline, so the
@@ -252,6 +287,91 @@ fn spawn_passt_and_connect(passt: &PasstSpec, port_map: (u16, u16)) -> Result<Ra
     let fd = conn.as_raw_fd();
     std::mem::forget(conn);
     Ok(fd)
+}
+
+/// Spawn gvproxy host-side and expose the host->guest forward over its API.
+///
+/// Same lifecycle as passt: recorded to its pidfile so `down` can stop it,
+/// orphaned to init when `up` exits. gvproxy refuses to start when its vfkit
+/// socket path already exists, so stale sockets from a prior boot are cleared
+/// first. The generated config file is what disables gvproxy's guest->host
+/// loopback NAT — it must be (re)written before every spawn.
+fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_map: (u16, u16)) -> Result<()> {
+    let _ = std::fs::remove_file(&gvproxy.vfkit_sock);
+    let _ = std::fs::remove_file(&gvproxy.api_sock);
+    for p in [&gvproxy.vfkit_sock, &gvproxy.api_sock, &gvproxy.config_file] {
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+    }
+    std::fs::write(&gvproxy.config_file, crate::netcfg::gvproxy_config_yaml())
+        .with_context(|| format!("writing {}", gvproxy.config_file.display()))?;
+
+    let vfkit = path_str(&gvproxy.vfkit_sock)?;
+    let api = path_str(&gvproxy.api_sock)?;
+    let config = path_str(&gvproxy.config_file)?;
+    let args = crate::netcfg::gvproxy_args(vfkit, api, config);
+
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&gvproxy.log_file)
+        .ok();
+    let mut cmd = Command::new(&gvproxy.bin);
+    cmd.args(&args);
+    match log {
+        Some(f) => {
+            let err = f.try_clone().ok();
+            cmd.stdout(Stdio::from(f));
+            if let Some(err) = err {
+                cmd.stderr(Stdio::from(err));
+            }
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("spawning gvproxy ({})", gvproxy.bin.display()))?;
+    crate::proc::write(&gvproxy.pid_file, child.id() as i32)?;
+
+    // gvproxy binds its sockets during startup; connect to the API with a
+    // bounded retry so a slow start doesn't race us. 5s total (250 × 20ms).
+    let mut conn = None;
+    for _ in 0..250 {
+        if let Ok(s) = UnixStream::connect(&gvproxy.api_sock) {
+            conn = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut conn =
+        conn.with_context(|| format!("connecting to gvproxy API {}", gvproxy.api_sock.display()))?;
+
+    // Expose the host->guest forward (replaces passt -t / krun_set_port_map).
+    let (host_port, guest_port) = port_map;
+    let request = crate::netcfg::gvproxy_expose_request(host_port, guest_port);
+    conn.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    conn.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    conn.write_all(request.as_bytes())
+        .context("sending gvproxy expose request")?;
+    let mut response = Vec::new();
+    conn.read_to_end(&mut response)
+        .context("reading gvproxy expose response")?;
+    let head = String::from_utf8_lossy(&response);
+    if !crate::netcfg::http_response_ok(&head) {
+        bail!(
+            "gvproxy refused the port forward {host_port}->{guest_port}: {}",
+            head.lines().next().unwrap_or("(empty response)")
+        );
+    }
+    Ok(())
+}
+
+fn path_str(p: &Path) -> Result<&str> {
+    p.to_str()
+        .with_context(|| format!("path not UTF-8: {}", p.display()))
 }
 
 /// Point the child's stdout+stderr at the log file (best-effort: a failed

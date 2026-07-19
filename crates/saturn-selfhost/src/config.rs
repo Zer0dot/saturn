@@ -172,13 +172,59 @@ impl Config {
         self.run_dir.join("passt.pid")
     }
 
-    /// passt control-socket path. A unix socket path has a hard ~108-byte cap
-    /// (`sun_path`); the XDG run dir is normally short (`/run/user/<uid>/…`), but a
-    /// deep `XDG_RUNTIME_DIR` would overflow it, so fall back to a short per-user
+    /// passt log path — must differ from [`Self::log_file`], which libkrun
+    /// truncates at VM start (a shared file loses the backend's startup lines).
+    pub fn passt_log_file(&self) -> PathBuf {
+        self.run_dir.join("passt.log")
+    }
+
+    /// passt control-socket path. A unix socket path has a hard `sun_path` cap;
+    /// the XDG run dir is normally short (`/run/user/<uid>/…`), but a deep
+    /// `XDG_RUNTIME_DIR` would overflow it, so fall back to a short per-user
     /// path under the temp dir when the run-dir path would be too long.
     pub fn passt_sock(&self) -> PathBuf {
-        let preferred = self.run_dir.join("passt.sock");
-        passt_sock_within_cap(preferred, std::env::temp_dir(), sock_uid())
+        sock_within_cap(
+            self.run_dir.join("passt.sock"),
+            std::env::temp_dir(),
+            &format!("saturn-selfhost-{}.sock", sock_uid()),
+        )
+    }
+
+    /// gvproxy pidfile path — same lifecycle role as [`Self::passt_pid_file`],
+    /// for the macOS network backend.
+    pub fn gvproxy_pid_file(&self) -> PathBuf {
+        self.run_dir.join("gvproxy.pid")
+    }
+
+    /// gvproxy's unixgram vfkit socket — the net device endpoint libkrun sends
+    /// guest frames to. Capped like [`Self::passt_sock`].
+    pub fn gvproxy_vfkit_sock(&self) -> PathBuf {
+        sock_within_cap(
+            self.run_dir.join("gvproxy-net.sock"),
+            std::env::temp_dir(),
+            &format!("saturn-selfhost-{}-net.sock", sock_uid()),
+        )
+    }
+
+    /// gvproxy's control API socket — carries the host->guest port-forward
+    /// expose request. Capped like [`Self::passt_sock`].
+    pub fn gvproxy_api_sock(&self) -> PathBuf {
+        sock_within_cap(
+            self.run_dir.join("gvproxy-api.sock"),
+            std::env::temp_dir(),
+            &format!("saturn-selfhost-{}-api.sock", sock_uid()),
+        )
+    }
+
+    /// Generated gvproxy stack config (suppresses its guest->host conveniences).
+    pub fn gvproxy_config_file(&self) -> PathBuf {
+        self.run_dir.join("gvproxy.yaml")
+    }
+
+    /// gvproxy log path — kept off the truncated console log like
+    /// [`Self::passt_log_file`].
+    pub fn gvproxy_log_file(&self) -> PathBuf {
+        self.run_dir.join("gvproxy.log")
     }
 
     /// The `0700` boot-share dir under the tmpfs run dir. Holds only the `0600`
@@ -196,8 +242,12 @@ impl Config {
     }
 }
 
-/// Max usable unix-socket path length (`sun_path` is 108 bytes incl. NUL).
+/// Max usable unix-socket path length (`sun_path` incl. NUL: 108 on Linux,
+/// 104 on macOS).
+#[cfg(not(target_os = "macos"))]
 const SOCK_PATH_MAX: usize = 107;
+#[cfg(target_os = "macos")]
+const SOCK_PATH_MAX: usize = 103;
 
 /// The current uid for a per-user temp-fallback socket name; `0` where unavailable
 /// (the socket is still unique per boot via the fixed `saturn-selfhost` basename).
@@ -213,13 +263,13 @@ fn sock_uid() -> u32 {
     }
 }
 
-/// Keep the passt socket under the unix-socket path cap: use `preferred` when it
-/// fits, else a short `<tmp>/saturn-selfhost-<uid>.sock`. Pure for testing.
-fn passt_sock_within_cap(preferred: PathBuf, tmp: PathBuf, uid: u32) -> PathBuf {
+/// Keep a backend socket under the unix-socket path cap: use `preferred` when it
+/// fits, else the short `<tmp>/<fallback_name>`. Pure for testing.
+fn sock_within_cap(preferred: PathBuf, tmp: PathBuf, fallback_name: &str) -> PathBuf {
     if preferred.as_os_str().len() <= SOCK_PATH_MAX {
         return preferred;
     }
-    tmp.join(format!("saturn-selfhost-{uid}.sock"))
+    tmp.join(fallback_name)
 }
 
 /// Parse a numeric env override, or fall back to `default`. An *present but
@@ -306,19 +356,78 @@ mod tests {
     }
 
     #[test]
-    fn passt_sock_falls_back_to_tmp_when_run_dir_is_too_long() {
+    fn sock_falls_back_to_tmp_when_run_dir_is_too_long() {
         // A short run dir keeps the socket beside the pidfile.
         let short = PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock");
         assert_eq!(
-            passt_sock_within_cap(short.clone(), PathBuf::from("/tmp"), 1000),
+            sock_within_cap(
+                short.clone(),
+                PathBuf::from("/tmp"),
+                "saturn-selfhost-1000.sock"
+            ),
             short
         );
-        // A run dir that would overflow sun_path (107 bytes) falls back to a short
-        // per-user temp path — passt rejects an over-long socket path outright.
+        // A run dir that would overflow sun_path falls back to a short per-user
+        // temp path — the backend rejects an over-long socket path outright.
         let long_dir = PathBuf::from(format!("/{}/saturn-selfhost", "x".repeat(120)));
-        let got = passt_sock_within_cap(long_dir.join("passt.sock"), PathBuf::from("/tmp"), 1000);
+        let got = sock_within_cap(
+            long_dir.join("passt.sock"),
+            PathBuf::from("/tmp"),
+            "saturn-selfhost-1000.sock",
+        );
         assert_eq!(got, PathBuf::from("/tmp/saturn-selfhost-1000.sock"));
         assert!(got.as_os_str().len() <= SOCK_PATH_MAX);
+    }
+
+    #[test]
+    fn gvproxy_paths_live_in_the_run_dir() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(
+            c.gvproxy_pid_file(),
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.pid")
+        );
+        assert_eq!(
+            c.gvproxy_vfkit_sock(),
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-net.sock")
+        );
+        assert_eq!(
+            c.gvproxy_api_sock(),
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-api.sock")
+        );
+        assert_eq!(
+            c.gvproxy_config_file(),
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.yaml")
+        );
+    }
+
+    #[test]
+    fn gvproxy_sock_fallbacks_are_distinct_and_capped() {
+        // The two gvproxy sockets must never collide with each other (or passt's)
+        // in the temp-dir fallback, and both must respect the sun_path cap.
+        let long_dir = PathBuf::from(format!("/{}/saturn-selfhost", "x".repeat(120)));
+        let net = sock_within_cap(
+            long_dir.join("gvproxy-net.sock"),
+            PathBuf::from("/tmp"),
+            "saturn-selfhost-1000-net.sock",
+        );
+        let api = sock_within_cap(
+            long_dir.join("gvproxy-api.sock"),
+            PathBuf::from("/tmp"),
+            "saturn-selfhost-1000-api.sock",
+        );
+        assert_ne!(net, api);
+        assert!(net.as_os_str().len() <= SOCK_PATH_MAX);
+        assert!(api.as_os_str().len() <= SOCK_PATH_MAX);
+    }
+
+    #[test]
+    fn backend_logs_are_distinct_from_the_truncated_console_log() {
+        // libkrun truncates the console log at VM start; a backend sharing it
+        // would lose its pre-boot startup lines.
+        let c = cfg(&[]).unwrap();
+        assert_ne!(c.passt_log_file(), c.log_file());
+        assert_ne!(c.gvproxy_log_file(), c.log_file());
+        assert_ne!(c.passt_log_file(), c.gvproxy_log_file());
     }
 
     #[test]

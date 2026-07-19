@@ -4,8 +4,7 @@
 //! — KVM on Linux, Hypervisor.framework on Apple Silicon. Both are reached
 //! through libkrun, but they are wired as separate `Runtime` impls so the
 //! platform split lives behind one trait instead of leaking into the commands.
-//! Today only [`KvmRuntime`] exists (Linux); the Mac impl slots in later without
-//! touching callers.
+//! [`host_runtime`] is the single construction site selecting the platform impl.
 
 use std::path::PathBuf;
 
@@ -44,7 +43,7 @@ pub struct Disk {
     pub read_only: bool,
 }
 
-/// Host-side passt userspace-network backend for one boot.
+/// Host-side passt userspace-network backend for one boot (Linux).
 ///
 /// libkrun spawns nothing itself: the boot path spawns passt on the host, then
 /// hands libkrun a pre-connected fd to `sock`. `pid_file` records passt's PID so
@@ -58,8 +57,50 @@ pub struct PasstSpec {
     pub sock: PathBuf,
     /// Where passt writes/where we record its PID for lifecycle commands.
     pub pid_file: PathBuf,
-    /// Guest console log for passt's own stderr.
+    /// passt's own stdout+stderr log — never the guest console log, which
+    /// libkrun truncates at VM start.
     pub log_file: PathBuf,
+}
+
+/// Host-side gvproxy userspace-network backend for one boot (macOS).
+///
+/// Same lifecycle model as passt: the boot path spawns gvproxy on the host,
+/// records its PID for `down`/`nuke`, and libkrun's net device attaches to
+/// `vfkit_sock` (unixgram). The host->guest port forward is exposed through the
+/// HTTP API on `api_sock`; `config_file` carries the host-access-suppressing
+/// stack config gvproxy has no CLI flags for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GvproxySpec {
+    /// Resolved gvproxy binary (bundled next to the launcher, else on PATH).
+    pub bin: PathBuf,
+    /// unixgram socket libkrun's vfkit-mode net device sends frames to.
+    pub vfkit_sock: PathBuf,
+    /// Control API socket the port forward is exposed through.
+    pub api_sock: PathBuf,
+    /// Generated YAML config disabling gvproxy's guest->host conveniences.
+    pub config_file: PathBuf,
+    /// Where we record gvproxy's PID for lifecycle commands.
+    pub pid_file: PathBuf,
+    /// gvproxy's own stdout+stderr log — never the guest console log, which
+    /// libkrun truncates at VM start.
+    pub log_file: PathBuf,
+}
+
+/// The per-platform userspace network backend behind the guest's net device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetSpec {
+    Passt(PasstSpec),
+    Gvproxy(GvproxySpec),
+}
+
+impl NetSpec {
+    /// The guest-link constants this backend pins.
+    pub fn backend(&self) -> &'static crate::netcfg::Backend {
+        match self {
+            NetSpec::Passt(_) => &crate::netcfg::PASST,
+            NetSpec::Gvproxy(_) => &crate::netcfg::GVPROXY,
+        }
+    }
 }
 
 /// Everything libkrun needs to boot one guest. Built by the `up` command from
@@ -78,13 +119,13 @@ pub struct VmSpec {
     pub cpus: u32,
     pub mem_mib: u32,
     /// `(host, guest)` TCP forward — guest `:8080` (Caddy) reachable on the host.
-    /// Realized as a passt `-t` forward (a net device disables TSI, and
-    /// `krun_set_port_map` returns `-ENOTSUP` once passt is the backend).
+    /// Realized by the net backend (passt `-t` / gvproxy's expose API), because
+    /// `krun_set_port_map` returns `-ENOTSUP` once a net device is added.
     pub port_map: (u16, u16),
-    /// Host-side passt backend wiring. A real net device gives the guest its own
-    /// netns (so `127.0.0.1` stays guest-internal — no TSI host-loopback leak);
-    /// passt is the userspace backend libkrun connects to over `sock`.
-    pub passt: PasstSpec,
+    /// Host-side userspace network backend. A real net device gives the guest its
+    /// own netns (so `127.0.0.1` stays guest-internal — no TSI host-loopback
+    /// leak); the backend libkrun attaches to differs per platform.
+    pub net: NetSpec,
     /// Host→guest virtio-fs shares (optional local-workspace mounts).
     pub mounts: Vec<Mount>,
     /// Guest-owned block devices (the `/data` ext4 image).
@@ -119,9 +160,29 @@ pub trait Runtime {
     fn is_running(&self) -> bool;
 }
 
+/// The platform's hypervisor backend: KVM on Linux, Hypervisor.framework on
+/// Apple Silicon.
+#[cfg(target_os = "linux")]
+pub type HostRuntime = KvmRuntime;
+#[cfg(target_os = "macos")]
+pub type HostRuntime = HvfRuntime;
+
+/// The single construction site selecting the platform runtime.
+pub fn host_runtime(cfg: &crate::config::Config) -> HostRuntime {
+    #[cfg(target_os = "linux")]
+    {
+        KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        HvfRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.gvproxy_pid_file())
+    }
+}
+
 /// Linux / KVM backend. Lifecycle (is_running / shutdown) is real and
 /// pidfile-backed; `boot` links `krun-sys` and is gated behind the `libkrun`
 /// feature so the default build needs no `libkrun.so`.
+#[cfg(target_os = "linux")]
 pub struct KvmRuntime {
     pid_file: PathBuf,
     /// Guest console log destination (consumed by the libkrun boot path).
@@ -131,6 +192,7 @@ pub struct KvmRuntime {
     passt_pid_file: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl KvmRuntime {
     pub fn new(pid_file: PathBuf, log_file: PathBuf, passt_pid_file: PathBuf) -> Self {
         Self {
@@ -141,6 +203,7 @@ impl KvmRuntime {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Runtime for KvmRuntime {
     #[cfg(not(feature = "libkrun"))]
     fn boot(&self, _spec: &VmSpec) -> Result<()> {
@@ -177,7 +240,65 @@ impl Runtime for KvmRuntime {
     }
 }
 
-#[cfg(all(test, not(feature = "libkrun")))]
+/// macOS / Hypervisor.framework backend (Apple Silicon). Same pidfile-backed
+/// lifecycle as [`KvmRuntime`], with gvproxy as the network backend to reap.
+#[cfg(target_os = "macos")]
+pub struct HvfRuntime {
+    pid_file: PathBuf,
+    /// Guest console log destination (consumed by the libkrun boot path).
+    #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
+    log_file: PathBuf,
+    /// gvproxy's pidfile — stopped alongside the VM so no orphaned backend lingers.
+    gvproxy_pid_file: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl HvfRuntime {
+    pub fn new(pid_file: PathBuf, log_file: PathBuf, gvproxy_pid_file: PathBuf) -> Self {
+        Self {
+            pid_file,
+            log_file,
+            gvproxy_pid_file,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Runtime for HvfRuntime {
+    #[cfg(not(feature = "libkrun"))]
+    fn boot(&self, _spec: &VmSpec) -> Result<()> {
+        anyhow::bail!(
+            "this build has no libkrun backend — install the packaged release \
+             (https://github.com/Zer0dot/saturn-selfhost) or rebuild with \
+             `--features libkrun` with libkrun.dylib and its headers available"
+        )
+    }
+
+    #[cfg(feature = "libkrun")]
+    fn boot(&self, spec: &VmSpec) -> Result<()> {
+        crate::libkrun::boot(spec, &self.pid_file, &self.log_file)
+    }
+
+    fn shutdown(&self) -> Result<()> {
+        if let Some(pid) = crate::proc::running_pid(&self.pid_file) {
+            crate::proc::terminate(pid)?;
+        }
+        crate::proc::clear(&self.pid_file);
+        // Stop the host-side gvproxy backend too; it outlives `up` (orphaned to
+        // init) so it must be killed explicitly or it leaks its sockets.
+        if let Some(pid) = crate::proc::running_pid(&self.gvproxy_pid_file) {
+            crate::proc::terminate(pid)?;
+        }
+        crate::proc::clear(&self.gvproxy_pid_file);
+        Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        crate::proc::running_pid(&self.pid_file).is_some()
+    }
+}
+
+#[cfg(all(test, not(feature = "libkrun"), target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -195,12 +316,12 @@ mod tests {
                 cpus: 1,
                 mem_mib: 1,
                 port_map: (1, 1),
-                passt: PasstSpec {
+                net: NetSpec::Passt(PasstSpec {
                     bin: PathBuf::from("passt"),
                     sock: PathBuf::from("/run/passt.sock"),
                     pid_file: PathBuf::from("/run/passt.pid"),
                     log_file: PathBuf::from("/dev/null"),
-                },
+                }),
                 mounts: vec![],
                 disks: vec![],
                 boot_share: Mount {
@@ -232,5 +353,25 @@ mod tests {
         let rt = KvmRuntime::new(vm_pid, PathBuf::from("/dev/null"), passt_pid.clone());
         rt.shutdown().unwrap();
         assert!(!passt_pid.exists(), "passt pidfile must be cleared");
+    }
+
+    #[test]
+    fn net_spec_maps_to_its_backend_constants() {
+        let passt = NetSpec::Passt(PasstSpec {
+            bin: PathBuf::from("passt"),
+            sock: PathBuf::from("/s"),
+            pid_file: PathBuf::from("/p"),
+            log_file: PathBuf::from("/l"),
+        });
+        assert_eq!(passt.backend().guest_addr, "172.16.0.2");
+        let gv = NetSpec::Gvproxy(GvproxySpec {
+            bin: PathBuf::from("gvproxy"),
+            vfkit_sock: PathBuf::from("/n"),
+            api_sock: PathBuf::from("/a"),
+            config_file: PathBuf::from("/c"),
+            pid_file: PathBuf::from("/p"),
+            log_file: PathBuf::from("/l"),
+        });
+        assert_eq!(gv.backend().guest_addr, "192.168.127.2");
     }
 }

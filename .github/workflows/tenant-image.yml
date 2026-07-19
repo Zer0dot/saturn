@@ -11,11 +11,17 @@
 # NOT persisted by the type=gha layer cache, so every run is a cold Rust +
 # dx build) — too slow to run on every push to main.
 #
+# amd64 and arm64 legs each push a digest-only image (no shared tag), then the
+# merge job stitches them into one multi-arch manifest under the caller's tags
+# (:sha, optional dispatch tag, conditional :latest) — callers see identical
+# tag semantics to the old single-arch push.
+#
 # Caveats:
-#   - linux/amd64 only. Free arm64 runners are public-repo-only (this repo is
-#     private); arm64 waits on an arm64 guest image for the Mac self-host leg.
 #   - The ghcr package is PUBLIC (self-host installs pull it anonymously) even
 #     though this repo is private — don't flip it back without breaking them.
+#   - ubuntu-24.04-arm (the arm64 build leg) is a paid-plan runner on private
+#     repos; without that entitlement the leg never starts and every dependent
+#     job (merge, and the self-host release calling this workflow) stalls.
 
 name: tenant-image
 
@@ -49,7 +55,69 @@ env:
   IMAGE: ghcr.io/zer0dot/saturn-tenant
 
 jobs:
-  build-and-push:
+  # Per-arch legs push a digest only (no tag) so the two builds never race on a
+  # shared tag; the merge job assembles the manifest under the real tags.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          # Public image = the edge-free stage; edge ships only via the Fly
+          # registry path (scripts/build-image.sh, no --target → full image).
+          target: tenant
+          platforms: linux/${{ matrix.arch }}
+          # push-by-digest: no tag lands here; the merge job tags the manifest.
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # Per-arch cache keys — one arch's layers must never satisfy the other.
+          cache-from: type=gha,scope=tenant-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=tenant-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: tenant-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stitch the per-arch digests into one multi-arch manifest, tagged exactly as
+  # the pre-matrix single-arch push was: :sha always, :latest unless disabled,
+  # plus the optional dispatch/release tag.
+  merge:
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -68,6 +136,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: tenant-digest-*
+          merge-multiple: true
+
       # SHA tag is the immutable handle a pinned self-host install pulls;
       # :latest is the moving pointer; the optional dispatch input adds a
       # human-friendly alias (e.g. a release name) when given.
@@ -82,25 +157,26 @@ jobs:
         run: |
           {
             echo "list<<EOF"
-            echo "${IMAGE}:$(git rev-parse --short HEAD)"
+            echo "-t ${IMAGE}:$(git rev-parse --short HEAD)"
             if [ "$PUSH_LATEST" != "false" ]; then
-              echo "${IMAGE}:latest"
+              echo "-t ${IMAGE}:latest"
             fi
             if [ -n "$EXTRA_TAG" ]; then
-              echo "${IMAGE}:${EXTRA_TAG}"
+              echo "-t ${IMAGE}:${EXTRA_TAG}"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          # Public image = the edge-free stage; edge ships only via the Fly
-          # registry path (scripts/build-image.sh, no --target → full image).
-          target: tenant
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.tags.outputs.list }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Create multi-arch manifest
+        working-directory: /tmp/digests
+        # TAG_ARGS via env, not spliced into the body: keeps a dispatcher tag
+        # off the command line (same shell-injection guard as Compute tags).
+        env:
+          TAG_ARGS: ${{ steps.tags.outputs.list }}
+        run: |
+          # shellcheck disable=SC2046,SC2086
+          docker buildx imagetools create ${TAG_ARGS} \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Inspect manifest
+        run: docker buildx imagetools inspect "${IMAGE}:$(git rev-parse --short HEAD)"

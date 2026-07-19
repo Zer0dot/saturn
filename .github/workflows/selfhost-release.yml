@@ -165,6 +165,49 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Apple-Silicon tarball: saturn binary + libkrun.dylib (NET=1 BLK=1) +
+  # libkrunfw.5.dylib + gvproxy + mkfs.ext4, ad-hoc codesigned with the
+  # hypervisor entitlement. Runs on GitHub's arm64 macOS runner.
+  build-mac:
+    needs: test
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install lld
+        # Not on the runner's default PATH; build-macdir.sh hard-requires it
+        # (libkrun's Makefile cross-links its Linux sysroot with the LLVM linker).
+        run: |
+          brew install lld
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Rust
+        run: |
+          source selfhost/package/versions.env
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain "${RUST_TOOLCHAIN}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache libkrun prefix
+        uses: actions/cache@v4
+        with:
+          path: selfhost/package/.build-mac/prefix
+          key: libkrun-aarch64-apple-${{ hashFiles('selfhost/package/versions.env') }}
+      - name: Restore libkrun stamp
+        # The stamp lives outside the cached prefix; recreate it when the cache
+        # hit already contains the pinned build so the script skips the rebuild.
+        run: |
+          source selfhost/package/versions.env
+          if ls selfhost/package/.build-mac/prefix/lib/libkrun*.dylib >/dev/null 2>&1; then
+            echo "${LIBKRUN_REF} BLK=1 NET=1" > selfhost/package/.build-mac/libkrun.stamp
+          fi
+      - run: selfhost/package/build-macdir.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selfhost-dist-mac
+          path: dist/*
+          if-no-files-found: error
+
+  # smoke is Linux-only: GitHub's macOS-arm runners cannot access HVF, so the
+  # mac tarball ships unsmoked (no runner exists to boot it).
   smoke:
     needs: [build, image]
     # Runs when build succeeded and image either succeeded or was skipped
@@ -275,7 +318,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [smoke, promote, changelog]
+    needs: [smoke, promote, changelog, build-mac]
     # Dispatch-only: on pull_request events `inputs` is empty and `!inputs.dry_run`
     # would evaluate true — the event check keeps PR runs from ever publishing.
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
@@ -296,7 +339,15 @@ jobs:
           path: dist
       - uses: actions/download-artifact@v4
         with:
+          name: selfhost-dist-mac
+          path: dist-mac
+      - uses: actions/download-artifact@v4
+        with:
           name: changelog
+      - name: Merge SHA256SUMS
+        # One checksum file covering every platform asset — the mac fragment's
+        # line appended to the Linux sums, both relative to their basenames.
+        run: cat dist/SHA256SUMS dist-mac/SHA256SUMS > SHA256SUMS
       - name: Release must not already exist
         # A draft leaves no tag behind, so `gh release create` alone would
         # happily stack duplicate drafts — check first (view finds drafts too).
@@ -308,14 +359,14 @@ jobs:
       - name: Render release notes
         run: |
           source selfhost/package/versions.env
-          export LIBKRUN_REF LIBKRUNFW_VERSION VERSION
+          export LIBKRUN_REF LIBKRUNFW_VERSION GVPROXY_VERSION VERSION
           export MONOREPO_SHA="${GITHUB_SHA}"
           export IMAGE_REF="ghcr.io/zer0dot/saturn-tenant:selfhost-v${VERSION}"
           export E2FSPROGS_VERSION="$(tar -xzOf dist/saturn-x86_64.tar.gz \
             saturn/usr/share/licenses/MANIFEST.txt | grep -oP 'e2fsprogs \K[^ ]+')"
           # Restrict expansion to our vars — a bare envsubst would also eat the
           # literal $USER in the `usermod -aG kvm $USER` install instruction.
-          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $E2FSPROGS_VERSION' \
+          envsubst '$VERSION $IMAGE_REF $MONOREPO_SHA $LIBKRUN_REF $LIBKRUNFW_VERSION $GVPROXY_VERSION $E2FSPROGS_VERSION' \
             < selfhost/package/release-notes.md.tmpl > notes-rendered.md
           # Splice the generated changelog in at the template marker.
           awk -v f=changelog.md \
@@ -331,7 +382,8 @@ jobs:
             --title "Saturn self-host v${VERSION}" \
             --draft \
             --notes-file notes.md \
-            dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz dist/SHA256SUMS
+            dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz \
+            dist-mac/saturn-aarch64-apple.tar.gz SHA256SUMS
       - name: Tag monorepo
         # The anchor the next release's changelog counts from. GITHUB_TOKEN
         # pushes don't trigger other workflows.
@@ -353,3 +405,39 @@ jobs:
           gh api -X PUT "/repos/${RELEASE_REPO}/contents/install.sh" \
             -f message="sync install.sh from selfhost-v${VERSION}" \
             -f content="${new}" "${sha_arg[@]}"
+      - name: Bump Homebrew tap
+        # Rewrites ONLY the three sentinel lines (url/version/sha256) of the
+        # checked-in formula (selfhost/package/homebrew/Formula/saturn.rb — the
+        # source of truth) and pushes it to the tap repo. Gated soft: the tap
+        # repo / PAT scope is provisioned out of band, so a missing grant warns
+        # instead of failing an otherwise-good release.
+        env:
+          TAP_REPO: Zer0dot/homebrew-saturn
+        run: |
+          mac_sha="$(awk '$2=="saturn-aarch64-apple.tar.gz"{print $1}' SHA256SUMS)"
+          if [ -z "${mac_sha}" ]; then
+            echo "::warning::tap bump skipped: missing mac tarball sha256 in SHA256SUMS"
+            exit 0
+          fi
+          if ! gh api "/repos/${TAP_REPO}" >/dev/null 2>&1; then
+            echo "::warning::tap bump skipped: no access to ${TAP_REPO} (PAT scope not yet provisioned)"
+            exit 0
+          fi
+          sed -e "s/0\.0\.0-dev/${VERSION}/g" \
+              -e "s/0\{64\}/${mac_sha}/" \
+              selfhost/package/homebrew/Formula/saturn.rb > saturn.rb
+          # Never push a formula whose sentinels didn't rewrite (drifted source
+          # would ship a dead 0.0.0-dev url to the tap).
+          if ! grep -q "version \"${VERSION}\"" saturn.rb || ! grep -q "${mac_sha}" saturn.rb; then
+            echo "::warning::tap bump skipped: sentinel rewrite did not apply (formula drifted?)"
+            exit 0
+          fi
+          content="$(base64 -w0 saturn.rb)"
+          cur_sha="$(gh api "/repos/${TAP_REPO}/contents/Formula/saturn.rb" --jq '.sha' 2>/dev/null || true)"
+          sha_arg=()
+          [ -n "${cur_sha}" ] && sha_arg=(-f sha="${cur_sha}")
+          if ! gh api -X PUT "/repos/${TAP_REPO}/contents/Formula/saturn.rb" \
+              -f message="saturn ${VERSION}" \
+              -f content="${content}" "${sha_arg[@]}"; then
+            echo "::warning::tap bump failed: could not write Formula/saturn.rb to ${TAP_REPO}"
+          fi

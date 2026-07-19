@@ -12,7 +12,7 @@ use anyhow::Result;
 
 use crate::config::{Config, VM_NAME};
 use crate::health;
-use crate::runtime::{Disk, KvmRuntime, Mount, PasstSpec, Runtime, VmSpec};
+use crate::runtime::{host_runtime, Disk, GvproxySpec, Mount, NetSpec, PasstSpec, Runtime, VmSpec};
 use crate::secrets::Secrets;
 
 /// Guest port Caddy listens on inside the tenant image.
@@ -34,6 +34,17 @@ const GUEST_PORT: u16 = 8080;
 /// guest kernel cmdline, so the secrets are staged into a `0600` file on
 /// [`VmSpec::boot_share`] and sourced by the init preamble instead.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
+    build_vm_spec_for(cfg, secrets, rootfs, std::env::consts::OS)
+}
+
+/// OS-explicit core of [`build_vm_spec`], so tests pin both platforms' specs
+/// from any host.
+pub(crate) fn build_vm_spec_for(
+    cfg: &Config,
+    secrets: &Secrets,
+    rootfs: &Path,
+    target_os: &str,
+) -> VmSpec {
     // libkrun gives the guest workload no PATH; without it, exec falls back to
     // /bin:/usr/bin and misses runuser (Ubuntu ships it in /usr/sbin).
     let mut env: Vec<(String, String)> = vec![
@@ -73,34 +84,56 @@ pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> V
         writable: false,
     };
 
+    let net = build_net_spec(cfg, target_os);
+    let entrypoint = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        guest_init_script(&disks, &mounts, net.backend()),
+    ];
     VmSpec {
         name: VM_NAME.to_string(),
         rootfs: rootfs.to_path_buf(),
         cpus: cfg.cpus,
         mem_mib: cfg.mem_mib,
         port_map: (cfg.port, GUEST_PORT),
-        passt: PasstSpec {
-            bin: resolve_passt(
-                |k| std::env::var(k).ok(),
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
-                    .as_deref(),
-                |p| p.is_file(),
-            ),
-            sock: cfg.passt_sock(),
-            pid_file: cfg.passt_pid_file(),
-            log_file: cfg.log_file(),
-        },
-        entrypoint: vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            guest_init_script(&disks, &mounts),
-        ],
+        net,
+        entrypoint,
         mounts,
         disks,
         boot_share,
         env,
+    }
+}
+
+/// The per-OS userspace network backend: passt on Linux, gvproxy on macOS.
+fn build_net_spec(cfg: &Config, target_os: &str) -> NetSpec {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    if target_os == "macos" {
+        NetSpec::Gvproxy(GvproxySpec {
+            bin: resolve_gvproxy(
+                |k| std::env::var(k).ok(),
+                exe_dir.as_deref(),
+                |p| p.is_file(),
+            ),
+            vfkit_sock: cfg.gvproxy_vfkit_sock(),
+            api_sock: cfg.gvproxy_api_sock(),
+            config_file: cfg.gvproxy_config_file(),
+            pid_file: cfg.gvproxy_pid_file(),
+            log_file: cfg.gvproxy_log_file(),
+        })
+    } else {
+        NetSpec::Passt(PasstSpec {
+            bin: resolve_passt(
+                |k| std::env::var(k).ok(),
+                exe_dir.as_deref(),
+                |p| p.is_file(),
+            ),
+            sock: cfg.passt_sock(),
+            pid_file: cfg.passt_pid_file(),
+            log_file: cfg.passt_log_file(),
+        })
     }
 }
 
@@ -141,6 +174,37 @@ fn resolve_passt(
     PathBuf::from("passt")
 }
 
+/// Locate `gvproxy`, the macOS userspace-network backend. Resolution mirrors
+/// `resolve_passt` minus the AppImage step (no AppDir on macOS): `SATURN_GVPROXY`
+/// env override → the copy bundled next to the running binary (extracted
+/// tarball / brew keg) → each `PATH` entry → the bare name (preserving a plain
+/// "not found" failure).
+fn resolve_gvproxy(
+    get_env: impl Fn(&str) -> Option<String>,
+    exe_dir: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(explicit) = get_env("SATURN_GVPROXY") {
+        return PathBuf::from(explicit);
+    }
+    if let Some(dir) = exe_dir {
+        let sibling = dir.join("gvproxy");
+        if exists(&sibling) {
+            return sibling;
+        }
+    }
+    for entry in get_env("PATH").unwrap_or_default().split(':') {
+        if entry.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(entry).join("gvproxy");
+        if exists(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from("gvproxy")
+}
+
 /// The tenant image's `agent` user uid/gid. A writable share's root must remap to
 /// this id for the agent to own host files; must match the upper id in
 /// [`MOUNT_IDMAP`].
@@ -162,7 +226,7 @@ const MOUNT_IDMAP: &str = "b:0:1001:1";
 /// …) must match the add order in the libkrun boot. The script must stay free of
 /// `"`: libkrun ships argv on the kernel cmdline wrapped in unescaped quotes, so
 /// an embedded quote truncates the script.
-fn guest_init_script(disks: &[Disk], mounts: &[Mount]) -> String {
+fn guest_init_script(disks: &[Disk], mounts: &[Mount], backend: &crate::netcfg::Backend) -> String {
     let mut s = String::new();
     // Boot env preamble: mount the 0600 env file's share, source it, unmount —
     // closing the window before any Saturn process (or the agent) can start. The
@@ -222,10 +286,9 @@ fn guest_init_script(disks: &[Disk], mounts: &[Mount]) -> String {
     s.push_str("mount -t tmpfs tmpfs /tmp; ");
     s.push_str("echo 127.0.0.1 localhost >> /etc/hosts; ");
     s.push_str("echo ::1 localhost >> /etc/hosts; ");
-    // The image ships no resolver; seed public nameservers so the guest can
-    // resolve LLM/integration hosts. passt NATs the guest's outbound egress, so
-    // any public resolver reachable from the host works.
-    s.push_str("printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; ");
+    // The image ships no resolver; seed the backend's nameservers so the guest
+    // can resolve LLM/integration hosts.
+    s.push_str(&crate::netcfg::resolv_conf_cmd(backend));
     s.push_str("exec /usr/local/bin/entrypoint.sh");
     s
 }
@@ -306,7 +369,7 @@ pub enum Precheck {
 /// Fast pre-boot gate. Run before the browser fork so we never strand a detached
 /// health-poller for a boot that won't happen (busy port, or already up).
 pub fn precheck_up(cfg: &Config) -> Result<Precheck> {
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
+    let rt = host_runtime(cfg);
     if rt.is_running() {
         println!("already running → http://localhost:{}", cfg.port);
         return Ok(Precheck::AlreadyRunning);
@@ -334,7 +397,7 @@ pub fn up(cfg: &Config) -> Result<()> {
     if let Precheck::AlreadyRunning = precheck_up(cfg)? {
         return Ok(());
     }
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
+    let rt = host_runtime(cfg);
 
     // First run generates + persists the secret pair; later runs reuse it.
     let secrets = Secrets::ensure(&cfg.secrets_file)?;
@@ -355,8 +418,11 @@ pub fn up(cfg: &Config) -> Result<()> {
     // BEFORE boot — the guest sources it over virtio-fs, never off the cmdline.
     crate::bootenv::stage(&cfg.boot_dir(), &spec.env)?;
     // Stage the guest netcfg script on the same share; the init preamble runs it
-    // to bring the passt-backed netns up before exec-ing the entrypoint.
-    crate::bootenv::stage_netcfg(&cfg.boot_dir(), &crate::netcfg::guest_script())?;
+    // to bring the backend-served netns up before exec-ing the entrypoint.
+    crate::bootenv::stage_netcfg(
+        &cfg.boot_dir(),
+        &crate::netcfg::guest_script(spec.net.backend()),
+    )?;
     for m in &spec.mounts {
         eprintln!("{}", mount_warning(m));
     }
@@ -415,7 +481,7 @@ fn is_rootfs_present(image_dir: &Path) -> bool {
 
 /// Stop the microVM if running.
 pub fn down(cfg: &Config) -> Result<()> {
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
+    let rt = host_runtime(cfg);
     let was_running = rt.is_running();
     // shutdown() clears a stale pidfile too, so call it either way.
     rt.shutdown()?;
@@ -433,7 +499,7 @@ pub fn down(cfg: &Config) -> Result<()> {
 /// Report running state, paths, what's provisioned, a live health probe, and the
 /// image tag as a version proxy.
 pub fn status(cfg: &Config) -> Result<()> {
-    let rt = KvmRuntime::new(cfg.pid_file(), cfg.log_file(), cfg.passt_pid_file());
+    let rt = host_runtime(cfg);
     let running = rt.is_running();
     println!("status   : {}", running_label(running));
     println!("url      : http://localhost:{}", cfg.port);
@@ -599,7 +665,7 @@ mod tests {
 
     #[test]
     fn spec_carries_the_tenant_env_contract() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
 
         assert_eq!(env["ROLE"], "tenant");
@@ -624,26 +690,81 @@ mod tests {
 
     #[test]
     fn spec_maps_host_port_to_guest_8080() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         assert_eq!(spec.port_map, (9000, 8080));
     }
 
     #[test]
     fn spec_wires_passt_sock_and_pidfile_from_config() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let NetSpec::Passt(passt) = &spec.net else {
+            panic!("linux spec must use the passt backend");
+        };
         assert_eq!(
-            spec.passt.sock,
+            passt.sock,
             PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock")
         );
         assert_eq!(
-            spec.passt.pid_file,
+            passt.pid_file,
             PathBuf::from("/run/user/1000/saturn-selfhost/passt.pid")
+        );
+        // Not vm.log: libkrun truncates the console log at VM start, which
+        // would wipe passt's startup lines from a shared file.
+        assert_eq!(
+            passt.log_file,
+            PathBuf::from("/run/user/1000/saturn-selfhost/passt.log")
         );
     }
 
     #[test]
+    fn mac_spec_wires_gvproxy_backend_from_config() {
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "macos");
+        let NetSpec::Gvproxy(gv) = &spec.net else {
+            panic!("macos spec must use the gvproxy backend");
+        };
+        assert_eq!(
+            gv.vfkit_sock,
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-net.sock")
+        );
+        assert_eq!(
+            gv.api_sock,
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-api.sock")
+        );
+        assert_eq!(
+            gv.config_file,
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.yaml")
+        );
+        assert_eq!(
+            gv.pid_file,
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.pid")
+        );
+        // Not vm.log: libkrun truncates the console log at VM start, which
+        // would wipe gvproxy's startup lines from a shared file.
+        assert_eq!(
+            gv.log_file,
+            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.log")
+        );
+    }
+
+    #[test]
+    fn init_script_resolvers_are_per_backend() {
+        // Linux keeps the exact public-resolver seed; macOS leads with gvproxy's
+        // gateway DNS. Both scripts stay clear of the other backend's subnet.
+        let linux = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let script = linux.entrypoint.last().unwrap();
+        assert!(script
+            .contains("printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; "));
+        assert!(!script.contains("192.168.127"));
+
+        let mac = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "macos");
+        let script = mac.entrypoint.last().unwrap();
+        assert!(script.contains("nameserver 192.168.127.1"));
+        assert!(!script.contains("172.16.0"));
+    }
+
+    #[test]
     fn init_script_configures_netns_before_unmounting_boot_share() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         let script = spec.entrypoint.last().unwrap();
         let source = script.find(". /run/saturn-boot/env.sh").unwrap();
         let netcfg = script.find("python3 /run/saturn-boot/netcfg.py").unwrap();
@@ -692,8 +813,48 @@ mod tests {
     }
 
     #[test]
+    fn resolve_gvproxy_prefers_env_then_bundle_then_path() {
+        // Explicit override wins verbatim.
+        let p = resolve_gvproxy(
+            |k| (k == "SATURN_GVPROXY").then(|| "/opt/gvproxy".into()),
+            None,
+            |_| false,
+        );
+        assert_eq!(p, PathBuf::from("/opt/gvproxy"));
+
+        // Bundled copy next to the running binary preferred when present.
+        let p = resolve_gvproxy(
+            |_| None,
+            Some(Path::new("/opt/saturn/bin")),
+            |p| p == Path::new("/opt/saturn/bin/gvproxy"),
+        );
+        assert_eq!(p, PathBuf::from("/opt/saturn/bin/gvproxy"));
+
+        // Falls through to PATH.
+        let p = resolve_gvproxy(
+            |k| (k == "PATH").then(|| "/usr/local/bin:/bin".into()),
+            None,
+            |p| p == Path::new("/usr/local/bin/gvproxy"),
+        );
+        assert_eq!(p, PathBuf::from("/usr/local/bin/gvproxy"));
+
+        // Bare name when nothing resolves (preserves a plain not-found failure).
+        assert_eq!(
+            resolve_gvproxy(|_| None, None, |_| false),
+            PathBuf::from("gvproxy")
+        );
+    }
+
+    #[test]
+    fn net_backend_selects_by_target_os() {
+        let cfg = test_cfg();
+        assert!(matches!(build_net_spec(&cfg, "linux"), NetSpec::Passt(_)));
+        assert!(matches!(build_net_spec(&cfg, "macos"), NetSpec::Gvproxy(_)));
+    }
+
+    #[test]
     fn data_is_a_block_disk_not_virtiofs() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         // /data must be a guest-owned block device (so the agent user can own
         // files rootless), not a virtiofs mount — no virtiofs mounts by default.
         assert!(spec.mounts.is_empty());
@@ -706,7 +867,7 @@ mod tests {
 
     #[test]
     fn init_script_mounts_data_disk_tmpfs_then_seeds_hosts_and_execs() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         let script = spec.entrypoint.last().unwrap();
         // First disk is /dev/vda mounted at /data; /tmp is a tmpfs; both before
         // the hosts seed and the final exec, in that order.
@@ -735,10 +896,11 @@ mod tests {
     #[test]
     fn spec_populates_mounts_from_config() {
         let m = workspace_mount("/data/workspace/project", true);
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![m.clone()]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         assert_eq!(spec.mounts, vec![m]);
         // /data stays a block disk regardless of extra virtio-fs shares.
@@ -747,7 +909,7 @@ mod tests {
 
     #[test]
     fn no_mounts_omits_the_mounts_note_key() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         assert!(
             !spec
                 .env
@@ -759,13 +921,14 @@ mod tests {
 
     #[test]
     fn mounts_note_lists_guest_paths_with_rw_ro_wording() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![
                 workspace_mount("/data/workspace/pr80-share", true),
                 workspace_mount("/data/workspace/docs", false),
             ]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
         let note = &env["SATURN_WORKSPACE__MOUNTS_NOTE"];
@@ -778,10 +941,11 @@ mod tests {
 
     #[test]
     fn init_script_mounts_share_plain_then_idmapped_bind_before_exec() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let script = spec.entrypoint.last().unwrap();
         let data = script.find("mount /dev/vda /data").unwrap();
@@ -813,10 +977,11 @@ mod tests {
 
     #[test]
     fn init_script_share_falls_back_to_read_only_when_idmap_fails() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let script = spec.entrypoint.last().unwrap();
         // A failed bind or a root uid that doesn't remap falls back to a visible
@@ -835,10 +1000,11 @@ mod tests {
 
     #[test]
     fn init_script_writable_share_verifies_idmap_root_uid() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let script = spec.entrypoint.last().unwrap();
         // An attach that silently doesn't take leaves a mounted-but-unwritable rw
@@ -848,10 +1014,11 @@ mod tests {
 
     #[test]
     fn init_script_ro_share_mounts_ro_then_best_effort_idmap_bind() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![workspace_mount("/data/workspace/docs", false)]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let script = spec.entrypoint.last().unwrap();
         assert!(script.contains(
@@ -865,13 +1032,14 @@ mod tests {
     fn init_script_contains_no_double_quotes() {
         // libkrun ships argv via the kernel cmdline wrapped in unescaped quotes;
         // an embedded `"` re-splits argv and truncates the init script.
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![
                 workspace_mount("/data/workspace/project", true),
                 workspace_mount("/data/workspace/docs", false),
             ]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         assert!(!spec.entrypoint.last().unwrap().contains('"'));
     }
@@ -880,13 +1048,13 @@ mod tests {
     fn every_spec_env_value_renders_shell_safe() {
         // The real env (ROLE, hex secrets, /data/state paths) must all pass the
         // boot-file renderer — no value needs quoting, so the sourced file is safe.
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         assert!(crate::bootenv::render_env_file(&spec.env).is_ok());
     }
 
     #[test]
     fn spec_carries_a_readonly_boot_share_at_the_boot_dir() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         assert_eq!(
             spec.boot_share.host,
             PathBuf::from("/run/user/1000/saturn-selfhost/boot")
@@ -897,10 +1065,11 @@ mod tests {
 
     #[test]
     fn init_script_sources_then_umounts_boot_env_before_any_work() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![workspace_mount("/data/workspace/project", true)]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let script = spec.entrypoint.last().unwrap();
         let mount_boot = script
@@ -921,7 +1090,7 @@ mod tests {
     fn init_script_has_no_secret_material() {
         // The init script IS the sole cmdline argv; no secret value may appear in
         // it (they ride the sourced boot file, never the world-readable cmdline).
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         let script = spec.entrypoint.last().unwrap();
         assert!(!script.contains(&"aa".repeat(32)), "session secret leaked");
         assert!(!script.contains(&"bb".repeat(32)), "credentials key leaked");
@@ -933,7 +1102,7 @@ mod tests {
     fn no_argv_entry_carries_secret_material() {
         // Belt-and-suspenders over the whole argv (what libkrun serializes onto
         // the guest kernel cmdline): grep every entry for the secret values.
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         for arg in &spec.entrypoint {
             assert!(!arg.contains(&"aa".repeat(32)));
             assert!(!arg.contains(&"bb".repeat(32)));
@@ -942,13 +1111,14 @@ mod tests {
 
     #[test]
     fn cmdline_budget_accepts_a_two_mount_spec() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![
                 workspace_mount("/data/workspace/project", true),
                 workspace_mount("/data/workspace/docs", false),
             ]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         check_cmdline_budget(&spec).unwrap();
     }
@@ -961,10 +1131,11 @@ mod tests {
         let mounts = (0..6)
             .map(|n| workspace_mount(&format!("/data/workspace/{long}-{n}"), true))
             .collect();
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(mounts),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let err = check_cmdline_budget(&spec).unwrap_err();
         assert!(err.to_string().contains("--mount"));
@@ -972,13 +1143,14 @@ mod tests {
 
     #[test]
     fn init_script_tags_shares_in_add_order() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![
                 workspace_mount("/data/workspace/a", true),
                 workspace_mount("/data/workspace/b", true),
             ]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let script = spec.entrypoint.last().unwrap();
         let m0 = script.find("mnt0 '/data/workspace/a'").unwrap();
@@ -988,7 +1160,7 @@ mod tests {
 
     #[test]
     fn init_script_has_no_user_share_lines_without_mounts() {
-        let spec = build_vm_spec(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"));
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
         let script = spec.entrypoint.last().unwrap();
         // The bootenv share is always present; only user shares (mnt*/proc) are
         // absent with no --mount.
@@ -998,13 +1170,14 @@ mod tests {
 
     #[test]
     fn hostile_guest_path_is_quoted_not_executed() {
-        let spec = build_vm_spec(
+        let spec = build_vm_spec_for(
             &cfg_with_mounts(vec![workspace_mount(
                 "/data/workspace/x;touch /pwned",
                 true,
             )]),
             &fixed_secrets(),
             Path::new("/rootfs"),
+            "linux",
         );
         let script = spec.entrypoint.last().unwrap();
         // The metacharacters survive only inside single quotes — never as a command.

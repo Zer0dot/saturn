@@ -102,9 +102,9 @@ fn main() -> Result<()> {
         // returns here (already inside it) or re-execs us into it. Done before any
         // async runtime exists so the fork it performs is single-threaded.
         Command::Up => {
-            // Probe KVM + userns availability first: a fresh machine gets every
-            // problem with its fix in one report, instead of a raw EPERM from the
-            // unshare below or a wasted image pull.
+            // Probe hypervisor availability first (KVM + userns on Linux, HVF +
+            // entitlement on macOS): a fresh machine gets every problem with its
+            // fix in one report, instead of a raw errno or a wasted image pull.
             preflight::check_up()?;
             // Gate on port/running state BEFORE forking the opener — a busy port
             // or an already-up VM must not strand a detached 180s health-poller.
