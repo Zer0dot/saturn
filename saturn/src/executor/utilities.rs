@@ -29,9 +29,12 @@ pub(super) fn stream_chat_options(
         .with_capture_reasoning_content(true);
     // genai 0.6.5 misclassifies Fable/Mythos/Sonnet-5 and emits the legacy
     // enabled+budget thinking body (400s). Send the adaptive body ourselves and
-    // skip genai's reasoning_effort so it can't overwrite it. Drop on 0.7.x.
+    // skip genai's reasoning_effort so it can't overwrite it. `display:summarized`
+    // makes these models emit reasoning text (default is empty) so the thinking
+    // pane renders; the raw chain of thought is never returned regardless. 0.7.x.
     if crate::config::anthropic_needs_adaptive_shim(model) {
-        let mut body = serde_json::json!({"thinking": {"type": "adaptive"}});
+        let mut body =
+            serde_json::json!({"thinking": {"type": "adaptive", "display": "summarized"}});
         if let Some(kw) = anthropic_effort_keyword(effort) {
             body["output_config"] = serde_json::json!({ "effort": kw });
         }
@@ -500,7 +503,7 @@ mod tests {
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({
-                "thinking": {"type": "adaptive"},
+                "thinking": {"type": "adaptive", "display": "summarized"},
                 "output_config": {"effort": "high"},
             }))
         );
@@ -515,7 +518,7 @@ mod tests {
         assert_eq!(
             s5.extra_body,
             Some(serde_json::json!({
-                "thinking": {"type": "adaptive"},
+                "thinking": {"type": "adaptive", "display": "summarized"},
                 "output_config": {"effort": "medium"},
             }))
         );
@@ -536,7 +539,7 @@ mod tests {
         let opts = stream_chat_options("off", None, false, "claude-fable-5");
         assert_eq!(
             opts.extra_body,
-            Some(serde_json::json!({"thinking": {"type": "adaptive"}}))
+            Some(serde_json::json!({"thinking": {"type": "adaptive", "display": "summarized"}}))
         );
         assert!(opts.reasoning_effort.is_none());
     }
