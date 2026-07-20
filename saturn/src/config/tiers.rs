@@ -109,6 +109,20 @@ pub fn is_valid_reasoning_effort(value: &str) -> bool {
     matches!(value, "off" | "low" | "medium" | "high")
 }
 
+/// genai 0.6.5's Anthropic adapter routes reasoning through
+/// `output_config.effort` + `thinking:{type:adaptive}` only for a hardcoded set
+/// (opus-4.5/4.6, sonnet-4.6, opus>=4.7); Fable 5, Mythos 5, and Sonnet 5 fall
+/// through to the legacy `thinking:{type:enabled,budget_tokens}` body, which
+/// 400s on these always-on-thinking models. Detect them so the caller sends the
+/// adaptive body itself. Remove once Saturn moves to genai 0.7.x.
+pub fn anthropic_needs_adaptive_shim(model: &str) -> bool {
+    use genai::adapter::AdapterKind;
+    if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
+        return false;
+    }
+    model.contains("fable") || model.contains("mythos") || model.contains("sonnet-5")
+}
+
 /// True when the stored effort explicitly means no thinking (`off`/`none`) vs
 /// `""` = never set. Matters for providers that think by default (Moonshot):
 /// explicit off sends their disable dialect; unset is a no-op.

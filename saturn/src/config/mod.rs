@@ -27,8 +27,8 @@ pub use models::{
 };
 pub use sections::*;
 pub use tiers::{
-    build_resolved_tiers, is_valid_reasoning_effort, parse_reasoning_effort,
-    reasoning_effort_is_off, ResolvedTiers,
+    anthropic_needs_adaptive_shim, build_resolved_tiers, is_valid_reasoning_effort,
+    parse_reasoning_effort, reasoning_effort_is_off, ResolvedTiers,
 };
 
 use serde::Deserialize;

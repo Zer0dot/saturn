@@ -316,8 +316,12 @@ impl ExecutorContext {
             // thinking-disable; gate the disable body on the model's capability.
             let supports_disable =
                 crate::config::model_supports_thinking_disable(self.model.as_str());
-            let options =
-                stream_chat_options(&self.reasoning_effort, dispatch_provider, supports_disable);
+            let options = stream_chat_options(
+                &self.reasoning_effort,
+                dispatch_provider,
+                supports_disable,
+                self.model.as_str(),
+            );
 
             // Phase A: establish the stream connection, racing interrupt.
             // `biased;` makes a same-tick ready stream-result win over the

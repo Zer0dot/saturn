@@ -21,11 +21,22 @@ pub(super) fn stream_chat_options(
     effort: &str,
     provider: Option<crate::provider_keys::ProviderName>,
     supports_disable: bool,
+    model: &str,
 ) -> ChatOptions {
     let opts = ChatOptions::default()
         .with_capture_content(true)
         .with_capture_tool_calls(true)
         .with_capture_reasoning_content(true);
+    // genai 0.6.5 misclassifies Fable/Mythos/Sonnet-5 and emits the legacy
+    // enabled+budget thinking body (400s). Send the adaptive body ourselves and
+    // skip genai's reasoning_effort so it can't overwrite it. Drop on 0.7.x.
+    if crate::config::anthropic_needs_adaptive_shim(model) {
+        let mut body = serde_json::json!({"thinking": {"type": "adaptive"}});
+        if let Some(kw) = anthropic_effort_keyword(effort) {
+            body["output_config"] = serde_json::json!({ "effort": kw });
+        }
+        return opts.with_extra_body(body);
+    }
     match crate::config::parse_reasoning_effort(effort) {
         Some(e) => opts.with_reasoning_effort(e),
         None if crate::config::reasoning_effort_is_off(effort)
@@ -35,6 +46,21 @@ pub(super) fn stream_chat_options(
             opts.with_extra_body(serde_json::json!({"thinking": {"type": "disabled"}}))
         }
         None => opts,
+    }
+}
+
+/// Map a Saturn effort keyword to the Anthropic `output_config.effort` value.
+/// `None` (off/unset/unknown) omits effort — adaptive thinking then defaults to
+/// the model's own effort. Always-on models can't disable thinking, so "off"
+/// just means "no explicit effort", not "no thinking".
+fn anthropic_effort_keyword(effort: &str) -> Option<&'static str> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
     }
 }
 
@@ -412,7 +438,7 @@ mod tests {
 
     #[test]
     fn off_plus_moonshot_sends_thinking_disabled_body() {
-        let opts = stream_chat_options("off", Some(ProviderName::Moonshot), true);
+        let opts = stream_chat_options("off", Some(ProviderName::Moonshot), true, "kimi-k2.6");
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({"thinking": {"type": "disabled"}})),
@@ -425,7 +451,8 @@ mod tests {
     fn off_plus_moonshot_without_disable_support_sends_nothing() {
         // kimi-k2.7-code forces thinking on (400s on `disabled`). `off` must
         // become a best-effort no-op for it, not an error-triggering body.
-        let opts = stream_chat_options("off", Some(ProviderName::Moonshot), false);
+        let opts =
+            stream_chat_options("off", Some(ProviderName::Moonshot), false, "kimi-k2.7-code");
         assert!(opts.extra_body.is_none());
         assert!(opts.reasoning_effort.is_none());
     }
@@ -440,7 +467,7 @@ mod tests {
             Some(ProviderName::Anthropic),
             None,
         ] {
-            let opts = stream_chat_options("off", provider, true);
+            let opts = stream_chat_options("off", provider, true, "claude-opus-4-8");
             assert!(opts.extra_body.is_none());
             assert!(opts.reasoning_effort.is_none());
         }
@@ -448,7 +475,7 @@ mod tests {
 
     #[test]
     fn effort_keyword_is_provider_agnostic() {
-        let opts = stream_chat_options("high", Some(ProviderName::Moonshot), true);
+        let opts = stream_chat_options("high", Some(ProviderName::Moonshot), true, "kimi-k2.6");
         assert!(matches!(
             opts.reasoning_effort,
             Some(genai::chat::ReasoningEffort::High)
@@ -459,8 +486,58 @@ mod tests {
     #[test]
     fn unset_effort_is_not_off() {
         // "" means never-configured, not "disable" - no dialect fires.
-        let opts = stream_chat_options("", Some(ProviderName::Moonshot), true);
+        let opts = stream_chat_options("", Some(ProviderName::Moonshot), true, "kimi-k2.6");
         assert!(opts.extra_body.is_none());
+        assert!(opts.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn fable_sends_adaptive_body_not_enabled_budget() {
+        // genai 0.6.5 would emit thinking:{type:enabled,budget_tokens} for Fable
+        // (400s). The shim must send adaptive + output_config.effort instead, and
+        // never set reasoning_effort (genai would re-derive the legacy body).
+        let opts = stream_chat_options("high", None, false, "claude-fable-5");
+        assert_eq!(
+            opts.extra_body,
+            Some(serde_json::json!({
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "high"},
+            }))
+        );
+        assert!(opts.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn sonnet_5_shimmed_but_sonnet_4_6_and_opus_4_8_are_not() {
+        // sonnet-5 is genai-0.6.5-blind → shim; sonnet-4-6 and opus-4-8 are
+        // recognized upstream → normal reasoning_effort path, no extra_body.
+        let s5 = stream_chat_options("medium", None, false, "claude-sonnet-5");
+        assert_eq!(
+            s5.extra_body,
+            Some(serde_json::json!({
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "medium"},
+            }))
+        );
+        for m in ["claude-sonnet-4-6", "claude-opus-4-8"] {
+            let opts = stream_chat_options("high", None, false, m);
+            assert!(opts.extra_body.is_none(), "{m} must not be shimmed");
+            assert!(matches!(
+                opts.reasoning_effort,
+                Some(genai::chat::ReasoningEffort::High)
+            ));
+        }
+    }
+
+    #[test]
+    fn fable_off_keeps_adaptive_without_effort() {
+        // Always-on models can't disable thinking; "off" just omits the effort
+        // knob, leaving adaptive thinking with the model's own default.
+        let opts = stream_chat_options("off", None, false, "claude-fable-5");
+        assert_eq!(
+            opts.extra_body,
+            Some(serde_json::json!({"thinking": {"type": "adaptive"}}))
+        );
         assert!(opts.reasoning_effort.is_none());
     }
 
