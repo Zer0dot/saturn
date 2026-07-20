@@ -1,21 +1,28 @@
-# Prunes untagged saturn-tenant image versions from ghcr.io.
+# Prunes orphaned untagged saturn-tenant image versions from ghcr.io.
 #
-# Re-pushing :latest leaves the previous manifest untagged but still stored
-# (and still pullable by digest) — they accumulate one corpse per build. This
-# deletes only untagged versions, keeping a recent buffer so an in-flight pull
-# of a just-superseded digest doesn't 404. Tagged versions (:<sha>, :latest,
-# release aliases) are never touched, so any pinned self-host install stays
-# pullable.
+# Multi-arch images push each platform manifest UNTAGGED (by digest); only the
+# index carries the tags (:<sha>, :latest, release aliases). A cleanup that
+# deletes "untagged versions" naively will therefore delete the LIVE platform
+# children of current releases, leaving dangling indices → "manifest unknown"
+# on every fresh pull. dataaxiom/ghcr-cleanup-action computes untagged as those
+# NOT referenced by any tagged index, so index-referenced children are kept;
+# `validate` re-checks every multi-arch image has its children after cleanup.
 #
-# delete-only-untagged-versions is container-only; min-versions-to-keep here
-# counts untagged versions retained.
+# saturn-tenant is a USER-scoped package: repo github.token generally lacks
+# delete rights, so set GHCR_CLEANUP_TOKEN (PAT with delete:packages). Without
+# it the fallback token likely no-ops the prune — verify a run actually deleted.
 
 name: ghcr-cleanup
 
 on:
   schedule:
     - cron: "0 4 * * 1" # Mondays 04:00 UTC
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log what would be deleted without deleting"
+        type: boolean
+        default: false
 
 jobs:
   prune-untagged:
@@ -23,17 +30,19 @@ jobs:
     permissions:
       packages: write
     steps:
-      - name: Delete untagged versions
-        uses: actions/delete-package-versions@v5
+      - name: Prune orphaned untagged versions (multi-arch safe)
+        uses: dataaxiom/ghcr-cleanup-action@v1.2.2
         with:
-          package-name: saturn-tenant
-          package-type: container
-          delete-only-untagged-versions: "true"
-          min-versions-to-keep: "5"
-          # saturn-tenant is a USER-scoped package, where the repo github.token
-          # generally lacks delete rights (GitHub's guidance is to use a PAT).
-          # Set a GHCR_CLEANUP_TOKEN secret (PAT with delete:packages); without
-          # it this falls back to github.token, which may work only if
-          # repo-linked deletion is enabled — otherwise the prune no-ops. Verify
-          # the first scheduled run actually deleted before trusting it.
+          owner: zer0dot
+          package: saturn-tenant
+          # Untagged here excludes platform children of tagged indices, so only
+          # genuinely-orphaned manifests are eligible; keep a buffer so an
+          # in-flight pull of a just-superseded digest doesn't 404. Tagged
+          # versions are never deleted (no keep-n-tagged set).
+          delete-untagged: true
+          keep-n-untagged: 5
+          # Tripwire: fail if any multi-arch image is missing platform children
+          # after cleanup — the exact break this workflow once caused.
+          validate: true
+          dry-run: ${{ inputs.dry_run || false }}
           token: ${{ secrets.GHCR_CLEANUP_TOKEN || github.token }}
