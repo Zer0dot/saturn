@@ -33,7 +33,7 @@ use config::Config;
 #[derive(Parser)]
 #[command(
     name = "saturn-selfhost",
-    version,
+    version = env!("SATURN_VERSION"),
     about = "Run Saturn locally in a microVM"
 )]
 struct Cli {
@@ -133,5 +133,24 @@ fn main() -> Result<()> {
         Command::Status => commands::status(&cfg),
         Command::Logs => commands::logs(&cfg),
         Command::Update => commands::update(&cfg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn injected_version_is_never_empty() {
+        // Guards the env::var Ok("") trap: build.rs must never bake an empty
+        // version, or `saturn --version` would print nothing.
+        assert!(!env!("SATURN_VERSION").is_empty());
+    }
+
+    #[test]
+    fn dev_build_reports_the_crate_version() {
+        // `cargo test` sets no SATURN_RELEASE_VERSION, so build.rs must fall back
+        // to the crate version rather than an empty or stale string.
+        if std::env::var_os("SATURN_RELEASE_VERSION").is_none_or(|v| v.is_empty()) {
+            assert_eq!(env!("SATURN_VERSION"), env!("CARGO_PKG_VERSION"));
+        }
     }
 }

@@ -122,6 +122,10 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
+    # Baked into the binary's `--version` so it reports the release, not the
+    # shared workspace version (build.rs falls back to the crate version if unset).
+    env:
+      SATURN_RELEASE_VERSION: ${{ inputs.version }}
     # The container pins the artifact's glibc floor (see versions.env); the
     # runner label only hosts it.
     container: ubuntu:22.04
@@ -171,6 +175,9 @@ jobs:
   build-mac:
     needs: test
     runs-on: macos-14
+    # Baked into the binary's `--version` (see the `build` job note).
+    env:
+      SATURN_RELEASE_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Install lld
