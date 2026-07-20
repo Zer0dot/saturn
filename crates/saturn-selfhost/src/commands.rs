@@ -12,7 +12,9 @@ use anyhow::Result;
 
 use crate::config::{Config, VM_NAME};
 use crate::health;
-use crate::runtime::{host_runtime, Disk, GvproxySpec, Mount, NetSpec, PasstSpec, Runtime, VmSpec};
+use crate::runtime::{
+    host_runtime, BootEnv, Disk, GvproxySpec, Mount, NetSpec, PasstSpec, Runtime, VmSpec,
+};
 use crate::secrets::Secrets;
 
 /// Guest port Caddy listens on inside the tenant image.
@@ -32,7 +34,7 @@ const GUEST_PORT: u16 = 8080;
 ///
 /// The env never rides argv/envp: libkrun serializes both onto the world-readable
 /// guest kernel cmdline, so the secrets are staged into a `0600` file on
-/// [`VmSpec::boot_share`] and sourced by the init preamble instead.
+/// [`VmSpec::boot_env`] and sourced by the init preamble instead.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
     build_vm_spec_for(cfg, secrets, rootfs, std::env::consts::OS)
 }
@@ -78,17 +80,13 @@ pub(crate) fn build_vm_spec_for(
         read_only: false,
     }];
     let mounts = cfg.mounts.clone();
-    let boot_share = Mount {
-        host: cfg.boot_dir(),
-        guest: PathBuf::from(crate::bootenv::GUEST_BOOT_DIR),
-        writable: false,
-    };
+    let boot_env = build_boot_env(cfg, target_os);
 
     let net = build_net_spec(cfg, target_os);
     let entrypoint = vec![
         "/bin/sh".into(),
         "-c".into(),
-        guest_init_script(&disks, &mounts, net.backend()),
+        guest_init_script(&disks, &boot_env, &mounts, net.backend()),
     ];
     VmSpec {
         name: VM_NAME.to_string(),
@@ -100,9 +98,44 @@ pub(crate) fn build_vm_spec_for(
         entrypoint,
         mounts,
         disks,
-        boot_share,
+        boot_env,
         env,
     }
+}
+
+/// The boot-env carrier: a virtio-fs share on Linux, a virtio-block image on
+/// macOS (HVF attaches only the root virtio-fs tag, so a secondary share won't
+/// mount). Both point the guest at [`crate::bootenv::GUEST_BOOT_DIR`].
+fn build_boot_env(cfg: &Config, target_os: &str) -> BootEnv {
+    let guest = PathBuf::from(crate::bootenv::GUEST_BOOT_DIR);
+    if target_os == "macos" {
+        BootEnv::Block(Disk {
+            id: "bootenv".into(),
+            image: cfg.boot_env_image(),
+            guest,
+            read_only: true,
+        })
+    } else {
+        BootEnv::Share(Mount {
+            host: cfg.boot_dir(),
+            guest,
+            writable: false,
+        })
+    }
+}
+
+/// Reject `--mount` on macOS: workspace shares ride secondary virtio-fs, which
+/// HVF does not attach (the tag comes up empty and the guest mount fails). Fail
+/// fast with a clear message instead of a confusing mid-boot hang.
+pub(crate) fn reject_unsupported_mounts(target_os: &str, mounts: &[Mount]) -> Result<()> {
+    if target_os == "macos" && !mounts.is_empty() {
+        anyhow::bail!(
+            "--mount / SATURN_MOUNTS is not yet supported on macOS: guest virtio-fs \
+             shares beyond the root filesystem do not attach on Hypervisor.framework. \
+             Omit mounts to boot."
+        );
+    }
+    Ok(())
 }
 
 /// The per-OS userspace network backend: passt on Linux, gvproxy on macOS.
@@ -176,9 +209,9 @@ fn resolve_passt(
 
 /// Locate `gvproxy`, the macOS userspace-network backend. Resolution mirrors
 /// `resolve_passt` minus the AppImage step (no AppDir on macOS): `SATURN_GVPROXY`
-/// env override → the copy bundled next to the running binary (extracted
-/// tarball / brew keg) → each `PATH` entry → the bare name (preserving a plain
-/// "not found" failure).
+/// env override → the bundled copy at `../libexec/gvproxy` relative to the binary
+/// (the tarball / brew keg layout is `bin/saturn` + `libexec/gvproxy`) → a sibling
+/// `gvproxy` → each `PATH` entry → the bare name (preserving a "not found").
 fn resolve_gvproxy(
     get_env: impl Fn(&str) -> Option<String>,
     exe_dir: Option<&Path>,
@@ -188,9 +221,11 @@ fn resolve_gvproxy(
         return PathBuf::from(explicit);
     }
     if let Some(dir) = exe_dir {
-        let sibling = dir.join("gvproxy");
-        if exists(&sibling) {
-            return sibling;
+        for rel in ["../libexec/gvproxy", "gvproxy"] {
+            let candidate = dir.join(rel);
+            if exists(&candidate) {
+                return candidate;
+            }
         }
     }
     for entry in get_env("PATH").unwrap_or_default().split(':') {
@@ -226,29 +261,86 @@ const MOUNT_IDMAP: &str = "b:0:1001:1";
 /// …) must match the add order in the libkrun boot. The script must stay free of
 /// `"`: libkrun ships argv on the kernel cmdline wrapped in unescaped quotes, so
 /// an embedded quote truncates the script.
-fn guest_init_script(disks: &[Disk], mounts: &[Mount], backend: &crate::netcfg::Backend) -> String {
+/// Shell helpers `m <src> <tgt> <fstype> <flags>` / `um <tgt>` that mount and
+/// unmount through the raw syscall via python's libc binding. Single-quoted and
+/// argv-driven so the string carries no double-quote (libkrun rejects `"` in the
+/// guest kernel cmdline). Used only on macOS, where the util-linux `mount`
+/// command's privilege pre-check rejects the mount the kernel would allow.
+const MOUNT_HELPERS: &str = "m(){ python3 -c 'import ctypes,sys; \
+    c=ctypes.CDLL(None,use_errno=True); \
+    sys.exit(0 if c.mount(sys.argv[1].encode(),sys.argv[2].encode(),sys.argv[3].encode(),int(sys.argv[4]),None)==0 else (ctypes.get_errno() or 1))' \
+    $1 $2 $3 $4; }; \
+    um(){ python3 -c 'import ctypes,sys; \
+    ctypes.CDLL(None,use_errno=True).umount2(sys.argv[1].encode(),0)' $1; }; ";
+
+fn guest_init_script(
+    disks: &[Disk],
+    boot_env: &BootEnv,
+    mounts: &[Mount],
+    backend: &crate::netcfg::Backend,
+) -> String {
     let mut s = String::new();
-    // Boot env preamble: mount the 0600 env file's share, source it, unmount —
-    // closing the window before any Saturn process (or the agent) can start. The
-    // secrets thus never reach argv/envp (which libkrun leaks onto the guest
-    // kernel cmdline) nor outlive this line. Missing/unmountable share aborts init.
     let boot_dir = crate::bootenv::GUEST_BOOT_DIR;
     let env_file = crate::bootenv::ENV_FILE_NAME;
     let netcfg = crate::netcfg::SCRIPT_NAME;
-    // Bring the passt-backed netns up from the boot share (which also carries the
-    // netcfg script) before unmounting it. Best-effort — a failure only costs
-    // egress, so it must never abort boot. Carries no secret, unlike env.sh.
+    // On macOS the guest runs the workload with an euid the util-linux `mount`
+    // command's own privilege pre-check rejects ("must be superuser") even though
+    // the kernel grants the mount() syscall. So macOS drives its (block-device)
+    // mounts through the raw syscall via two python shell helpers; Linux keeps the
+    // battle-tested `mount` command (needed for the idmapped --mount path).
+    let syscall_mounts = matches!(boot_env, BootEnv::Block(_));
+    if syscall_mounts {
+        s.push_str(MOUNT_HELPERS);
+    }
+    // MS_RDONLY, passed to mount(2) by the helper.
+    let ro_flag = 1;
+    let mount = |src: &str, tgt: &str, fstype: &str, flags: u32| -> String {
+        if syscall_mounts {
+            format!("m {src} {tgt} {fstype} {flags}")
+        } else if flags & 1 != 0 {
+            format!("mount -t {fstype} {src} {tgt} -o ro")
+        } else {
+            format!("mount -t {fstype} {src} {tgt}")
+        }
+    };
+    let umount = |tgt: &str| -> String {
+        if syscall_mounts {
+            format!("um {tgt}")
+        } else {
+            format!("umount {tgt}")
+        }
+    };
+
+    // Boot env preamble: mount the 0600 env file's carrier, source it, unmount —
+    // closing the window before any Saturn process (or the agent) can start. The
+    // secrets thus never reach argv/envp (which libkrun leaks onto the guest
+    // kernel cmdline) nor outlive this line. A missing/unmountable carrier aborts
+    // init. The netcfg script (no secret) rides the same carrier and brings the
+    // netns up before unmount — best-effort, a failure only costs egress.
+    let mount_boot = match boot_env {
+        // A Block boot-env is added to libkrun after the data disks, so its device
+        // node is /dev/vd + disks.len().
+        BootEnv::Block(_) => {
+            let dev = format!("/dev/vd{}", (b'a' + disks.len() as u8) as char);
+            mount(&dev, boot_dir, "ext4", ro_flag)
+        }
+        BootEnv::Share(_) => format!("mount -t virtiofs bootenv {boot_dir} -o ro"),
+    };
     s.push_str(&format!(
         "mkdir -p {boot_dir}; \
-         mount -t virtiofs bootenv {boot_dir} -o ro || exit 1; \
+         {mount_boot} || exit 1; \
          . {boot_dir}/{env_file} || exit 1; \
          python3 {boot_dir}/{netcfg} 2>/dev/null || true; \
-         umount {boot_dir} 2>/dev/null || true; "
+         {umount_boot} 2>/dev/null || true; ",
+        umount_boot = umount(boot_dir),
     ));
     for (i, disk) in disks.iter().enumerate() {
         let dev = format!("/dev/vd{}", (b'a' + i as u8) as char);
         let guest = disk.guest.display();
-        s.push_str(&format!("mkdir -p {guest}; mount {dev} {guest}; "));
+        s.push_str(&format!(
+            "mkdir -p {guest}; {}; ",
+            mount(&dev, &guest.to_string(), "ext4", 0)
+        ));
     }
     if !mounts.is_empty() {
         // util-linux applies the idmap through a userns it opens via /proc.
@@ -283,7 +375,7 @@ fn guest_init_script(disks: &[Disk], mounts: &[Mount], backend: &crate::netcfg::
             }
         }
     }
-    s.push_str("mount -t tmpfs tmpfs /tmp; ");
+    s.push_str(&format!("{}; ", mount("tmpfs", "/tmp", "tmpfs", 0)));
     s.push_str("echo 127.0.0.1 localhost >> /etc/hosts; ");
     s.push_str("echo ::1 localhost >> /etc/hosts; ");
     // The image ships no resolver; seed the backend's nameservers so the guest
@@ -397,6 +489,9 @@ pub fn up(cfg: &Config) -> Result<()> {
     if let Precheck::AlreadyRunning = precheck_up(cfg)? {
         return Ok(());
     }
+    // Fail before any work when the config asks for something this platform can't
+    // do (macOS + `--mount`), so the user gets a clear message, not a boot hang.
+    reject_unsupported_mounts(std::env::consts::OS, &cfg.mounts)?;
     let rt = host_runtime(cfg);
 
     // First run generates + persists the secret pair; later runs reuse it.
@@ -414,31 +509,21 @@ pub fn up(cfg: &Config) -> Result<()> {
 
     let spec = build_vm_spec(cfg, &secrets, &cfg.image_dir);
     check_cmdline_budget(&spec)?;
-    // Stage the guest env (secrets included) into a 0600 file on the boot share
-    // BEFORE boot — the guest sources it over virtio-fs, never off the cmdline.
-    crate::bootenv::stage(&cfg.boot_dir(), &spec.env)?;
-    // Stage the guest netcfg script on the same share; the init preamble runs it
-    // to bring the backend-served netns up before exec-ing the entrypoint.
-    crate::bootenv::stage_netcfg(
-        &cfg.boot_dir(),
-        &crate::netcfg::guest_script(spec.net.backend()),
-    )?;
-    for m in &spec.mounts {
-        eprintln!("{}", mount_warning(m));
+    // Stage the plaintext boot env, then boot. Any failure between staging and
+    // health leaves secrets on disk, so scrub on every error exit from here on.
+    let boot_env_image = cfg.boot_env_image();
+    if let Err(e) = stage_and_boot(cfg, &spec, &rt) {
+        scrub_boot_secrets(&cfg.boot_dir(), &boot_env_image);
+        return Err(e);
     }
-    if !spec.mounts.is_empty() {
-        eprintln!(
-            "  note: agents can always read a share; writing it back to the host needs \
-             guest-kernel idmapped-mount support, else the share mounts read-only."
-        );
-    }
-    rt.boot(&spec)?;
 
     println!("booting — waiting for http://localhost:{}…", cfg.port);
+    // Remove the staged env AND (macOS) the block image once the guest has read
+    // them, on the healthy and the timed-out path alike.
     let healthy = await_health_then_cleanup(
         &cfg.boot_dir(),
         || health::wait_healthy(cfg.port, "/health", HEALTH_TIMEOUT, HEALTH_INTERVAL),
-        crate::bootenv::cleanup,
+        |dir| scrub_boot_secrets(dir, &boot_env_image),
     );
     if healthy {
         // The browser opener was already forked (before the user-namespace switch)
@@ -451,6 +536,34 @@ pub fn up(cfg: &Config) -> Result<()> {
             cfg.log_file().display()
         );
     }
+}
+
+/// Stage the plaintext boot env (secrets file, netcfg, macOS block image) and
+/// boot the VM. Split out of `up` so its caller can scrub the staged secrets on
+/// ANY error here — every step from the first `stage` onward has written or is
+/// about to write plaintext to the run dir.
+fn stage_and_boot(cfg: &Config, spec: &VmSpec, rt: &impl Runtime) -> Result<()> {
+    // The guest sources this over its boot-env carrier, never off the cmdline.
+    crate::bootenv::stage(&cfg.boot_dir(), &spec.env)?;
+    crate::bootenv::stage_netcfg(
+        &cfg.boot_dir(),
+        &crate::netcfg::guest_script(spec.net.backend()),
+    )?;
+    // macOS carries the staged env over a virtio-block image (HVF attaches only
+    // the root virtio-fs tag), built fresh from the staging dir each boot.
+    if let BootEnv::Block(disk) = &spec.boot_env {
+        crate::disk::build_bootenv_image(&cfg.boot_dir(), &disk.image)?;
+    }
+    for m in &spec.mounts {
+        eprintln!("{}", mount_warning(m));
+    }
+    if !spec.mounts.is_empty() {
+        eprintln!(
+            "  note: agents can always read a share; writing it back to the host needs \
+             guest-kernel idmapped-mount support, else the share mounts read-only."
+        );
+    }
+    rt.boot(spec)
 }
 
 /// Wait for the guest to source its boot-env share, then delete the host stage.
@@ -468,6 +581,19 @@ fn await_health_then_cleanup(
     let healthy = wait_healthy();
     cleanup(boot_dir);
     healthy
+}
+
+/// Delete every host-side carrier of the plaintext boot env: the staged env
+/// files (`env.sh`, netcfg) and, on macOS, the block image. `image` is absent on
+/// Linux, so its removal is a harmless no-op there.
+///
+/// Note the macOS block *device* stays attached and remountable by guest-root for
+/// the VM's life — that copy is guarded by its root-only device node, the same
+/// boundary as the `/data/state` DB, not by this removal. This only clears the
+/// host-side image file so no plaintext secret persists on host disk past `up`.
+fn scrub_boot_secrets(boot_dir: &Path, image: &Path) {
+    crate::bootenv::cleanup(boot_dir);
+    let _ = fs::remove_file(image);
 }
 
 /// A rootfs we can boot: the dir exists and isn't empty. A partial/interrupted
@@ -610,6 +736,9 @@ pub fn nuke(cfg: &Config) -> Result<()> {
         fs::remove_file(&cfg.secrets_file)?;
         println!("removed {}", cfg.secrets_file.display());
     }
+    // A crashed `up` (pre-health) can strand the plaintext boot-env carriers in
+    // the run dir; nuke targets a different dir, so purge them explicitly.
+    scrub_boot_secrets(&cfg.boot_dir(), &cfg.boot_env_image());
     let home = directories::BaseDirs::new();
     if is_dangerous_data_dir(&cfg.data_dir, home.as_ref().map(|b| b.home_dir())) {
         anyhow::bail!(
@@ -633,6 +762,16 @@ pub fn nuke(cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unique scratch dir under the system temp dir for filesystem-touching tests.
+    fn tmp_scratch() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("saturn-cmd-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
     use std::path::{Path, PathBuf};
 
     fn test_cfg() -> Config {
@@ -822,13 +961,17 @@ mod tests {
         );
         assert_eq!(p, PathBuf::from("/opt/gvproxy"));
 
-        // Bundled copy next to the running binary preferred when present.
+        // Bundled copy at ../libexec (the real tarball / brew keg layout) —
+        // preferred even when a sibling gvproxy also exists.
         let p = resolve_gvproxy(
             |_| None,
             Some(Path::new("/opt/saturn/bin")),
-            |p| p == Path::new("/opt/saturn/bin/gvproxy"),
+            |p| {
+                p == Path::new("/opt/saturn/bin/../libexec/gvproxy")
+                    || p == Path::new("/opt/saturn/bin/gvproxy")
+            },
         );
-        assert_eq!(p, PathBuf::from("/opt/saturn/bin/gvproxy"));
+        assert_eq!(p, PathBuf::from("/opt/saturn/bin/../libexec/gvproxy"));
 
         // Falls through to PATH.
         let p = resolve_gvproxy(
@@ -871,7 +1014,7 @@ mod tests {
         let script = spec.entrypoint.last().unwrap();
         // First disk is /dev/vda mounted at /data; /tmp is a tmpfs; both before
         // the hosts seed and the final exec, in that order.
-        let mount_data = script.find("mount /dev/vda /data").unwrap();
+        let mount_data = script.find("mount -t ext4 /dev/vda /data").unwrap();
         let tmpfs = script.find("mount -t tmpfs tmpfs /tmp").unwrap();
         let v4 = script.find("127.0.0.1 localhost").unwrap();
         let v6 = script.find("::1 localhost").unwrap();
@@ -948,7 +1091,7 @@ mod tests {
             "linux",
         );
         let script = spec.entrypoint.last().unwrap();
-        let data = script.find("mount /dev/vda /data").unwrap();
+        let data = script.find("mount -t ext4 /dev/vda /data").unwrap();
         let proc = script.find("mount -t proc proc /proc").unwrap();
         let share = script
             .find("mount -t virtiofs mnt0 '/data/workspace/project' 2>/dev/null")
@@ -1053,14 +1196,83 @@ mod tests {
     }
 
     #[test]
-    fn spec_carries_a_readonly_boot_share_at_the_boot_dir() {
+    fn linux_carries_a_readonly_boot_share_at_the_boot_dir() {
         let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let BootEnv::Share(share) = &spec.boot_env else {
+            panic!("linux must deliver the boot env over a virtio-fs share");
+        };
         assert_eq!(
-            spec.boot_share.host,
+            share.host,
             PathBuf::from("/run/user/1000/saturn-selfhost/boot")
         );
-        assert_eq!(spec.boot_share.guest, PathBuf::from("/run/saturn-boot"));
-        assert!(!spec.boot_share.writable, "boot share must be read-only");
+        assert_eq!(share.guest, PathBuf::from("/run/saturn-boot"));
+        assert!(!share.writable, "boot share must be read-only");
+        // Linux must NOT emit the macOS syscall-mount helpers or drive mounts
+        // through them — it uses the util-linux `mount` command.
+        let script = spec.entrypoint.last().unwrap();
+        assert!(!script.contains("m(){"), "no syscall mounter on linux");
+        assert!(!script.contains("um "), "no syscall umount on linux");
+    }
+
+    #[test]
+    fn scrub_boot_secrets_removes_env_and_block_image() {
+        // Both plaintext carriers must be gone after scrub, on every up() exit.
+        let dir = tmp_scratch();
+        let boot = dir.join("boot");
+        crate::bootenv::stage(&boot, &[("SATURN_SESSION__SECRET".into(), "a".repeat(64))]).unwrap();
+        let image = dir.join("bootenv.img");
+        fs::write(&image, b"secret ext4 bytes").unwrap();
+        assert!(boot.join("env.sh").exists() && image.exists());
+        scrub_boot_secrets(&boot, &image);
+        assert!(!boot.join("env.sh").exists(), "staged env must be removed");
+        assert!(!image.exists(), "block image must be removed");
+        // Idempotent: a Linux run has no image, so a second call must not error.
+        scrub_boot_secrets(&boot, &image);
+    }
+
+    #[test]
+    fn macos_carries_the_boot_env_as_a_readonly_block_image() {
+        // HVF attaches only the root virtio-fs tag, so macOS delivers the env over
+        // a virtio-block image the guest mounts by device node.
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "macos");
+        let BootEnv::Block(disk) = &spec.boot_env else {
+            panic!("macos must deliver the boot env over a block image");
+        };
+        assert_eq!(disk.guest, PathBuf::from("/run/saturn-boot"));
+        assert!(disk.read_only, "boot-env image must be read-only");
+        assert_eq!(
+            disk.image,
+            PathBuf::from("/run/user/1000/saturn-selfhost/bootenv.img")
+        );
+        // The block boot-env is added after the data disks, so its guest node is
+        // the next letter; macOS mounts it through the syscall helper (util-linux
+        // `mount` is rejected there), read-only (MS_RDONLY flag 1).
+        let script = spec.entrypoint.last().unwrap();
+        assert!(
+            script.contains("m(){"),
+            "macos must define the syscall mounter"
+        );
+        assert!(script.contains("m /dev/vdb /run/saturn-boot ext4 1 || exit 1"));
+        assert!(
+            script.contains("m /dev/vda /data ext4 0"),
+            "data via the helper"
+        );
+        assert!(
+            !script.contains("mount -t virtiofs bootenv"),
+            "macos must not use a virtio-fs boot share"
+        );
+        assert!(
+            !script.contains('"'),
+            "no double-quote may reach the guest kernel cmdline"
+        );
+    }
+
+    #[test]
+    fn macos_rejects_mounts_but_linux_and_empty_are_allowed() {
+        let mounts = vec![workspace_mount("/data/workspace/p", true)];
+        assert!(reject_unsupported_mounts("macos", &mounts).is_err());
+        assert!(reject_unsupported_mounts("macos", &[]).is_ok());
+        assert!(reject_unsupported_mounts("linux", &mounts).is_ok());
     }
 
     #[test]
@@ -1077,7 +1289,7 @@ mod tests {
             .unwrap();
         let source = script.find(". /run/saturn-boot/env.sh || exit 1").unwrap();
         let umount = script.find("umount /run/saturn-boot").unwrap();
-        let mount_data = script.find("mount /dev/vda /data").unwrap();
+        let mount_data = script.find("mount -t ext4 /dev/vda /data").unwrap();
         let share = script.find("mount -t virtiofs mnt0").unwrap();
         let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
         // mount → source → umount, and all of it before /data, the user share,

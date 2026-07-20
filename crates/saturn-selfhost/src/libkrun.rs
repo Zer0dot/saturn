@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::runtime::{GvproxySpec, NetSpec, PasstSpec, VmSpec};
+use crate::runtime::{BootEnv, Disk, GvproxySpec, NetSpec, PasstSpec, VmSpec};
 
 /// libkrun's reserved virtiofs tag for the guest root filesystem.
 const ROOT_TAG: &str = "/dev/root";
@@ -63,9 +63,33 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         krun_sys::krun_set_console_output(ctx, console_path.as_ptr())
     })?;
 
-    // Root filesystem.
+    // Root filesystem. Linux uses the default (LinuxComplete) semantics: its
+    // single-uid userns remaps the host-owned rootfs to guest-root, so system
+    // files (sudo, …) appear owned by uid 0. macOS has no userns, so the host
+    // files would show up owned by the invoking host uid and break every root
+    // operation — LINUX_SIMPLIFIED ignores stored ownership and reports files as
+    // owned by the requesting guest process, which is uid 0 for the entrypoint.
+    // Tradeoff: with SIMPLIFIED the rootfs enforces no owner separation, so the
+    // guest agent uid can write root-owned rootfs files — an in-guest weakening
+    // that the microVM boundary contains. /data (a block device) keeps real ext4
+    // ownership, so the secret DB stays agent-unreadable.
     let root_tag = CString::new(ROOT_TAG)?;
     let root_path = cpath(&spec.rootfs)?;
+    #[cfg(target_os = "macos")]
+    {
+        const KRUN_SEMANTICS_LINUX_SIMPLIFIED: u32 = 1;
+        checked("krun_add_virtiofs4(root)", unsafe {
+            krun_sys::krun_add_virtiofs4(
+                ctx,
+                root_tag.as_ptr(),
+                root_path.as_ptr(),
+                0,     // shm_size (DAX window); 0 = none, as the basic add uses
+                false, // read_only
+                KRUN_SEMANTICS_LINUX_SIMPLIFIED,
+            )
+        })?;
+    }
+    #[cfg(not(target_os = "macos"))]
     checked("krun_add_virtiofs(root)", unsafe {
         krun_sys::krun_add_virtiofs(ctx, root_tag.as_ptr(), root_path.as_ptr())
     })?;
@@ -74,7 +98,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
     // guest's first virtio-blk device (`/dev/vda`) — which is what the entrypoint
     // script mounts. Keep CStrings alive across the call.
     let mut keepalive: Vec<CString> = Vec::new();
-    for disk in &spec.disks {
+    let add_disk = |ctx, disk: &Disk, keepalive: &mut Vec<CString>| -> Result<()> {
         let id = CString::new(disk.id.as_str())?;
         let path = cpath(&disk.image)?;
         // disk3 (not the basic krun_add_disk, which defaults to KRUN_SYNC_NONE and
@@ -96,19 +120,27 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
         })?;
         keepalive.push(id);
         keepalive.push(path);
+        Ok(())
+    };
+    for disk in &spec.disks {
+        add_disk(ctx, disk, &mut keepalive)?;
     }
 
-    // Boot env share (tag `bootenv`): the init preamble mounts it first, sources
-    // env.sh, then unmounts. Registered before the user mounts so their `mnt{i}`
-    // indices stay stable and the add order matches the init-script mount order.
-    {
-        let tag = CString::new("bootenv")?;
-        let host = cpath(&spec.boot_share.host)?;
-        checked("krun_add_virtiofs(bootenv)", unsafe {
-            krun_sys::krun_add_virtiofs(ctx, tag.as_ptr(), host.as_ptr())
-        })?;
-        keepalive.push(tag);
-        keepalive.push(host);
+    // Boot env: the init preamble mounts it first, sources env.sh, then unmounts.
+    // A Block disk must be added AFTER the data disks so its guest node is
+    // `/dev/vd` + disks.len() (what the init script mounts); a Share is registered
+    // before the user mounts so their `mnt{i}` indices stay stable.
+    match &spec.boot_env {
+        BootEnv::Block(disk) => add_disk(ctx, disk, &mut keepalive)?,
+        BootEnv::Share(share) => {
+            let tag = CString::new("bootenv")?;
+            let host = cpath(&share.host)?;
+            checked("krun_add_virtiofs(bootenv)", unsafe {
+                krun_sys::krun_add_virtiofs(ctx, tag.as_ptr(), host.as_ptr())
+            })?;
+            keepalive.push(tag);
+            keepalive.push(host);
+        }
     }
 
     // Extra virtiofs shares (local-workspace mounts), tagged mnt0, mnt1, … The

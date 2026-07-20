@@ -93,6 +93,20 @@ pub enum NetSpec {
     Gvproxy(GvproxySpec),
 }
 
+/// How the `0600` boot env file reaches the guest — sourced then discarded by the
+/// init preamble before any Saturn process starts, so the secrets never touch the
+/// world-readable guest kernel cmdline.
+///
+/// Linux uses a dedicated virtio-fs [`Share`](BootEnv::Share). Hypervisor.framework
+/// only attaches the *root* virtio-fs tag — secondary shares come up tagless and
+/// won't mount — so macOS delivers the env as a tiny virtio-[`Block`](BootEnv::Block)
+/// image the guest mounts by device node instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootEnv {
+    Share(Mount),
+    Block(Disk),
+}
+
 impl NetSpec {
     /// The guest-link constants this backend pins.
     pub fn backend(&self) -> &'static crate::netcfg::Backend {
@@ -130,12 +144,14 @@ pub struct VmSpec {
     pub mounts: Vec<Mount>,
     /// Guest-owned block devices (the `/data` ext4 image).
     pub disks: Vec<Disk>,
-    /// Dedicated virtio-fs share carrying the `0600` boot env file. Its guest dir
-    /// is sourced then unmounted by the init preamble before any Saturn process
-    /// starts, so the secrets never reach the world-readable guest cmdline.
-    pub boot_share: Mount,
+    /// How the `0600` boot env file is carried into the guest — a virtio-fs share
+    /// (Linux) or a virtio-block image (macOS). Sourced then discarded by the init
+    /// preamble before any Saturn process starts, so the secrets never reach the
+    /// world-readable guest cmdline. A [`BootEnv::Block`] is added to libkrun after
+    /// [`Self::disks`], so its guest device node is `/dev/vd` + `disks.len()`.
+    pub boot_env: BootEnv,
     /// Guest environment (`ROLE`, the two secrets, the `/data/state` DB paths …),
-    /// staged into an `export KEY=value` file on [`Self::boot_share`] and sourced
+    /// staged into an `export KEY=value` file on [`Self::boot_env`] and sourced
     /// by the guest — never handed to `krun_set_exec`, whose envp libkrun leaks
     /// onto the world-readable guest kernel cmdline.
     pub env: Vec<(String, String)>,
@@ -324,11 +340,11 @@ mod tests {
                 }),
                 mounts: vec![],
                 disks: vec![],
-                boot_share: Mount {
+                boot_env: BootEnv::Share(Mount {
                     host: PathBuf::from("/run/boot"),
                     guest: PathBuf::from("/run/saturn-boot"),
                     writable: false,
-                },
+                }),
                 env: vec![],
                 entrypoint: vec![],
             })
