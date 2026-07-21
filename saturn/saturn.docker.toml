@@ -109,8 +109,10 @@ command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 
 [github]
 # GitHub App. app_id + app_slug are public identifiers; the private key (PEM)
-# comes from SATURN_GITHUB__PRIVATE_KEY. callback_url is the App's Setup URL.
+# comes from SATURN_GITHUB__PRIVATE_KEY. callback_url is the App's Setup URL —
+# it must match the callback registered on the GitHub App itself.
+# post_auth_redirect is left unset: it's derived from the request origin, so the
+# browser lands back on whatever host:port you access Saturn on (any --port).
 app_id = "REPLACE_WITH_APP_ID"
 app_slug = "REPLACE_WITH_APP_SLUG"
 callback_url = "http://localhost:9000/api/v1/auth/github/callback"
-post_auth_redirect = "http://localhost:9000/"

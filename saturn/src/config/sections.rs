@@ -439,7 +439,9 @@ impl GithubConfig {
     /// separately via `github_app::resolve_app_credentials` (may live in
     /// the encrypted DB registration).
     pub fn url_configured(&self) -> bool {
-        self.callback_url.is_some() && self.post_auth_redirect.is_some()
+        // post_auth_redirect is derived from the request origin when unset, so
+        // only the GitHub-registered callback_url must be configured up front.
+        self.callback_url.is_some()
     }
 }
 
@@ -1104,6 +1106,19 @@ mod tests {
     use super::*;
 
     const HEX32: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn url_configured_needs_callback_url_only() {
+        // post_auth_redirect is derived from the request when unset, so a set
+        // callback_url alone is "URL-configured"; no callback_url is not.
+        let with_cb = GithubConfig {
+            callback_url: Some("http://localhost:9000/api/v1/auth/github/callback".into()),
+            post_auth_redirect: None,
+            ..Default::default()
+        };
+        assert!(with_cb.url_configured());
+        assert!(!GithubConfig::default().url_configured());
+    }
 
     #[test]
     fn edge_proof_none_is_ok() {

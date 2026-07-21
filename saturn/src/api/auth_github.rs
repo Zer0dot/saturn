@@ -12,7 +12,7 @@ use crate::db;
 use crate::events::{self, SystemEvent};
 use crate::github_app;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -35,6 +35,47 @@ const STATE_COOKIE_NAME: &str = "saturn_github_oauth_state";
 /// Session cookie name (sync with `api::auth::COOKIE_NAME`); read directly
 /// so callback failures redirect with an error code, not the auth middleware's raw JSON.
 const SESSION_COOKIE_NAME: &str = "__Host-saturn_session";
+
+/// Resolve the post-auth redirect base. A configured value wins (prod/Fly pins a
+/// fixed domain via `SATURN_GITHUB__POST_AUTH_REDIRECT`); when unset (self-host
+/// default) derive it from the request origin so the browser lands back on
+/// whatever host:port it came in on. `None` only when neither is available — the
+/// redirect helpers then fall back to a relative `/`, which the browser resolves
+/// against the current origin anyway.
+fn resolve_post_auth_redirect(configured: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    if let Some(c) = configured {
+        return Some(c.to_string());
+    }
+    derive_origin(headers).map(|o| format!("{}/", o.trim_end_matches('/')))
+}
+
+/// Scheme+host of the incoming request. Authority comes from the `Host` header
+/// ONLY — a client cannot make a browser send a `Host` for an origin it isn't
+/// on, so this can't be spoofed cross-origin into an open redirect. `Origin` and
+/// `X-Forwarded-Host` are deliberately ignored (attacker-settable). Scheme comes
+/// from `X-Forwarded-Proto` (TLS-terminating proxy); spoofing it only toggles
+/// http/https on the SAME host — no hijack. Host-rewriting proxies pin the
+/// config value instead. Fly-replay preserves the public Host, so prod is fine.
+fn derive_origin(headers: &HeaderMap) -> Option<String> {
+    let hv = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+    let host = hv("host")?;
+    // Bare host[:port] only (allow IPv6 brackets); rejects userinfo `@`, path,
+    // whitespace, and any smuggled scheme.
+    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']');
+    if host.is_empty() || !host.bytes().all(ok) {
+        return None;
+    }
+    let scheme = if hv("x-forwarded-proto")
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        == Some("https")
+    {
+        "https"
+    } else {
+        "http"
+    };
+    Some(format!("{scheme}://{host}"))
+}
 
 /// Routes that require a logged-in user. Gated by `require_auth` in `api::mod`.
 pub fn authed_routes() -> Router<AppState> {
@@ -67,10 +108,16 @@ struct AppNewQuery {
 async fn app_new(
     State(state): State<AppState>,
     CurrentUser(acting_user): CurrentUser,
+    headers: HeaderMap,
     Query(q): Query<AppNewQuery>,
     jar: SignedCookieJar,
 ) -> Response {
-    let cfg = &state.config.github;
+    // The manifest's app_url comes from post_auth_redirect; derive it from the
+    // request origin when unset so provisioning works without a pinned dev port.
+    let mut cfg = state.config.github.clone();
+    cfg.post_auth_redirect =
+        resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
+    let cfg = &cfg;
     match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
         github_app::Resolve::NotProvisioned => {}
         github_app::Resolve::Resolved(_) => {
@@ -164,16 +211,15 @@ struct AppCallbackQuery {
 async fn app_callback(
     State(state): State<AppState>,
     jar: SignedCookieJar,
+    headers: HeaderMap,
     Query(q): Query<AppCallbackQuery>,
 ) -> Response {
-    let cfg = &state.config.github;
-    if cfg.post_auth_redirect.is_none() {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "github_not_configured",
-            "GitHub App is not configured",
-        );
-    }
+    // Config wins; else derive the redirect origin from the request so self-host
+    // lands back on the same host:port instead of a hardcoded dev port.
+    let mut cfg = state.config.github.clone();
+    cfg.post_auth_redirect =
+        resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
+    let cfg = &cfg;
     let removal = Cookie::build((STATE_COOKIE_NAME, "")).path("/").build();
 
     // User declined; don't reflect attacker-controlled error_description in response.
@@ -419,12 +465,17 @@ struct CallbackQuery {
 async fn callback(
     State(state): State<AppState>,
     jar: SignedCookieJar,
+    headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    let cfg = &state.config.github;
+    // Config wins; else derive the redirect origin from the request (self-host).
+    let mut cfg = state.config.github.clone();
+    cfg.post_auth_redirect =
+        resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
+    let cfg = &cfg;
 
-    // Missing post_auth_redirect/creds → plain JSON error; every other path
-    // below redirects to the visualizer with a toast instead.
+    // Missing creds/callback_url → plain JSON error; every other path below
+    // redirects to the visualizer with a toast instead.
     let creds =
         match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
             github_app::Resolve::Resolved(c) if cfg.url_configured() => c,
@@ -956,7 +1007,8 @@ fn random_nonce() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::html_escape;
+    use super::{derive_origin, html_escape, resolve_post_auth_redirect};
+    use axum::http::{HeaderMap, HeaderName};
 
     #[test]
     fn html_escape_covers_all_entities() {
@@ -964,6 +1016,76 @@ mod tests {
         assert_eq!(
             html_escape("a&b<c>d\"e'f"),
             "a&amp;b&lt;c&gt;d&quot;e&#39;f"
+        );
+    }
+
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn authority_from_host_default_http() {
+        // bare Host, default http (self-host loopback with any --port).
+        assert_eq!(
+            derive_origin(&hm(&[("host", "localhost:9000")])).as_deref(),
+            Some("http://localhost:9000")
+        );
+    }
+
+    #[test]
+    fn xforwarded_proto_sets_scheme_but_host_ignored() {
+        // Scheme honors X-Forwarded-Proto (TLS proxy); authority stays the real
+        // Host, never X-Forwarded-Host — spoofing scheme can't change the host.
+        assert_eq!(
+            derive_origin(&hm(&[
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-host", "evil.example.com"),
+                ("host", "saturn.example.com:8080"),
+            ]))
+            .as_deref(),
+            Some("https://saturn.example.com:8080")
+        );
+    }
+
+    #[test]
+    fn origin_and_forwarded_host_cannot_hijack() {
+        // Regression: attacker-settable Origin / X-Forwarded-Host must NOT become
+        // the redirect authority — only the unspoofable Host does.
+        let h = hm(&[
+            ("origin", "http://evil.example.com"),
+            ("x-forwarded-host", "evil.example.com"),
+            ("host", "localhost:8080"),
+        ]);
+        assert_eq!(derive_origin(&h).as_deref(), Some("http://localhost:8080"));
+    }
+
+    #[test]
+    fn rejects_garbage_host_and_missing_headers() {
+        assert_eq!(derive_origin(&hm(&[])), None);
+        assert_eq!(derive_origin(&hm(&[("host", "a/b")])), None);
+        assert_eq!(derive_origin(&hm(&[("host", "a b")])), None);
+        assert_eq!(derive_origin(&hm(&[("host", "user@evil.com")])), None);
+    }
+
+    #[test]
+    fn configured_value_wins_over_request_origin() {
+        // prod: the pinned domain is used verbatim even when a Host header exists.
+        let h = hm(&[("host", "localhost:8080")]);
+        assert_eq!(
+            resolve_post_auth_redirect(Some("https://saturn.example.com/"), &h).as_deref(),
+            Some("https://saturn.example.com/")
+        );
+        // self-host: unset config derives origin + a trailing slash root.
+        assert_eq!(
+            resolve_post_auth_redirect(None, &h).as_deref(),
+            Some("http://localhost:8080/")
         );
     }
 }
