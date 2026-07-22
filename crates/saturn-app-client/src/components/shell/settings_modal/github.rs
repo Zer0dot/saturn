@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::models::{CurrentUserState, GithubAuthState, GithubCandidate, ToastKind, ToastState};
+use crate::models::{GithubAuthState, GithubCandidate, ToastKind, ToastState};
 use crate::net::api;
 
 #[component]
@@ -403,30 +403,15 @@ fn GithubConnectedView(
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut github_auth = use_context::<Signal<GithubAuthState>>();
-    let current_user = use_context::<Signal<CurrentUserState>>();
     let mut disconnecting = use_signal(|| false);
     let mut show_help = use_signal(|| false);
     // Only a self-provisioned (manifest) App can be forgotten from the UI.
     let is_manifest = source.as_deref() == Some("manifest");
 
-    // Only the connecting user can uninstall; if connected_by is absent
-    // (that user was deleted) the connection is orphaned — anyone can clean it up.
-    let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
-    let can_disconnect = match &connected_by {
-        Some(cb) => current_user_id.as_ref() == Some(&cb.id),
-        None => true,
-    };
-
-    let disconnect_tooltip = if can_disconnect {
-        "Uninstall the App from this account on GitHub (keeps the App — reinstall any time)"
-    } else {
-        "Only the user who connected can uninstall"
-    };
-
     let connected_account = account.clone();
     let connected_by_name = connected_by.as_ref().map(|cb| cb.display_name.clone());
     let disconnect = move |_| {
-        if !can_disconnect || disconnecting() {
+        if disconnecting() {
             return;
         }
         let confirm_msg = match &connected_by_name {
@@ -519,11 +504,6 @@ fn GithubConnectedView(
                         class: "text-[11px] text-gray-500",
                         "Connected by @{cb.display_name}"
                     }
-                } else {
-                    p {
-                        class: "text-[11px] text-amber-400/80",
-                        "Connected by a deleted user — anyone can disconnect."
-                    }
                 }
                 if show_help() {
                     div {
@@ -547,8 +527,8 @@ fn GithubConnectedView(
             }
             button {
                 class: "flex-1 text-xs px-3 py-1.5 bg-rose-900/60 hover:bg-rose-900 text-rose-200 rounded border border-rose-800/60 disabled:opacity-40 disabled:cursor-not-allowed",
-                disabled: !can_disconnect || disconnecting(),
-                title: "{disconnect_tooltip}",
+                disabled: disconnecting(),
+                title: "Uninstall the App from this account on GitHub (keeps the App — reinstall any time)",
                 onclick: disconnect,
                 if disconnecting() { "Uninstalling…" } else { "Uninstall from GitHub" }
             }
