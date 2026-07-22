@@ -83,6 +83,9 @@ pub struct AppState {
     /// Anthropic Models API discovery results; refreshed on startup and on
     /// anthropic key set, read by `GET /models` + context-config resolution.
     pub discovered_models: Arc<RwLock<crate::model_discovery::DiscoveredModels>>,
+    /// 60s-cached GitHub reconcile snapshot; status reads through it,
+    /// GitHub-mutating routes invalidate it.
+    pub github_reconcile: crate::github_reconcile::ReconcileCache,
 }
 
 impl AppState {

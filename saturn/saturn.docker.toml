@@ -107,12 +107,10 @@ command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 # endpoint = "https://api.moonshot.ai/v1/"
 # byok_provider = "moonshot"
 
-[github]
-# GitHub App. app_id + app_slug are public identifiers; the private key (PEM)
-# comes from SATURN_GITHUB__PRIVATE_KEY. callback_url is the App's Setup URL —
-# it must match the callback registered on the GitHub App itself.
-# post_auth_redirect is left unset: it's derived from the request origin, so the
-# browser lands back on whatever host:port you access Saturn on (any --port).
-app_id = "REPLACE_WITH_APP_ID"
-app_slug = "REPLACE_WITH_APP_SLUG"
-callback_url = "http://localhost:9000/api/v1/auth/github/callback"
+# GitHub App: self-provisions from Settings ("Set up GitHub" builds an App
+# manifest); nothing to configure here. All URLs derive from the request
+# origin — the browser lands back on whatever host:port serves Saturn.
+# Optional overrides, only for host-rewriting proxies or an operator-managed
+# App (GHES: also github_base / api_base):
+#   SATURN_GITHUB__CALLBACK_URL / SATURN_GITHUB__POST_AUTH_REDIRECT
+#   SATURN_GITHUB__APP_ID / SATURN_GITHUB__APP_SLUG / SATURN_GITHUB__PRIVATE_KEY

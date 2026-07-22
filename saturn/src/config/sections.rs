@@ -403,9 +403,9 @@ impl std::fmt::Debug for CredentialsConfig {
 
 /// GitHub App configuration. Agents get installation tokens scoped to
 /// exactly the App's installed repos (not an OAuth App's all-or-nothing
-/// `repo` scope). Enabled iff `app_id`/`app_slug`/`private_key`/
-/// `callback_url`/`post_auth_redirect` are all set. `private_key` is
-/// redacted in `Debug` — never log this struct directly.
+/// `repo` scope). App identity usually comes from the self-provisioned DB
+/// registration; `app_id`/`app_slug`/`private_key` are the operator-managed
+/// alternative. `private_key` is redacted in `Debug` — never log this struct.
 #[derive(Clone, Deserialize)]
 pub struct GithubConfig {
     /// Numeric App id, used as the `iss` of the App JWT. Public; safe to ship.
@@ -418,11 +418,11 @@ pub struct GithubConfig {
     /// App private key (PEM). Set via `SATURN_GITHUB__PRIVATE_KEY` env var.
     #[serde(default)]
     pub private_key: Option<String>,
-    /// Fully-qualified setup (callback) URL registered on the App.
-    /// e.g. "https://saturn.example.com/api/v1/auth/github/callback"
+    /// Optional pin for the App's setup/callback URL; the request origin is
+    /// used when derivable, this only covers host-rewriting proxies.
     #[serde(default)]
     pub callback_url: Option<String>,
-    /// Where to redirect the user after install. Usually the visualizer root.
+    /// Optional pin for the post-install redirect; request origin wins.
     #[serde(default)]
     pub post_auth_redirect: Option<String>,
     /// Base URL for github.com (the install-URL host). Overridable for tests.
@@ -431,18 +431,6 @@ pub struct GithubConfig {
     /// Base URL for REST API endpoints. Defaults to GitHub; overridable for tests.
     #[serde(default = "default_github_api_base")]
     pub api_base: String,
-}
-
-impl GithubConfig {
-    /// True iff the redirect URLs for the browser install flow are present —
-    /// the *URL* half of "configured"; App identity/key is resolved
-    /// separately via `github_app::resolve_app_credentials` (may live in
-    /// the encrypted DB registration).
-    pub fn url_configured(&self) -> bool {
-        // post_auth_redirect is derived from the request origin when unset, so
-        // only the GitHub-registered callback_url must be configured up front.
-        self.callback_url.is_some()
-    }
 }
 
 impl std::fmt::Debug for GithubConfig {
@@ -1106,19 +1094,6 @@ mod tests {
     use super::*;
 
     const HEX32: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn url_configured_needs_callback_url_only() {
-        // post_auth_redirect is derived from the request when unset, so a set
-        // callback_url alone is "URL-configured"; no callback_url is not.
-        let with_cb = GithubConfig {
-            callback_url: Some("http://localhost:9000/api/v1/auth/github/callback".into()),
-            post_auth_redirect: None,
-            ..Default::default()
-        };
-        assert!(with_cb.url_configured());
-        assert!(!GithubConfig::default().url_configured());
-    }
 
     #[test]
     fn edge_proof_none_is_ok() {

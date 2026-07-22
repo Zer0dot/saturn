@@ -36,17 +36,25 @@ const STATE_COOKIE_NAME: &str = "saturn_github_oauth_state";
 /// so callback failures redirect with an error code, not the auth middleware's raw JSON.
 const SESSION_COOKIE_NAME: &str = "__Host-saturn_session";
 
-/// Resolve the post-auth redirect base. A configured value wins (prod/Fly pins a
-/// fixed domain via `SATURN_GITHUB__POST_AUTH_REDIRECT`); when unset (self-host
-/// default) derive it from the request origin so the browser lands back on
-/// whatever host:port it came in on. `None` only when neither is available — the
-/// redirect helpers then fall back to a relative `/`, which the browser resolves
-/// against the current origin anyway.
+/// Resolve the post-auth redirect base. The request origin WINS when
+/// derivable — a stale config pin must never re-break an install whose real
+/// origin is right there in the request. Config (`SATURN_GITHUB__POST_AUTH_
+/// REDIRECT`) is the fallback for host-rewriting proxies / no-Host edges.
+/// `None` only when neither is available — redirect helpers then use a
+/// relative `/`, which the browser resolves against the current origin anyway.
 fn resolve_post_auth_redirect(configured: Option<&str>, headers: &HeaderMap) -> Option<String> {
-    if let Some(c) = configured {
-        return Some(c.to_string());
-    }
-    derive_origin(headers).map(|o| format!("{}/", o.trim_end_matches('/')))
+    derive_origin(headers)
+        .map(|o| format!("{}/", o.trim_end_matches('/')))
+        .or_else(|| configured.map(str::to_string))
+}
+
+/// Setup/install-callback URL for the App manifest: request origin wins,
+/// config (`SATURN_GITHUB__CALLBACK_URL`) is the fallback. Pinned into the
+/// GitHub App at provision time only — origin moves need a re-provision.
+fn resolve_callback_url(configured: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    derive_origin(headers)
+        .map(|o| format!("{}/api/v1/auth/github/callback", o.trim_end_matches('/')))
+        .or_else(|| configured.map(str::to_string))
 }
 
 /// Scheme+host of the incoming request. Authority comes from the `Host` header
@@ -83,6 +91,7 @@ pub fn authed_routes() -> Router<AppState> {
         .route("/auth/github/start", get(start))
         .route("/auth/github/status", get(status))
         .route("/auth/github/disconnect", post(disconnect))
+        .route("/auth/github/installation", post(select_installation))
         .route("/auth/github/repositories", get(repositories))
         .route("/auth/github/pool", put(set_pool))
         .route("/auth/github/app/new", get(app_new))
@@ -112,11 +121,12 @@ async fn app_new(
     Query(q): Query<AppNewQuery>,
     jar: SignedCookieJar,
 ) -> Response {
-    // The manifest's app_url comes from post_auth_redirect; derive it from the
-    // request origin when unset so provisioning works without a pinned dev port.
+    // Manifest URLs (app_url + setup/callback) follow the request origin;
+    // provisioning from a browser always registers the origin it came in on.
     let mut cfg = state.config.github.clone();
     cfg.post_auth_redirect =
         resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
+    cfg.callback_url = resolve_callback_url(cfg.callback_url.as_deref(), &headers);
     let cfg = &cfg;
     match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
         github_app::Resolve::NotProvisioned => {}
@@ -321,6 +331,7 @@ async fn app_callback(
         return app_callback_redirect(jar, cfg, "error", Some("db_error"));
     }
 
+    state.github_reconcile.invalidate().await;
     events::emit(
         &state.events,
         SystemEvent::GithubAppProvisioned {
@@ -401,13 +412,6 @@ async fn start(
                 )
             }
         };
-    if !cfg.url_configured() {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "github_not_configured",
-            "GitHub App is not configured on this server",
-        );
-    }
 
     let app_slug = creds.slug.as_str();
     let state_cookie = StateCookie {
@@ -468,17 +472,17 @@ async fn callback(
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    // Config wins; else derive the redirect origin from the request (self-host).
+    // Redirect origin follows the request; config is the fallback.
     let mut cfg = state.config.github.clone();
     cfg.post_auth_redirect =
         resolve_post_auth_redirect(cfg.post_auth_redirect.as_deref(), &headers);
     let cfg = &cfg;
 
-    // Missing creds/callback_url → plain JSON error; every other path below
-    // redirects to the visualizer with a toast instead.
+    // Missing creds → plain JSON error; every other path below redirects to
+    // the visualizer with a toast instead.
     let creds =
         match github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await {
-            github_app::Resolve::Resolved(c) if cfg.url_configured() => c,
+            github_app::Resolve::Resolved(c) => c,
             _ => {
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -513,8 +517,11 @@ async fn callback(
     // check is best-effort; signed cookie + session-uid binding stay required.
     let state_param = q.state;
 
+    // No state cookie = the install started on github.com, not here (the
+    // Setup URL redirect). Not a CSRF failure — land neutrally and let
+    // reconcile adopt the installation from GitHub's authenticated list.
     let Some(state_cookie_raw) = jar.get(STATE_COOKIE_NAME) else {
-        return callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
+        return callback_redirect(jar.remove(removal), cfg, "pending", None);
     };
     let state_cookie: StateCookie = match serde_json::from_str(state_cookie_raw.value()) {
         Ok(s) => s,
@@ -608,11 +615,12 @@ async fn callback(
         }
     };
 
+    state.github_reconcile.invalidate().await;
     events::emit(
         &state.events,
         SystemEvent::GithubConnected {
             github_login: conn.account_login.clone(),
-            by_user_id: acting_user.id.clone(),
+            by_user_id: Some(acting_user.id.clone()),
         },
     );
 
@@ -643,23 +651,31 @@ fn callback_redirect(
 
 #[derive(serde::Serialize)]
 struct StatusResponse {
-    /// True when install can run: redirect URLs set AND App identity resolves.
+    /// Legacy alias for `provisioned` (older clients read this).
     configured: bool,
-    /// True when App credentials resolve, regardless of redirect-URL config.
+    /// True when App credentials resolve (DB registration or config).
     provisioned: bool,
-    /// True when callback_url + post_auth_redirect are set; separates "no URLs" from
-    /// "URLs set, no App yet" (`configured` = this AND `provisioned`).
-    url_configured: bool,
     /// `"manifest"` | `"config"` — App provenance; set even in `key_error`
     /// state. None only if no registration row and no config App exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
-    /// App owner from github_app row (manifest flow); None for config/unprovisioned Apps.
+    /// App owner; live from GitHub when reconcile succeeded, else last-known.
     #[serde(skip_serializing_if = "Option::is_none")]
     owner_login: Option<String>,
     /// True when a stored App's key won't decrypt (vs not-provisioned); operator must act.
     key_error: bool,
+    /// GitHub answered 401/404 to the App probe: App deleted or key revoked
+    /// there. State is preserved; the UI offers explicit cleanup.
+    app_unreachable: bool,
+    /// GitHub was unreachable this pass — fields are last-known DB state.
+    stale: bool,
     connected: bool,
+    /// The stored installation is suspended on GitHub (token mints will fail).
+    suspended: bool,
+    /// Live installations awaiting an explicit pick (none stored, several on
+    /// GitHub); connect one via `POST /auth/github/installation`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidates: Option<Vec<CandidateItem>>,
     /// Account (org/user) the App is installed on.
     #[serde(skip_serializing_if = "Option::is_none")]
     account_login: Option<String>,
@@ -679,14 +695,61 @@ struct ConnectedBy {
     display_name: String,
 }
 
-async fn status(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> Response {
+#[derive(serde::Serialize)]
+struct CandidateItem {
+    installation_id: i64,
+    account_login: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repository_selection: Option<String>,
+    suspended: bool,
+}
+
+impl From<&github_app::InstallationSummary> for CandidateItem {
+    fn from(s: &github_app::InstallationSummary) -> Self {
+        Self {
+            installation_id: s.installation_id,
+            account_login: s.account_login.clone(),
+            account_type: s.account_type.clone(),
+            repository_selection: s.repository_selection.clone(),
+            suspended: s.suspended,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StatusQuery {
+    /// `?refresh=1` bypasses the reconcile TTL (settings-panel open).
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+async fn status(
+    State(state): State<AppState>,
+    CurrentUser(_): CurrentUser,
+    Query(q): Query<StatusQuery>,
+) -> Response {
     let cfg = &state.config.github;
     let resolve =
         github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await;
     let provisioned = matches!(resolve, github_app::Resolve::Resolved(_));
     let key_error = matches!(resolve, github_app::Resolve::Unreadable);
-    let url_configured = cfg.url_configured();
-    let configured = url_configured && provisioned;
+
+    // Converge local rows to GitHub before reading them; skipped without a
+    // usable JWT (not provisioned / unreadable key).
+    let snap = match &resolve {
+        github_app::Resolve::Resolved(creds) => {
+            let force = q.refresh.as_deref() == Some("1");
+            Some(
+                state
+                    .github_reconcile
+                    .get(&state.pool, creds, &state.events, force)
+                    .await,
+            )
+        }
+        _ => None,
+    };
 
     // A stored registration reports its own `source` + owner; a
     // config-resolved App reports `"config"` with no owner.
@@ -696,17 +759,30 @@ async fn status(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> R
         None if provisioned => Some("config".to_string()),
         None => None,
     };
-    let owner_login = app_row.and_then(|a| a.owner_login);
+    let owner_login = snap
+        .as_ref()
+        .and_then(|s| s.owner_login.clone())
+        .or(app_row.and_then(|a| a.owner_login));
+    let app_unreachable = snap.as_ref().is_some_and(|s| s.app_unreachable);
+    let stale = snap.as_ref().is_some_and(|s| s.stale);
+    let suspended = snap.as_ref().is_some_and(|s| s.suspended);
+    let candidates = snap
+        .as_ref()
+        .filter(|s| !s.candidates.is_empty())
+        .map(|s| s.candidates.iter().map(CandidateItem::from).collect());
 
     match db::get_github_installation(&state.pool).await {
         Ok(None) => Json(StatusResponse {
-            configured,
+            configured: provisioned,
             provisioned,
-            url_configured,
             source,
             owner_login,
             key_error,
+            app_unreachable,
+            stale,
             connected: false,
+            suspended,
+            candidates,
             account_login: None,
             bot_login: None,
             repository_selection: None,
@@ -725,13 +801,16 @@ async fn status(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> R
                 None => None,
             };
             Json(StatusResponse {
-                configured,
+                configured: provisioned,
                 provisioned,
-                url_configured,
                 source,
                 owner_login,
                 key_error,
+                app_unreachable,
+                stale,
                 connected: true,
+                suspended,
+                candidates,
                 account_login: Some(inst.account_login.clone()),
                 bot_login: Some(inst.bot_login.clone()),
                 repository_selection: inst.repository_selection.clone(),
@@ -743,19 +822,138 @@ async fn status(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> R
     }
 }
 
+/// `POST /auth/github/disconnect` — uninstalls the App from its account ON
+/// GITHUB (404 = already gone), then clears local state. GitHub-unreachable
+/// → 502 with local state kept, so Saturn never silently diverges; a dead
+/// App's exit is `/app/deprovision` instead (local-only by design).
 async fn disconnect(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+    let cfg = &state.config.github;
+    let creds = match resolve_creds_or_error(&state, cfg).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let inst = match db::get_github_installation(&state.pool).await {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "github_not_connected",
+                "No GitHub App installation is connected",
+            )
+        }
+        Err(e) => return db_error(e),
+    };
+
+    if let Err(e) =
+        github_app::delete_installation(&creds, inst.installation_id, github_app::now_secs()).await
+    {
+        tracing::error!("GitHub uninstall failed: {e}");
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "github_unreachable",
+            "Could not uninstall the App on GitHub; nothing was changed",
+        );
+    }
+
     match db::clear_github_installation(&state.pool).await {
         Ok(()) => {
+            state.github_reconcile.invalidate().await;
             events::emit(
                 &state.events,
                 SystemEvent::GithubDisconnected {
-                    by_user_id: user.id.clone(),
+                    by_user_id: Some(user.id.clone()),
                 },
             );
             Json(serde_json::json!({ "ok": true })).into_response()
         }
         Err(e) => db_error(e),
     }
+}
+
+#[derive(Deserialize)]
+struct SelectInstallationRequest {
+    installation_id: i64,
+}
+
+/// `POST /auth/github/installation` — connect one of the App's live
+/// installations (the picker's submit). The id must be in GitHub's
+/// authenticated list; the previous installation's pool/extras are dropped
+/// first so stale repo ids can't poison scoped-token mints.
+async fn select_installation(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<SelectInstallationRequest>,
+) -> Response {
+    let cfg = &state.config.github;
+    let creds = match resolve_creds_or_error(&state, cfg).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let now = github_app::now_secs();
+    let live = match github_app::list_app_installations(&creds, now).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("Failed to list installations for select: {e}");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "github_unreachable",
+                "Could not validate the installation against GitHub",
+            );
+        }
+    };
+    if !live
+        .iter()
+        .any(|l| l.installation_id == req.installation_id)
+    {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "installation_not_found",
+            "That installation does not exist for this App on GitHub",
+        );
+    }
+
+    let meta = match github_app::fetch_installation(&creds, req.installation_id, now).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!("Failed to fetch installation for select: {e}");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "installation_fetch_failed",
+                "Could not fetch the installation from GitHub",
+            );
+        }
+    };
+
+    if let Err(e) = db::clear_github_installation(&state.pool).await {
+        return db_error(e);
+    }
+    let bot_login = format!("{}[bot]", meta.app_slug);
+    let conn = match db::save_github_installation(
+        &state.pool,
+        req.installation_id,
+        &meta.account_login,
+        meta.account_type.as_deref(),
+        &meta.app_slug,
+        &bot_login,
+        meta.bot_user_id,
+        meta.repository_selection.as_deref(),
+        Some(&user.id),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return db_error(e),
+    };
+
+    state.github_reconcile.invalidate().await;
+    events::emit(
+        &state.events,
+        SystemEvent::GithubConnected {
+            github_login: conn.account_login.clone(),
+            by_user_id: Some(user.id.clone()),
+        },
+    );
+    Json(serde_json::json!({ "ok": true, "account_login": conn.account_login })).into_response()
 }
 
 /// `POST /auth/github/app/deprovision` — forgets the self-provisioned App
@@ -783,6 +981,7 @@ async fn app_deprovision(
         return db_error(e);
     }
 
+    state.github_reconcile.invalidate().await;
     events::emit(
         &state.events,
         SystemEvent::GithubAppDeprovisioned {
@@ -1007,7 +1206,7 @@ fn random_nonce() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive_origin, html_escape, resolve_post_auth_redirect};
+    use super::{derive_origin, html_escape, resolve_callback_url, resolve_post_auth_redirect};
     use axum::http::{HeaderMap, HeaderName};
 
     #[test]
@@ -1075,17 +1274,33 @@ mod tests {
     }
 
     #[test]
-    fn configured_value_wins_over_request_origin() {
-        // prod: the pinned domain is used verbatim even when a Host header exists.
+    fn request_origin_wins_config_is_fallback() {
+        // The real origin beats any pin — a stale config value must never
+        // re-break an install whose true origin is in the request.
         let h = hm(&[("host", "localhost:8080")]);
         assert_eq!(
             resolve_post_auth_redirect(Some("https://saturn.example.com/"), &h).as_deref(),
-            Some("https://saturn.example.com/")
-        );
-        // self-host: unset config derives origin + a trailing slash root.
-        assert_eq!(
-            resolve_post_auth_redirect(None, &h).as_deref(),
             Some("http://localhost:8080/")
         );
+        assert_eq!(
+            resolve_callback_url(
+                Some("http://localhost:9000/api/v1/auth/github/callback"),
+                &h
+            )
+            .as_deref(),
+            Some("http://localhost:8080/api/v1/auth/github/callback")
+        );
+        // No derivable origin: the pin is the fallback.
+        let none = hm(&[]);
+        assert_eq!(
+            resolve_post_auth_redirect(Some("https://saturn.example.com/"), &none).as_deref(),
+            Some("https://saturn.example.com/")
+        );
+        assert_eq!(
+            resolve_callback_url(Some("https://s.example/api/v1/auth/github/callback"), &none)
+                .as_deref(),
+            Some("https://s.example/api/v1/auth/github/callback")
+        );
+        assert_eq!(resolve_callback_url(None, &none), None);
     }
 }

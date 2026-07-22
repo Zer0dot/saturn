@@ -359,6 +359,19 @@ fn App() -> Element {
 
         match status.as_str() {
             "success" => toasts.write().push(ToastKind::Success, "GitHub connected"),
+            // Install finished on github.com (no local flow): reconcile picks
+            // it up — force a fresh status so adoption happens right now.
+            "pending" => {
+                toasts
+                    .write()
+                    .push(ToastKind::Info, "Finishing GitHub setup…");
+                let mut ga = github_auth;
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(state) = net::api::fetch_github_status(true).await {
+                        ga.set(state);
+                    }
+                });
+            }
             "error" => {
                 // Install callback param is `code`, manifest's is `err`; accept both.
                 let code = p
@@ -580,7 +593,7 @@ fn App() -> Element {
                         Err(e) => helpers::errors::report_api_error(&mut toasts, "Fetch users", &e),
                     }
 
-                    match net::api::fetch_github_status().await {
+                    match net::api::fetch_github_status(false).await {
                         Ok(state) => github_auth.set(state),
                         Err(e) => helpers::errors::report_api_error(
                             &mut toasts,

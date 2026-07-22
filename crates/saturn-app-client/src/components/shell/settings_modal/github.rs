@@ -1,12 +1,22 @@
 use dioxus::prelude::*;
 
-use crate::models::{CurrentUserState, GithubAuthState, ToastKind, ToastState};
+use crate::models::{CurrentUserState, GithubAuthState, GithubCandidate, ToastKind, ToastState};
 use crate::net::api;
 
 #[component]
 pub fn GithubSection() -> Element {
-    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let mut github_auth = use_context::<Signal<GithubAuthState>>();
     let state = github_auth.read().clone();
+
+    // Opening the panel is the "is this still true?" moment: force a live
+    // reconcile against GitHub instead of the server's 60s snapshot.
+    use_hook(move || {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(state) = api::fetch_github_status(true).await {
+                github_auth.set(state);
+            }
+        });
+    });
 
     rsx! {
         div {
@@ -23,28 +33,21 @@ pub fn GithubSection() -> Element {
                             "Loading GitHub connection status..."
                         }
                     },
-                    GithubAuthState::NotConfigured => rsx! {
-                        p {
-                            class: "text-xs text-gray-500",
-                            "GitHub integration is not available on this server."
-                        }
-                        p {
-                            class: "text-[10px] text-gray-600",
-                            "Ask the operator to set this instance's "
-                            code { class: "text-gray-500", "callback_url" }
-                            " and "
-                            code { class: "text-gray-500", "post_auth_redirect" }
-                            " URLs."
-                        }
-                    },
                     GithubAuthState::NotProvisioned => rsx! { GithubSetupView {} },
                     GithubAuthState::KeyError => rsx! { GithubKeyErrorView {} },
+                    GithubAuthState::AppUnreachable { source, owner_login } => rsx! {
+                        GithubAppGoneView { source, owner_login }
+                    },
                     GithubAuthState::Provisioned { source, owner_login } => rsx! {
                         GithubProvisionedView { source, owner_login }
                     },
-                    GithubAuthState::Connected { account, bot_login, repository_selection, connected_by, source } => rsx! {
+                    GithubAuthState::PickInstallation { candidates } => rsx! {
+                        GithubPickerView { candidates }
+                    },
+                    GithubAuthState::Connected { account, bot_login, repository_selection, connected_by, source, suspended, stale } => rsx! {
                         GithubConnectedView {
                             account, bot_login, repository_selection, connected_by, source,
+                            suspended, stale,
                         }
                     },
                 }
@@ -162,7 +165,7 @@ fn GithubKeyErrorView() -> Element {
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_app_deprovision().await {
                 Ok(()) => {
-                    if let Ok(state) = api::fetch_github_status().await {
+                    if let Ok(state) = api::fetch_github_status(false).await {
                         github_auth.set(state);
                     }
                 }
@@ -200,9 +203,56 @@ fn GithubKeyErrorView() -> Element {
     }
 }
 
+/// Shared "Forget App" (deprovision) button: confirm → POST → refetch.
+/// Rendered wherever a manifest App needs an exit — no state is a dead end.
+#[component]
+fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut github_auth = use_context::<Signal<GithubAuthState>>();
+    let mut working = use_signal(|| false);
+
+    let forget = move |_| {
+        if working() {
+            return;
+        }
+        let confirmed = web_sys::window()
+            .and_then(|w| w.confirm_with_message(&confirm_msg).ok())
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        working.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::post_github_app_deprovision().await {
+                Ok(()) => {
+                    if let Ok(state) = api::fetch_github_status(false).await {
+                        github_auth.set(state);
+                    }
+                }
+                Err(e) => {
+                    toasts
+                        .write()
+                        .push(ToastKind::Error, format!("Couldn't forget the App: {e}"));
+                }
+            }
+            working.set(false);
+        });
+    };
+
+    rsx! {
+        button {
+            class: "text-[11px] text-rose-400/70 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed underline",
+            disabled: working(),
+            onclick: forget,
+            if working() { "Forgetting App…" } else { "{label}" }
+        }
+    }
+}
+
 /// PROVISIONED: an App exists but isn't installed on any repos yet.
 #[component]
 fn GithubProvisionedView(source: Option<String>, owner_login: Option<String>) -> Element {
+    let is_manifest = source.as_deref() == Some("manifest");
     let provenance = match (source.as_deref(), owner_login.as_deref()) {
         (Some("manifest"), Some(owner)) => format!("App provisioned under @{owner}."),
         (Some("manifest"), None) => "App provisioned.".to_string(),
@@ -219,12 +269,123 @@ fn GithubProvisionedView(source: Option<String>, owner_login: Option<String>) ->
             "Install it on the repositories agents should be able to push to and open PRs against."
         }
         div {
-            class: "flex justify-end",
+            class: "flex justify-between items-center",
+            if is_manifest {
+                ForgetAppButton {
+                    label: "Forget App",
+                    confirm_msg: "Forget this GitHub App? You'll set up a new one from scratch. If it still exists on GitHub, it's left orphaned for you to delete in its settings.",
+                }
+            } else {
+                span {}
+            }
             a {
                 class: "text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 no-underline inline-flex items-center gap-1.5",
                 href: "/api/v1/auth/github/start",
                 GithubLogo { size: 14 }
                 "Install on repos"
+            }
+        }
+    }
+}
+
+/// APP_UNREACHABLE: GitHub says the App doesn't exist (deleted or key
+/// revoked there). Local state is preserved; the only fix is to forget it.
+#[component]
+fn GithubAppGoneView(source: Option<String>, owner_login: Option<String>) -> Element {
+    let is_manifest = source.as_deref() == Some("manifest");
+    let owner = owner_login
+        .map(|o| format!(" (was under @{o})"))
+        .unwrap_or_default();
+    rsx! {
+        div {
+            class: "text-xs text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded p-2.5 flex flex-col gap-1",
+            div {
+                class: "font-medium",
+                "GitHub App no longer exists on GitHub"
+            }
+            p {
+                class: "text-[11px] text-amber-200/70 leading-relaxed",
+                "GitHub rejects this workspace's App credentials{owner} — the App was deleted there, or its key was revoked. Agents can't act on GitHub until a new App is set up."
+            }
+        }
+        div {
+            class: "flex justify-end",
+            if is_manifest {
+                ForgetAppButton {
+                    label: "Forget App and start over",
+                    confirm_msg: "Forget the dead GitHub App and set up a new one?",
+                }
+            } else {
+                p {
+                    class: "text-[11px] text-gray-500",
+                    "This App comes from server config — ask the operator to update or remove it."
+                }
+            }
+        }
+    }
+}
+
+/// PICK_INSTALLATION: several live installations on GitHub, none connected —
+/// the user picks which account this canvas uses.
+#[component]
+fn GithubPickerView(candidates: Vec<GithubCandidate>) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut github_auth = use_context::<Signal<GithubAuthState>>();
+    let mut working = use_signal(|| false);
+
+    rsx! {
+        p {
+            class: "text-xs text-gray-400",
+            "The App is installed on several GitHub accounts. Pick the one this workspace should use:"
+        }
+        div {
+            class: "flex flex-col gap-1",
+            for c in candidates.iter() {
+                div {
+                    key: "{c.installation_id}",
+                    class: "flex items-center gap-2 text-xs text-gray-300 border border-gray-800 rounded px-2.5 py-1.5",
+                    GithubLogo { size: 13 }
+                    span { class: "font-medium", "@{c.account_login}" }
+                    if let Some(t) = c.account_type.as_ref() {
+                        span { class: "text-gray-600", "{t}" }
+                    }
+                    if c.suspended {
+                        span { class: "text-amber-400/80", "suspended" }
+                    }
+                    span { class: "flex-1" }
+                    button {
+                        class: "text-xs px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 disabled:opacity-40 disabled:cursor-not-allowed",
+                        disabled: working(),
+                        onclick: {
+                            let id = c.installation_id;
+                            move |_| {
+                                if working() {
+                                    return;
+                                }
+                                working.set(true);
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    match api::post_github_select_installation(id).await {
+                                        Ok(()) => {
+                                            if let Ok(state) =
+                                                api::fetch_github_status(false).await
+                                            {
+                                                github_auth.set(state);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            toasts.write().push(
+                                                ToastKind::Error,
+                                                format!("Couldn't connect installation: {e}"),
+                                            );
+                                        }
+                                    }
+                                    working.set(false);
+                                });
+                            }
+                        },
+                        "Connect"
+                    }
+                }
             }
         }
     }
@@ -237,17 +398,18 @@ fn GithubConnectedView(
     repository_selection: String,
     connected_by: Option<crate::models::UserRef>,
     source: Option<String>,
+    suspended: bool,
+    stale: bool,
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut github_auth = use_context::<Signal<GithubAuthState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
     let mut disconnecting = use_signal(|| false);
-    let mut deprovisioning = use_signal(|| false);
     let mut show_help = use_signal(|| false);
     // Only a self-provisioned (manifest) App can be forgotten from the UI.
     let is_manifest = source.as_deref() == Some("manifest");
 
-    // Only the connecting user can disconnect; if connected_by is absent
+    // Only the connecting user can uninstall; if connected_by is absent
     // (that user was deleted) the connection is orphaned — anyone can clean it up.
     let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     let can_disconnect = match &connected_by {
@@ -256,9 +418,9 @@ fn GithubConnectedView(
     };
 
     let disconnect_tooltip = if can_disconnect {
-        "Forget the installation (keeps the App — reinstall without re-provisioning)"
+        "Uninstall the App from this account on GitHub (keeps the App — reinstall any time)"
     } else {
-        "Only the user who connected can forget the installation"
+        "Only the user who connected can uninstall"
     };
 
     let connected_account = account.clone();
@@ -269,10 +431,10 @@ fn GithubConnectedView(
         }
         let confirm_msg = match &connected_by_name {
             Some(who) => format!(
-                "Forget the installation on @{connected_account} (connected by @{who})? Agents will immediately lose GitHub access; you can reinstall without re-provisioning."
+                "Uninstall the App from @{connected_account} on GitHub (connected by @{who})? Agents immediately lose GitHub access; you can reinstall any time."
             ),
             None => format!(
-                "Forget the installation on @{connected_account}? Agents will immediately lose GitHub access; you can reinstall without re-provisioning."
+                "Uninstall the App from @{connected_account} on GitHub? Agents immediately lose GitHub access; you can reinstall any time."
             ),
         };
         let confirmed = web_sys::window()
@@ -287,51 +449,17 @@ fn GithubConnectedView(
             match api::post_github_disconnect().await {
                 Ok(()) => {
                     // Refetch rather than assume; SSE refetches too, just snaps sooner.
-                    if let Ok(state) = api::fetch_github_status().await {
+                    if let Ok(state) = api::fetch_github_status(false).await {
                         github_auth.set(state);
                     }
                 }
                 Err(e) => {
                     toasts
                         .write()
-                        .push(ToastKind::Error, format!("Disconnect failed: {e}"));
+                        .push(ToastKind::Error, format!("Uninstall failed: {e}"));
                 }
             }
             disconnecting.set(false);
-        });
-    };
-
-    // Drops the stored key + install, back to NOT_PROVISIONED (manifest only).
-    let deprovision = move |_| {
-        if deprovisioning() {
-            return;
-        }
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(
-                    "Forget this GitHub App entirely? Agents lose access and you'll set up a new App from scratch. The old App is left orphaned on GitHub for you to delete in its settings.",
-                )
-                .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
-            return;
-        }
-        deprovisioning.set(true);
-        wasm_bindgen_futures::spawn_local(async move {
-            match api::post_github_app_deprovision().await {
-                Ok(()) => {
-                    if let Ok(state) = api::fetch_github_status().await {
-                        github_auth.set(state);
-                    }
-                }
-                Err(e) => {
-                    toasts
-                        .write()
-                        .push(ToastKind::Error, format!("Couldn't forget the App: {e}"));
-                }
-            }
-            deprovisioning.set(false);
         });
     };
 
@@ -343,6 +471,18 @@ fn GithubConnectedView(
     };
 
     rsx! {
+        if suspended {
+            div {
+                class: "text-[11px] text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded px-2.5 py-1.5",
+                "Installation suspended on GitHub — agent GitHub access fails until it's unsuspended there."
+            }
+        }
+        if stale {
+            div {
+                class: "text-[11px] text-gray-500 bg-gray-900/60 border border-gray-800 rounded px-2.5 py-1.5",
+                "Couldn't verify with GitHub just now — showing last-known state."
+            }
+        }
         div {
             class: "flex items-start gap-2",
             GithubLogo { size: 16 }
@@ -410,19 +550,16 @@ fn GithubConnectedView(
                 disabled: !can_disconnect || disconnecting(),
                 title: "{disconnect_tooltip}",
                 onclick: disconnect,
-                if disconnecting() { "Forgetting…" } else { "Forget installation" }
+                if disconnecting() { "Uninstalling…" } else { "Uninstall from GitHub" }
             }
         }
         // Nuclear option (manifest Apps only), de-emphasized below.
         if is_manifest {
             div {
                 class: "flex justify-end",
-                button {
-                    class: "text-[11px] text-rose-400/70 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed underline",
-                    disabled: deprovisioning(),
-                    title: "Forget the App entirely and start over",
-                    onclick: deprovision,
-                    if deprovisioning() { "Forgetting App…" } else { "Forget App entirely" }
+                ForgetAppButton {
+                    label: "Forget App entirely",
+                    confirm_msg: "Forget this GitHub App entirely? Agents lose access and you'll set up a new App from scratch. The old App is left orphaned on GitHub for you to delete in its settings.",
                 }
             }
         }

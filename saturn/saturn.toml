@@ -132,19 +132,18 @@ command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 # key = "..."
 # # Or via env: SATURN_CREDENTIALS__KEY=...
 
-# GitHub App — lets users install an App on a chosen set of repositories so
-# agents get installation tokens scoped to exactly those repos (not an OAuth
-# App's all-or-nothing token). Register an App at github.com/settings/apps/new,
-# set its Setup URL to match `callback_url` below, then fill in app_id/app_slug
-# and provide the private key (PEM) via SATURN_GITHUB__PRIVATE_KEY. Leave
-# commented out to disable the feature entirely.
+# GitHub App — agents get installation tokens scoped to exactly the installed
+# repos (not an OAuth App's all-or-nothing token). Normally self-provisioned
+# from Settings ("Set up GitHub") with URLs derived from the request origin —
+# no config needed. The keys below are only for an operator-managed App, or to
+# pin URLs behind a host-rewriting proxy (request origin otherwise wins).
 #
 # [github]
 # app_id = "123456"
 # app_slug = "my-saturn-app"
 # # private key (PEM) via env: SATURN_GITHUB__PRIVATE_KEY=...
-# callback_url = "http://localhost:3000/api/v1/auth/github/callback"
-# post_auth_redirect = "http://localhost:5173/"
+# callback_url = "https://saturn.example.com/api/v1/auth/github/callback"
+# post_auth_redirect = "https://saturn.example.com/"
 
 [tiers]
 cheap = "haiku"

@@ -242,12 +242,13 @@ pub enum SystemEvent {
         user_id: String,
         reason: String,
     },
+    /// `by_user_id: None` = reconcile-initiated (GitHub-side change, no actor).
     GithubConnected {
         github_login: String,
-        by_user_id: String,
+        by_user_id: Option<String>,
     },
     GithubDisconnected {
-        by_user_id: String,
+        by_user_id: Option<String>,
     },
     /// The instance self-provisioned its GitHub App via the manifest flow. Lets
     /// other sessions refresh the connect panel out of the NOT_PROVISIONED state.

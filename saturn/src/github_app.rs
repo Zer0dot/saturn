@@ -580,14 +580,169 @@ pub async fn list_installation_repositories(
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+/// The authenticated App from `GET /app`.
+#[derive(Debug, Clone)]
+pub struct AppInfo {
+    pub slug: String,
+    pub owner_login: Option<String>,
+}
 
+/// Outcome of the JWT-authed `GET /app` liveness probe.
+#[derive(Debug)]
+pub enum AppProbe {
+    /// 2xx — the App exists on GitHub; carries fresh identity.
+    Live(AppInfo),
+    /// Definitive 401/404 — App deleted (or its key revoked) on GitHub.
+    Gone,
+    /// Transport error, rate limit, 5xx, or decode failure — act on nothing.
+    Indeterminate(String),
+}
+
+#[derive(Deserialize)]
+struct AppResp {
+    slug: String,
+    #[serde(default)]
+    owner: Option<AppOwner>,
+}
+
+#[derive(Deserialize)]
+struct AppOwner {
+    login: String,
+}
+
+/// Probe `GET /app` with the App JWT. Only 401/404 map to `Gone` — every
+/// other failure is `Indeterminate` so callers never act on a transient error.
+pub async fn fetch_app(creds: &AppCreds, now: i64) -> AppProbe {
+    let jwt = match mk_app_jwt(&creds.app_id, &creds.private_key_pem, now) {
+        Ok(j) => j,
+        Err(e) => return AppProbe::Indeterminate(e),
+    };
+    let resp = reqwest::Client::new()
+        .get(format!("{}/app", creds.api_base))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "saturn")
+        .bearer_auth(&jwt)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => return AppProbe::Indeterminate(format!("request failed: {e}")),
+    };
+    let status = resp.status();
+    if matches!(status.as_u16(), 401 | 404) {
+        return AppProbe::Gone;
+    }
+    if !status.is_success() {
+        return AppProbe::Indeterminate(format!("app fetch returned {status}"));
+    }
+    match resp.json::<AppResp>().await {
+        Ok(a) => AppProbe::Live(AppInfo {
+            slug: a.slug,
+            owner_login: a.owner.map(|o| o.login),
+        }),
+        Err(e) => AppProbe::Indeterminate(format!("decode failed: {e}")),
+    }
+}
+
+/// One row of `GET /app/installations`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallationSummary {
+    pub installation_id: i64,
+    pub account_login: String,
+    pub account_type: Option<String>,
+    pub repository_selection: Option<String>,
+    /// `suspended_at` non-null on GitHub.
+    pub suspended: bool,
+}
+
+#[derive(Deserialize)]
+struct InstallationListEntry {
+    id: i64,
+    account: InstallationAccount,
+    #[serde(default)]
+    repository_selection: Option<String>,
+    #[serde(default)]
+    suspended_at: Option<String>,
+}
+
+/// List every installation of the App (JWT-authed), paging 100/page with a
+/// 10-page cap — the GitHub-side truth reconcile converges the local row to.
+pub async fn list_app_installations(
+    creds: &AppCreds,
+    now: i64,
+) -> Result<Vec<InstallationSummary>, String> {
+    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, now)?;
+    let client = reqwest::Client::new();
+    let mut out = Vec::new();
+    for page in 1..=10 {
+        let url = format!(
+            "{}/app/installations?per_page=100&page={}",
+            creds.api_base, page
+        );
+        let resp = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "saturn")
+            .bearer_auth(&jwt)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("installation list returned {}", resp.status()));
+        }
+        let parsed: Vec<InstallationListEntry> = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode failed: {e}"))?;
+        let n = parsed.len();
+        out.extend(parsed.into_iter().map(|i| InstallationSummary {
+            installation_id: i.id,
+            account_login: i.account.login,
+            account_type: i.account.account_type,
+            repository_selection: i.repository_selection,
+            suspended: i.suspended_at.is_some(),
+        }));
+        if n < 100 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Uninstall the App from an account: `DELETE /app/installations/{id}`.
+/// 404 counts as success — the installation is already gone on GitHub.
+pub async fn delete_installation(
+    creds: &AppCreds,
+    installation_id: i64,
+    now: i64,
+) -> Result<(), String> {
+    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, now)?;
+    let resp = reqwest::Client::new()
+        .delete(format!(
+            "{}/app/installations/{}",
+            creds.api_base, installation_id
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "saturn")
+        .bearer_auth(&jwt)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    if status.is_success() || status.as_u16() == 404 {
+        return Ok(());
+    }
+    Err(format!("installation delete returned {status}"))
+}
+
+/// Unit-test fixtures shared with `github_reconcile` tests.
+#[cfg(test)]
+pub(crate) mod test_support {
     // Throwaway 2048-bit RSA key, generated solely for these tests.
-    const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
+    pub(crate) const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDAN+c2EN/RD7Vg\n\
 JTY3bmzDbqPewwYAtQ2WrGIGN3Ie4iucoDaP8U27nrl1xLYyOIcx6DjTMnna0O4R\n\
 VZ5eS7dFRHG+z0NPJnLV39XgoiFvbSuUaUOagic7JD4DkGPGFA4Oz9XFyCEDpZlp\n\
@@ -615,6 +770,14 @@ yjcJJazGNrOJPbj4FKumhzNWEe/Uo2MIcAkDrAVdAoGBANtkjivp8Qq2hlxYumo0\n\
 cnkYwYoKT1EJ2jDdBuNm2ZVl7gVYkf1Da4ayo/9U4XGDAmrlrtIZhZxe0QbINosE\n\
 X008IIZD51/mmlfr6+6FKQeB\n\
 -----END PRIVATE KEY-----";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TEST_KEY;
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn cfg_for(mock_uri: &str) -> AppCreds {
         AppCreds {
@@ -1115,5 +1278,147 @@ X008IIZD51/mmlfr6+6FKQeB\n\
             matches!(r, Resolve::Unreadable),
             "wrong key must hard-stop, not fall back to config"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_app_200_is_live_with_owner() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "slug": "saturn-app",
+                "owner": {"login": "acme-org"}
+            })))
+            .mount(&server)
+            .await;
+        match fetch_app(&cfg_for(&server.uri()), 1_000_000).await {
+            AppProbe::Live(info) => {
+                assert_eq!(info.slug, "saturn-app");
+                assert_eq!(info.owner_login.as_deref(), Some("acme-org"));
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_app_401_and_404_are_gone_500_and_transport_are_not() {
+        for gone_status in [401u16, 404] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/app"))
+                .respond_with(ResponseTemplate::new(gone_status))
+                .mount(&server)
+                .await;
+            let probe = fetch_app(&cfg_for(&server.uri()), 1_000_000).await;
+            assert!(
+                matches!(probe, AppProbe::Gone),
+                "{gone_status} must be Gone"
+            );
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let probe = fetch_app(&cfg_for(&server.uri()), 1_000_000).await;
+        assert!(
+            matches!(probe, AppProbe::Indeterminate(_)),
+            "5xx must be Indeterminate, never Gone"
+        );
+        // Unroutable host: transport error, likewise never Gone.
+        let probe = fetch_app(&cfg_for("http://127.0.0.1:1"), 1_000_000).await;
+        assert!(matches!(probe, AppProbe::Indeterminate(_)));
+    }
+
+    #[tokio::test]
+    async fn list_app_installations_maps_fields_and_suspension() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app/installations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 11,
+                    "account": {"login": "octocat", "type": "User"},
+                    "repository_selection": "selected"
+                },
+                {
+                    "id": 22,
+                    "account": {"login": "acme-org", "type": "Organization"},
+                    "repository_selection": "all",
+                    "suspended_at": "2026-07-01T00:00:00Z"
+                }
+            ])))
+            .mount(&server)
+            .await;
+        let list = list_app_installations(&cfg_for(&server.uri()), 1_000_000)
+            .await
+            .expect("list");
+        assert_eq!(
+            list,
+            vec![
+                InstallationSummary {
+                    installation_id: 11,
+                    account_login: "octocat".into(),
+                    account_type: Some("User".into()),
+                    repository_selection: Some("selected".into()),
+                    suspended: false,
+                },
+                InstallationSummary {
+                    installation_id: 22,
+                    account_login: "acme-org".into(),
+                    account_type: Some("Organization".into()),
+                    repository_selection: Some("all".into()),
+                    suspended: true,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_app_installations_paginates_past_full_pages() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let full_page: Vec<serde_json::Value> = (0..100)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "account": {"login": format!("acct-{i}"), "type": "User"}
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/app/installations"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(full_page))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/app/installations"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 100, "account": {"login": "tail", "type": "User"}}
+            ])))
+            .mount(&server)
+            .await;
+        let list = list_app_installations(&cfg_for(&server.uri()), 1_000_000)
+            .await
+            .expect("list");
+        assert_eq!(list.len(), 101);
+        assert_eq!(list[100].account_login, "tail");
+    }
+
+    #[tokio::test]
+    async fn delete_installation_204_and_404_succeed_500_fails() {
+        for (status, ok) in [(204u16, true), (404, true), (500, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("DELETE"))
+                .and(path("/app/installations/42"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let r = delete_installation(&cfg_for(&server.uri()), 42, 1_000_000).await;
+            assert_eq!(r.is_ok(), ok, "status {status}");
+        }
     }
 }

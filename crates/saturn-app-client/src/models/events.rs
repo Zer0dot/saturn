@@ -208,11 +208,16 @@ pub enum SseEvent {
     #[serde(rename = "github_connected")]
     GithubConnected {
         github_login: String,
-        by_user_id: String,
+        /// `None` = reconcile-initiated (GitHub-side change, no acting user).
+        #[serde(default)]
+        by_user_id: Option<String>,
     },
 
     #[serde(rename = "github_disconnected")]
-    GithubDisconnected { by_user_id: String },
+    GithubDisconnected {
+        #[serde(default)]
+        by_user_id: Option<String>,
+    },
 
     #[serde(rename = "github_app_provisioned")]
     GithubAppProvisioned {

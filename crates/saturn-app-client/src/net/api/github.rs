@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 use super::{api_call, api_call_unit, get, post, put, BASE_URL};
-use crate::models::{GithubAuthState, UserRef};
+use crate::models::{GithubAuthState, GithubCandidate, UserRef};
 
 /// One installed repository plus whether it's in the active canvas pool.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -20,15 +20,19 @@ pub struct GithubRepoList {
 
 #[derive(Debug, Clone, Deserialize)]
 struct GithubStatusResponse {
-    #[allow(dead_code)]
-    configured: bool,
     connected: bool,
     #[serde(default)]
     provisioned: bool,
     #[serde(default)]
-    url_configured: bool,
-    #[serde(default)]
     key_error: bool,
+    #[serde(default)]
+    app_unreachable: bool,
+    #[serde(default)]
+    stale: bool,
+    #[serde(default)]
+    suspended: bool,
+    #[serde(default)]
+    candidates: Option<Vec<GithubCandidate>>,
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
@@ -44,38 +48,50 @@ fn map_github_status(body: GithubStatusResponse) -> GithubAuthState {
     if body.key_error {
         return GithubAuthState::KeyError;
     }
-    if !body.provisioned {
-        return if body.url_configured {
-            GithubAuthState::NotProvisioned
-        } else {
-            GithubAuthState::NotConfigured
-        };
-    }
-    if !body.connected {
-        return GithubAuthState::Provisioned {
+    if body.provisioned && body.app_unreachable {
+        // Beats a stale connected row: the App itself is gone on GitHub.
+        return GithubAuthState::AppUnreachable {
             source: body.source,
             owner_login: body.owner_login,
         };
     }
-    GithubAuthState::Connected {
-        account: body.account_login.unwrap_or_default(),
-        bot_login: body.bot_login.unwrap_or_default(),
-        repository_selection: body.repository_selection.unwrap_or_default(),
-        connected_by: body.connected_by,
+    if !body.provisioned {
+        return GithubAuthState::NotProvisioned;
+    }
+    if body.connected {
+        return GithubAuthState::Connected {
+            account: body.account_login.unwrap_or_default(),
+            bot_login: body.bot_login.unwrap_or_default(),
+            repository_selection: body.repository_selection.unwrap_or_default(),
+            connected_by: body.connected_by,
+            source: body.source,
+            suspended: body.suspended,
+            stale: body.stale,
+        };
+    }
+    if let Some(candidates) = body.candidates.filter(|c| !c.is_empty()) {
+        return GithubAuthState::PickInstallation { candidates };
+    }
+    GithubAuthState::Provisioned {
         source: body.source,
+        owner_login: body.owner_login,
     }
 }
 
-/// `GET /auth/github/status`: omits access token; HTTP 503 -> NotConfigured.
-pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
-    let resp = get(&format!("{BASE_URL}/auth/github/status"))
+/// `GET /auth/github/status` — reconciles against GitHub server-side.
+/// `force` adds `?refresh=1` to bypass the server's 60s reconcile cache
+/// (settings-panel open / pending-install landings).
+pub async fn fetch_github_status(force: bool) -> Result<GithubAuthState, String> {
+    let url = if force {
+        format!("{BASE_URL}/auth/github/status?refresh=1")
+    } else {
+        format!("{BASE_URL}/auth/github/status")
+    };
+    let resp = get(&url)
         .send()
         .await
         .map_err(|e| format!("fetch_github_status request failed: {e}"))?;
 
-    if resp.status() == 503 {
-        return Ok(GithubAuthState::NotConfigured);
-    }
     if !resp.ok() {
         return Err(format!(
             "fetch_github_status returned status {}",
@@ -91,7 +107,21 @@ pub async fn fetch_github_status() -> Result<GithubAuthState, String> {
     Ok(map_github_status(body))
 }
 
-/// `POST /auth/github/disconnect` — clears the GitHub connection. Idempotent.
+/// `POST /auth/github/installation`: connect one of the live installations
+/// offered by the picker.
+pub async fn post_github_select_installation(installation_id: i64) -> Result<(), String> {
+    let body = serde_json::json!({ "installation_id": installation_id });
+    api_call_unit(
+        post(&format!("{BASE_URL}/auth/github/installation")),
+        Some(&body),
+        "post_github_select_installation",
+        true,
+    )
+    .await
+}
+
+/// `POST /auth/github/disconnect` — uninstalls the App from its account on
+/// GitHub, then clears local state; 502 when GitHub is unreachable.
 pub async fn post_github_disconnect() -> Result<(), String> {
     api_call_unit(
         post(&format!("{BASE_URL}/auth/github/disconnect")),
@@ -157,21 +187,68 @@ mod status_tests {
     }
 
     #[test]
-    fn no_app_with_urls_is_not_provisioned() {
+    fn no_app_is_not_provisioned() {
         let s = parse(serde_json::json!({
-            "configured": false, "connected": false, "provisioned": false,
-            "url_configured": true, "key_error": false
+            "connected": false, "provisioned": false, "key_error": false
         }));
         assert_eq!(s, GithubAuthState::NotProvisioned);
     }
 
     #[test]
-    fn no_app_without_urls_is_not_configured() {
+    fn app_unreachable_beats_stale_connected_row() {
+        // The App is gone on GitHub: that wins over the last-known install.
         let s = parse(serde_json::json!({
-            "configured": false, "connected": false, "provisioned": false,
-            "url_configured": false, "key_error": false
+            "connected": true, "provisioned": true, "key_error": false,
+            "app_unreachable": true, "source": "manifest", "owner_login": "acme",
+            "account_login": "acme", "bot_login": "saturn[bot]"
         }));
-        assert_eq!(s, GithubAuthState::NotConfigured);
+        assert_eq!(
+            s,
+            GithubAuthState::AppUnreachable {
+                source: Some("manifest".into()),
+                owner_login: Some("acme".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn candidates_map_to_pick_installation() {
+        let s = parse(serde_json::json!({
+            "connected": false, "provisioned": true, "key_error": false,
+            "candidates": [
+                {"installation_id": 1, "account_login": "octocat",
+                 "account_type": "User"},
+                {"installation_id": 2, "account_login": "acme-org",
+                 "suspended": true}
+            ]
+        }));
+        match s {
+            GithubAuthState::PickInstallation { candidates } => {
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].installation_id, 1);
+                assert!(candidates[1].suspended);
+            }
+            other => panic!("expected PickInstallation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suspended_and_stale_carry_into_connected() {
+        let s = parse(serde_json::json!({
+            "connected": true, "provisioned": true, "key_error": false,
+            "suspended": true, "stale": true,
+            "account_login": "acme", "bot_login": "saturn[bot]",
+            "repository_selection": "all"
+        }));
+        match s {
+            GithubAuthState::Connected {
+                suspended, stale, ..
+            } => {
+                assert!(suspended);
+                assert!(stale);
+            }
+            other => panic!("expected Connected, got {other:?}"),
+        }
     }
 
     #[test]
@@ -218,6 +295,8 @@ mod status_tests {
                 repository_selection: "selected".into(),
                 connected_by: None,
                 source: Some("manifest".into()),
+                suspended: false,
+                stale: false,
             }
         );
     }

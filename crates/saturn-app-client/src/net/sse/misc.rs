@@ -4,7 +4,11 @@ use crate::models::*;
 
 use super::SseSignals;
 
-pub(super) fn handle_github_connected(ctx: SseSignals, github_login: String, by_user_id: String) {
+pub(super) fn handle_github_connected(
+    ctx: SseSignals,
+    github_login: String,
+    by_user_id: Option<String>,
+) {
     let SseSignals {
         mut toasts,
         github_auth,
@@ -12,20 +16,20 @@ pub(super) fn handle_github_connected(ctx: SseSignals, github_login: String, by_
         users,
         ..
     } = ctx;
-    let who = resolve_actor(&by_user_id, &current_user, &users);
+    let who = resolve_actor_opt(by_user_id.as_deref(), &current_user, &users);
     toasts.write().push(
         ToastKind::Success,
         format!("{who} connected GitHub as @{github_login}"),
     );
     let mut ga = github_auth;
     wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(state) = crate::net::api::fetch_github_status().await {
+        if let Ok(state) = crate::net::api::fetch_github_status(false).await {
             ga.set(state);
         }
     });
 }
 
-pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: String) {
+pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: Option<String>) {
     let SseSignals {
         mut toasts,
         github_auth,
@@ -33,7 +37,7 @@ pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: String) {
         users,
         ..
     } = ctx;
-    let who = resolve_actor(&by_user_id, &current_user, &users);
+    let who = resolve_actor_opt(by_user_id.as_deref(), &current_user, &users);
     toasts
         .write()
         .push(ToastKind::Info, format!("{who} disconnected GitHub"));
@@ -41,7 +45,7 @@ pub(super) fn handle_github_disconnected(ctx: SseSignals, by_user_id: String) {
     // Provisioned or NotProvisioned, so refetch rather than assume.
     let mut ga = github_auth;
     wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(state) = crate::net::api::fetch_github_status().await {
+        if let Ok(state) = crate::net::api::fetch_github_status(false).await {
             ga.set(state);
         }
     });
@@ -62,7 +66,7 @@ pub(super) fn handle_github_app_deprovisioned(ctx: SseSignals, by_user_id: Strin
     // Drops to NOT_PROVISIONED (or NotConfigured); refetch the authoritative shape.
     let mut ga = github_auth;
     wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(state) = crate::net::api::fetch_github_status().await {
+        if let Ok(state) = crate::net::api::fetch_github_status(false).await {
             ga.set(state);
         }
     });
@@ -91,10 +95,23 @@ pub(super) fn handle_github_app_provisioned(
     // Advances NOT_PROVISIONED → PROVISIONED; refetch for the authoritative shape.
     let mut ga = github_auth;
     wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(state) = crate::net::api::fetch_github_status().await {
+        if let Ok(state) = crate::net::api::fetch_github_status(false).await {
             ga.set(state);
         }
     });
+}
+
+/// Actor string for events with an optional actor: `None` = GitHub-side
+/// change discovered by reconcile, rendered as "GitHub sync".
+fn resolve_actor_opt(
+    user_id: Option<&str>,
+    current_user: &Signal<CurrentUserState>,
+    users: &Signal<UsersState>,
+) -> String {
+    match user_id {
+        Some(id) => resolve_actor(id, current_user, users),
+        None => "GitHub sync".to_string(),
+    }
 }
 
 /// Resolve a user_id into a toast-friendly actor string: "You" when it matches

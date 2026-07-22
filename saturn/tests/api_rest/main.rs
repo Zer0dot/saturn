@@ -9,6 +9,7 @@ mod callbacks_api;
 mod custom_providers;
 mod events;
 mod github_auth;
+mod github_reconcile;
 mod inbox_clear;
 mod list_pending_callbacks;
 mod models_discovery;

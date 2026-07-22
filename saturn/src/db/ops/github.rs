@@ -111,6 +111,39 @@ pub async fn clear_github_installation(pool: &SqlitePool) -> Result<(), sqlx::Er
     Ok(())
 }
 
+/// Refresh the GitHub-derived installation fields from a live listing;
+/// preserves connected_by, bot identity, and created_at. No-op without a row.
+pub async fn update_github_installation_meta(
+    pool: &SqlitePool,
+    account_login: &str,
+    account_type: Option<&str>,
+    repository_selection: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE github_installation SET account_login = ?, account_type = ?, \
+         repository_selection = ? WHERE id = 1",
+    )
+    .bind(account_login)
+    .bind(account_type)
+    .bind(repository_selection)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Refresh the App owner captured at provision time (App transferred on
+/// GitHub). No-op without a registration row.
+pub async fn update_github_app_owner_login(
+    pool: &SqlitePool,
+    owner_login: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE github_app SET owner_login = ? WHERE id = 1")
+        .bind(owner_login)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Fetches this instance's GitHub App registration (at most one row).
 /// Returns encrypted blobs verbatim; decryption happens elsewhere.
 pub async fn get_github_app(pool: &SqlitePool) -> Result<Option<GithubApp>, sqlx::Error> {

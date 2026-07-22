@@ -61,8 +61,8 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `schedule.fire_forked` | schedule_id, target_id, fork_id, callback_id, message | Ephemeral schedule fired and forked the target |
 | `user.callback_fulfilled` | callback_id, user_id, response, options | A user's outbound ask was answered — `response` carries the fork's reply inline |
 | `user.callback_failed` | callback_id, user_id, reason | A user's outbound ask failed (responder fork terminated or message deleted before processing) |
-| `github.connected` | github_login, by_user_id | A user installed the GitHub App (`github_login` carries the installed-on account); tokens now available to agents |
-| `github.disconnected` | by_user_id | A user forgot the GitHub App installation |
+| `github.connected` | github_login, by_user_id | The GitHub App got connected (`github_login` carries the installed-on account); tokens now available to agents. `by_user_id` is null when reconcile adopted a GitHub-side install |
+| `github.disconnected` | by_user_id | The installation was removed. `by_user_id` is null when reconcile discovered a GitHub-side uninstall |
 | `github.app_deprovisioned` | by_user_id | The instance forgot its self-provisioned GitHub App (full reset → not provisioned) |
 | `github.app_provisioned` | owner_login, by_user_id | The instance self-provisioned its GitHub App via the manifest flow (`owner_login` = the account it was created under, may be null); refresh the connect panel out of the not-provisioned state |
 | `integration.created` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration created via `/agents/{id}/integrations`. `by` carries typed creator provenance. |
@@ -587,7 +587,7 @@ A user's outbound ask failed before being answered. Reasons:
 }
 ```
 
-`github_login` carries the installed-on account (the wire field name is retained for back-compat). Emitted after a successful `GET /auth/github/callback`. Fires once, for all canvas subscribers — any logged-in user watching the SSE stream sees it. The visualizer should:
+`github_login` carries the installed-on account (the wire field name is retained for back-compat). Emitted after a successful `GET /auth/github/callback`, `POST /auth/github/installation`, or when status reconciliation adopts an installation made on GitHub directly — in that last case `by_user_id` is `null` (no acting Saturn user). Fires once, for all canvas subscribers — any logged-in user watching the SSE stream sees it. The visualizer should:
 
 1. Refresh GitHub status (`GET /auth/github/status`) for the full installation info (bot_login, repository_selection, connected_by)
 2. Show a toast to the installing user ("GitHub connected as @acme-org") and a subtler one to others ("Alice connected GitHub as @acme-org")
@@ -604,7 +604,7 @@ Agents pick up a freshly minted token on their next bash-tool invocation — thi
 }
 ```
 
-Emitted after a successful `POST /auth/github/disconnect`. Visualizer should flip UI back to disconnected state. Already-running bash commands that captured `GH_TOKEN` complete normally — Saturn does not interrupt them.
+Emitted after a successful `POST /auth/github/disconnect`, or with `by_user_id: null` when status reconciliation finds the installation gone on GitHub (uninstalled there). Visualizer should flip UI back to disconnected state. Already-running bash commands that captured `GH_TOKEN` complete normally — Saturn does not interrupt them.
 
 ### github.app_provisioned
 

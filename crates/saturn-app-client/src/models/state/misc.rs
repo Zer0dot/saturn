@@ -350,23 +350,43 @@ pub struct LightboxState {
     pub url: Option<String>,
 }
 
-/// GitHub App connect-panel state, from `GET /auth/github/status` + SSE
-/// (`github.connected/.disconnected/.app_provisioned`). Lifecycle:
-/// NotProvisioned → Provisioned → Connected; KeyError = stuck-but-provisioned.
+/// One live installation of the App on GitHub, offered by the picker when
+/// several exist and none is connected.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct GithubCandidate {
+    pub installation_id: i64,
+    pub account_login: String,
+    #[serde(default)]
+    pub account_type: Option<String>,
+    #[serde(default)]
+    pub repository_selection: Option<String>,
+    #[serde(default)]
+    pub suspended: bool,
+}
+
+/// GitHub App connect-panel state, from `GET /auth/github/status` (which
+/// reconciles against GitHub) + SSE (`github.connected/.disconnected/…`).
+/// Lifecycle: NotProvisioned → Provisioned → Connected; KeyError and
+/// AppUnreachable are stuck-but-provisioned states with explicit exits.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum GithubAuthState {
     /// Before bootstrap fetch has resolved.
     #[default]
     Unknown,
-    /// The instance's redirect URLs aren't configured, so neither provisioning
-    /// nor install can run — the operator must set them.
-    NotConfigured,
-    /// URLs are configured but no App exists yet (no manifest row, no config
-    /// key). Offer "Set up GitHub".
+    /// No App exists yet (no manifest row, no config key). Offer "Set up
+    /// GitHub" — URLs derive from the request origin, nothing to configure.
     NotProvisioned,
     /// A stored App registration exists but its private key won't decrypt with
     /// this instance's credential key — provisioned-but-unusable. Re-provision.
     KeyError,
+    /// GitHub answered 401/404 to the App probe: the App was deleted (or its
+    /// key revoked) on GitHub. Offer "Forget App".
+    AppUnreachable {
+        /// `"manifest"` | `"config"` — how the App was provisioned.
+        source: Option<String>,
+        /// Last-known account the App was created under.
+        owner_login: Option<String>,
+    },
     /// An App is provisioned (manifest or config) but not yet installed on any
     /// repositories. Offer "Install on repos".
     Provisioned {
@@ -375,6 +395,9 @@ pub enum GithubAuthState {
         /// Account the App was created under (manifest only).
         owner_login: Option<String>,
     },
+    /// Several live installations exist on GitHub and none is connected —
+    /// the user picks which one this canvas uses.
+    PickInstallation { candidates: Vec<GithubCandidate> },
     /// App installed — agents can act on the installed repos.
     Connected {
         /// Account (org/user) the App is installed on.
@@ -387,6 +410,10 @@ pub enum GithubAuthState {
         /// `"manifest"` | `"config"` — provenance of the resolved App. Only a
         /// `manifest` App can be "forgotten" (deprovisioned) from the UI.
         source: Option<String>,
+        /// The installation is suspended on GitHub — agent tokens will fail.
+        suspended: bool,
+        /// GitHub was unreachable; fields are last-known local state.
+        stale: bool,
     },
 }
 
