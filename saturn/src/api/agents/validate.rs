@@ -9,7 +9,7 @@ pub(super) fn unknown_model_error(model: &str) -> Response {
         StatusCode::BAD_REQUEST,
         "unknown_model",
         &format!(
-            "Model `{}` {}. Use a built-in (haiku/sonnet/opus/kimi), \
+            "Model `{}` {}. Use a built-in id (e.g. claude-opus-4-8, kimi-k3), \
              a `[models.*]` alias, or an `adapter::model` string.",
             model,
             crate::config::UNKNOWN_MODEL_VALUE_DETAIL,

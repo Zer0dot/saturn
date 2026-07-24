@@ -65,7 +65,7 @@ pub struct Config {
     pub tenant: TenantConfig,
     #[serde(default)]
     pub credentials: CredentialsConfig,
-    /// Custom model providers, keyed by CLI/config alias (e.g. "kimi", "local").
+    /// Custom model providers, keyed by CLI/config alias (e.g. "my-kimi", "local").
     #[serde(default)]
     pub models: HashMap<String, ModelConfig>,
     /// Model tier mappings (cheap/normal/powerful → model alias).

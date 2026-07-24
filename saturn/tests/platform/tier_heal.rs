@@ -124,11 +124,15 @@ async fn add_custom_model(
 async fn first_anthropic_key_heals_the_keyless_normal_tier() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     set_key(&app, &cookie, "anthropic").await;
-    // Compile default normal=kimi has no Moonshot key → healed to sonnet;
+    // Compile default normal=kimi-k2.6 has no Moonshot key → healed to sonnet;
     // cheap/powerful already dispatch on the new key and stay put.
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("haiku".into(), "sonnet".into(), "opus".into())
+        (
+            "claude-haiku-4-5".into(),
+            "claude-sonnet-4-6".into(),
+            "claude-opus-4-8".into()
+        )
     );
 }
 
@@ -136,9 +140,11 @@ async fn first_anthropic_key_heals_the_keyless_normal_tier() {
 async fn first_moonshot_key_heals_all_tiers_to_kimi() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     set_key(&app, &cookie, "moonshot").await;
+    // cheap has no Moonshot hint match → falls back to the first kimi row;
+    // powerful heals to the powerful-hinted kimi-k3.
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("kimi".into(), "kimi".into(), "kimi".into())
+        ("kimi-k2.6".into(), "kimi-k2.6".into(), "kimi-k3".into())
     );
 }
 
@@ -149,7 +155,11 @@ async fn custom_provider_model_heals_all_tiers() {
     // Keyed provider with zero models offers no candidates — tiers untouched.
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("haiku".into(), "kimi".into(), "opus".into())
+        (
+            "claude-haiku-4-5".into(),
+            "kimi-k2.6".into(),
+            "claude-opus-4-8".into()
+        )
     );
     add_custom_model(&app, &cookie, &id, "glm-5", None).await;
     assert_eq!(
@@ -170,7 +180,7 @@ async fn dispatchable_tiers_survive_a_second_key() {
     // All three dispatch on the Moonshot key — the new key must not stomp.
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("kimi".into(), "kimi".into(), "kimi".into())
+        ("kimi-k2.6".into(), "kimi-k2.6".into(), "kimi-k3".into())
     );
 }
 
@@ -183,7 +193,7 @@ async fn deleting_a_key_heals_to_the_remaining_provider() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("kimi".into(), "kimi".into(), "kimi".into())
+        ("kimi-k2.6".into(), "kimi-k2.6".into(), "kimi-k3".into())
     );
 }
 
@@ -196,7 +206,11 @@ async fn deleting_last_key_leaves_tiers_alone() {
     // No candidates left — nothing to heal to; tiers keep the healed values.
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("haiku".into(), "sonnet".into(), "opus".into())
+        (
+            "claude-haiku-4-5".into(),
+            "claude-sonnet-4-6".into(),
+            "claude-opus-4-8".into()
+        )
     );
 }
 
@@ -210,7 +224,11 @@ async fn builtin_collision_custom_model_is_not_a_candidate() {
     add_custom_model(&app, &cookie, &id, "kimi-k2.6", None).await;
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("haiku".into(), "kimi".into(), "opus".into())
+        (
+            "claude-haiku-4-5".into(),
+            "kimi-k2.6".into(),
+            "claude-opus-4-8".into()
+        )
     );
 }
 
@@ -268,7 +286,11 @@ async fn removing_custom_model_heals_back_to_builtin() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("haiku".into(), "sonnet".into(), "opus".into())
+        (
+            "claude-haiku-4-5".into(),
+            "claude-sonnet-4-6".into(),
+            "claude-opus-4-8".into()
+        )
     );
 }
 
@@ -282,14 +304,18 @@ async fn deleting_custom_provider_heals_back_to_builtin() {
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("haiku".into(), "sonnet".into(), "opus".into())
+        (
+            "claude-haiku-4-5".into(),
+            "claude-sonnet-4-6".into(),
+            "claude-opus-4-8".into()
+        )
     );
 }
 
 #[tokio::test]
 async fn custom_tier_hints_are_respected() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    set_key(&app, &cookie, "moonshot").await; // kimi×3 keeps adds no-op
+    set_key(&app, &cookie, "moonshot").await; // kimi tiers keep adds no-op
     let pid = create_custom_provider(&app, &cookie, "OpenCode Zen").await;
     add_custom_model(&app, &cookie, &pid, "glm-lite", Some("cheap")).await;
     add_custom_model(&app, &cookie, &pid, "glm-big", Some("powerful")).await;
@@ -310,7 +336,7 @@ async fn custom_tier_hints_are_respected() {
 #[tokio::test]
 async fn fallback_pick_is_first_created_among_hintless_candidates() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    set_key(&app, &cookie, "moonshot").await; // kimi×3 keeps adds no-op
+    set_key(&app, &cookie, "moonshot").await; // kimi tiers keep adds no-op
     let pid = create_custom_provider(&app, &cookie, "OpenCode Zen").await;
     add_custom_model(&app, &cookie, &pid, "glm-first", None).await;
     add_custom_model(&app, &cookie, &pid, "glm-second", None).await;
@@ -336,14 +362,18 @@ async fn explicit_dispatchable_choice_survives_key_mutation() {
         app.clone(),
         TIER_MODELS,
         &cookie,
-        serde_json::json!({"normal": "haiku"}),
+        serde_json::json!({"normal": "claude-haiku-4-5"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     set_key(&app, &cookie, "moonshot").await;
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("haiku".into(), "haiku".into(), "opus".into())
+        (
+            "claude-haiku-4-5".into(),
+            "claude-haiku-4-5".into(),
+            "claude-opus-4-8".into()
+        )
     );
 }
 
@@ -351,20 +381,20 @@ async fn explicit_dispatchable_choice_survives_key_mutation() {
 async fn explicit_broken_choice_is_healed_on_next_key_mutation() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     set_key(&app, &cookie, "moonshot").await;
-    // Valid alias, but no Anthropic key — POST accepts it (syntax-only check).
+    // Valid model id, but no Anthropic key — POST accepts it (syntax-only check).
     let resp = post_json(
         app.clone(),
         TIER_MODELS,
         &cookie,
-        serde_json::json!({"normal": "sonnet"}),
+        serde_json::json!({"normal": "claude-sonnet-4-6"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    assert_eq!(tiers(&app, &cookie).await.1, "sonnet");
+    assert_eq!(tiers(&app, &cookie).await.1, "claude-sonnet-4-6");
     set_key(&app, &cookie, "moonshot").await; // any key mutation re-runs heal
     assert_eq!(
         tiers(&app, &cookie).await,
-        ("kimi".into(), "kimi".into(), "kimi".into())
+        ("kimi-k2.6".into(), "kimi-k2.6".into(), "kimi-k3".into())
     );
 }
 
@@ -401,7 +431,12 @@ async fn heal_emits_per_tier_sse_events() {
             set_by_user_id,
         } = event
         {
-            assert_eq!(model.as_deref(), Some("kimi"));
+            let expected = if tier == "powerful" {
+                "kimi-k3"
+            } else {
+                "kimi-k2.6"
+            };
+            assert_eq!(model.as_deref(), Some(expected));
             // Heal is a system action even when a user's mutation triggered
             // it; the client keys its notice toast on this attribution.
             assert_eq!(set_by_user_id, "system");
@@ -409,8 +444,8 @@ async fn heal_emits_per_tier_sse_events() {
             healed_tiers.push(tier);
         }
     }
-    // normal=kimi became dispatchable with the key itself — only the two
-    // tiers still pointing at keyless Anthropic aliases get healed.
+    // normal=kimi-k2.6 became dispatchable with the key itself — only the two
+    // tiers still pointing at keyless Anthropic models get healed.
     healed_tiers.sort();
     assert_eq!(healed_tiers, vec!["cheap", "powerful"]);
 }

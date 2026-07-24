@@ -12,7 +12,6 @@ use crate::net::api;
 pub fn ModelRowEditor(
     model_key: String,
     concrete_id: String,
-    aliases: Vec<String>,
     current: Option<ModelContextOverride>,
     global: GlobalContextConfig,
 ) -> Element {
@@ -52,11 +51,7 @@ pub fn ModelRowEditor(
         synced.set(Some((model_key.clone(), current.clone())));
     }
 
-    let title = if aliases.is_empty() {
-        concrete_id.clone()
-    } else {
-        format!("{} · {}", concrete_id, aliases.join(", "))
-    };
+    let title = concrete_id.clone();
     let has_override = current.is_some();
 
     let max_val = max_input.read().clone();

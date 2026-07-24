@@ -440,17 +440,17 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
   "system_prompt": "string",       // optional, per-agent system prompt addendum
-  "model": "string",               // optional, model alias OR namespaced genai string
+  "model": "string",               // optional, model id OR namespaced genai string
   "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high" (null = inherit global default)
 }
 ```
 
 The `model` field accepts the same value space as `POST /settings/tier-models`:
-- A built-in value from `GET /models` — a floating tier alias (`haiku`/`sonnet`/`opus`/`kimi`, always-latest) or a pinned concrete version (`claude-opus-4-8`, never drifts).
+- A built-in id from `GET /models` — a provider-recognized model name (`claude-opus-4-8`, `kimi-k3`). There are no client-side floating aliases; Anthropic's undated ids float to the newest snapshot provider-side.
 - An operator-defined `[models.*]` alias from `saturn.toml`.
 - A raw namespaced genai string (e.g. `openai::gpt-4o`).
 
-Stored verbatim; the dispatcher resolves the alias on each turn so operator
+Stored verbatim; the dispatcher resolves the value on each turn so operator
 `[models.*]` edits flow through to existing agents without re-creating them.
 Typos are rejected synchronously on write — see the status table below.
 
@@ -481,13 +481,13 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
-  "model": "string",               // optional, model alias OR namespaced genai string
+  "model": "string",               // optional, model id OR namespaced genai string
   "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high" (null = inherit global default)
 }
 ```
 
 The `model` field accepts the same value space as `POST /agents` — see that
-endpoint for the full alias resolution contract. Typos are rejected with
+endpoint for the full model resolution contract. Typos are rejected with
 400 `unknown_model` (the previous stored value is unchanged on rejection).
 `reasoning_effort` is validated against `off`/`low`/`medium`/`high`
 (400 `invalid_reasoning_effort` otherwise); `null`/omitted leaves it inheriting
@@ -1585,16 +1585,14 @@ Per fire, the full uncapped stdout writes to `<workspace>/.watcher/<integration_
 
 Built-in model registry surfaced to the visualizer so it can render the spawn-picker dropdown without hardcoding the model list, provider mapping, or display labels.
 
-**Catalog shape:** two kinds of built-in entry, distinguished by `is_alias`:
-- **Floating aliases** (`is_alias: true`) — tier shortcuts (`haiku` / `sonnet` / `opus` / `kimi`) whose `genai_name` re-points to the newest release. The `[tiers]` defaults reference these by `id`.
-- **Pinned versions** (`is_alias: false`) — immutable concrete versions (`claude-opus-4-7`, `claude-opus-4-8`, …). An agent pinned to one never drifts when an alias floats; old and new versions of a family both appear.
+**Catalog shape:** every built-in entry is a provider-recognized model id (`claude-opus-4-8`, `kimi-k3`, …); old and new versions of a family both appear so agents can pin either. There are no client-side floating aliases — Anthropic's undated ids float to the newest dated snapshot provider-side; providers without alias semantics (Moonshot) list plain versions. The `[tiers]` defaults reference entries by `id`.
 
 DB-registered custom-provider models are also enumerated (`source: "custom"`). Operator `[models.*]` entries in `saturn.toml` are NOT enumerated.
 
 **Anthropic discovery:** when an Anthropic key is set, Saturn fetches the Anthropic Models API in the background (on startup and after a successful anthropic `POST /provider-keys`; pagination followed page-by-page up to a safety cap — a runaway cursor fails the refresh and keeps the previous set) and merges the result:
 
-- A discovered id not in the built-in registry appears as a new entry (`source: "discovered"`, provider `anthropic`, label from the provider's `display_name`, no tier hint, not recommended, not an alias) and is immediately dispatchable/valid everywhere a model value is accepted (`POST /agents`, tier settings, context overrides).
-- A discovered id already in the registry — exactly, or as a dated snapshot of a built-in genai name (`<genai_name>-YYYYMMDD`, the shape the Anthropic API uses for some generations) — keeps its built-in entry (aliases, tier hints, flags) but gains the context metadata (`max_input_tokens` / `max_output_tokens`); floating aliases pointing at that id carry the metadata too, and no duplicate `discovered` row appears. An exact-id match wins over a dated snapshot when both are listed.
+- A discovered id not in the built-in registry appears as a new entry (`source: "discovered"`, provider `anthropic`, label from the provider's `display_name`, no tier hint, not recommended) and is immediately dispatchable/valid everywhere a model value is accepted (`POST /agents`, tier settings, context overrides).
+- A discovered id already in the registry — exactly, or as a dated snapshot of a built-in genai name (`<genai_name>-YYYYMMDD`, the shape the Anthropic API uses for some generations) — keeps its built-in entry (tier hints, flags) but gains the context metadata (`max_input_tokens` / `max_output_tokens`); no duplicate `discovered` row appears. An exact-id match wins over a dated snapshot when both are listed.
 - A successful refresh **replaces** the previous discovered set — retired ids drop out (built-ins are never removed). A failed refresh keeps the last successful set, which persists across restarts.
 
 Discovery is Anthropic-only; other providers keep the static registry.
@@ -1607,15 +1605,14 @@ Discovery is Anthropic-only; other providers keep the static registry.
 {
   "models": [
     {
-      "id": "opus",
+      "id": "claude-opus-4-8",
       "genai_name": "claude-opus-4-8",
       "provider": "anthropic",
-      "label": "Claude Opus (latest)",
+      "label": "Claude Opus 4.8",
       "group": "Anthropic",
       "source": "builtin",
       "tier_hint": "powerful",
       "recommended": true,
-      "is_alias": true,
       "dispatchable": true,
       "max_input_tokens": 200000,
       "max_output_tokens": 64000
@@ -1630,15 +1627,14 @@ Discovery is Anthropic-only; other providers keep the static registry.
       "source": "custom",
       "tier_hint": null,
       "recommended": false,
-      "is_alias": false,
       "dispatchable": true
     }
   ]
 }
 ```
 
-- `id` — what `POST /agents` / `PUT /agents/{id}` accept in the `model` field: a floating alias (`opus`) or a pinned version (`claude-opus-4-8`).
-- `genai_name` — fully resolved genai model string. Bare (`"claude-opus-4-8"`) for native-adapter entries; namespaced (`"openai::kimi-k2.6"`) for entries that need alias-level routing (custom endpoint, alias-specific BYOK provider). A floating alias shares its `genai_name` with the pinned row it currently points at.
+- `id` — what `POST /agents` / `PUT /agents/{id}` accept in the `model` field (e.g. `claude-opus-4-8`, `kimi-k3`).
+- `genai_name` — fully resolved genai model string. Bare (`"claude-opus-4-8"`) for native-adapter entries; namespaced (`"openai::kimi-k3"`) for entries that need entry-level routing (custom endpoint, entry-specific BYOK provider).
 - `provider` — BYOK slot that backs the entry, or `"custom"` for custom-provider models. For built-ins, matches the `provider` field on `/provider-keys`.
 - `label` — human-readable display name for the dropdown.
 - `group` — display grouping for the picker (provider family, or custom provider name).
@@ -1646,11 +1642,10 @@ Discovery is Anthropic-only; other providers keep the static registry.
 - `source` — `"builtin"` | `"discovered"` | `"custom"`.
 - `tier_hint` — display grouping hint (`cheap` | `normal` | `powerful`) or `null`. Display-only; not the `[tiers]` system.
 - `recommended` — featured in the picker's "Recommended" section.
-- `is_alias` — `true` for a floating tier shortcut (always-latest), `false` for a pinned concrete version, a discovered model, or a custom model. Lets the picker separate "latest" shortcuts from explicit version choices.
 - `dispatchable` — `true` iff the entry's `provider` BYOK slot is populated. Server-computed snapshot at request time; cross-referenced against `GET /provider-keys`.
 - `max_input_tokens` / `max_output_tokens` — context window and output cap from Anthropic discovery; **absent** when unknown (custom models, non-discovered built-ins, older Saturn). Clients must treat missing fields as unknown.
 
-Order matches the compile-time registry: floating aliases first, then pinned versions grouped by family, then discovered-only Anthropic models, then custom-provider models. Visualizer regroups for display.
+Order matches the compile-time registry (grouped by family, newest mainline first — the same order tier-heal prefers), then discovered-only Anthropic models, then custom-provider models. Visualizer regroups for display.
 
 **Status:** 200 on success, 401 without session.
 
@@ -1666,16 +1661,16 @@ Names the BYOK slot whose mutation triggered the change. Visualizer re-fetches `
 
 ## Tier-model settings
 
-Per-tier model aliases (cheap/normal/powerful) and the default-tier selector live in the `settings` table. Reads/writes go through `AppState.tiers: Arc<RwLock<ResolvedTiers>>` so settings mutations are visible to the dispatcher on the very next agent turn — no restart needed.
+Per-tier model values (cheap/normal/powerful) and the default-tier selector live in the `settings` table. Reads/writes go through `AppState.tiers: Arc<RwLock<ResolvedTiers>>` so settings mutations are visible to the dispatcher on the very next agent turn — no restart needed.
 
-Stored values are **alias strings as POSTed** (e.g. `"kimi"`, `"haiku"`, or a raw namespaced `"openai::gpt-4o"`). The runtime resolves aliases to genai model strings via the merged-built-ins-plus-`[models.*]` map.
+Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haiku-4-5"`, or a raw namespaced `"openai::gpt-4o"`). The runtime resolves values to genai model strings via the merged-built-ins-plus-`[models.*]` map.
 
-**Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed at a dispatchable one — built-in aliases whose BYOK slot is set first, then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Each re-pointed tier persists to `settings` and emits `settings.tier_models_updated`. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
+**Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed at a dispatchable one — built-in models whose BYOK slot is set first (registry order = preference order), then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Each re-pointed tier persists to `settings` and emits `settings.tier_models_updated`. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | /settings/tier-models | Read current per-tier aliases |
-| POST | /settings/tier-models | Upsert one or more tier aliases (sparse) |
+| GET | /settings/tier-models | Read current per-tier model values |
+| POST | /settings/tier-models | Upsert one or more tier model values (sparse) |
 | DELETE | /settings/tier-models/{tier} | Revert a single tier to `saturn.toml`/compile default |
 | GET | /settings/models/default | Read the current default-tier selector |
 | POST | /settings/models/default | Set the default-tier selector |
@@ -1684,7 +1679,7 @@ Stored values are **alias strings as POSTed** (e.g. `"kimi"`, `"haiku"`, or a ra
 
 ### GET /settings/tier-models
 
-**Response:** `{cheap: string, normal: string, powerful: string}` — alias strings as last POSTed, or the `saturn.toml [tiers]` / compile-time default when nothing is stored. Compile defaults are all `"kimi"`.
+**Response:** `{cheap: string, normal: string, powerful: string}` — model strings as last POSTed, or the `saturn.toml [tiers]` / compile-time default when nothing is stored. Compile defaults: `"claude-haiku-4-5"` / `"kimi-k2.6"` / `"claude-opus-4-8"`.
 
 **Status:** 200, 401.
 
@@ -1692,9 +1687,9 @@ Stored values are **alias strings as POSTed** (e.g. `"kimi"`, `"haiku"`, or a ra
 
 **Body:** `{cheap?: string, normal?: string, powerful?: string}` — sparse; only sent keys get upserted.
 
-Each provided alias must resolve via the merged models map (built-in aliases `haiku`/`sonnet`/`opus`/`kimi` + operator `[models.*]` entries) OR be a namespaced genai model name (`adapter::model`). Typos fail at this boundary.
+Each provided value must be a built-in id (e.g. `claude-opus-4-8`, `kimi-k3`), an operator `[models.*]` entry, OR a namespaced genai model name (`adapter::model`). Typos fail at this boundary.
 
-**Status:** 204 (success), 400 (`unknown_model` — alias doesn't resolve; `empty_body` — no fields), 401 (no session).
+**Status:** 204 (success), 400 (`unknown_model` — value doesn't resolve; `empty_body` — no fields), 401 (no session).
 
 ### DELETE /settings/tier-models/{tier}
 
@@ -1728,7 +1723,7 @@ Emitted on every `POST /settings/tier-models` (per tier — one event per modifi
 { "tier": "normal", "model": "haiku", "set_by_user_id": "user-xyz" }
 ```
 
-`model` is the alias string as POSTed. On DELETE, `model` is `null` — signal to the visualizer that the tier reverted to its `saturn.toml`/compile default. Direct POST/DELETE events carry the acting user's id in `set_by_user_id`; self-heal re-points always carry `"system"` (clients key their heal notice on that attribution).
+`model` is the model string as POSTed. On DELETE, `model` is `null` — signal to the visualizer that the tier reverted to its `saturn.toml`/compile default. Direct POST/DELETE events carry the acting user's id in `set_by_user_id`; self-heal re-points always carry `"system"` (clients key their heal notice on that attribution).
 
 ### SSE: `settings.default_tier_updated`
 
@@ -1764,9 +1759,9 @@ Per-model overrides for the global `[context]` config (`max_tokens` / `compact_t
 
 A corrupt stored blob degrades to *no overrides* for reads and startup (WARN log), but POST/DELETE return 500 instead of rebuilding the map from empty (which would silently discard every stored override). Recovery is manual: fix or delete the `model_context_overrides` row in the `settings` table.
 
-Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value (alias, pinned version, namespaced genai name) and resolve it to the concrete key first, so an alias and its target share one override — set via `"kimi"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way.
+Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value (built-in id, namespaced genai name) and resolve it to the canonical key first, so a bare id and its namespaced form share one override — set via `"kimi-k2.6"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way.
 
-Per-field resolution at dispatch: **user override > discovered metadata > global `[context]`**. For a model with Anthropic-discovered metadata and no override, the effective `max_tokens` is the discovered context window and the effective `compact_threshold` defaults to 80% of the effective max; without discovery, unset fields fall back to the global values. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies (the tail is never discovery-seeded). If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction. Aliases resolve to concrete ids before resolution, so agents pinned to a floating alias pick up discovered metadata automatically.
+Per-field resolution at dispatch: **user override > discovered metadata > global `[context]`**. For a model with Anthropic-discovered metadata and no override, the effective `max_tokens` is the discovered context window and the effective `compact_threshold` defaults to 80% of the effective max; without discovery, unset fields fall back to the global values. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies (the tail is never discovery-seeded). If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction. Model ids resolve to their genai strings before resolution, so agents pinned to a bare built-in id pick up discovered metadata automatically.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -1797,13 +1792,13 @@ Override objects are sparse — only stored fields appear. `global` carries the 
 
 **Body:** `{model: string, max_tokens?: number, compact_threshold?: number, retain_percent?: number}`.
 
-Replaces `model`'s override with **exactly** the provided fields (omitted fields revert to global fallback — not merged with the previous override). `model` must resolve via the registry or `[models.*]`; it is resolved to the concrete key before storing. Because the key is the *resolved* string, an override stops applying (falls back to global) if an operator later re-points that alias at a different concrete model — re-create it under the new target.
+Replaces `model`'s override with **exactly** the provided fields (omitted fields revert to global fallback — not merged with the previous override). `model` must resolve via the registry or `[models.*]`; it is resolved to the canonical key before storing. Because the key is the *resolved* string, an override stops applying (falls back to global) if an operator later re-points a `[models.*]` entry at a different concrete model — re-create it under the new target.
 
 **Status:** 204 (success), 400 (`unknown_model`; `empty_override` — all three fields absent; `invalid_max_tokens` / `invalid_compact_threshold` — below 1000; `invalid_retain_percent` — outside 1–90; `contradictory_override` — `compact_threshold >= max_tokens`, checked against the override's `max_tokens`, else the model's discovered window, else the global default), 401. Negative or fractional numeric fields fail JSON body deserialization before validation (4xx axum rejection, no `code`).
 
 ### DELETE /settings/model-context/{model}
 
-Resolves `{model}` (alias → concrete) and removes the override. `{model}` is one path segment — percent-encode keys containing `/` (e.g. `openai%3A%3Amoonshotai%2Fkimi-k2`).
+Resolves `{model}` (bare id → canonical key) and removes the override. `{model}` is one path segment — percent-encode keys containing `/` (e.g. `openai%3A%3Amoonshotai%2Fkimi-k2`).
 
 **Status:** 204 (success), 401, 404 (`no_override` — nothing stored for the resolved model).
 
@@ -1823,7 +1818,7 @@ Bring-your-own-key endpoints for LLM provider API keys (Anthropic, OpenAI, Groq,
 
 The deployment model is **BYOK-only**: there is no operator-env fallback for built-in adapters. If no key is set for the provider an agent needs, the next dispatch flips that agent to `errored` with an actionable message. Custom-model `[models.X.api_key_env]` configs are unaffected (env-read path still works).
 
-Moonshot is alias-routed rather than adapter-routed — the `kimi` model alias dispatches through the OpenAI adapter with a Moonshot endpoint, so the resolver picks the Moonshot BYOK slot off the alias's `byok_provider` field, never off `AdapterKind::OpenAI`. Real-OpenAI dispatches (gpt-4o, etc.) continue to read the OpenAI BYOK slot.
+Moonshot is entry-routed rather than adapter-routed — the kimi models dispatch through the OpenAI adapter with a Moonshot endpoint, so the resolver picks the Moonshot BYOK slot off the entry's `byok_provider` field, never off `AdapterKind::OpenAI`. Real-OpenAI dispatches (gpt-4o, etc.) continue to read the OpenAI BYOK slot.
 
 Keys are stored canvas-globally (one row per provider; last writer wins) — there is no per-user routing in this version. Per-user routing is deferred to the multiplayer pivot.
 

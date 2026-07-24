@@ -50,32 +50,32 @@ async fn put_agent(
 }
 
 #[tokio::test]
-async fn post_agent_accepts_builtin_alias_kimi() {
+async fn post_agent_accepts_builtin_id_kimi_k3() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = post_agent(
         &app,
         &cookie,
-        serde_json::json!({"title": "kimi-alias-test", "model": "kimi"}),
+        serde_json::json!({"title": "kimi-id-test", "model": "kimi-k3"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let body = body_json(resp).await;
     // Stored verbatim — dispatcher must resolve via `Config::resolve_model`.
-    assert_eq!(body["model"], "kimi");
+    assert_eq!(body["model"], "kimi-k3");
 }
 
 #[tokio::test]
-async fn post_agent_accepts_bare_builtin_alias_haiku() {
+async fn post_agent_accepts_bare_builtin_id_haiku() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = post_agent(
         &app,
         &cookie,
-        serde_json::json!({"title": "haiku-alias-test", "model": "haiku"}),
+        serde_json::json!({"title": "haiku-id-test", "model": "claude-haiku-4-5"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let body = body_json(resp).await;
-    assert_eq!(body["model"], "haiku");
+    assert_eq!(body["model"], "claude-haiku-4-5");
 }
 
 #[tokio::test]
@@ -90,6 +90,24 @@ async fn post_agent_accepts_namespaced_genai_name() {
     assert_eq!(resp.status(), StatusCode::CREATED);
     let body = body_json(resp).await;
     assert_eq!(body["model"], "openai::gpt-4o");
+}
+
+#[tokio::test]
+async fn post_agent_rejects_removed_floating_aliases() {
+    // The alias system is gone — `kimi`/`opus`-style ids must 400, not
+    // store-and-misroute (bare `kimi` would reach genai as an Ollama model).
+    let (app, _pool, cookie) = test_app_authed().await;
+    for alias in ["kimi", "haiku", "sonnet", "opus"] {
+        let resp = post_agent(
+            &app,
+            &cookie,
+            serde_json::json!({"title": format!("alias-{alias}"), "model": alias}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "alias `{alias}`");
+        let body = body_json(resp).await;
+        assert_eq!(body["code"], "unknown_model");
+    }
 }
 
 #[tokio::test]
@@ -157,28 +175,28 @@ async fn post_agent_accepts_null_model() {
 }
 
 #[tokio::test]
-async fn put_agent_accepts_builtin_alias_kimi() {
+async fn put_agent_accepts_builtin_id_kimi_k3() {
     let (app, pool, cookie) = test_app_authed().await;
     let agent = create_test_agent(&pool, "rename-target", None).await;
     let resp = put_agent(
         &app,
         &cookie,
         &agent.id,
-        serde_json::json!({"model": "kimi"}),
+        serde_json::json!({"model": "kimi-k3"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
-    assert_eq!(body["model"], "kimi");
+    assert_eq!(body["model"], "kimi-k3");
 }
 
 #[tokio::test]
-async fn put_agent_rejects_unknown_alias_and_preserves_existing() {
+async fn put_agent_rejects_unknown_model_and_preserves_existing() {
     let (app, pool, cookie) = test_app_authed().await;
     let create = post_agent(
         &app,
         &cookie,
-        serde_json::json!({"title": "stable-model", "model": "kimi"}),
+        serde_json::json!({"title": "stable-model", "model": "kimi-k3"}),
     )
     .await;
     assert_eq!(create.status(), StatusCode::CREATED);
@@ -200,7 +218,7 @@ async fn put_agent_rejects_unknown_alias_and_preserves_existing() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(fetched.model.as_deref(), Some("kimi"));
+    assert_eq!(fetched.model.as_deref(), Some("kimi-k3"));
 }
 
 #[tokio::test]

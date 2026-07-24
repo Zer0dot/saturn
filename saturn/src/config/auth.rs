@@ -142,7 +142,7 @@ mod tests {
     use crate::config::{ModelOverride, ModelOverridesMap};
 
     #[test]
-    fn dispatch_provider_honors_alias_byok_override() {
+    fn dispatch_provider_honors_builtin_byok_override() {
         let mut overrides = ModelOverridesMap::default();
         overrides.insert(
             "openai::kimi-k2.6".to_string(),
@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(
             resolve_dispatch_provider(&overrides, "openai::kimi-k2.6"),
             Some(ProviderName::Moonshot),
-            "kimi-style alias must resolve to its byok_provider, not the OpenAI adapter"
+            "kimi-style entry must resolve to its byok_provider, not the OpenAI adapter"
         );
     }
 

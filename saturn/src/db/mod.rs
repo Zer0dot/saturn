@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 15;
+pub const LATEST_MIGRATION_ID: i64 = 16;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -74,6 +74,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             include_str!("../../migrations/014_agent_history_seq.sql"),
         ),
         (15, include_str!("../../migrations/015_sessions.sql")),
+        (
+            16,
+            include_str!("../../migrations/016_concrete_model_ids.sql"),
+        ),
     ];
 
     for (id, schema) in migrations {
@@ -110,8 +114,12 @@ mod tests {
             .connect_with(SqliteConnectOptions::new().filename(":memory:"))
             .await
             .unwrap();
-        sqlx::query(
-            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+        // Minimal stubs for the tables later data migrations (016) touch.
+        sqlx::raw_sql(
+            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
+             CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .execute(&pool)
         .await
@@ -135,6 +143,70 @@ mod tests {
         assert_eq!(has_sessions, 1, "sessions table must exist after upgrade");
     }
 
+    /// Pre-016 DBs hold floating alias ids (`kimi`, `opus`, …); the migration
+    /// must rewrite them to the concrete model each alias last pointed at.
+    #[tokio::test]
+    async fn concrete_model_ids_migration_rewrites_stored_aliases() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(":memory:")
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        run_migrations(&pool).await.unwrap();
+
+        sqlx::raw_sql(
+            "INSERT INTO agents (id, title, status, model, skill_scout_model, last_activity, created_at)
+             VALUES ('a1', 'T', 'idle', 'kimi', 'haiku', 0, 0);
+             INSERT INTO agents (id, title, status, model, last_activity, created_at)
+             VALUES ('a2', 'U', 'idle', 'openai::gpt-4o', 0, 0);
+             INSERT INTO settings (key, value) VALUES ('tier_normal', 'kimi');
+             INSERT INTO settings (key, value) VALUES ('tier_powerful', 'opus');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Re-run 016 over the seeded legacy rows via the real runner.
+        sqlx::query("DELETE FROM schema_migrations WHERE id = 16")
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_migrations(&pool).await.unwrap();
+
+        let model: String = sqlx::query_scalar("SELECT model FROM agents WHERE id = 'a1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(model, "kimi-k2.6");
+        let scout: String =
+            sqlx::query_scalar("SELECT skill_scout_model FROM agents WHERE id = 'a1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(scout, "claude-haiku-4-5");
+        let untouched: String = sqlx::query_scalar("SELECT model FROM agents WHERE id = 'a2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(untouched, "openai::gpt-4o");
+        let normal: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'tier_normal'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(normal, "kimi-k2.6");
+        let powerful: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'tier_powerful'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(powerful, "claude-opus-4-8");
+    }
+
     /// The rebuild copies each rowid into `seq` verbatim (gaps included, since `ephemeral_history_snapshot_rowid` references them) and seeds AUTOINCREMENT past the max so later inserts keep ascending.
     #[tokio::test]
     async fn agent_history_seq_migration_preserves_rowids_and_continues_past_max() {
@@ -148,9 +220,12 @@ mod tests {
             .await
             .unwrap();
 
-        // Old implicit-rowid shape with migrations 1..=13 marked applied, so run_migrations executes only the rebuild.
+        // Old implicit-rowid shape with migrations 1..=13 marked applied, so
+        // run_migrations executes the rebuild (+ later data migrations).
         sqlx::raw_sql(
-            "CREATE TABLE agents (id TEXT PRIMARY KEY);
+            "CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
+             CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE agent_history (
                  id TEXT PRIMARY KEY,
                  agent_id TEXT NOT NULL,

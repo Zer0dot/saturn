@@ -324,7 +324,6 @@ fn ProviderRow(
                                     key: "{row.key}",
                                     model_key: row.key.clone(),
                                     concrete_id: row.concrete_id.clone(),
-                                    aliases: row.aliases.clone(),
                                     current: overrides.get(&row.key).cloned(),
                                     global: placeholder_defaults_for(&global, discovered.get(&row.key), overrides.get(&row.key).and_then(|o| o.max_tokens)),
                                 }
@@ -485,7 +484,6 @@ fn CustomProviderRow(
                                     key: "{row.key}",
                                     model_key: row.key.clone(),
                                     concrete_id: row.concrete_id.clone(),
-                                    aliases: row.aliases.clone(),
                                     current: overrides.get(&row.key).cloned(),
                                     global: placeholder_defaults_for(&global, discovered.get(&row.key), overrides.get(&row.key).and_then(|o| o.max_tokens)),
                                 }

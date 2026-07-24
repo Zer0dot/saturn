@@ -1037,27 +1037,30 @@ fn validate_model_config_accepts_either_field_alone() {
 }
 
 #[test]
-fn builtin_kimi_alias_resolves_to_moonshot_endpoint_and_k26_model() {
+fn builtin_kimi_ids_resolve_to_moonshot_endpoint_and_models() {
     let cfg = saturn::config::Config::default();
-    let resolved = cfg.resolve_model("kimi");
-    assert_eq!(
-        resolved, "openai::kimi-k2.6",
-        "built-in kimi alias must resolve to the Moonshot-shaped genai model string"
-    );
+    for (id, genai_name) in [
+        ("kimi-k2.6", "openai::kimi-k2.6"),
+        ("kimi-k3", "openai::kimi-k3"),
+    ] {
+        assert_eq!(
+            cfg.resolve_model(id),
+            genai_name,
+            "built-in {id} must resolve to the Moonshot-shaped genai model string"
+        );
 
-    let merged = cfg.merged_models();
-    let mc = merged
-        .get("kimi")
-        .expect("kimi alias must be in merged map");
-    assert_eq!(mc.adapter, "openai");
-    assert_eq!(mc.model_name, "kimi-k2.6");
-    assert_eq!(
-        mc.endpoint.as_deref(),
-        Some("https://api.moonshot.ai/v1/"),
-        "built-in kimi alias must point at the Moonshot endpoint"
-    );
-    assert_eq!(mc.byok_provider, Some(ProviderName::Moonshot));
-    assert!(mc.api_key_env.is_none());
+        let merged = cfg.merged_models();
+        let mc = merged.get(id).expect("kimi id must be in merged map");
+        assert_eq!(mc.adapter, "openai");
+        assert_eq!(mc.model_name, id);
+        assert_eq!(
+            mc.endpoint.as_deref(),
+            Some("https://api.moonshot.ai/v1/"),
+            "built-in {id} must point at the Moonshot endpoint"
+        );
+        assert_eq!(mc.byok_provider, Some(ProviderName::Moonshot));
+        assert!(mc.api_key_env.is_none());
+    }
 }
 
 #[test]

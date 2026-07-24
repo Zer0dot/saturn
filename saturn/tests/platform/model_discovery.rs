@@ -443,7 +443,6 @@ async fn get_models_merges_discovered_entries_with_builtins() {
     assert_eq!(nova["provider"], "anthropic");
     assert_eq!(nova["group"], "Anthropic");
     assert_eq!(nova["label"], "claude-nova-1 (display)");
-    assert_eq!(nova["is_alias"], false);
     assert_eq!(nova["recommended"], false);
     assert_eq!(nova["tier_hint"], serde_json::Value::Null);
     assert_eq!(nova["dispatchable"], true);
@@ -460,12 +459,8 @@ async fn get_models_merges_discovered_entries_with_builtins() {
     assert_eq!(opus_rows[0]["source"], "builtin");
     assert_eq!(opus_rows[0]["label"], "Claude Opus 4.8");
     assert_eq!(opus_rows[0]["max_input_tokens"], 300_000);
-    // The floating alias pointing at that id carries the metadata too.
-    let opus_alias = models.iter().find(|m| m["id"] == "opus").unwrap();
-    assert_eq!(opus_alias["is_alias"], true);
-    assert_eq!(opus_alias["max_input_tokens"], 300_000);
     // Non-discovered builtins expose no metadata fields.
-    let kimi = models.iter().find(|m| m["id"] == "kimi").unwrap();
+    let kimi = models.iter().find(|m| m["id"] == "kimi-k2.6").unwrap();
     assert!(kimi.get("max_input_tokens").is_none());
 }
 

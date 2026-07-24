@@ -422,13 +422,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Merged-models overrides map, shared (same alias routing) by the genai
+    // Merged-models overrides map, shared (same model routing) by the genai
     // resolver and pre-LLM gate — else the gate could false-halt a built-in
-    // alias like `kimi`. Arc<RwLock>: custom-provider CRUD rewrites it live.
+    // like `kimi-k3`. Arc<RwLock>: custom-provider CRUD rewrites it live.
     let merged_models = config.merged_models();
     let mut overrides_map = saturn::config::build_models_overrides(&merged_models);
     // Built-in/operator entries win a genai-name collision — a custom model
-    // can't shadow a built-in alias (e.g. `kimi`).
+    // can't shadow a built-in (e.g. `kimi-k3`).
     let custom_models = saturn::db::list_custom_model_overrides(&pool, &credential_key).await?;
     saturn::config::overlay_custom_models(&mut overrides_map, custom_models);
     let models_overrides = std::sync::Arc::new(std::sync::RwLock::new(overrides_map));

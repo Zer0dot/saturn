@@ -78,9 +78,9 @@ pub struct DispatcherConfig {
     pub idle_timeout_secs: u64,
 }
 
-/// Model tier configuration — maps tier names to model aliases, resolved
-/// via `Config::resolve_model()` (built-in aliases like "haiku"/"sonnet"/
-/// "opus", custom `[models.*]` aliases, or raw genai model names).
+/// Model tier configuration — maps tier names to model values, resolved
+/// via `Config::resolve_model()` (built-in ids like "claude-opus-4-8",
+/// operator `[models.*]` entries, or raw genai model names).
 #[derive(Debug, Clone, Deserialize)]
 pub struct TiersConfig {
     #[serde(default = "default_tier_cheap")]
@@ -728,15 +728,15 @@ fn default_default_model() -> String {
 }
 
 fn default_tier_cheap() -> String {
-    "haiku".into()
+    "claude-haiku-4-5".into()
 }
 
 fn default_tier_normal() -> String {
-    "kimi".into()
+    "kimi-k2.6".into()
 }
 
 fn default_tier_powerful() -> String {
-    "opus".into()
+    "claude-opus-4-8".into()
 }
 
 fn default_reasoning_effort() -> String {

@@ -1,12 +1,12 @@
 use serde::Deserialize;
 
-/// One entry in `GET /models` — server-driven catalog of built-in aliases,
-/// pinned versions, and custom-provider models. Operator `[models.*]`
-/// aliases from `saturn.toml` are NOT enumerated.
+/// One entry in `GET /models` — server-driven catalog of built-in models
+/// and custom-provider models. Operator `[models.*]` aliases from
+/// `saturn.toml` are NOT enumerated.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ModelEntry {
-    /// Selectable value — alias, pinned version, or custom-provider genai
-    /// name; what `POST /agents` / `POST /settings/tier-models` accept.
+    /// Selectable value — built-in id or custom-provider genai name; what
+    /// `POST /agents` / `POST /settings/tier-models` accept.
     pub id: String,
     /// Fully-resolved genai model string (server resolves at dispatch time).
     #[allow(dead_code)]
@@ -26,9 +26,6 @@ pub struct ModelEntry {
     pub provider_id: Option<String>,
     /// Server-computed snapshot: `true` iff `provider`'s BYOK slot is set.
     pub dispatchable: bool,
-    /// Floating tier shortcut (always-latest) vs pinned version/custom model.
-    #[serde(default)]
-    pub is_alias: bool,
     /// Context window from provider discovery; absent on older Saturn or
     /// models without discovered metadata.
     #[serde(default)]
@@ -88,40 +85,18 @@ impl ModelsState {
     }
 
     /// One row per concrete dispatchable model, keyed by `genai_name`;
-    /// floating aliases collapse into their target's row (registry order).
+    /// entries sharing a genai name (bare vs namespaced) share one row.
     pub fn model_context_rows(&self) -> Vec<super::ModelContextRow> {
         let mut rows: Vec<super::ModelContextRow> = Vec::new();
         for m in self.models.iter().filter(|m| m.dispatchable) {
-            match rows.iter_mut().find(|r| r.key == m.genai_name) {
-                Some(row) => {
-                    if m.is_alias {
-                        row.aliases.push(m.id.clone());
-                    } else if row.concrete_id.is_empty() {
-                        // Alias arrived first (registry order); backfill concrete.
-                        row.concrete_id = m.id.clone();
-                        row.label = m.label.clone();
-                    }
-                }
-                None => {
-                    let (concrete_id, label, aliases) = if m.is_alias {
-                        (String::new(), m.label.clone(), vec![m.id.clone()])
-                    } else {
-                        (m.id.clone(), m.label.clone(), Vec::new())
-                    };
-                    rows.push(super::ModelContextRow {
-                        key: m.genai_name.clone(),
-                        concrete_id,
-                        label,
-                        aliases,
-                    });
-                }
+            if rows.iter().any(|r| r.key == m.genai_name) {
+                continue;
             }
-        }
-        // Alias-only groups (target row not dispatchable) show the key itself.
-        for row in &mut rows {
-            if row.concrete_id.is_empty() {
-                row.concrete_id = row.key.clone();
-            }
+            rows.push(super::ModelContextRow {
+                key: m.genai_name.clone(),
+                concrete_id: m.id.clone(),
+                label: m.label.clone(),
+            });
         }
         rows
     }
@@ -181,19 +156,12 @@ mod tests {
             group: provider.into(),
             provider_id: None,
             dispatchable,
-            is_alias: false,
             max_input_tokens: None,
             max_output_tokens: None,
         }
     }
 
-    fn registry_entry(
-        id: &str,
-        genai_name: &str,
-        label: &str,
-        is_alias: bool,
-        dispatchable: bool,
-    ) -> ModelEntry {
+    fn registry_entry(id: &str, genai_name: &str, label: &str, dispatchable: bool) -> ModelEntry {
         ModelEntry {
             id: id.into(),
             genai_name: genai_name.into(),
@@ -202,7 +170,6 @@ mod tests {
             group: "Anthropic".into(),
             provider_id: None,
             dispatchable,
-            is_alias,
             max_input_tokens: None,
             max_output_tokens: None,
         }
@@ -264,91 +231,69 @@ mod tests {
     }
 
     #[test]
-    fn model_context_rows_collapse_alias_into_concrete_target() {
-        // Registry order: floating aliases first, pinned versions after.
+    fn model_context_rows_one_row_per_genai_name() {
         let state = ModelsState {
             models: vec![
-                registry_entry(
-                    "sonnet",
-                    "claude-sonnet-4-6",
-                    "Claude Sonnet (latest)",
-                    true,
-                    true,
-                ),
-                registry_entry(
-                    "opus",
-                    "claude-opus-4-8",
-                    "Claude Opus (latest)",
-                    true,
-                    true,
-                ),
                 registry_entry(
                     "claude-sonnet-4-6",
                     "claude-sonnet-4-6",
                     "Claude Sonnet 4.6",
-                    false,
                     true,
                 ),
                 registry_entry(
                     "claude-opus-4-7",
                     "claude-opus-4-7",
                     "Claude Opus 4.7",
-                    false,
                     true,
                 ),
                 registry_entry(
                     "claude-opus-4-8",
                     "claude-opus-4-8",
                     "Claude Opus 4.8",
-                    false,
                     true,
                 ),
             ],
             loaded: true,
         };
         let rows = state.model_context_rows();
-        assert_eq!(rows.len(), 3, "alias rows must not add extra rows");
-
+        assert_eq!(rows.len(), 3);
         let sonnet = rows.iter().find(|r| r.key == "claude-sonnet-4-6").unwrap();
         assert_eq!(sonnet.concrete_id, "claude-sonnet-4-6");
         assert_eq!(sonnet.label, "Claude Sonnet 4.6");
-        assert_eq!(sonnet.aliases, vec!["sonnet".to_string()]);
-
-        // Pinned version not targeted by any alias gets a bare row.
-        let old_opus = rows.iter().find(|r| r.key == "claude-opus-4-7").unwrap();
-        assert!(old_opus.aliases.is_empty());
     }
 
     #[test]
-    fn model_context_rows_alias_only_group_falls_back_to_key() {
-        // Dispatchable alias whose concrete target row is not dispatchable:
-        // the row keeps the alias label and shows the key as its concrete id.
+    fn model_context_rows_dedupe_shared_genai_name() {
+        // Two entries sharing a genai name (bare builtin + colliding custom)
+        // collapse to one row; the first (registry order) wins.
         let state = ModelsState {
             models: vec![
-                registry_entry("kimi", "openai::kimi-k2.6", "Kimi (latest)", true, true),
-                registry_entry("kimi-k2.6", "openai::kimi-k2.6", "Kimi K2.6", false, false),
+                registry_entry("kimi-k2.6", "openai::kimi-k2.6", "Kimi K2.6", true),
+                registry_entry(
+                    "openai::kimi-k2.6",
+                    "openai::kimi-k2.6",
+                    "Kimi Mirror",
+                    true,
+                ),
             ],
             loaded: true,
         };
         let rows = state.model_context_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, "openai::kimi-k2.6");
-        assert_eq!(rows[0].concrete_id, "openai::kimi-k2.6");
-        assert_eq!(rows[0].label, "Kimi (latest)");
-        assert_eq!(rows[0].aliases, vec!["kimi".to_string()]);
+        assert_eq!(rows[0].concrete_id, "kimi-k2.6");
+        assert_eq!(rows[0].label, "Kimi K2.6");
     }
 
     #[test]
     fn model_context_rows_skip_non_dispatchable_models() {
         let state = ModelsState {
             models: vec![
-                registry_entry("kimi", "openai::kimi-k2.6", "Kimi (latest)", true, false),
-                registry_entry("kimi-k2.6", "openai::kimi-k2.6", "Kimi K2.6", false, false),
+                registry_entry("kimi-k2.6", "openai::kimi-k2.6", "Kimi K2.6", false),
                 registry_entry(
                     "claude-opus-4-8",
                     "claude-opus-4-8",
                     "Claude Opus 4.8",
-                    false,
                     true,
                 ),
             ],
@@ -363,18 +308,11 @@ mod tests {
     fn rows_by_provider_groups_in_registry_order() {
         let state = ModelsState {
             models: vec![
-                registry_entry("sonnet", "claude-sonnet-4-6", "Sonnet", true, true),
+                registry_entry("claude-sonnet-4-6", "claude-sonnet-4-6", "Sonnet 4.6", true),
                 ModelEntry {
                     provider: "openai".into(),
-                    ..registry_entry("gpt-5.2", "gpt-5.2", "GPT-5.2", false, true)
+                    ..registry_entry("gpt-5.2", "gpt-5.2", "GPT-5.2", true)
                 },
-                registry_entry(
-                    "claude-sonnet-4-6",
-                    "claude-sonnet-4-6",
-                    "Sonnet 4.6",
-                    false,
-                    true,
-                ),
             ],
             loaded: true,
         };
@@ -383,39 +321,8 @@ mod tests {
         assert_eq!(groups[0].0, "anthropic");
         assert_eq!(groups[0].1.len(), 1);
         assert_eq!(groups[0].1[0].key, "claude-sonnet-4-6");
-        assert_eq!(groups[0].1[0].aliases, vec!["sonnet".to_string()]);
         assert_eq!(groups[1].0, "openai");
         assert_eq!(groups[1].1[0].key, "gpt-5.2");
-    }
-
-    #[test]
-    fn model_context_rows_concrete_before_alias_collapses() {
-        // Symmetric to the alias-first case: the concrete row is created first,
-        // then a later floating alias folds into it.
-        let state = ModelsState {
-            models: vec![
-                registry_entry(
-                    "claude-opus-4-8",
-                    "claude-opus-4-8",
-                    "Claude Opus 4.8",
-                    false,
-                    true,
-                ),
-                registry_entry(
-                    "opus",
-                    "claude-opus-4-8",
-                    "Claude Opus (latest)",
-                    true,
-                    true,
-                ),
-            ],
-            loaded: true,
-        };
-        let rows = state.model_context_rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].concrete_id, "claude-opus-4-8");
-        assert_eq!(rows[0].label, "Claude Opus 4.8");
-        assert_eq!(rows[0].aliases, vec!["opus".to_string()]);
     }
 
     #[test]
@@ -426,12 +333,12 @@ mod tests {
                 ModelEntry {
                     provider: "custom".into(),
                     group: "OpenCode Go".into(),
-                    ..registry_entry("glm-5.1", "opencode::glm-5.1", "GLM 5.1", false, true)
+                    ..registry_entry("glm-5.1", "opencode::glm-5.1", "GLM 5.1", true)
                 },
                 ModelEntry {
                     provider: "custom".into(),
                     group: "Fireworks".into(),
-                    ..registry_entry("qwen", "fireworks::qwen", "Qwen", false, true)
+                    ..registry_entry("qwen", "fireworks::qwen", "Qwen", true)
                 },
             ],
             loaded: true,
@@ -453,13 +360,13 @@ mod tests {
                     provider: "custom".into(),
                     group: "Gateway".into(),
                     provider_id: Some("prov-a".into()),
-                    ..registry_entry("glm-5.1", "openai::glm-5.1", "GLM 5.1", false, true)
+                    ..registry_entry("glm-5.1", "openai::glm-5.1", "GLM 5.1", true)
                 },
                 ModelEntry {
                     provider: "custom".into(),
                     group: "Gateway".into(),
                     provider_id: Some("prov-b".into()),
-                    ..registry_entry("qwen", "openai::qwen", "Qwen", false, true)
+                    ..registry_entry("qwen", "openai::qwen", "Qwen", true)
                 },
             ],
             loaded: true,
@@ -481,7 +388,7 @@ mod tests {
                 provider: "custom".into(),
                 group: "Renamed Provider".into(),
                 provider_id: Some("prov-a".into()),
-                ..registry_entry("glm-5.1", "openai::glm-5.1", "GLM 5.1", false, true)
+                ..registry_entry("glm-5.1", "openai::glm-5.1", "GLM 5.1", true)
             }],
             loaded: true,
         };
@@ -517,10 +424,10 @@ mod tests {
     fn rows_by_provider_skips_keyless_providers() {
         let state = ModelsState {
             models: vec![
-                registry_entry("opus", "claude-opus-4-8", "Opus", true, true),
+                registry_entry("claude-opus-4-8", "claude-opus-4-8", "Opus", true),
                 ModelEntry {
                     provider: "groq".into(),
-                    ..registry_entry("llama", "groq::llama", "Llama", false, false)
+                    ..registry_entry("llama", "groq::llama", "Llama", false)
                 },
             ],
             loaded: true,

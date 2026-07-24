@@ -726,12 +726,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_agent_model_with_alias_resolves_via_config() {
-        // `kimi` must resolve to `openai::kimi-k2.6` before genai sees it, or
+    fn resolve_agent_model_with_builtin_id_resolves_via_config() {
+        // `kimi-k3` must resolve to `openai::kimi-k3` before genai sees it, or
         // AdapterKind::from_model defaults to Ollama.
         let cfg = Config::default();
-        let out = resolve_agent_model(Some("kimi"), &cfg, "default-fallback");
-        assert_eq!(out, "openai::kimi-k2.6");
+        let out = resolve_agent_model(Some("kimi-k3"), &cfg, "default-fallback");
+        assert_eq!(out, "openai::kimi-k3");
     }
 
     #[test]
@@ -813,7 +813,7 @@ mod tests {
             None,
             None,
             None,
-            Some("kimi"),
+            Some("kimi-k2.6"),
             None,
             false,
         )
@@ -854,9 +854,9 @@ mod tests {
     }
 
     #[test]
-    fn alias_agent_gets_context_override_stored_under_concrete_model() {
-        // Override stored under the resolved concrete key must reach an agent
-        // whose stored model is the floating alias — same dispatch pipeline.
+    fn agent_gets_context_override_stored_under_namespaced_model() {
+        // Override stored under the resolved namespaced key must reach an
+        // agent whose stored model is the bare built-in id — same pipeline.
         let cfg = Config::default();
         let mut overrides = crate::config::ModelContextOverrides::new();
         overrides.insert(
@@ -868,7 +868,7 @@ mod tests {
             },
         );
 
-        let agent_model = resolve_agent_model(Some("kimi"), &cfg, "default-fallback");
+        let agent_model = resolve_agent_model(Some("kimi-k2.6"), &cfg, "default-fallback");
         let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
         assert_eq!(eff.max_tokens, 131_072);
         assert_eq!(eff.compact_threshold, 100_000);
@@ -879,24 +879,24 @@ mod tests {
     fn unoverridden_model_gets_global_context_config() {
         let cfg = Config::default();
         let overrides = crate::config::ModelContextOverrides::new();
-        let agent_model = resolve_agent_model(Some("opus"), &cfg, "default-fallback");
+        let agent_model = resolve_agent_model(Some("claude-opus-4-8"), &cfg, "default-fallback");
         let eff = resolve_agent_context_config(&agent_model, &overrides, &Vec::new(), &cfg.context);
         assert_eq!(eff, cfg.context);
     }
 
     #[test]
-    fn alias_agent_gets_discovered_context_seed_for_concrete_model() {
-        // Aliases resolve before context resolution, so an agent on `opus`
-        // picks up metadata discovered under the concrete id it points at.
+    fn agent_gets_discovered_context_seed_for_its_model() {
+        // Model ids resolve before context resolution, so an agent picks up
+        // metadata discovered under the id it dispatches as.
         let cfg = Config::default();
         let overrides = crate::config::ModelContextOverrides::new();
         let discovered = vec![crate::model_discovery::DiscoveredModel {
-            id: cfg.resolve_model("opus"),
+            id: cfg.resolve_model("claude-opus-4-8"),
             display_name: "Claude Opus".to_string(),
             max_input_tokens: Some(500_000),
             max_output_tokens: Some(64_000),
         }];
-        let agent_model = resolve_agent_model(Some("opus"), &cfg, "default-fallback");
+        let agent_model = resolve_agent_model(Some("claude-opus-4-8"), &cfg, "default-fallback");
         let eff = resolve_agent_context_config(&agent_model, &overrides, &discovered, &cfg.context);
         assert_eq!(eff.max_tokens, 500_000);
         assert_eq!(eff.compact_threshold, 400_000);

@@ -122,7 +122,7 @@ fn validate_base_url(raw: &str) -> Result<(), Response> {
 }
 
 /// Rebuilds the model-override map and swaps it under the write lock;
-/// built-in/operator entries win collisions — no hijacking `kimi` or an alias.
+/// built-in/operator entries win collisions — no hijacking `kimi-k3` or an operator entry.
 async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
     let merged = state.config.merged_models();
     let mut map = crate::config::build_models_overrides(&merged);

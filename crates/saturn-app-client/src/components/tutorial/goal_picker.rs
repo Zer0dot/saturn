@@ -425,7 +425,6 @@ mod tests {
             group: provider.into(),
             provider_id: None,
             dispatchable: true,
-            is_alias: false,
             max_input_tokens: None,
             max_output_tokens: None,
         }

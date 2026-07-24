@@ -182,7 +182,10 @@ async fn get_models_exposes_provider_id_and_splits_same_named_providers() {
     assert_eq!(b["provider_id"], serde_json::json!(id_b));
 
     // Built-ins never carry provider_id (skipped when None).
-    let opus = models.iter().find(|m| m["id"] == "opus").unwrap();
+    let opus = models
+        .iter()
+        .find(|m| m["id"] == "claude-opus-4-8")
+        .unwrap();
     assert!(opus.get("provider_id").is_none());
 }
 

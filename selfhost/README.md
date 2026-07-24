@@ -125,7 +125,7 @@ re-signs the Mach-O.
 ```
 
 First run: log in (display-name, loopback — no Google), paste a provider key
-(the tiers default to `kimi-k2.6`), type a goal. State persists in `~/.saturn`
+(the tiers default to `kimi-k2.6`/`kimi-k3`), type a goal. State persists in `~/.saturn`
 across restarts; secrets persist in `~/.config/saturn-selfhost/secrets.env`.
 
 **Requirements:** `nix` + `/dev/kvm` + hardware virtualization. The script

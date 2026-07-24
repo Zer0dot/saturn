@@ -111,18 +111,17 @@ pub fn apply_model_context_refetch(
     true
 }
 
-/// One settings row: a concrete dispatchable model plus the floating
-/// aliases that resolve to it. `key` is the canonical override key.
+/// One settings row: a concrete dispatchable model. `key` is the canonical
+/// override key.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelContextRow {
     pub key: String,
     pub concrete_id: String,
     pub label: String,
-    pub aliases: Vec<String>,
 }
 
 impl ModelContextRow {
-    /// Case-insensitive match on id, label, canonical key, or any alias.
+    /// Case-insensitive match on id, label, or canonical key.
     pub fn matches_query(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -131,7 +130,6 @@ impl ModelContextRow {
         self.concrete_id.to_lowercase().contains(&q)
             || self.label.to_lowercase().contains(&q)
             || self.key.to_lowercase().contains(&q)
-            || self.aliases.iter().any(|a| a.to_lowercase().contains(&q))
     }
 }
 
@@ -234,12 +232,11 @@ mod tests {
             key: "openai::kimi-k2.6".into(),
             concrete_id: "kimi-k2.6".into(),
             label: "Kimi K2.6 (Moonshot)".into(),
-            aliases: vec!["kimi".into()],
         }
     }
 
     #[test]
-    fn matches_query_hits_id_label_key_and_alias() {
+    fn matches_query_hits_id_label_and_key() {
         assert!(row().matches_query("k2.6"));
         assert!(row().matches_query("MOONSHOT"));
         assert!(row().matches_query("openai::"));
@@ -260,7 +257,6 @@ mod tests {
                 key: "claude-opus-4-8".into(),
                 concrete_id: "claude-opus-4-8".into(),
                 label: "Claude Opus 4.8".into(),
-                aliases: vec!["opus".into()],
             },
         ]
     }

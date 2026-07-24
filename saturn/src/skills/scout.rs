@@ -310,7 +310,10 @@ mod tests {
     #[test]
     fn pick_scout_model_prefers_override_verbatim() {
         // Verbatim pick; tier resolution happens in resolve_scout_model_value.
-        assert_eq!(pick_scout_model(Some("haiku".into()), "cheap"), "haiku");
+        assert_eq!(
+            pick_scout_model(Some("claude-haiku-4-5".into()), "cheap"),
+            "claude-haiku-4-5"
+        );
         assert_eq!(pick_scout_model(Some("cheap".into()), "powerful"), "cheap");
         // No override → canvas default.
         assert_eq!(pick_scout_model(None, "cheap"), "cheap");
@@ -322,9 +325,9 @@ mod tests {
             normal: "claude-sonnet-4-6".into(),
             powerful: "claude-opus-4-8".into(),
             default_model: "openai::kimi-k2.6".into(),
-            cheap_alias: "kimi".into(),
-            normal_alias: "sonnet".into(),
-            powerful_alias: "opus".into(),
+            cheap_alias: "kimi-k2.6".into(),
+            normal_alias: "claude-sonnet-4-6".into(),
+            powerful_alias: "claude-opus-4-8".into(),
             default_tier: "cheap".into(),
             reasoning_effort: "medium".into(),
         }
@@ -349,11 +352,11 @@ mod tests {
     #[test]
     fn resolve_scout_model_value_passes_non_tier_through() {
         let tiers = test_tiers();
-        // A raw-alias override is not a tier keyword → passes through untouched
-        // (the dispatcher's resolve_agent_model handles aliases).
+        // A bare model-id override is not a tier keyword → passes through
+        // untouched (the dispatcher's resolve_agent_model handles ids).
         assert_eq!(
-            resolve_scout_model_value(Some("haiku".into()), "cheap", &tiers),
-            "haiku"
+            resolve_scout_model_value(Some("claude-haiku-4-5".into()), "cheap", &tiers),
+            "claude-haiku-4-5"
         );
         // A namespaced genai model passes through as well.
         assert_eq!(

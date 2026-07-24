@@ -64,10 +64,10 @@ async fn get_tier_models_returns_compile_defaults_when_unset() {
     let resp = get_uri(app, SETTINGS_TIER_MODELS, &cookie).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value = crate::common::body_json(resp).await;
-    // Compile defaults: cheap=haiku, normal=kimi, powerful=opus (saturn.toml).
-    assert_eq!(body["cheap"], "haiku");
-    assert_eq!(body["normal"], "kimi");
-    assert_eq!(body["powerful"], "opus");
+    // Compile defaults from saturn.toml (concrete ids, no aliases).
+    assert_eq!(body["cheap"], "claude-haiku-4-5");
+    assert_eq!(body["normal"], "kimi-k2.6");
+    assert_eq!(body["powerful"], "claude-opus-4-8");
 }
 
 #[tokio::test]
@@ -77,16 +77,16 @@ async fn post_tier_models_persists_partial_update() {
         app.clone(),
         SETTINGS_TIER_MODELS,
         &cookie,
-        serde_json::json!({"normal": "haiku"}),
+        serde_json::json!({"normal": "claude-haiku-4-5"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let body: serde_json::Value =
         crate::common::body_json(get_uri(app, SETTINGS_TIER_MODELS, &cookie).await).await;
-    assert_eq!(body["cheap"], "haiku"); // compile default
-    assert_eq!(body["normal"], "haiku"); // just-POSTed value
-    assert_eq!(body["powerful"], "opus"); // compile default
+    assert_eq!(body["cheap"], "claude-haiku-4-5"); // compile default
+    assert_eq!(body["normal"], "claude-haiku-4-5"); // just-POSTed value
+    assert_eq!(body["powerful"], "claude-opus-4-8"); // compile default
 }
 
 #[tokio::test]
@@ -106,7 +106,7 @@ async fn post_tier_models_rejects_unknown_alias() {
     // GET unchanged (no partial write).
     let body: serde_json::Value =
         crate::common::body_json(get_uri(app, SETTINGS_TIER_MODELS, &cookie).await).await;
-    assert_eq!(body["normal"], "kimi");
+    assert_eq!(body["normal"], "kimi-k2.6");
 }
 
 #[tokio::test]
@@ -160,7 +160,7 @@ async fn delete_tier_model_reverts_to_default() {
         app.clone(),
         SETTINGS_TIER_MODELS,
         &cookie,
-        serde_json::json!({"normal": "haiku"}),
+        serde_json::json!({"normal": "claude-haiku-4-5"}),
     )
     .await;
     let resp = delete_uri(
@@ -174,7 +174,7 @@ async fn delete_tier_model_reverts_to_default() {
     let body: serde_json::Value =
         crate::common::body_json(get_uri(app, SETTINGS_TIER_MODELS, &cookie).await).await;
     assert_eq!(
-        body["normal"], "kimi",
+        body["normal"], "kimi-k2.6",
         "DELETE must revert to compile default"
     );
 }
@@ -250,7 +250,7 @@ async fn post_tier_models_emits_per_tier_sse_event() {
         app,
         SETTINGS_TIER_MODELS,
         &cookie,
-        serde_json::json!({"normal": "haiku", "powerful": "opus"}),
+        serde_json::json!({"normal": "claude-haiku-4-5", "powerful": "claude-opus-4-8"}),
     )
     .await;
 
@@ -265,10 +265,10 @@ async fn post_tier_models_emits_per_tier_sse_event() {
         {
             assert!(!set_by_user_id.is_empty());
             if tier == "normal" {
-                assert_eq!(model.as_deref(), Some("haiku"));
+                assert_eq!(model.as_deref(), Some("claude-haiku-4-5"));
                 seen_normal = true;
             } else if tier == "powerful" {
-                assert_eq!(model.as_deref(), Some("opus"));
+                assert_eq!(model.as_deref(), Some("claude-opus-4-8"));
                 seen_powerful = true;
             }
         }
@@ -295,7 +295,7 @@ async fn delete_tier_model_emits_sse_event_with_null_model() {
         app.clone(),
         SETTINGS_TIER_MODELS,
         &cookie,
-        serde_json::json!({"normal": "haiku"}),
+        serde_json::json!({"normal": "claude-haiku-4-5"}),
     )
     .await;
     // Drain post events.
@@ -391,7 +391,7 @@ async fn settings_endpoints_require_session() {
 async fn get_tier_settings_falls_back_for_missing_keys() {
     // Only tier_cheap set in DB; loader must fill the rest from compile defaults.
     let pool = crate::common::test_pool().await;
-    saturn::db::set_setting(&pool, saturn::db::TIER_KEY_CHEAP, "haiku")
+    saturn::db::set_setting(&pool, saturn::db::TIER_KEY_CHEAP, "claude-haiku-4-5")
         .await
         .unwrap();
 
@@ -399,9 +399,9 @@ async fn get_tier_settings_falls_back_for_missing_keys() {
     let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
         .await
         .unwrap();
-    assert_eq!(tiers.cheap_alias, "haiku");
-    assert_eq!(tiers.normal_alias, "kimi"); // compile default
-    assert_eq!(tiers.powerful_alias, "opus"); // compile default
+    assert_eq!(tiers.cheap_alias, "claude-haiku-4-5");
+    assert_eq!(tiers.normal_alias, "kimi-k2.6"); // compile default
+    assert_eq!(tiers.powerful_alias, "claude-opus-4-8"); // compile default
     assert_eq!(tiers.default_tier, "normal"); // compile default
 }
 
@@ -423,7 +423,7 @@ async fn get_tier_settings_falls_back_for_unresolvable_alias() {
         .await
         .unwrap();
     assert_eq!(
-        tiers.normal_alias, "kimi",
+        tiers.normal_alias, "kimi-k2.6",
         "unresolvable stored alias must fall back to compile default"
     );
 }
@@ -448,14 +448,14 @@ async fn get_tier_settings_falls_back_for_invalid_default_tier() {
 
 #[tokio::test]
 async fn default_tier_routing_selects_correct_resolved_model() {
-    // default_tier=powerful + tier_powerful=haiku → default_model must resolve
+    // default_tier=powerful + tier_powerful=claude-haiku-4-5 → default_model must resolve
     // to haiku's concrete id; dispatcher relies on this when agent.model=None.
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let _ = post_json(
         app.clone(),
         SETTINGS_TIER_MODELS,
         &cookie,
-        serde_json::json!({"powerful": "haiku"}),
+        serde_json::json!({"powerful": "claude-haiku-4-5"}),
     )
     .await;
     let _ = post_json(
@@ -471,7 +471,7 @@ async fn default_tier_routing_selects_correct_resolved_model() {
         .await
         .unwrap();
     assert_eq!(tiers.default_tier, "powerful");
-    assert_eq!(tiers.powerful_alias, "haiku");
+    assert_eq!(tiers.powerful_alias, "claude-haiku-4-5");
     assert_eq!(tiers.powerful, "claude-haiku-4-5"); // haiku resolves to a bare genai name
     assert_eq!(
         tiers.default_model, "claude-haiku-4-5",

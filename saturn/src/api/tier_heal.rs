@@ -118,9 +118,10 @@ pub async fn heal_broken_tiers(state: &AppState) {
     }
 }
 
-/// `(tier value, tier_hint)` pre-candidates: built-in floating aliases whose
-/// BYOK slot is set, then keyed custom models. The caller re-checks each
-/// against the dispatch gate — this list alone is not authoritative.
+/// `(tier value, tier_hint)` pre-candidates: built-in models whose BYOK slot
+/// is set (registry order = preference order), then keyed custom models. The
+/// caller re-checks each against the dispatch gate — this list alone is not
+/// authoritative.
 async fn candidate_rows(state: &AppState) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
     let mut out = Vec::new();
     {
@@ -128,7 +129,7 @@ async fn candidate_rows(state: &AppState) -> Result<Vec<(String, Option<String>)
             .provider_keys
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        for m in BUILTIN_MODELS.iter().filter(|m| m.is_alias) {
+        for m in BUILTIN_MODELS.iter() {
             if keys.get(m.provider).is_some() {
                 out.push((m.id.to_string(), m.tier_hint.map(String::from)));
             }
@@ -162,21 +163,26 @@ mod tests {
     #[test]
     fn pick_prefers_matching_hint() {
         let c = [
-            cand("haiku", Some("cheap")),
-            cand("sonnet", Some("normal")),
-            cand("opus", Some("powerful")),
+            cand("claude-haiku-4-5", Some("cheap")),
+            cand("claude-sonnet-4-6", Some("normal")),
+            cand("claude-opus-4-8", Some("powerful")),
+            cand("claude-opus-4-7", Some("powerful")),
         ];
-        assert_eq!(pick_for_tier(&c, "cheap"), Some("haiku"));
-        assert_eq!(pick_for_tier(&c, "normal"), Some("sonnet"));
-        assert_eq!(pick_for_tier(&c, "powerful"), Some("opus"));
+        assert_eq!(pick_for_tier(&c, "cheap"), Some("claude-haiku-4-5"));
+        assert_eq!(pick_for_tier(&c, "normal"), Some("claude-sonnet-4-6"));
+        // First hint match wins — registry order prefers the newer opus.
+        assert_eq!(pick_for_tier(&c, "powerful"), Some("claude-opus-4-8"));
     }
 
     #[test]
     fn pick_falls_back_to_first_candidate() {
-        // Moonshot-only: kimi hints normal; cheap/powerful still land on it.
-        let c = [cand("kimi", Some("normal"))];
-        assert_eq!(pick_for_tier(&c, "cheap"), Some("kimi"));
-        assert_eq!(pick_for_tier(&c, "powerful"), Some("kimi"));
+        // Moonshot-only: k2.6 hints normal, k3 powerful; cheap lands on first.
+        let c = [
+            cand("kimi-k2.6", Some("normal")),
+            cand("kimi-k3", Some("powerful")),
+        ];
+        assert_eq!(pick_for_tier(&c, "cheap"), Some("kimi-k2.6"));
+        assert_eq!(pick_for_tier(&c, "powerful"), Some("kimi-k3"));
         // Hint-less custom model covers every tier.
         let c = [cand("openai::glm-5.1", None)];
         assert_eq!(pick_for_tier(&c, "normal"), Some("openai::glm-5.1"));

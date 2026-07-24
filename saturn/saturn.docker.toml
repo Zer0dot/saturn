@@ -62,9 +62,9 @@ compact_threshold = 160000
 compact_tail_tokens = 30000
 
 [tiers]
-cheap = "kimi"
-normal = "kimi"
-powerful = "kimi"
+cheap = "kimi-k2.6"
+normal = "kimi-k2.6"
+powerful = "kimi-k3"
 
 [limits]
 enabled = true
@@ -97,13 +97,13 @@ command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 #   SATURN_CREDENTIALS__KEY=$(openssl rand -hex 32)
 # In Docker compose, pass through environment: section.
 
-# `kimi` is a built-in alias backed by the BYOK store — paste the Moonshot
+# Built-in kimi models are backed by the BYOK store — paste the Moonshot
 # key into the settings UI (POST /api/v1/provider-keys {provider: "moonshot"}).
-# Uncomment below only to override the built-in deployment target.
+# Uncomment below only to override a built-in deployment target.
 #
-# [models.kimi]
+# [models.kimi-k3]
 # adapter = "openai"
-# model_name = "kimi-k2.6"
+# model_name = "kimi-k3"
 # endpoint = "https://api.moonshot.ai/v1/"
 # byok_provider = "moonshot"
 

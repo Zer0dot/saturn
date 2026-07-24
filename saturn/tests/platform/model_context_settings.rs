@@ -1,7 +1,7 @@
 //! Per-model context-override settings surface.
 //!
-//! Locks the contract: overrides are keyed by the resolved concrete model
-//! (alias POSTs land on the same entry as concrete POSTs); POST replaces the
+//! Locks the contract: overrides are keyed by the resolved genai model
+//! (bare-id POSTs land on the same entry as namespaced POSTs); POST replaces the
 //! whole override and validates model/fields; DELETE is the only removal
 //! path (404 when nothing stored); every write emits
 //! `settings.model_context_updated` and swaps the live map.
@@ -65,38 +65,38 @@ async fn get_model_context_empty_returns_no_overrides_and_globals() {
 }
 
 #[tokio::test]
-async fn post_alias_stores_override_under_resolved_concrete_key() {
-    // "kimi" and "kimi-k2.6" must share one entry: openai::kimi-k2.6.
+async fn post_bare_id_stores_override_under_resolved_namespaced_key() {
+    // "kimi-k2.6" and "openai::kimi-k2.6" must share one entry.
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = post_json(
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "kimi", "max_tokens": 131072}),
+        serde_json::json!({"model": "kimi-k2.6", "max_tokens": 131072}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let body = crate::common::body_json(get_uri(app, MODEL_CONTEXT, &cookie).await).await;
     assert_eq!(body["overrides"]["openai::kimi-k2.6"]["max_tokens"], 131072);
-    assert!(body["overrides"].get("kimi").is_none());
+    assert!(body["overrides"].get("kimi-k2.6").is_none());
 }
 
 #[tokio::test]
-async fn alias_and_concrete_posts_share_one_override_entry() {
+async fn bare_and_namespaced_posts_share_one_override_entry() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let _ = post_json(
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "sonnet", "max_tokens": 300000}),
+        serde_json::json!({"model": "kimi-k2.6", "max_tokens": 300000}),
     )
     .await;
     let _ = post_json(
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "claude-sonnet-4-6", "compact_threshold": 90000}),
+        serde_json::json!({"model": "openai::kimi-k2.6", "compact_threshold": 90000}),
     )
     .await;
 
@@ -105,27 +105,48 @@ async fn alias_and_concrete_posts_share_one_override_entry() {
     assert_eq!(
         overrides.len(),
         1,
-        "alias and concrete must collapse to one key"
+        "bare and namespaced must collapse to one key"
     );
     // POST replaces the whole override — max_tokens from the first POST is gone.
     assert_eq!(
-        overrides["claude-sonnet-4-6"],
+        overrides["openai::kimi-k2.6"],
         serde_json::json!({"compact_threshold": 90000})
     );
 }
 
 #[tokio::test]
-async fn delete_via_alias_removes_override_posted_as_concrete() {
+async fn post_rejects_removed_floating_alias() {
+    // The alias system is gone — `kimi` must 400 like any unknown model.
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let resp = post_json(
+        app.clone(),
+        MODEL_CONTEXT,
+        &cookie,
+        serde_json::json!({"model": "kimi", "max_tokens": 131072}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = crate::common::body_json(resp).await;
+    assert_eq!(body["code"], "unknown_model");
+}
+
+#[tokio::test]
+async fn delete_via_bare_id_removes_override_posted_as_namespaced() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let _ = post_json(
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "kimi-k2.6", "retain_percent": 25}),
+        serde_json::json!({"model": "openai::kimi-k2.6", "retain_percent": 25}),
     )
     .await;
 
-    let resp = delete_uri(app.clone(), &format!("{}/kimi", MODEL_CONTEXT), &cookie).await;
+    let resp = delete_uri(
+        app.clone(),
+        &format!("{}/kimi-k2.6", MODEL_CONTEXT),
+        &cookie,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let body = crate::common::body_json(get_uri(app, MODEL_CONTEXT, &cookie).await).await;
@@ -157,7 +178,7 @@ async fn post_rejects_all_fields_absent() {
         app,
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus"}),
+        serde_json::json!({"model": "claude-opus-4-8"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -173,7 +194,7 @@ async fn post_rejects_retain_percent_out_of_range() {
             app.clone(),
             MODEL_CONTEXT,
             &cookie,
-            serde_json::json!({"model": "opus", "retain_percent": bad}),
+            serde_json::json!({"model": "claude-opus-4-8", "retain_percent": bad}),
         )
         .await;
         assert_eq!(
@@ -190,7 +211,7 @@ async fn post_rejects_retain_percent_out_of_range() {
             app.clone(),
             MODEL_CONTEXT,
             &cookie,
-            serde_json::json!({"model": "opus", "retain_percent": good}),
+            serde_json::json!({"model": "claude-opus-4-8", "retain_percent": good}),
         )
         .await;
         assert_eq!(
@@ -209,7 +230,7 @@ async fn post_rejects_threshold_gte_max_when_both_set() {
             app.clone(),
             MODEL_CONTEXT,
             &cookie,
-            serde_json::json!({"model": "opus", "max_tokens": 128000, "compact_threshold": threshold}),
+            serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 128000, "compact_threshold": threshold}),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -228,7 +249,7 @@ async fn post_rejects_threshold_only_gte_global_max() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "compact_threshold": 250_000}),
+        serde_json::json!({"model": "claude-opus-4-8", "compact_threshold": 250_000}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -239,7 +260,7 @@ async fn post_rejects_threshold_only_gte_global_max() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "compact_threshold": 150_000}),
+        serde_json::json!({"model": "claude-opus-4-8", "compact_threshold": 150_000}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -252,7 +273,7 @@ async fn post_rejects_zero_token_values() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "max_tokens": 0}),
+        serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 0}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -265,7 +286,7 @@ async fn post_rejects_zero_token_values() {
         app,
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "compact_threshold": 0}),
+        serde_json::json!({"model": "claude-opus-4-8", "compact_threshold": 0}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -359,7 +380,7 @@ async fn post_rejects_token_values_below_floor() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "max_tokens": 4}),
+        serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 4}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -372,7 +393,7 @@ async fn post_rejects_token_values_below_floor() {
         app,
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "compact_threshold": 999}),
+        serde_json::json!({"model": "claude-opus-4-8", "compact_threshold": 999}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -390,7 +411,7 @@ async fn post_rejects_negative_and_fractional_retain_percent_at_parse() {
             app.clone(),
             MODEL_CONTEXT,
             &cookie,
-            serde_json::json!({"model": "opus", "retain_percent": bad}),
+            serde_json::json!({"model": "claude-opus-4-8", "retain_percent": bad}),
         )
         .await;
         assert!(
@@ -406,7 +427,7 @@ async fn post_rejects_negative_and_fractional_token_fields_at_parse() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     for field in ["max_tokens", "compact_threshold"] {
         for bad in [serde_json::json!(-5), serde_json::json!(2000.5)] {
-            let mut body = serde_json::json!({"model": "opus"});
+            let mut body = serde_json::json!({"model": "claude-opus-4-8"});
             body[field] = bad.clone();
             let resp = post_json(app.clone(), MODEL_CONTEXT, &cookie, body).await;
             assert!(
@@ -431,12 +452,12 @@ async fn write_on_corrupt_blob_fails_without_discarding_it() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "max_tokens": 100000}),
+        serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 100000}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-    let resp = delete_uri(app, &format!("{}/opus", MODEL_CONTEXT), &cookie).await;
+    let resp = delete_uri(app, &format!("{}/claude-opus-4-8", MODEL_CONTEXT), &cookie).await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
     let stored = saturn::db::get_setting(&pool, saturn::db::MODEL_CONTEXT_KEY)
@@ -448,7 +469,7 @@ async fn write_on_corrupt_blob_fails_without_discarding_it() {
 #[tokio::test]
 async fn delete_without_override_returns_404() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    let resp = delete_uri(app, &format!("{}/opus", MODEL_CONTEXT), &cookie).await;
+    let resp = delete_uri(app, &format!("{}/claude-opus-4-8", MODEL_CONTEXT), &cookie).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body = crate::common::body_json(resp).await;
     assert_eq!(body["code"], "no_override");
@@ -466,7 +487,7 @@ async fn post_and_delete_emit_model_context_updated_events() {
         app.clone(),
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "sonnet", "max_tokens": 250000, "retain_percent": 15}),
+        serde_json::json!({"model": "claude-sonnet-4-6", "max_tokens": 250000, "retain_percent": 15}),
     )
     .await;
 
@@ -491,7 +512,12 @@ async fn post_and_delete_emit_model_context_updated_events() {
     }
     assert!(saw_set, "expected SettingsModelContextUpdated after POST");
 
-    let _ = delete_uri(app, &format!("{}/sonnet", MODEL_CONTEXT), &cookie).await;
+    let _ = delete_uri(
+        app,
+        &format!("{}/claude-sonnet-4-6", MODEL_CONTEXT),
+        &cookie,
+    )
+    .await;
     let mut saw_removed = false;
     while let Ok(event) = rx.try_recv() {
         if let SystemEvent::SettingsModelContextUpdated {
@@ -552,7 +578,7 @@ async fn overrides_persist_and_reload_from_settings_table() {
         app,
         MODEL_CONTEXT,
         &cookie,
-        serde_json::json!({"model": "opus", "compact_threshold": 120000}),
+        serde_json::json!({"model": "claude-opus-4-8", "compact_threshold": 120000}),
     )
     .await;
 

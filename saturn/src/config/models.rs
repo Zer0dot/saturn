@@ -1,4 +1,4 @@
-//! Built-in model registry, alias resolution, and the per-dispatch model
+//! Built-in model registry, model-id resolution, and the per-dispatch model
 //! overrides map.
 
 use super::{Config, ModelConfig};
@@ -6,7 +6,7 @@ use crate::provider_keys::ProviderName;
 use std::collections::HashMap;
 
 impl Config {
-    /// Built-in aliases overlaid with operator `[models.*]` entries; operator
+    /// Built-in entries overlaid with operator `[models.*]` entries; operator
     /// entries win on key collision.
     pub fn merged_models(&self) -> HashMap<String, ModelConfig> {
         let mut models = builtin_models();
@@ -16,23 +16,14 @@ impl Config {
         models
     }
 
-    /// Resolve an alias to a genai model string: bare aliases resolve directly,
-    /// `kimi`/operator entries → namespaced `adapter::model_name`; else verbatim.
+    /// Resolve a model id to a genai model string: namespaced built-ins and
+    /// operator `[models.*]` entries → `adapter::model_name`; else verbatim.
     pub fn resolve_model(&self, alias: &str) -> String {
-        // Namespaced entries use merged_models() for endpoint/byok overrides.
-        if let Some(entry) = BUILTIN_MODELS
-            .iter()
-            .find(|m| m.id == alias && !m.genai_name.contains("::"))
-        {
-            return entry.genai_name.to_string();
-        }
-
-        // Merged built-in + operator [models.*] aliases.
         if let Some(model_config) = self.merged_models().get(alias) {
             return format!("{}::{}", model_config.adapter, model_config.model_name);
         }
 
-        // Pass through verbatim (genai native model names).
+        // Pass through verbatim (bare built-in ids ARE genai native names).
         alias.to_string()
     }
 
@@ -91,9 +82,9 @@ impl std::fmt::Debug for ModelOverride {
 /// overrides, DB custom models. `Arc<RwLock<…>>` at app layer — no restart needed.
 pub type ModelOverridesMap = HashMap<String, ModelOverride>;
 
-/// One row in the built-in registry. `is_alias` rows float to the newest
-/// release via `genai_name`; non-alias rows are immutable pinned versions.
-/// Add a model: append a pinned row, then re-point its alias.
+/// One row in the built-in registry. Every id is a provider-recognized model
+/// name — no client-side floating aliases; Anthropic's undated ids float to
+/// the newest snapshot provider-side.
 pub struct BuiltinModel {
     pub id: &'static str,
     pub genai_name: &'static str,
@@ -101,65 +92,18 @@ pub struct BuiltinModel {
     pub label: &'static str,
     /// Custom endpoint for OpenAI-compatible providers; `None` for native genai adapters.
     pub endpoint: Option<&'static str>,
-    /// Picker grouping hint, surfaced as `tier_hint`; display-only.
+    /// Picker grouping hint, surfaced as `tier_hint`; also tier-heal preference.
     pub tier_hint: Option<&'static str>,
     /// Featured in the picker's "Recommended" section.
     pub recommended: bool,
-    /// Floating tier shortcut vs. immutable pinnable concrete version.
-    pub is_alias: bool,
     /// Whether the provider honors thinking-disable; only used on Moonshot's
     /// `reasoning_effort=off` path.
     pub supports_thinking_disable: bool,
 }
 
-/// Compiled-in registry; order is API-stable (`GET /models`): floating
-/// aliases first, then pinned versions per family. Only kimi needs namespaced BYOK.
+/// Compiled-in registry; order is API-stable (`GET /models`) and doubles as
+/// tier-heal preference — first row matching a tier hint wins the heal.
 pub const BUILTIN_MODELS: &[BuiltinModel] = &[
-    BuiltinModel {
-        id: "haiku",
-        genai_name: "claude-haiku-4-5",
-        provider: ProviderName::Anthropic,
-        label: "Claude Haiku (latest)",
-        endpoint: None,
-        tier_hint: Some("cheap"),
-        recommended: false,
-        is_alias: true,
-        supports_thinking_disable: true,
-    },
-    BuiltinModel {
-        id: "sonnet",
-        genai_name: "claude-sonnet-4-6",
-        provider: ProviderName::Anthropic,
-        label: "Claude Sonnet (latest)",
-        endpoint: None,
-        tier_hint: Some("normal"),
-        recommended: false,
-        is_alias: true,
-        supports_thinking_disable: true,
-    },
-    BuiltinModel {
-        id: "opus",
-        genai_name: "claude-opus-4-8",
-        provider: ProviderName::Anthropic,
-        label: "Claude Opus (latest)",
-        endpoint: None,
-        tier_hint: Some("powerful"),
-        recommended: true,
-        is_alias: true,
-        supports_thinking_disable: true,
-    },
-    // `.ai` (international) Moonshot endpoint, not `.cn` (needs Chinese phone).
-    BuiltinModel {
-        id: "kimi",
-        genai_name: "openai::kimi-k2.6",
-        provider: ProviderName::Moonshot,
-        label: "Kimi (latest, Moonshot)",
-        endpoint: Some("https://api.moonshot.ai/v1/"),
-        tier_hint: Some("normal"),
-        recommended: false,
-        is_alias: true,
-        supports_thinking_disable: true,
-    },
     BuiltinModel {
         id: "claude-haiku-4-5",
         genai_name: "claude-haiku-4-5",
@@ -168,7 +112,6 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         endpoint: None,
         tier_hint: Some("cheap"),
         recommended: false,
-        is_alias: false,
         supports_thinking_disable: true,
     },
     BuiltinModel {
@@ -179,7 +122,17 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         endpoint: None,
         tier_hint: Some("normal"),
         recommended: false,
-        is_alias: false,
+        supports_thinking_disable: true,
+    },
+    // 4-8 before 4-7 so a powerful-tier heal lands on the newer opus.
+    BuiltinModel {
+        id: "claude-opus-4-8",
+        genai_name: "claude-opus-4-8",
+        provider: ProviderName::Anthropic,
+        label: "Claude Opus 4.8",
+        endpoint: None,
+        tier_hint: Some("powerful"),
+        recommended: true,
         supports_thinking_disable: true,
     },
     BuiltinModel {
@@ -190,20 +143,9 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         endpoint: None,
         tier_hint: Some("powerful"),
         recommended: false,
-        is_alias: false,
         supports_thinking_disable: true,
     },
-    BuiltinModel {
-        id: "claude-opus-4-8",
-        genai_name: "claude-opus-4-8",
-        provider: ProviderName::Anthropic,
-        label: "Claude Opus 4.8",
-        endpoint: None,
-        tier_hint: Some("powerful"),
-        recommended: false,
-        is_alias: false,
-        supports_thinking_disable: true,
-    },
+    // `.ai` (international) Moonshot endpoint, not `.cn` (needs Chinese phone).
     BuiltinModel {
         id: "kimi-k2.6",
         genai_name: "openai::kimi-k2.6",
@@ -212,10 +154,20 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         endpoint: Some("https://api.moonshot.ai/v1/"),
         tier_hint: Some("normal"),
         recommended: false,
-        is_alias: false,
         supports_thinking_disable: true,
     },
-    // Pin-only; kimi alias stays on k2.6. Moonshot rejects thinking-disable here.
+    // K3 always thinks — Moonshot rejects an explicit thinking-disable.
+    BuiltinModel {
+        id: "kimi-k3",
+        genai_name: "openai::kimi-k3",
+        provider: ProviderName::Moonshot,
+        label: "Kimi K3 (Moonshot)",
+        endpoint: Some("https://api.moonshot.ai/v1/"),
+        tier_hint: Some("powerful"),
+        recommended: true,
+        supports_thinking_disable: false,
+    },
+    // Moonshot rejects thinking-disable here too.
     BuiltinModel {
         id: "kimi-k2.7-code",
         genai_name: "openai::kimi-k2.7-code",
@@ -224,12 +176,11 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         endpoint: Some("https://api.moonshot.ai/v1/"),
         tier_hint: Some("normal"),
         recommended: false,
-        is_alias: false,
         supports_thinking_disable: false,
     },
 ];
 
-/// Built-in aliases as `ModelConfig` for `merged_models()` overlay; only
+/// Built-in rows as `ModelConfig` for `merged_models()` overlay; only
 /// namespaced entries needing endpoint/BYOK override materialize here.
 fn builtin_models() -> HashMap<String, ModelConfig> {
     let mut m = HashMap::new();
@@ -286,7 +237,7 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
 }
 
 /// Overlay DB-backed custom-model overrides onto `base`. Built-in/operator
-/// entries win on `genai_name` collision — a custom provider can't shadow e.g. `kimi`.
+/// entries win on `genai_name` collision — a custom provider can't shadow e.g. `kimi-k3`.
 pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, ModelOverride)>) {
     for (genai_name, ovr) in custom {
         base.entry(genai_name).or_insert(ovr);
@@ -307,10 +258,12 @@ mod tests {
     fn builtin_kimi_resolves_to_moonshot_through_real_table() {
         // Locks kimi routing to Moonshot (thinking-disable dialect depends on it).
         let map = build_models_overrides(&builtin_models());
-        assert_eq!(
-            crate::config::resolve_dispatch_provider(&map, "openai::kimi-k2.6"),
-            Some(ProviderName::Moonshot)
-        );
+        for name in ["openai::kimi-k2.6", "openai::kimi-k3"] {
+            assert_eq!(
+                crate::config::resolve_dispatch_provider(&map, name),
+                Some(ProviderName::Moonshot)
+            );
+        }
     }
 
     #[test]
@@ -352,12 +305,25 @@ mod tests {
     }
 
     #[test]
-    fn is_valid_model_value_accepts_all_builtin_aliases() {
+    fn is_valid_model_value_accepts_every_builtin_id() {
+        let cfg = Config::default();
+        for m in BUILTIN_MODELS {
+            assert!(
+                cfg.is_valid_model_value(m.id),
+                "built-in id `{}` should validate",
+                m.id
+            );
+        }
+    }
+
+    #[test]
+    fn floating_alias_ids_are_gone() {
+        // Aliases left the registry; only provider-recognized ids validate.
         let cfg = Config::default();
         for alias in ["haiku", "sonnet", "opus", "kimi"] {
             assert!(
-                cfg.is_valid_model_value(alias),
-                "built-in alias `{}` should validate",
+                !cfg.is_valid_model_value(alias),
+                "removed alias `{}` must no longer validate",
                 alias
             );
         }
@@ -384,15 +350,16 @@ mod tests {
 
     #[test]
     fn resolve_model_kimi_returns_namespaced_genai_name() {
-        // Raw "kimi" mis-routes to Ollama in genai; must resolve namespaced.
+        // Raw kimi ids mis-route to Ollama in genai; must resolve namespaced.
         let cfg = Config::default();
-        assert_eq!(cfg.resolve_model("kimi"), "openai::kimi-k2.6");
+        assert_eq!(cfg.resolve_model("kimi-k2.6"), "openai::kimi-k2.6");
+        assert_eq!(cfg.resolve_model("kimi-k3"), "openai::kimi-k3");
     }
 
     #[test]
-    fn resolve_model_haiku_returns_bare_genai_name() {
+    fn resolve_model_bare_builtin_returns_bare_genai_name() {
         let cfg = Config::default();
-        assert_eq!(cfg.resolve_model("haiku"), "claude-haiku-4-5");
+        assert_eq!(cfg.resolve_model("claude-haiku-4-5"), "claude-haiku-4-5");
     }
 
     #[test]
@@ -411,6 +378,7 @@ mod tests {
             "claude-haiku-4-5",
             "claude-sonnet-4-6",
             "kimi-k2.6",
+            "kimi-k3",
             "kimi-k2.7-code",
         ] {
             assert!(
@@ -422,45 +390,30 @@ mod tests {
     }
 
     #[test]
-    fn kimi_k2_7_code_is_pinnable_but_alias_stays_on_k2_6() {
-        // The coder is pin-only; the `kimi` alias intentionally stays on k2.6.
-        let cfg = Config::default();
-        assert_eq!(
-            cfg.resolve_model("kimi-k2.7-code"),
-            "openai::kimi-k2.7-code"
-        );
-        assert_eq!(cfg.resolve_model("kimi"), "openai::kimi-k2.6");
-    }
-
-    #[test]
     fn thinking_disable_support_is_per_model() {
-        // kimi-k2.7-code forces thinking on; unknown models default to true.
+        // kimi-k3/k2.7-code force thinking on; unknown models default to true.
         assert!(!model_supports_thinking_disable("openai::kimi-k2.7-code"));
+        assert!(!model_supports_thinking_disable("openai::kimi-k3"));
         assert!(model_supports_thinking_disable("openai::kimi-k2.6"));
         assert!(model_supports_thinking_disable("claude-opus-4-8"));
         assert!(model_supports_thinking_disable("openai::some-custom-model"));
     }
 
     #[test]
-    fn pinned_opus_versions_resolve_without_drift() {
-        // Pinned versions never drift; the floating alias points at the newest.
+    fn concrete_versions_resolve_without_drift() {
         let cfg = Config::default();
         assert_eq!(cfg.resolve_model("claude-opus-4-7"), "claude-opus-4-7");
         assert_eq!(cfg.resolve_model("claude-opus-4-8"), "claude-opus-4-8");
-        assert_eq!(cfg.resolve_model("opus"), "claude-opus-4-8");
     }
 
     #[test]
-    fn every_floating_alias_points_at_a_pinned_version() {
-        // Every floating alias's target must exist as a pinned version row.
-        for alias in BUILTIN_MODELS.iter().filter(|m| m.is_alias) {
+    fn builtin_ids_are_unique() {
+        // Duplicate ids would make `GET /models` and heal picks ambiguous.
+        for (i, a) in BUILTIN_MODELS.iter().enumerate() {
             assert!(
-                BUILTIN_MODELS
-                    .iter()
-                    .any(|m| !m.is_alias && m.genai_name == alias.genai_name),
-                "floating alias `{}` -> `{}` has no pinned version row",
-                alias.id,
-                alias.genai_name
+                !BUILTIN_MODELS[i + 1..].iter().any(|b| b.id == a.id),
+                "duplicate built-in id `{}`",
+                a.id
             );
         }
     }

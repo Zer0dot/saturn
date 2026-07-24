@@ -440,7 +440,6 @@ One element of the `models` array returned by `GET /models` (full endpoint seman
   "source": "builtin | discovered | custom",
   "tier_hint": "string | null",
   "recommended": "bool",
-  "is_alias": "bool",
   "dispatchable": "bool",
   "max_input_tokens": "u64 | absent",
   "max_output_tokens": "u64 | absent"

@@ -150,19 +150,21 @@ command_allowlist = ["/usr/bin/npx", "/usr/local/bin/uvx"]
 # callback_url = "https://saturn.example.com/api/v1/auth/github/callback"
 # post_auth_redirect = "https://saturn.example.com/"
 
+# Tier values are concrete built-in model ids (see GET /models) — there are
+# no client-side floating aliases; Anthropic's undated ids float provider-side.
 [tiers]
-cheap = "haiku"
-normal = "kimi"
-powerful = "opus"
+cheap = "claude-haiku-4-5"
+normal = "kimi-k2.6"
+powerful = "claude-opus-4-8"
 
-# `kimi` is a built-in alias backed by the BYOK store — paste your Moonshot
+# Built-in kimi models are backed by the BYOK store — paste your Moonshot
 # key into the settings UI (POST /api/v1/provider-keys {provider: "moonshot"}).
-# Uncomment + edit below only to OVERRIDE the built-in (custom model
+# Uncomment + edit below only to OVERRIDE a built-in (custom model
 # version, private Moonshot deployment, or operator-env-managed auth).
 #
-# [models.kimi]
+# [models.kimi-k3]
 # adapter = "openai"
-# model_name = "kimi-k2.6"
+# model_name = "kimi-k3"
 # endpoint = "https://api.moonshot.ai/v1/"
 # byok_provider = "moonshot"        # mutually exclusive with api_key_env
 # # api_key_env = "MOONSHOT_API_KEY" # alternative: operator-env auth (skips BYOK)

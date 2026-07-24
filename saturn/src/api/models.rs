@@ -1,6 +1,6 @@
 //! `GET /api/v1/models` — model registry endpoint.
 //!
-//! Returns built-in aliases (`BUILTIN_MODELS`), Anthropic-discovered models
+//! Returns built-in models (`BUILTIN_MODELS`), Anthropic-discovered models
 //! not in the registry, and DB-backed custom models; discovered/custom `id`
 //! is the full genai name, used verbatim as an agent's `model`.
 //! Dispatchability reads in-memory `ProviderKeys` only, never `std::env`,
@@ -39,9 +39,6 @@ struct ModelEntry {
     tier_hint: Option<String>,
     /// Featured in the picker's "Recommended" section.
     recommended: bool,
-    /// `true` = floating tier shortcut (always-latest); `false` = pinned
-    /// concrete version, a discovered model, or a custom model.
-    is_alias: bool,
     dispatchable: bool,
     /// Context window from provider discovery; absent when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,7 +83,6 @@ fn builtin_and_discovered_entries(
                 source: "builtin",
                 tier_hint: m.tier_hint.map(String::from),
                 recommended: m.recommended,
-                is_alias: m.is_alias,
                 dispatchable: keys.get(m.provider).is_some(),
                 max_input_tokens: meta.and_then(|d| d.max_input_tokens),
                 max_output_tokens: meta.and_then(|d| d.max_output_tokens),
@@ -112,7 +108,6 @@ fn builtin_and_discovered_entries(
             source: "discovered",
             tier_hint: None,
             recommended: false,
-            is_alias: false,
             dispatchable: anthropic_dispatchable,
             max_input_tokens: d.max_input_tokens,
             max_output_tokens: d.max_output_tokens,
@@ -148,7 +143,6 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     source: "custom",
                     tier_hint: row.tier_hint,
                     recommended: false,
-                    is_alias: false,
                     dispatchable: row.has_key,
                     max_input_tokens: None,
                     max_output_tokens: None,

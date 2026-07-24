@@ -1,9 +1,9 @@
 //! `GET /api/v1/models` — model discovery contract tests.
 //!
-//! Locks: built-ins only (aliases + pinned versions; operator `[models.*]`
-//! invisible); `dispatchable` flips with BYOK keys; response shape
-//! `{id, genai_name, provider, label, is_alias, dispatchable}`; ordering
-//! matches `BUILTIN_MODELS`; `models.updated` SSE fires on BYOK writes only
+//! Locks: built-ins only (concrete ids; operator `[models.*]` invisible);
+//! `dispatchable` flips with BYOK keys; response shape
+//! `{id, genai_name, provider, label, dispatchable}`; ordering matches
+//! `BUILTIN_MODELS`; `models.updated` SSE fires on BYOK writes only
 //! (not tier-settings); `BUILTIN_MODELS` is the single source of truth.
 
 use axum::body::Body;
@@ -81,33 +81,41 @@ async fn get_models_lists_builtins_with_dispatchable_false_when_no_keys() {
     // One entry per BUILTIN_MODELS row (custom models add more, but none here).
     assert_eq!(models.len(), BUILTIN_MODELS.len());
 
-    // Floating tier alias: present, flagged, dispatchable false without a key.
-    let haiku = entry(models, "haiku");
+    // No floating aliases in the catalog — every id is provider-recognized.
+    for gone in ["haiku", "sonnet", "opus", "kimi"] {
+        assert!(
+            !models.iter().any(|m| m["id"] == gone),
+            "removed alias `{gone}` must not be listed"
+        );
+    }
+    assert!(
+        models.iter().all(|m| m.get("is_alias").is_none()),
+        "is_alias left the wire contract"
+    );
+
+    let haiku = entry(models, "claude-haiku-4-5");
     assert_eq!(haiku["genai_name"], "claude-haiku-4-5");
     assert_eq!(haiku["provider"], "anthropic");
-    assert_eq!(haiku["is_alias"], true);
     assert_eq!(haiku["dispatchable"], false);
 
-    // Pinned versions: old+new both surface, flagged non-alias for explicit picks.
+    // Old+new opus both surface for explicit picks.
     let opus_old = entry(models, "claude-opus-4-7");
     assert_eq!(opus_old["genai_name"], "claude-opus-4-7");
-    assert_eq!(opus_old["is_alias"], false);
     let opus_new = entry(models, "claude-opus-4-8");
     assert_eq!(opus_new["genai_name"], "claude-opus-4-8");
-    assert_eq!(opus_new["is_alias"], false);
 
-    // Floating `opus` points at the newest pinned version.
-    assert_eq!(entry(models, "opus")["genai_name"], "claude-opus-4-8");
-
-    let kimi = entry(models, "kimi");
+    let kimi = entry(models, "kimi-k2.6");
     assert_eq!(kimi["genai_name"], "openai::kimi-k2.6");
     assert_eq!(kimi["provider"], "moonshot");
 
-    // kimi-k2.7-code is pinnable; `kimi` alias stays on k2.6 (pin-only, no float).
+    let kimi_k3 = entry(models, "kimi-k3");
+    assert_eq!(kimi_k3["genai_name"], "openai::kimi-k3");
+    assert_eq!(kimi_k3["provider"], "moonshot");
+    assert_eq!(kimi_k3["tier_hint"], "powerful");
+
     let kimi_27 = entry(models, "kimi-k2.7-code");
     assert_eq!(kimi_27["genai_name"], "openai::kimi-k2.7-code");
     assert_eq!(kimi_27["provider"], "moonshot");
-    assert_eq!(kimi_27["is_alias"], false);
 }
 
 #[tokio::test]
@@ -353,19 +361,21 @@ fn builtin_models_and_resolve_model_share_one_table() {
 
 #[test]
 fn builtin_models_kimi_entry_drives_builtin_modelconfig() {
-    // kimi's BUILTIN_MODELS entry must materialize into the same ModelConfig
+    // kimi-k3's BUILTIN_MODELS entry must materialize into the same ModelConfig
     // merged_models serves the resolver — catches drift between the sources.
     let cfg = Config::default();
     let merged = cfg.merged_models();
-    let kimi_mc = merged.get("kimi").expect("kimi must be in merged_models");
+    let kimi_mc = merged
+        .get("kimi-k3")
+        .expect("kimi-k3 must be in merged_models");
 
     let kimi_builtin = BUILTIN_MODELS
         .iter()
-        .find(|m| m.id == "kimi")
-        .expect("kimi must be in BUILTIN_MODELS");
+        .find(|m| m.id == "kimi-k3")
+        .expect("kimi-k3 must be in BUILTIN_MODELS");
 
     assert_eq!(kimi_mc.adapter, "openai");
-    assert_eq!(kimi_mc.model_name, "kimi-k2.6");
+    assert_eq!(kimi_mc.model_name, "kimi-k3");
     assert_eq!(
         kimi_mc.endpoint.as_deref(),
         kimi_builtin.endpoint,
