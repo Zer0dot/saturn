@@ -472,6 +472,16 @@ fn default_mcp_command_allowlist() -> Vec<String> {
     vec!["/usr/bin/npx".to_string(), "/usr/local/bin/uvx".to_string()]
 }
 
+/// Durable log sink: when `dir` is set, tracing also writes a daily-rolling
+/// `saturn.log` there, pinned to info level (debug tool-arg dumps stay
+/// stdout-only). Unset = stdout only.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct LoggingConfig {
+    /// Directory for the rolling log file (e.g. `/data/state/logs`).
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
@@ -1140,5 +1150,18 @@ mod tests {
     #[test]
     fn edge_proof_rejects_empty() {
         assert!(validate_edge_proof_secret("").is_err());
+    }
+}
+
+#[cfg(test)]
+mod logging_tests {
+    use super::LoggingConfig;
+
+    #[test]
+    fn logging_dir_defaults_off_and_parses_when_set() {
+        assert!(LoggingConfig::default().dir.is_none());
+        let cfg: LoggingConfig =
+            serde_json::from_value(serde_json::json!({"dir": "/data/state/logs"})).unwrap();
+        assert_eq!(cfg.dir.as_deref(), Some("/data/state/logs"));
     }
 }

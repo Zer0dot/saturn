@@ -90,6 +90,9 @@ pub struct Config {
     /// Provider model-discovery endpoints (Anthropic Models API).
     #[serde(default)]
     pub discovery: DiscoveryConfig,
+    /// Optional durable log sink (rolling file next to the stdout logs).
+    #[serde(default)]
+    pub logging: LoggingConfig,
 }
 
 impl Config {

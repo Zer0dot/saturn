@@ -72,6 +72,12 @@ pub(crate) fn build_vm_spec_for(
     if let Some(note) = mounts_note(&cfg.mounts) {
         env.push(("SATURN_WORKSPACE__MOUNTS_NOTE".into(), note));
     }
+    // Durable runtime logs land on the persistent volume (root-only dir).
+    env.push(("SATURN_LOGGING__DIR".into(), "/data/state/logs".into()));
+    // Operator verbosity control without an image rebuild.
+    if let Some(rl) = &cfg.rust_log {
+        env.push(("RUST_LOG".into(), rl.clone()));
+    }
 
     let disks = vec![Disk {
         id: "data".into(),
@@ -507,6 +513,9 @@ pub fn up(cfg: &Config) -> Result<()> {
     // First run creates the /data ext4 image; later runs reuse it (persistent).
     crate::disk::ensure_ext4(&cfg.data_image())?;
 
+    // Preserve the previous boot's console before libkrun truncates it.
+    rotate_prev_log(&cfg.log_file());
+
     let spec = build_vm_spec(cfg, &secrets, &cfg.image_dir);
     check_cmdline_budget(&spec)?;
     // Stage the plaintext boot env, then boot. Any failure between staging and
@@ -689,28 +698,60 @@ fn image_version(image: &str) -> &str {
     }
 }
 
-/// Tail the guest console log.
-pub fn logs(cfg: &Config) -> Result<()> {
+/// Tail the guest console log; `follow` keeps polling, restarting from the
+/// top when the file shrinks (libkrun truncate-recreates it at VM start).
+pub fn logs(cfg: &Config, lines: usize, follow: bool) -> Result<()> {
     let path = cfg.log_file();
-    match fs::read_to_string(&path) {
+    let mut pos = match fs::read_to_string(&path) {
         Ok(body) => {
-            for line in body
-                .lines()
-                .rev()
-                .take(200)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
+            for line in tail_lines(&body, lines) {
                 println!("{line}");
             }
-            Ok(())
+            body.len() as u64
         }
         Err(_) => {
             println!("no log yet at {}", path.display());
-            Ok(())
+            0
+        }
+    };
+    if !follow {
+        return Ok(());
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len < pos {
+            pos = 0;
+        }
+        if len > pos {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let Ok(mut f) = fs::File::open(&path) else {
+                continue;
+            };
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                continue;
+            }
+            let mut buf = String::new();
+            // A mid-write multibyte char fails the read; retry next poll.
+            if f.read_to_string(&mut buf).is_ok() {
+                print!("{buf}");
+                let _ = std::io::stdout().flush();
+                pos = len;
+            }
         }
     }
+}
+
+/// Last `n` lines of `body`, in order.
+fn tail_lines(body: &str, n: usize) -> Vec<&str> {
+    let mut v: Vec<&str> = body.lines().rev().take(n).collect();
+    v.reverse();
+    v
+}
+
+/// Preserve the previous boot's console: `vm.log` → `vm.log.1` (best-effort).
+fn rotate_prev_log(path: &Path) {
+    let _ = fs::rename(path, path.with_extension("log.1"));
 }
 
 /// Re-pull the image to the latest published bytes (rootfs swapped, `/data`
@@ -785,6 +826,7 @@ mod tests {
             cpus: 4,
             mem_mib: 4096,
             mounts: vec![],
+            rust_log: None,
         }
     }
 
@@ -825,6 +867,42 @@ mod tests {
         assert_eq!(env["SATURN_WORKSPACE__ROOT"], "/data/workspace");
         // Bash tool cwd is the 8th key the reference launcher sets — keep it.
         assert_eq!(env["SATURN_TOOLS__BASH__WORKING_DIR"], "/data/workspace");
+        // Durable runtime logs on the persistent volume, root-only dir.
+        assert_eq!(env["SATURN_LOGGING__DIR"], "/data/state/logs");
+        // RUST_LOG rides along only when the host sets it.
+        assert!(!env.contains_key("RUST_LOG"));
+    }
+
+    #[test]
+    fn spec_forwards_host_rust_log_when_set() {
+        let cfg = Config {
+            rust_log: Some("saturn=trace".into()),
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
+        assert_eq!(env["RUST_LOG"], "saturn=trace");
+    }
+
+    #[test]
+    fn tail_lines_windows_from_the_end_in_order() {
+        assert_eq!(tail_lines("a\nb\nc", 2), vec!["b", "c"]);
+        assert_eq!(tail_lines("a\nb\nc", 9), vec!["a", "b", "c"]);
+        assert!(tail_lines("", 5).is_empty());
+    }
+
+    #[test]
+    fn rotate_prev_log_renames_and_tolerates_absence() {
+        let dir = tmp_scratch();
+        let log = dir.join("vm.log");
+        rotate_prev_log(&log); // absent: best-effort no-op
+        std::fs::write(&log, "boot one").unwrap();
+        rotate_prev_log(&log);
+        assert!(!log.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("vm.log.1")).unwrap(),
+            "boot one"
+        );
     }
 
     #[test]

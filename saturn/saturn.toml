@@ -79,6 +79,11 @@ compact_threshold = 160000 # Compact when prompt size hits this
 # `compact_threshold` for the summary + system_prompt + tools_def.
 compact_tail_tokens = 30000
 
+# Durable log sink — uncomment to also write a daily-rolling saturn.log
+# (info level; debug output stays stdout-only) alongside console logs.
+# [logging]
+# dir = "data/logs"
+
 [limits]
 # Canvas-wide safety rails. When `enabled=true` (default), `POST /agents` and
 # the agent-side `spawn_agent` tool refuse to create a new persistent agent

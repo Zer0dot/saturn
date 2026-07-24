@@ -74,7 +74,14 @@ enum Command {
     /// Show running state, paths, and what's provisioned.
     Status,
     /// Tail the guest console log.
-    Logs,
+    Logs {
+        /// Number of trailing lines to print.
+        #[arg(short = 'n', long, default_value_t = 200)]
+        lines: usize,
+        /// Keep following the log (reopens across VM restarts).
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
     /// Re-pull the image to the latest published bytes.
     Update,
     /// Stop + delete persistent state and secrets (clean slate).
@@ -131,7 +138,7 @@ fn main() -> Result<()> {
         }
         Command::Down => commands::down(&cfg),
         Command::Status => commands::status(&cfg),
-        Command::Logs => commands::logs(&cfg),
+        Command::Logs { lines, follow } => commands::logs(&cfg, lines, follow),
         Command::Update => commands::update(&cfg),
     }
 }

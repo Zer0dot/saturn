@@ -42,6 +42,9 @@ pub struct Config {
     /// Opt-in host→guest virtio-fs shares (from `--mount` / `SATURN_MOUNTS`).
     /// Empty by default — never mount host files unless asked.
     pub mounts: Vec<Mount>,
+    /// Host `RUST_LOG`, forwarded into the guest so runtime verbosity is
+    /// tunable without an image rebuild.
+    pub rust_log: Option<String>,
 }
 
 impl Config {
@@ -97,6 +100,7 @@ impl Config {
             cpus: parse_or("SATURN_CPUS", DEFAULT_CPUS, &get)?,
             mem_mib: parse_or("SATURN_MEM_MIB", DEFAULT_MEM_MIB, &get)?,
             mounts,
+            rust_log: get("RUST_LOG"),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -363,6 +367,18 @@ mod tests {
         assert_eq!(c.image, "ghcr.io/zer0dot/saturn-tenant:abc123");
         assert_eq!(c.cpus, 8);
         assert_eq!(c.mem_mib, 8192);
+    }
+
+    #[test]
+    fn rust_log_resolves_from_host_env() {
+        assert_eq!(cfg(&[]).unwrap().rust_log, None);
+        assert_eq!(
+            cfg(&[("RUST_LOG", "saturn=trace")])
+                .unwrap()
+                .rust_log
+                .as_deref(),
+            Some("saturn=trace")
+        );
     }
 
     #[test]

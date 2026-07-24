@@ -80,6 +80,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(0);
     }
 
+    // Config loads before tracing init so `[logging]` can add a file sink;
+    // the failure arm must eprintln — tracing macros are no-ops pre-init.
+    let mut config = Config::load().unwrap_or_else(|e| {
+        eprintln!("Failed to load config, using defaults: {e}");
+        Config::default()
+    });
+
     // RUST_LOG takes precedence over the quiet-flag default filter.
     let filter = if env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
@@ -87,7 +94,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let level = if quiet { "saturn=info" } else { "saturn=debug" };
         EnvFilter::new(level)
     };
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // Guard must live for the whole process or buffered file lines are lost.
+    let _log_guard = init_tracing(filter, config.logging.dir.as_deref());
 
     // SSRF-guard bypass is test-only; in prod it would let HTTP integrations
     // reach loopback/RFC1918/cloud metadata — warn loudly at startup.
@@ -98,11 +106,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             saturn::tools::ssrf_guard::TEST_BYPASS_ENV,
         );
     }
-
-    let mut config = Config::load().unwrap_or_else(|e| {
-        tracing::warn!("Failed to load config, using defaults: {}", e);
-        Config::default()
-    });
 
     if let Some(tier) = default_model_arg {
         config.dispatcher.default_model = tier.to_string();
@@ -552,4 +555,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     api::serve(state, &config.api.host, config.api.port).await;
 
     Ok(())
+}
+
+/// Stdout tracing with `filter`, plus a daily-rolling `saturn.log` in `dir`
+/// when set. The file layer is pinned to info — debug output (tool-arg
+/// dumps) must never persist to disk. Returns the writer guard to hold.
+fn init_tracing(
+    filter: EnvFilter,
+    dir: Option<&str>,
+) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+
+    let stdout = tracing_subscriber::fmt::layer().with_filter(filter);
+    let registry = tracing_subscriber::registry().with(stdout);
+    let Some(dir) = dir else {
+        registry.init();
+        return None;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        registry.init();
+        tracing::warn!("log dir {dir} unavailable ({e}); file sink disabled");
+        return None;
+    }
+    let (writer, guard) =
+        tracing_appender::non_blocking(tracing_appender::rolling::daily(dir, "saturn.log"));
+    let file = tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_filter(EnvFilter::new("saturn=info"));
+    registry.with(file).init();
+    Some(guard)
 }
