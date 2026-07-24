@@ -92,6 +92,20 @@ cmd_build() {
   log "image ready."
 }
 
+# virtiofs holds a host fd per open guest file; the default soft limit (256 on
+# macOS, 1024 on many distros) starves the VM. Clamp to the hard limit and, on
+# macOS, kern.maxfilesperproc (setrlimit rejects anything above it).
+raise_nofile() {
+  local want=100000 hard cur cap
+  hard=$(ulimit -Hn); cur=$(ulimit -Sn)
+  cap=$(sysctl -n kern.maxfilesperproc 2>/dev/null || true)
+  if [[ $hard != unlimited && $hard -lt $want ]]; then want=$hard; fi
+  if [[ -n $cap && $cap -lt $want ]]; then want=$cap; fi
+  if [[ $cur != unlimited && $cur -lt $want ]]; then
+    ulimit -Sn "$want" 2>/dev/null || log "WARN: couldn't raise fd limit past $cur"
+  fi
+}
+
 cmd_up() {
   ensure_policy; ensure_secrets
   image_present || { log "image not found — building first"; cmd_build; }
@@ -183,6 +197,10 @@ cmd_nuke() {
   rm -f "$SECRETS_FILE"
   log "clean slate."
 }
+
+# Before dispatch, like the binary: every fd-heavy path (image build/copy, VM
+# boot) runs in or under this shell.
+raise_nofile
 
 case "${1:-up}" in
   up)            cmd_up ;;

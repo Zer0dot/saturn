@@ -17,6 +17,7 @@ mod image;
 mod libkrun;
 mod mounts;
 mod netcfg;
+mod nofile;
 mod preflight;
 mod proc;
 mod runtime;
@@ -106,6 +107,10 @@ fn main() -> Result<()> {
         cli.mount,
         cli.cap,
     )?;
+
+    // Every fd-heavy path (image pull/unpack under up AND update, the VM fork,
+    // net-backend spawn) descends from this process; raise before dispatch.
+    nofile::raise();
 
     // No subcommand → `up`, matching the reference script.
     match cli.command.unwrap_or(Command::Up) {
