@@ -294,6 +294,69 @@ pub fn mk_app_jwt(app_id: &str, private_key_pem: &str, now: i64) -> Result<Strin
         .map_err(|e| format!("failed to sign App JWT: {e}"))
 }
 
+/// GitHub-minus-local clock offset (secs), learned from `Date` response
+/// headers. A drifted host clock (e.g. a microVM after host sleep) makes
+/// GitHub 401 every JWT while all other TLS traffic still works; minting
+/// time claims on GitHub's clock instead of ours absorbs that.
+static GITHUB_CLOCK_OFFSET_SECS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+/// Local `now` shifted onto GitHub's clock for JWT time claims and
+/// token-expiry comparisons.
+fn github_now(now: i64) -> i64 {
+    now + GITHUB_CLOCK_OFFSET_SECS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// GitHub-minus-local offset from a response's `Date` header, if parseable.
+fn server_date_offset(headers: &reqwest::header::HeaderMap, local_now: i64) -> Option<i64> {
+    let date = headers.get(reqwest::header::DATE)?.to_str().ok()?;
+    let server = chrono::DateTime::parse_from_rfc2822(date).ok()?;
+    Some(server.timestamp() - local_now)
+}
+
+/// Store the offset observed on a 401; true when it moved enough (>30s) that
+/// re-minting the JWT on the corrected clock could flip the verdict.
+fn learn_clock_offset(headers: &reqwest::header::HeaderMap, local_now: i64) -> bool {
+    let Some(offset) = server_date_offset(headers, local_now) else {
+        return false;
+    };
+    let prev = GITHUB_CLOCK_OFFSET_SECS.swap(offset, std::sync::atomic::Ordering::Relaxed);
+    if (offset - prev).abs() > 30 {
+        tracing::warn!(
+            offset_secs = offset,
+            "GitHub clock offset detected (skewed local clock?); re-minting App JWT on GitHub's clock"
+        );
+        return true;
+    }
+    false
+}
+
+/// Send a JWT-authed request; on a 401 that a `Date`-derived clock correction
+/// could explain, retry once with a JWT minted on GitHub's clock. A genuine
+/// 401 (App deleted / key revoked) still comes back as 401.
+async fn send_jwt_authed<F>(
+    creds: &AppCreds,
+    now: i64,
+    build: F,
+) -> Result<reqwest::Response, String>
+where
+    F: Fn(&str) -> reqwest::RequestBuilder,
+{
+    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, github_now(now))?;
+    let resp = build(&jwt)
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    if resp.status().as_u16() != 401 || !learn_clock_offset(resp.headers(), now) {
+        return Ok(resp);
+    }
+    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, github_now(now))?;
+    build(&jwt)
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))
+}
+
 #[derive(Deserialize)]
 struct InstallationTokenResp {
     token: String,
@@ -310,8 +373,6 @@ pub async fn mint_installation_token(
     repository_ids: Option<&[i64]>,
     now: i64,
 ) -> Result<(String, i64), String> {
-    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, now)?;
-
     let url = format!(
         "{}/app/installations/{}/access_tokens",
         creds.api_base, installation_id
@@ -321,16 +382,16 @@ pub async fn mint_installation_token(
         body.insert("repository_ids".into(), serde_json::json!(ids));
     }
 
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "saturn")
-        .bearer_auth(&jwt)
-        .json(&body)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
+    let resp = send_jwt_authed(creds, now, |jwt| {
+        reqwest::Client::new()
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "saturn")
+            .bearer_auth(jwt)
+            .json(&body)
+            .timeout(Duration::from_secs(15))
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -373,19 +434,16 @@ pub async fn fetch_installation(
     installation_id: i64,
     now: i64,
 ) -> Result<InstallationMeta, String> {
-    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, now)?;
-    let client = reqwest::Client::new();
-
     let url = format!("{}/app/installations/{}", creds.api_base, installation_id);
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "saturn")
-        .bearer_auth(&jwt)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
+    let resp = send_jwt_authed(creds, now, |jwt| {
+        reqwest::Client::new()
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "saturn")
+            .bearer_auth(jwt)
+            .timeout(Duration::from_secs(15))
+    })
+    .await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -397,6 +455,7 @@ pub async fn fetch_installation(
         .map_err(|e| format!("decode failed: {e}"))?;
 
     // Best-effort: failure falls back to a slug-only email, not a failed connect.
+    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, github_now(now))?;
     let bot_login = format!("{}[bot]", inst.app_slug);
     let bot_user_id = fetch_bot_user_id(creds, &jwt, &bot_login).await;
 
@@ -477,10 +536,13 @@ impl GithubTokenCache {
         repository_ids: &[i64],
     ) -> Result<String, String> {
         let now = now_secs();
+        // expires_at is GitHub's clock; compare on it or a skewed host clock
+        // mis-times expiry by the full offset.
+        let gh_now = github_now(now);
         let key = repos_key(repository_ids);
         let mut guard = self.inner.lock().await;
         if let Some(c) = guard.get(&key) {
-            if c.installation_id == installation_id && c.expires_at - now > 60 {
+            if c.installation_id == installation_id && c.expires_at - gh_now > 60 {
                 return Ok(c.token.clone());
             }
         }
@@ -492,7 +554,7 @@ impl GithubTokenCache {
         let (token, expires_at) =
             mint_installation_token(creds, installation_id, scope, now).await?;
         // Evict stale/other-installation entries so the map stays bounded.
-        guard.retain(|_, c| c.installation_id == installation_id && c.expires_at - now > 60);
+        guard.retain(|_, c| c.installation_id == installation_id && c.expires_at - gh_now > 60);
         guard.insert(
             key,
             CachedToken {
@@ -613,21 +675,18 @@ struct AppOwner {
 /// Probe `GET /app` with the App JWT. Only 401/404 map to `Gone` — every
 /// other failure is `Indeterminate` so callers never act on a transient error.
 pub async fn fetch_app(creds: &AppCreds, now: i64) -> AppProbe {
-    let jwt = match mk_app_jwt(&creds.app_id, &creds.private_key_pem, now) {
-        Ok(j) => j,
-        Err(e) => return AppProbe::Indeterminate(e),
-    };
-    let resp = reqwest::Client::new()
-        .get(format!("{}/app", creds.api_base))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "saturn")
-        .bearer_auth(&jwt)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await;
+    let resp = send_jwt_authed(creds, now, |jwt| {
+        reqwest::Client::new()
+            .get(format!("{}/app", creds.api_base))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "saturn")
+            .bearer_auth(jwt)
+            .timeout(Duration::from_secs(10))
+    })
+    .await;
     let resp = match resp {
         Ok(r) => r,
-        Err(e) => return AppProbe::Indeterminate(format!("request failed: {e}")),
+        Err(e) => return AppProbe::Indeterminate(e),
     };
     let status = resp.status();
     if matches!(status.as_u16(), 401 | 404) {
@@ -672,23 +731,21 @@ pub async fn list_app_installations(
     creds: &AppCreds,
     now: i64,
 ) -> Result<Vec<InstallationSummary>, String> {
-    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, now)?;
-    let client = reqwest::Client::new();
     let mut out = Vec::new();
     for page in 1..=10 {
         let url = format!(
             "{}/app/installations?per_page=100&page={}",
             creds.api_base, page
         );
-        let resp = client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "saturn")
-            .bearer_auth(&jwt)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
+        let resp = send_jwt_authed(creds, now, |jwt| {
+            reqwest::Client::new()
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "saturn")
+                .bearer_auth(jwt)
+                .timeout(Duration::from_secs(10))
+        })
+        .await?;
         if !resp.status().is_success() {
             return Err(format!("installation list returned {}", resp.status()));
         }
@@ -718,19 +775,18 @@ pub async fn delete_installation(
     installation_id: i64,
     now: i64,
 ) -> Result<(), String> {
-    let jwt = mk_app_jwt(&creds.app_id, &creds.private_key_pem, now)?;
-    let resp = reqwest::Client::new()
-        .delete(format!(
-            "{}/app/installations/{}",
-            creds.api_base, installation_id
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "saturn")
-        .bearer_auth(&jwt)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
+    let resp = send_jwt_authed(creds, now, |jwt| {
+        reqwest::Client::new()
+            .delete(format!(
+                "{}/app/installations/{}",
+                creds.api_base, installation_id
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "saturn")
+            .bearer_auth(jwt)
+            .timeout(Duration::from_secs(10))
+    })
+    .await?;
     let status = resp.status();
     if status.is_success() || status.as_u16() == 404 {
         return Ok(());
@@ -741,6 +797,16 @@ pub async fn delete_installation(
 /// Unit-test fixtures shared with `github_reconcile` tests.
 #[cfg(test)]
 pub(crate) mod test_support {
+    /// Serializes tests touching the process-global GitHub clock offset.
+    pub(crate) fn clock_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        &LOCK
+    }
+
+    pub(crate) fn set_clock_offset(secs: i64) {
+        super::GITHUB_CLOCK_OFFSET_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+
     // Throwaway 2048-bit RSA key, generated solely for these tests.
     pub(crate) const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDAN+c2EN/RD7Vg\n\
@@ -816,6 +882,119 @@ mod tests {
     #[test]
     fn app_jwt_rejects_garbage_key() {
         assert!(mk_app_jwt("1", "not a pem", 0).is_err());
+    }
+
+    fn http_date(ts: i64) -> String {
+        chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .to_rfc2822()
+    }
+
+    #[test]
+    fn server_date_offset_is_github_minus_local() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::DATE,
+            http_date(1_700_000_600).parse().unwrap(),
+        );
+        assert_eq!(server_date_offset(&headers, 1_700_000_000), Some(600));
+        assert_eq!(
+            server_date_offset(&reqwest::header::HeaderMap::new(), 0),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn skewed_clock_401_retries_on_github_time() {
+        let _serial = test_support::clock_lock().lock().await;
+        test_support::set_clock_offset(0);
+        let now = 1_700_000_000;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(
+                ResponseTemplate::new(401).insert_header("date", http_date(now + 600).as_str()),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "slug": "saturn-app",
+                "owner": { "login": "acme" },
+            })))
+            .mount(&server)
+            .await;
+
+        let probe = fetch_app(&cfg_for(&server.uri()), now).await;
+        assert!(matches!(probe, AppProbe::Live(_)), "got {probe:?}");
+
+        // Retry JWT must carry time claims on GitHub's clock (now + 600).
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        let auth = reqs[1]
+            .headers
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let claims = decode_segment(
+            auth.strip_prefix("Bearer ")
+                .expect("bearer prefix")
+                .split('.')
+                .nth(1)
+                .unwrap(),
+        );
+        assert_eq!(claims["iat"].as_i64().unwrap(), now + 600 - 60);
+        assert_eq!(claims["exp"].as_i64().unwrap(), now + 600 + 540);
+        test_support::set_clock_offset(0);
+    }
+
+    #[tokio::test]
+    async fn unskewed_401_is_not_retried() {
+        let _serial = test_support::clock_lock().lock().await;
+        test_support::set_clock_offset(0);
+        let now = 1_700_000_000;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(401).insert_header("date", http_date(now).as_str()))
+            .mount(&server)
+            .await;
+        let probe = fetch_app(&cfg_for(&server.uri()), now).await;
+        assert!(matches!(probe, AppProbe::Gone), "got {probe:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn token_mint_retries_through_clock_skew() {
+        let _serial = test_support::clock_lock().lock().await;
+        test_support::set_clock_offset(0);
+        let now = 1_700_000_000;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app/installations/42/access_tokens"))
+            .respond_with(
+                ResponseTemplate::new(401).insert_header("date", http_date(now + 600).as_str()),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/app/installations/42/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "token": "ghs_after_skew",
+                "expires_at": "2026-06-17T01:00:00Z",
+            })))
+            .mount(&server)
+            .await;
+        let (token, _) = mint_installation_token(&cfg_for(&server.uri()), 42, None, now)
+            .await
+            .expect("mint");
+        assert_eq!(token, "ghs_after_skew");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        test_support::set_clock_offset(0);
     }
 
     #[tokio::test]

@@ -393,6 +393,19 @@ fn guest_init_script(
     // The image ships no resolver; seed the backend's nameservers so the guest
     // can resolve LLM/integration hosts.
     s.push_str(&crate::netcfg::resolv_conf_cmd(backend));
+    // The PL031 RTC serves live host wall-clock on every read, but the guest
+    // kernel only reads it at boot — host sleep pauses the guest counter and
+    // the clock drifts behind until reboot. Resync through sysfs every 60s;
+    // gated on the rtc node so kernels without one (x86/KVM) boot unchanged.
+    s.push_str(&format!(
+        "{} 2>/dev/null || true; ",
+        mount("sysfs", "/sys", "sysfs", ro_flag)
+    ));
+    s.push_str(
+        "R=/sys/class/rtc/rtc0/since_epoch; \
+         if [ -r $R ]; then date -u -s @$(cat $R) >/dev/null 2>&1; \
+         while :; do sleep 60; date -u -s @$(cat $R) >/dev/null 2>&1; done & fi; ",
+    );
     s.push_str("exec /usr/local/bin/entrypoint.sh");
     s
 }
@@ -1137,6 +1150,32 @@ mod tests {
         let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
         assert!(mount_data < exec && tmpfs < exec && v4 < exec && v6 < exec && resolv < exec);
         assert!(mount_data < v4, "mounts come before the hosts seed");
+    }
+
+    #[test]
+    fn init_script_resyncs_clock_from_rtc_on_both_backends() {
+        // Host sleep pauses the guest counter; the wall-clock drifts behind
+        // until resynced from the PL031 RTC (live host time on every read).
+        let linux = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let script = linux.entrypoint.last().unwrap();
+        let sysfs = script.find("mount -t sysfs sysfs /sys").unwrap();
+        let sync = script.find("R=/sys/class/rtc/rtc0/since_epoch").unwrap();
+        let exec = script.find("exec /usr/local/bin/entrypoint.sh").unwrap();
+        assert!(sysfs < sync && sync < exec);
+        // A failed sysfs mount or absent rtc node (x86/KVM) must never abort
+        // boot: mount is || true, the sync is gated on node readability.
+        assert!(script[sysfs..sync].contains("|| true"));
+        assert!(script.contains("if [ -r $R ]; then date -u -s @$(cat $R)"));
+        // One immediate sync, then a backgrounded 60s resync loop.
+        assert!(script.contains("while :; do sleep 60; date -u -s @$(cat $R)"));
+        assert!(script.contains("done & fi"));
+
+        // macOS drives mounts through the raw-syscall helper (util-linux mount
+        // is euid-rejected there); same gated sync rides after it.
+        let mac = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "macos");
+        let script = mac.entrypoint.last().unwrap();
+        assert!(script.contains("m sysfs /sys sysfs 1"));
+        assert!(script.contains("R=/sys/class/rtc/rtc0/since_epoch"));
     }
 
     fn workspace_mount(guest: &str, writable: bool) -> Mount {

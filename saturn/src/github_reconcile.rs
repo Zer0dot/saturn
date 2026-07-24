@@ -318,6 +318,8 @@ mod tests {
 
     #[tokio::test]
     async fn gone_app_never_mutates_rows() {
+        let _serial = crate::github_app::test_support::clock_lock().lock().await;
+        crate::github_app::test_support::set_clock_offset(0);
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/app"))
@@ -347,5 +349,74 @@ mod tests {
         assert!(!snap.stale);
         // Ambiguous 401 (deleted vs bad key): the row must survive.
         assert!(db::get_github_installation(&pool).await.unwrap().is_some());
+        crate::github_app::test_support::set_clock_offset(0);
+    }
+
+    #[tokio::test]
+    async fn skewed_clock_401_does_not_report_app_gone() {
+        let _serial = crate::github_app::test_support::clock_lock().lock().await;
+        crate::github_app::test_support::set_clock_offset(0);
+        let now = 1_700_000_000;
+        let server = MockServer::start().await;
+        // Skewed-clock 401 (Date reveals GitHub's clock), then the live App.
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(
+                ResponseTemplate::new(401).insert_header(
+                    "date",
+                    chrono::DateTime::from_timestamp(now + 600, 0)
+                        .unwrap()
+                        .to_rfc2822()
+                        .as_str(),
+                ),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/app"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "slug": "saturn-app",
+                "owner": { "login": "acme" },
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/app/installations"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 42,
+                    "account": { "login": "acme-org", "type": "Organization" },
+                    "repository_selection": "all",
+                }])),
+            )
+            .mount(&server)
+            .await;
+        let (_d, pool) = empty_pool().await;
+        db::save_github_installation(
+            &pool,
+            42,
+            "acme-org",
+            Some("Organization"),
+            "saturn-app",
+            "saturn-app[bot]",
+            Some(1),
+            Some("all"),
+            None,
+        )
+        .await
+        .unwrap();
+        let creds = creds_for(&server.uri());
+        let tx = chan();
+        let snap = ReconcileCache::new()
+            .get_at(&pool, &creds, &tx, true, now)
+            .await;
+        assert!(
+            !snap.app_unreachable,
+            "clock-skew 401 must not read as App-gone"
+        );
+        assert!(!snap.stale);
+        assert!(db::get_github_installation(&pool).await.unwrap().is_some());
+        crate::github_app::test_support::set_clock_offset(0);
     }
 }
