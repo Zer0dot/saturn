@@ -225,3 +225,64 @@ fn as_dbg(r: &ToolResult) -> String {
         ToolResult::Error(e) => format!("Error({e})"),
     }
 }
+
+#[tokio::test]
+async fn exec_tolerates_json_encoded_questions_string() {
+    // Incident regression: the model double-encoded the array; the call must
+    // succeed instead of looping on "Missing 'questions' array".
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+
+    let args = json!({
+        "questions": "[{\"question\": \"Pick a color\", \"options\": [\"red\", \"blue\"]}]"
+    });
+    let (result, events) = run_ask_user(&pool, &agent.id, &args).await;
+
+    let callback_id = match result {
+        ToolResult::Success(v) => v["callback_id"].as_str().unwrap().to_string(),
+        other => panic!("expected Success, got {:?}", as_dbg(&other)),
+    };
+    let cb = db::get_callback(&pool, &callback_id)
+        .await
+        .unwrap()
+        .expect("callback persisted");
+    assert_eq!(cb.question.as_deref(), Some("Pick a color"));
+    ask_user_event(&events);
+}
+
+#[tokio::test]
+async fn exec_tolerates_whole_args_as_json_string() {
+    // genai's OpenAI-compat fallback can leave the ENTIRE args as one string;
+    // the dispatch-level repair must recover it before routing.
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+
+    let args = json!("{\"questions\": [{\"question\": \"Pick a color\"}]}");
+    let (result, _events) = run_ask_user(&pool, &agent.id, &args).await;
+    match result {
+        ToolResult::Success(v) => assert!(v["callback_id"].is_string()),
+        other => panic!("expected Success, got {:?}", as_dbg(&other)),
+    }
+}
+
+#[tokio::test]
+async fn exec_unparseable_questions_string_gets_corrective_error() {
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "asker", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+
+    let args = json!({"questions": "definitely not json"});
+    let (result, _events) = run_ask_user(&pool, &agent.id, &args).await;
+    match result {
+        ToolResult::Error(e) => {
+            assert!(e.contains("arrived as a string"), "{e}");
+            assert!(e.contains("Do not JSON-encode"), "{e}");
+        }
+        other => panic!("expected Error, got {:?}", as_dbg(&other)),
+    }
+}

@@ -98,9 +98,21 @@ pub(crate) fn file_lock(path: &str) -> Arc<AsyncMutex<()>> {
     arc
 }
 
+/// A whole-args payload that arrived as a JSON-encoded string (some
+/// OpenAI-compat models double-encode; genai's resilient parse forwards it
+/// verbatim): re-parse when it yields an object — top-level args must be an
+/// object, so this can never misread a legitimate string value.
+pub fn repair_stringified_args(args: &Value) -> Option<Value> {
+    let s = args.as_str()?;
+    let parsed: Value = serde_json::from_str(s).ok()?;
+    parsed.is_object().then_some(parsed)
+}
+
 /// Route a tool call: builtins first, then HTTP integrations attached via
 /// `agent_integrations`.
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> ToolResult {
+    let repaired = repair_stringified_args(args);
+    let args = repaired.as_ref().unwrap_or(args);
     if ephemeral_tool_denied(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout) {
         return ToolResult::Error(format!(
             "Tool '{}' is unavailable to ephemeral forks. You're a one-turn responder, not a state-changer — answer your callback via send_message and finish your turn. Read-only tools (read_file, bash, web_search, ask_agent, search_agents, etc.) remain available.",
@@ -206,5 +218,28 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
                 ToolResult::Error(format!("Unknown tool: {}", name))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repair_stringified_args;
+    use serde_json::json;
+
+    #[test]
+    fn repairs_only_a_string_that_parses_to_an_object() {
+        // The incident-class shape: whole args double-encoded by the model.
+        let broken = json!("{\"questions\": [{\"question\": \"Which?\"}]}");
+        let repaired = repair_stringified_args(&broken).expect("repaired");
+        assert!(repaired["questions"].is_array());
+
+        // A string parsing to a non-object must NOT be repaired: top-level
+        // args are always an object, anything else is a genuine model error.
+        assert!(repair_stringified_args(&json!("[1,2,3]")).is_none());
+        assert!(repair_stringified_args(&json!("not json")).is_none());
+        assert!(repair_stringified_args(&json!("42")).is_none());
+        // Already-structured args pass through untouched.
+        assert!(repair_stringified_args(&json!({"a": 1})).is_none());
+        assert!(repair_stringified_args(&json!(null)).is_none());
     }
 }

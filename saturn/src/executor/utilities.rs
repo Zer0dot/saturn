@@ -163,6 +163,44 @@ pub(super) fn check_send_message_dup_cap(
     None
 }
 
+/// Fingerprint of a tool call for the identical-failure breaker: hash of
+/// name + serialized args (byte-stable for identical wire payloads).
+pub(super) fn args_fingerprint(name: &str, args: &serde_json::Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut h);
+    args.to_string().hash(&mut h);
+    h.finish()
+}
+
+/// Per-turn breaker for identical failing tool calls: `Some(error)` once a
+/// (name, args) fingerprint has failed `cap` consecutive times — dispatch is
+/// skipped so a stuck model can't burn every round on one dead call.
+pub(super) fn check_failed_call_cap(
+    counter: &HashMap<u64, u32>,
+    fp: u64,
+    cap: u32,
+) -> Option<String> {
+    (*counter.get(&fp)? >= cap).then(|| {
+        format!(
+            "This exact tool call has failed {cap} times with identical arguments. \
+             Do NOT retry it unchanged — fix the arguments (check types against the \
+             tool schema: arrays and objects must be literal JSON, not quoted \
+             strings) or stop calling this tool."
+        )
+    })
+}
+
+/// Records a dispatch outcome for the breaker: an error bumps the
+/// fingerprint's count, success clears it (only consecutive failures trip).
+pub(super) fn record_tool_outcome(counter: &mut HashMap<u64, u32>, fp: u64, failed: bool) {
+    if failed {
+        *counter.entry(fp).or_insert(0) += 1;
+    } else {
+        counter.remove(&fp);
+    }
+}
+
 fn emit_history_entry(
     events: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
@@ -777,6 +815,40 @@ mod tests {
             assert!(check_send_message_dup_cap(&mut c, "send_message", &args, 3).is_none());
         }
         assert!(c.is_empty(), "no counter entry when to_agent is absent");
+    }
+
+    #[test]
+    fn failed_call_cap_trips_after_consecutive_identical_errors() {
+        let mut c = HashMap::new();
+        let args = serde_json::json!({"questions": "[broken]"});
+        let fp = args_fingerprint("ask_user", &args);
+        for _ in 0..3 {
+            assert!(check_failed_call_cap(&c, fp, 3).is_none());
+            record_tool_outcome(&mut c, fp, true);
+        }
+        // 4th identical call: short-circuited with the do-not-retry error.
+        let err = check_failed_call_cap(&c, fp, 3).expect("breaker trips");
+        assert!(err.contains("failed 3 times"), "{err}");
+        assert!(err.contains("Do NOT retry"), "{err}");
+    }
+
+    #[test]
+    fn failed_call_cap_resets_on_success_and_ignores_different_args() {
+        let mut c = HashMap::new();
+        let args = serde_json::json!({"path": "/a"});
+        let fp = args_fingerprint("read_file", &args);
+        record_tool_outcome(&mut c, fp, true);
+        record_tool_outcome(&mut c, fp, true);
+        // A success clears the streak — only CONSECUTIVE failures count.
+        record_tool_outcome(&mut c, fp, false);
+        record_tool_outcome(&mut c, fp, true);
+        assert!(check_failed_call_cap(&c, fp, 3).is_none());
+
+        // Different args (or tool) hash to a different fingerprint.
+        let other = args_fingerprint("read_file", &serde_json::json!({"path": "/b"}));
+        assert_ne!(fp, other);
+        assert!(check_failed_call_cap(&c, other, 3).is_none());
+        assert_ne!(fp, args_fingerprint("write_file", &args));
     }
 
     #[test]

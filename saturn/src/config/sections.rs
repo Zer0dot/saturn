@@ -139,6 +139,12 @@ pub struct ToolsConfig {
     /// inbox within a single turn.
     #[serde(default = "default_max_same_target_send_messages_per_turn")]
     pub max_same_target_send_messages_per_turn: u32,
+
+    /// Per-turn cap on consecutive identical failing tool calls (any tool);
+    /// past it the call is short-circuited so a stuck model can't burn all
+    /// `max_tool_rounds` retrying one dead call.
+    #[serde(default = "default_failed_call_repeat_cap")]
+    pub failed_call_repeat_cap: u32,
 }
 
 /// Configuration for the bash tool.
@@ -787,6 +793,10 @@ fn default_max_same_target_send_messages_per_turn() -> u32 {
     3
 }
 
+fn default_failed_call_repeat_cap() -> u32 {
+    3
+}
+
 fn default_github_base() -> String {
     "https://github.com".into()
 }
@@ -954,6 +964,7 @@ impl Default for ToolsConfig {
             max_tool_rounds: default_max_tool_rounds(),
             max_same_target_send_messages_per_turn: default_max_same_target_send_messages_per_turn(
             ),
+            failed_call_repeat_cap: default_failed_call_repeat_cap(),
         }
     }
 }

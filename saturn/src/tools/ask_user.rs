@@ -51,6 +51,31 @@ pub fn tool() -> Tool {
         }))
 }
 
+/// `questions` as an array, tolerating a JSON-encoded-string array (some
+/// models double-encode); other shapes get a corrective, type-naming error.
+fn parse_questions(args: &Value) -> Result<Vec<Value>, String> {
+    let Some(v) = args.get("questions") else {
+        return Err("Missing 'questions' array".into());
+    };
+    let corrective = |got: &str| {
+        format!(
+            "'questions' must be a literal JSON array of {{question, options}} objects — \
+             it arrived as {got}. Do not JSON-encode the array."
+        )
+    };
+    match v {
+        Value::Array(a) => Ok(a.clone()),
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(Value::Array(a)) => Ok(a),
+            _ => Err(corrective("a string")),
+        },
+        Value::Object(_) => Err(corrective("an object")),
+        Value::Null => Err(corrective("null")),
+        Value::Bool(_) => Err(corrective("a boolean")),
+        Value::Number(_) => Err(corrective("a number")),
+    }
+}
+
 /// Parses `questions`; pure so the batch contract is unit-testable standalone.
 fn parse_sub_questions(questions: &[Value]) -> Result<Vec<crate::db::SubQuestion>, String> {
     let mut subs = Vec::with_capacity(questions.len());
@@ -99,8 +124,9 @@ fn batch_scalar_split(
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let Some(questions) = args.get("questions").and_then(|v| v.as_array()) else {
-        return ToolResult::Error("Missing 'questions' array".into());
+    let questions = match parse_questions(args) {
+        Ok(q) => q,
+        Err(e) => return ToolResult::Error(e),
     };
 
     if questions.is_empty() {
@@ -136,7 +162,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
 
     // One call, N questions → one callback, one combined CallbackResponse.
-    let subs = match parse_sub_questions(questions) {
+    let subs = match parse_sub_questions(&questions) {
         Ok(s) => s,
         Err(e) => return ToolResult::Error(e),
     };
@@ -279,5 +305,46 @@ mod tests {
         let sub = sub.unwrap();
         assert_eq!(sub[0].options, vec!["a".to_string()]);
         assert!(sub[1].options.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod parse_questions_tests {
+    use super::parse_questions;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_a_literal_array() {
+        let qs = parse_questions(&json!({"questions": [{"question": "Which?"}]})).unwrap();
+        assert_eq!(qs.len(), 1);
+    }
+
+    #[test]
+    fn tolerates_a_json_encoded_string_array() {
+        // The incident payload shape: the model double-encoded the array.
+        let args = json!({"questions": "[{\"question\": \"Which?\", \"options\": [\"a\"]}]"});
+        let qs = parse_questions(&args).unwrap();
+        assert_eq!(qs[0]["question"], "Which?");
+    }
+
+    #[test]
+    fn missing_key_keeps_the_original_error() {
+        assert_eq!(
+            parse_questions(&json!({})).unwrap_err(),
+            "Missing 'questions' array"
+        );
+    }
+
+    #[test]
+    fn wrong_types_get_a_corrective_type_naming_error() {
+        // The corrective text must tell the model what it sent and what to
+        // change — the bare "missing" error caused identical-retry loops.
+        let err = parse_questions(&json!({"questions": "not json"})).unwrap_err();
+        assert!(err.contains("arrived as a string"), "{err}");
+        assert!(err.contains("Do not JSON-encode"), "{err}");
+        let err = parse_questions(&json!({"questions": 7})).unwrap_err();
+        assert!(err.contains("arrived as a number"), "{err}");
+        let err = parse_questions(&json!({"questions": {"question": "x"}})).unwrap_err();
+        assert!(err.contains("arrived as an object"), "{err}");
     }
 }

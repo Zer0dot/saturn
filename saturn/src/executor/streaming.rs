@@ -15,8 +15,9 @@ use super::message_builder::{
     split_binary_message,
 };
 use super::utilities::{
-    cap_tool_response, check_send_message_dup_cap, interrupted_tool_result_payload,
-    partial_turn_to_save, redact_tool_args, stream_chat_options, with_tail_cache_breakpoint,
+    args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
+    interrupted_tool_result_payload, partial_turn_to_save, record_tool_outcome, redact_tool_args,
+    stream_chat_options, with_tail_cache_breakpoint,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -171,6 +172,10 @@ impl ExecutorContext {
         // runaway-loop attractor where repeated "queued" successes trigger
         // more sends; over-cap calls get a synthetic Error to stop the LLM.
         let mut send_message_dup_counter: HashMap<String, u32> = HashMap::new();
+        // Turn-scoped consecutive-error counts per (tool, args) fingerprint;
+        // trips the identical-failure breaker for any tool.
+        let failed_call_cap = self.tools_config.failed_call_repeat_cap;
+        let mut failed_call_counter: HashMap<u64, u32> = HashMap::new();
         // Caps mid-turn compactions per turn so a still-over-threshold
         // history (e.g. system_prompt + tools_def alone exceed it) doesn't
         // spin forever; past this many, fall back to defensive abort.
@@ -588,12 +593,17 @@ impl ExecutorContext {
                     redact_tool_args(&call.fn_arguments)
                 );
 
+                let call_fp = args_fingerprint(&call.fn_name, &call.fn_arguments);
                 let result = if let Some(err) = check_send_message_dup_cap(
                     &mut send_message_dup_counter,
                     &call.fn_name,
                     &call.fn_arguments,
                     send_message_dup_cap,
                 ) {
+                    ToolResult::Error(err)
+                } else if let Some(err) =
+                    check_failed_call_cap(&failed_call_counter, call_fp, failed_call_cap)
+                {
                     ToolResult::Error(err)
                 } else {
                     // select! races execute_tool against interrupt; drop
@@ -629,6 +639,11 @@ impl ExecutorContext {
                         }
                     }
                 };
+                record_tool_outcome(
+                    &mut failed_call_counter,
+                    call_fp,
+                    matches!(result, ToolResult::Error(_)),
+                );
                 let content = match &result {
                     ToolResult::Success(v) => {
                         let s = v.to_string();
