@@ -320,7 +320,14 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
         // Step 0.5: spawn watcher polls per-task; long HTTP calls won't block us.
         if let Err(e) = watcher
-            .tick(&pool, &events, &config, &sandbox, &credential_key)
+            .tick(
+                &pool,
+                &events,
+                &config,
+                &sandbox,
+                &credential_key,
+                &interrupt_map,
+            )
             .await
         {
             warn!("Watcher tick failed: {}", e);

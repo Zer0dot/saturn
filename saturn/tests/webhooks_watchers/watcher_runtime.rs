@@ -132,6 +132,7 @@ async fn empty_stdout_does_not_fire() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -157,6 +158,7 @@ async fn empty_stdout_does_not_fire() {
             &config,
             &sandbox,
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -207,6 +209,7 @@ async fn non_empty_stdout_fires_message_and_advances_last_fire_at() {
         on_fire_message: "fired: {stdout}".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -230,6 +233,7 @@ async fn non_empty_stdout_fires_message_and_advances_last_fire_at() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -283,6 +287,7 @@ async fn nonzero_exit_increments_consecutive_errors() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -306,6 +311,7 @@ async fn nonzero_exit_increments_consecutive_errors() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -355,6 +361,7 @@ async fn continuous_mode_reissues_across_ticks() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -380,7 +387,8 @@ async fn continuous_mode_reissues_across_ticks() {
                 &events_tx,
                 &config,
                 &sandbox,
-                &crate::common::test_credential_key()
+                &crate::common::test_credential_key(),
+                &crate::common::empty_interrupt_map()
             )
             .await
             .expect("tick 1"),
@@ -410,7 +418,8 @@ async fn continuous_mode_reissues_across_ticks() {
                 &events_tx,
                 &config,
                 &sandbox,
-                &crate::common::test_credential_key()
+                &crate::common::test_credential_key(),
+                &crate::common::empty_interrupt_map()
             )
             .await
             .expect("tick 2"),
@@ -445,6 +454,7 @@ async fn timeout_increments_error_counter_with_marker_in_last_errors() {
         on_fire_message: "fired".into(),
         timeout_seconds: 1,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -468,6 +478,7 @@ async fn timeout_increments_error_counter_with_marker_in_last_errors() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -513,6 +524,7 @@ async fn disabled_watcher_excluded_from_list_due_watchers() {
         on_fire_message: "f".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -556,6 +568,7 @@ async fn last_fire_at_preserved_across_subsequent_no_fire_poll() {
         on_fire_message: "f".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -623,6 +636,7 @@ async fn fire_emits_trigger_fired_and_message_sent_events() {
         on_fire_message: "f".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -646,6 +660,7 @@ async fn fire_emits_trigger_fired_and_message_sent_events() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -703,6 +718,7 @@ async fn skip_and_advance_when_only_attached_agent_is_terminated() {
         on_fire_message: "f".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -725,6 +741,7 @@ async fn skip_and_advance_when_only_attached_agent_is_terminated() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -790,6 +807,7 @@ async fn reused_credential_decrypts_and_injects_into_poll_env() {
         on_fire_message: "fired body: {stdout}".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -816,6 +834,7 @@ async fn reused_credential_decrypts_and_injects_into_poll_env() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &cred_key,
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -871,6 +890,7 @@ async fn watcher_poll_resolves_credential_by_id_over_name() {
         on_fire_message: "fired body: {stdout}".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -897,6 +917,7 @@ async fn watcher_poll_resolves_credential_by_id_over_name() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &cred_key,
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -951,6 +972,7 @@ async fn watcher_poll_falls_back_to_name_when_id_is_stale() {
         on_fire_message: "fired body: {stdout}".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -977,6 +999,7 @@ async fn watcher_poll_falls_back_to_name_when_id_is_stale() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &cred_key,
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -1028,6 +1051,7 @@ async fn missing_referenced_credential_surfaces_clear_error() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -1054,6 +1078,7 @@ async fn missing_referenced_credential_surfaces_clear_error() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -1098,6 +1123,7 @@ async fn overlapping_run_skipped_via_in_flight_set() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -1123,6 +1149,7 @@ async fn overlapping_run_skipped_via_in_flight_set() {
             &config,
             &sandbox,
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick 1");
@@ -1135,6 +1162,7 @@ async fn overlapping_run_skipped_via_in_flight_set() {
             &config,
             &sandbox,
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick 2");
@@ -1157,6 +1185,7 @@ async fn fire_writes_full_stdout_to_overflow_file() {
         on_fire_message: "Inline head: {stdout}\nFull at: {overflow_path}".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -1179,6 +1208,7 @@ async fn fire_writes_full_stdout_to_overflow_file() {
             &config,
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -1236,6 +1266,7 @@ async fn fire_message_substitutes_template_placeholders() {
         on_fire_message: "WATCHER={watcher_name} ID={watcher_id} STDOUT_HEAD={stdout}".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -1257,6 +1288,7 @@ async fn fire_message_substitutes_template_placeholders() {
             &config,
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -1308,6 +1340,7 @@ async fn delete_watcher_removes_overflow_file() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -1354,6 +1387,7 @@ async fn ring_buffer_appends_oldest_dropped_at_cap() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -1385,6 +1419,7 @@ async fn ring_buffer_appends_oldest_dropped_at_cap() {
                 &watcher_test_config(),
                 &disabled_sandbox(),
                 &crate::common::test_credential_key(),
+                &crate::common::empty_interrupt_map(),
             )
             .await
             .expect("tick");
@@ -1436,6 +1471,7 @@ async fn last_errors_preserved_across_recovery() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 3, // pretend we had 3 failures already
@@ -1462,6 +1498,7 @@ async fn last_errors_preserved_across_recovery() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -1500,6 +1537,7 @@ async fn auto_disables_at_threshold_and_posts_system_message() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         // Pre-set to 19 so one failed poll trips the threshold (avoids 20 slow polls).
@@ -1523,6 +1561,7 @@ async fn auto_disables_at_threshold_and_posts_system_message() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -1578,6 +1617,7 @@ async fn auto_disabled_watcher_excluded_from_due_list() {
         on_fire_message: "fired".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 19,
@@ -1600,6 +1640,7 @@ async fn auto_disabled_watcher_excluded_from_due_list() {
             &watcher_test_config(),
             &disabled_sandbox(),
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");
@@ -1735,6 +1776,7 @@ async fn cancel_reaps_in_flight_poll_subprocess() {
         on_fire_message: "fired".into(),
         timeout_seconds: 120,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -1760,6 +1802,7 @@ async fn cancel_reaps_in_flight_poll_subprocess() {
             &config,
             &sandbox,
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");

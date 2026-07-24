@@ -59,6 +59,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.ask_agent` | asker_id, target_id, fork_id, callback_id, question, options | Agent forked another agent via `ask_agent` for an ephemeral one-turn answer |
 | `user.ask_agent` | user_id, target_id, fork_id, callback_id, question, options | User forked an agent via `POST /agents/{id}/ask` |
 | `schedule.fire_forked` | schedule_id, target_id, fork_id, callback_id, message | Ephemeral schedule fired and forked the target |
+| `watcher.fire_forked` | watcher_id, target_id, fork_id, callback_id, message | Ephemeral watcher fired and forked the target |
 | `user.callback_fulfilled` | callback_id, user_id, response, options | A user's outbound ask was answered — `response` carries the fork's reply inline |
 | `user.callback_failed` | callback_id, user_id, reason | A user's outbound ask failed (responder fork terminated or message deleted before processing) |
 | `github.connected` | github_login, by_user_id | The GitHub App got connected (`github_login` carries the installed-on account); tokens now available to agents. `by_user_id` is null when reconcile adopted a GitHub-side install |
@@ -70,7 +71,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `integration.deleted` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration removed (row gone). |
 | `integration.detached` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | One agent unhooked from an integration that still exists for other agents. Distinct from `integration.deleted` — the row survives. Emitted by `delete_schedule` when other agents stay attached. |
 | `integration.test_failed` | id, agent_id, kind, reason | `/test` endpoint called and the outbound HTTP call failed (non-2xx or transport error) |
-| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule, webhook, or watcher fired and queued a message into the agent's inbox. Live for `kind="schedule"`, `kind="webhook"`, and `kind="watcher"` (watcher fires on non-empty stdout from the `poll_command`). When multiple agents are attached, `agent_id` names the first delivered recipient; per-recipient detail is in the accompanying `message.sent` events. |
+| `trigger.fired` | integration_id, agent_id, kind, at, message_preview | A schedule, webhook, or watcher fired. Live for `kind="schedule"`, `kind="webhook"`, and `kind="watcher"` (watcher fires on non-empty stdout from the `poll_command`). Persistent fires queue a message into the agent's inbox and `agent_id` names the recipient (first recipient when multiple agents are attached); ephemeral schedule/watcher fires deliver to a spawned fork and `agent_id` names the fork. Per-recipient detail is in the accompanying `message.sent` events. |
 | `skill.created` | agent_id, skill_name | Skill created. `agent_id` is null for operator/REST creation (`POST /skills` / `POST /skills/import`); it carries the authoring agent's id when an agent uses the `create_skill` tool. |
 | `skill.updated` | agent_id, skill_name | Skill body/frontmatter updated via `PUT /skills/{name}` (`agent_id` null) or the `update_skill` tool (`agent_id` set). |
 | `skill.deleted` | agent_id, skill_name | Skill soft-deleted (directory archived, index row dropped) via `DELETE /skills/{name}` (`agent_id` null) or the `delete_skill` tool (`agent_id` set). |
@@ -547,6 +548,23 @@ User-as-asker mirror of `agent.ask_agent`. Emitted on `POST /agents/{id}/ask`. T
 Schedule-as-asker mirror of `agent.ask_agent` / `user.ask_agent`. Emitted when an ephemeral schedule fires (`ephemeral: true`, default) and spawns a fork against the persistent target. The visualizer renders the same orbital satellite; the "asked" edge originates from the schedule integration node (or its visual representative on the canvas) rather than an agent or user. The eventual `callback.fulfilled` carries the fork's response payload, keyed by `callback_id` — so the "Asked" tab on the target's panel can agglomerate agent-asked, user-asked, and schedule-fired forks in one list.
 
 The persistent path (`ephemeral: false`) emits the existing `trigger.fired` + `message.sent` events instead; no fork is created.
+
+### watcher.fire_forked
+
+```json
+{
+  "type": "watcher_fire_forked",
+  "watcher_id": "uuid",
+  "target_id": "uuid",
+  "fork_id": "uuid",
+  "callback_id": "uuid",
+  "message": "New Telegram message: ..."
+}
+```
+
+Watcher-fire mirror of `schedule.fire_forked`, emitted when an ephemeral watcher fire (`persistent: false`, the default) spawns a fork against the target. `message` is the rendered `on_fire_message` body (placeholders substituted, no trigger prefix). Same fork lifecycle and "Asked"-tab agglomeration as schedule forks; the accompanying `trigger.fired` names the fork in `agent_id`.
+
+The persistent path (`persistent: true`) delivers a system message into the target's inbox and emits `trigger.fired` + `message.sent` instead; no fork is created.
 
 ### user.callback_fulfilled
 

@@ -203,6 +203,7 @@ async fn seed_watcher_with_mcp_ref(
         on_fire_message: "fired".into(),
         timeout_seconds: 30,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,

@@ -81,6 +81,7 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
         on_fire_message: "{stdout}".into(),
         timeout_seconds: 5,
         description: None,
+        persistent: true,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -152,7 +153,14 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
     let runtime = WatcherRuntime::new();
     let (events_tx, _rx) = broadcast::channel(64);
     runtime
-        .tick(&pool, &events_tx, &config, &sandbox, &key)
+        .tick(
+            &pool,
+            &events_tx,
+            &config,
+            &sandbox,
+            &key,
+            &crate::common::empty_interrupt_map(),
+        )
         .await
         .expect("tick");
 
@@ -214,5 +222,133 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
         after.http_poll.unwrap().cursor.as_deref(),
         Some("42"),
         "cursor must advance to the last update_id + 1"
+    );
+}
+
+#[tokio::test]
+async fn http_poll_ephemeral_fire_spawns_fork_not_inbox_message() {
+    // SAFETY: env var shared only within this test binary's SSRF-allow tests.
+    unsafe {
+        std::env::set_var("SATURN_TEST_ALLOW_LOOPBACK_SSRF", "1");
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/feed$"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"items":1}"#))
+        .mount(&server)
+        .await;
+
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "http-ephemeral-target", None).await;
+
+    let cfg = WatcherConfig {
+        poll_command: String::new(),
+        interval_seconds: 30,
+        on_fire_message: "{stdout}".into(),
+        timeout_seconds: 5,
+        description: None,
+        persistent: false,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 0,
+        last_errors: vec![],
+        credential_refs: vec![],
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: Some(Box::new(HttpPollConfig {
+            request: WatcherRequest {
+                url: server.uri() + "/feed",
+                method: "GET".into(),
+                headers: std::collections::HashMap::new(),
+                body: None,
+            },
+            // No shell deps: swallow stdin, emit the fire object directly.
+            post_process: r#"cat >/dev/null; printf '{"fire":"http-event-body"}'"#.into(),
+            ack_request: None,
+            cursor: None,
+        })),
+    };
+    let config_str = serde_json::to_string(&cfg).unwrap();
+    let integration = db::create_integration(
+        &pool,
+        "watcher",
+        "watcher",
+        "http-ephemeral",
+        &config_str,
+        true,
+        "self_only",
+        "agent",
+        &agent.id,
+    )
+    .await
+    .unwrap();
+    db::create_agent_integration(&pool, &agent.id, &integration.id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE integrations SET next_fire_at = ? WHERE id = ?")
+        .bind(chrono::Utc::now().timestamp())
+        .bind(&integration.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut config = Config::default();
+    config.workspace.enabled = false;
+    let config = Arc::new(config);
+    let sandbox = Arc::new(SandboxPolicy {
+        enabled: false,
+        allowed_roots: Vec::new(),
+    });
+    let runtime = WatcherRuntime::new();
+    let (events_tx, _rx) = broadcast::channel(64);
+    runtime
+        .tick(
+            &pool,
+            &events_tx,
+            &config,
+            &sandbox,
+            &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
+        )
+        .await
+        .expect("tick");
+
+    // Fork setup writes its trigger message last — wait on the fork inbox.
+    let mut fork_payload: Option<(String, db::Message)> = None;
+    for _ in 0..250 {
+        if let Some(fork_id) =
+            sqlx::query_scalar::<_, String>("SELECT id FROM agents WHERE ephemeral_parent_id = ?")
+                .bind(&agent.id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+        {
+            let inbox = db::get_agent_inbox(&pool, &fork_id, true).await.unwrap();
+            if let Some(m) = inbox.into_iter().next() {
+                fork_payload = Some((fork_id, m));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_fork_id, msg) =
+        fork_payload.expect("ephemeral http_poll fire must spawn a fork with a trigger message");
+    assert_eq!(msg.msg_type, db::MessageType::CallbackRequest);
+    assert!(
+        msg.payload.contains("http-event-body"),
+        "fork payload must carry the post_process fire body; got: {}",
+        msg.payload
+    );
+    assert!(
+        msg.payload.contains("[trigger:watcher:"),
+        "fork payload must carry trigger framing; got: {}",
+        msg.payload
+    );
+
+    let target_inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+    assert!(
+        target_inbox.is_empty(),
+        "ephemeral http_poll fire must not enqueue into the target's inbox"
     );
 }

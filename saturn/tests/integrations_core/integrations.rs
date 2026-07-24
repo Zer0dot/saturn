@@ -795,6 +795,7 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
         on_fire_message: "fired".into(),
         timeout_seconds: 120,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -847,6 +848,7 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
             &config,
             &sandbox,
             &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
         )
         .await
         .expect("tick");

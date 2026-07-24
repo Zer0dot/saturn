@@ -51,8 +51,9 @@ pub(super) async fn handle_fire(
     pool: &SqlitePool,
     events: &broadcast::Sender<SystemEvent>,
     config: &Arc<Config>,
+    interrupt_map: &crate::InterruptMap,
     watcher: &Integration,
-    target_id: &str,
+    target: &db::Agent,
     cfg: &WatcherConfig,
     workspace_dir: Option<&std::path::Path>,
     stdout: Vec<u8>,
@@ -159,73 +160,175 @@ pub(super) async fn handle_fire(
         p.push_str(&body);
         p
     };
+    let preview = if payload.len() > 80 {
+        let boundary = payload
+            .char_indices()
+            .nth(80)
+            .map(|(i, _)| i)
+            .unwrap_or(payload.len());
+        format!("{}…", &payload[..boundary])
+    } else {
+        payload.clone()
+    };
 
-    let sender = MessageSender::System;
-    match db::create_message(
-        pool,
-        &sender,
-        target_id,
-        MessageType::System,
-        None, // triggers cross workstreams
-        &payload,
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(msg) => {
-            events::emit(
-                events,
-                SystemEvent::MessageSent {
-                    id: msg.id,
-                    sender: sender.clone(),
-                    to: target_id.to_string(),
-                    msg_type: MessageType::System.as_str().to_string(),
-                    payload: msg.payload,
-                    created_at: msg.created_at,
-                    workstream: None,
-                    attachments: vec![],
-                },
-            );
-            let preview = if payload.len() > 80 {
-                let boundary = payload
-                    .char_indices()
-                    .nth(80)
-                    .map(|(i, _)| i)
-                    .unwrap_or(payload.len());
-                format!("{}…", &payload[..boundary])
-            } else {
-                payload.clone()
-            };
-            events::emit(
-                events,
-                SystemEvent::TriggerFired {
-                    integration_id: watcher.id.clone(),
-                    agent_id: target_id.to_string(),
-                    kind: watcher.kind.clone(),
-                    at: now_secs,
-                    message_preview: preview,
-                },
-            );
-            info!(
+    // Persistent: System message into the target's inbox (permanent history).
+    // Default: ephemeral fork, same spawn-callback ask shape as schedule fires.
+    if cfg.persistent {
+        let sender = MessageSender::System;
+        match db::create_message(
+            pool,
+            &sender,
+            &target.id,
+            MessageType::System,
+            None, // triggers cross workstreams
+            &payload,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(msg) => {
+                events::emit(
+                    events,
+                    SystemEvent::MessageSent {
+                        id: msg.id,
+                        sender: sender.clone(),
+                        to: target.id.clone(),
+                        msg_type: MessageType::System.as_str().to_string(),
+                        payload: msg.payload,
+                        created_at: msg.created_at,
+                        workstream: None,
+                        attachments: vec![],
+                    },
+                );
+                events::emit(
+                    events,
+                    SystemEvent::TriggerFired {
+                        integration_id: watcher.id.clone(),
+                        agent_id: target.id.clone(),
+                        kind: watcher.kind.clone(),
+                        at: now_secs,
+                        message_preview: preview,
+                    },
+                );
+                info!(
+                    integration_id = %watcher.id,
+                    agent_id = %target.id,
+                    "watcher: fired"
+                );
+            }
+            Err(e) => warn!(
                 integration_id = %watcher.id,
-                agent_id = %target_id,
-                "watcher: fired"
-            );
+                target_id = %target.id,
+                error = %e,
+                "watcher: failed to enqueue trigger message"
+            ),
         }
-        Err(e) => warn!(
-            integration_id = %watcher.id,
-            target_id = %target_id,
-            error = %e,
-            "watcher: failed to enqueue trigger message"
-        ),
+    } else {
+        // Long polls widen the fire window: recheck so a target terminated
+        // mid-poll doesn't get a live fork turn. State still advances below.
+        match db::get_agent(pool, &target.id).await {
+            Ok(Some(a)) if !matches!(a.status, db::AgentStatus::Terminated) => {}
+            Ok(_) => {
+                info!(
+                    integration_id = %watcher.id,
+                    target_id = %target.id,
+                    "watcher: target terminated or deleted mid-poll; skipping ephemeral fire"
+                );
+                advance_after_fire(
+                    pool,
+                    watcher,
+                    cfg,
+                    now_secs,
+                    duration_ms,
+                    &truncated_for_diag,
+                )
+                .await;
+                return;
+            }
+            Err(e) => {
+                warn!(
+                    integration_id = %watcher.id,
+                    target_id = %target.id,
+                    error = %e,
+                    "watcher: target recheck failed; skipping ephemeral fire"
+                );
+                advance_after_fire(
+                    pool,
+                    watcher,
+                    cfg,
+                    now_secs,
+                    duration_ms,
+                    &truncated_for_diag,
+                )
+                .await;
+                return;
+            }
+        }
+        match crate::trigger_fork::spawn_trigger_fork(
+            pool,
+            events,
+            interrupt_map,
+            &config.workspace,
+            watcher,
+            &body,
+            target,
+        )
+        .await
+        {
+            Ok(fork_id) => {
+                // Mirrors the scheduler's ephemeral path: agent_id names the fork.
+                events::emit(
+                    events,
+                    SystemEvent::TriggerFired {
+                        integration_id: watcher.id.clone(),
+                        agent_id: fork_id.clone(),
+                        kind: watcher.kind.clone(),
+                        at: now_secs,
+                        message_preview: preview,
+                    },
+                );
+                info!(
+                    integration_id = %watcher.id,
+                    agent_id = %target.id,
+                    fork_id = %fork_id,
+                    "watcher: fired (ephemeral fork)"
+                );
+            }
+            Err(e) => warn!(
+                integration_id = %watcher.id,
+                target_id = %target.id,
+                error = %e,
+                "watcher: failed to spawn ephemeral fork for fire"
+            ),
+        }
     }
 
+    advance_after_fire(
+        pool,
+        watcher,
+        cfg,
+        now_secs,
+        duration_ms,
+        &truncated_for_diag,
+    )
+    .await;
+}
+
+/// Post-fire state write shared by every fire exit (delivered or skipped):
+/// advances next_fire_at + last_fire_at, resets consecutive_errors (last_errors
+/// persists across streaks). If this DB write fails, next_fire_at won't advance
+/// and the tick re-fires (duplicate alert) — logged loudly, not retried
+/// (duplicate fire is the cheaper failure mode vs a retry-cascade).
+async fn advance_after_fire(
+    pool: &SqlitePool,
+    watcher: &Integration,
+    cfg: &WatcherConfig,
+    now_secs: i64,
+    duration_ms: i64,
+    truncated_for_diag: &str,
+) {
     let next_fire_at = compute_next_no_fire(cfg, now_secs);
-    // If this DB write fails, next_fire_at won't advance and the tick
-    // re-fires (duplicate alert) — logged loudly, not retried (duplicate
-    // fire is the cheaper failure mode vs a retry-cascade).
-    // Resets consecutive_errors to 0; last_errors persists across streaks.
     let preserved_last_errors = vec_to_json_array(&cfg.last_errors);
     apply_poll_outcome(
         pool,
@@ -238,7 +341,7 @@ pub(super) async fn handle_fire(
         None,
         &db::WatcherPollDiag {
             outcome: "fired",
-            output: Some(&truncated_for_diag),
+            output: Some(truncated_for_diag),
             duration_ms: Some(duration_ms),
         },
         "watcher: post-fire DB UPDATE failed; next tick may re-fire (duplicate alert)",
@@ -482,6 +585,7 @@ mod tests {
             on_fire_message: "fired".into(),
             timeout_seconds: 5,
             description: None,
+            persistent: false,
             enabled: true,
             last_polled_at: None,
             consecutive_errors: 0,

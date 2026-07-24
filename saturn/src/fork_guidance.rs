@@ -18,6 +18,15 @@ pub const SCHEDULE_FORK_GUIDANCE: &str = "You are an ephemeral schedule fork. \
     visualizer for operator visibility. Any agents you spawn cascade-terminate \
     with you.";
 
+/// Injected when a watcher fires an ephemeral fork; same shape as
+/// `SCHEDULE_FORK_GUIDANCE` with watcher framing.
+pub const WATCHER_FORK_GUIDANCE: &str = "You are an ephemeral watcher fork. \
+    You will process one watcher fire and then terminate. Resolve your \
+    spawn callback via `send_message(callback_id=<id>, message=<summary>)` \
+    when your work is complete — the summary lands on the SSE wire and the \
+    visualizer for operator visibility. Any agents you spawn cascade-terminate \
+    with you.";
+
 /// Final `from_label='system'` row appended when a fork is materialized
 /// into a persistent agent. Corrects the stale "you will terminate" framing;
 /// the fork's original guidance marker stays in history as provenance.

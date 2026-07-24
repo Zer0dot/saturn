@@ -175,6 +175,7 @@ impl WatcherRuntime {
         config: &Arc<Config>,
         sandbox: &Arc<SandboxPolicy>,
         credential_key: &Arc<CredentialKey>,
+        interrupt_map: &crate::InterruptMap,
     ) -> Result<usize, sqlx::Error> {
         let now_secs = chrono::Utc::now().timestamp();
         let due = db::list_due_watchers(pool, now_secs).await?;
@@ -206,6 +207,7 @@ impl WatcherRuntime {
             let config = config.clone();
             let sandbox = sandbox.clone();
             let credential_key = credential_key.clone();
+            let interrupt_map = interrupt_map.clone();
             let in_flight = self.in_flight.clone();
             let cancels = self.cancels.clone();
             let watcher_id = watcher.id.clone();
@@ -216,8 +218,16 @@ impl WatcherRuntime {
                     cancels,
                     id: watcher_id,
                 };
-                poll::run_watcher_poll(&pool, &events, &config, &sandbox, &credential_key, watcher)
-                    .await;
+                poll::run_watcher_poll(
+                    &pool,
+                    &events,
+                    &config,
+                    &sandbox,
+                    &credential_key,
+                    &interrupt_map,
+                    watcher,
+                )
+                .await;
                 // _guard drops here (success or panic), clearing slot + cancel handle.
             });
             // Register the abort handle so cancel can reach this poll on delete.

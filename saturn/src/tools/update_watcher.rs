@@ -21,8 +21,9 @@ pub fn tool() -> Tool {
         .with_description(
             "Update a watcher integration. Pass `integration_id` plus any subset of \
              `name`, `description`, `poll_command`, `interval_seconds`, `on_fire_message`, \
-             `timeout_seconds`, `enabled`. Editing `poll_command` is allowed (no \
-             delete-and-recreate dance for trivial fixes). \
+             `timeout_seconds`, `enabled`, `persistent`. Editing `poll_command` is allowed \
+             (no delete-and-recreate dance for trivial fixes). `persistent` toggles apply \
+             from the next fire. \
              \
              Re-enabling a previously disabled watcher (`enabled: true` after `false`) \
              reseeds `next_fire_at = now()` so the first poll runs on the next dispatcher \
@@ -42,7 +43,8 @@ pub fn tool() -> Tool {
                 "interval_seconds": { "type": "integer", "minimum": 0 },
                 "on_fire_message": { "type": "string" },
                 "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 600 },
-                "enabled": { "type": "boolean" }
+                "enabled": { "type": "boolean" },
+                "persistent": { "type": "boolean", "description": "false: fires spawn an ephemeral fork. true: fires land in the inbox." }
             },
             "required": ["integration_id"],
             "additionalProperties": false
@@ -66,6 +68,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let new_on_fire = args.get("on_fire_message").and_then(|v| v.as_str());
     let new_timeout = args.get("timeout_seconds").and_then(|v| v.as_i64());
     let new_enabled = args.get("enabled").and_then(|v| v.as_bool());
+    let new_persistent = args.get("persistent").and_then(|v| v.as_bool());
 
     if new_name.is_none()
         && new_description.is_none()
@@ -74,6 +77,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         && new_on_fire.is_none()
         && new_timeout.is_none()
         && new_enabled.is_none()
+        && new_persistent.is_none()
     {
         return ToolResult::Error("Nothing to update: pass at least one editable field".into());
     }
@@ -145,6 +149,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     if let Some(t) = new_timeout {
         cfg.timeout_seconds = t as u32;
         fields_changed.push("timeout_seconds".into());
+    }
+    if let Some(p) = new_persistent {
+        cfg.persistent = p;
+        fields_changed.push("persistent".into());
     }
     if let Some(e) = new_enabled {
         cfg.enabled = e;

@@ -191,8 +191,8 @@ pub struct WatcherConfig {
     /// 0 = reissue immediately after exit (long-poll mode); else seconds
     /// between exits and the next start.
     pub interval_seconds: u32,
-    /// Inbox message template fired on non-empty stdout. Supports
-    /// `{stdout}`, `{timestamp}`, `{watcher_name}` substitutions.
+    /// Prompt-body template fired on non-empty stdout. Supports `{stdout}`,
+    /// `{timestamp}`, `{watcher_name}`, `{watcher_id}`, `{overflow_path}`.
     pub on_fire_message: String,
     /// Per-run hard cap (default 60s); long-poll watchers typically set
     /// 30s+ to fit e.g. Telegram's 25s `getUpdates` timeout.
@@ -201,6 +201,10 @@ pub struct WatcherConfig {
     /// Optional human-readable description for `list_watchers` display.
     #[serde(default)]
     pub description: Option<String>,
+    /// When true, fires enqueue a System message into the target's inbox
+    /// (permanent history). Default false: fires spawn an ephemeral fork.
+    #[serde(default)]
+    pub persistent: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Epoch seconds of most recent poll completion (fired or not);
@@ -543,6 +547,7 @@ mod watcher_config_tests {
             on_fire_message: "fired: {stdout}".into(),
             timeout_seconds: 60,
             description: Some("telegram".into()),
+            persistent: false,
             enabled: true,
             last_polled_at: None,
             consecutive_errors: 0,
@@ -591,6 +596,10 @@ mod watcher_config_tests {
         let parsed: WatcherConfig = serde_json::from_value(bare).expect("defaults fill in");
         assert_eq!(parsed.timeout_seconds, 60);
         assert!(parsed.enabled);
+        assert!(
+            !parsed.persistent,
+            "pre-existing configs without the flag must default to ephemeral fires"
+        );
         assert!(parsed.last_errors.is_empty());
         assert_eq!(parsed.consecutive_errors, 0);
     }

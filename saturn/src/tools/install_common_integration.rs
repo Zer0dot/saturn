@@ -372,6 +372,7 @@ async fn install_watcher_half(
         on_fire_message: part.on_fire_message.clone(),
         timeout_seconds: part.timeout_seconds,
         description: Some(part.description.clone()),
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,

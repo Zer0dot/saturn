@@ -19,6 +19,7 @@ pub mod provider_keys;
 pub mod scheduler;
 pub mod skills;
 pub mod tools;
+pub mod trigger_fork;
 pub mod util;
 pub mod watcher;
 pub mod workspace;

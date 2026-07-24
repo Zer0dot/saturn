@@ -24,7 +24,11 @@ pub fn tool() -> Tool {
         .with_description(
             "Register a watcher: a polling primitive that wakes you when something happens. \
              Saturn runs `poll_command` in your sandbox on a cadence; exit 0 + non-empty stdout \
-             = inbox message, empty stdout = no fire = no LLM cost while idle. \
+             = fire, empty stdout = no fire = no LLM cost while idle. \
+             \
+             **Fires default to ephemeral** — each fire spawns a one-turn fork of you; your \
+             history is untouched. Set `persistent: true` only when fires belong in your \
+             permanent record (inbox delivery). \
              \
              **Continuous mode** (`interval_seconds = 0`): re-issues immediately after exit. \
              With a long-poll API (Telegram's `getUpdates?timeout=25`) lands chat alerts at \
@@ -66,6 +70,10 @@ pub fn tool() -> Tool {
                 "description": {
                     "type": "string",
                     "description": "Optional human-readable description for list_watchers display."
+                },
+                "persistent": {
+                    "type": "boolean",
+                    "description": "Default false: fires spawn an ephemeral fork (history untouched). true: fires land in your inbox."
                 },
                 "env_credentials_to_collect": {
                     "type": "array",
@@ -153,6 +161,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .get("description")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let persistent = persistent_from_args(args);
 
     // Per-agent name uniqueness.
     match db::get_integrations_for_agent(ctx.pool, ctx.agent_id).await {
@@ -223,6 +232,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         on_fire_message: on_fire_message.to_string(),
         timeout_seconds,
         description,
+        persistent,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -647,6 +657,13 @@ pub async fn resolve_reuse_source(
     }
 }
 
+/// Reads the schema's `persistent` key; absent → false (ephemeral fires).
+fn persistent_from_args(args: &Value) -> bool {
+    args.get("persistent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// Env var names must be POSIX-portable: `[A-Za-z_][A-Za-z0-9_]*`, ≤64 chars.
 fn validate_env_var_name(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
@@ -668,6 +685,16 @@ fn validate_env_var_name(s: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_arg_defaults_false_and_reads_schema_key() {
+        assert!(!persistent_from_args(&json!({})));
+        assert!(!persistent_from_args(&json!({ "persistent": false })));
+        assert!(persistent_from_args(&json!({ "persistent": true })));
+        // Schema and parser must agree on the key name.
+        let schema = tool().schema.expect("create_watcher schema");
+        assert!(schema["properties"]["persistent"].is_object());
+    }
 
     #[test]
     fn validates_env_var_names() {

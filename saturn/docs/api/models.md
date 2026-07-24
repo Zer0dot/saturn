@@ -366,7 +366,7 @@ There is no `shared_secret_set` field. The design is URL-as-capability — the U
 
 ### `WatcherConfig`
 
-Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandbox on a cadence; exit 0 + non-empty stdout = fire (queues a system message in the agent's inbox), empty stdout = no fire = no LLM cost. Fills the gap between `schedule` (every fire = full LLM dispatch — wrong for chat) and `webhook` (the service pushes to your URL — needs a public URL).
+Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandbox on a cadence; exit 0 + non-empty stdout = fire, empty stdout = no fire = no LLM cost. By default a fire spawns an ephemeral fork of the target (spawn-callback ask, `watcher.fire_forked` SSE) — the target's permanent history is untouched; `persistent: true` opts into queueing a system message in the target's inbox instead. Fills the gap between `schedule` (every fire = full LLM dispatch — wrong for chat) and `webhook` (the service pushes to your URL — needs a public URL).
 
 ```json
 {
@@ -376,6 +376,7 @@ Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandb
   "on_fire_message": "Telegram message at {timestamp}: {stdout}",
   "timeout_seconds": 35,
   "description": "Telegram bot inbox poller",
+  "persistent": false,
   "enabled": true,
   "last_polled_at": 1714000005,
   "consecutive_errors": 0,
@@ -402,7 +403,9 @@ Agent-defined polling primitive. Saturn runs `poll_command` in the agent's sandb
 
 **`credential_refs`** is a list of `CredentialRef` objects (see below) that map env var names to credentials in the `credentials` table. At poll time, Saturn decrypts each and injects via the spawn env. Plaintext lives only on the spawned task's stack — agent never sees it; SATURN_* env vars stay scrubbed; safe-env whitelist still applies.
 
-**`on_fire_message`** is the entire prompt body the recipient agent sees on each fire (mirrors `create_schedule`'s `message`). Saturn auto-prepends `[trigger:watcher:<integration_id>]\n` and substitutes five placeholders before delivery: `{stdout}` (4KB-inline-truncated), `{timestamp}` (ISO 8601 UTC), `{watcher_name}`, `{watcher_id}`, `{overflow_path}` (absolute path to the full-payload file).
+**`on_fire_message`** is the entire prompt body the recipient sees on each fire (mirrors `create_schedule`'s `message`). Saturn auto-prepends `[trigger:watcher:<integration_id>]\n` and substitutes five placeholders before delivery: `{stdout}` (4KB-inline-truncated), `{timestamp}` (ISO 8601 UTC), `{watcher_name}`, `{watcher_id}`, `{overflow_path}` (absolute path to the full-payload file).
+
+**`persistent`** (default `false`, omitted on pre-existing configs = `false`): delivery mode for fires. `false` — each fire spawns an ephemeral fork of the target (same spawn-callback shape as ephemeral schedules; `watcher.fire_forked` + `trigger.fired`-naming-the-fork SSE); the target's history and inbox are untouched. `true` — the fire lands as a system message in the target's inbox (permanent history).
 
 **Overflow file**: the full uncapped stdout is written per-fire to `<workspace>/.watcher/<integration_id>.last_output`. The agent reads it via `read_file` if the inline 4KB head isn't enough (Telegram batch with 30 messages, GitHub PR list with 50 results, etc.). `delete_watcher` removes the file as part of cleanup.
 

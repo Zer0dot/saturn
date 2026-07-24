@@ -22,6 +22,7 @@ async fn seed_watcher(
         on_fire_message: "fired".into(),
         timeout_seconds: 60,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -270,6 +271,34 @@ async fn update_integration_preserves_kind_watcher_after_config_patch() {
     assert_eq!(integration.kind, "watcher", "kind must survive update");
     let post: WatcherConfig = serde_json::from_value(integration.config.clone()).unwrap();
     assert!(!post.enabled);
+}
+
+#[tokio::test]
+async fn update_watcher_persistent_toggle_round_trips_config() {
+    // Mirrors update_watcher's exec write path: parse stored config, flip
+    // `persistent`, update_integration, re-read.
+    let pool = crate::common::test_pool().await;
+    let alice = crate::common::create_test_agent(&pool, "alice", None).await;
+    let id = seed_watcher(&pool, &alice.id, &alice, "w", "true", 30).await;
+
+    let integration = db::get_integration(&pool, &id).await.unwrap().unwrap();
+    let mut cfg: WatcherConfig = serde_json::from_value(integration.config.clone()).unwrap();
+    assert!(!cfg.persistent, "seed starts ephemeral");
+    cfg.persistent = true;
+    let new_config = serde_json::to_string(&cfg).unwrap();
+    db::update_integration(&pool, &id, None, Some(&new_config), None)
+        .await
+        .unwrap();
+
+    let post: WatcherConfig = serde_json::from_value(
+        db::get_integration(&pool, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .config,
+    )
+    .unwrap();
+    assert!(post.persistent, "persistent: true must round-trip");
 }
 
 #[tokio::test]

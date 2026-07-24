@@ -226,6 +226,15 @@ pub enum SystemEvent {
         callback_id: String,
         message: String,
     },
+    /// Watcher-fire mirror of `ScheduleFireForked`; emitted when an ephemeral
+    /// watcher fire (`persistent: false`, default) forks the target.
+    WatcherFireForked {
+        watcher_id: String,
+        target_id: String,
+        fork_id: String,
+        callback_id: String,
+        message: String,
+    },
     /// User-as-asker mirror of `CallbackFulfilled`; carries the response
     /// inline so the UI renders it without a follow-up fetch. Also persisted
     /// to `response_payload` for users reconnecting after the event fired.
@@ -291,8 +300,10 @@ pub enum SystemEvent {
         kind: String,
         by: IntegrationActor,
     },
-    /// A trigger (schedule/webhook/watcher) enqueued a message for its agent.
-    /// Emitted by the scheduler, webhook receiver, and watcher runtime.
+    /// A trigger (schedule/webhook/watcher) delivered a message — to the
+    /// target's inbox on persistent fires, to a spawned fork on ephemeral
+    /// ones (`agent_id` is then the fork). Emitted by the scheduler, webhook
+    /// receiver, and watcher runtime.
     TriggerFired {
         integration_id: String,
         agent_id: String,
@@ -398,6 +409,7 @@ impl SystemEvent {
             Self::AgentAskAgent { .. } => "agent.ask_agent",
             Self::UserAskAgent { .. } => "user.ask_agent",
             Self::ScheduleFireForked { .. } => "schedule.fire_forked",
+            Self::WatcherFireForked { .. } => "watcher.fire_forked",
             Self::UserCallbackFulfilled { .. } => "user.callback_fulfilled",
             Self::UserCallbackFailed { .. } => "user.callback_failed",
             Self::GithubConnected { .. } => "github.connected",

@@ -65,6 +65,7 @@ async fn cancel_reaps_http_poll_post_process_subprocess() {
         on_fire_message: "{stdout}".into(),
         timeout_seconds: 120,
         description: None,
+        persistent: false,
         enabled: true,
         last_polled_at: None,
         consecutive_errors: 0,
@@ -126,7 +127,14 @@ async fn cancel_reaps_http_poll_post_process_subprocess() {
     let runtime = WatcherRuntime::new();
     let (events_tx, _rx) = broadcast::channel(64);
     runtime
-        .tick(&pool, &events_tx, &config, &sandbox, &key)
+        .tick(
+            &pool,
+            &events_tx,
+            &config,
+            &sandbox,
+            &key,
+            &crate::common::empty_interrupt_map(),
+        )
         .await
         .expect("tick");
 
