@@ -45,6 +45,9 @@ pub struct Config {
     /// Host `RUST_LOG`, forwarded into the guest so runtime verbosity is
     /// tunable without an image rebuild.
     pub rust_log: Option<String>,
+    /// Max agents on the canvas (from `--cap` / `SATURN_CAP`). `Some(0)` =
+    /// uncapped; `None` = the image's baked default.
+    pub cap: Option<u32>,
 }
 
 impl Config {
@@ -101,6 +104,12 @@ impl Config {
             mem_mib: parse_or("SATURN_MEM_MIB", DEFAULT_MEM_MIB, &get)?,
             mounts,
             rust_log: get("RUST_LOG"),
+            cap: match get("SATURN_CAP") {
+                None => None,
+                Some(raw) => Some(raw.parse().map_err(|e| {
+                    anyhow::anyhow!("SATURN_CAP={raw:?} is not a valid value: {e}")
+                })?),
+            },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -108,6 +117,7 @@ impl Config {
 
     /// Apply CLI flag overrides (each wins over the env/default it replaces),
     /// then re-validate — a `--port 0` is as invalid as `SATURN_PORT=0`.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_overrides(
         &mut self,
         port: Option<u16>,
@@ -116,9 +126,13 @@ impl Config {
         mem_mib: Option<u32>,
         data_dir: Option<PathBuf>,
         mounts: Vec<String>,
+        cap: Option<u32>,
     ) -> Result<()> {
         if let Some(p) = port {
             self.port = p;
+        }
+        if cap.is_some() {
+            self.cap = cap;
         }
         if let Some(i) = image {
             self.image = i;
@@ -382,6 +396,18 @@ mod tests {
     }
 
     #[test]
+    fn cap_parses_from_env_and_flag_wins() {
+        assert_eq!(cfg(&[]).unwrap().cap, None);
+        assert_eq!(cfg(&[("SATURN_CAP", "30")]).unwrap().cap, Some(30));
+        assert!(cfg(&[("SATURN_CAP", "lots")]).is_err());
+
+        let mut c = cfg(&[("SATURN_CAP", "30")]).unwrap();
+        c.apply_overrides(None, None, None, None, None, vec![], Some(20))
+            .unwrap();
+        assert_eq!(c.cap, Some(20));
+    }
+
+    #[test]
     fn sock_falls_back_to_tmp_when_run_dir_is_too_long() {
         // A short run dir keeps the socket beside the pidfile.
         let short = PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock");
@@ -488,7 +514,7 @@ mod tests {
     #[test]
     fn flags_win_over_env() {
         let mut c = cfg(&[("SATURN_PORT", "9000"), ("SATURN_CPUS", "8")]).unwrap();
-        c.apply_overrides(Some(7000), None, None, None, None, vec![])
+        c.apply_overrides(Some(7000), None, None, None, None, vec![], None)
             .unwrap();
         assert_eq!(c.port, 7000, "flag must override env");
         assert_eq!(c.cpus, 8, "untouched knob keeps its env value");
@@ -498,7 +524,7 @@ mod tests {
     fn zero_flag_override_is_rejected() {
         let mut c = cfg(&[]).unwrap();
         assert!(c
-            .apply_overrides(Some(0), None, None, None, None, vec![])
+            .apply_overrides(Some(0), None, None, None, None, vec![], None)
             .is_err());
     }
 
@@ -531,6 +557,7 @@ mod tests {
             None,
             None,
             vec![flag_host.to_str().unwrap().to_string()],
+            None,
         )
         .unwrap();
         assert_eq!(c.mounts.len(), 1);
@@ -544,7 +571,7 @@ mod tests {
     fn no_flag_mounts_keeps_env_mounts() {
         let env_host = scratch();
         let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![])
+        c.apply_overrides(None, None, None, None, None, vec![], None)
             .unwrap();
         assert_eq!(c.mounts.len(), 1);
         assert_eq!(c.mounts[0].host, env_host);

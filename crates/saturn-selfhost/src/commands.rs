@@ -78,6 +78,12 @@ pub(crate) fn build_vm_spec_for(
     if let Some(rl) = &cfg.rust_log {
         env.push(("RUST_LOG".into(), rl.clone()));
     }
+    // Agent cap: 0 disables enforcement entirely; unset keeps the image default.
+    match cfg.cap {
+        Some(0) => env.push(("SATURN_LIMITS__ENABLED".into(), "false".into())),
+        Some(n) => env.push(("SATURN_LIMITS__MAX_PERSISTENT_AGENTS".into(), n.to_string())),
+        None => {}
+    }
 
     let disks = vec![Disk {
         id: "data".into(),
@@ -827,6 +833,7 @@ mod tests {
             mem_mib: 4096,
             mounts: vec![],
             rust_log: None,
+            cap: None,
         }
     }
 
@@ -903,6 +910,32 @@ mod tests {
             std::fs::read_to_string(dir.join("vm.log.1")).unwrap(),
             "boot one"
         );
+    }
+
+    #[test]
+    fn spec_injects_agent_cap_only_when_set() {
+        // Unset: neither limits var — the image default stays in force.
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert!(!spec.env.iter().any(|(k, _)| k.starts_with("SATURN_LIMITS")));
+
+        let capped = Config {
+            cap: Some(20),
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&capped, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
+        assert_eq!(env["SATURN_LIMITS__MAX_PERSISTENT_AGENTS"], "20");
+        assert!(!env.contains_key("SATURN_LIMITS__ENABLED"));
+
+        // 0 = uncapped: enforcement off entirely, no count override.
+        let uncapped = Config {
+            cap: Some(0),
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&uncapped, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
+        assert_eq!(env["SATURN_LIMITS__ENABLED"], "false");
+        assert!(!env.contains_key("SATURN_LIMITS__MAX_PERSISTENT_AGENTS"));
     }
 
     #[test]

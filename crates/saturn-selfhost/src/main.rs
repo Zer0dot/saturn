@@ -60,6 +60,10 @@ struct Cli {
     /// /data/workspace/<basename>, :ro makes it read-only.
     #[arg(long = "mount", global = true, value_name = "HOST[:GUEST][:ro]")]
     mount: Vec<String>,
+    /// Max agents on the canvas; 0 = uncapped (overrides SATURN_CAP; image
+    /// default 50).
+    #[arg(long = "cap", global = true, value_name = "AGENTS")]
+    cap: Option<u32>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -100,6 +104,7 @@ fn main() -> Result<()> {
         cli.mem_mib,
         cli.data_dir,
         cli.mount,
+        cli.cap,
     )?;
 
     // No subcommand → `up`, matching the reference script.
