@@ -152,6 +152,52 @@ pub(crate) fn option_key_decision(
     }
 }
 
+/// Keyboard/mouse slots for an option question: each option plus the trailing
+/// "Other" free-text slot. Zero for text questions (nothing to highlight).
+pub(crate) fn option_slot_count(n_options: usize) -> usize {
+    if n_options == 0 {
+        0
+    } else {
+        n_options + 1
+    }
+}
+
+/// An answer typed via "Other": non-empty and, trimmed, not one of the options.
+pub(crate) fn is_other_answer(answer: &str, options: &[String]) -> bool {
+    let t = answer.trim();
+    !t.is_empty() && !options.iter().any(|o| o.trim() == t)
+}
+
+/// Where the highlight lands when a question becomes visible: its selected
+/// option, the "Other" slot for a custom answer, else the first option.
+pub(crate) fn default_highlight(options: &[String], answer: &str) -> usize {
+    if let Some(i) = options.iter().position(|o| o.trim() == answer.trim()) {
+        return i;
+    }
+    if is_other_answer(answer, options) {
+        options.len()
+    } else {
+        0
+    }
+}
+
+/// Whether activating the "Other" slot advances instead of opening the box:
+/// keyboard Enter on an already-custom answer gets real-option Enter parity;
+/// a mouse click always opens the box to edit.
+pub(crate) fn other_slot_advances(via_keyboard: bool, answer_is_custom: bool) -> bool {
+    via_keyboard && answer_is_custom
+}
+
+/// Whether the free-text answer box is visible: always for text questions,
+/// else only once "Other" was opened or the answer is already custom.
+pub(crate) fn free_text_visible(
+    n_options: usize,
+    other_open: bool,
+    answer_is_custom: bool,
+) -> bool {
+    n_options == 0 || other_open || answer_is_custom
+}
+
 /// Whether the window keydown listener should act. A closed `popover="auto"`
 /// panel hides via display:none without unmounting, so gate on visibility —
 /// else keys could silently advance/submit a stepper the user never saw.
@@ -250,6 +296,8 @@ pub(crate) fn QuestionAnswerControls(
     let toasts = use_context::<Signal<ToastState>>();
     let mut reply_text = use_signal(String::new);
     let mut sending = sending;
+    // Free-text box starts collapsed behind "Other" when options exist.
+    let mut other_open = use_signal(|| false);
 
     // Reset per-question state on reuse: `key` doesn't force a remount of a
     // singleton component, so a stale draft/`sending` flag would otherwise
@@ -258,8 +306,13 @@ pub(crate) fn QuestionAnswerControls(
     if *current_cb.read() != callback_id {
         current_cb.set(callback_id.clone());
         reply_text.set(String::new());
+        other_open.set(false);
         sending.set(false);
     }
+
+    let has_options = !options.is_empty();
+    let other_open_now = other_open();
+    let show_free_text = free_text_visible(options.len(), other_open_now, false);
 
     let send_answer = {
         let agent_id = agent_id.clone();
@@ -314,7 +367,9 @@ pub(crate) fn QuestionAnswerControls(
                             button {
                                 // Background/border in Tailwind classes, not inline
                                 // `style` — an inline color would beat `hover:`.
-                                class: "text-left px-3 py-1.5 rounded text-xs text-cream cursor-pointer bg-amber/15 border border-amber/40 transition-colors hover:bg-amber/25 hover:border-amber/60 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-amber/15",
+                                // `answer-option` is a focus marker for the panel
+                                // auto-focus selector, not a style class.
+                                class: "answer-option text-left px-3 py-1.5 rounded text-xs text-cream cursor-pointer bg-amber/15 border border-amber/40 transition-colors hover:bg-amber/25 hover:border-amber/60 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-amber/15",
                                 disabled: sending(),
                                 onclick: move |_| send(opt_text.clone()),
                                 "{option}"
@@ -322,46 +377,74 @@ pub(crate) fn QuestionAnswerControls(
                         }
                     }
                 }
+                button {
+                    class: "answer-option text-left px-3 py-1.5 rounded text-xs text-cream cursor-pointer bg-amber/15 border border-dashed transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                    class: if other_open_now {
+                        "border-amber"
+                    } else {
+                        "border-amber/40 hover:bg-amber/25 hover:border-amber/60 disabled:hover:bg-amber/15"
+                    },
+                    disabled: sending(),
+                    onclick: move |_| other_open.set(true),
+                    "Other…"
+                }
             }
         }
 
-        div {
-            class: "flex flex-col gap-1.5",
-            if is_credential {
-                // password masks input; new-password suppresses autofill/save
-                // prompts; spellcheck=false avoids underlining opaque tokens.
-                input {
-                    r#type: "password",
-                    autocomplete: "new-password",
-                    spellcheck: "false",
-                    class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 focus:outline-none focus:border-amber font-mono",
-                    placeholder: "Paste credential… (Enter to send)",
-                    value: "{reply_text}",
-                    disabled: sending(),
-                    oninput: move |evt| reply_text.set(evt.value()),
-                    onkeydown: on_keydown,
-                }
-            } else {
-                textarea {
-                    class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-amber",
-                    rows: "2",
-                    placeholder: "Type a reply… (Enter to send, Shift+Enter for newline)",
-                    value: "{reply_text}",
-                    disabled: sending(),
-                    oninput: move |evt| reply_text.set(evt.value()),
-                    onkeydown: on_keydown,
-                }
-            }
-            button {
-                class: "self-end px-3 py-1 rounded text-xs font-medium cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                class: if sending() || reply_text.read().trim().is_empty() {
-                    "text-mute/60 border border-gray-700 bg-transparent"
+        if show_free_text {
+            div {
+                class: "flex flex-col gap-1.5",
+                if is_credential {
+                    // password masks input; new-password suppresses autofill/save
+                    // prompts; spellcheck=false avoids underlining opaque tokens.
+                    input {
+                        r#type: "password",
+                        autocomplete: "new-password",
+                        spellcheck: "false",
+                        class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 focus:outline-none focus:border-amber font-mono",
+                        placeholder: "Paste credential… (Enter to send)",
+                        value: "{reply_text}",
+                        disabled: sending(),
+                        oninput: move |evt| reply_text.set(evt.value()),
+                        onkeydown: on_keydown,
+                    }
                 } else {
-                    "text-bg bg-gold hover:bg-amber"
-                },
-                disabled: sending() || reply_text.read().trim().is_empty(),
-                onclick: send_free_text,
-                if sending() { "Sending…" } else { "Send" }
+                    textarea {
+                        class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-amber",
+                        rows: "2",
+                        placeholder: if has_options {
+                            "Type your own answer… (Enter to send)"
+                        } else {
+                            "Type a reply… (Enter to send, Shift+Enter for newline)"
+                        },
+                        value: "{reply_text}",
+                        disabled: sending(),
+                        // Focus only when the box appeared via "Other" — a panel
+                        // opening on a text question must not steal focus.
+                        onmounted: move |evt: MountedEvent| {
+                            if has_options {
+                                if let Some(el) = evt.downcast::<web_sys::Element>() {
+                                    if let Ok(el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
+                                        let _ = el.focus();
+                                    }
+                                }
+                            }
+                        },
+                        oninput: move |evt| reply_text.set(evt.value()),
+                        onkeydown: on_keydown,
+                    }
+                }
+                button {
+                    class: "self-end px-3 py-1 rounded text-xs font-medium cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                    class: if sending() || reply_text.read().trim().is_empty() {
+                        "text-mute/60 border border-gray-700 bg-transparent"
+                    } else {
+                        "text-bg bg-gold hover:bg-amber"
+                    },
+                    disabled: sending() || reply_text.read().trim().is_empty(),
+                    onclick: send_free_text,
+                    if sending() { "Sending…" } else { "Send" }
+                }
             }
         }
     }
@@ -440,6 +523,8 @@ pub(crate) fn BatchedQuestionForm(
     // the form is a reused singleton, so stale answers/index would bleed in.
     let mut answers = use_signal(|| vec![String::new(); n]);
     let mut current = use_signal(|| 0usize);
+    // Per-question "Other" expansion for option questions.
+    let mut other_open = use_signal(|| vec![false; n]);
     // Keyboard highlight + the question index it belongs to (re-seeds when
     // navigation changes the visible question).
     let mut highlighted_option = use_signal(|| 0usize);
@@ -459,6 +544,7 @@ pub(crate) fn BatchedQuestionForm(
         current_cb.set(callback_id.clone());
         answers.set(vec![String::new(); n]);
         current.set(0);
+        other_open.set(vec![false; n]);
         highlighted_option.set(0);
         hl_question.set(usize::MAX);
         subs_sig.set(sub_questions.clone());
@@ -477,18 +563,19 @@ pub(crate) fn BatchedQuestionForm(
     };
     let cur_answer = answers_vec.get(cur).cloned().unwrap_or_default();
     // Re-seed the highlight when the visible question changes: land on the
-    // already-selected option, else the first.
-    let default_hl = cur_sub
-        .options
-        .iter()
-        .position(|o| *o == cur_answer)
-        .unwrap_or(0);
+    // already-selected option (or "Other" for a custom answer), else the first.
+    let default_hl = default_highlight(&cur_sub.options, &cur_answer);
     if *hl_question.read() != cur {
         hl_question.set(cur);
         highlighted_option.set(default_hl);
     }
+    let n_opts = cur_sub.options.len();
+    let slots = option_slot_count(n_opts);
     // Read into a var (subscribes this render) and clamp defensively.
-    let hl = highlighted_option().min(cur_sub.options.len().saturating_sub(1));
+    let hl = highlighted_option().min(slots.saturating_sub(1));
+    let custom_answer = is_other_answer(&cur_answer, &cur_sub.options);
+    let other_flag = other_open.read().get(cur).copied().unwrap_or(false);
+    let show_free_text = free_text_visible(n_opts, other_flag, custom_answer);
     // No other gaps left → answering the current question submits, not advances.
     let others_open = answers_vec
         .iter()
@@ -528,10 +615,36 @@ pub(crate) fn BatchedQuestionForm(
     // Commit option `opt_index` into `answers`, then advance. Single select path
     // shared by button onclick and keyboard Enter; `try_*` so it is safe from
     // the window listener too.
-    let select_option = move |opt_index: usize| {
+    let select_option = move |opt_index: usize, via_keyboard: bool| {
         let Ok(c) = current.try_read().map(|c| *c) else {
             return;
         };
+        let n = match subs_sig.try_read() {
+            Ok(s) => s.get(c).map(|q| q.options.len()).unwrap_or(0),
+            Err(_) => return,
+        };
+        // The trailing "Other" slot: keyboard Enter on a committed custom
+        // answer advances (option parity); otherwise open the free-text box.
+        if n > 0 && opt_index >= n {
+            let custom = match (answers.try_read(), subs_sig.try_read()) {
+                (Ok(a), Ok(s)) => a
+                    .get(c)
+                    .zip(s.get(c))
+                    .map(|(ans, q)| is_other_answer(ans, &q.options))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if other_slot_advances(via_keyboard, custom) {
+                do_advance();
+                return;
+            }
+            if let Ok(mut o) = other_open.try_write() {
+                if c < o.len() {
+                    o[c] = true;
+                }
+            }
+            return;
+        }
         let opt = match subs_sig.try_read() {
             Ok(s) => s.get(c).and_then(|q| q.options.get(opt_index)).cloned(),
             Err(_) => return,
@@ -539,6 +652,12 @@ pub(crate) fn BatchedQuestionForm(
         let Some(opt) = opt else {
             return;
         };
+        // A picked option supersedes and collapses any "Other" draft.
+        if let Ok(mut o) = other_open.try_write() {
+            if c < o.len() {
+                o[c] = false;
+            }
+        }
         if let Ok(mut a) = answers.try_write() {
             if c < a.len() {
                 a[c] = opt;
@@ -617,15 +736,16 @@ pub(crate) fn BatchedQuestionForm(
                 let Ok(c) = current.try_read().map(|c| *c) else {
                     return;
                 };
-                let (is_option, n_opts) = match subs_sig.try_read() {
+                // Slot count includes the trailing "Other" free-text slot.
+                let (is_option, slots) = match subs_sig.try_read() {
                     Ok(s) => s
                         .get(c)
-                        .map(|q| (!q.options.is_empty(), q.options.len()))
+                        .map(|q| (!q.options.is_empty(), option_slot_count(q.options.len())))
                         .unwrap_or((false, 0)),
                     Err(_) => return,
                 };
                 let hl = highlighted_option.try_read().map(|h| *h).unwrap_or(0);
-                let act = option_key_decision(&key, n_opts, hl, editable, is_option);
+                let act = option_key_decision(&key, slots, hl, editable, is_option);
                 // Prevent default even at a clamped boundary: no page scroll, and
                 // Enter must not also fire a focused button's native activation.
                 if is_option
@@ -642,10 +762,10 @@ pub(crate) fn BatchedQuestionForm(
                     }
                     OptionKeyAction::MoveNext => {
                         if let Ok(mut h) = highlighted_option.try_write() {
-                            *h = (*h + 1).min(n_opts.saturating_sub(1));
+                            *h = (*h + 1).min(slots.saturating_sub(1));
                         }
                     }
-                    OptionKeyAction::Select => sel(hl),
+                    OptionKeyAction::Select => sel(hl, true),
                     OptionKeyAction::Ignore => {}
                 }
             });
@@ -772,21 +892,68 @@ pub(crate) fn BatchedQuestionForm(
                                         onclick: move |_| {
                                             // Sync the highlight so mouse + keyboard agree.
                                             highlighted_option.set(opt_idx);
-                                            sel(opt_idx);
+                                            sel(opt_idx, false);
                                         },
                                         "{option}"
                                     }
                                 }
                             }
                         }
+                        {
+                            let mut sel = select_option;
+                            let other_hl = hl == n_opts;
+                            rsx! {
+                                button {
+                                    class: "text-left px-3 py-1.5 rounded text-xs cursor-pointer border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                                    // Filled gold once a custom answer is committed;
+                                    // dashed border marks it as the free-text escape.
+                                    class: if custom_answer {
+                                        "text-bg bg-gold border-gold"
+                                    } else if other_hl {
+                                        "text-cream bg-amber/15 border-amber border-dashed"
+                                    } else {
+                                        "text-cream bg-amber/15 border-amber/40 border-dashed hover:bg-amber/25 hover:border-amber/60"
+                                    },
+                                    style: if other_hl {
+                                        "box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 3px var(--color-cream);"
+                                    } else {
+                                        // Explicit reset: an empty style string doesn't
+                                        // reliably clear a prior inline box-shadow.
+                                        "box-shadow: none;"
+                                    },
+                                    disabled: sending(),
+                                    onclick: move |_| {
+                                        highlighted_option.set(n_opts);
+                                        sel(n_opts, false);
+                                    },
+                                    "Other…"
+                                }
+                            }
+                        }
                     }
-                } else {
+                }
+                if show_free_text {
                     textarea {
                         class: "w-full px-2 py-1.5 rounded bg-gray-800 border border-gray-700 text-xs text-gray-200 placeholder:text-gray-500 resize-none focus:outline-none focus:border-amber",
                         rows: "2",
-                        placeholder: "Type a reply… (Enter to send, Shift+Enter for newline)",
+                        placeholder: if n_opts > 0 {
+                            "Type your own answer… (Enter to continue)"
+                        } else {
+                            "Type a reply… (Enter to send, Shift+Enter for newline)"
+                        },
                         value: "{cur_answer}",
                         disabled: sending(),
+                        // Focus only when the box appeared via "Other" — stepping
+                        // onto a text question must not steal focus from the canvas.
+                        onmounted: move |evt: MountedEvent| {
+                            if n_opts > 0 {
+                                if let Some(el) = evt.downcast::<web_sys::Element>() {
+                                    if let Ok(el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
+                                        let _ = el.focus();
+                                    }
+                                }
+                            }
+                        },
                         oninput: move |evt| {
                             let mut a = answers.write();
                             if cur < a.len() {
@@ -1073,6 +1240,78 @@ mod tests {
             serde_json::from_str::<Vec<serde_json::Value>>(&batch_array).is_ok(),
             "sanity: the batch builder still emits a JSON array"
         );
+    }
+
+    #[test]
+    fn option_slot_count_appends_other_only_for_option_questions() {
+        // Text questions have no highlightable slots; option questions gain
+        // one trailing "Other" slot.
+        assert_eq!(option_slot_count(0), 0);
+        assert_eq!(option_slot_count(1), 2);
+        assert_eq!(option_slot_count(3), 4);
+    }
+
+    #[test]
+    fn is_other_answer_only_for_non_empty_off_menu_text() {
+        let opts = vec!["red".to_string(), "blue".to_string()];
+        assert!(!is_other_answer("", &opts));
+        assert!(!is_other_answer("   ", &opts));
+        assert!(!is_other_answer("red", &opts));
+        // Comparison is trimmed: padded option text is not a custom answer.
+        assert!(!is_other_answer(" red ", &opts));
+        assert!(is_other_answer("chartreuse", &opts));
+    }
+
+    #[test]
+    fn default_highlight_prefers_selection_then_other_then_first() {
+        let opts = vec!["red".to_string(), "blue".to_string()];
+        assert_eq!(default_highlight(&opts, "blue"), 1);
+        // Trimmed match still lands on the option, not the Other slot.
+        assert_eq!(default_highlight(&opts, " blue "), 1);
+        // A custom answer re-seeds onto the trailing "Other" slot.
+        assert_eq!(default_highlight(&opts, "chartreuse"), 2);
+        assert_eq!(default_highlight(&opts, ""), 0);
+    }
+
+    #[test]
+    fn other_slot_advances_only_on_keyboard_with_custom_answer() {
+        // Enter parity with real options: a committed custom answer advances.
+        assert!(other_slot_advances(true, true));
+        // Enter with no custom answer opens the box instead.
+        assert!(!other_slot_advances(true, false));
+        // Mouse clicks always open the box to edit, never advance.
+        assert!(!other_slot_advances(false, true));
+        assert!(!other_slot_advances(false, false));
+    }
+
+    #[test]
+    fn option_keys_reach_and_clamp_at_the_other_slot() {
+        let slots = option_slot_count(2);
+        // Down from the last real option lands on "Other"; Down again clamps.
+        assert_eq!(
+            option_key_decision("ArrowDown", slots, 1, false, true),
+            OptionKeyAction::MoveNext
+        );
+        assert_eq!(
+            option_key_decision("ArrowDown", slots, 2, false, true),
+            OptionKeyAction::Ignore
+        );
+        // Enter on the "Other" slot selects it (opens the free-text box).
+        assert_eq!(
+            option_key_decision("Enter", slots, 2, false, true),
+            OptionKeyAction::Select
+        );
+    }
+
+    #[test]
+    fn free_text_box_gated_behind_other_on_option_questions() {
+        // Text questions always show the box.
+        assert!(free_text_visible(0, false, false));
+        // Option questions hide it until "Other" opens it…
+        assert!(!free_text_visible(3, false, false));
+        assert!(free_text_visible(3, true, false));
+        // …or navigating back to a committed custom answer re-opens it.
+        assert!(free_text_visible(3, false, true));
     }
 
     #[test]

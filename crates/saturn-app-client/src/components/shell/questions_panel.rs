@@ -94,7 +94,9 @@ pub fn QuestionsPanel() -> Element {
                         u.questions_panel_open = true;
                     }
                     drop(u);
-                    // Auto-focuses first reply textarea; rAF-deferred until popover paints.
+                    // Auto-focuses the first answer control (reply box, or first
+                    // option button when the free-text box is collapsed behind
+                    // "Other"); rAF-deferred until the popover paints.
                     if let Some(window) = web_sys::window() {
                         let cb = Closure::wrap(Box::new(move || {
                             let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
@@ -103,7 +105,11 @@ pub fn QuestionsPanel() -> Element {
                             let Some(panel) = doc.get_element_by_id(PANEL_ID) else {
                                 return;
                             };
-                            let Ok(Some(textarea)) = panel.query_selector("textarea") else {
+                            // Document order picks the first card's control;
+                            // `.answer-option` excludes header chrome (Dismiss).
+                            let Ok(Some(textarea)) =
+                                panel.query_selector("textarea, input, .answer-option")
+                            else {
                                 return;
                             };
                             let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else {

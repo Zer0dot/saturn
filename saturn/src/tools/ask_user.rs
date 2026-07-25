@@ -18,7 +18,8 @@ pub fn tool() -> Tool {
              turn; continue other work. When the answer is one of a known set, ALWAYS pass \
              `options`, each label a concise real answer (e.g. \"Dark mode\", \"Under $50/mo\") — \
              NEVER lettered/numbered placeholders like \"A\"/\"Option 1\". Omit `options` only for \
-             free-form questions.",
+             free-form questions. The user can always type a custom answer instead of picking \
+             an option.",
         )
         .with_schema(json!({
             "type": "object",
@@ -238,6 +239,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tool_description_warns_agents_about_off_menu_answers() {
+        // The UI always offers an "Other" free-text escape on option questions;
+        // the description must prime agents to accept answers outside `options`.
+        let desc = tool().description.unwrap_or_default();
+        assert!(desc.contains("custom answer"), "{desc}");
+    }
 
     #[test]
     fn parse_sub_questions_collects_question_and_options() {
