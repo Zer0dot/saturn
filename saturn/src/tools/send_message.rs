@@ -310,19 +310,36 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     } else {
         Some(attachments.clone())
     };
-    match db::create_message(
-        ctx.pool,
-        &sender,
-        &to_id,
-        msg_type.clone(),
-        workstream.as_deref(),
-        payload,
-        cb_id.as_deref(),
-        attachments_opt.as_deref(),
-    )
-    .await
-    {
-        Ok(msg) => {
+    // CallbackResponse delivery is liveness-conditional: the asker can be
+    // terminated after the fulfill CAS, and the fail sweep skips fulfilled rows.
+    let created = if msg_type == MessageType::CallbackResponse {
+        db::create_message_if_recipient_active(
+            ctx.pool,
+            &sender,
+            &to_id,
+            msg_type.clone(),
+            workstream.as_deref(),
+            payload,
+            cb_id.as_deref(),
+            attachments_opt.as_deref(),
+        )
+        .await
+    } else {
+        db::create_message(
+            ctx.pool,
+            &sender,
+            &to_id,
+            msg_type.clone(),
+            workstream.as_deref(),
+            payload,
+            cb_id.as_deref(),
+            attachments_opt.as_deref(),
+        )
+        .await
+        .map(Some)
+    };
+    match created {
+        Ok(Some(msg)) => {
             events::emit(
                 ctx.events,
                 SystemEvent::MessageSent {
@@ -367,6 +384,31 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 response["note"] = json!("Recipient must respond with this callback_id");
             }
             ToolResult::Success(response)
+        }
+        Ok(None) => {
+            // The hook still runs so a fork that won the CAS race reaps itself.
+            if let Some(ref fulfilled_cb) = cb_id {
+                if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
+                    ctx.pool,
+                    ctx.events,
+                    ctx.workspace,
+                    ctx.interrupt_map,
+                    ctx.agent_id,
+                    fulfilled_cb,
+                )
+                .await
+                {
+                    warn!(
+                        agent_id = %ctx.agent_id,
+                        error = %e,
+                        "auto-terminate after undeliverable callback response failed"
+                    );
+                }
+            }
+            ToolResult::Error(format!(
+                "Agent '{}' was terminated; response recorded on the callback but not delivered",
+                to_id
+            ))
         }
         Err(e) => ToolResult::Error(format!("DB error: {}", e)),
     }

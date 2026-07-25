@@ -2,9 +2,9 @@
 //!
 //! Used by the HTTP terminate endpoint and ephemeral auto-termination on
 //! spawn-callback fulfillment. Fails pending obligations (cascading
-//! CallbackFailed to waiting children), fails user-facing callbacks,
-//! atomically transitions status to Terminated, cleans the workspace, emits
-//! AgentTerminated.
+//! CallbackFailed to waiting children), user-facing callbacks, and outgoing
+//! asks (no consumer left for the answers), atomically transitions status to
+//! Terminated, cleans the workspace, emits AgentTerminated.
 
 use crate::config::WorkspaceConfig;
 use crate::db::{self, AgentStatus};
@@ -25,9 +25,9 @@ pub struct TerminateOutcome {
     /// User-facing callbacks the agent was awaiting; each was marked failed
     /// with reason `asker_terminated`.
     pub user_callbacks_failed: usize,
-    /// Agent-targeted callbacks this dying agent was awaiting; only populated
-    /// when it's ephemeral — cascades via `maybe_auto_terminate_after_callback`
-    /// so nested ephemeral forks unwind without orphans. Always 0 for persistent agents.
+    /// Agent-targeted callbacks this dying agent was awaiting; each was
+    /// failed with reason `asker_terminated`, cascading auto-termination to
+    /// ephemeral responders so fork subtrees unwind without orphans.
     pub outgoing_asks_failed: usize,
 }
 
@@ -135,10 +135,10 @@ pub(crate) async fn fail_user_callbacks_and_emit(
     }
 }
 
-/// Downward-cascade for ephemeral agents: fails callbacks where the dying
-/// agent was the asker and cascades `auto_terminate_after_callback` to
-/// unwind nested forks (persistent agents skip this — asks stay pending).
-/// Recurses via `terminate`; `Box::pin`-wrapped to bound the future size.
+/// Fails callbacks where the dying agent was the asker (the response would
+/// have no consumer) and cascades `auto_terminate_after_callback` to unwind
+/// ephemeral responder forks. Recurses via `terminate`; `Box::pin`-wrapped
+/// to bound the future size.
 pub(crate) async fn fail_outgoing_asks_and_emit(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -214,10 +214,6 @@ pub async fn terminate(
     agent_id: &str,
     reason: &str,
 ) -> Result<TerminateOutcome, sqlx::Error> {
-    let is_ephemeral = db::get_agent(pool, agent_id)
-        .await?
-        .is_some_and(|a| a.ephemeral_parent_id.is_some());
-
     let obligations_failed = fail_obligations_and_emit(
         pool,
         events_tx,
@@ -228,13 +224,10 @@ pub async fn terminate(
     )
     .await?;
     let user_callbacks_failed = fail_user_callbacks_and_emit(pool, events_tx, agent_id).await;
-    let outgoing_asks_failed = if is_ephemeral {
+    let outgoing_asks_failed =
         fail_outgoing_asks_and_emit(pool, events_tx, workspace, interrupt_map, agent_id)
             .await
-            .unwrap_or(0)
-    } else {
-        0
-    };
+            .unwrap_or(0);
 
     // A forced terminate must succeed from any non-terminated status (idle,
     // executing, or errored), so it isn't pinned to a specific `from`.

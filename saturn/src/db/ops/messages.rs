@@ -89,6 +89,59 @@ where
     })
 }
 
+/// Like `create_message`, but inserts only while the recipient exists and is
+/// not terminated; `None` otherwise. Closes the terminate-vs-deliver race.
+pub async fn create_message_if_recipient_active(
+    pool: &SqlitePool,
+    sender: &MessageSender,
+    to_agent: &str,
+    msg_type: MessageType,
+    workstream: Option<&str>,
+    payload: &str,
+    callback_id: Option<&str>,
+    attachments: Option<&[String]>,
+) -> Result<Option<Message>, sqlx::Error> {
+    let id = new_id();
+    let ts = now();
+    let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
+
+    let result = sqlx::query(
+        "INSERT INTO messages (id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
+         SELECT ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
+    )
+    .bind(&id)
+    .bind(to_agent)
+    .bind(msg_type.as_str())
+    .bind(workstream)
+    .bind(payload)
+    .bind(callback_id)
+    .bind(ts)
+    .bind(&attachments_json)
+    .bind(sender.kind_str())
+    .bind(sender.id())
+    .bind(to_agent)
+    .execute(pool)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(Message {
+        id,
+        sender: sender.clone(),
+        to_agent: to_agent.to_string(),
+        msg_type,
+        workstream: workstream.map(String::from),
+        payload: payload.to_string(),
+        callback_id: callback_id.map(String::from),
+        processed: false,
+        created_at: ts,
+        attachments: attachments.map(|a| a.to_vec()),
+    }))
+}
+
 /// Oldest unprocessed message, priority-ordered: priority, callback_response,
 /// callback_failed, callback_request, system, then standard (only standard
 /// respects the workstream filter); callback_request outranks system so a

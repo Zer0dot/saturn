@@ -291,9 +291,9 @@ async fn cascade_unwinds_under_ephemeral_terminate() {
 }
 
 #[tokio::test]
-async fn cascade_skips_when_dying_agent_is_persistent() {
-    // fail_outgoing_asks is gated on the dying agent being ephemeral, so a
-    // PERSISTENT asker's termination leaves F's spawn callback pending — F lives.
+async fn cascade_unwinds_under_persistent_terminate() {
+    // A PERSISTENT asker's termination also fails its outgoing asks — the
+    // answer has no consumer — so F's spawn callback fails and F cascades.
     let pool = test_pool().await;
     let (tx, _rx) = broadcast::channel(16);
     let ws = workspace_disabled();
@@ -305,7 +305,7 @@ async fn cascade_skips_when_dying_agent_is_persistent() {
         .await
         .unwrap();
 
-    let (f, _) = build_pinned_fork(&pool, "F", &a.id, &stub_target.id).await;
+    let (f, cb) = build_pinned_fork(&pool, "F", &a.id, &stub_target.id).await;
 
     let outcome = lifecycle::terminate(
         &pool,
@@ -319,15 +319,18 @@ async fn cascade_skips_when_dying_agent_is_persistent() {
     .unwrap();
     assert!(outcome.transitioned);
     assert_eq!(
-        outcome.outgoing_asks_failed, 0,
-        "persistent A must not trigger the outgoing-asks cascade"
+        outcome.outgoing_asks_failed, 1,
+        "persistent A's outgoing ask must fail on termination"
     );
+
+    let cb_after = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    assert_eq!(cb_after.fail_reason.as_deref(), Some("asker_terminated"));
 
     let f_after = db::get_agent(&pool, &f.id).await.unwrap().unwrap();
     assert_eq!(
         f_after.status,
-        AgentStatus::Idle,
-        "F must remain Idle when its persistent asker terminates"
+        AgentStatus::Terminated,
+        "F must cascade-terminate when its persistent asker terminates"
     );
 }
 

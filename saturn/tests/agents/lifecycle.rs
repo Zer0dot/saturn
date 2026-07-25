@@ -96,6 +96,77 @@ async fn terminate_is_noop_when_already_terminated() {
 }
 
 #[tokio::test]
+async fn terminate_fails_outgoing_asks_and_notifies_persistent_responder() {
+    // Terminating an asker mid-ask must fail the callback so the responder
+    // doesn't work for (and deliver to) a dead inbox; the responder lives on.
+    let pool = crate::common::test_pool().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let cb = db::create_callback(
+        &pool,
+        &db::MessageSender::Agent(asker.id.clone()),
+        Some(&responder.id),
+        60,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (events_tx, mut events_rx) = broadcast::channel::<SystemEvent>(64);
+    let ws = WorkspaceConfig::default();
+    let imap = crate::common::empty_interrupt_map();
+
+    let outcome = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &asker.id, "forced")
+        .await
+        .unwrap();
+    assert!(outcome.transitioned);
+    assert_eq!(
+        outcome.outgoing_asks_failed, 1,
+        "the asker's pending outgoing ask must be failed"
+    );
+
+    let cb_after = db::get_callback(&pool, &cb.id).await.unwrap().unwrap();
+    assert_eq!(cb_after.status, db::CallbackStatus::Failed);
+    assert_eq!(cb_after.fail_reason.as_deref(), Some("asker_terminated"));
+
+    let inbox = db::get_agent_inbox(&pool, &responder.id, false)
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|m| m.msg_type == db::MessageType::CallbackFailed
+                && m.callback_id.as_deref() == Some(cb.id.as_str())),
+        "responder must get a callback_failed inbox notice"
+    );
+
+    let mut saw_failed_sse = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let SystemEvent::CallbackFailed { id, reason } = ev {
+            if id == cb.id && reason == "asker_terminated" {
+                saw_failed_sse = true;
+            }
+        }
+    }
+    assert!(
+        saw_failed_sse,
+        "CallbackFailed SSE must carry asker_terminated"
+    );
+
+    let responder_after = db::get_agent(&pool, &responder.id).await.unwrap().unwrap();
+    assert_eq!(
+        responder_after.status,
+        AgentStatus::Idle,
+        "a persistent responder must not cascade-terminate"
+    );
+}
+
+#[tokio::test]
 async fn terminate_is_noop_when_agent_has_no_interrupt_channel() {
     // Idle agents have no InterruptMap entry; terminate succeeds with a no-op signal.
     let pool = crate::common::test_pool().await;

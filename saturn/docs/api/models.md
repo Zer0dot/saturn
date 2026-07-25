@@ -222,7 +222,7 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 
 - Agents with pending obligations (`to_agent`) cannot be auto-terminated.
 - Agents with pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) cannot be auto-terminated.
-- When an ephemeral agent terminates, its pending outgoing asks are failed too — the cascade walks down chained ephemeral forks via `auto_terminate_after_callback`.
+- When an agent terminates, its pending outgoing asks are failed (reason `asker_terminated`); ephemeral responder forks cascade down chained subtrees via `auto_terminate_after_callback`.
 
 ## Integration
 

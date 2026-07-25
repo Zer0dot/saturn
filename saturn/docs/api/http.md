@@ -515,7 +515,7 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. When the terminated agent is itself an ephemeral fork, its pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) are also failed, cascading auto-termination down any chained ephemeral subtree.
+**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. Pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) are failed with reason `asker_terminated` — responders get a `callback_failed` inbox message, and ephemeral responder forks cascade auto-termination down any chained subtree.
 
 ---
 

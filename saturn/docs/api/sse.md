@@ -297,7 +297,7 @@ Emitted when a pending callback transitions to `failed`. Known `reason` values:
 
 - `"responder_terminated"` — the agent that owed a response was terminated (via `POST /agents/{id}/terminate` or auto-termination). The asking agent is also sent a `callback_failed` message so its next turn sees the failure inline.
 - `"responder_stopped"` — the agent that owed a response was stopped (via `POST /agents/{id}/stop` or `POST /agents/stop-all`). The agent stays alive — only this obligation is failed. The asking agent's inbox receives a cascade `callback_failed` message; user/system askers are notified via SSE only.
-- `"asker_terminated"` — the agent holding an `ask_user` question was terminated before a human answered. The question disappears from `GET /callbacks/pending`.
+- `"asker_terminated"` — the asking agent was terminated before receiving a response. Agent responders get a cascade `callback_failed` inbox message; for `ask_user` questions the question disappears from `GET /callbacks/pending`.
 - `"message_deleted"` — a user deleted a pending `callback_request` message from the inbox before it was processed.
 
 Clients should treat `reason` as a hint for UI copy, not a closed set; future reasons may be added.
