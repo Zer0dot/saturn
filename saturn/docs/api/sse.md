@@ -153,7 +153,7 @@ it communicates.
 Emitted when the dispatcher transitions the agent's lifecycle status:
 - `"executing"` — dispatcher picked the agent up; about to call LLM.
 - `"idle"` — turn complete (success path) OR retry endpoint cleared an errored state.
-- `"errored"` — genai call failed; paired with an `agent.errored` event carrying the error message (see below). Agent stays halted until `POST /agents/{id}/retry`.
+- `"errored"` — turn halted (LLM error, missing provider key, or safety refusal); paired with an `agent.errored` event carrying the error message (see below). Agent stays halted until `POST /agents/{id}/retry`.
 - `"terminated"` — emitted by `lifecycle::terminate` immediately before `agent.terminated`. Lets clients flip the status pill without inspecting the heavier termination event.
 
 ### agent.errored
@@ -166,7 +166,12 @@ Emitted when the dispatcher transitions the agent's lifecycle status:
 }
 ```
 
-Fires alongside `agent.status_changed { status: "errored" }` when the dispatcher catches an `ExecutorError::Llm(_)` (rate limit, 5xx, auth, malformed stream, schema reject — anything `rust-genai` surfaces as an error). The agent transitions to the `errored` state, its inbox message stays un-processed, and the agent is excluded from future dispatch ticks until `POST /agents/{id}/retry`. Clients use `error_message` to populate an error banner on the agent panel; the message is also persisted to `agents.error_message` and exposed via `GET /agents/{id}` for late SSE subscribers.
+Fires alongside `agent.status_changed { status: "errored" }` when the dispatcher catches a halting `ExecutorError`:
+- `Llm(_)` — rate limit, 5xx, auth, malformed stream, schema reject — anything `rust-genai` surfaces as an error.
+- `MissingProviderKey` — pre-LLM BYOK gate: no key stored for the model's adapter.
+- `Refusal` — Anthropic safety classifier declined the request (HTTP 200 success with `stop_reason: "refusal"` and empty content, not a transport error); terminal only after any configured server-side fallback model also declined. `error_message` reads `LLM error: model '<id>' declined the request (safety refusal)`.
+
+The agent transitions to the `errored` state, its inbox message stays un-processed, and the agent is excluded from future dispatch ticks until `POST /agents/{id}/retry`. Clients use `error_message` to populate an error banner on the agent panel; the message is also persisted to `agents.error_message` and exposed via `GET /agents/{id}` for late SSE subscribers.
 
 ### agent.workstream_entered
 

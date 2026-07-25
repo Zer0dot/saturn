@@ -19,7 +19,7 @@ pub struct ResolvedTiers {
     pub powerful_alias: String,
     /// Which tier slot drives `default_model`: `cheap`/`normal`/`powerful`.
     pub default_tier: String,
-    /// Default reasoning effort (off/low/medium/high); dispatch fallback
+    /// Default reasoning effort (off/low/medium/high/xhigh/max); dispatch fallback
     /// absent a per-agent override.
     pub reasoning_effort: String,
 }
@@ -104,24 +104,44 @@ pub fn parse_reasoning_effort(value: &str) -> Option<genai::chat::ReasoningEffor
 }
 
 /// True if `value` is an accepted reasoning-effort setting (mirrors
-/// `Config::is_valid_model_value`).
+/// `Config::is_valid_model_value`). xhigh/max are Anthropic-only tiers;
+/// dispatch clamps them to high for other providers.
 pub fn is_valid_reasoning_effort(value: &str) -> bool {
-    matches!(value, "off" | "low" | "medium" | "high")
+    matches!(value, "off" | "low" | "medium" | "high" | "xhigh" | "max")
 }
 
-/// genai 0.6.5's Anthropic adapter routes reasoning through
-/// `output_config.effort` + `thinking:{type:adaptive}` only for a hardcoded set
-/// (opus-4.5/4.6, sonnet-4.6, opus>=4.7); Fable 5, Mythos 5, and Sonnet 5 fall
-/// through to the legacy `thinking:{type:enabled,budget_tokens}` body, which
-/// 400s on these always-on-thinking models. Detect them so the caller sends the
-/// adaptive body itself. Remove once Saturn moves to genai 0.7.x.
+/// Models that get an explicit adaptive-thinking extra_body instead of
+/// genai's own model classification: genai's opus regex needs a
+/// `claude-opus-<major>-<minor>` shape and misses the bare `claude-opus-5`
+/// (legacy budget_tokens body → 400), and only the explicit body can carry
+/// `display:summarized` — genai has no knob for thinking display.
 pub fn anthropic_needs_adaptive_shim(model: &str) -> bool {
     use genai::adapter::AdapterKind;
     if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
         return false;
     }
-    model.contains("fable") || model.contains("mythos") || model.contains("sonnet-5")
+    // "opus-5" cannot false-match "opus-4-5": the substring includes the dash.
+    model.contains("fable")
+        || model.contains("mythos")
+        || model.contains("sonnet-5")
+        || model.contains("opus-5")
 }
+
+/// Models whose safety classifiers can decline a request (HTTP 200 +
+/// `stop_reason:"refusal"`, empty content). These opt into Anthropic's
+/// server-side `fallbacks` param so a decline is transparently re-served by
+/// the fallback model inside the same call. Subset of the adaptive-shim set.
+pub fn anthropic_wants_refusal_fallback(model: &str) -> bool {
+    use genai::adapter::AdapterKind;
+    if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
+        return false;
+    }
+    model.contains("fable") || model.contains("mythos") || model.contains("opus-5")
+}
+
+/// Beta header enabling the server-side `fallbacks` request param; sent
+/// per-request, only alongside the param itself.
+pub const ANTHROPIC_FALLBACK_BETA: &str = "server-side-fallback-2026-06-01";
 
 /// True when the stored effort explicitly means no thinking (`off`/`none`) vs
 /// `""` = never set. Matters for providers that think by default (Moonshot):
@@ -133,6 +153,40 @@ pub fn reasoning_effort_is_off(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_effort_accepts_all_anthropic_tiers() {
+        for v in ["off", "low", "medium", "high", "xhigh", "max"] {
+            assert!(is_valid_reasoning_effort(v), "{v} must be accepted");
+        }
+        for v in ["", "minimal", "none", "HIGH", "ultra"] {
+            assert!(!is_valid_reasoning_effort(v), "{v} must be rejected");
+        }
+    }
+
+    #[test]
+    fn adaptive_shim_covers_opus_5_but_not_opus_4x() {
+        assert!(anthropic_needs_adaptive_shim("claude-opus-5"));
+        assert!(anthropic_needs_adaptive_shim("claude-fable-5"));
+        assert!(anthropic_needs_adaptive_shim("claude-sonnet-5"));
+        // "opus-5" must not substring-match the 4.x family (incl. opus-4-5).
+        assert!(!anthropic_needs_adaptive_shim("claude-opus-4-5"));
+        assert!(!anthropic_needs_adaptive_shim("claude-opus-4-8"));
+        // Non-Anthropic models never shim regardless of name.
+        assert!(!anthropic_needs_adaptive_shim("kimi-k3"));
+    }
+
+    #[test]
+    fn refusal_fallback_only_for_classifier_models() {
+        assert!(anthropic_wants_refusal_fallback("claude-fable-5"));
+        assert!(anthropic_wants_refusal_fallback("claude-mythos-5"));
+        assert!(anthropic_wants_refusal_fallback("claude-opus-5"));
+        // Sonnet 5 shims for adaptive but carries no refusal classifier.
+        assert!(!anthropic_wants_refusal_fallback("claude-sonnet-5"));
+        assert!(!anthropic_wants_refusal_fallback("claude-opus-4-8"));
+        assert!(!anthropic_wants_refusal_fallback("claude-opus-4-5"));
+        assert!(!anthropic_wants_refusal_fallback("kimi-k3"));
+    }
 
     #[test]
     fn reasoning_effort_off_is_explicit_not_unset() {

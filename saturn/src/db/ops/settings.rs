@@ -163,7 +163,7 @@ pub async fn get_tier_settings(
         Some(v) if crate::config::is_valid_reasoning_effort(&v) => v,
         Some(other) => {
             tracing::warn!(
-                "Stored default_reasoning_effort '{}' is not one of off/low/medium/high; falling back to saturn.toml default '{}'",
+                "Stored default_reasoning_effort '{}' is not one of off/low/medium/high/xhigh/max; falling back to saturn.toml default '{}'",
                 other,
                 config.tiers.default_reasoning_effort
             );

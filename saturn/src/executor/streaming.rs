@@ -16,8 +16,8 @@ use super::message_builder::{
 };
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
-    interrupted_tool_result_payload, partial_turn_to_save, record_tool_outcome, redact_tool_args,
-    stream_chat_options, with_tail_cache_breakpoint,
+    interrupted_tool_result_payload, is_refusal_stop, partial_turn_to_save, record_tool_outcome,
+    redact_tool_args, stream_chat_options, with_tail_cache_breakpoint,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -486,6 +486,16 @@ impl ExecutorContext {
                 }
             };
 
+            // Refusals arrive as a successful stream with empty content;
+            // without this check the turn ends as a silent idle no-op.
+            if is_refusal_stop(stream_end.captured_stop_reason.as_ref()) {
+                warn!(agent_id = %agent.id, model = %self.model, "LLM refused the request");
+                return Err(ExecutorError::Refusal {
+                    model: self.model.to_string(),
+                });
+            }
+            let stop_reason = stream_end.captured_stop_reason.clone();
+
             let reasoning_content = stream_end.captured_reasoning_content.clone();
             if let Some(text) = stream_end.captured_first_text() {
                 if !text.is_empty() {
@@ -509,6 +519,14 @@ impl ExecutorContext {
                     );
                     self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                         .await?;
+                } else {
+                    // Fully-empty completion: nothing to persist, but the
+                    // message still gets consumed — leave a diagnosable trace.
+                    warn!(
+                        agent_id = %agent.id,
+                        stop_reason = ?stop_reason,
+                        "LLM returned an empty completion; nothing persisted"
+                    );
                 }
                 break;
             }
@@ -775,6 +793,29 @@ impl ExecutorContext {
 
 #[cfg(test)]
 mod tests {
+    /// Source-grep pin: the refusal check must sit between StreamEnd
+    /// extraction and every history write / empty-completion branch. Without
+    /// it, a refusal (HTTP 200, empty content) ends the turn as a silent
+    /// idle no-op — the exact bug this guards against.
+    #[test]
+    fn refusal_check_precedes_history_writes() {
+        let src = include_str!("streaming.rs");
+        let refusal = src
+            .find("is_refusal_stop(stream_end.captured_stop_reason.as_ref())")
+            .expect("StreamEnd refusal check must exist");
+        let first_persist = src
+            .find("if tool_calls.is_empty()")
+            .expect("empty-tool-calls branch must exist");
+        assert!(
+            refusal < first_persist,
+            "refusal check must run before the final-response branch"
+        );
+        assert!(
+            src[refusal..first_persist].contains("ExecutorError::Refusal"),
+            "refusal must return ExecutorError::Refusal, not fall through"
+        );
+    }
+
     /// Source-grep pin for MAX_MID_TURN_COMPACTIONS: the cap is local to
     /// `run_tool_loop`, not a module-level const. Guards against a
     /// regression back to 1, which would abort after just one compaction.

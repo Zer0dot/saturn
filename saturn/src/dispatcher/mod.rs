@@ -21,7 +21,8 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 /// Returns `Some(user-visible message)` when the error should halt the agent
-/// into `Errored` (Llm and MissingProviderKey variants); `None` = mark idle.
+/// into `Errored` (Llm, MissingProviderKey, and Refusal variants); `None` =
+/// mark idle.
 pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<String> {
     match err {
         crate::executor::ExecutorError::Llm(llm_err) => Some(llm_err.to_string()),
@@ -29,6 +30,7 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
             "no provider key set for '{}' — visit /settings/provider-keys",
             adapter
         )),
+        err @ crate::executor::ExecutorError::Refusal { .. } => Some(err.to_string()),
         _ => None,
     }
 }

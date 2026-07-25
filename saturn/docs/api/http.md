@@ -441,7 +441,7 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
   "system_prompt": "string",       // optional, per-agent system prompt addendum
   "model": "string",               // optional, model id OR namespaced genai string
-  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high" (null = inherit global default)
+  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
 }
 ```
 
@@ -482,7 +482,7 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
   "model": "string",               // optional, model id OR namespaced genai string
-  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high" (null = inherit global default)
+  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
 }
 ```
 
@@ -617,7 +617,7 @@ Pairs with `POST /dispatcher/pause` for the panic-button composition — pause f
 
 ### POST /agents/{id}/retry
 
-Clears the agent's `errored` state and lets the dispatcher pick it up again on its next tick. Use after a genai-error halt (rate limit / 5xx / auth / schema-reject) — the agent's original un-processed message is still queued, so the next dispatch re-runs the same turn against the LLM. If the queued message itself is the problem (it keeps tripping the LLM), `DELETE /agents/{id}/inbox/{msg_id}` first, then retry.
+Clears the agent's `errored` state and lets the dispatcher pick it up again on its next tick. Use after any halt (LLM error — rate limit / 5xx / auth / schema-reject — missing provider key, or safety refusal) — the agent's original un-processed message is still queued, so the next dispatch re-runs the same turn against the LLM. If the queued message itself is the problem (it keeps tripping the LLM or the refusal classifier), `DELETE /agents/{id}/inbox/{msg_id}` first, then retry.
 
 **Response:**
 ```json
@@ -1735,13 +1735,13 @@ Emitted on `POST /settings/models/default`. Payload:
 
 ### GET /settings/reasoning-effort
 
-**Response:** `{value: "off"|"low"|"medium"|"high"}`. Returns the stored global default reasoning effort, or `tiers.default_reasoning_effort` from `saturn.toml` (default `"medium"`) when unset.
+**Response:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}`. Returns the stored global default reasoning effort, or `tiers.default_reasoning_effort` from `saturn.toml` (default `"medium"`) when unset.
 
 **Status:** 200, 401.
 
 ### POST /settings/reasoning-effort
 
-**Body:** `{value: "off"|"low"|"medium"|"high"}`. The global default applied to any agent whose `reasoning_effort` is `null`. Model-agnostic — passed to genai unconditionally, which no-ops it for models that can't reason.
+**Body:** `{value: "off"|"low"|"medium"|"high"|"xhigh"|"max"}`. The global default applied to any agent whose `reasoning_effort` is `null`. Model-agnostic — passed to genai unconditionally, which no-ops it for models that can't reason.
 
 **Status:** 204 (success), 400 (`invalid_reasoning_effort`), 401.
 

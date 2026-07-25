@@ -22,6 +22,6 @@ pub(super) fn invalid_reasoning_effort_error() -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
         "invalid_reasoning_effort",
-        "`reasoning_effort` must be one of: off, low, medium, high.",
+        "`reasoning_effort` must be one of: off, low, medium, high, xhigh, max.",
     )
 }

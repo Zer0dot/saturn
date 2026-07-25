@@ -89,7 +89,7 @@ pub struct TiersConfig {
     pub normal: String,
     #[serde(default = "default_tier_powerful")]
     pub powerful: String,
-    /// Global default reasoning effort (off/low/medium/high) for agents
+    /// Global default reasoning effort (off/low/medium/high/xhigh/max) for agents
     /// that don't pin one; genai no-ops it for models that can't reason.
     #[serde(default = "default_reasoning_effort")]
     pub default_reasoning_effort: String,

@@ -447,6 +447,9 @@ pub fn ConfigView(agent_id: String) -> Element {
                     option { value: "low", selected: reasoning_effort == "low", "Low" }
                     option { value: "medium", selected: reasoning_effort == "medium", "Medium" }
                     option { value: "high", selected: reasoning_effort == "high", "High" }
+                    // Anthropic-only tiers; runtime clamps to high elsewhere.
+                    option { value: "xhigh", selected: reasoning_effort == "xhigh", "XHigh" }
+                    option { value: "max", selected: reasoning_effort == "max", "Max" }
                 }
             }
 

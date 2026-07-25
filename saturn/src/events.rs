@@ -355,7 +355,7 @@ pub enum SystemEvent {
     /// The global default reasoning effort changed via
     /// `POST /api/v1/settings/reasoning-effort`.
     SettingsReasoningEffortUpdated {
-        /// `"off"` / `"low"` / `"medium"` / `"high"`.
+        /// `"off"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`.
         value: String,
         set_by_user_id: String,
     },

@@ -687,6 +687,24 @@ fn dispatcher_halt_message_for_missing_provider_key_names_the_adapter_and_settin
 }
 
 #[test]
+fn dispatcher_halt_message_for_refusal_halts_and_names_the_model() {
+    // A refusal is a successful stream with empty content; if this variant
+    // stopped halting, the agent would flip idle with nothing surfaced.
+    let err = ExecutorError::Refusal {
+        model: "claude-fable-5".into(),
+    };
+    let msg = halt_message_for_error(&err).expect("Refusal must halt into Errored");
+    assert!(
+        msg.contains("claude-fable-5"),
+        "msg must name the model: {msg}"
+    );
+    assert!(
+        msg.contains("declined"),
+        "msg must say what happened: {msg}"
+    );
+}
+
+#[test]
 fn dispatcher_halt_message_for_non_halting_variants_returns_none() {
     // NoMessage/Tool/Database/Compaction all fall through to the catch-all `_`
     // arm; locked exhaustively so splitting one into a halting branch must
@@ -748,6 +766,44 @@ async fn agent_transitions_to_errored_on_missing_provider_key_halt_round_trip() 
         }
     }
     assert!(saw_errored, "halt must emit AgentErrored");
+}
+
+#[tokio::test]
+async fn agent_transitions_to_errored_on_refusal_halt_round_trip() {
+    // Same halt chain as MissingProviderKey but for the streaming refusal:
+    // Refusal → halt_message_for_error → halt_agent_on_llm_error must land
+    // the agent in Errored with the refusal text + AgentErrored SSE.
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "Refused", None).await;
+    db::transition_agent_status(&pool, &agent.id, AgentStatus::Idle, AgentStatus::Executing)
+        .await
+        .unwrap();
+
+    let err = ExecutorError::Refusal {
+        model: "claude-fable-5".into(),
+    };
+    let msg = halt_message_for_error(&err).expect("Refusal must produce a halt message");
+
+    let (events_tx, mut rx) = broadcast::channel::<SystemEvent>(16);
+    assert!(halt_agent_on_llm_error(&pool, &events_tx, &agent.id, &msg).await);
+
+    let row = db::get_agent(&pool, &agent.id).await.unwrap().unwrap();
+    assert_eq!(row.status, AgentStatus::Errored);
+    let stored = row.error_message.unwrap_or_default();
+    assert!(
+        stored.contains("declined") && stored.contains("claude-fable-5"),
+        "stored error_message must carry the refusal text: {stored}"
+    );
+
+    let mut saw_errored = false;
+    while let Ok(event) = rx.try_recv() {
+        if let SystemEvent::AgentErrored { id, error_message } = event {
+            assert_eq!(id, agent.id);
+            assert!(error_message.contains("declined"));
+            saw_errored = true;
+        }
+    }
+    assert!(saw_errored, "refusal halt must emit AgentErrored");
 }
 
 #[test]

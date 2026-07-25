@@ -376,6 +376,8 @@ pub struct UpdateIntegrationRequest {
 
 /// Per-kind whitelist of mutable config fields; `None` = leave alone.
 /// `deny_unknown_fields` makes smuggled fields hard-fail.
+// Short-lived request-deserialization value; variant size is irrelevant.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UpdateIntegrationConfig {

@@ -68,7 +68,7 @@ pub struct ExecutorContext {
     pub pool: SqlitePool,
     /// Model identifier for LLM calls.
     pub model: Arc<String>,
-    /// Reasoning effort (off/low/medium/high); no-op for non-reasoning models.
+    /// Reasoning effort (off/low/medium/high/xhigh/max); no-op for non-reasoning models.
     pub reasoning_effort: Arc<String>,
     /// Tool execution settings (max rounds, timeouts, etc.).
     pub tools_config: ToolsConfig,
@@ -209,6 +209,10 @@ pub enum ExecutorError {
     /// Pre-LLM gate: no BYOK key; dispatcher flips the agent to `Errored`.
     #[error("No provider key set for '{adapter}' — set one in /settings/provider-keys")]
     MissingProviderKey { adapter: String },
+    /// Classifier decline (`stop_reason:"refusal"`, HTTP 200, empty content);
+    /// terminal — any configured server-side fallback declined too.
+    #[error("model '{model}' declined the request (safety refusal)")]
+    Refusal { model: String },
 }
 
 impl ExecutorContext {

@@ -12,8 +12,20 @@ use super::message_builder::{
 use super::ExecutorContext;
 use crate::interrupt::InterruptCause;
 
+/// Anthropic's only documented server-side fallback target; carries no
+/// refusal classifier itself.
+const ANTHROPIC_REFUSAL_FALLBACK_MODEL: &str = "claude-opus-4-8";
+
+/// True when a captured stop reason is a classifier decline: HTTP 200,
+/// `stop_reason:"refusal"`, empty content. Terminal here — the server-side
+/// fallback (when configured) already declined too. Must halt the agent, not
+/// fall through to the silent empty-completion path.
+pub(super) fn is_refusal_stop(reason: Option<&genai::chat::StopReason>) -> bool {
+    reason.is_some_and(|r| r.raw() == "refusal")
+}
+
 /// ChatOptions for streaming (captures content/tool calls/reasoning at
-/// StreamEnd). `effort`: off/low/medium/high; Moonshot thinking-by-default
+/// StreamEnd). `effort`: off/low/medium/high/xhigh/max; Moonshot thinking-by-default
 /// models need explicit `thinking:{type:disabled}` for "off" (other providers
 /// leave it unset — OpenAI 400s on it); `supports_disable` skips that for
 /// models that themselves 400 on `disabled` (e.g. kimi-k2.7-code).
@@ -27,21 +39,47 @@ pub(super) fn stream_chat_options(
         .with_capture_content(true)
         .with_capture_tool_calls(true)
         .with_capture_reasoning_content(true);
-    // genai 0.6.5 misclassifies Fable/Mythos/Sonnet-5 and emits the legacy
-    // enabled+budget thinking body (400s). Send the adaptive body ourselves and
-    // skip genai's reasoning_effort so it can't overwrite it. `display:summarized`
-    // makes these models emit reasoning text (default is empty) so the thinking
-    // pane renders; the raw chain of thought is never returned regardless. 0.7.x.
+    // Shim models get an explicit adaptive body instead of genai's derived
+    // thinking config (extra_body merges last in the Anthropic adapter, so
+    // these keys win). Skip genai's reasoning_effort so it can't emit a
+    // conflicting legacy body. `display:summarized` makes these models emit
+    // reasoning text (default is empty) so the thinking pane renders; the raw
+    // chain of thought is never returned regardless.
     if crate::config::anthropic_needs_adaptive_shim(model) {
         let mut body =
             serde_json::json!({"thinking": {"type": "adaptive", "display": "summarized"}});
         if let Some(kw) = anthropic_effort_keyword(effort) {
             body["output_config"] = serde_json::json!({ "effort": kw });
         }
+        // Classifier models: a decline is re-served by the fallback model in
+        // the same call. The beta header must ride the same request or the
+        // `fallbacks` param 400s.
+        if crate::config::anthropic_wants_refusal_fallback(model) {
+            body["fallbacks"] = serde_json::json!([{ "model": ANTHROPIC_REFUSAL_FALLBACK_MODEL }]);
+            return opts
+                .with_extra_body(body)
+                .with_extra_headers(genai::Headers::from((
+                    "anthropic-beta".to_string(),
+                    crate::config::ANTHROPIC_FALLBACK_BETA.to_string(),
+                )));
+        }
         return opts.with_extra_body(body);
     }
     match crate::config::parse_reasoning_effort(effort) {
-        Some(e) => opts.with_reasoning_effort(e),
+        Some(e) => {
+            // xhigh/max are Anthropic-only tiers; OpenAI-family adapters
+            // forward the keyword raw (400 risk) — clamp elsewhere to high.
+            use genai::adapter::AdapterKind;
+            use genai::chat::ReasoningEffort;
+            let anthropic = matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic));
+            let e = match e {
+                ReasoningEffort::XHigh | ReasoningEffort::Max if !anthropic => {
+                    ReasoningEffort::High
+                }
+                e => e,
+            };
+            opts.with_reasoning_effort(e)
+        }
         None if crate::config::reasoning_effort_is_off(effort)
             && provider == Some(crate::provider_keys::ProviderName::Moonshot)
             && supports_disable =>
@@ -53,9 +91,9 @@ pub(super) fn stream_chat_options(
 }
 
 /// Map a Saturn effort keyword to the Anthropic `output_config.effort` value.
-/// `None` (off/unset/unknown) omits effort — adaptive thinking then defaults to
-/// the model's own effort. Always-on models can't disable thinking, so "off"
-/// just means "no explicit effort", not "no thinking".
+/// `None` (off/unset/unknown) omits effort — adaptive thinking then defaults
+/// to the model's own effort. For shim models "off" keeps adaptive: Fable and
+/// Mythos 400 on an explicit disable; the rest stay adaptive as safe default.
 fn anthropic_effort_keyword(effort: &str) -> Option<&'static str> {
     match effort.trim().to_ascii_lowercase().as_str() {
         "minimal" | "low" => Some("low"),
@@ -500,9 +538,9 @@ mod tests {
 
     #[test]
     fn off_on_other_providers_leaves_options_unset() {
-        // genai 0.6.5 sends reasoning_effort for ANY model when set, and
-        // OpenAI rejects it on non-reasoning models - so off stays "unset"
-        // outside Moonshot rather than sending an explicit "none".
+        // genai sends reasoning_effort for ANY model when set, and OpenAI
+        // rejects it on non-reasoning models - so off stays "unset" outside
+        // Moonshot rather than sending an explicit "none".
         for provider in [
             Some(ProviderName::OpenAI),
             Some(ProviderName::Anthropic),
@@ -525,6 +563,36 @@ mod tests {
     }
 
     #[test]
+    fn xhigh_and_max_clamp_to_high_outside_anthropic() {
+        use genai::chat::ReasoningEffort;
+        // Anthropic-only tiers must not reach OpenAI-family adapters raw.
+        // "openai::kimi-k3" is the real dispatch string (registry genai_name).
+        for effort in ["xhigh", "max"] {
+            for model in ["kimi-k3", "openai::kimi-k3"] {
+                let kimi = stream_chat_options(effort, Some(ProviderName::Moonshot), true, model);
+                assert!(
+                    matches!(kimi.reasoning_effort, Some(ReasoningEffort::High)),
+                    "{effort} must clamp to high for {model}"
+                );
+            }
+        }
+        // Non-shim Anthropic models keep the requested tier (genai's adapter
+        // downgrades per model capability itself).
+        let opus = stream_chat_options("xhigh", None, false, "claude-opus-4-8");
+        assert!(matches!(
+            opus.reasoning_effort,
+            Some(ReasoningEffort::XHigh)
+        ));
+        // Shim models route it through output_config.effort instead.
+        let fable = stream_chat_options("max", None, false, "claude-fable-5");
+        assert_eq!(
+            fable.extra_body.as_ref().unwrap()["output_config"]["effort"],
+            "max"
+        );
+        assert!(fable.reasoning_effort.is_none());
+    }
+
+    #[test]
     fn unset_effort_is_not_off() {
         // "" means never-configured, not "disable" - no dialect fires.
         let opts = stream_chat_options("", Some(ProviderName::Moonshot), true, "kimi-k2.6");
@@ -532,26 +600,120 @@ mod tests {
         assert!(opts.reasoning_effort.is_none());
     }
 
+    fn fallback_beta_headers_json(opts: &ChatOptions) -> Option<serde_json::Value> {
+        opts.extra_headers
+            .as_ref()
+            .map(|h| serde_json::to_value(h).unwrap())
+    }
+
     #[test]
     fn fable_sends_adaptive_body_not_enabled_budget() {
-        // genai 0.6.5 would emit thinking:{type:enabled,budget_tokens} for Fable
-        // (400s). The shim must send adaptive + output_config.effort instead, and
-        // never set reasoning_effort (genai would re-derive the legacy body).
+        // The shim must send adaptive + output_config.effort and never set
+        // reasoning_effort (genai would derive a conflicting body). Classifier
+        // models also opt into the server-side refusal fallback: body param +
+        // the beta header on the same request (the param 400s headerless).
         let opts = stream_chat_options("high", None, false, "claude-fable-5");
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({
                 "thinking": {"type": "adaptive", "display": "summarized"},
                 "output_config": {"effort": "high"},
+                "fallbacks": [{"model": "claude-opus-4-8"}],
             }))
+        );
+        assert_eq!(
+            fallback_beta_headers_json(&opts),
+            Some(serde_json::json!({"anthropic-beta": "server-side-fallback-2026-06-01"}))
         );
         assert!(opts.reasoning_effort.is_none());
     }
 
     #[test]
+    fn opus_5_shimmed_with_refusal_fallback() {
+        // Opus 5 needs the shim (genai's opus regex misses the bare id) and
+        // carries refusal classifiers, so it gets fallbacks + header too.
+        let opts = stream_chat_options("high", None, false, "claude-opus-5");
+        assert_eq!(
+            opts.extra_body,
+            Some(serde_json::json!({
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "output_config": {"effort": "high"},
+                "fallbacks": [{"model": "claude-opus-4-8"}],
+            }))
+        );
+        assert_eq!(
+            fallback_beta_headers_json(&opts),
+            Some(serde_json::json!({"anthropic-beta": "server-side-fallback-2026-06-01"}))
+        );
+        assert!(opts.reasoning_effort.is_none());
+    }
+
+    #[tokio::test]
+    async fn anthropic_wire_request_carries_fallbacks_and_beta_header() {
+        // Wire-level lock: ChatOptions assertions alone can't prove genai
+        // forwards them (0.6.5's Anthropic adapter silently dropped both
+        // extra_body and there was no header path). Point a real genai client
+        // at a mock server and assert the outgoing request.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_1", "type": "message", "role": "assistant",
+                "model": "claude-fable-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+
+        let opts = stream_chat_options("high", None, false, "claude-fable-5");
+        let req = genai::chat::ChatRequest::new(vec![ChatMessage::user("hi")]);
+        client
+            .exec_chat("claude-fable-5", req, Some(&opts))
+            .await
+            .expect("mock chat should succeed");
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let r = &received[0];
+        let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(
+            body["fallbacks"],
+            serde_json::json!([{"model": "claude-opus-4-8"}]),
+            "fallbacks must reach the wire, got body: {body}"
+        );
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert_eq!(
+            r.headers
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok()),
+            Some("server-side-fallback-2026-06-01"),
+            "beta header must ride the same request as the fallbacks param"
+        );
+    }
+
+    #[test]
     fn sonnet_5_shimmed_but_sonnet_4_6_and_opus_4_8_are_not() {
-        // sonnet-5 is genai-0.6.5-blind → shim; sonnet-4-6 and opus-4-8 are
-        // recognized upstream → normal reasoning_effort path, no extra_body.
+        // sonnet-5 shims (explicit display/effort); sonnet-4-6 and opus-4-8
+        // stay on the normal reasoning_effort path, no extra_body. sonnet-5
+        // has no refusal classifier → no fallbacks key, no beta header.
         let s5 = stream_chat_options("medium", None, false, "claude-sonnet-5");
         assert_eq!(
             s5.extra_body,
@@ -559,6 +721,10 @@ mod tests {
                 "thinking": {"type": "adaptive", "display": "summarized"},
                 "output_config": {"effort": "medium"},
             }))
+        );
+        assert!(
+            s5.extra_headers.is_none(),
+            "no beta header without the param"
         );
         for m in ["claude-sonnet-4-6", "claude-opus-4-8"] {
             let opts = stream_chat_options("high", None, false, m);
@@ -577,9 +743,29 @@ mod tests {
         let opts = stream_chat_options("off", None, false, "claude-fable-5");
         assert_eq!(
             opts.extra_body,
-            Some(serde_json::json!({"thinking": {"type": "adaptive", "display": "summarized"}}))
+            Some(serde_json::json!({
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "fallbacks": [{"model": "claude-opus-4-8"}],
+            }))
         );
+        assert!(opts.extra_headers.is_some(), "beta header rides the param");
         assert!(opts.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn refusal_stop_detected_by_raw_string_only() {
+        use genai::chat::StopReason;
+        // StopReason's PartialEq compares discriminant only, so Other("refusal")
+        // must be matched by raw string — any other Other(...) is not a refusal.
+        assert!(is_refusal_stop(Some(&StopReason::Other("refusal".into()))));
+        assert!(!is_refusal_stop(Some(&StopReason::Other("failed".into()))));
+        assert!(!is_refusal_stop(Some(&StopReason::Completed(
+            "end_turn".into()
+        ))));
+        assert!(!is_refusal_stop(Some(&StopReason::ContentFilter(
+            "content_filter".into()
+        ))));
+        assert!(!is_refusal_stop(None));
     }
 
     fn user_text(msg: &ChatMessage) -> String {

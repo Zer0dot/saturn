@@ -25,7 +25,7 @@ pub fn DefaultReasoningEffortSection() -> Element {
             }
             div {
                 class: "flex gap-2",
-                for effort in ["off", "low", "medium", "high"] {
+                for effort in ["off", "low", "medium", "high", "xhigh", "max"] {
                     DefaultReasoningEffortButton { effort: effort.to_string(), current: current.clone() }
                 }
             }
@@ -40,11 +40,14 @@ fn DefaultReasoningEffortButton(effort: String, current: String) -> Element {
     let mut saving = use_signal(|| false);
     let mut just_saved = use_signal(|| false);
 
-    let label = {
-        let mut c = effort.chars();
-        match c.next() {
-            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-            None => effort.clone(),
+    let label = match effort.as_str() {
+        "xhigh" => "XHigh".to_string(),
+        _ => {
+            let mut c = effort.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => effort.clone(),
+            }
         }
     };
     let is_current = effort == current;

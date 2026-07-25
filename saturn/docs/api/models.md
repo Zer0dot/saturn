@@ -118,7 +118,7 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
 
 - `role`: optional tag for discovery via `search_agents` (e.g. `"researcher"`)
 - `model`: per-agent model string. `null` = uses the default tier model from config
-- `reasoning_effort`: per-agent effort override (`"off"`/`"low"`/`"medium"`/`"high"`). `null` = inherit the global `/settings/reasoning-effort` default
+- `reasoning_effort`: per-agent effort override (`"off"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`/`"max"`). `null` = inherit the global `/settings/reasoning-effort` default
 - `workstream`: if set, agent only processes messages tagged with this workstream
 - `parent_id`: UUID of the agent that spawned this one; `null` for the root agent or API-created agents
 - `idle_timeout_secs`: per-agent auto-termination timeout. `null` = use global default, `0` = immortal (never auto-terminate)
@@ -127,7 +127,7 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
 - `spawn_callback_id`: the callback whose resolution auto-terminates this agent. `null` for persistent agents.
 - `ephemeral_parent_id`: set on ephemeral forks — points at the persistent target agent whose history this fork inherited. `null` for persistent agents. Forks are answer-only: cannot be revived, are excluded from `search_agents` and `get_agent_by_title`, and reject inbound `ask_agent` requests.
 - `ephemeral_history_snapshot_rowid`: parent's max `agent_history.rowid` at fork creation time. The fork's executor reads parent's history WHERE `rowid <= this`, plus the fork's own rows. SQLite ROWID is monotonic so this gives correct insertion-order bounds.
-- `error_message`: populated when `status == "errored"`. Holds the `Display` rendering of the genai error that halted the agent. Cleared atomically with the status transition on `POST /agents/{id}/retry`.
+- `error_message`: populated when `status == "errored"`. Holds the `Display` rendering of the halt cause (LLM error, missing provider key, or safety refusal). Cleared atomically with the status transition on `POST /agents/{id}/retry`.
 
 ## MessageSender
 

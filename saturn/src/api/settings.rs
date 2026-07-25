@@ -327,7 +327,7 @@ async fn post_reasoning_effort(
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_reasoning_effort",
-            "`value` must be one of: off, low, medium, high.",
+            "`value` must be one of: off, low, medium, high, xhigh, max.",
         );
     }
 
