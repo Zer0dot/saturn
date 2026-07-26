@@ -6,7 +6,7 @@ use super::parser;
 use super::storage;
 use crate::db::{self, Skill, SqlitePool};
 use std::path::Path;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// Build a `Skill` DB row from parsed frontmatter + sidecar. Pure function
 /// so the API can construct rows without hitting disk.
@@ -110,9 +110,18 @@ pub async fn reindex_skills(pool: &SqlitePool, root: &Path) -> Result<(), sqlx::
     }
 
     let db_skills = db::list_skill_names(pool).await?;
+    // An empty dir against a non-empty index means the skills dir is missing
+    // or misconfigured, not that every skill was deleted — keep the rows.
+    if fs_skills.is_empty() && !db_skills.is_empty() {
+        warn!(
+            db_rows = db_skills.len(),
+            "reindex: skills dir is empty but the index is not; keeping DB rows"
+        );
+        return Ok(());
+    }
     for name in db_skills {
         if !fs_skills.contains(&name) {
-            debug!(skill = %name, "reindex: dropping orphan DB row");
+            warn!(skill = %name, "reindex: dropping orphan DB row");
             if let Err(e) = db::delete_skill(pool, &name).await {
                 warn!(skill = %name, error = %e, "reindex: delete failed");
             }

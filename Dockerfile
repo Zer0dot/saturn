@@ -189,6 +189,7 @@ RUN printf 'Cmnd_Alias PKG_INSTALL = /usr/bin/apt-get, /usr/bin/dpkg, /usr/bin/n
 #   /data/state/saturn.db root:root 0644  (Saturn sqlite — sensitive)
 #   /data/state/viz.db    root:root 0644  (viz-server sqlite — positions table)
 #   /data/uploads/        agent:agent 0755 (user files; agents read via read_upload)
+#   /data/skills/         root:root 0755   (skill files; runtime-created, agent file tools blocked)
 #   /data/workspace/      agent:agent 0755 (per-agent worktrees + scratch)
 #
 # The DBs are protected from agent reads by the 0700 /data/state directory: the

@@ -141,6 +141,7 @@ cmd_up() {
         --env SATURN_DATABASE__PATH=/data/state/saturn.db \
         --env VIZ_DB_PATH=/data/state/viz.db \
         --env SATURN_UPLOADS__DIR=/data/uploads \
+        --env SATURN_SKILLS__DIR=/data/skills \
         --env SATURN_WORKSPACE__ROOT=/data/workspace \
         --env SATURN_TOOLS__BASH__WORKING_DIR=/data/workspace \
         "$VM_NAME" -- /bin/sh -c "echo 127.0.0.1 localhost >> /etc/hosts; echo ::1 localhost >> /etc/hosts; exec /usr/local/bin/entrypoint.sh"

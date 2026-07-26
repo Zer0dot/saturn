@@ -305,6 +305,19 @@ pub fn soft_delete_skill(root: &Path, name: &str) -> Result<PathBuf, StorageErro
     Ok(dest)
 }
 
+/// Archive a skill dir if present; `None` for a ghost row whose files are
+/// already gone — deletion must still be able to drop the index row.
+pub fn soft_delete_skill_if_present(
+    root: &Path,
+    name: &str,
+) -> Result<Option<PathBuf>, StorageError> {
+    match soft_delete_skill(root, name) {
+        Ok(p) => Ok(Some(p)),
+        Err(StorageError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Unpacks a `.tar.gz` into the skills root; top-level dir becomes the name.
 /// Validates structure only (one top dir, SKILL.md present, no traversal/
 /// symlinks/devices, size capped at `max_total_bytes`); caller still runs `validate_*`.

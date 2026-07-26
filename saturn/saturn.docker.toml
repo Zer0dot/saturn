@@ -27,10 +27,11 @@ search_default_limit = 10
 callback_ping_interval_secs = 300
 # Saturn's own state lives here — agents' file tools are blocked from
 # touching it. The bash tool is blocked via filesystem permissions
-# (see [tools.bash] user below). "/data/state" is listed because the
-# containerized deploy relocates the DBs there via SATURN_DATABASE__PATH;
-# the absolute path keeps this guard aligned with that relocation.
-protected_paths = ["data", "/data/state"]
+# (see [tools.bash] user below). "/data/state" and "/data/skills" are
+# listed because the containerized deploys relocate the DBs and skills
+# there via SATURN_DATABASE__PATH / SATURN_SKILLS__DIR; the absolute
+# paths keep this guard aligned with those relocations.
+protected_paths = ["data", "/data/state", "/data/skills"]
 
 [tools.sandbox]
 enabled = false

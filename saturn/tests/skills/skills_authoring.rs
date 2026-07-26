@@ -172,6 +172,102 @@ async fn authored_skill_attributes_creator_and_survives_reindex() {
     );
 }
 
+#[test]
+fn soft_delete_if_present_archives_then_reports_ghost() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    skills::storage::ensure_root(root).unwrap();
+    skills::storage::write_skill(
+        root,
+        "gone",
+        &fm("gone", "d"),
+        "# b\n",
+        &skills::models::SaturnSidecar::default(),
+        false,
+    )
+    .unwrap();
+
+    let moved = skills::storage::soft_delete_skill_if_present(root, "gone").unwrap();
+    assert!(moved.is_some());
+    assert!(!root.join("gone").exists());
+    assert!(
+        skills::storage::soft_delete_skill_if_present(root, "gone")
+            .unwrap()
+            .is_none(),
+        "a ghost (no files) is Ok(None), not an error — deletes must proceed"
+    );
+}
+
+#[tokio::test]
+async fn reindex_keeps_index_rows_when_skills_dir_is_empty() {
+    let pool = test_pool().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    skills::storage::ensure_root(root).unwrap();
+
+    db::upsert_skill(&pool, &skill_with_owner("survivor", None))
+        .await
+        .unwrap();
+
+    skills::index::reindex_skills(&pool, root).await.unwrap();
+    assert!(
+        db::get_skill(&pool, "survivor").await.unwrap().is_some(),
+        "an empty skills dir must not mass-purge the index"
+    );
+}
+
+#[tokio::test]
+async fn reindex_archived_only_dir_counts_as_empty_and_keeps_rows() {
+    let pool = test_pool().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    skills::storage::ensure_root(root).unwrap();
+    let archived = root.join("_archived").join("old-20260101-abcd");
+    std::fs::create_dir_all(&archived).unwrap();
+    std::fs::write(archived.join("SKILL.md"), "---\nname: old\n---\n").unwrap();
+
+    db::upsert_skill(&pool, &skill_with_owner("survivor", None))
+        .await
+        .unwrap();
+
+    skills::index::reindex_skills(&pool, root).await.unwrap();
+    assert!(
+        db::get_skill(&pool, "survivor").await.unwrap().is_some(),
+        "_archived content is not live skills — the purge guard must hold"
+    );
+}
+
+#[tokio::test]
+async fn reindex_still_drops_orphan_rows_when_dir_is_nonempty() {
+    let pool = test_pool().await;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    skills::storage::ensure_root(root).unwrap();
+
+    skills::storage::write_skill(
+        root,
+        "on-disk",
+        &fm("on-disk", "still on disk"),
+        "# body\n",
+        &skills::models::SaturnSidecar::default(),
+        false,
+    )
+    .unwrap();
+    db::upsert_skill(&pool, &skill_with_owner("on-disk", None))
+        .await
+        .unwrap();
+    db::upsert_skill(&pool, &skill_with_owner("ghost", None))
+        .await
+        .unwrap();
+
+    skills::index::reindex_skills(&pool, root).await.unwrap();
+    assert!(db::get_skill(&pool, "on-disk").await.unwrap().is_some());
+    assert!(
+        db::get_skill(&pool, "ghost").await.unwrap().is_none(),
+        "orphan rows still purge when the dir has skills"
+    );
+}
+
 #[tokio::test]
 async fn skill_fork_stages_supporting_files_into_workspace() {
     let pool = test_pool().await;

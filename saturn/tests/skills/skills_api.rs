@@ -282,6 +282,48 @@ async fn delete_moves_to_archived_and_drops_index() {
 }
 
 #[tokio::test]
+async fn delete_drops_ghost_row_when_files_are_gone() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = config_with_skills_dir(tmp.path());
+    let dir = cfg.skills.dir.clone();
+    let (app, pool) = test_app_with_config(cfg).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+
+    let create = serde_json::json!({"name": "foo", "description": "d", "body": "b"});
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::POST)
+                .uri("/api/v1/skills")
+                .header("content-type", "application/json")
+                .body(Body::from(create.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(std::path::Path::new(&dir).join("foo")).unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::DELETE)
+                .uri("/api/v1/skills/foo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "a ghost row (files lost out-of-band) must still be deletable"
+    );
+    assert!(db::get_skill(&pool, "foo").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn supporting_file_path_traversal_blocked_by_api() {
     let tmp = TempDir::new().unwrap();
     let (app, _pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;

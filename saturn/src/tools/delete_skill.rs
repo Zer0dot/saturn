@@ -57,15 +57,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("DB error checking ownership: {}", e)),
     }
 
-    // Disk move BEFORE the index drop so "in the DB ⇒ exists on disk" holds.
+    // Disk move BEFORE the index drop so "in the DB ⇒ exists on disk" holds;
+    // ghost rows (disk lost out-of-band) have nothing to archive — still drop.
     let root = Path::new(&ctx.skills.dir);
-    if let Err(e) = skills::storage::soft_delete_skill(root, name) {
-        return ToolResult::Error(format!("Failed to archive skill: {}", e));
-    }
+    let archived = match skills::storage::soft_delete_skill_if_present(root, name) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::Error(format!("Failed to archive skill: {}", e)),
+    };
     if let Err(e) = db::delete_skill(ctx.pool, name).await {
+        let disk = if archived.is_some() {
+            "Skill archived on disk"
+        } else {
+            "No skill files on disk"
+        };
         return ToolResult::Error(format!(
-            "Skill archived on disk but index drop failed: {}. An operator may need to reconcile.",
-            e
+            "{} but index drop failed: {}. An operator may need to reconcile.",
+            disk, e
         ));
     }
 
@@ -76,7 +83,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             skill_name: name.to_string(),
         },
     );
-    info!(agent_id = %ctx.agent_id, skill = %name, "delete_skill: archived");
+    info!(agent_id = %ctx.agent_id, skill = %name, archived = archived.is_some(), "delete_skill: removed");
 
     ToolResult::Success(json!({ "status": "deleted", "name": name }))
 }

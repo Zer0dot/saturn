@@ -63,6 +63,8 @@ pub(crate) fn build_vm_spec_for(
         ("SATURN_DATABASE__PATH", "/data/state/saturn.db"),
         ("VIZ_DB_PATH", "/data/state/viz.db"),
         ("SATURN_UPLOADS__DIR", "/data/uploads"),
+        // Skills must live on the volume: the rootfs is replaced on update.
+        ("SATURN_SKILLS__DIR", "/data/skills"),
         ("SATURN_WORKSPACE__ROOT", "/data/workspace"),
         ("SATURN_TOOLS__BASH__WORKING_DIR", "/data/workspace"),
     ] {
@@ -884,8 +886,10 @@ mod tests {
         assert_eq!(env["VIZ_DB_PATH"], "/data/state/viz.db");
         // Uploads + workspace stay agent-owned under the volume root.
         assert_eq!(env["SATURN_UPLOADS__DIR"], "/data/uploads");
+        // Skills on the volume — a rootfs-relative dir is wiped on image update.
+        assert_eq!(env["SATURN_SKILLS__DIR"], "/data/skills");
         assert_eq!(env["SATURN_WORKSPACE__ROOT"], "/data/workspace");
-        // Bash tool cwd is the 8th key the reference launcher sets — keep it.
+        // Bash tool cwd is part of the reference-launcher env contract — keep it.
         assert_eq!(env["SATURN_TOOLS__BASH__WORKING_DIR"], "/data/workspace");
         // Durable runtime logs on the persistent volume, root-only dir.
         assert_eq!(env["SATURN_LOGGING__DIR"], "/data/state/logs");

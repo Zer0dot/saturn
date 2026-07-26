@@ -334,21 +334,21 @@ pub(super) async fn delete_skill(
     }
     let root = skills_root(&state);
     // Dir must move to _archived/ BEFORE the DB row drops so "in DB implies
-    // exists on disk" holds throughout.
-    let archived = match skills::storage::soft_delete_skill(&root, &name) {
+    // exists on disk" holds throughout; ghost rows (disk lost out-of-band)
+    // have nothing to archive and must still be deletable.
+    let archived = match skills::storage::soft_delete_skill_if_present(&root, &name) {
         Ok(p) => p,
         Err(e) => return storage_error(e),
     };
     if let Err(e) = db::delete_skill(&state.pool, &name).await {
         // No auto-restore from _archived/ — surface; operator can move it back.
+        let moved = archived.map_or("<no files on disk>".to_string(), |p| {
+            p.display().to_string()
+        });
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "delete_index_failed",
-            &format!(
-                "Filesystem moved to {} but DB delete failed: {}",
-                archived.display(),
-                e
-            ),
+            &format!("Filesystem moved to {} but DB delete failed: {}", moved, e),
         );
     }
     events::emit(
