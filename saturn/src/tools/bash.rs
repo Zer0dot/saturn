@@ -5,12 +5,14 @@
 //! decode/filter/truncation into a `ToolResult`.
 
 use super::oneshot::{run_oneshot, OneshotError, OneshotOpts};
+use super::read_file::resolve_path_from;
 #[cfg(target_os = "macos")]
 use super::sandbox;
 use super::{ToolContext, ToolResult};
 use crate::util::truncate;
 use genai::chat::Tool;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::debug;
 
@@ -23,8 +25,9 @@ pub fn tool() -> Tool {
              **Each call spawns a fresh shell — shell state (cd, exports, aliases) does NOT \
              persist across calls.** If you omit `working_dir`, Saturn spawns the command in \
              your private workspace automatically; you do NOT need to prefix `cd <workspace> &&`. \
-             Pass `working_dir` only when you need a different directory (e.g. inside a git \
-             worktree at `<workspace>/<repo>`)."
+             Pass `working_dir` only for a different directory; relative values resolve \
+             inside your private workspace (e.g. `<repo>` for a worktree). `$WS` (private \
+             workspace) and `$SHARED` (shared workspace) are set in the command env."
         )
         .with_schema(json!({
             "type": "object",
@@ -39,7 +42,7 @@ pub fn tool() -> Tool {
                 },
                 "working_dir": {
                     "type": "string",
-                    "description": "Working directory for this command. Omit to use your private workspace (when isolation is on) or the operator-configured default. Each call spawns a fresh shell, so this is the only way to choose a directory — `cd ... &&` prefixes don't persist across calls."
+                    "description": "Working directory for this command. Omit to use your private workspace (or the operator default). Relative values resolve in your workspace; not shell-expanded, so use a relative path, not `$WS`."
                 }
             },
             "required": ["command"]
@@ -57,22 +60,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .unwrap_or(ctx.config.bash.default_timeout_ms)
         .min(ctx.config.bash.max_timeout_ms);
 
-    // Working dir order: explicit arg > per-agent workspace > global config.
-    let working_dir = args
-        .get("working_dir")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| ctx.workspace_dir.map(|p| p.to_string_lossy().to_string()))
-        .or_else(|| ctx.config.bash.working_dir.clone());
+    // Working dir order: explicit arg > per-agent workspace > global config;
+    // a relative explicit arg resolves like file-tool paths (workspace-first).
+    let working_dir = effective_working_dir(
+        args.get("working_dir").and_then(|v| v.as_str()),
+        ctx.workspace_dir,
+        ctx.config.bash.working_dir.as_deref(),
+    );
 
     if let Some(ref dir) = working_dir {
-        if let Err(e) = ctx.sandbox.validate_path(std::path::Path::new(dir)) {
+        if let Err(e) = ctx.sandbox.validate_path(dir) {
             return ToolResult::Error(format!("Sandbox: working_dir outside allowed paths: {}", e));
         }
-        if ctx.protected_paths.is_protected(std::path::Path::new(dir)) {
+        if ctx.protected_paths.is_protected(dir) {
             return ToolResult::Error(format!(
                 "working_dir is protected and cannot be used by agents: {}",
-                dir
+                dir.display()
             ));
         }
     }
@@ -101,12 +104,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         extra_env.push(("GIT_COMMITTER_NAME", gh.bot_login.as_str()));
         extra_env.push(("GIT_COMMITTER_EMAIL", gh.bot_email.as_str()));
     }
+    extra_env.extend(workspace_env(ctx.workspace_dir, ctx.shared_dir));
 
-    let working_dir_path = working_dir.as_deref().map(std::path::Path::new);
     let result = run_oneshot(OneshotOpts {
         command,
         timeout: Duration::from_millis(timeout_ms),
-        working_dir: working_dir_path,
+        working_dir: working_dir.as_deref(),
         sandbox: ctx.sandbox,
         run_as_user: ctx.config.bash.user.as_deref(),
         extra_env: &extra_env,
@@ -162,5 +165,98 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             debug!(agent_id = %ctx.agent_id, error = %e, "bash: wait failed");
             ToolResult::Error(format!("Failed to execute command: {}", e))
         }
+    }
+}
+
+/// Explicit arg (relative → workspace-first, like file tools) > per-agent
+/// workspace > global config. None = spawn in the server process cwd.
+fn effective_working_dir(
+    explicit: Option<&str>,
+    workspace_dir: Option<&Path>,
+    config_working_dir: Option<&str>,
+) -> Option<PathBuf> {
+    match explicit {
+        Some(dir) => Some(resolve_path_from(dir, workspace_dir, config_working_dir)),
+        None => workspace_dir
+            .map(Path::to_path_buf)
+            .or_else(|| config_working_dir.map(PathBuf::from)),
+    }
+}
+
+/// `$WS`/`$SHARED` let commands name workspace paths without the agent UUID.
+fn workspace_env<'a>(
+    workspace_dir: Option<&'a Path>,
+    shared_dir: Option<&'a Path>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut env = Vec::new();
+    if let Some(ws) = workspace_dir.and_then(|p| p.to_str()) {
+        env.push(("WS", ws));
+    }
+    if let Some(sd) = shared_dir.and_then(|p| p.to_str()) {
+        env.push(("SHARED", sd));
+    }
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_working_dir, workspace_env};
+    use std::path::{Path, PathBuf};
+
+    const WS: &str = "/workspace/agents/a1";
+
+    #[test]
+    fn explicit_absolute_working_dir_passes_through() {
+        let dir = effective_working_dir(Some("/tmp/x"), Some(Path::new(WS)), Some("/workspace"));
+        assert_eq!(dir, Some(PathBuf::from("/tmp/x")));
+    }
+
+    #[test]
+    fn explicit_relative_working_dir_resolves_in_workspace() {
+        let dir = effective_working_dir(Some("myrepo"), Some(Path::new(WS)), Some("/workspace"));
+        assert_eq!(dir, Some(PathBuf::from("/workspace/agents/a1/myrepo")));
+    }
+
+    #[test]
+    fn omitted_working_dir_defaults_to_workspace_then_config() {
+        let dir = effective_working_dir(None, Some(Path::new(WS)), Some("/workspace"));
+        assert_eq!(dir, Some(PathBuf::from(WS)));
+        let dir = effective_working_dir(None, None, Some("/workspace"));
+        assert_eq!(dir, Some(PathBuf::from("/workspace")));
+        assert_eq!(effective_working_dir(None, None, None), None);
+    }
+
+    #[test]
+    fn explicit_relative_without_workspace_uses_config_working_dir() {
+        let dir = effective_working_dir(Some("sub"), None, Some("/workspace"));
+        assert_eq!(dir, Some(PathBuf::from("/workspace/sub")));
+    }
+
+    #[test]
+    fn workspace_env_sets_ws_and_shared_when_isolated() {
+        let env = workspace_env(Some(Path::new(WS)), Some(Path::new("/workspace/shared")));
+        assert_eq!(env, vec![("WS", WS), ("SHARED", "/workspace/shared")]);
+        assert!(workspace_env(None, None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ws_and_shared_reach_the_shell() {
+        let sandbox = crate::tools::sandbox::SandboxPolicy::default();
+        let env = workspace_env(Some(Path::new(WS)), Some(Path::new("/workspace/shared")));
+        let out = super::run_oneshot(super::OneshotOpts {
+            command: "printenv WS SHARED",
+            timeout: std::time::Duration::from_secs(5),
+            working_dir: None,
+            sandbox: &sandbox,
+            run_as_user: None,
+            extra_env: &env,
+            stdin: None,
+        })
+        .await
+        .expect("printenv must spawn");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/workspace/agents/a1\n/workspace/shared\n"
+        );
     }
 }

@@ -279,7 +279,7 @@ pub(super) fn resolve_path(ctx: &ToolContext<'_>, path_str: &str) -> std::path::
     )
 }
 
-fn resolve_path_from(
+pub(super) fn resolve_path_from(
     path_str: &str,
     workspace_dir: Option<&Path>,
     working_dir: Option<&str>,

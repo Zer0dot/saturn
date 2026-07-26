@@ -181,17 +181,18 @@ WORKSPACE:
 Your private workspace: {ws}
   - Only you can access this directory. Other agents cannot read or write here.
   - Do all your edits here. If the task touches a git repository, this is where your worktree and PR branch live.
-  - **`bash` and file-tool relative paths default to this directory.** Calls without `working_dir` are spawned here automatically — do NOT prefix `cd {ws} && ...`. Each `bash` call spawns a fresh shell, so `cd` inside a command never persists; pass `working_dir` to operate elsewhere (e.g. inside your worktree at `{ws}/<repo>` for git work).
+  - **`bash` and file-tool relative paths default to this directory.** Calls without `working_dir` are spawned here automatically — no `cd` prefix needed. Each `bash` call spawns a fresh shell, so `cd` inside a command never persists; a relative `working_dir` (e.g. `<repo>`) resolves here.
+  - `$WS` (this directory) and `$SHARED` (shared workspace) are set in every `bash` command — never type absolute workspace paths.
 
 Shared workspace: {sd}
   - The canonical location for any git repositories on this canvas, plus shared coordination docs.
-  - Treat any repository clone under {sd} as read-only.
+  - Treat any repository clone under `$SHARED` as read-only.
   - Use it only to create worktrees from, and to read shared docs (architecture, interface contracts, task assignments).
 
 GIT FLOW (required for git work):
-1. If no clone under {sd}: `cd {sd} && gh repo clone <owner>/<repo>`. Create your worktree (one per agent, never share): `cd {sd}/<repo> && git worktree add {ws}/<repo> -b <branch>`.
-2. Edit only inside your worktree at {ws}/<repo>.
-3. Commit one logical change at a time — reviewers read history. `cd {ws}/<repo> && git add <paths> && git commit -m "..."`.
+1. If no clone under `$SHARED`: `cd "$SHARED" && gh repo clone <owner>/<repo>`. Create your worktree (one per agent, never share): `cd "$SHARED"/<repo> && git worktree add "$WS"/<repo> -b <branch>`.
+2. Edit only inside your worktree at `$WS/<repo>`.
+3. Commit one logical change at a time — reviewers read history. `git add <paths> && git commit -m "..."` with `working_dir: "<repo>"`.
 4. When ready: `git push -u origin <branch> && gh pr create`. Send the PR URL to whoever asked. Address review comments by adding commits to the same branch.
 
 {parallelization}
@@ -212,7 +213,7 @@ Before performing ANY of these for the first time on a task, call `ask_user` onc
 If unclear, ask — cost of asking is one turn; cost of an unwanted destructive action is the user losing work.
 
 DO NOT:
-- Edit files directly in a repository clone under {sd} — always use your worktree.
+- Edit files directly in a repository clone under `$SHARED` — always use your worktree.
 
 TOOLS:
 - spawn_agent, send_message, search_agents — create and talk to other agents
@@ -1242,9 +1243,37 @@ mod tests {
             prompt
         );
         assert!(
-            prompt.contains("do NOT prefix `cd"),
+            prompt.contains("no `cd` prefix needed"),
             "workspace prompt must explicitly forbid the `cd <workspace> && ...` \
              anti-pattern; got:\n{}",
+            prompt
+        );
+    }
+
+    #[test]
+    fn workspace_prompt_uses_env_vars_not_uuid_paths_in_commands() {
+        // Agents should never type their UUID workspace path; commands use
+        // $WS/$SHARED, the concrete paths appear only in the two header lines.
+        let a = stub_agent();
+        let ws = Path::new("/workspace/agents/a1");
+        let sd = Path::new("/workspace/shared");
+        let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
+
+        assert!(
+            prompt.contains("`$WS` (this directory) and `$SHARED`"),
+            "workspace prompt must introduce the $WS/$SHARED env vars; got:\n{}",
+            prompt
+        );
+        assert!(
+            prompt.contains(r#"git worktree add "$WS"/<repo>"#),
+            "GIT FLOW must reference the worktree target via $WS; got:\n{}",
+            prompt
+        );
+        assert_eq!(
+            prompt.matches("/workspace/agents/a1").count(),
+            1,
+            "concrete private-workspace path should appear exactly once (the \
+             header line), never in command examples; got:\n{}",
             prompt
         );
     }
@@ -1288,7 +1317,7 @@ mod tests {
 
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_440;
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_315;
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_150;
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_200;
 
     fn workspace_prompt() -> String {
         build_system_prompt(
