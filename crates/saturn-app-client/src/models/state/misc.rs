@@ -69,6 +69,18 @@ pub struct PendingSend {
     /// bubble renders as dimmed "Sending…" below the activity indicator.
     /// Captured at push so the send's own pickup can't restyle the bubble.
     pub queued: bool,
+    /// Uploaded files, ordered to match `[attachment:N]` markers (N = idx+1),
+    /// so the bubble renders the same chips the finalized row will.
+    pub attachments: Vec<PendingAttachment>,
+}
+
+/// Display metadata for one uploaded attachment of a pending send. `filename`
+/// is the server-side stored name (upload-path basename) — the same label and
+/// `/files/` URL the finalized history placeholder resolves to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAttachment {
+    pub filename: String,
+    pub mime: String,
 }
 
 /// Optimistic send feedback — sent messages not yet echoed back as history.
@@ -91,6 +103,18 @@ impl PendingSendsState {
         priority: bool,
         agent_executing: bool,
     ) -> u64 {
+        self.push_with_attachments(agent_id, payload, priority, agent_executing, Vec::new())
+    }
+
+    /// [`Self::push`] carrying attachment display metadata for the bubble.
+    pub fn push_with_attachments(
+        &mut self,
+        agent_id: String,
+        payload: String,
+        priority: bool,
+        agent_executing: bool,
+        attachments: Vec<PendingAttachment>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.messages.push(PendingSend {
@@ -100,6 +124,7 @@ impl PendingSendsState {
             priority,
             failed: false,
             queued: !priority && agent_executing,
+            attachments,
         });
         id
     }
@@ -467,7 +492,27 @@ mod pending_builtin_keys_tests {
 
 #[cfg(test)]
 mod pending_sends_tests {
-    use super::PendingSendsState;
+    use super::{PendingAttachment, PendingSendsState};
+
+    #[test]
+    fn push_with_attachments_stores_them_and_plain_push_stays_empty() {
+        let mut s = PendingSendsState::default();
+        s.push_with_attachments(
+            "a".into(),
+            "with file".into(),
+            false,
+            false,
+            vec![PendingAttachment {
+                filename: "aa.png".into(),
+                mime: "image/png".into(),
+            }],
+        );
+        s.push("a".into(), "plain".into(), false, false);
+        let sends = s.for_agent("a");
+        assert_eq!(sends[0].attachments.len(), 1);
+        assert_eq!(sends[0].attachments[0].filename, "aa.png");
+        assert!(sends[1].attachments.is_empty());
+    }
 
     #[test]
     fn push_assigns_unique_ids_and_for_agent_filters() {

@@ -1601,6 +1601,35 @@ mod tests {
     }
 
     #[test]
+    fn strip_with_no_labels_names_binaries_from_binary_name_not_position() {
+        // Mixed send [notes.md, img.png]: the text file inlines as a Text part
+        // (no Binary), so positional per-attachment labels would hand the
+        // image the text file's name and a dead /files/ URL. Pins the helper
+        // contract prompt.rs relies on by passing empty strip_labels.
+        let parts = vec![
+            ContentPart::Text("\n--- File: notes.md ---\nhello\n--- End file ---".to_string()),
+            binary_part("image/png", "img.png"),
+        ];
+        let (history, _) = split_binary_message(parts, "claude-opus-4-8", "", &[], &[]);
+        let texts: Vec<&str> = history
+            .content
+            .parts()
+            .iter()
+            .filter_map(|p| p.as_text())
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("[File: img.png (image/png)]")),
+            "binary labeled by its own name: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("[File: notes.md")),
+            "inlined text attachment must not become a placeholder: {texts:?}"
+        );
+    }
+
+    #[test]
     fn split_binary_message_keeps_binary_outgoing_for_anthropic() {
         // Anthropic ingests documents natively — the outgoing copy keeps the
         // binary, while history still stores the stripped placeholder.

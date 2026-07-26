@@ -7,6 +7,7 @@ use crate::components::card::history::items::{
 use crate::helpers::files::{parse_file_markers, FileMarkerToken};
 use crate::helpers::format::truncate_text;
 use crate::helpers::markdown::render_markdown;
+use crate::models::PendingAttachment;
 use crate::net::api;
 
 fn should_render_markdown(role: &str) -> bool {
@@ -32,6 +33,9 @@ pub(in crate::components::card::history) fn render_text_with_files(
     role: &str,
 ) -> Element {
     let text = strip_envelope(text);
+    if let Some((filename, body)) = parse_inline_file(text) {
+        return rsx! { InlineFileBlock { filename, body } };
+    }
     if !text.contains("[File: ") {
         if text.is_empty() {
             return rsx! {};
@@ -71,16 +75,32 @@ pub(in crate::components::card::history) fn render_text_with_files(
 
 /// Optimistic-send bubble text: markdown from the first frame so the
 /// finalized-row swap doesn't reflow plain text into formatted text.
-pub(in crate::components::card::history) fn render_pending_text(text: &str) -> Element {
+/// `[attachment:N]` markers render as the same file chip/image the finalized
+/// row will show (N maps to `attachments[N-1]`); unmatched markers stay
+/// literal spans (markdown would drop them as undefined link refs).
+pub(in crate::components::card::history) fn render_pending_text(
+    text: &str,
+    attachments: &[PendingAttachment],
+) -> Element {
     if !text.contains("[attachment:") {
         return render_markdown(text);
     }
     let mut parts: Vec<Element> = Vec::new();
     for (is_marker, seg) in split_attachment_markers(text) {
-        if is_marker {
-            parts.push(rsx! { span { class: "whitespace-pre-wrap", "{seg}" } });
-        } else {
-            parts.push(render_markdown(&seg));
+        match is_marker
+            .then(|| marker_attachment(&seg, attachments))
+            .flatten()
+        {
+            Some(att) => parts.push(rsx! {
+                FilePlaceholder {
+                    filename: att.filename.clone(),
+                    mime_type: att.mime.clone(),
+                }
+            }),
+            None if is_marker => {
+                parts.push(rsx! { span { class: "whitespace-pre-wrap", "{seg}" } })
+            }
+            None => parts.push(render_markdown(&seg)),
         }
     }
     rsx! {
@@ -88,6 +108,56 @@ pub(in crate::components::card::history) fn render_pending_text(text: &str) -> E
             for part in parts { {part} }
         }
     }
+}
+
+/// Parses a runtime-inlined text attachment part
+/// (`--- File: name ---\nbody\n--- End file ---`) into (filename, body).
+/// Exact-frame only: the runtime emits it as a standalone Text part.
+fn parse_inline_file(text: &str) -> Option<(String, String)> {
+    let t = text.trim_start_matches('\n');
+    let rest = t.strip_prefix("--- File: ")?;
+    let (name, body) = rest.split_once(" ---\n")?;
+    let body = body.strip_suffix("\n--- End file ---")?;
+    Some((name.to_string(), body.to_string()))
+}
+
+/// Collapsed disclosure for an inlined text attachment: file-chip summary
+/// (matching `FilePlaceholder`'s chip) with the body expandable below.
+#[component]
+fn InlineFileBlock(filename: String, body: String) -> Element {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_uppercase())
+        .unwrap_or_default();
+    rsx! {
+        details { class: "mb-1 max-w-full",
+            // Synthetic-only, but the enclosing chip onclick is synthetic too —
+            // without this, toggling or body clicks collapse AgentMessageChip.
+            onclick: move |evt| evt.stop_propagation(),
+            summary {
+                class: "inline-flex items-center gap-2 p-2 bg-gray-700 rounded border border-gray-600 max-w-full hover:bg-gray-600 transition-colors cursor-pointer select-none list-none",
+                span {
+                    class: "text-xs text-gray-400 font-mono bg-gray-600 px-1.5 py-0.5 rounded flex-shrink-0",
+                    "{ext}"
+                }
+                span { class: "text-xs text-gray-300 truncate", "{filename}" }
+            }
+            pre {
+                class: "mt-1 pl-2 border-l-2 border-gray-700 text-[11px] text-gray-400 whitespace-pre-wrap break-words",
+                "{body}"
+            }
+        }
+    }
+}
+
+/// Resolves a `[attachment:N]` marker segment to its 1-indexed attachment.
+fn marker_attachment<'a>(
+    seg: &str,
+    attachments: &'a [PendingAttachment],
+) -> Option<&'a PendingAttachment> {
+    let digits = seg.strip_prefix("[attachment:")?.strip_suffix(']')?;
+    let n: usize = digits.parse().ok()?;
+    attachments.get(n.checked_sub(1)?)
 }
 
 /// Splits out `[attachment:N]` markers (N ≥ 1, as `resolve_markers` emits)
@@ -117,6 +187,80 @@ fn split_attachment_markers(text: &str) -> Vec<(bool, String)> {
         out.push((false, text[seg_start..].to_string()));
     }
     out
+}
+
+#[cfg(test)]
+mod parse_inline_file_tests {
+    use super::parse_inline_file;
+
+    #[test]
+    fn runtime_frame_parses_to_name_and_body() {
+        assert_eq!(
+            parse_inline_file("\n--- File: notes.md ---\n# hi\nbody\n--- End file ---"),
+            Some(("notes.md".to_string(), "# hi\nbody".to_string()))
+        );
+    }
+
+    #[test]
+    fn empty_contents_frame_parses_to_empty_body() {
+        assert_eq!(
+            parse_inline_file("\n--- File: empty.txt ---\n\n--- End file ---"),
+            Some(("empty.txt".to_string(), String::new()))
+        );
+    }
+
+    #[test]
+    fn interior_end_token_stays_in_body() {
+        assert_eq!(
+            parse_inline_file("--- File: a.txt ---\nx\n--- End file ---\ny\n--- End file ---"),
+            Some(("a.txt".to_string(), "x\n--- End file ---\ny".to_string()))
+        );
+    }
+
+    #[test]
+    fn plain_text_and_unterminated_frames_are_not_inline_files() {
+        assert_eq!(parse_inline_file("just some text"), None);
+        assert_eq!(parse_inline_file("--- File: a.txt ---\nno end"), None);
+    }
+}
+
+#[cfg(test)]
+mod marker_attachment_tests {
+    use super::marker_attachment;
+    use crate::models::PendingAttachment;
+
+    fn atts() -> Vec<PendingAttachment> {
+        vec![
+            PendingAttachment {
+                filename: "aa.png".into(),
+                mime: "image/png".into(),
+            },
+            PendingAttachment {
+                filename: "bb.txt".into(),
+                mime: "text/plain".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn marker_n_maps_to_one_indexed_attachment() {
+        assert_eq!(
+            marker_attachment("[attachment:2]", &atts()).map(|a| a.filename.as_str()),
+            Some("bb.txt")
+        );
+    }
+
+    #[test]
+    fn out_of_range_marker_resolves_to_none() {
+        assert!(marker_attachment("[attachment:3]", &atts()).is_none());
+        assert!(marker_attachment("[attachment:1]", &[]).is_none());
+    }
+
+    #[test]
+    fn malformed_segments_resolve_to_none_without_panicking() {
+        assert!(marker_attachment("junk", &atts()).is_none());
+        assert!(marker_attachment("[attachment:0]", &atts()).is_none());
+    }
 }
 
 #[cfg(test)]

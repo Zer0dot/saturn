@@ -92,26 +92,16 @@ impl ExecutorContext {
         for &idx in &to_append {
             let item = &batch[idx];
             let message = &item.message;
-            let filenames: Vec<String> = message
-                .attachments
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|p| {
-                    std::path::Path::new(p)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(p)
-                        .to_string()
-                })
-                .collect();
-            // History stores filename placeholders; outgoing keeps binaries only for
-            // capable adapters, else degrades docs to a bash-extraction ref.
+            // History stores filename placeholders; outgoing keeps binaries only
+            // for capable adapters, else degrades docs to a bash-extraction ref.
+            // No positional labels: text-class attachments yield no Binary part,
+            // so a per-attachment list misaligns — `binary.name` (the same
+            // upload basename) labels each placeholder instead.
             let (user_msg_stripped, outgoing) = split_binary_message(
                 item.user_parts.clone(),
                 self.model.as_str(),
                 &self.uploads_dir,
-                &filenames,
+                &[],
                 &[],
             );
             self.history_append_and_emit(

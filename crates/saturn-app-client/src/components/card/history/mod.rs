@@ -680,7 +680,7 @@ fn PendingSendBubble(
             if send.failed {
                 div {
                     class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tr-sm bg-red-900/20 border border-red-900/40 text-xs",
-                    div { class: "text-gray-200 break-words", {render_pending_text(&send.payload)} }
+                    div { class: "text-gray-200 break-words", {render_pending_text(&send.payload, &send.attachments)} }
                     div {
                         class: "flex items-center justify-end gap-2 mt-1",
                         span { class: "text-red-400 text-[10px]", "Failed to send" }
@@ -704,7 +704,7 @@ fn PendingSendBubble(
                         style: "color: {sender_color};",
                         "{sender_name}"
                     }
-                    div { class: "text-gray-200 break-words", {render_pending_text(&send.payload)} }
+                    div { class: "text-gray-200 break-words", {render_pending_text(&send.payload, &send.attachments)} }
                     // Footer: queued sends show "Sending…" until the turn ends; otherwise the send time matches the finalized entry's footer so the bottom edge doesn't shift on swap.
                     div {
                         class: "text-right mt-1",
@@ -739,6 +739,7 @@ mod pending_partition_tests {
             priority: false,
             failed: false,
             queued,
+            attachments: Vec::new(),
         }
     }
 

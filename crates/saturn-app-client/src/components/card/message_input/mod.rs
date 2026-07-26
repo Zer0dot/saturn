@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 
 use attachments::{revoke_all_object_urls, AttachmentChip, PendingFile, UploadStatus};
 use handlers::{get_file_input, ingest_files};
-use markers::{resolve_markers, strip_marker};
+use markers::{pending_attachment_meta, resolve_markers, strip_marker};
 
 use crate::components::shell::question_answer::{
     can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
@@ -292,9 +292,11 @@ pub fn MessageInput(agent_id: String) -> Element {
             return;
         }
         let text = input_text.read().clone();
-        let (payload, attachments) = {
+        let (payload, attachments, attachment_meta) = {
             let files = pending_files.read();
-            resolve_markers(&text, &files)
+            let (payload, attachments) = resolve_markers(&text, &files);
+            let meta = pending_attachment_meta(&attachments, &files);
+            (payload, attachments, meta)
         };
 
         if payload.trim().is_empty() {
@@ -316,9 +318,13 @@ pub fn MessageInput(agent_id: String) -> Element {
             .is_some_and(|n| matches!(n.status, AgentStatus::Executing));
 
         // Optimistic bubble; id ties it to this send so a failure flips the right one.
-        let send_id = pending_sends
-            .write()
-            .push(id.clone(), payload.clone(), priority, executing);
+        let send_id = pending_sends.write().push_with_attachments(
+            id.clone(),
+            payload.clone(),
+            priority,
+            executing,
+            attachment_meta,
+        );
         wasm_bindgen_futures::spawn_local(async move {
             let result = if priority {
                 api::send_priority_message(&id, &payload, &attachments, None).await
