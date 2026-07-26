@@ -129,26 +129,33 @@ impl SandboxPolicy {
     }
 }
 
-/// Canonicalize `path`; for non-existent files, canonicalize the parent and
-/// append the filename.
+/// Canonicalize `path`; for non-existent files, canonicalize the nearest
+/// existing ancestor and re-append the missing suffix. The suffix cannot hold
+/// symlinks (it doesn't exist), but `..` would escape lexically — rejected.
 pub(crate) fn safe_canonicalize(path: &Path) -> Result<PathBuf, SandboxError> {
-    match std::fs::canonicalize(path) {
-        Ok(p) => Ok(p),
-        Err(_) => {
-            let parent = path.parent().unwrap_or(Path::new("."));
-            let filename = path
-                .file_name()
-                .ok_or_else(|| SandboxError::PathOutsideRoot {
-                    path: path.display().to_string(),
-                })?;
-            let canonical_parent =
-                std::fs::canonicalize(parent).map_err(|e| SandboxError::Canonicalize {
-                    path: parent.display().to_string(),
-                    source: e,
-                })?;
-            Ok(canonical_parent.join(filename))
+    let err = match std::fs::canonicalize(path) {
+        Ok(p) => return Ok(p),
+        Err(e) => e,
+    };
+    for ancestor in path.ancestors().skip(1) {
+        let Ok(canonical) = std::fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let suffix = path.strip_prefix(ancestor).expect("ancestor prefixes path");
+        if suffix
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(SandboxError::PathOutsideRoot {
+                path: path.display().to_string(),
+            });
         }
+        return Ok(canonical.join(suffix));
     }
+    Err(SandboxError::Canonicalize {
+        path: path.display().to_string(),
+        source: err,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -353,6 +360,53 @@ mod tests {
 
         let new_file = dir.path().join("new_file.txt");
         assert!(policy.validate_path(&new_file).is_ok());
+    }
+
+    #[test]
+    fn new_file_in_missing_nested_dirs_ok() {
+        // write_file creates parent dirs, so validation must accept a path
+        // whose immediate parent doesn't exist yet.
+        let dir = tempfile::tempdir().unwrap();
+        let policy = policy_with_root(dir.path());
+
+        let nested = dir.path().join("a").join("b").join("c").join("new.html");
+        assert!(policy.validate_path(&nested).is_ok());
+    }
+
+    #[test]
+    fn safe_canonicalize_missing_nested_suffix_joins_existing_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("windtunnel").join("index.html");
+        let canonical = safe_canonicalize(&nested).unwrap();
+        let expected = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("windtunnel")
+            .join("index.html");
+        assert_eq!(canonical, expected);
+    }
+
+    #[test]
+    fn safe_canonicalize_resolves_symlinked_ancestor_of_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let via_link = link.join("new").join("file.txt");
+        let canonical = safe_canonicalize(&via_link).unwrap();
+        let expected = std::fs::canonicalize(&real)
+            .unwrap()
+            .join("new")
+            .join("file.txt");
+        assert_eq!(canonical, expected);
+    }
+
+    #[test]
+    fn safe_canonicalize_rejects_parent_dir_in_missing_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let escape = dir.path().join("missing").join("..").join("evil.txt");
+        assert!(safe_canonicalize(&escape).is_err());
     }
 
     #[test]

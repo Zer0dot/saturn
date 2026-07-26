@@ -22,7 +22,7 @@ pub fn tool() -> Tool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to write (relative or absolute)"
+                    "description": "Path to the file to write. Relative paths resolve in your private workspace; use absolute paths for files elsewhere (e.g. the shared workspace)."
                 },
                 "content": {
                     "type": "string",
@@ -46,7 +46,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     let expected_hash = args.get("expected_hash").and_then(|v| v.as_str());
 
-    let path = resolve_path(path_str);
+    let path = resolve_path(ctx, path_str);
     let abs_path = path.to_string_lossy().to_string();
 
     if let Err(e) = validate_tool_path(ctx.sandbox, ctx.protected_paths, &path, "written") {

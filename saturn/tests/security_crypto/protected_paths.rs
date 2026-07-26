@@ -135,6 +135,36 @@ fn in_memory_predicate_does_not_false_match_pathological_paths() {
     );
 }
 
+/// Regression (selfhost incident): writing into a not-yet-existing nested dir
+/// under the agent workspace was denied as "protected" because canonicalize
+/// failed on the missing parent. The sibling state dir must stay denied.
+#[test]
+fn nested_new_dirs_in_workspace_allowed_while_state_dir_stays_denied() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(workspace.join("agents").join("a1")).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.database.path = state.join("saturn.db").to_string_lossy().to_string();
+    cfg.tools.protected_paths = vec![state.to_string_lossy().to_string()];
+    let protected = ProtectedPaths::from_config(&cfg.protected_paths_resolved());
+
+    let new_nested = workspace
+        .join("agents")
+        .join("a1")
+        .join("windtunnel")
+        .join("index.html");
+    assert!(
+        !protected.is_protected(&new_nested),
+        "new nested path under workspace must not be protected: {:?}",
+        new_nested
+    );
+    assert!(protected.is_protected(&state.join("saturn.db")));
+    assert!(protected.is_protected(&state.join("nested").join("new.db")));
+}
+
 #[test]
 #[cfg(unix)]
 fn symlink_to_proc_caught_by_canonicalize() {

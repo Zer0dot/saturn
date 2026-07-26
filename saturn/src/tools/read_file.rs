@@ -25,7 +25,7 @@ pub fn tool() -> Tool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to read (relative or absolute)"
+                    "description": "Path to the file to read. Relative paths resolve in your private workspace; use absolute paths for files elsewhere (e.g. the shared workspace)."
                 },
                 "offset": {
                     "type": "integer",
@@ -56,7 +56,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
 
-    let path = resolve_path(path_str);
+    let path = resolve_path(ctx, path_str);
     let abs_path = path.to_string_lossy().to_string();
 
     if let Err(e) = validate_tool_path(ctx.sandbox, ctx.protected_paths, &path, "accessed") {
@@ -269,10 +269,28 @@ async fn read_binary(ctx: &ToolContext<'_>, path: &Path, path_str: &str) -> Tool
     )
 }
 
-pub(super) fn resolve_path(path_str: &str) -> std::path::PathBuf {
+/// Resolve a tool `path` arg; relative paths land in the agent's workspace,
+/// mirroring bash's working-dir order (workspace > config working_dir > cwd).
+pub(super) fn resolve_path(ctx: &ToolContext<'_>, path_str: &str) -> std::path::PathBuf {
+    resolve_path_from(
+        path_str,
+        ctx.workspace_dir,
+        ctx.config.bash.working_dir.as_deref(),
+    )
+}
+
+fn resolve_path_from(
+    path_str: &str,
+    workspace_dir: Option<&Path>,
+    working_dir: Option<&str>,
+) -> std::path::PathBuf {
     let path = Path::new(path_str);
     if path.is_absolute() {
         path.to_path_buf()
+    } else if let Some(ws) = workspace_dir {
+        ws.join(path)
+    } else if let Some(wd) = working_dir {
+        Path::new(wd).join(path)
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     }
@@ -282,4 +300,40 @@ pub(super) fn sha256_hex(data: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_path_from;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn absolute_path_passes_through() {
+        let ws = Path::new("/data/workspace/agents/a1");
+        let resolved = resolve_path_from("/etc/hosts", Some(ws), Some("/workspace"));
+        assert_eq!(resolved, PathBuf::from("/etc/hosts"));
+    }
+
+    #[test]
+    fn relative_path_lands_in_agent_workspace() {
+        let ws = Path::new("/data/workspace/agents/a1");
+        let resolved = resolve_path_from("windtunnel/index.html", Some(ws), Some("/workspace"));
+        assert_eq!(
+            resolved,
+            PathBuf::from("/data/workspace/agents/a1/windtunnel/index.html")
+        );
+    }
+
+    #[test]
+    fn relative_path_falls_back_to_config_working_dir() {
+        let resolved = resolve_path_from("notes.md", None, Some("/workspace"));
+        assert_eq!(resolved, PathBuf::from("/workspace/notes.md"));
+    }
+
+    #[test]
+    fn relative_path_falls_back_to_cwd_last() {
+        let resolved = resolve_path_from("notes.md", None, None);
+        let expected = std::env::current_dir().unwrap().join("notes.md");
+        assert_eq!(resolved, expected);
+    }
 }

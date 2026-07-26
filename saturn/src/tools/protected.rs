@@ -58,12 +58,16 @@ impl ProtectedPaths {
     /// True if `path` is denied by `BUILTIN_DENY` or a configured root;
     /// canonicalizes first so symlink/`..` traversal can't bypass the match.
     pub fn is_protected(&self, path: &Path) -> bool {
-        let canonical = match safe_canonicalize(path) {
-            Ok(p) => p,
-            // Un-canonicalizable (parent missing too) → deny by default.
-            Err(_) => return true,
-        };
-        if is_builtin_denied(&canonical) {
+        match safe_canonicalize(path) {
+            Ok(p) => self.is_protected_canonical(&p),
+            // Un-canonicalizable (no existing ancestor, `..` escape) → deny.
+            Err(_) => true,
+        }
+    }
+
+    /// Deny check for an already-canonicalized path.
+    pub(crate) fn is_protected_canonical(&self, canonical: &Path) -> bool {
+        if is_builtin_denied(canonical) {
             return true;
         }
         self.paths.iter().any(|root| canonical.starts_with(root))
@@ -82,7 +86,17 @@ pub(crate) fn validate_tool_path(
     if let Err(e) = sandbox.validate_path(path) {
         return Err(format!("Sandbox: {}", e));
     }
-    if protected.is_protected(path) {
+    let canonical = match safe_canonicalize(path) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(format!(
+                "Cannot resolve path '{}': {}",
+                path.to_string_lossy(),
+                e
+            ))
+        }
+    };
+    if protected.is_protected_canonical(&canonical) {
         return Err(format!(
             "Path is protected and cannot be {} by agents: {}",
             verb,
@@ -175,6 +189,51 @@ mod tests {
                 err
             );
         }
+    }
+
+    /// Regression: a write into not-yet-existing nested dirs under a clean
+    /// root must pass — it used to deny with a bogus "protected" error.
+    #[test]
+    fn missing_nested_dirs_under_clean_root_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = ProtectedPaths::from_config(&[]);
+        let sandbox = SandboxPolicy::default();
+
+        let nested = dir.path().join("windtunnel").join("index.html");
+        assert!(!protected.is_protected(&nested));
+        assert!(validate_tool_path(&sandbox, &protected, &nested, "written").is_ok());
+    }
+
+    #[test]
+    fn missing_nested_dirs_under_protected_root_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = ProtectedPaths::from_config(&[dir.path().to_string_lossy().to_string()]);
+        let sandbox = SandboxPolicy::default();
+
+        let nested = dir.path().join("new").join("deep").join("file.txt");
+        assert!(protected.is_protected(&nested));
+        let err = validate_tool_path(&sandbox, &protected, &nested, "written").unwrap_err();
+        assert!(err.contains("protected"), "expected protected error: {err}");
+    }
+
+    #[test]
+    fn parent_dir_in_missing_suffix_reports_unresolvable_not_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = ProtectedPaths::from_config(&[]);
+        let sandbox = SandboxPolicy::default();
+
+        let escape = dir.path().join("missing").join("..").join("evil.txt");
+        let err = validate_tool_path(&sandbox, &protected, &escape, "written").unwrap_err();
+        assert!(
+            err.contains("Cannot resolve path"),
+            "expected resolve error, got: {err}"
+        );
+        assert!(
+            !err.contains("protected"),
+            "must not claim protected: {err}"
+        );
+        // The bool surface stays fail-closed for un-resolvable paths.
+        assert!(protected.is_protected(&escape));
     }
 
     /// Source-level lock: read_file/edit_file/write_file must each call

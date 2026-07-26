@@ -181,7 +181,7 @@ WORKSPACE:
 Your private workspace: {ws}
   - Only you can access this directory. Other agents cannot read or write here.
   - Do all your edits here. If the task touches a git repository, this is where your worktree and PR branch live.
-  - **`bash` defaults to this directory.** Calls without `working_dir` are spawned here automatically — do NOT prefix `cd {ws} && ...`. Each `bash` call spawns a fresh shell, so `cd` inside a command never persists; pass `working_dir` to operate elsewhere (e.g. inside your worktree at `{ws}/<repo>` for git work).
+  - **`bash` and file-tool relative paths default to this directory.** Calls without `working_dir` are spawned here automatically — do NOT prefix `cd {ws} && ...`. Each `bash` call spawns a fresh shell, so `cd` inside a command never persists; pass `working_dir` to operate elsewhere (e.g. inside your worktree at `{ws}/<repo>` for git work).
 
 Shared workspace: {sd}
   - The canonical location for any git repositories on this canvas, plus shared coordination docs.
@@ -1235,9 +1235,10 @@ mod tests {
         let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
 
         assert!(
-            prompt.contains("`bash` defaults to this directory"),
-            "workspace prompt must tell agents the bash tool defaults to their \
-             private workspace so they stop prefixing `cd <workspace> &&`; got:\n{}",
+            prompt.contains("`bash` and file-tool relative paths default to this directory"),
+            "workspace prompt must tell agents bash AND the file tools default \
+             to their private workspace so they stop prefixing `cd <workspace> &&` \
+             and stop passing server-cwd-relative paths; got:\n{}",
             prompt
         );
         assert!(
