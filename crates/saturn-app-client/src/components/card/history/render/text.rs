@@ -69,6 +69,144 @@ pub(in crate::components::card::history) fn render_text_with_files(
     }
 }
 
+/// Optimistic-send bubble text: markdown from the first frame so the
+/// finalized-row swap doesn't reflow plain text into formatted text.
+pub(in crate::components::card::history) fn render_pending_text(text: &str) -> Element {
+    if !text.contains("[attachment:") {
+        return render_markdown(text);
+    }
+    let mut parts: Vec<Element> = Vec::new();
+    for (is_marker, seg) in split_attachment_markers(text) {
+        if is_marker {
+            parts.push(rsx! { span { class: "whitespace-pre-wrap", "{seg}" } });
+        } else {
+            parts.push(render_markdown(&seg));
+        }
+    }
+    rsx! {
+        div { class: "break-words",
+            for part in parts { {part} }
+        }
+    }
+}
+
+/// Splits out `[attachment:N]` markers (N ≥ 1, as `resolve_markers` emits)
+/// so markdown can't drop them as undefined link references. Returns
+/// (is_marker, segment) pairs covering the input; empty segments omitted.
+fn split_attachment_markers(text: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut seg_start = 0;
+    let mut search = 0;
+    while let Some(rel) = text[search..].find("[attachment:") {
+        let m_start = search + rel;
+        let after = &text[m_start + 12..];
+        let Some(dlen) = after.find(']') else { break };
+        if after[..dlen].parse::<usize>().is_ok_and(|n| n > 0) {
+            let m_end = m_start + 12 + dlen + 1;
+            if m_start > seg_start {
+                out.push((false, text[seg_start..m_start].to_string()));
+            }
+            out.push((true, text[m_start..m_end].to_string()));
+            seg_start = m_end;
+            search = m_end;
+        } else {
+            search = m_start + 12;
+        }
+    }
+    if seg_start < text.len() {
+        out.push((false, text[seg_start..].to_string()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod split_attachment_marker_tests {
+    use super::split_attachment_markers;
+
+    fn split(text: &str) -> Vec<(bool, String)> {
+        split_attachment_markers(text)
+    }
+
+    #[test]
+    fn plain_text_is_a_single_text_segment() {
+        assert_eq!(
+            split("**bold** text"),
+            vec![(false, "**bold** text".into())]
+        );
+    }
+
+    #[test]
+    fn marker_between_text_yields_three_segments() {
+        assert_eq!(
+            split("see [attachment:1] please"),
+            vec![
+                (false, "see ".into()),
+                (true, "[attachment:1]".into()),
+                (false, " please".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn marker_only_payload_yields_one_marker_segment() {
+        assert_eq!(
+            split("[attachment:2]"),
+            vec![(true, "[attachment:2]".into())]
+        );
+    }
+
+    #[test]
+    fn non_numeric_and_zero_brackets_stay_text() {
+        assert_eq!(
+            split("[attachment:x] and [attachment:0]"),
+            vec![(false, "[attachment:x] and [attachment:0]".into())]
+        );
+    }
+
+    #[test]
+    fn unterminated_marker_stays_text() {
+        assert_eq!(
+            split("tail [attachment:3"),
+            vec![(false, "tail [attachment:3".into())]
+        );
+    }
+
+    #[test]
+    fn dud_marker_prefix_then_real_marker_recovers() {
+        assert_eq!(
+            split("[attachment:x] then [attachment:1]"),
+            vec![
+                (false, "[attachment:x] then ".into()),
+                (true, "[attachment:1]".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn multibyte_text_around_markers_splits_on_char_boundaries() {
+        assert_eq!(
+            split("é → [attachment:1] ✓"),
+            vec![
+                (false, "é → ".into()),
+                (true, "[attachment:1]".into()),
+                (false, " ✓".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn adjacent_markers_split_cleanly() {
+        assert_eq!(
+            split("[attachment:1] [attachment:2]"),
+            vec![
+                (true, "[attachment:1]".into()),
+                (false, " ".into()),
+                (true, "[attachment:2]".into()),
+            ]
+        );
+    }
+}
+
 /// `[File: name (mime)]` placeholder as inline image or `<a download>` chip.
 /// Images open a lightbox on click; the wrapping `<a href>` preserves
 /// middle/modified-click open-in-tab and right-click save.
