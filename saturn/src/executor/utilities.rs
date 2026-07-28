@@ -1,7 +1,8 @@
 use crate::db;
 use crate::events::{self, SystemEvent};
 use genai::chat::{
-    CacheControl, ChatMessage, ChatOptions, ChatRole, ContentPart, ToolCall, ToolResponse,
+    CacheControl, ChatMessage, ChatOptions, ChatRole, ContentPart, MessageContent, ToolCall,
+    ToolResponse,
 };
 use std::collections::HashMap;
 use tokio::sync::broadcast;
@@ -330,6 +331,41 @@ pub(super) fn sanitize_tool_call_ids_for_provider(
     rewrites
 }
 
+/// Strips replayed ReasoningContent parts from outgoing messages. Most
+/// OpenAI-compatible providers 400 on `assistant.reasoning_content` in input
+/// (Cerebras, DeepSeek); Moonshot requires the echo and is exempt. Messages
+/// left with no parts are dropped — an empty assistant turn is also rejectable.
+pub(super) fn strip_replayed_reasoning(
+    messages: Vec<ChatMessage>,
+    provider: Option<crate::provider_keys::ProviderName>,
+) -> Vec<ChatMessage> {
+    if provider == Some(crate::provider_keys::ProviderName::Moonshot) {
+        return messages;
+    }
+    messages
+        .into_iter()
+        .filter_map(|msg| {
+            if !msg.content.contains_reasoning_content() {
+                return Some(msg);
+            }
+            let parts: Vec<ContentPart> = msg
+                .content
+                .into_parts()
+                .into_iter()
+                .filter(|p| !p.is_reasoning_content())
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            Some(ChatMessage {
+                role: msg.role,
+                content: MessageContent::from_parts(parts),
+                options: msg.options,
+            })
+        })
+        .collect()
+}
+
 /// Scans history for assistant tool_calls not immediately followed by a tool
 /// message with responses; injects synthetic error responses at the correct
 /// position. Returns the number of repairs made.
@@ -550,6 +586,96 @@ mod tests {
             assert!(opts.extra_body.is_none());
             assert!(opts.reasoning_effort.is_none());
         }
+    }
+
+    #[test]
+    fn strip_replayed_reasoning_removes_parts_outside_moonshot() {
+        // Regression: Cerebras 400s (`wrong_api_format`) when a replayed
+        // assistant message carries `reasoning_content`.
+        for provider in [
+            None,
+            Some(ProviderName::OpenAI),
+            Some(ProviderName::DeepSeek),
+        ] {
+            let msgs = vec![
+                ChatMessage::user("hi"),
+                build_assistant_message_with_tools_and_reasoning(
+                    "hello",
+                    Vec::new(),
+                    Some("thinking...".to_string()),
+                ),
+            ];
+            let out = strip_replayed_reasoning(msgs, provider);
+            assert_eq!(out.len(), 2);
+            assert!(!out[1].content.contains_reasoning_content());
+            assert_eq!(out[1].content.first_text(), Some("hello"));
+        }
+    }
+
+    #[test]
+    fn strip_replayed_reasoning_keeps_echo_for_moonshot() {
+        let msgs = vec![build_assistant_message_with_tools_and_reasoning(
+            "hello",
+            Vec::new(),
+            Some("thinking...".to_string()),
+        )];
+        let out = strip_replayed_reasoning(msgs, Some(ProviderName::Moonshot));
+        assert!(out[0].content.contains_reasoning_content());
+    }
+
+    #[test]
+    fn strip_replayed_reasoning_drops_reasoning_only_message() {
+        let msgs = vec![
+            build_assistant_message_with_tools_and_reasoning(
+                "",
+                Vec::new(),
+                Some("only thinking".to_string()),
+            ),
+            ChatMessage::user("next"),
+        ];
+        let out = strip_replayed_reasoning(msgs, None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, ChatRole::User);
+    }
+
+    #[test]
+    fn strip_replayed_reasoning_preserves_tool_calls() {
+        let msgs = vec![build_assistant_message_with_tools_and_reasoning(
+            "",
+            vec![ToolCall {
+                call_id: "call_1".to_string(),
+                fn_name: "bash".to_string(),
+                fn_arguments: serde_json::json!({"command": "ls"}),
+                thought_signatures: None,
+            }],
+            Some("thinking".to_string()),
+        )];
+        let out = strip_replayed_reasoning(msgs, None);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].content.contains_reasoning_content());
+        assert_eq!(out[0].content.tool_calls().len(), 1);
+    }
+
+    #[test]
+    fn strip_replayed_reasoning_removes_all_parts_and_keeps_order() {
+        let mut msg = build_assistant_message_with_tools_and_reasoning(
+            "hello",
+            vec![ToolCall {
+                call_id: "call_1".to_string(),
+                fn_name: "bash".to_string(),
+                fn_arguments: serde_json::json!({"command": "ls"}),
+                thought_signatures: None,
+            }],
+            Some("first thought".to_string()),
+        );
+        msg.content
+            .push(ContentPart::ReasoningContent("second thought".to_string()));
+        let out = strip_replayed_reasoning(vec![msg], None);
+        assert!(!out[0].content.contains_reasoning_content());
+        let parts = out[0].content.parts();
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&parts[0], ContentPart::Text(t) if t == "hello"));
+        assert!(matches!(&parts[1], ContentPart::ToolCall(tc) if tc.call_id == "call_1"));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use super::message_builder::{
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     interrupted_tool_result_payload, is_refusal_stop, partial_turn_to_save, record_tool_outcome,
-    redact_tool_args, stream_chat_options, with_tail_cache_breakpoint,
+    redact_tool_args, stream_chat_options, strip_replayed_reasoning, with_tail_cache_breakpoint,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -302,12 +302,6 @@ impl ExecutorContext {
                 }
             }
 
-            // Fresh ChatRequest each iteration; cache breakpoint marks the
-            // last message so the prefix (tools+system+history) caches —
-            // set on the clone, never persistent `messages`, or markers
-            // accumulate across rounds. genai maps this per-provider.
-            let chat_req = ChatRequest::new(with_tail_cache_breakpoint(messages.clone()))
-                .with_tools(tools_def.clone());
             // Provider hint for effort dialects (Moonshot thinking-disable);
             // cheap map lookup, re-resolved per round like the auth path is.
             let dispatch_provider = {
@@ -317,6 +311,16 @@ impl ExecutorContext {
                     .unwrap_or_else(|e| e.into_inner());
                 crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
             };
+            // Fresh ChatRequest each iteration; cache breakpoint marks the
+            // last message so the prefix (tools+system+history) caches —
+            // set on the clone, never persistent `messages`, or markers
+            // accumulate across rounds. genai maps this per-provider.
+            // Reasoning strip runs on the clone too — DB history keeps it.
+            let chat_req = ChatRequest::new(with_tail_cache_breakpoint(strip_replayed_reasoning(
+                messages.clone(),
+                dispatch_provider,
+            )))
+            .with_tools(tools_def.clone());
             // Some Moonshot models (kimi-k2.7-code) reject an explicit
             // thinking-disable; gate the disable body on the model's capability.
             let supports_disable =
