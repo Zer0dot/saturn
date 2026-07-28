@@ -27,7 +27,10 @@ impl GraphState {
                 continue;
             }
             live += 1;
-            if matches!(node.status, AgentStatus::Executing) {
+            if matches!(
+                node.status,
+                AgentStatus::Executing | AgentStatus::Reconnecting
+            ) {
                 executing += 1;
             }
         }
@@ -184,6 +187,20 @@ mod tests {
         }
         // a, b, c, d are live (e is terminated); b, c are executing.
         assert_eq!(g.live_executing_counts(), (4, 2));
+    }
+
+    #[test]
+    fn live_executing_counts_treats_reconnecting_as_executing() {
+        // Reconnecting is mid-turn: still occupies a dispatch slot.
+        let mut g = GraphState::default();
+        for n in [
+            node("a", AgentStatus::Idle),
+            node("b", AgentStatus::Executing),
+            node("c", AgentStatus::Reconnecting),
+        ] {
+            g.nodes.insert(n.id.clone(), n);
+        }
+        assert_eq!(g.live_executing_counts(), (3, 2));
     }
 
     #[test]

@@ -420,7 +420,7 @@ Rejects a config/env App (`409 no_manifest_app`) — those are operator-managed 
 ### GET /agents
 
 **Query params:**
-- `status` (optional): filter by AgentStatus (`idle`, `executing`, `terminated`)
+- `status` (optional): filter by AgentStatus (`idle`, `executing`, `reconnecting`, `errored`, `terminated`)
 - `include_terminated` (optional, bool, default `false`): include terminated agents
 
 **Response:** `Agent[]`
@@ -562,12 +562,12 @@ Halts the agent's current activity without terminating it. Fails the agent's pen
 }
 ```
 
-- `was_executing` is `true` iff the agent was in `executing` status at stop time. Visualizers use it to predict whether an `agent.interrupted` SSE event will follow.
+- `was_executing` is `true` iff the agent was mid-turn (`executing` or `reconnecting`) at stop time. Visualizers use it to predict whether an `agent.interrupted` SSE event will follow.
 - `obligations_failed` is the count of inbound callbacks failed with `responder_stopped`.
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; agent askers get a `callback_failed` inbox message plus an interrupt-channel signal; user-asker callbacks additionally emit `user.callback_failed`. If the agent was executing, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk / during tool execution). Does **not** transition status — the executor's post-turn cleanup flips Executing→Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
+**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; agent askers get a `callback_failed` inbox message plus an interrupt-channel signal; user-asker callbacks additionally emit `user.callback_failed`. If the agent was mid-turn, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk / reconnect-backoff wait / during tool execution). Does **not** transition status — the executor's post-turn cleanup flips the mid-turn status to Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
 
 ---
 
@@ -628,7 +628,7 @@ Clears the agent's `errored` state and lets the dispatcher pick it up again on i
 
 **Status:** 200, 404 (`not_found`), 409 (`not_errored`), 500
 
-**Behavior:** UPDATE filtered on `status='errored'` — only errored agents can be retried (idle / executing / terminated all return 409). Emits `agent.status_changed { status: "idle" }`. No retry-specific event; the existing status_changed signal is enough. The `error_message` column is cleared atomically with the status transition.
+**Behavior:** UPDATE filtered on `status='errored'` — only errored agents can be retried (idle / executing / reconnecting / terminated all return 409). Emits `agent.status_changed { status: "idle" }`. No retry-specific event; the existing status_changed signal is enough. The `error_message` column is cleared atomically with the status transition.
 
 ---
 

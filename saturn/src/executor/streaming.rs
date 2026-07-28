@@ -332,70 +332,79 @@ impl ExecutorContext {
                 self.model.as_str(),
             );
 
-            // Phase A: establish the stream connection, racing interrupt.
-            // `biased;` makes a same-tick ready stream-result win over the
-            // interrupt branch — unbiased select! could drop it otherwise.
-            let stream_response = tokio::select! {
-                biased;
-                result = self.client.exec_chat_stream(self.model.as_str(), chat_req, Some(&options)) => result?,
-                _ = interrupt_rx.changed() => {
-                    // Copy the value out so the Ref doesn't span the awaits
-                    // below. `signal` always sends `Some(_)`; expect locks
-                    // that invariant so a future `None` sender panics loudly.
-                    let cause = (*interrupt_rx.borrow())
-                        .expect("interrupt::signal must always send Some(cause)");
-                    info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
-                    self.emit_interrupt_notice(&agent.id, cause).await?;
-                    return Ok(true);
-                }
-            };
-
-            // Phase B: consume chunks; per-chunk interrupt check + SSE emit.
-            let mut stream = stream_response.stream;
-            let mut stream_end = None;
-            let mut chunk_buffer = String::new();
-            let mut chunk_count: u32 = 0;
-            // Parallel buffer for reasoning/thinking deltas, batched onto its
-            // own `agent.reasoning_chunk` channel so the UI shows thinking separately.
-            let mut reasoning_buffer = String::new();
-            let mut reasoning_count: u32 = 0;
+            // Reconnect-retry state, per tool round: connect-phase transport
+            // failures retry unbounded; server-class and billed (post-content)
+            // transport failures spend bounded budgets. genai streams connect
+            // lazily, so a dead network can surface as the FIRST stream item
+            // error — phases A and B share one retry path.
+            let mut retry = super::llm_retry::RetryState::default();
             let mut interrupted = false;
-            // Full accumulators (*_buffer strings drain on each SSE flush) so
-            // a silent priority interrupt can persist the partial answer
-            // instead of discarding it.
-            let mut full_response_text = String::new();
-            let mut full_reasoning = String::new();
 
-            loop {
-                // An interrupt latched on a prior iteration: watch::changed
-                // only wakes on an UNSEEN transition, so the select below
-                // won't fire for it. Copy the value out before any await.
-                let cause_opt = *interrupt_rx.borrow();
-                if let Some(cause) = cause_opt {
-                    info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted");
-                    self.handle_stream_interrupt(
-                        &agent.id,
-                        cause,
-                        &full_response_text,
-                        &full_reasoning,
-                        &mut chunk_buffer,
-                        &mut reasoning_buffer,
-                    )
-                    .await?;
-                    interrupted = true;
-                    break;
-                }
-
-                // Race the next chunk against interrupt so a priority message
-                // lands instantly rather than waiting on the next token;
-                // `biased` lets a ready chunk win a same-tick race.
-                let next = tokio::select! {
+            let stream_end = 'attempt: loop {
+                // Phase A: establish the stream connection, racing interrupt.
+                // `biased;` makes a same-tick ready stream-result win over the
+                // interrupt branch — unbiased select! could drop it otherwise.
+                let stream_result = tokio::select! {
                     biased;
-                    chunk = stream.next() => chunk,
+                    result = self.client.exec_chat_stream(self.model.as_str(), chat_req.clone(), Some(&options)) => result,
                     _ = interrupt_rx.changed() => {
+                        // Copy the value out so the Ref doesn't span the awaits
+                        // below. `signal` always sends `Some(_)`; expect locks
+                        // that invariant so a future `None` sender panics loudly.
                         let cause = (*interrupt_rx.borrow())
                             .expect("interrupt::signal must always send Some(cause)");
-                        info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted (mid-chunk)");
+                        info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
+                        self.emit_interrupt_notice(&agent.id, cause).await?;
+                        return Ok(true);
+                    }
+                };
+                let stream_response = match stream_result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        match super::llm_retry::llm_failure_backoff(
+                            &self.pool,
+                            &self.events,
+                            &agent.id,
+                            e,
+                            false,
+                            &mut retry,
+                            interrupt_rx,
+                        )
+                        .await?
+                        {
+                            None => continue 'attempt,
+                            Some(cause) => {
+                                info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
+                                self.emit_interrupt_notice(&agent.id, cause).await?;
+                                return Ok(true);
+                            }
+                        }
+                    }
+                };
+
+                // Phase B: consume chunks; per-chunk interrupt check + SSE emit.
+                let mut stream = stream_response.stream;
+                let mut saw_progress = false;
+                let mut chunk_buffer = String::new();
+                let mut chunk_count: u32 = 0;
+                // Parallel buffer for reasoning/thinking deltas, batched onto its
+                // own `agent.reasoning_chunk` channel so the UI shows thinking separately.
+                let mut reasoning_buffer = String::new();
+                let mut reasoning_count: u32 = 0;
+                // Full accumulators (*_buffer strings drain on each SSE flush) so
+                // a silent priority interrupt can persist the partial answer
+                // instead of discarding it. Attempt-scoped: a failed attempt's
+                // partial output is discarded, the retry regenerates it.
+                let mut full_response_text = String::new();
+                let mut full_reasoning = String::new();
+
+                loop {
+                    // An interrupt latched on a prior iteration: watch::changed
+                    // only wakes on an UNSEEN transition, so the select below
+                    // won't fire for it. Copy the value out before any await.
+                    let cause_opt = *interrupt_rx.borrow();
+                    if let Some(cause) = cause_opt {
+                        info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted");
                         self.handle_stream_interrupt(
                             &agent.id,
                             cause,
@@ -406,74 +415,167 @@ impl ExecutorContext {
                         )
                         .await?;
                         interrupted = true;
-                        break;
+                        break 'attempt None;
                     }
-                };
 
-                match next {
-                    Some(Ok(ChatStreamEvent::Chunk(chunk))) => {
-                        full_response_text.push_str(&chunk.content);
-                        chunk_buffer.push_str(&chunk.content);
-                        chunk_count += 1;
-                        if chunk_count >= CHUNK_BATCH_SIZE
-                            || chunk_buffer.len() >= CHUNK_BYTE_THRESHOLD
-                        {
-                            events::emit(
-                                &self.events,
-                                SystemEvent::AgentStreamChunk {
-                                    agent_id: agent.id.clone(),
-                                    content: std::mem::take(&mut chunk_buffer),
-                                },
-                            );
-                            chunk_count = 0;
+                    // Race the next chunk against interrupt so a priority message
+                    // lands instantly rather than waiting on the next token;
+                    // `biased` lets a ready chunk win a same-tick race.
+                    let next = tokio::select! {
+                        biased;
+                        chunk = stream.next() => chunk,
+                        _ = interrupt_rx.changed() => {
+                            let cause = (*interrupt_rx.borrow())
+                                .expect("interrupt::signal must always send Some(cause)");
+                            info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted (mid-chunk)");
+                            self.handle_stream_interrupt(
+                                &agent.id,
+                                cause,
+                                &full_response_text,
+                                &full_reasoning,
+                                &mut chunk_buffer,
+                                &mut reasoning_buffer,
+                            )
+                            .await?;
+                            interrupted = true;
+                            break 'attempt None;
+                        }
+                    };
+
+                    // First REAL item this attempt: genai's `Start` is synthetic
+                    // (fires pre-I/O), so only content-bearing events count as
+                    // progress / restore the status after a reconnect.
+                    if let Some(Ok(ev)) = &next {
+                        if super::llm_retry::is_stream_progress(ev) {
+                            saw_progress = true;
+                            if retry.entered_reconnecting {
+                                super::llm_retry::exit_reconnecting(
+                                    &self.pool,
+                                    &self.events,
+                                    &agent.id,
+                                )
+                                .await;
+                                retry.entered_reconnecting = false;
+                            }
                         }
                     }
-                    Some(Ok(ChatStreamEvent::ReasoningChunk(chunk))) => {
-                        full_reasoning.push_str(&chunk.content);
-                        reasoning_buffer.push_str(&chunk.content);
-                        reasoning_count += 1;
-                        if reasoning_count >= CHUNK_BATCH_SIZE
-                            || reasoning_buffer.len() >= CHUNK_BYTE_THRESHOLD
-                        {
-                            events::emit(
-                                &self.events,
-                                SystemEvent::AgentReasoningChunk {
-                                    agent_id: agent.id.clone(),
-                                    content: std::mem::take(&mut reasoning_buffer),
-                                },
-                            );
-                            reasoning_count = 0;
+
+                    match next {
+                        Some(Ok(ChatStreamEvent::Chunk(chunk))) => {
+                            full_response_text.push_str(&chunk.content);
+                            chunk_buffer.push_str(&chunk.content);
+                            chunk_count += 1;
+                            if chunk_count >= CHUNK_BATCH_SIZE
+                                || chunk_buffer.len() >= CHUNK_BYTE_THRESHOLD
+                            {
+                                events::emit(
+                                    &self.events,
+                                    SystemEvent::AgentStreamChunk {
+                                        agent_id: agent.id.clone(),
+                                        content: std::mem::take(&mut chunk_buffer),
+                                    },
+                                );
+                                chunk_count = 0;
+                            }
                         }
-                    }
-                    Some(Ok(ChatStreamEvent::End(end))) => {
-                        self.flush_and_end_stream(
-                            &agent.id,
-                            &mut chunk_buffer,
-                            &mut reasoning_buffer,
-                        );
-                        stream_end = Some(end);
-                        break;
-                    }
-                    Some(Ok(_)) => {} // other chunk kinds: no-op here
-                    Some(Err(e)) => {
-                        self.flush_and_end_stream(
-                            &agent.id,
-                            &mut chunk_buffer,
-                            &mut reasoning_buffer,
-                        );
-                        return Err(ExecutorError::Llm(e));
-                    }
-                    None => {
-                        // Stream ended without End event
-                        self.flush_and_end_stream(
-                            &agent.id,
-                            &mut chunk_buffer,
-                            &mut reasoning_buffer,
-                        );
-                        break;
+                        Some(Ok(ChatStreamEvent::ReasoningChunk(chunk))) => {
+                            full_reasoning.push_str(&chunk.content);
+                            reasoning_buffer.push_str(&chunk.content);
+                            reasoning_count += 1;
+                            if reasoning_count >= CHUNK_BATCH_SIZE
+                                || reasoning_buffer.len() >= CHUNK_BYTE_THRESHOLD
+                            {
+                                events::emit(
+                                    &self.events,
+                                    SystemEvent::AgentReasoningChunk {
+                                        agent_id: agent.id.clone(),
+                                        content: std::mem::take(&mut reasoning_buffer),
+                                    },
+                                );
+                                reasoning_count = 0;
+                            }
+                        }
+                        Some(Ok(ChatStreamEvent::End(end))) => {
+                            self.flush_and_end_stream(
+                                &agent.id,
+                                &mut chunk_buffer,
+                                &mut reasoning_buffer,
+                            );
+                            break 'attempt Some(end);
+                        }
+                        Some(Ok(_)) => {} // other chunk kinds: no-op here
+                        Some(Err(e)) => {
+                            // Cut mid-stream (net drop, provider overload event):
+                            // discard this attempt's partial output and re-issue
+                            // the call when the class is retryable.
+                            self.flush_and_end_stream(
+                                &agent.id,
+                                &mut chunk_buffer,
+                                &mut reasoning_buffer,
+                            );
+                            match super::llm_retry::llm_failure_backoff(
+                                &self.pool,
+                                &self.events,
+                                &agent.id,
+                                e,
+                                saw_progress,
+                                &mut retry,
+                                interrupt_rx,
+                            )
+                            .await?
+                            {
+                                None => continue 'attempt,
+                                Some(cause) => {
+                                    info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
+                                    self.emit_interrupt_notice(&agent.id, cause).await?;
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        None => {
+                            // Clean FIN without an End event — same physical
+                            // killer as a mid-event cut, just at an SSE event
+                            // boundary. Bounded retry (server budget); past
+                            // budget, fall back to ending the turn as before.
+                            self.flush_and_end_stream(
+                                &agent.id,
+                                &mut chunk_buffer,
+                                &mut reasoning_buffer,
+                            );
+                            retry.server_attempts += 1;
+                            if retry.server_attempts > super::llm_retry::MAX_SERVER_ATTEMPTS {
+                                warn!(
+                                    agent_id = %agent.id,
+                                    "Stream ended without End event; retry budget spent"
+                                );
+                                break 'attempt None;
+                            }
+                            warn!(
+                                agent_id = %agent.id,
+                                attempt = retry.attempt,
+                                "Stream ended without End event; retrying after backoff"
+                            );
+                            if !retry.entered_reconnecting {
+                                super::llm_retry::enter_reconnecting(
+                                    &self.pool,
+                                    &self.events,
+                                    &agent.id,
+                                )
+                                .await;
+                                retry.entered_reconnecting = true;
+                            }
+                            match super::llm_retry::backoff_wait(&mut retry, interrupt_rx).await {
+                                None => continue 'attempt,
+                                Some(cause) => {
+                                    info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
+                                    self.emit_interrupt_notice(&agent.id, cause).await?;
+                                    return Ok(true);
+                                }
+                            }
+                        }
                     }
                 }
-            }
+            };
 
             if interrupted {
                 return Ok(true);
@@ -817,6 +919,123 @@ mod tests {
         assert!(
             src[refusal..first_persist].contains("ExecutorError::Refusal"),
             "refusal must return ExecutorError::Refusal, not fall through"
+        );
+    }
+
+    /// `streaming.rs` source truncated at the test module, so pin needles
+    /// can't match their own test code.
+    fn code_src() -> &'static str {
+        let src = include_str!("streaming.rs");
+        &src[..src.find("#[cfg(test)]").unwrap_or(src.len())]
+    }
+
+    /// Source-grep pin: both LLM failure surfaces — the Phase A call result
+    /// AND the mid-stream `Some(Err(e))` arm — must route through
+    /// `llm_failure_backoff` rather than returning `ExecutorError::Llm`
+    /// directly. A direct return reverts net-drop errors to instant halts.
+    #[test]
+    fn llm_failures_route_through_reconnect_backoff() {
+        let occurrences = code_src()
+            .matches("llm_retry::llm_failure_backoff(")
+            .count();
+        assert_eq!(
+            occurrences, 2,
+            "expected exactly Phase A + mid-stream Err arms to call llm_failure_backoff"
+        );
+        // Identifier-agnostic: whatever the binding is named, the line that
+        // awaits exec_chat_stream must not `?`-propagate its result.
+        for line in code_src()
+            .lines()
+            .filter(|l| l.contains("exec_chat_stream("))
+        {
+            assert!(
+                !line.contains('?'),
+                "exec_chat_stream result must be matched for retry, not propagated: {line}"
+            );
+        }
+    }
+
+    /// Source-grep pin: retry state is round-scoped. Hoisting it above the
+    /// round loop would let server/billed-transport budgets accumulate
+    /// across tool rounds and exhaust mid-turn.
+    #[test]
+    fn retry_state_resets_each_tool_round() {
+        let src = code_src();
+        let round_start = src
+            .find("tool_round += 1")
+            .expect("round loop increment must exist");
+        let decl = src
+            .find("llm_retry::RetryState::default()")
+            .expect("RetryState::default() must exist");
+        assert!(
+            decl > round_start,
+            "RetryState must be declared inside the round loop (after tool_round += 1)"
+        );
+        assert_eq!(
+            src.matches("llm_retry::RetryState::default()").count(),
+            1,
+            "exactly one round-scoped RetryState declaration expected"
+        );
+    }
+
+    /// Source-grep pin: a clean FIN without an End event (no-End `None`)
+    /// retries via `backoff_wait` with server-budget bookkeeping instead of
+    /// silently ending the turn on first occurrence.
+    #[test]
+    fn stream_eof_without_end_retries() {
+        let src = code_src();
+        assert_eq!(
+            src.matches("llm_retry::backoff_wait(").count(),
+            1,
+            "the no-End arm must be the one backoff_wait call site"
+        );
+        assert!(
+            src.contains("retry.server_attempts += 1"),
+            "the no-End arm must spend the server retry budget"
+        );
+    }
+
+    /// Source-grep pin: the partial-output accumulators are attempt-scoped.
+    /// Hoisting them above `'attempt` would concatenate a failed attempt's
+    /// discarded partial into the next attempt's interrupt-persist path.
+    #[test]
+    fn partial_accumulators_are_attempt_scoped() {
+        let src = code_src();
+        let attempt_loop = src.find("'attempt: loop").expect("attempt loop must exist");
+        for needle in [
+            "let mut full_response_text",
+            "let mut full_reasoning",
+            "let mut saw_progress",
+        ] {
+            let decl = src.find(needle).expect("accumulator decl must exist");
+            assert!(
+                decl > attempt_loop,
+                "{needle} must be declared inside the 'attempt loop"
+            );
+        }
+    }
+
+    /// Source-grep pin: only content-bearing events (`is_stream_progress`)
+    /// exit `reconnecting` — genai's synthetic `Start` fires before any I/O
+    /// and must not flip the status back to executing.
+    #[test]
+    fn reconnect_exit_gated_on_stream_progress() {
+        let src = code_src();
+        let gate = src
+            .find("llm_retry::is_stream_progress(")
+            .expect("progress gate must exist");
+        let exit = src
+            .find("llm_retry::exit_reconnecting(")
+            .expect("exit_reconnecting call must exist");
+        let dispatch = src.find("match next").expect("event dispatch must exist");
+        assert!(
+            gate < exit && exit < dispatch,
+            "exit_reconnecting must sit inside the progress-gate block, before dispatch"
+        );
+        assert_eq!(
+            src.matches("llm_retry::exit_reconnecting(").count(),
+            1,
+            "exactly one (gated) exit_reconnecting call expected"
         );
     }
 

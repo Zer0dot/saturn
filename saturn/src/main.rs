@@ -247,11 +247,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Process resume: reset agents stuck in 'executing' from previous process
+    // Process resume: reset agents stuck mid-turn from previous process
     let recovered_count = saturn::db::reset_stuck_executing_agents(&pool).await?;
     if recovered_count > 0 {
         tracing::info!(
-            "Recovered {} agent(s) stuck in 'executing' state from previous process",
+            "Recovered {} agent(s) stuck mid-turn (executing/reconnecting) from previous process",
             recovered_count
         );
     }

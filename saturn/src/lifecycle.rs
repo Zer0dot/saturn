@@ -260,8 +260,8 @@ pub async fn terminate(
 /// the interrupt channel is signaled so any mid-turn LLM round yields.
 #[derive(Debug)]
 pub struct StopOutcome {
-    /// Whether the agent was `Executing` when stop fired — visualizer uses
-    /// this to decide whether to expect a follow-on `agent.interrupted` event.
+    /// Whether the agent was mid-turn (`Executing`/`Reconnecting`) when stop
+    /// fired — visualizer uses this to expect a follow-on `agent.interrupted`.
     pub was_executing: bool,
     /// Callbacks this agent was obliged to fulfill; each was marked failed
     /// with reason `responder_stopped`.
@@ -294,7 +294,11 @@ pub async fn stop_agent(
         return Err(StopError::AlreadyTerminated);
     }
 
-    let was_executing = agent.status == AgentStatus::Executing;
+    // Reconnecting is mid-turn too: the backoff wait yields to the interrupt.
+    let was_executing = matches!(
+        agent.status,
+        AgentStatus::Executing | AgentStatus::Reconnecting
+    );
 
     let obligations_failed = fail_obligations_and_emit(
         pool,

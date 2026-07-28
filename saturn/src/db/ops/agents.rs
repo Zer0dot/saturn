@@ -540,8 +540,8 @@ pub async fn restore_agent(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Er
     Ok(result.rows_affected() > 0)
 }
 
-/// Halt into `Errored` and persist the message. Only from `Executing`, so it
-/// can't race a concurrent terminate or turn-completion.
+/// Halt into `Errored` and persist the message. Only from a mid-turn status
+/// (`Executing`/`Reconnecting`), so it can't race a concurrent terminate.
 pub async fn set_agent_errored(
     pool: &SqlitePool,
     id: &str,
@@ -549,7 +549,7 @@ pub async fn set_agent_errored(
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE agents SET status = 'errored', error_message = ?, last_activity = ?
-         WHERE id = ? AND status = 'executing'",
+         WHERE id = ? AND status IN ('executing', 'reconnecting')",
     )
     .bind(error_message)
     .bind(now())
@@ -586,24 +586,41 @@ pub async fn set_agent_workstream(
     Ok(())
 }
 
-/// Count how many agents are currently executing.
+/// Count agents currently mid-turn (`executing` or `reconnecting`); a
+/// reconnecting agent still occupies its dispatch-concurrency slot.
 pub async fn count_executing_agents(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
-    let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM agents WHERE status = 'executing'")
-        .fetch_one(pool)
-        .await?;
+    let row: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM agents WHERE status IN ('executing', 'reconnecting')")
+            .fetch_one(pool)
+            .await?;
     Ok(row.0)
 }
 
-/// Reset agents stuck in 'executing' to 'idle' on process resume (interrupted
-/// by a process death); returns the reset count.
+/// Reset agents stuck mid-turn ('executing'/'reconnecting') to 'idle' on
+/// process resume (interrupted by a process death); returns the reset count.
 pub async fn reset_stuck_executing_agents(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
-        "UPDATE agents SET status = 'idle', last_activity = ? WHERE status = 'executing'",
+        "UPDATE agents SET status = 'idle', last_activity = ? \
+         WHERE status IN ('executing', 'reconnecting')",
     )
     .bind(now())
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Turn-end flip to `Idle` from either mid-turn status; `false` means the
+/// agent left the turn some other way (terminated or errored).
+pub async fn transition_turn_end_to_idle(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE agents SET status = 'idle', last_activity = ? \
+         WHERE id = ? AND status IN ('executing', 'reconnecting')",
+    )
+    .bind(now())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Skill-fork ids with a still-pending spawn callback: restart orphans (the

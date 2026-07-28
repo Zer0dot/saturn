@@ -28,10 +28,11 @@ pub fn message_type_color(msg_type: &MessageType) -> &'static str {
 /// no stroke; identity reads from the fill alone.
 pub fn node_fill(status: &AgentStatus) -> &'static str {
     match status {
-        AgentStatus::Idle => "#ede4c8",       // cream
-        AgentStatus::Executing => "#e89a3c",  // amber
-        AgentStatus::Errored => "#ff9a3c",    // hot
-        AgentStatus::Terminated => "#7c8699", // mute
+        AgentStatus::Idle => "#ede4c8",         // cream
+        AgentStatus::Executing => "#e89a3c",    // amber
+        AgentStatus::Reconnecting => "#d4a857", // gold
+        AgentStatus::Errored => "#ff9a3c",      // hot
+        AgentStatus::Terminated => "#7c8699",   // mute
     }
 }
 

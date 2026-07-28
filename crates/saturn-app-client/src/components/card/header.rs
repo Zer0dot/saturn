@@ -33,6 +33,7 @@ pub fn CardHeader(
             "rgba(237,228,200,0.06)",
         ),
         AgentStatus::Executing => ("#e89a3c", "rgba(232,154,60,0.40)", "rgba(232,154,60,0.10)"),
+        AgentStatus::Reconnecting => ("#d4a857", "rgba(212,168,87,0.45)", "rgba(212,168,87,0.12)"),
         AgentStatus::Errored => ("#ff9a3c", "rgba(255,154,60,0.50)", "rgba(255,154,60,0.12)"),
         AgentStatus::Terminated => (
             "#7c8699",
@@ -44,6 +45,11 @@ pub fn CardHeader(
     let status_style = format!(
         "color: {status_text_col}; border-color: {status_border_col}; background-color: {status_bg_col};"
     );
+    let status_pill_class = if matches!(status, AgentStatus::Reconnecting) {
+        "px-2 py-0.5 font-mono text-[10px] font-bold border animate-pulse"
+    } else {
+        "px-2 py-0.5 font-mono text-[10px] font-bold border"
+    };
 
     let mut confirming_delete = use_signal(|| false);
     let mut stopping = use_signal(|| false);
@@ -167,7 +173,7 @@ pub fn CardHeader(
                 div {
                     class: "flex items-center gap-1.5 shrink-0",
                     span {
-                        class: "px-2 py-0.5 font-mono text-[10px] font-bold border",
+                        class: "{status_pill_class}",
                         style: "letter-spacing: 0.18em; border-radius: 2px; {status_style}",
                         "{status_label}"
                     }

@@ -67,9 +67,12 @@ pub fn NodeCircle(
     };
 
     let is_executing = matches!(status, AgentStatus::Executing);
+    let is_reconnecting = matches!(status, AgentStatus::Reconnecting);
 
     // Status ring priority: interrupted > compacting > pending_question >
-    // executing. Each state uses a distinct animation class to stay visually distinct.
+    // executing > reconnecting. Each state uses a distinct animation class to
+    // stay visually distinct; reconnecting reuses compaction-ring's slower
+    // opacity pulse to read as "trying, degraded" vs executing's radar ping.
     let (status_stroke, status_class, status_r) = if interrupted {
         (Some("#ff9a3c"), "compaction-ring", 21.0_f64)
     } else if compacting {
@@ -78,6 +81,8 @@ pub fn NodeCircle(
         (Some("#d4a857"), "glow-ring", 21.0_f64)
     } else if is_executing {
         (Some(SATURN_AMBER), "saturn-pulse", 13.0_f64) // r overridden by keyframe
+    } else if is_reconnecting {
+        (Some("#d4a857"), "compaction-ring", 21.0_f64)
     } else {
         (None, "", 0.0_f64)
     };
@@ -333,7 +338,7 @@ pub fn NodeCircle(
                 let label_opacity = if is_ephemeral { "0" } else { "1" };
                 let (label_color, label_size, label_weight) = if selected {
                     (SATURN_AMBER, "11", "600")
-                } else if is_executing {
+                } else if is_executing || is_reconnecting {
                     ("#ede4c8", "9", "500")
                 } else {
                     ("#7c8699", "9", "400")

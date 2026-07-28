@@ -425,8 +425,13 @@ pub fn HistoryView(agent_id: String) -> Element {
     // Agent title and status for labeling + executing indicator.
     let agent_node = graph_read.nodes.get(&agent_id);
     let agent_title = agent_node.map(|n| n.title.clone()).unwrap_or_default();
-    let agent_executing =
-        agent_node.is_some_and(|n| matches!(n.status, crate::models::AgentStatus::Executing));
+    // Reconnecting is mid-turn: keep the busy indicator + stop affordance live.
+    let agent_executing = agent_node.is_some_and(|n| {
+        matches!(
+            n.status,
+            crate::models::AgentStatus::Executing | crate::models::AgentStatus::Reconnecting
+        )
+    });
     let agent_compacting = agent_node.is_some_and(|n| n.compacting);
 
     // Merges consecutive ToolCall + ToolResponse pairs into display items.

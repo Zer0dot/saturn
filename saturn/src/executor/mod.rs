@@ -2,6 +2,7 @@
 //! with tool loop → persist history → mark processed.
 
 mod cleanup;
+pub mod llm_retry;
 mod message_builder;
 mod prompt;
 mod setup;

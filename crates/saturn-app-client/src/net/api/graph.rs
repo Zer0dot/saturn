@@ -31,6 +31,7 @@ impl From<GraphNodeData> for AgentNode {
         let status = match data.status.as_str() {
             "idle" => AgentStatus::Idle,
             "executing" => AgentStatus::Executing,
+            "reconnecting" => AgentStatus::Reconnecting,
             "errored" => AgentStatus::Errored,
             "terminated" => AgentStatus::Terminated,
             _ => AgentStatus::Idle,

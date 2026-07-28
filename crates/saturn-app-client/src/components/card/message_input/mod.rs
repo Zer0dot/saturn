@@ -324,11 +324,9 @@ pub fn MessageInput(agent_id: String) -> Element {
         let priority = is_priority();
         // Capture executing-at-send once; push() derives the queued style from
         // it, so the agent flipping to executing on THIS send can't restyle it.
-        let executing = graph
-            .read()
-            .nodes
-            .get(&id)
-            .is_some_and(|n| matches!(n.status, AgentStatus::Executing));
+        let executing = graph.read().nodes.get(&id).is_some_and(|n| {
+            matches!(n.status, AgentStatus::Executing | AgentStatus::Reconnecting)
+        });
 
         // Optimistic bubble; id ties it to this send so a failure flips the right one.
         let send_id = pending_sends.write().push_with_attachments(

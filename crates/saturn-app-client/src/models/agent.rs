@@ -7,6 +7,7 @@ pub enum AgentStatus {
     #[default]
     Idle,
     Executing,
+    Reconnecting,
     Errored,
     Terminated,
 }
@@ -16,6 +17,7 @@ impl AgentStatus {
         match self {
             Self::Idle => "idle",
             Self::Executing => "executing",
+            Self::Reconnecting => "reconnecting",
             Self::Errored => "errored",
             Self::Terminated => "terminated",
         }

@@ -234,7 +234,7 @@ pub(super) async fn list_agents(
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_status",
-            "Invalid status filter. Use: idle, executing, terminated",
+            "Invalid status filter. Use: idle, executing, reconnecting, errored, terminated",
         );
     }
 

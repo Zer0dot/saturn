@@ -365,6 +365,7 @@ pub(super) fn handle_status_changed(ctx: SseSignals, id: String, status: String)
     } = ctx;
     let new_status = match status.as_str() {
         "executing" => AgentStatus::Executing,
+        "reconnecting" => AgentStatus::Reconnecting,
         "idle" => AgentStatus::Idle,
         "errored" => AgentStatus::Errored,
         "terminated" => AgentStatus::Terminated,

@@ -32,7 +32,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. |
 | `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
 | `agent.restored` | id, title, role | Terminated persistent agent brought back to idle via `POST /agents/{id}/restore` |
-| `agent.status_changed` | id, status | Agent transitions: idle/executing/errored |
+| `agent.status_changed` | id, status | Agent transitions: idle/executing/reconnecting/errored/terminated |
 | `agent.errored` | id, error_message | LLM call failed; agent halted into errored state |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
 | `agent.workstream_exited` | id, workstream | Agent leaves workstream (tool or auto-dissolve) |
@@ -146,12 +146,13 @@ it communicates.
 {
   "type": "agent_status_changed",
   "id": "uuid",
-  "status": "idle | executing | errored | terminated"
+  "status": "idle | executing | reconnecting | errored | terminated"
 }
 ```
 
-Emitted when the dispatcher transitions the agent's lifecycle status:
-- `"executing"` — dispatcher picked the agent up; about to call LLM.
+Emitted when the dispatcher or executor transitions the agent's lifecycle status:
+- `"executing"` — dispatcher picked the agent up; about to call LLM. Also re-emitted mid-turn when a `"reconnecting"` agent's stream re-establishes.
+- `"reconnecting"` — mid-turn: the LLM call failed on a retryable class (network unreachable, connection cut mid-stream, provider 5xx/429/529) and the executor is retrying with jittered backoff. Connect-phase failures retry indefinitely; failures that may have billed the request are bounded. The agent leaves this state via `"executing"` (stream restored), `"idle"` (turn ended), `"errored"` (retry budget exhausted / fatal), or `"terminated"`. Interrupts (stop, priority, terminate) still land during the backoff wait.
 - `"idle"` — turn complete (success path) OR retry endpoint cleared an errored state.
 - `"errored"` — turn halted (LLM error, missing provider key, or safety refusal); paired with an `agent.errored` event carrying the error message (see below). Agent stays halted until `POST /agents/{id}/retry`.
 - `"terminated"` — emitted by `lifecycle::terminate` immediately before `agent.terminated`. Lets clients flip the status pill without inspecting the heavier termination event.
@@ -365,7 +366,7 @@ Preceded by `agent.workstream_exited` for each agent in the dissolved workstream
 }
 ```
 
-The agent's current execution was interrupted at one of the four executor check points (pre-LLM, stream-connection, per-chunk, during tool execution). When interrupted mid-tool, the in-flight tool future is dropped (`kill_on_drop` kills any spawned process; `reqwest` connections close) and a synthetic `tool_result` with `{"interrupted": true, "cause": "..."}` is persisted for the in-flight call and every un-started call in the same round — keeping `tool_use ↔ tool_result` balance for the next prompt. Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
+The agent's current execution was interrupted at one of the five executor check points (pre-LLM, stream-connection, per-chunk, reconnect-backoff wait, during tool execution). When interrupted mid-tool, the in-flight tool future is dropped (`kill_on_drop` kills any spawned process; `reqwest` connections close) and a synthetic `tool_result` with `{"interrupted": true, "cause": "..."}` is persisted for the in-flight call and every un-started call in the same round — keeping `tool_use ↔ tool_result` balance for the next prompt. Partial work is saved to history with a `[Turn interrupted ...]` assistant entry whose wording matches `cause`. Known cause values:
 
 - `"priority_message"` — a Priority message landed in the agent's inbox (`POST /agents/{id}/priority` or a schedule fire). The agent will process the priority message next turn.
 - `"operator_stop"` — an operator hit Stop via `POST /agents/{id}/stop` or canvas-wide `POST /agents/stop-all`. The current turn ends; the agent stays alive and resumes if there's queued work.
@@ -382,7 +383,7 @@ The agent's current execution was interrupted at one of the four executor check 
 }
 ```
 
-Operator stopped the agent via `POST /agents/{id}/stop` or `POST /agents/stop-all`. `was_executing` is `true` iff the agent was in `executing` status at stop time — clients use it to predict whether a follow-on `agent.interrupted { cause: "operator_stop" }` will arrive. Per-obligation cascade events (`callback.failed` / `user.callback_failed` with `reason: "responder_stopped"`) fire separately.
+Operator stopped the agent via `POST /agents/{id}/stop` or `POST /agents/stop-all`. `was_executing` is `true` iff the agent was mid-turn (`executing` or `reconnecting`) at stop time — clients use it to predict whether a follow-on `agent.interrupted { cause: "operator_stop" }` will arrive. Per-obligation cascade events (`callback.failed` / `user.callback_failed` with `reason: "responder_stopped"`) fire separately.
 
 ### agents.stopped_all
 

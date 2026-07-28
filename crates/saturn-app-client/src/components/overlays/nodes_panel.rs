@@ -226,14 +226,21 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
     let pill_text = match agent.status {
         AgentStatus::Idle => "IDLE",
         AgentStatus::Executing => "RUN",
+        AgentStatus::Reconnecting => "RECONN",
         AgentStatus::Errored => "ERR",
         AgentStatus::Terminated => "DEAD",
     };
     let pill_style = match agent.status {
         AgentStatus::Idle => "color: var(--mute); border-color: var(--border);",
         AgentStatus::Executing => "color: var(--amber); border-color: rgba(232,154,60,0.4);",
+        AgentStatus::Reconnecting => "color: var(--gold); border-color: rgba(212,168,87,0.45);",
         AgentStatus::Errored => "color: var(--hot); border-color: rgba(255,154,60,0.5);",
         AgentStatus::Terminated => "color: var(--mute); border-color: var(--border); opacity: 0.6;",
+    };
+    let pill_class = if matches!(agent.status, AgentStatus::Reconnecting) {
+        "animate-pulse"
+    } else {
+        ""
     };
 
     let id = agent.id.clone();
@@ -268,7 +275,7 @@ fn NodeRow(agent: AgentNode, selected: bool) -> Element {
                 "{title}"
             }
             span {
-                class: "font-mono text-[9px] px-1.5 py-px border rounded-sm flex-shrink-0",
+                class: "font-mono text-[9px] px-1.5 py-px border rounded-sm flex-shrink-0 {pill_class}",
                 style: "{pill_style} letter-spacing: 0.12em;",
                 "{pill_text}"
             }

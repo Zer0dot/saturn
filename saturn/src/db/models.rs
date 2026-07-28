@@ -24,10 +24,11 @@ pub struct UserRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
-    Idle,       // Waiting for messages
-    Executing,  // Currently processing (prevents double-dispatch)
-    Errored,    // Halted after a genai error; clears via POST /agents/:id/retry
-    Terminated, // Done or expired
+    Idle,         // Waiting for messages
+    Executing,    // Currently processing (prevents double-dispatch)
+    Reconnecting, // Mid-turn, LLM unreachable; executor retries with backoff
+    Errored,      // Halted after a genai error; clears via POST /agents/:id/retry
+    Terminated,   // Done or expired
 }
 
 impl AgentStatus {
@@ -35,6 +36,7 @@ impl AgentStatus {
         match self {
             Self::Idle => "idle",
             Self::Executing => "executing",
+            Self::Reconnecting => "reconnecting",
             Self::Errored => "errored",
             Self::Terminated => "terminated",
         }
@@ -47,6 +49,7 @@ impl std::str::FromStr for AgentStatus {
         match s {
             "idle" => Ok(Self::Idle),
             "executing" => Ok(Self::Executing),
+            "reconnecting" => Ok(Self::Reconnecting),
             "errored" => Ok(Self::Errored),
             "terminated" => Ok(Self::Terminated),
             _ => Err(()),

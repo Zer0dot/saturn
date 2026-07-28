@@ -635,16 +635,10 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     warn!("Agent {} error: {}", agent_id, e);
                 }
 
-                // Flip Executing→Idle only if still Executing — a mid-turn
+                // Flip to Idle only from a mid-turn status (Executing OR
+                // Reconnecting — a turn can end mid-backoff); a mid-turn
                 // terminate already moved it to Terminated; don't clobber that.
-                match db::transition_agent_status(
-                    &ctx.pool,
-                    &agent_id,
-                    AgentStatus::Executing,
-                    AgentStatus::Idle,
-                )
-                .await
-                {
+                match db::transition_turn_end_to_idle(&ctx.pool, &agent_id).await {
                     Ok(true) => {
                         idle_set.store(true, Ordering::Release);
                         events::emit(
@@ -659,7 +653,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                         // Likely terminated mid-turn; set idle_set so guard skips it.
                         idle_set.store(true, Ordering::Release);
                         debug!(
-                            "Agent {} no longer Executing after turn (likely terminated mid-turn)",
+                            "Agent {} no longer mid-turn after turn (likely terminated mid-turn)",
                             agent_id
                         );
                     }
@@ -668,7 +662,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             });
 
             // Guard task: if the worker panicked or never flipped idle, reset
-            // Executing→Idle so the agent can be retried; no-op when idle_set.
+            // mid-turn status→Idle so the agent can be retried; no-op when idle_set.
             let guard_events = events.clone();
             tokio::spawn(async move {
                 let panicked = handle.await.is_err();
@@ -683,14 +677,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                     );
                     for (attempt, delay_ms) in [100u64, 500, 2000].iter().enumerate() {
                         tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-                        match db::transition_agent_status(
-                            &pool_guard,
-                            &agent_id_guard,
-                            AgentStatus::Executing,
-                            AgentStatus::Idle,
-                        )
-                        .await
-                        {
+                        match db::transition_turn_end_to_idle(&pool_guard, &agent_id_guard).await {
                             Ok(true) => {
                                 info!(
                                     "Guard reset agent {} to idle (attempt {})",

@@ -67,6 +67,7 @@ fn ForkRow(id: String, title: String, status: AgentStatus) -> Element {
 
     let dot_color = match status {
         AgentStatus::Executing => "#e89a3c",
+        AgentStatus::Reconnecting => "#d4a857",
         AgentStatus::Errored => "#ff9a3c",
         AgentStatus::Idle => "#ede4c8",
         AgentStatus::Terminated => "#7c8699",

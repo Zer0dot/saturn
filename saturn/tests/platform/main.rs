@@ -5,6 +5,7 @@ mod compaction_tail;
 mod dispatcher_pause;
 mod genai_error_catch;
 mod history_seq_emit;
+mod llm_reconnect;
 mod mcp_supervisor;
 mod model_context_settings;
 mod model_discovery;
