@@ -46,6 +46,19 @@ fn should_take_over(has_active: bool, composer_empty: bool, force_open: bool) ->
     has_active && (composer_empty || force_open)
 }
 
+/// Esc in the composer: dismiss the topmost UI layer, regardless of agent
+/// status — interrupting is the STOP button's job, not Esc's.
+fn apply_composer_escape(ui: &mut UiState) {
+    if ui.agent_launcher_open {
+        ui.agent_launcher_open = false;
+    } else if ui.creating_node.is_some() {
+        ui.creating_node = None;
+    } else if ui.agent_panel_open || ui.sidebar_open {
+        ui.agent_panel_open = false;
+        ui.sidebar_open = false;
+    }
+}
+
 #[component]
 pub fn MessageInput(agent_id: String) -> Element {
     let mut input_text = use_signal(String::new);
@@ -629,48 +642,12 @@ pub fn MessageInput(agent_id: String) -> Element {
                         }
                     },
                     onkeydown: move |evt| {
-                        // Esc: stop if executing, else close panel — duplicates the window
+                        // Esc dismisses UI only — never interrupts an executing agent
+                        // (the header STOP button owns that). Duplicates the window
                         // handler, which skips when the textarea has focus.
                         if evt.key() == Key::Escape {
-                            let executing = graph
-                                .read()
-                                .nodes
-                                .get(&*aid.read())
-                                .map(|n| matches!(n.status, AgentStatus::Executing))
-                                .unwrap_or(false);
                             evt.prevent_default();
-                            if executing {
-                                let id = aid.read().clone();
-                                wasm_bindgen_futures::spawn_local(async move {
-                                    match api::stop_agent(&id).await {
-                                        Ok(resp) => {
-                                            let msg = if resp.was_executing {
-                                                "Stopped"
-                                            } else {
-                                                "Already idle"
-                                            };
-                                            toasts.write().push(ToastKind::Info, msg);
-                                        }
-                                        Err(e) => {
-                                            crate::helpers::errors::report_api_error(
-                                                &mut toasts,
-                                                "Stop agent",
-                                                e,
-                                            );
-                                        }
-                                    }
-                                });
-                            } else {
-                                let mut ui_w = ui.write();
-                                if ui_w.agent_launcher_open {
-                                    ui_w.agent_launcher_open = false;
-                                } else if ui_w.creating_node.is_some() {
-                                    ui_w.creating_node = None;
-                                } else if ui_w.agent_panel_open || ui_w.sidebar_open {
-                                    ui_w.agent_panel_open = false;
-                                    ui_w.sidebar_open = false;
-                                }
-                            }
+                            apply_composer_escape(&mut ui.write());
                             return;
                         }
                         if evt.key() == Key::Enter && !evt.modifiers().shift() {
@@ -927,5 +904,50 @@ mod tests {
         assert!(should_take_over(true, false, true));
         assert!(!should_take_over(true, false, false));
         assert!(!should_take_over(false, true, true));
+    }
+
+    // Pins the regression: Esc with the chat panel open used to stop an
+    // executing agent; it must only close the panel.
+    #[test]
+    fn composer_escape_closes_open_panel() {
+        let mut ui = UiState {
+            agent_panel_open: true,
+            sidebar_open: true,
+            ..Default::default()
+        };
+        apply_composer_escape(&mut ui);
+        assert!(!ui.agent_panel_open);
+        assert!(!ui.sidebar_open);
+    }
+
+    #[test]
+    fn composer_escape_dismisses_overlays_before_panel() {
+        let mut ui = UiState {
+            agent_panel_open: true,
+            agent_launcher_open: true,
+            creating_node: Some("agent"),
+            sidebar_open: false,
+            ..Default::default()
+        };
+        apply_composer_escape(&mut ui);
+        assert!(!ui.agent_launcher_open);
+        assert!(ui.agent_panel_open);
+        apply_composer_escape(&mut ui);
+        assert!(ui.creating_node.is_none());
+        assert!(ui.agent_panel_open);
+        apply_composer_escape(&mut ui);
+        assert!(!ui.agent_panel_open);
+    }
+
+    #[test]
+    fn composer_escape_noop_when_nothing_open() {
+        let mut ui = UiState {
+            agent_panel_open: false,
+            sidebar_open: false,
+            ..Default::default()
+        };
+        let before = ui.clone();
+        apply_composer_escape(&mut ui);
+        assert_eq!(ui, before);
     }
 }
