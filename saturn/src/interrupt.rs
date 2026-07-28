@@ -1,7 +1,8 @@
 //! Per-agent interrupt signaling.
 //!
-//! Three emitters wake an executing agent: user priority POST, schedule
-//! fires, and operator stop/terminate. All go through this single helper
+//! Emitters that wake an executing agent: user priority POST, schedule
+//! fires, callback answers/failure notices delivered to a waiting asker,
+//! and operator stop/terminate. All go through this single helper
 //! so interrupt semantics (a watch channel guarded by a Mutex) live in one
 //! place; the carried `InterruptCause` picks the history framing on fire.
 

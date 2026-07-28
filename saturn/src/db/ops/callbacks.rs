@@ -509,6 +509,7 @@ pub async fn fail_pending_obligations(
     pool: &SqlitePool,
     dead_agent_id: &str,
     reason: ObligationFailReason,
+    interrupt_map: &crate::InterruptMap,
 ) -> Result<Vec<Callback>, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
@@ -535,6 +536,14 @@ pub async fn fail_pending_obligations(
         // Inbox notify agent askers only; user/system askers have no inbox
         // (user askers get `UserCallbackFailed` SSE from the lifecycle layer).
         if let MessageSender::Agent(asker_agent) = &callback.asker {
+            // Failure notices wake a mid-turn asker like priority messages.
+            // Signal pre-commit: the row is invisible until COMMIT, so the
+            // dispatcher can't start a turn for it before the signal lands.
+            crate::interrupt::signal(
+                interrupt_map,
+                asker_agent,
+                crate::interrupt::InterruptCause::PriorityMessage,
+            );
             let msg_id = new_id();
             let ts = now();
             // Raw insert (create_message can't run mid-transaction). Explicit
@@ -736,4 +745,31 @@ pub async fn list_callbacks_for_user(
         .fetch_all(pool)
         .await
         .map(|rows| rows.into_iter().map(row_to_callback).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Source-level check (race not behaviorally exercisable): the asker's
+    /// interrupt signal MUST precede the callback_failed INSERT — post-commit
+    /// signaling lets the dispatcher consume the notice on an aborted turn.
+    #[test]
+    fn obligation_failure_signal_precedes_message_insert() {
+        let src = include_str!("callbacks.rs");
+        let body = src
+            .split("pub async fn fail_pending_obligations")
+            .nth(1)
+            .and_then(|s| s.split("\npub async fn ").next())
+            .expect("fail_pending_obligations present in source");
+        let signal_at = body
+            .find("interrupt::signal(")
+            .expect("fail_pending_obligations must signal the asker interrupt");
+        let insert_at = body
+            .find("INSERT INTO messages")
+            .expect("fail_pending_obligations must insert the notice");
+        assert!(
+            signal_at < insert_at,
+            "interrupt::signal must precede the callback_failed insert \
+             (signal@{signal_at} vs insert@{insert_at})"
+        );
+    }
 }

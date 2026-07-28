@@ -515,7 +515,7 @@ Terminates the agent and fails any pending callback obligations it holds.
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents. Any pending user-facing callbacks (from `ask_user`) are also cancelled. Pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) are failed with reason `asker_terminated` — responders get a `callback_failed` inbox message, and ephemeral responder forks cascade auto-termination down any chained subtree.
+**Behavior:** Emits `agent.terminated` SSE event. Any pending callback obligations (where this agent is `to_agent`) are failed, sending `callback_failed` messages to the waiting agents and signaling their interrupt channels so mid-turn askers can re-plan immediately. Any pending user-facing callbacks (from `ask_user`) are also cancelled. Pending outbound asks (where the agent appears as `asker.kind = "agent"` with matching `asker.id`) are failed with reason `asker_terminated` — responders get a `callback_failed` inbox message, and ephemeral responder forks cascade auto-termination down any chained subtree.
 
 ---
 
@@ -567,7 +567,7 @@ Halts the agent's current activity without terminating it. Fails the agent's pen
 
 **Status:** 200, 404 (`not_found`), 409 (`already_terminated`), 500
 
-**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; user-asker callbacks additionally emit `user.callback_failed`. If the agent was executing, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk / during tool execution). Does **not** transition status — the executor's post-turn cleanup flips Executing→Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
+**Behavior:** Emits `agent.stopped { id, was_executing }`. Each failed obligation emits `callback.failed { reason: "responder_stopped" }`; agent askers get a `callback_failed` inbox message plus an interrupt-channel signal; user-asker callbacks additionally emit `user.callback_failed`. If the agent was executing, an `agent.interrupted { cause: "operator_stop" }` follows at the next interrupt-check point in the executor (pre-LLM / stream-connection / per-chunk / during tool execution). Does **not** transition status — the executor's post-turn cleanup flips Executing→Idle when the interrupted turn returns. Does **not** clean up workspace or fail outgoing asks (other agents' obligations to this one stay valid).
 
 ---
 
@@ -823,7 +823,7 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 
 **Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Without `callback_id`: creates a `priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
+**Behavior:** Without `callback_id`: creates a `priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message, and signals the asker's interrupt channel — answers get priority treatment on both the inbox and priority endpoints. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
 
 The `priority` type is source-agnostic — schedule fires (and any future emitter that needs to wake an executing agent) use the same type. The `MessageSender` field on `message.sent` distinguishes origin.
 
@@ -843,7 +843,7 @@ Deletes an unprocessed message from the agent's inbox.
 **Status:** 200, 403 (`wrong_agent`), 404 (`not_found`), 409 (`already_processed`), 500
 
 **Behavior:** If the deleted message was a `callback_request`, the linked callback is transitioned to `failed`, a `CallbackFailed` SSE event is emitted (`reason: "Message deleted before processing"`), and the asker is notified per its kind:
-- **Agent-asker:** a `callback_failed` message is written to the asker's inbox (links back via `callback_id`).
+- **Agent-asker:** a `callback_failed` message is written to the asker's inbox (links back via `callback_id`) and the asker's interrupt channel is signaled so a mid-turn asker can re-plan immediately.
 - **User-asker:** a `UserCallbackFailed` SSE event fires (users have no inbox).
 - **System-asker:** no notification (no inbox, no user-facing observer); the auto-terminate cascade below handles cleanup.
 

@@ -1917,10 +1917,14 @@ async fn fail_pending_obligations_writes_callback_failed_message_with_typed_send
     .await
     .unwrap();
 
-    let failed =
-        db::fail_pending_obligations(&pool, &responder.id, db::ObligationFailReason::Terminated)
-            .await
-            .unwrap();
+    let failed = db::fail_pending_obligations(
+        &pool,
+        &responder.id,
+        db::ObligationFailReason::Terminated,
+        &crate::common::empty_interrupt_map(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         failed.len(),
         1,
@@ -1982,10 +1986,14 @@ async fn fail_pending_obligations_skips_message_insert_for_user_asker() {
     .unwrap();
 
     // Simulate fork termination's obligation-fail step.
-    let failed =
-        db::fail_pending_obligations(&pool, &fork.id, db::ObligationFailReason::Terminated)
-            .await
-            .unwrap();
+    let failed = db::fail_pending_obligations(
+        &pool,
+        &fork.id,
+        db::ObligationFailReason::Terminated,
+        &crate::common::empty_interrupt_map(),
+    )
+    .await
+    .unwrap();
     assert_eq!(failed.len(), 1, "the user's pending ask is failed");
     assert_eq!(failed[0].id, cb.id);
 

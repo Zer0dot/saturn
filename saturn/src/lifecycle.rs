@@ -80,7 +80,9 @@ async fn fail_obligations_and_emit(
     agent_id: &str,
     reason: db::ObligationFailReason,
 ) -> Result<usize, sqlx::Error> {
-    let obligations = db::fail_pending_obligations(pool, agent_id, reason).await?;
+    // Agent askers' interrupt channels are signaled inside
+    // fail_pending_obligations, pre-commit (signal-before-create).
+    let obligations = db::fail_pending_obligations(pool, agent_id, reason, interrupt_map).await?;
     for cb in &obligations {
         // Cascades auto-termination to agent-askers whose spawn_callback matches
         // this failed callback — without it, an ephemeral fork with nothing

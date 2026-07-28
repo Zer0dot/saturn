@@ -459,6 +459,13 @@ async fn handle_callback_response(
         callback.purpose.as_deref(),
     );
     let sender = MessageSender::User(user.id.clone());
+    // Answers get priority treatment: wake a mid-turn asker. Signal BEFORE
+    // creating the message (same dispatcher race as post_message_impl).
+    crate::interrupt::signal(
+        &state.interrupt_map,
+        agent_id,
+        crate::interrupt::InterruptCause::PriorityMessage,
+    );
     match db::create_message(
         &state.pool,
         &sender,
@@ -587,6 +594,12 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
     // Notify asker: agent → inbox message; user → SSE (no inbox); system → nothing.
     match &cb.asker {
         crate::db::MessageSender::Agent(asker_agent) => {
+            // Failure notices wake a mid-turn asker like priority; signal first.
+            crate::interrupt::signal(
+                &state.interrupt_map,
+                asker_agent,
+                crate::interrupt::InterruptCause::PriorityMessage,
+            );
             let _ = db::create_message(
                 &state.pool,
                 &MessageSender::Agent(msg.to_agent.clone()),
@@ -892,6 +905,50 @@ mod tests {
             "interrupt::signal must precede db::create_message in post_message_impl \
              (signal@{signal_at} vs create@{create_at}) — otherwise the priority signal \
              races onto the turn dispatched to process the message and aborts it"
+        );
+    }
+
+    /// Same signal-before-create invariant for ask_user answer delivery.
+    #[test]
+    fn callback_answer_signal_precedes_message_create() {
+        let src = include_str!("messages.rs");
+        let body = src
+            .split("async fn handle_callback_response")
+            .nth(1)
+            .and_then(|s| s.split("\nasync fn ").next())
+            .expect("handle_callback_response present in source");
+        let signal_at = body
+            .find("interrupt::signal(")
+            .expect("handle_callback_response must signal the asker interrupt");
+        let create_at = body
+            .find("db::create_message(")
+            .expect("handle_callback_response must create the message");
+        assert!(
+            signal_at < create_at,
+            "interrupt::signal must precede db::create_message in handle_callback_response \
+             (signal@{signal_at} vs create@{create_at})"
+        );
+    }
+
+    /// Same signal-before-create invariant for the inbox-delete cascade.
+    #[test]
+    fn cascade_failure_signal_precedes_message_create() {
+        let src = include_str!("messages.rs");
+        let body = src
+            .split("async fn apply_inbox_message_cascade")
+            .nth(1)
+            .and_then(|s| s.split("\nasync fn ").next())
+            .expect("apply_inbox_message_cascade present in source");
+        let signal_at = body
+            .find("interrupt::signal(")
+            .expect("apply_inbox_message_cascade must signal the asker interrupt");
+        let create_at = body
+            .find("db::create_message(")
+            .expect("apply_inbox_message_cascade must create the message");
+        assert!(
+            signal_at < create_at,
+            "interrupt::signal must precede db::create_message in apply_inbox_message_cascade \
+             (signal@{signal_at} vs create@{create_at})"
         );
     }
 }

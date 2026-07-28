@@ -80,6 +80,33 @@ async fn stop_executing_agent_signals_interrupt_channel() {
 }
 
 #[tokio::test]
+async fn stop_signals_asker_priority_interrupt_on_failed_obligation() {
+    let pool = crate::common::test_pool().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let _cb = crate::common::create_test_callback(&pool, &asker.id, Some(&responder.id), 30).await;
+
+    let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(64);
+    let imap = crate::common::empty_interrupt_map();
+    let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
+    imap.lock().unwrap().insert(asker.id.clone(), tx);
+
+    lifecycle::stop_agent(&pool, &events_tx, &test_workspace(), &imap, &responder.id)
+        .await
+        .unwrap();
+
+    assert!(
+        rx.has_changed().unwrap(),
+        "asker channel must be signaled when its obligation fails on stop"
+    );
+    assert_eq!(
+        *rx.borrow_and_update(),
+        Some(InterruptCause::PriorityMessage),
+        "failure notice must wake the asker as a priority merge"
+    );
+}
+
+#[tokio::test]
 async fn stop_emits_agent_stopped_sse_with_was_executing_flag() {
     let pool = crate::common::test_pool().await;
     let idle_agent = crate::common::create_test_agent(&pool, "idle_one", None).await;

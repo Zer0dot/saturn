@@ -62,9 +62,14 @@ async fn resolution_metadata_populated() {
 
     // fail_pending_obligations → responder_terminated.
     let c3 = mk(Some("q")).await;
-    db::fail_pending_obligations(&pool, &responder.id, ObligationFailReason::Terminated)
-        .await
-        .unwrap();
+    db::fail_pending_obligations(
+        &pool,
+        &responder.id,
+        ObligationFailReason::Terminated,
+        &crate::common::empty_interrupt_map(),
+    )
+    .await
+    .unwrap();
     let g3 = db::get_callback(&pool, &c3.id).await.unwrap().unwrap();
     assert!(g3.resolved_at.is_some());
     assert_eq!(g3.fail_reason.as_deref(), Some("responder_terminated"));
