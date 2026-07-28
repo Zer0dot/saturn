@@ -48,6 +48,10 @@ pub struct Config {
     /// Max agents on the canvas (from `--cap` / `SATURN_CAP`). `Some(0)` =
     /// uncapped; `None` = the image's baked default.
     pub cap: Option<u32>,
+    /// Requested `/data` image size in GiB (from `--size` /
+    /// SATURN_DATA_SIZE_GIB). Grow-only; `None` = keep the current size
+    /// (8 GiB default on first boot).
+    pub data_size_gib: Option<u64>,
 }
 
 impl Config {
@@ -110,6 +114,12 @@ impl Config {
                     anyhow::anyhow!("SATURN_CAP={raw:?} is not a valid value: {e}")
                 })?),
             },
+            data_size_gib: match get("SATURN_DATA_SIZE_GIB") {
+                None => None,
+                Some(raw) => Some(raw.parse().map_err(|e| {
+                    anyhow::anyhow!("SATURN_DATA_SIZE_GIB={raw:?} is not a valid value: {e}")
+                })?),
+            },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -127,12 +137,16 @@ impl Config {
         data_dir: Option<PathBuf>,
         mounts: Vec<String>,
         cap: Option<u32>,
+        data_size_gib: Option<u64>,
     ) -> Result<()> {
         if let Some(p) = port {
             self.port = p;
         }
         if cap.is_some() {
             self.cap = cap;
+        }
+        if data_size_gib.is_some() {
+            self.data_size_gib = data_size_gib;
         }
         if let Some(i) = image {
             self.image = i;
@@ -169,6 +183,9 @@ impl Config {
         }
         if self.mem_mib == 0 {
             anyhow::bail!("mem must be >= 1 MiB, got 0 (SATURN_MEM_MIB / --mem)");
+        }
+        if self.data_size_gib == Some(0) {
+            anyhow::bail!("data size must be >= 1 GiB, got 0 (SATURN_DATA_SIZE_GIB / --size)");
         }
         Ok(())
     }
@@ -402,9 +419,34 @@ mod tests {
         assert!(cfg(&[("SATURN_CAP", "lots")]).is_err());
 
         let mut c = cfg(&[("SATURN_CAP", "30")]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![], Some(20))
+        c.apply_overrides(None, None, None, None, None, vec![], Some(20), None)
             .unwrap();
         assert_eq!(c.cap, Some(20));
+    }
+
+    #[test]
+    fn data_size_parses_from_env_and_flag_wins() {
+        assert_eq!(cfg(&[]).unwrap().data_size_gib, None);
+        assert_eq!(
+            cfg(&[("SATURN_DATA_SIZE_GIB", "32")])
+                .unwrap()
+                .data_size_gib,
+            Some(32)
+        );
+        assert!(cfg(&[("SATURN_DATA_SIZE_GIB", "lots")]).is_err());
+
+        let mut c = cfg(&[("SATURN_DATA_SIZE_GIB", "32")]).unwrap();
+        c.apply_overrides(None, None, None, None, None, vec![], None, Some(64))
+            .unwrap();
+        assert_eq!(c.data_size_gib, Some(64));
+    }
+
+    #[test]
+    fn zero_data_size_flag_is_rejected() {
+        let mut c = cfg(&[]).unwrap();
+        assert!(c
+            .apply_overrides(None, None, None, None, None, vec![], None, Some(0))
+            .is_err());
     }
 
     #[test]
@@ -502,6 +544,7 @@ mod tests {
             ("SATURN_PORT", "port"),
             ("SATURN_CPUS", "cpus"),
             ("SATURN_MEM_MIB", "mem"),
+            ("SATURN_DATA_SIZE_GIB", "data size"),
         ] {
             let err = cfg(&[(k, "0")]).unwrap_err();
             assert!(
@@ -514,7 +557,7 @@ mod tests {
     #[test]
     fn flags_win_over_env() {
         let mut c = cfg(&[("SATURN_PORT", "9000"), ("SATURN_CPUS", "8")]).unwrap();
-        c.apply_overrides(Some(7000), None, None, None, None, vec![], None)
+        c.apply_overrides(Some(7000), None, None, None, None, vec![], None, None)
             .unwrap();
         assert_eq!(c.port, 7000, "flag must override env");
         assert_eq!(c.cpus, 8, "untouched knob keeps its env value");
@@ -524,7 +567,7 @@ mod tests {
     fn zero_flag_override_is_rejected() {
         let mut c = cfg(&[]).unwrap();
         assert!(c
-            .apply_overrides(Some(0), None, None, None, None, vec![], None)
+            .apply_overrides(Some(0), None, None, None, None, vec![], None, None)
             .is_err());
     }
 
@@ -558,6 +601,7 @@ mod tests {
             None,
             vec![flag_host.to_str().unwrap().to_string()],
             None,
+            None,
         )
         .unwrap();
         assert_eq!(c.mounts.len(), 1);
@@ -571,7 +615,7 @@ mod tests {
     fn no_flag_mounts_keeps_env_mounts() {
         let env_host = scratch();
         let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![], None)
+        c.apply_overrides(None, None, None, None, None, vec![], None, None)
             .unwrap();
         assert_eq!(c.mounts.len(), 1);
         assert_eq!(c.mounts[0].host, env_host);

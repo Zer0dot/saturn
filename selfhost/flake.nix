@@ -43,7 +43,7 @@
               pkgs.openssl
               pkgs.iproute2
               pkgs.curl
-              pkgs.e2fsprogs # mkfs.ext4 for the /data block image
+              pkgs.e2fsprogs # mkfs.ext4/e2fsck/resize2fs for the /data block image
               pkgs.passt # userspace net backend (disables TSI, isolates loopback)
             ];
 

@@ -97,16 +97,20 @@ mapfile -t libkrun_so < <(compgen -G "${PREFIX}/lib*/libkrun.so.1")
 mapfile -t libkrunfw_so < <(compgen -G "${PREFIX}/lib*/libkrunfw.so.5")
 cp -L "${libkrun_so[0]}" "${APPDIR}/usr/lib/libkrun.so.1"
 cp -L "${libkrunfw_so[0]}" "${APPDIR}/usr/lib/libkrunfw.so.5"
-cp -L "$(command -v mkfs.ext4)" "${APPDIR}/usr/sbin/mkfs.ext4"
+# mkfs.ext4 formats /data on first boot; e2fsck + resize2fs grow it in place
+# for --size. All three resolve via APPDIR/usr/sbin at runtime.
+for tool in mkfs.ext4 e2fsck resize2fs; do
+    cp -L "$(command -v "${tool}")" "${APPDIR}/usr/sbin/${tool}"
+done
 
 echo "→ bundle transitive libraries"
-# Everything ldd resolves for our three ELFs EXCEPT the glibc family — bundling
+# Everything ldd resolves for our bundled ELFs EXCEPT the glibc family — bundling
 # glibc without its matching ld-linux breaks newer hosts. libkrun must resolve
 # during discovery, so point ldd's search path at the build prefix.
 # Each name is anchored through ".so" — a bare "libc" prefix would also swallow
 # libcap-ng and libcom_err, silently dropping them from the bundle.
 glibc_denylist='^(libc\.so|libm\.so|libpthread\.so|libdl\.so|librt\.so|libresolv\.so|libgcc_s\.so|ld-linux)'
-for elf in "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/sbin/mkfs.ext4" "${APPDIR}/usr/lib/libkrun.so.1"; do
+for elf in "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}"/usr/sbin/* "${APPDIR}/usr/lib/libkrun.so.1"; do
     LD_LIBRARY_PATH="${libdir}" ldd "${elf}" | awk '/=> \//{print $3}' | while read -r dep; do
         base="$(basename "${dep}")"
         if [[ "${base}" =~ ${glibc_denylist} ]]; then continue; fi
@@ -116,7 +120,7 @@ done
 
 echo "→ patch RUNPATHs"
 patchelf --set-rpath '$ORIGIN/../lib' \
-    "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/bin/passt" "${APPDIR}/usr/sbin/mkfs.ext4"
+    "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/bin/passt" "${APPDIR}"/usr/sbin/*
 for lib in "${APPDIR}"/usr/lib/*.so*; do
     patchelf --set-rpath '$ORIGIN' "${lib}"
 done
@@ -145,7 +149,7 @@ saturn-selfhost bundled components (${ARCH}):
   libkrun    ${LIBKRUN_REF} (built from source, BLK=1 NET=1) — Apache-2.0
   libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt) — GPL-2.0-only, contains the Linux kernel
   passt      ${PASST_VERSION} (built from source) — GPL-2.0-or-later / BSD-3-Clause
-  mkfs.ext4  e2fsprogs ${e2fsprogs_version} (from ${UBUNTU_BASE}) — GPL-2.0
+  mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${e2fsprogs_version} (from ${UBUNTU_BASE}) — GPL-2.0
 Complete corresponding source: see the release notes of this version.
 EOF
 
@@ -160,7 +164,7 @@ readelf -d "${APPDIR}/usr/bin/saturn-selfhost" | grep -Eq 'R(UN)?PATH.*\$ORIGIN/
 # a dep that resolves from the build host's system paths means the bundle is
 # incomplete — it happens to work here and breaks on a host without that lib.
 for elf in "${APPDIR}/usr/bin/saturn-selfhost" "${APPDIR}/usr/bin/passt" \
-    "${APPDIR}/usr/sbin/mkfs.ext4" "${APPDIR}"/usr/lib/*.so*; do
+    "${APPDIR}"/usr/sbin/* "${APPDIR}"/usr/lib/*.so*; do
     while read -r dep; do
         base="$(basename "${dep}")"
         if [[ "${base}" =~ ${glibc_denylist} ]]; then continue; fi

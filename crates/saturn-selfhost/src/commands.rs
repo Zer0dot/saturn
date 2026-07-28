@@ -531,8 +531,9 @@ pub fn up(cfg: &Config) -> Result<()> {
         println!("image unpacked → {}", cfg.image_dir.display());
     }
 
-    // First run creates the /data ext4 image; later runs reuse it (persistent).
-    crate::disk::ensure_ext4(&cfg.data_image())?;
+    // First run creates the /data ext4 image; later runs reuse it (persistent)
+    // and `--size` can grow it in place before boot.
+    crate::disk::ensure_ext4(&cfg.data_image(), cfg.data_size_gib)?;
 
     // Preserve the previous boot's console before libkrun truncates it.
     rotate_prev_log(&cfg.log_file());
@@ -849,6 +850,7 @@ mod tests {
             mounts: vec![],
             rust_log: None,
             cap: None,
+            data_size_gib: None,
         }
     }
 

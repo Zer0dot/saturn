@@ -65,6 +65,10 @@ struct Cli {
     /// default 50).
     #[arg(long = "cap", global = true, value_name = "AGENTS")]
     cap: Option<u32>,
+    /// Size of the /data image in GiB (overrides SATURN_DATA_SIZE_GIB; default
+    /// 8). Grows an existing image in place; shrinking is refused.
+    #[arg(long = "size", global = true, value_name = "GIB")]
+    data_size_gib: Option<u64>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
         cli.data_dir,
         cli.mount,
         cli.cap,
+        cli.data_size_gib,
     )?;
 
     // Every fd-heavy path (image pull/unpack under up AND update, the VM fork,

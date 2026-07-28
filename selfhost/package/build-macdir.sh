@@ -141,11 +141,13 @@ stage_gvproxy() {
 # mke2fs). mke2fs run as argv[0]=mkfs.ext4 auto-selects ext4, so the packaged
 # copy is mke2fs itself under that name. Stamp keyed on version so a bump rebuilds.
 stage_e2fsprogs() {
-    echo "→ e2fsprogs ${E2FSPROGS_VERSION} (source → mke2fs)"
+    echo "→ e2fsprogs ${E2FSPROGS_VERSION} (source → mke2fs + e2fsck + resize2fs)"
     local stamp="${BUILD_DIR}/e2fsprogs.stamp"
     local built="${BUILD_DIR}/e2fsprogs-build/misc/mke2fs"
+    local fsck="${BUILD_DIR}/e2fsprogs-build/e2fsck/e2fsck"
+    local resize="${BUILD_DIR}/e2fsprogs-build/resize/resize2fs"
     if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${E2FSPROGS_VERSION}" ] &&
-        [ -f "${built}" ]; then return 0; fi
+        [ -f "${built}" ] && [ -f "${fsck}" ] && [ -f "${resize}" ]; then return 0; fi
     local tgz="${BUILD_DIR}/e2fsprogs-${E2FSPROGS_VERSION}.tar.gz"
     [ -f "${tgz}" ] || curl -fL --retry 3 -o "${tgz}" "${E2FSPROGS_URL}"
     verify_sha256 "${tgz}" "${E2FSPROGS_SHA256}"
@@ -156,8 +158,8 @@ stage_e2fsprogs() {
         "${BUILD_DIR}/e2fsprogs-src/configure" \
             --disable-nls --disable-fuse2fs --disable-testio-debug &&
         make -j"$(sysctl -n hw.ncpu)" )
-    [ -f "${built}" ] ||
-        { echo "ERROR: e2fsprogs build did not emit misc/mke2fs" >&2; exit 1; }
+    [ -f "${built}" ] && [ -f "${fsck}" ] && [ -f "${resize}" ] ||
+        { echo "ERROR: e2fsprogs build did not emit mke2fs/e2fsck/resize2fs" >&2; exit 1; }
     echo "${E2FSPROGS_VERSION}" >"${stamp}"
 }
 
@@ -183,6 +185,9 @@ stage_assemble() {
     cp "${BUILD_DIR}/gvproxy" "${DIST}/libexec/gvproxy"
     # mke2fs invoked as mkfs.ext4 (argv[0]) auto-selects ext4 — copy, not link.
     cp "${BUILD_DIR}/e2fsprogs-build/misc/mke2fs" "${DIST}/sbin/mkfs.ext4"
+    # e2fsck + resize2fs grow the /data image in place for --size.
+    cp "${BUILD_DIR}/e2fsprogs-build/e2fsck/e2fsck" "${DIST}/sbin/e2fsck"
+    cp "${BUILD_DIR}/e2fsprogs-build/resize/resize2fs" "${DIST}/sbin/resize2fs"
     # macOS has no /etc/mke2fs.conf; bundle it so a run can set MKE2FS_CONFIG at it
     # instead of falling back to mke2fs's built-in feature defaults.
     mkdir -p "${DIST}/share"
@@ -206,7 +211,7 @@ stage_bundle_libs() {
         changed=0
         local macho
         for macho in "${DIST}/bin/saturn" "${DIST}/libexec/gvproxy" \
-            "${DIST}/sbin/mkfs.ext4" "${DIST}"/lib/*.dylib; do
+            "${DIST}"/sbin/* "${DIST}"/lib/*.dylib; do
             [ -e "${macho}" ] || continue
             [ -L "${macho}" ] && continue    # base-name symlinks alias real dylibs
             local dep
@@ -241,13 +246,13 @@ stage_linkage_and_sign() {
         install_name_tool -add_rpath "@loader_path" "${lib}" 2>/dev/null || true
     done
     local macho
-    for macho in "${DIST}/bin/saturn" "${DIST}/libexec/gvproxy" "${DIST}/sbin/mkfs.ext4"; do
+    for macho in "${DIST}/bin/saturn" "${DIST}/libexec/gvproxy" "${DIST}"/sbin/*; do
         install_name_tool -add_rpath "@loader_path/../lib" "${macho}" 2>/dev/null || true
     done
 
     echo "→ self-check (otool)"
     for macho in "${DIST}/bin/saturn" "${DIST}/libexec/gvproxy" \
-        "${DIST}/sbin/mkfs.ext4" "${DIST}"/lib/*.dylib; do
+        "${DIST}"/sbin/* "${DIST}"/lib/*.dylib; do
         [ -L "${macho}" ] && continue
         local dep
         while read -r dep; do
@@ -260,7 +265,7 @@ stage_linkage_and_sign() {
 
     # Sign every Mach-O ad-hoc; the entitlement rides only the final executable
     # that calls into Hypervisor.framework. Sign dylibs first, the binary LAST.
-    for lib in "${DIST}"/lib/*.dylib "${DIST}/libexec/gvproxy" "${DIST}/sbin/mkfs.ext4"; do
+    for lib in "${DIST}"/lib/*.dylib "${DIST}/libexec/gvproxy" "${DIST}"/sbin/*; do
         [ -L "${lib}" ] && continue      # signing follows the symlink to the real file
         codesign --force --timestamp=none -s - "${lib}"
     done
@@ -300,7 +305,7 @@ saturn bundled components (${MAC_ARCH}-apple):
   libkrun    ${LIBKRUN_REF} (built from source, BLK=1 NET=1) — Apache-2.0
   libkrunfw  ${LIBKRUNFW_VERSION} (upstream prebuilt kernel.c) — GPL-2.0-only, contains the Linux kernel
   gvproxy    ${GVPROXY_VERSION} (upstream prebuilt) — Apache-2.0
-  mkfs.ext4  e2fsprogs ${E2FSPROGS_VERSION} (built from source) — GPL-2.0
+  mkfs.ext4 / e2fsck / resize2fs  e2fsprogs ${E2FSPROGS_VERSION} (built from source) — GPL-2.0
 Complete corresponding source: see the release notes of this version.
 EOF
 }

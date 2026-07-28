@@ -16,11 +16,27 @@ saturn up
 ```
 
 The AppImage/tarball bundles `libkrun.so` (BLK=1 NET=1), `libkrunfw.so.5`,
-`passt` (the userspace network backend), and `mkfs.ext4`; `saturn up` preflights
-`/dev/kvm` + user-namespace availability and prints the exact fix for anything
-missing. Escape hatches: `SATURN_MKFS_EXT4` (explicit mkfs binary), `SATURN_PASST`
+`passt` (the userspace network backend), and `mkfs.ext4`/`e2fsck`/`resize2fs`;
+`saturn up` preflights `/dev/kvm` + user-namespace availability and prints the
+exact fix for anything missing. Escape hatches: `SATURN_MKFS_EXT4` /
+`SATURN_E2FSCK` / `SATURN_RESIZE2FS` (explicit e2fsprogs binaries), `SATURN_PASST`
 (explicit passt binary), `SATURN_FORCE_TARBALL=1` (installer skips the AppImage),
 `SATURN_VERSION` / `SATURN_INSTALL_DIR` on the installer.
+
+### Data volume size (`--size`)
+
+Agent state lives on a sparse ext4 image (`~/.saturn/data.img`, 8 GiB by
+default — apparent size only; host blocks are consumed as written). Grow it
+with:
+
+```sh
+saturn up --size 32        # GiB; env: SATURN_DATA_SIZE_GIB
+```
+
+Growth happens offline before boot (`e2fsck -f -p` + `resize2fs`) and is
+**grow-only** — a smaller value than the current image is refused. Sizing far
+beyond the host's free space is on you: ext4 will happily promise space the
+host can't back.
 
 ### Networking & isolation
 
