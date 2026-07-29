@@ -548,6 +548,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model_context_write: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         discovered_models,
         github_reconcile: saturn::github_reconcile::ReconcileCache::new(),
+        github_pat_reconcile: saturn::github_reconcile::PatReconcileCache::new(),
     };
     // Keys/models may have shifted while down — re-point any tier stuck on a
     // model that can no longer dispatch before serving.

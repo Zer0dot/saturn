@@ -132,6 +132,24 @@ pub struct GithubApp {
     pub created_at: i64,
 }
 
+/// GitHub personal access token (singleton, `id = 1`) — the advanced
+/// alternative to App auth. Coexists with the App rows; `active` picks which
+/// credential agents use. `enc_token` is ChaCha20-Poly1305 ciphertext.
+#[derive(Debug, Clone)]
+pub struct GithubPat {
+    /// The PAT, encrypted at rest.
+    pub enc_token: Vec<u8>,
+    /// Token owner's login, validated against `GET /user` at save time.
+    pub login: String,
+    /// Token owner's account id (noreply commit email).
+    pub user_id: Option<i64>,
+    /// True = agents authenticate with the PAT; false = the App (if any).
+    pub active: bool,
+    /// Saturn user who saved it.
+    pub connected_by_user_id: Option<String>,
+    pub created_at: i64,
+}
+
 /// One repo in the canvas pool agents' tokens are scoped to. `id` is GitHub's
 /// numeric repo id; `full_name` is `owner/repo`.
 #[derive(Debug, Clone, PartialEq, Serialize)]

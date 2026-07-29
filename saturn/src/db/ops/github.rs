@@ -254,6 +254,83 @@ pub async fn clear_github_app(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Fetches the stored GitHub PAT, if any. At most one row exists.
+pub async fn get_github_pat(pool: &SqlitePool) -> Result<Option<GithubPat>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (Vec<u8>, String, Option<i64>, i64, Option<String>, i64)>(
+        "SELECT enc_token, login, user_id, active, connected_by_user_id, created_at \
+         FROM github_pat WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(
+        |(enc_token, login, user_id, active, connected_by_user_id, created_at)| GithubPat {
+            enc_token,
+            login,
+            user_id,
+            active: active != 0,
+            connected_by_user_id,
+            created_at,
+        },
+    ))
+}
+
+/// Insert or replace the GitHub PAT (caller passes the encrypted token);
+/// saving activates it — a fresh token is meant to be used.
+pub async fn save_github_pat(
+    pool: &SqlitePool,
+    enc_token: &[u8],
+    login: &str,
+    user_id: Option<i64>,
+    connected_by_user_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO github_pat \
+         (id, enc_token, login, user_id, active, connected_by_user_id, created_at) \
+         VALUES (1, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(enc_token)
+    .bind(login)
+    .bind(user_id)
+    .bind(connected_by_user_id)
+    .bind(now())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Flips which credential agents use (true = PAT, false = App). No-op
+/// without a stored PAT.
+pub async fn set_github_pat_active(pool: &SqlitePool, active: bool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE github_pat SET active = ? WHERE id = 1")
+        .bind(active as i64)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Refresh the token owner's identity from a live `GET /user` (login rename).
+pub async fn update_github_pat_identity(
+    pool: &SqlitePool,
+    login: &str,
+    user_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE github_pat SET login = ?, user_id = ? WHERE id = 1")
+        .bind(login)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Forgets the stored PAT. Idempotent; auth falls back to the App (if any).
+pub async fn clear_github_pat(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM github_pat WHERE id = 1")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Fetches the canvas repo pool; empty means "inherit full installation", not "no repos".
 pub async fn get_repo_pool(pool: &SqlitePool) -> Result<Vec<GithubRepo>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, String)>(

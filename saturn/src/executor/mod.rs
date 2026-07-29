@@ -127,16 +127,68 @@ pub struct ExecutorContext {
 }
 
 impl ExecutorContext {
-    /// Mint (or reuse cached) a GitHub installation token + bot identity;
+    /// Mint (or reuse cached) a GitHub credential + commit identity;
     /// `None` (unconfigured or mint failure) degrades to "no GitHub".
     async fn resolve_github_auth(&self, agent_id: &str) -> Option<crate::github_app::GithubAuth> {
-        // No App = feature off; unreadable stored key degrades rather than mis-mints.
-        let creds = match crate::github_app::resolve_app_credentials(
+        resolve_github_auth(
             &self.pool,
-            &self.github_config,
             &self.credential_key,
+            &self.github_config,
+            &self.github_token_cache,
+            agent_id,
         )
         .await
+    }
+}
+
+/// Resolve the agent's GitHub credential: an active PAT wins over the App;
+/// otherwise mint (or reuse) an installation token scoped to pool ∪ extras.
+pub(crate) async fn resolve_github_auth(
+    pool: &sqlx::SqlitePool,
+    credential_key: &crate::credentials::CredentialKey,
+    github_config: &crate::config::GithubConfig,
+    token_cache: &crate::github_app::GithubTokenCache,
+    agent_id: &str,
+) -> Option<crate::github_app::GithubAuth> {
+    // Active PAT branch: the token IS the credential — no minting, no repo
+    // scoping (a PAT can't be down-scoped). Undecryptable = no auth, never
+    // an App fallback (which would act as a different identity).
+    let pat_row = match db::get_github_pat(pool).await {
+        Ok(p) => p,
+        // Fail closed: a DB error must not fall through to the App identity.
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read GitHub PAT; skipping GitHub auth");
+            return None;
+        }
+    };
+    if let Some(pat) = pat_row {
+        if pat.active {
+            return match crate::credentials::decrypt(credential_key, &pat.enc_token) {
+                Ok(token) => {
+                    let bot_email = match pat.user_id {
+                        Some(id) => format!("{}+{}@users.noreply.github.com", id, pat.login),
+                        None => format!("{}@users.noreply.github.com", pat.login),
+                    };
+                    Some(crate::github_app::GithubAuth {
+                        token,
+                        account_login: pat.login.clone(),
+                        bot_login: pat.login,
+                        bot_email,
+                        effective_repos: None,
+                        pat: true,
+                    })
+                }
+                Err(_) => {
+                    tracing::warn!("GitHub PAT unreadable; skipping GitHub auth this turn");
+                    None
+                }
+            };
+        }
+    }
+
+    // No App = feature off; unreadable stored key degrades rather than mis-mints.
+    let creds =
+        match crate::github_app::resolve_app_credentials(pool, github_config, credential_key).await
         {
             crate::github_app::Resolve::Resolved(c) => c,
             crate::github_app::Resolve::Unreadable => {
@@ -145,54 +197,49 @@ impl ExecutorContext {
             }
             crate::github_app::Resolve::NotProvisioned => return None,
         };
-        let inst = db::get_github_installation(&self.pool)
-            .await
-            .ok()
-            .flatten()?;
+    let inst = db::get_github_installation(pool).await.ok().flatten()?;
 
-        // Scope = canvas pool ∪ agent extras; empty pool = full installation, unscoped.
-        let pool = db::get_repo_pool(&self.pool).await.unwrap_or_default();
-        let (repo_ids, effective_repos) = if pool.is_empty() {
-            (Vec::new(), None)
-        } else {
-            let extras = db::get_agent_repo_extras(&self.pool, agent_id)
-                .await
-                .unwrap_or_default();
-            // Union by id; collect display names for the prompt disclosure.
-            let mut by_id: std::collections::BTreeMap<i64, String> =
-                std::collections::BTreeMap::new();
-            for r in pool.into_iter().chain(extras) {
-                by_id.entry(r.id).or_insert(r.full_name);
-            }
-            let ids: Vec<i64> = by_id.keys().copied().collect();
-            let names: Vec<String> = by_id.into_values().collect();
-            (ids, Some(names))
-        };
-
-        let token = match self
-            .github_token_cache
-            .get_or_mint(&creds, inst.installation_id, &repo_ids)
+    // Scope = canvas pool ∪ agent extras; empty pool = full installation, unscoped.
+    let repo_pool = db::get_repo_pool(pool).await.unwrap_or_default();
+    let (repo_ids, effective_repos) = if repo_pool.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let extras = db::get_agent_repo_extras(pool, agent_id)
             .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to mint GitHub installation token");
-                return None;
-            }
-        };
-        // Bot commit email: `{id}+{login}@users.noreply...`, slug-only if id unknown.
-        let bot_email = match inst.bot_user_id {
-            Some(id) => format!("{}+{}@users.noreply.github.com", id, inst.bot_login),
-            None => format!("{}@users.noreply.github.com", inst.bot_login),
-        };
-        Some(crate::github_app::GithubAuth {
-            token,
-            account_login: inst.account_login,
-            bot_login: inst.bot_login,
-            bot_email,
-            effective_repos,
-        })
-    }
+            .unwrap_or_default();
+        // Union by id; collect display names for the prompt disclosure.
+        let mut by_id: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
+        for r in repo_pool.into_iter().chain(extras) {
+            by_id.entry(r.id).or_insert(r.full_name);
+        }
+        let ids: Vec<i64> = by_id.keys().copied().collect();
+        let names: Vec<String> = by_id.into_values().collect();
+        (ids, Some(names))
+    };
+
+    let token = match token_cache
+        .get_or_mint(&creds, inst.installation_id, &repo_ids)
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to mint GitHub installation token");
+            return None;
+        }
+    };
+    // Bot commit email: `{id}+{login}@users.noreply...`, slug-only if id unknown.
+    let bot_email = match inst.bot_user_id {
+        Some(id) => format!("{}+{}@users.noreply.github.com", id, inst.bot_login),
+        None => format!("{}@users.noreply.github.com", inst.bot_login),
+    };
+    Some(crate::github_app::GithubAuth {
+        token,
+        account_login: inst.account_login,
+        bot_login: inst.bot_login,
+        bot_email,
+        effective_repos,
+        pat: false,
+    })
 }
 
 #[derive(Error, Debug)]
@@ -253,5 +300,147 @@ impl ExecutorContext {
             .await?;
 
         self.post_turn_cleanup(&agent, &batch, interrupted).await
+    }
+}
+
+#[cfg(test)]
+mod github_auth_tests {
+    use super::resolve_github_auth;
+    use crate::credentials::CredentialKey;
+    use crate::db;
+
+    async fn test_pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::DatabaseConfig {
+            path: dir.path().join("t.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let pool = crate::create_pool(&cfg).await.unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+        (dir, pool)
+    }
+
+    fn key() -> CredentialKey {
+        CredentialKey::from_secret("executor-github-test-secret")
+    }
+
+    #[tokio::test]
+    async fn active_pat_wins_and_carries_owner_identity() {
+        let (_d, pool) = test_pool().await;
+        let k = key();
+        let enc = crate::credentials::encrypt(&k, "ghp_test_token");
+        db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
+            .await
+            .unwrap();
+
+        let auth = resolve_github_auth(
+            &pool,
+            &k,
+            &crate::config::GithubConfig::default(),
+            &crate::github_app::GithubTokenCache::new(),
+            "agent-1",
+        )
+        .await
+        .expect("active PAT must resolve");
+        assert_eq!(auth.token, "ghp_test_token");
+        assert_eq!(auth.account_login, "octocat");
+        assert_eq!(auth.bot_login, "octocat");
+        assert_eq!(auth.bot_email, "7+octocat@users.noreply.github.com");
+        assert!(auth.pat);
+        // A PAT can't be down-scoped: always unrestricted.
+        assert_eq!(auth.effective_repos, None);
+    }
+
+    #[tokio::test]
+    async fn inactive_pat_falls_through_to_app_path() {
+        let (_d, pool) = test_pool().await;
+        let k = key();
+        let enc = crate::credentials::encrypt(&k, "ghp_test_token");
+        db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
+            .await
+            .unwrap();
+        db::set_github_pat_active(&pool, false).await.unwrap();
+
+        // No App provisioned either → no auth at all (NOT the inactive PAT).
+        let auth = resolve_github_auth(
+            &pool,
+            &k,
+            &crate::config::GithubConfig::default(),
+            &crate::github_app::GithubTokenCache::new(),
+            "agent-1",
+        )
+        .await;
+        assert!(auth.is_none());
+    }
+
+    #[tokio::test]
+    async fn undecryptable_active_pat_degrades_to_no_auth() {
+        let (_d, pool) = test_pool().await;
+        let other = CredentialKey::from_secret("some-other-instance-key");
+        let enc = crate::credentials::encrypt(&other, "ghp_test_token");
+        db::save_github_pat(&pool, &enc, "octocat", Some(7), None)
+            .await
+            .unwrap();
+
+        // Wrong key: must degrade to None, never fall back to App identity.
+        let auth = resolve_github_auth(
+            &pool,
+            &key(),
+            &crate::config::GithubConfig::default(),
+            &crate::github_app::GithubTokenCache::new(),
+            "agent-1",
+        )
+        .await;
+        assert!(auth.is_none());
+    }
+
+    #[tokio::test]
+    async fn pat_read_error_never_falls_through_to_app_identity() {
+        let server = wiremock::MockServer::start().await;
+        // expect(0): reaching the App branch would mint here and fail the test.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(
+                r"^/app/installations/\d+/access_tokens$",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (_d, pool) = test_pool().await;
+        db::save_github_installation(
+            &pool,
+            42,
+            "acme-org",
+            Some("Organization"),
+            "saturn-app",
+            "saturn-app[bot]",
+            Some(1),
+            Some("all"),
+            None,
+        )
+        .await
+        .unwrap();
+        // Break only the PAT read; the App path stays fully resolvable.
+        sqlx::query("DROP TABLE github_pat")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let cfg = crate::config::GithubConfig {
+            app_id: Some("123456".into()),
+            app_slug: Some("saturn-app".into()),
+            private_key: Some(crate::github_app::test_support::TEST_KEY.into()),
+            api_base: server.uri(),
+            ..Default::default()
+        };
+        let auth = resolve_github_auth(
+            &pool,
+            &key(),
+            &cfg,
+            &crate::github_app::GithubTokenCache::new(),
+            "agent-1",
+        )
+        .await;
+        assert!(auth.is_none(), "PAT read error must fail closed");
     }
 }

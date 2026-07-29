@@ -96,6 +96,8 @@ pub fn authed_routes() -> Router<AppState> {
         .route("/auth/github/pool", put(set_pool))
         .route("/auth/github/app/new", get(app_new))
         .route("/auth/github/app/deprovision", post(app_deprovision))
+        .route("/auth/github/pat", put(set_pat).delete(delete_pat))
+        .route("/auth/github/mode", post(set_auth_mode))
 }
 
 /// Public routes. Callback may arrive with an invalid session cookie (DB
@@ -687,6 +689,70 @@ struct StatusResponse {
     repository_selection: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connected_by: Option<ConnectedBy>,
+    /// `"app"` | `"pat"` — which credential agents use right now.
+    auth_mode: &'static str,
+    /// A PAT is stored (whether or not it is the active mode).
+    pat_configured: bool,
+    /// Token owner's login; live when the active-PAT probe succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pat_login: Option<String>,
+    /// GitHub answered a definitive 401 to the active-PAT probe.
+    pat_invalid: bool,
+    /// The stored PAT won't decrypt with this instance's credential key.
+    pat_key_error: bool,
+    /// GitHub was unreachable for the PAT probe — PAT fields are last-known.
+    pat_stale: bool,
+}
+
+/// PAT half of the status: probes the active PAT (cached ~60s). The probe
+/// may refresh the stored owner identity but never clears or deactivates.
+struct PatStatus {
+    auth_mode: &'static str,
+    configured: bool,
+    login: Option<String>,
+    invalid: bool,
+    key_error: bool,
+    stale: bool,
+}
+
+async fn pat_status(state: &AppState, force: bool) -> PatStatus {
+    let row = db::get_github_pat(&state.pool).await.ok().flatten();
+    let Some(pat) = row else {
+        return PatStatus {
+            auth_mode: "app",
+            configured: false,
+            login: None,
+            invalid: false,
+            key_error: false,
+            stale: false,
+        };
+    };
+    let mut out = PatStatus {
+        auth_mode: if pat.active { "pat" } else { "app" },
+        configured: true,
+        login: Some(pat.login.clone()),
+        invalid: false,
+        key_error: false,
+        stale: false,
+    };
+    // Only the active credential is probed — an idle PAT burns no rate limit.
+    if pat.active {
+        match crate::credentials::decrypt(&state.credential_key, &pat.enc_token) {
+            Ok(token) => {
+                let snap = state
+                    .github_pat_reconcile
+                    .get(&state.pool, &state.config.github.api_base, &token, force)
+                    .await;
+                out.invalid = snap.invalid;
+                out.stale = snap.stale;
+                if let Some(login) = snap.login {
+                    out.login = Some(login);
+                }
+            }
+            Err(_) => out.key_error = true,
+        }
+    }
+    out
 }
 
 #[derive(serde::Serialize)]
@@ -731,6 +797,7 @@ async fn status(
     Query(q): Query<StatusQuery>,
 ) -> Response {
     let cfg = &state.config.github;
+    let force = q.refresh.as_deref() == Some("1");
     let resolve =
         github_app::resolve_app_credentials(&state.pool, cfg, &state.credential_key).await;
     let provisioned = matches!(resolve, github_app::Resolve::Resolved(_));
@@ -739,17 +806,15 @@ async fn status(
     // Converge local rows to GitHub before reading them; skipped without a
     // usable JWT (not provisioned / unreadable key).
     let snap = match &resolve {
-        github_app::Resolve::Resolved(creds) => {
-            let force = q.refresh.as_deref() == Some("1");
-            Some(
-                state
-                    .github_reconcile
-                    .get(&state.pool, creds, &state.events, force)
-                    .await,
-            )
-        }
+        github_app::Resolve::Resolved(creds) => Some(
+            state
+                .github_reconcile
+                .get(&state.pool, creds, &state.events, force)
+                .await,
+        ),
         _ => None,
     };
+    let pat = pat_status(&state, force).await;
 
     // A stored registration reports its own `source` + owner; a
     // config-resolved App reports `"config"` with no owner.
@@ -787,6 +852,12 @@ async fn status(
             bot_login: None,
             repository_selection: None,
             connected_by: None,
+            auth_mode: pat.auth_mode,
+            pat_configured: pat.configured,
+            pat_login: pat.login,
+            pat_invalid: pat.invalid,
+            pat_key_error: pat.key_error,
+            pat_stale: pat.stale,
         })
         .into_response(),
         Ok(Some(inst)) => {
@@ -815,6 +886,12 @@ async fn status(
                 bot_login: Some(inst.bot_login.clone()),
                 repository_selection: inst.repository_selection.clone(),
                 connected_by,
+                auth_mode: pat.auth_mode,
+                pat_configured: pat.configured,
+                pat_login: pat.login,
+                pat_invalid: pat.invalid,
+                pat_key_error: pat.key_error,
+                pat_stale: pat.stale,
             })
             .into_response()
         }
@@ -989,6 +1066,141 @@ async fn app_deprovision(
         },
     );
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetPatRequest {
+    token: String,
+}
+
+/// `PUT /auth/github/pat` — store (or replace) a personal access token.
+/// Validated live against `GET /user` before anything is written; saving
+/// activates PAT mode. SECURITY: the token is never logged or echoed.
+async fn set_pat(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<SetPatRequest>,
+) -> Response {
+    let token = req.token.trim();
+    if token.is_empty() {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pat_empty",
+            "Provide a personal access token",
+        );
+    }
+    match github_app::fetch_pat_user(&state.config.github.api_base, token).await {
+        github_app::PatProbe::Valid(ident) => {
+            let enc = crate::credentials::encrypt(&state.credential_key, token);
+            if let Err(e) = db::save_github_pat(
+                &state.pool,
+                &enc,
+                &ident.login,
+                ident.user_id,
+                Some(&user.id),
+            )
+            .await
+            {
+                return db_error(e);
+            }
+            state.github_pat_reconcile.invalidate().await;
+            events::emit(
+                &state.events,
+                SystemEvent::GithubPatUpdated {
+                    login: ident.login.clone(),
+                    by_user_id: user.id.clone(),
+                },
+            );
+            Json(serde_json::json!({ "ok": true, "login": ident.login })).into_response()
+        }
+        github_app::PatProbe::Invalid => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pat_invalid",
+            "GitHub rejected the token — check it isn't expired or revoked",
+        ),
+        github_app::PatProbe::Indeterminate(_) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "github_unreachable",
+            "Could not validate the token with GitHub; nothing was saved",
+        ),
+    }
+}
+
+/// `DELETE /auth/github/pat` — forget the stored token (local-only; revoke it
+/// on GitHub yourself). Auth falls back to the App, if one is connected.
+async fn delete_pat(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> Response {
+    match db::get_github_pat(&state.pool).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "no_pat",
+                "No personal access token is stored",
+            )
+        }
+        Err(e) => return db_error(e),
+    }
+    if let Err(e) = db::clear_github_pat(&state.pool).await {
+        return db_error(e);
+    }
+    state.github_pat_reconcile.invalidate().await;
+    events::emit(
+        &state.events,
+        SystemEvent::GithubPatCleared {
+            by_user_id: user.id.clone(),
+        },
+    );
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetModeRequest {
+    mode: String,
+}
+
+/// `POST /auth/github/mode` — pick which credential agents use. `"pat"`
+/// requires a stored token; `"app"` always succeeds (deactivates the PAT).
+async fn set_auth_mode(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(req): Json<SetModeRequest>,
+) -> Response {
+    let active = match req.mode.as_str() {
+        "pat" => true,
+        "app" => false,
+        _ => {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_mode",
+                "mode must be \"app\" or \"pat\"",
+            )
+        }
+    };
+    if active {
+        match db::get_github_pat(&state.pool).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "no_pat",
+                    "Store a personal access token before switching to PAT auth",
+                )
+            }
+            Err(e) => return db_error(e),
+        }
+    }
+    if let Err(e) = db::set_github_pat_active(&state.pool, active).await {
+        return db_error(e);
+    }
+    state.github_pat_reconcile.invalidate().await;
+    events::emit(
+        &state.events,
+        SystemEvent::GithubAuthModeChanged {
+            mode: req.mode.clone(),
+            by_user_id: user.id.clone(),
+        },
+    );
+    Json(serde_json::json!({ "ok": true, "auth_mode": req.mode })).into_response()
 }
 
 #[derive(serde::Serialize)]

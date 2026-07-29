@@ -7,7 +7,7 @@
 
 use crate::db;
 use crate::events::{self, SystemEvent};
-use crate::github_app::{self, AppCreds, AppProbe, InstallationSummary};
+use crate::github_app::{self, AppCreds, AppProbe, InstallationSummary, PatProbe};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
@@ -83,6 +83,99 @@ impl ReconcileCache {
     pub async fn invalidate(&self) {
         *self.inner.lock().await = None;
     }
+}
+
+/// Result of one PAT probe; cached in [`PatReconcileCache`].
+#[derive(Debug, Clone, Default)]
+pub struct PatSnapshot {
+    /// `GET /user` returned a definitive 401 — token expired/revoked. The
+    /// PAT row is NEVER auto-cleared; the UI offers explicit replacement.
+    pub invalid: bool,
+    /// GitHub unreachable or ambiguous — DB state served as-is.
+    pub stale: bool,
+    /// Fresh token-owner login when the probe succeeded.
+    pub login: Option<String>,
+    pub fetched_at: i64,
+}
+
+/// Process-lifetime PAT-probe cache, mirroring [`ReconcileCache`]'s TTL +
+/// single-flight semantics.
+#[derive(Clone, Default)]
+pub struct PatReconcileCache {
+    inner: Arc<Mutex<Option<PatSnapshot>>>,
+}
+
+impl PatReconcileCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cached snapshot within TTL unless `force`; else run one live probe.
+    pub async fn get(
+        &self,
+        pool: &SqlitePool,
+        api_base: &str,
+        token: &str,
+        force: bool,
+    ) -> PatSnapshot {
+        self.get_at(pool, api_base, token, force, github_app::now_secs())
+            .await
+    }
+
+    /// `get` with an injectable clock so TTL behavior is unit-testable.
+    pub(crate) async fn get_at(
+        &self,
+        pool: &SqlitePool,
+        api_base: &str,
+        token: &str,
+        force: bool,
+        now: i64,
+    ) -> PatSnapshot {
+        let mut guard = self.inner.lock().await;
+        if !force {
+            if let Some(s) = guard.as_ref() {
+                if now - s.fetched_at < RECONCILE_TTL_SECS {
+                    return s.clone();
+                }
+            }
+        }
+        let snap = pat_probe_once(pool, api_base, token, now).await;
+        *guard = Some(snap.clone());
+        snap
+    }
+
+    /// Drop the snapshot; mutating routes call this so the next status is live.
+    pub async fn invalidate(&self) {
+        *self.inner.lock().await = None;
+    }
+}
+
+/// One probe: validate the token, refresh the stored owner identity on drift.
+async fn pat_probe_once(pool: &SqlitePool, api_base: &str, token: &str, now: i64) -> PatSnapshot {
+    let mut snap = PatSnapshot {
+        fetched_at: now,
+        ..Default::default()
+    };
+    match github_app::fetch_pat_user(api_base, token).await {
+        PatProbe::Valid(ident) => {
+            if let Ok(Some(row)) = db::get_github_pat(pool).await {
+                if row.login != ident.login || row.user_id != ident.user_id {
+                    if let Err(e) =
+                        db::update_github_pat_identity(pool, &ident.login, ident.user_id).await
+                    {
+                        tracing::error!("GitHub PAT reconcile: identity update failed: {e}");
+                    }
+                }
+            }
+            snap.login = Some(ident.login);
+        }
+        PatProbe::Invalid => snap.invalid = true,
+        PatProbe::Indeterminate(e) => {
+            tracing::warn!("GitHub PAT reconcile: probe inconclusive: {e}");
+            snap.stale = true;
+        }
+    }
+    snap
 }
 
 /// One pass: probe the App, refresh owner, converge the installation row.
@@ -272,6 +365,48 @@ mod tests {
 
     fn chan() -> broadcast::Sender<SystemEvent> {
         broadcast::channel(16).0
+    }
+
+    #[tokio::test]
+    async fn pat_ttl_serves_cached_then_expires_and_classifies_stale() {
+        let server = MockServer::start().await;
+        // Two upstream probes expected: t=0 (miss) and t=TTL (expired).
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (_d, pool) = empty_pool().await;
+        let cache = PatReconcileCache::new();
+        let snap = cache.get_at(&pool, &server.uri(), "ghp_x", false, 0).await;
+        assert!(snap.stale, "5xx probe must classify as stale, not invalid");
+        assert!(!snap.invalid);
+        cache
+            .get_at(&pool, &server.uri(), "ghp_x", false, RECONCILE_TTL_SECS - 1)
+            .await;
+        cache
+            .get_at(&pool, &server.uri(), "ghp_x", false, RECONCILE_TTL_SECS)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn pat_force_bypasses_ttl_and_invalidate_drops_snapshot() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let (_d, pool) = empty_pool().await;
+        let cache = PatReconcileCache::new();
+        let snap = cache.get_at(&pool, &server.uri(), "ghp_x", false, 0).await;
+        assert!(snap.invalid, "definitive 401 must classify as invalid");
+        assert!(!snap.stale);
+        cache.get_at(&pool, &server.uri(), "ghp_x", true, 1).await;
+        cache.invalidate().await;
+        cache.get_at(&pool, &server.uri(), "ghp_x", false, 2).await;
     }
 
     #[tokio::test]

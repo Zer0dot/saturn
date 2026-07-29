@@ -228,6 +228,15 @@ pub enum SseEvent {
     #[serde(rename = "github_app_deprovisioned")]
     GithubAppDeprovisioned { by_user_id: String },
 
+    #[serde(rename = "github_pat_updated")]
+    GithubPatUpdated { login: String, by_user_id: String },
+
+    #[serde(rename = "github_pat_cleared")]
+    GithubPatCleared { by_user_id: String },
+
+    #[serde(rename = "github_auth_mode_changed")]
+    GithubAuthModeChanged { mode: String, by_user_id: String },
+
     #[serde(rename = "integration_created")]
     IntegrationCreated { agent_id: String },
 
@@ -359,6 +368,39 @@ mod tests {
             } => {
                 assert_eq!(tier, "normal");
                 assert_eq!(set_by_user_id, "u2");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn github_pat_updated_deserializes_server_tag() {
+        let json = r#"{"type":"github_pat_updated","login":"octocat","by_user_id":"u1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::GithubPatUpdated { login, by_user_id } => {
+                assert_eq!(login, "octocat");
+                assert_eq!(by_user_id, "u1");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn github_pat_cleared_deserializes_server_tag() {
+        let json = r#"{"type":"github_pat_cleared","by_user_id":"u1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::GithubPatCleared { by_user_id } => assert_eq!(by_user_id, "u1"),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn github_auth_mode_changed_deserializes_server_tag() {
+        let json = r#"{"type":"github_auth_mode_changed","mode":"pat","by_user_id":"u1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::GithubAuthModeChanged { mode, by_user_id } => {
+                assert_eq!(mode, "pat");
+                assert_eq!(by_user_id, "u1");
             }
             other => panic!("wrong variant: {other:?}"),
         }

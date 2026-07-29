@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
-use super::{api_call, api_call_unit, get, post, put, BASE_URL};
-use crate::models::{GithubAuthState, GithubCandidate, UserRef};
+use super::{api_call, api_call_unit, delete, get, post, put, BASE_URL};
+use crate::models::{GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, UserRef};
 
 /// One installed repository plus whether it's in the active canvas pool.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -41,6 +41,40 @@ struct GithubStatusResponse {
     bot_login: Option<String>,
     repository_selection: Option<String>,
     connected_by: Option<UserRef>,
+    #[serde(default)]
+    auth_mode: Option<String>,
+    #[serde(default)]
+    pat_configured: bool,
+    #[serde(default)]
+    pat_login: Option<String>,
+    #[serde(default)]
+    pat_invalid: bool,
+    #[serde(default)]
+    pat_key_error: bool,
+    #[serde(default)]
+    pat_stale: bool,
+}
+
+/// Combined GitHub state: the App connect-panel half + the PAT half.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GithubStatus {
+    pub auth: GithubAuthState,
+    pub pat: GithubPatState,
+}
+
+/// Maps the PAT half of the status; unknown/absent `auth_mode` = App.
+fn map_github_pat(body: &GithubStatusResponse) -> GithubPatState {
+    GithubPatState {
+        mode: match body.auth_mode.as_deref() {
+            Some("pat") => GithubAuthMode::Pat,
+            _ => GithubAuthMode::App,
+        },
+        configured: body.pat_configured,
+        login: body.pat_login.clone(),
+        invalid: body.pat_invalid,
+        key_error: body.pat_key_error,
+        stale: body.pat_stale,
+    }
 }
 
 /// Maps status to connect-panel state; checks below run in precedence order.
@@ -81,7 +115,7 @@ fn map_github_status(body: GithubStatusResponse) -> GithubAuthState {
 /// `GET /auth/github/status` — reconciles against GitHub server-side.
 /// `force` adds `?refresh=1` to bypass the server's 60s reconcile cache
 /// (settings-panel open / pending-install landings).
-pub async fn fetch_github_status(force: bool) -> Result<GithubAuthState, String> {
+pub async fn fetch_github_status(force: bool) -> Result<GithubStatus, String> {
     let url = if force {
         format!("{BASE_URL}/auth/github/status?refresh=1")
     } else {
@@ -104,7 +138,46 @@ pub async fn fetch_github_status(force: bool) -> Result<GithubAuthState, String>
         .await
         .map_err(|e| format!("fetch_github_status parse failed: {e}"))?;
 
-    Ok(map_github_status(body))
+    Ok(GithubStatus {
+        pat: map_github_pat(&body),
+        auth: map_github_status(body),
+    })
+}
+
+/// `PUT /auth/github/pat`: store (or replace) a personal access token —
+/// validated server-side against GitHub before anything is written.
+pub async fn put_github_pat(token: String) -> Result<(), String> {
+    let body = serde_json::json!({ "token": token });
+    api_call_unit(
+        put(&format!("{BASE_URL}/auth/github/pat")),
+        Some(&body),
+        "put_github_pat",
+        true,
+    )
+    .await
+}
+
+/// `DELETE /auth/github/pat`: forget the stored token (local-only).
+pub async fn delete_github_pat() -> Result<(), String> {
+    api_call_unit(
+        delete(&format!("{BASE_URL}/auth/github/pat")),
+        None,
+        "delete_github_pat",
+        true,
+    )
+    .await
+}
+
+/// `POST /auth/github/mode`: pick the active credential (`"app"` | `"pat"`).
+pub async fn post_github_auth_mode(mode: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "mode": mode });
+    api_call_unit(
+        post(&format!("{BASE_URL}/auth/github/mode")),
+        Some(&body),
+        "post_github_auth_mode",
+        true,
+    )
+    .await
 }
 
 /// `POST /auth/github/installation`: connect one of the live installations
@@ -173,6 +246,56 @@ mod status_tests {
 
     fn parse(json: serde_json::Value) -> GithubAuthState {
         map_github_status(serde_json::from_value(json).expect("status shape"))
+    }
+
+    fn parse_pat(json: serde_json::Value) -> GithubPatState {
+        map_github_pat(&serde_json::from_value(json).expect("status shape"))
+    }
+
+    #[test]
+    fn pat_fields_absent_defaults_to_app_mode() {
+        // Older servers without PAT support must map to a benign default.
+        let p = parse_pat(serde_json::json!({
+            "connected": false, "provisioned": false, "key_error": false
+        }));
+        assert_eq!(p, GithubPatState::default());
+        assert_eq!(p.mode, GithubAuthMode::App);
+    }
+
+    #[test]
+    fn pat_active_mode_carries_login_and_flags() {
+        let p = parse_pat(serde_json::json!({
+            "connected": false, "provisioned": false, "key_error": false,
+            "auth_mode": "pat", "pat_configured": true, "pat_login": "octocat",
+            "pat_invalid": true, "pat_stale": true
+        }));
+        assert_eq!(p.mode, GithubAuthMode::Pat);
+        assert!(p.configured);
+        assert_eq!(p.login.as_deref(), Some("octocat"));
+        assert!(p.invalid);
+        assert!(p.stale);
+        assert!(!p.key_error);
+    }
+
+    #[test]
+    fn pat_configured_but_app_active_keeps_app_mode() {
+        let p = parse_pat(serde_json::json!({
+            "connected": true, "provisioned": true, "key_error": false,
+            "auth_mode": "app", "pat_configured": true, "pat_login": "octocat"
+        }));
+        assert_eq!(p.mode, GithubAuthMode::App);
+        assert!(p.configured);
+        assert_eq!(p.login.as_deref(), Some("octocat"));
+    }
+
+    #[test]
+    fn pat_key_error_carries_through() {
+        let p = parse_pat(serde_json::json!({
+            "connected": false, "provisioned": false, "key_error": false,
+            "auth_mode": "pat", "pat_configured": true, "pat_key_error": true
+        }));
+        assert!(p.key_error);
+        assert!(!p.invalid);
     }
 
     #[test]

@@ -442,6 +442,32 @@ pub enum GithubAuthState {
     },
 }
 
+/// Which credential agents use for GitHub: the App installation or a
+/// personal access token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GithubAuthMode {
+    #[default]
+    App,
+    Pat,
+}
+
+/// PAT half of the GitHub connect panel, alongside [`GithubAuthState`] (the
+/// App half). Both configurations coexist; `mode` says which one is active.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GithubPatState {
+    pub mode: GithubAuthMode,
+    /// A token is stored (whether or not PAT is the active mode).
+    pub configured: bool,
+    /// Token owner's login (live from the server's probe when available).
+    pub login: Option<String>,
+    /// GitHub definitively rejected the active token (expired/revoked).
+    pub invalid: bool,
+    /// The stored token won't decrypt with the instance credential key.
+    pub key_error: bool,
+    /// GitHub unreachable for the probe — fields are last-known.
+    pub stale: bool,
+}
+
 /// Built-ins added from the "+ Add provider" catalog but not yet keyed. Held
 /// app-lifetime (not in the Settings component) so light-dismissing Settings
 /// mid-add doesn't drop the row before its key is saved.

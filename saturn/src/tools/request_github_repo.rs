@@ -52,6 +52,19 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
     let reason = args.get("reason").and_then(|v| v.as_str());
 
+    // PAT auth has no per-repo grants: the token's own scope is the boundary.
+    match db::get_github_pat(ctx.pool).await {
+        Ok(Some(pat)) if pat.active => {
+            return ToolResult::Success(json!({
+                "status": "already_accessible",
+                "note": "GitHub uses a personal access token on this canvas — every repo the token can reach is already accessible; there is nothing to grant."
+            }));
+        }
+        Ok(_) => {}
+        // Fail closed: a DB error must not proceed into the App grant flow.
+        Err(e) => return ToolResult::Error(format!("Failed to read GitHub auth state: {e}")),
+    }
+
     let inst = match db::get_github_installation(ctx.pool).await {
         Ok(Some(i)) => i,
         Ok(None) => {

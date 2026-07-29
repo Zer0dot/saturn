@@ -1,20 +1,38 @@
 use dioxus::prelude::*;
 
-use crate::models::{GithubAuthState, GithubCandidate, ToastKind, ToastState};
+use crate::models::{
+    GithubAuthMode, GithubAuthState, GithubCandidate, GithubPatState, ToastKind, ToastState,
+};
 use crate::net::api;
+
+/// Refetch status into both context signals (the App + PAT halves).
+async fn refresh_github(
+    mut auth: Signal<GithubAuthState>,
+    mut pat: Signal<GithubPatState>,
+    force: bool,
+) {
+    if let Ok(s) = api::fetch_github_status(force).await {
+        auth.set(s.auth);
+        pat.set(s.pat);
+    }
+}
 
 #[component]
 pub fn GithubSection() -> Element {
-    let mut github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_pat = use_context::<Signal<GithubPatState>>();
     let state = github_auth.read().clone();
+    let pat = github_pat.read().clone();
+    // Local radio override so the PAT setup form is browsable before any
+    // token exists server-side; `None` follows the server's active mode.
+    let mode_view = use_signal(|| None::<GithubAuthMode>);
+    let shown_mode = mode_view().unwrap_or(pat.mode);
 
     // Opening the panel is the "is this still true?" moment: force a live
     // reconcile against GitHub instead of the server's 60s snapshot.
     use_hook(move || {
         wasm_bindgen_futures::spawn_local(async move {
-            if let Ok(state) = api::fetch_github_status(true).await {
-                github_auth.set(state);
-            }
+            refresh_github(github_auth, github_pat, true).await;
         });
     });
 
@@ -25,31 +43,277 @@ pub fn GithubSection() -> Element {
                 class: "text-xs font-semibold uppercase tracking-wide text-gray-400",
                 "GitHub"
             }
-            {
-                match state {
-                    GithubAuthState::Unknown => rsx! {
-                        p {
-                            class: "text-xs text-gray-500",
-                            "Loading GitHub connection status..."
+            GithubModeToggle { shown_mode, pat: pat.clone(), mode_view }
+            if shown_mode == GithubAuthMode::Pat {
+                GithubPatView { pat }
+            } else {
+                {
+                    match state {
+                        GithubAuthState::Unknown => rsx! {
+                            p {
+                                class: "text-xs text-gray-500",
+                                "Loading GitHub connection status..."
+                            }
+                        },
+                        GithubAuthState::NotProvisioned => rsx! { GithubSetupView {} },
+                        GithubAuthState::KeyError => rsx! { GithubKeyErrorView {} },
+                        GithubAuthState::AppUnreachable { source, owner_login } => rsx! {
+                            GithubAppGoneView { source, owner_login }
+                        },
+                        GithubAuthState::Provisioned { source, owner_login } => rsx! {
+                            GithubProvisionedView { source, owner_login }
+                        },
+                        GithubAuthState::PickInstallation { candidates } => rsx! {
+                            GithubPickerView { candidates }
+                        },
+                        GithubAuthState::Connected { account, bot_login, repository_selection, connected_by, source, suspended, stale } => rsx! {
+                            GithubConnectedView {
+                                account, bot_login, repository_selection, connected_by, source,
+                                suspended, stale,
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// App-vs-PAT radio. Flipping to a configured-but-inactive credential
+/// switches the server mode; flipping to an unconfigured PAT only changes
+/// the local view (saving a token is what activates it).
+#[component]
+fn GithubModeToggle(
+    shown_mode: GithubAuthMode,
+    pat: GithubPatState,
+    mode_view: Signal<Option<GithubAuthMode>>,
+) -> Element {
+    let toasts = use_context::<Signal<ToastState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_pat = use_context::<Signal<GithubPatState>>();
+    let switching = use_signal(|| false);
+
+    let pat_active = pat.mode == GithubAuthMode::Pat;
+    let pat_configured = pat.configured;
+    // One entry point per click: guard against overlapping POSTs, and snap
+    // the radio back to server truth if the switch is rejected.
+    let select_mode = move |target: GithubAuthMode| {
+        let mut mode_view = mode_view;
+        let mut switching = switching;
+        if switching() {
+            return;
+        }
+        mode_view.set(Some(target));
+        let server_target = match target {
+            GithubAuthMode::App if pat_active => "app",
+            GithubAuthMode::Pat if pat_configured && !pat_active => "pat",
+            _ => return,
+        };
+        switching.set(true);
+        let mut toasts = toasts;
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(e) = api::post_github_auth_mode(server_target).await {
+                toasts.write().push(
+                    ToastKind::Error,
+                    format!("Couldn't switch GitHub auth: {e}"),
+                );
+                mode_view.set(None);
+            }
+            refresh_github(github_auth, github_pat, false).await;
+            switching.set(false);
+        });
+    };
+
+    rsx! {
+        div {
+            class: "flex items-center gap-4",
+            label {
+                class: "flex items-center gap-1.5 text-xs text-gray-300 cursor-pointer",
+                input {
+                    r#type: "radio",
+                    name: "gh-auth-mode",
+                    checked: shown_mode == GithubAuthMode::App,
+                    // checked is non-volatile in Dioxus: a click swallowed by the
+                    // in-flight guard would leave the native state drifted.
+                    disabled: switching(),
+                    onchange: move |_| select_mode(GithubAuthMode::App),
+                }
+                "GitHub App"
+            }
+            label {
+                class: "flex items-center gap-1.5 text-xs text-gray-300 cursor-pointer",
+                input {
+                    r#type: "radio",
+                    name: "gh-auth-mode",
+                    checked: shown_mode == GithubAuthMode::Pat,
+                    disabled: switching(),
+                    onchange: move |_| select_mode(GithubAuthMode::Pat),
+                }
+                "Personal access token"
+                span { class: "text-[10px] text-gray-600", "advanced" }
+            }
+        }
+    }
+}
+
+/// PAT panel: token entry (validated server-side against GitHub), the
+/// connected identity, invalid/unreadable alerts, replace + remove.
+#[component]
+fn GithubPatView(pat: GithubPatState) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_pat = use_context::<Signal<GithubPatState>>();
+    let mut token = use_signal(String::new);
+    let mut editing = use_signal(|| false);
+    let mut working = use_signal(|| false);
+    let mut save_error = use_signal(|| None::<String>);
+
+    let show_form = !pat.configured || editing();
+    let token_now = token.read().clone();
+    let can_save = !token_now.trim().is_empty() && !working();
+
+    let save = move |_| {
+        let value = token.read().trim().to_string();
+        if value.is_empty() || working() {
+            return;
+        }
+        working.set(true);
+        save_error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::put_github_pat(value).await {
+                Ok(()) => {
+                    token.set(String::new());
+                    editing.set(false);
+                    refresh_github(github_auth, github_pat, false).await;
+                }
+                Err(e) => save_error.set(Some(e)),
+            }
+            working.set(false);
+        });
+    };
+
+    let remove = move |_| {
+        if working() {
+            return;
+        }
+        let confirmed = web_sys::window()
+            .and_then(|w| {
+                w.confirm_with_message(
+                    "Remove the stored token? Agents fall back to the GitHub App (if connected). The token itself stays valid on GitHub — revoke it there if you're done with it.",
+                )
+                .ok()
+            })
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        working.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::delete_github_pat().await {
+                Ok(()) => refresh_github(github_auth, github_pat, false).await,
+                Err(e) => {
+                    toasts
+                        .write()
+                        .push(ToastKind::Error, format!("Couldn't remove the token: {e}"));
+                }
+            }
+            working.set(false);
+        });
+    };
+
+    rsx! {
+        if pat.invalid {
+            div {
+                class: "text-[11px] text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded px-2.5 py-1.5",
+                "GitHub rejects this token — it was revoked or expired. Replace it below."
+            }
+        }
+        if pat.key_error {
+            div {
+                class: "text-[11px] text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded px-2.5 py-1.5",
+                "The stored token can't be decrypted — usually because the instance's credentials key changed. Replace it below."
+            }
+        }
+        if pat.stale {
+            div {
+                class: "text-[11px] text-gray-500 bg-gray-900/60 border border-gray-800 rounded px-2.5 py-1.5",
+                "Couldn't verify with GitHub just now — showing last-known state."
+            }
+        }
+        if pat.configured {
+            div {
+                class: "flex items-start gap-2",
+                GithubLogo { size: 16 }
+                div {
+                    class: "flex-1 flex flex-col gap-0.5 min-w-0",
+                    div {
+                        class: "flex items-center gap-1.5 flex-wrap",
+                        span {
+                            class: "text-sm text-gray-200 font-medium",
+                            {pat.login.as_deref().map(|l| format!("@{l}")).unwrap_or_else(|| "Token stored".to_string())}
                         }
-                    },
-                    GithubAuthState::NotProvisioned => rsx! { GithubSetupView {} },
-                    GithubAuthState::KeyError => rsx! { GithubKeyErrorView {} },
-                    GithubAuthState::AppUnreachable { source, owner_login } => rsx! {
-                        GithubAppGoneView { source, owner_login }
-                    },
-                    GithubAuthState::Provisioned { source, owner_login } => rsx! {
-                        GithubProvisionedView { source, owner_login }
-                    },
-                    GithubAuthState::PickInstallation { candidates } => rsx! {
-                        GithubPickerView { candidates }
-                    },
-                    GithubAuthState::Connected { account, bot_login, repository_selection, connected_by, source, suspended, stale } => rsx! {
-                        GithubConnectedView {
-                            account, bot_login, repository_selection, connected_by, source,
-                            suspended, stale,
+                        span { class: "text-xs text-gray-500", "personal access token" }
+                    }
+                    p {
+                        class: "text-[11px] text-gray-500",
+                        "Agents act as this account with the token's full access; commits are attributed to it."
+                    }
+                }
+            }
+        } else {
+            p {
+                class: "text-xs text-gray-500",
+                "Agents authenticate with your token and act as its owner — commits are attributed to that account. The canvas repository pool doesn't apply; scope access with a fine-grained token instead."
+            }
+        }
+        if show_form {
+            div {
+                class: "flex flex-col gap-1.5",
+                input {
+                    class: "text-xs px-2 py-1 bg-gray-900 border border-gray-700 rounded text-gray-200 placeholder-gray-600",
+                    r#type: "password",
+                    autocomplete: "off",
+                    placeholder: "github_pat_… or ghp_…",
+                    value: "{token_now}",
+                    oninput: move |e| token.set(e.value()),
+                }
+                if let Some(err) = save_error.read().as_ref() {
+                    p { class: "text-[10px] text-rose-400/80", "{err}" }
+                }
+                div {
+                    class: "flex justify-end gap-2",
+                    if pat.configured {
+                        button {
+                            class: "text-xs px-3 py-1.5 text-gray-400 hover:text-gray-200",
+                            onclick: move |_| {
+                                editing.set(false);
+                                save_error.set(None);
+                                token.set(String::new());
+                            },
+                            "Cancel"
                         }
-                    },
+                    }
+                    button {
+                        class: "text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700 disabled:opacity-40 disabled:cursor-not-allowed",
+                        disabled: !can_save,
+                        onclick: save,
+                        if working() { "Validating…" } else { "Save token" }
+                    }
+                }
+            }
+        } else {
+            div {
+                class: "flex gap-2",
+                button {
+                    class: "flex-1 text-xs px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded border border-gray-700",
+                    onclick: move |_| editing.set(true),
+                    "Replace token"
+                }
+                button {
+                    class: "flex-1 text-xs px-3 py-1.5 bg-rose-900/60 hover:bg-rose-900 text-rose-200 rounded border border-rose-800/60 disabled:opacity-40 disabled:cursor-not-allowed",
+                    disabled: working(),
+                    onclick: remove,
+                    if working() { "Removing…" } else { "Remove token" }
                 }
             }
         }
@@ -142,7 +406,8 @@ fn GithubSetupView() -> Element {
 #[component]
 fn GithubKeyErrorView() -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_pat = use_context::<Signal<GithubPatState>>();
     let mut working = use_signal(|| false);
 
     // Forget the registration → NOT_PROVISIONED, surfacing the Set-up view.
@@ -164,11 +429,7 @@ fn GithubKeyErrorView() -> Element {
         working.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_app_deprovision().await {
-                Ok(()) => {
-                    if let Ok(state) = api::fetch_github_status(false).await {
-                        github_auth.set(state);
-                    }
-                }
+                Ok(()) => refresh_github(github_auth, github_pat, false).await,
                 Err(e) => {
                     toasts
                         .write()
@@ -208,7 +469,8 @@ fn GithubKeyErrorView() -> Element {
 #[component]
 fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_pat = use_context::<Signal<GithubPatState>>();
     let mut working = use_signal(|| false);
 
     let forget = move |_| {
@@ -224,11 +486,7 @@ fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
         working.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_app_deprovision().await {
-                Ok(()) => {
-                    if let Ok(state) = api::fetch_github_status(false).await {
-                        github_auth.set(state);
-                    }
-                }
+                Ok(()) => refresh_github(github_auth, github_pat, false).await,
                 Err(e) => {
                     toasts
                         .write()
@@ -330,7 +588,8 @@ fn GithubAppGoneView(source: Option<String>, owner_login: Option<String>) -> Ele
 #[component]
 fn GithubPickerView(candidates: Vec<GithubCandidate>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_pat = use_context::<Signal<GithubPatState>>();
     let mut working = use_signal(|| false);
 
     rsx! {
@@ -366,11 +625,7 @@ fn GithubPickerView(candidates: Vec<GithubCandidate>) -> Element {
                                 wasm_bindgen_futures::spawn_local(async move {
                                     match api::post_github_select_installation(id).await {
                                         Ok(()) => {
-                                            if let Ok(state) =
-                                                api::fetch_github_status(false).await
-                                            {
-                                                github_auth.set(state);
-                                            }
+                                            refresh_github(github_auth, github_pat, false).await
                                         }
                                         Err(e) => {
                                             toasts.write().push(
@@ -402,7 +657,8 @@ fn GithubConnectedView(
     stale: bool,
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
-    let mut github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_auth = use_context::<Signal<GithubAuthState>>();
+    let github_pat = use_context::<Signal<GithubPatState>>();
     let mut disconnecting = use_signal(|| false);
     let mut show_help = use_signal(|| false);
     // Only a self-provisioned (manifest) App can be forgotten from the UI.
@@ -432,12 +688,8 @@ fn GithubConnectedView(
         disconnecting.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match api::post_github_disconnect().await {
-                Ok(()) => {
-                    // Refetch rather than assume; SSE refetches too, just snaps sooner.
-                    if let Ok(state) = api::fetch_github_status(false).await {
-                        github_auth.set(state);
-                    }
-                }
+                // Refetch rather than assume; SSE refetches too, just snaps sooner.
+                Ok(()) => refresh_github(github_auth, github_pat, false).await,
                 Err(e) => {
                     toasts
                         .write()

@@ -225,20 +225,26 @@ pub async fn store_captured_app(
 }
 
 /// Resolved GitHub auth for the bash tool + system prompt: installation token
-/// plus bot commit identity. `token` is redacted in `Debug`, never serialized.
+/// (or PAT) plus commit identity. `token` is redacted in `Debug`, never
+/// serialized.
 #[derive(Clone)]
 pub struct GithubAuth {
-    /// Installation access token (short-lived). Injected as `GH_TOKEN`.
+    /// Installation access token (short-lived) or the PAT. Injected as `GH_TOKEN`.
     pub token: String,
-    /// Account (org/user) the App is installed on — shown to the agent.
+    /// Account the credential acts on — the installed org/user (App) or the
+    /// token owner (PAT). Shown to the agent.
     pub account_login: String,
-    /// Bot login `"{app_slug}[bot]"` — git author/committer name.
+    /// Git author/committer name: `"{app_slug}[bot]"` (App) or the token
+    /// owner's login (PAT).
     pub bot_login: String,
-    /// `noreply` commit email for the bot account.
+    /// `noreply` commit email for the acting account.
     pub bot_email: String,
     /// Repos this agent can act on: `None` = full installation,
     /// `Some` = restricted set (canvas pool ∪ this agent's extras).
+    /// Always `None` under PAT auth — a PAT can't be down-scoped.
     pub effective_repos: Option<Vec<String>>,
+    /// True when `token` is a personal access token, not an App token.
+    pub pat: bool,
 }
 
 impl std::fmt::Debug for GithubAuth {
@@ -249,6 +255,7 @@ impl std::fmt::Debug for GithubAuth {
             .field("bot_login", &self.bot_login)
             .field("bot_email", &self.bot_email)
             .field("effective_repos", &self.effective_repos)
+            .field("pat", &self.pat)
             .finish()
     }
 }
@@ -701,6 +708,63 @@ pub async fn fetch_app(creds: &AppCreds, now: i64) -> AppProbe {
             owner_login: a.owner.map(|o| o.login),
         }),
         Err(e) => AppProbe::Indeterminate(format!("decode failed: {e}")),
+    }
+}
+
+/// Token owner from `GET /user`, captured when a PAT is saved or probed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatIdentity {
+    pub login: String,
+    pub user_id: Option<i64>,
+}
+
+/// Outcome of the PAT-authed `GET /user` probe.
+#[derive(Debug)]
+pub enum PatProbe {
+    /// 2xx — the token works; carries fresh owner identity.
+    Valid(PatIdentity),
+    /// Definitive 401 — token expired, revoked, or wrong.
+    Invalid,
+    /// Transport error, rate limit, 5xx, or decode failure — act on nothing.
+    Indeterminate(String),
+}
+
+#[derive(Deserialize)]
+struct PatUserResp {
+    login: String,
+    #[serde(default)]
+    id: Option<i64>,
+}
+
+/// Probe `GET /user` with a PAT. Only 401 maps to `Invalid` — every other
+/// failure is `Indeterminate` so callers never act on a transient error.
+/// SECURITY: the token is never logged; errors carry status only.
+pub async fn fetch_pat_user(api_base: &str, token: &str) -> PatProbe {
+    let resp = reqwest::Client::new()
+        .get(format!("{api_base}/user"))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "saturn")
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(_) => return PatProbe::Indeterminate("user probe request failed".to_string()),
+    };
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return PatProbe::Invalid;
+    }
+    if !status.is_success() {
+        return PatProbe::Indeterminate(format!("user probe returned {status}"));
+    }
+    match resp.json::<PatUserResp>().await {
+        Ok(u) => PatProbe::Valid(PatIdentity {
+            login: u.login,
+            user_id: u.id,
+        }),
+        Err(e) => PatProbe::Indeterminate(format!("decode failed: {e}")),
     }
 }
 

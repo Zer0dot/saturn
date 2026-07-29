@@ -320,9 +320,27 @@ pub(super) fn build_system_prompt(
 fn github_section(github: Option<&GithubAuth>) -> String {
     match github {
         Some(c) => {
-            // Disclose effective scope: full installation, or the restricted
-            // set (canvas pool ∪ agent's extras) plus how to request more.
+            // Disclose auth flavor + effective scope: PATs act as the token
+            // owner with no repo scoping; App tokens may be restricted to the
+            // canvas pool ∪ agent's extras (expandable via request_github_repo).
+            let header = if c.pat {
+                format!(
+                    "GitHub is authenticated with @{account}'s personal access token, acting \
+                     as @{account}.",
+                    account = c.account_login,
+                )
+            } else {
+                format!(
+                    "GitHub is authenticated via a GitHub App installed on @{account}, acting \
+                     as {bot}.",
+                    account = c.account_login,
+                    bot = c.bot_login,
+                )
+            };
             let scope_line = match &c.effective_repos {
+                None if c.pat => {
+                    "- Access covers every repository the token can reach.".to_string()
+                }
                 None => "- Access covers every repository the App is installed on.".to_string(),
                 Some(repos) if repos.is_empty() => {
                     "- You currently have access to no repositories. Use `request_github_repo` \
@@ -338,16 +356,14 @@ fn github_section(github: Option<&GithubAuth>) -> String {
             };
             format!(
                 "\n\nGITHUB:\n\
-                 GitHub is authenticated via a GitHub App installed on @{account}, acting as \
-                 {bot}. `gh` CLI and `git push`/`git pull` over HTTPS work directly — no extra \
-                 setup.\n\
+                 {header} `gh` CLI and `git push`/`git pull` over HTTPS work directly — no \
+                 extra setup.\n\
                  {scope_line}\n\
                  - Use `gh repo clone <owner>/<repo>` for fresh clones, or work in the repo \
                    that's already cloned in the shared workspace.\n\
                  - Use `gh pr create` / `gh pr view` / `gh issue list` etc. for anything \
                    GitHub-API-shaped.\n\
                  - `git commit` is attributed to {bot} automatically.",
-                account = c.account_login,
                 bot = c.bot_login,
             )
         }
@@ -674,6 +690,7 @@ mod tests {
             bot_login: "saturn-app[bot]".into(),
             bot_email: "1+saturn-app[bot]@users.noreply.github.com".into(),
             effective_repos: effective,
+            pat: false,
         }
     }
 
@@ -681,6 +698,23 @@ mod tests {
     fn github_section_unrestricted_says_every_repo() {
         let s = github_section(Some(&auth_with(None)));
         assert!(s.contains("every repository the App is installed on"));
+        assert!(!s.contains("request_github_repo"));
+    }
+
+    #[test]
+    fn github_section_pat_discloses_token_auth_and_owner_identity() {
+        let auth = GithubAuth {
+            token: "ghp_x".into(),
+            account_login: "octocat".into(),
+            bot_login: "octocat".into(),
+            bot_email: "7+octocat@users.noreply.github.com".into(),
+            effective_repos: None,
+            pat: true,
+        };
+        let s = github_section(Some(&auth));
+        assert!(s.contains("personal access token"));
+        assert!(s.contains("every repository the token can reach"));
+        assert!(!s.contains("GitHub App installed on"));
         assert!(!s.contains("request_github_repo"));
     }
 

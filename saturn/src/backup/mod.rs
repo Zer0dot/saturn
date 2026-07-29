@@ -178,6 +178,8 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
         // Encrypted App private key = full App control, tied to this
         // instance's credential key — drop; it re-provisions on next setup.
         sqlx::query("DELETE FROM github_app").execute(&conn).await?;
+        // Encrypted PAT = the token owner's account access — drop likewise.
+        sqlx::query("DELETE FROM github_pat").execute(&conn).await?;
         // Webhook tokens are URL-as-capability secrets: null the column AND
         // strip it from config.url, or the token leaks via config; row survives.
         sqlx::query("UPDATE integrations SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
@@ -409,6 +411,10 @@ mod tests {
         )
         .await
         .unwrap();
+        // Encrypted PAT must likewise never leave the instance in a backup.
+        crate::db::save_github_pat(&pool, b"enc-pat-blob", "octocat", Some(7), None)
+            .await
+            .unwrap();
         crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
             .await
             .unwrap();
@@ -458,6 +464,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(app, 0, "github_app registration must be scrubbed");
+        let pat: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_pat")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(pat, 0, "github_pat must be scrubbed");
         let live_tokens: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM integrations WHERE webhook_token IS NOT NULL")
                 .fetch_one(&snap)

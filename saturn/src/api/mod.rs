@@ -86,6 +86,8 @@ pub struct AppState {
     /// 60s-cached GitHub reconcile snapshot; status reads through it,
     /// GitHub-mutating routes invalidate it.
     pub github_reconcile: crate::github_reconcile::ReconcileCache,
+    /// 60s-cached PAT validity probe, invalidated the same way.
+    pub github_pat_reconcile: crate::github_reconcile::PatReconcileCache,
 }
 
 impl AppState {

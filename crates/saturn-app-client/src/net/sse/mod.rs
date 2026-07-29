@@ -45,6 +45,7 @@ pub struct SseSignals {
     pub asked_questions: Signal<AskedQuestionsState>,
     pub files: Signal<FilesState>,
     pub github_auth: Signal<GithubAuthState>,
+    pub github_pat: Signal<GithubPatState>,
     pub toasts: Signal<ToastState>,
     pub users: Signal<UsersState>,
     pub current_user: Signal<CurrentUserState>,
@@ -92,6 +93,9 @@ const EVENT_NAMES: &[&str] = &[
     "github.disconnected",
     "github.app_provisioned",
     "github.app_deprovisioned",
+    "github.pat_updated",
+    "github.pat_cleared",
+    "github.auth_mode_changed",
     "integration.created",
     "integration.updated",
     "integration.deleted",
@@ -428,6 +432,13 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         } => handle_github_app_provisioned(ctx, owner_login, by_user_id),
         SseEvent::GithubAppDeprovisioned { by_user_id } => {
             handle_github_app_deprovisioned(ctx, by_user_id)
+        }
+        SseEvent::GithubPatUpdated { login, by_user_id } => {
+            handle_github_pat_updated(ctx, login, by_user_id)
+        }
+        SseEvent::GithubPatCleared { by_user_id } => handle_github_pat_cleared(ctx, by_user_id),
+        SseEvent::GithubAuthModeChanged { mode, by_user_id } => {
+            handle_github_auth_mode_changed(ctx, mode, by_user_id)
         }
         SseEvent::IntegrationCreated { agent_id, .. } => handle_integration_created(ctx, agent_id),
         SseEvent::IntegrationUpdated { id, agent_id, .. } => {

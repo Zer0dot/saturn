@@ -66,6 +66,9 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `github.disconnected` | by_user_id | The installation was removed. `by_user_id` is null when reconcile discovered a GitHub-side uninstall |
 | `github.app_deprovisioned` | by_user_id | The instance forgot its self-provisioned GitHub App (full reset → not provisioned) |
 | `github.app_provisioned` | owner_login, by_user_id | The instance self-provisioned its GitHub App via the manifest flow (`owner_login` = the account it was created under, may be null); refresh the connect panel out of the not-provisioned state |
+| `github.pat_updated` | login, by_user_id | A personal access token was saved or replaced (PAT auth now active); `login` = the token owner |
+| `github.pat_cleared` | by_user_id | The stored PAT was forgotten; auth falls back to the App |
+| `github.auth_mode_changed` | mode, by_user_id | The active GitHub credential flipped (`mode`: `"app"` \| `"pat"`) |
 | `integration.created` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration created via `/agents/{id}/integrations`. `by` carries typed creator provenance. |
 | `integration.updated` | id, agent_id, kind, fields_changed, by: { kind: "user"\|"agent", id: "..." } | Integration mutated; lightweight signal — visualizer refetches the affected integration |
 | `integration.deleted` | id, agent_id, kind, by: { kind: "user"\|"agent", id: "..." } | Integration removed (row gone). |
@@ -652,6 +655,41 @@ Emitted after the manifest flow stores a self-provisioned GitHub App (`GET /auth
 ```
 
 Emitted after `POST /auth/github/app/deprovision` forgets a self-provisioned App (full reset — drops the stored key + installation). The visualizer should drop the connect panel back to "not provisioned".
+
+### github.pat_updated
+
+```json
+{
+  "type": "github_pat_updated",
+  "login": "octocat",
+  "by_user_id": "user-uuid"
+}
+```
+
+Emitted after `PUT /auth/github/pat` stores (or replaces) a personal access token — PAT is now the active auth mode. `login` is the validated token owner. The visualizer should refresh GitHub status.
+
+### github.pat_cleared
+
+```json
+{
+  "type": "github_pat_cleared",
+  "by_user_id": "user-uuid"
+}
+```
+
+Emitted after `DELETE /auth/github/pat`. Auth falls back to the App (if one is connected); the visualizer should refresh GitHub status.
+
+### github.auth_mode_changed
+
+```json
+{
+  "type": "github_auth_mode_changed",
+  "mode": "pat",
+  "by_user_id": "user-uuid"
+}
+```
+
+Emitted after `POST /auth/github/mode` flips the active credential. Non-destructive — both configurations survive the switch; agents pick the new credential up on their next turn.
 
 ### trigger.fired
 

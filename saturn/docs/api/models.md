@@ -467,7 +467,13 @@ The response shape of `GET /auth/github/status`.
   "connected_by": {
     "id": "string (UUID)",
     "display_name": "string"
-  }
+  },
+  "auth_mode": "\"app\" | \"pat\"",
+  "pat_configured": "bool",
+  "pat_login": "string | absent",
+  "pat_invalid": "bool",
+  "pat_key_error": "bool",
+  "pat_stale": "bool"
 }
 ```
 
@@ -477,9 +483,11 @@ The response shape of `GET /auth/github/status`.
 - `bot_login`: the `{slug}[bot]` identity agents act as (e.g. `"saturn-app[bot]"`). Present iff `connected: true`.
 - `repository_selection`: `"all"` or `"selected"` — how the user scoped the App at install time. **Omitted** if GitHub didn't report it.
 - `connected_by`: the Saturn user who completed the install. **Omitted** if that user no longer exists (was deleted) — this can happen on long-lived canvases.
-- **Never contains** an access token or any credential material. Tokens are minted on demand, scoped to the installed repos, and exposed to agents only via the bash tool's environment (`GH_TOKEN`).
+- `auth_mode`: which credential agents use — `"pat"` when a stored PAT is active, else `"app"`. The full field list is documented under [http.md → GET /auth/github/status](http.md#get-authgithubstatus).
+- `pat_configured` / `pat_login` / `pat_invalid` / `pat_key_error` / `pat_stale`: the PAT half of the panel — stored?, token owner, definitive-401 probe result, undecryptable at rest, probe unreachable.
+- **Never contains** an access token or any credential material. Tokens are minted on demand, scoped to the installed repos, and exposed to agents only via the bash tool's environment (`GH_TOKEN`). Under PAT auth the stored token itself is `GH_TOKEN` — still never returned by any endpoint.
 
-Agents receive live GitHub identity via their system prompt — the visualizer does not need to forward status to the Saturn runtime. For real-time UI updates, subscribe to `github.connected` / `github.disconnected` SSE events (see [sse.md](sse.md)).
+Agents receive live GitHub identity via their system prompt — the visualizer does not need to forward status to the Saturn runtime. For real-time UI updates, subscribe to `github.connected` / `github.disconnected` / `github.pat_updated` / `github.pat_cleared` / `github.auth_mode_changed` SSE events (see [sse.md](sse.md)).
 
 ## Enums
 

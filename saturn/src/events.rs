@@ -270,6 +270,20 @@ pub enum SystemEvent {
     GithubAppDeprovisioned {
         by_user_id: String,
     },
+    /// A GitHub personal access token was saved or replaced (PAT auth active).
+    GithubPatUpdated {
+        login: String,
+        by_user_id: String,
+    },
+    /// The stored GitHub PAT was forgotten; auth falls back to the App.
+    GithubPatCleared {
+        by_user_id: String,
+    },
+    /// The active GitHub auth method flipped: `mode` is `"app"` | `"pat"`.
+    GithubAuthModeChanged {
+        mode: String,
+        by_user_id: String,
+    },
     /// New integration created via `/agents/{id}/integrations`. The `by`
     /// field carries typed creator provenance (User or Agent).
     IntegrationCreated {
@@ -416,6 +430,9 @@ impl SystemEvent {
             Self::GithubDisconnected { .. } => "github.disconnected",
             Self::GithubAppProvisioned { .. } => "github.app_provisioned",
             Self::GithubAppDeprovisioned { .. } => "github.app_deprovisioned",
+            Self::GithubPatUpdated { .. } => "github.pat_updated",
+            Self::GithubPatCleared { .. } => "github.pat_cleared",
+            Self::GithubAuthModeChanged { .. } => "github.auth_mode_changed",
             Self::IntegrationCreated { .. } => "integration.created",
             Self::IntegrationUpdated { .. } => "integration.updated",
             Self::IntegrationDeleted { .. } => "integration.deleted",

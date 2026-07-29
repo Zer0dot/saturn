@@ -125,6 +125,8 @@ Connects a single GitHub **App installation** to this Saturn canvas. All agents 
 
 **URLs derive from the request origin.** The manifest's setup/callback URLs and all post-auth redirects follow the origin the request came in on; `SATURN_GITHUB__CALLBACK_URL` / `SATURN_GITHUB__POST_AUTH_REDIRECT` are optional pins used only when no origin is derivable (host-rewriting proxies). GitHub offers no API to update an App's registered URLs after creation, so an instance that moves origins re-provisions (Forget App → Set up) — reconcile-based adoption keeps working regardless, since it never depends on the registered URLs.
 
+**Personal access token (advanced).** Instead of an App, agents can authenticate with a user-supplied **PAT** (`PUT /auth/github/pat`, validated live against `GET /user` before storing, encrypted at rest). App and PAT configurations coexist; `POST /auth/github/mode` picks which one agents use (`auth_mode` in status). Under PAT auth agents act **as the token owner** (commits attributed to that user), and the canvas repo pool / per-agent extras do **not** apply — a PAT can't be down-scoped, so its own scope (use a fine-grained PAT) is the only boundary. The active PAT is probed (`GET /user`, cached ~60s) on every status read; a definitive 401 sets `pat_invalid` without clearing anything.
+
 **GitHub Enterprise (GHES):** every flow is base-URL-driven. Set `github_base` (e.g. `https://ghe.example.com`) and `api_base` (e.g. `https://ghe.example.com/api/v3`) in config; the manifest/install/mint calls all target that host.
 
 | Method | Path | Description |
@@ -139,6 +141,9 @@ Connects a single GitHub **App installation** to this Saturn canvas. All agents 
 | POST | /auth/github/disconnect | Uninstall the App from its account on GitHub, then clear local state |
 | GET | /auth/github/repositories | List installed repos with canvas-pool flags |
 | PUT | /auth/github/pool | Set the canvas repo pool (subset agents may use) |
+| PUT | /auth/github/pat | Store (or replace) a personal access token; validated live, activates PAT auth |
+| DELETE | /auth/github/pat | Forget the stored PAT (local-only); auth falls back to the App |
+| POST | /auth/github/mode | Pick the active credential: `"app"` or `"pat"` |
 
 ### Client flow
 
@@ -250,11 +255,16 @@ Returns the connection state, **reconciled live against GitHub** (see *Reconcile
   "connected_by": {
     "id": "user-uuid",
     "display_name": "alice"
-  }
+  },
+  "auth_mode": "app",
+  "pat_configured": false,
+  "pat_invalid": false,
+  "pat_key_error": false,
+  "pat_stale": false
 }
 ```
 
-The fields drive a connect-panel state machine — `key_error` → **provisioned-but-unusable** (re-provision); else `app_unreachable` → **App gone on GitHub** (forget); else `!provisioned` → **not provisioned** (set up); else `connected` → **connected**; else non-empty `candidates` → **pick an installation**; else **provisioned (install)**.
+The App fields drive a connect-panel state machine — `key_error` → **provisioned-but-unusable** (re-provision); else `app_unreachable` → **App gone on GitHub** (forget); else `!provisioned` → **not provisioned** (set up); else `connected` → **connected**; else non-empty `candidates` → **pick an installation**; else **provisioned (install)**. The `pat_*` fields + `auth_mode` describe the PAT half independently.
 
 - `configured`: legacy alias for `provisioned` (older clients read this).
 - `provisioned`: `true` when App credentials resolve (a stored manifest registration **or** config/env).
@@ -269,9 +279,15 @@ The fields drive a connect-panel state machine — `key_error` → **provisioned
 - `bot_login`: the `{slug}[bot]` identity agents act as. Present iff `connected: true`.
 - `repository_selection`: `"all"` or `"selected"` — how the user scoped the App at install time. Omitted if GitHub didn't report it.
 - `connected_by`: the Saturn user who completed the install. Absent when that user was deleted, or when reconcile adopted the installation (no acting user).
+- `auth_mode`: `"app"` | `"pat"` — which credential agents use right now.
+- `pat_configured`: `true` when a PAT is stored (whether or not it's the active mode).
+- `pat_login`: the token owner's login — live from the `GET /user` probe when it succeeded, else as captured at save time. Omitted when no PAT is stored.
+- `pat_invalid`: `true` when the active-PAT probe got a definitive 401 (token expired/revoked). The row is preserved; the fix is replacing the token.
+- `pat_key_error`: `true` when the stored PAT won't decrypt with this instance's credential key.
+- `pat_stale`: `true` when GitHub couldn't be reached for the PAT probe — PAT fields are last-known.
 - **Never contains** an access token or any credential material
 
-**Live updates:** the visualizer should also subscribe to `github.connected`, `github.disconnected`, `github.app_provisioned`, and `github.app_deprovisioned` SSE events — another user on the same canvas (or reconcile itself) can change the connection state at any time, and the UI needs to reflect that without a refresh.
+**Live updates:** the visualizer should also subscribe to `github.connected`, `github.disconnected`, `github.app_provisioned`, `github.app_deprovisioned`, `github.pat_updated`, `github.pat_cleared`, and `github.auth_mode_changed` SSE events — another user on the same canvas (or reconcile itself) can change the connection state at any time, and the UI needs to reflect that without a refresh.
 
 **Status:** 200, 401 (`unauthorized`), 500
 
@@ -351,6 +367,57 @@ Every id must belong to the App installation; an unknown id is rejected (`repo_n
 ```
 
 **Status:** 200, 400 (`repo_not_installed`), 401 (`unauthorized`), 409 (`github_not_connected`), 502 (`github_unreachable`)
+
+---
+
+### PUT /auth/github/pat
+
+Stores (or replaces) a **personal access token** for agent GitHub auth. The token is validated live against `GET /user` before anything is written — an invalid token stores nothing. On success it's encrypted at rest, the owner's login/id are captured for commit identity, and **PAT becomes the active mode**. Emits `github.pat_updated`.
+
+The token is never logged, never echoed back, and scrubbed from canvas backups. Fine-grained PATs are recommended — the token's own scope is the only access boundary (pool/extras don't apply).
+
+**Request body:**
+```json
+{ "token": "github_pat_..." }
+```
+
+**Response (200):**
+```json
+{ "ok": true, "login": "octocat" }
+```
+
+**Status:** 200, 400 (bad body), 401 (`unauthorized`), 422 (`pat_empty` / `pat_invalid` — GitHub rejected it), 502 (`github_unreachable` — validation impossible, nothing saved), 500
+
+---
+
+### DELETE /auth/github/pat
+
+Forgets the stored PAT (local-only — revoke the token on GitHub yourself). The active mode falls back to the App, if one is connected. Emits `github.pat_cleared`.
+
+**Response (200):**
+```json
+{ "ok": true }
+```
+
+**Status:** 200, 401 (`unauthorized`), 409 (`no_pat` — nothing stored), 500
+
+---
+
+### POST /auth/github/mode
+
+Picks which credential agents use. `"pat"` requires a stored token (409 otherwise); `"app"` always succeeds and merely deactivates the PAT — both configurations are kept, so switching back and forth is non-destructive. Takes effect on each agent's next turn. Emits `github.auth_mode_changed`.
+
+**Request body:**
+```json
+{ "mode": "pat" }
+```
+
+**Response (200):**
+```json
+{ "ok": true, "auth_mode": "pat" }
+```
+
+**Status:** 200, 400 (bad body), 401 (`unauthorized`), 409 (`no_pat`), 422 (`invalid_mode`), 500
 
 ---
 

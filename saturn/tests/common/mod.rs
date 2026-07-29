@@ -152,6 +152,7 @@ async fn build_app(
         model_context_write: Arc::new(tokio::sync::Mutex::new(())),
         discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
         github_reconcile: saturn::github_reconcile::ReconcileCache::new(),
+        github_pat_reconcile: saturn::github_reconcile::PatReconcileCache::new(),
     };
     (router(state.clone()), pool, events_tx, watcher, state)
 }

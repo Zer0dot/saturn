@@ -27,11 +27,12 @@ use models::{
 use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
     ConnectionState, CurrentUserState, DispatcherState, Edge, EdgeKey, EscapeOutcome, FilesState,
-    GithubAuthState, GraphState, HistoryStreamState, InboxStreamState, IntegrationsState,
-    KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState, NodePositions, OverlayFlags,
-    ParticleState, PendingBuiltinKeysState, PendingSendsState, PointerState, Position,
-    PresenceState, ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind,
-    ToastState, TutorialState, UiState, UsersState, WorkstreamInfo, WorkstreamState,
+    GithubAuthState, GithubPatState, GraphState, HistoryStreamState, InboxStreamState,
+    IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState,
+    NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
+    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
+    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WorkstreamInfo,
+    WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -75,6 +76,7 @@ fn App() -> Element {
     let mut current_user = use_context_provider(|| Signal::new(CurrentUserState::default()));
     let mut users = use_context_provider(|| Signal::new(UsersState::default()));
     let mut github_auth = use_context_provider(|| Signal::new(GithubAuthState::default()));
+    let mut github_pat = use_context_provider(|| Signal::new(GithubPatState::default()));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
     let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));
@@ -366,9 +368,11 @@ fn App() -> Element {
                     .write()
                     .push(ToastKind::Info, "Finishing GitHub setup…");
                 let mut ga = github_auth;
+                let mut gp = github_pat;
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Ok(state) = net::api::fetch_github_status(true).await {
-                        ga.set(state);
+                        ga.set(state.auth);
+                        gp.set(state.pat);
                     }
                 });
             }
@@ -459,6 +463,7 @@ fn App() -> Element {
             asked_questions,
             files,
             github_auth,
+            github_pat,
             toasts,
             users,
             current_user,
@@ -594,7 +599,10 @@ fn App() -> Element {
                     }
 
                     match net::api::fetch_github_status(false).await {
-                        Ok(state) => github_auth.set(state),
+                        Ok(state) => {
+                            github_auth.set(state.auth);
+                            github_pat.set(state.pat);
+                        }
                         Err(e) => helpers::errors::report_api_error(
                             &mut toasts,
                             "Fetch GitHub status",
