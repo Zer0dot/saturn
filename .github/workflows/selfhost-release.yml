@@ -12,14 +12,14 @@
 # private; the release repo carries install.sh + assets. The monorepo gets
 # tag selfhost-v<version> at publish — the next changelog's anchor.
 #
-# Dispatch with dry_run=true to exercise test/build/smoke/changelog from any
-# branch without touching image tags or publishing.
+# Dispatch with dry_run=true to exercise test/build/build-mac/smoke/changelog
+# from any branch without touching image tags or publishing.
 
 name: selfhost-release
 
-# workflow_dispatch only registers once the file reaches the default branch, so
-# the pull_request trigger is what exercises test→build→smoke pre-merge (publish
-# is dispatch-only regardless).
+# workflow_dispatch only registers once the file reaches the default branch.
+# PR runs exercise build→smoke pre-merge but are opt-in: label the PR
+# `release-check` (publish is dispatch-only regardless).
 on:
   workflow_dispatch:
     inputs:
@@ -31,6 +31,7 @@ on:
         type: boolean
         default: false
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - "crates/saturn-selfhost/**"
       - "selfhost/package/**"
@@ -38,10 +39,11 @@ on:
       - ".github/workflows/tenant-image.yml"
 
 # Serialize dispatches (queued, not cancelled) so two release runs can't race
-# past the publish existence guard; PR runs keep per-ref groups.
+# past the publish existence guard; superseded PR pushes are cancelled. Label
+# events never cancel — a no-op labeled run must not kill an in-flight one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'release' || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
 
 permissions:
   contents: read
@@ -51,6 +53,12 @@ jobs:
   # The file also lives on main (dispatch registration) where the crate does
   # not exist yet — skip the pipeline there instead of failing it.
   gate:
+    # PR runs are opt-in; without the label every job (all need gate) skips.
+    # Label events only count for release-check itself, not unrelated labels.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'release-check') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'release-check'))
     runs-on: ubuntu-latest
     outputs:
       present: ${{ steps.check.outputs.present }}
@@ -96,8 +104,9 @@ jobs:
       push_latest: false
 
   test:
+    # Dispatch-only: ci.yml already lints/tests the crate on PRs.
     needs: gate
-    if: needs.gate.outputs.present == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.gate.outputs.present == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -120,7 +129,9 @@ jobs:
           fi
 
   build:
-    needs: test
+    # test is dispatch-only, so labeled-PR runs reach build with test skipped.
+    needs: [gate, test]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.present == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     # Baked into the binary's `--version` so it reports the release, not the
     # shared workspace version (build.rs falls back to the crate version if unset).
@@ -173,7 +184,8 @@ jobs:
   # libkrunfw.5.dylib + gvproxy + mkfs.ext4, ad-hoc codesigned with the
   # hypervisor entitlement. Runs on GitHub's arm64 macOS runner.
   build-mac:
-    needs: test
+    needs: [gate, test]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.present == 'true' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: macos-14
     # Baked into the binary's `--version` (see the `build` job note).
     env:

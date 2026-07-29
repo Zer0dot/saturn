@@ -2,42 +2,35 @@ name: CI
 
 on:
   push:
-    branches: [main, selfhost-engine]
+    branches: [main]
   pull_request:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Cache saves are main-only: PR branches otherwise evict each other's
+# caches (10GB repo cap across two cargo roots + wasm target).
 jobs:
-  fmt:
-    name: rustfmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.96.0
-        with:
-          components: rustfmt
-      - run: cargo fmt --check
-      - run: cargo fmt --check --manifest-path saturn/Cargo.toml
-
   workspace:
-    name: workspace (clippy/test/wasm)
+    name: workspace (fmt/clippy/test/wasm)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
-          components: clippy
+          components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo clippy -p saturn-app-client --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo build -p saturn-app-client --target wasm32-unknown-unknown
 
   runtime:
-    name: runtime (clippy/test)
+    name: runtime (fmt/clippy/test)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -46,9 +39,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
-          components: clippy
+          components: rustfmt, clippy
+      - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: saturn
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
