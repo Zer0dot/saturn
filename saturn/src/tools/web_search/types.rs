@@ -1,13 +1,29 @@
 //! Provider-agnostic types + dispatch for web search. New provider = module
-//! with a `search()` fn, a `SearchProvider` variant, and a `from_str` arm.
+//! with a `search()` fn, a `SearchProvider` variant, and arms in `from_str`,
+//! `as_str`, and `all()` (whose order sets the default-selection preference).
 
 use serde::Serialize;
 
 /// Supported search providers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchProvider {
     Tavily,
     Exa,
+}
+
+impl SearchProvider {
+    /// Lowercase canonical name: credentials suffix, settings value, wire field.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+        }
+    }
+
+    /// Every provider, in selector order — the default is the first with a key.
+    pub fn all() -> &'static [SearchProvider] {
+        &[Self::Tavily, Self::Exa]
+    }
 }
 
 impl std::str::FromStr for SearchProvider {

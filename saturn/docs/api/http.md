@@ -1934,6 +1934,68 @@ Visualizer should subscribe to refresh the settings panel inline without re-poll
 
 Every key mutation also runs the tier self-heal (see [Tier-model settings](#tier-model-settings)) — expect follow-up `settings.tier_models_updated` events when tiers pointed at models the mutation made un-dispatchable (or newly dispatchable alternatives exist).
 
+## Web search settings
+
+Per-provider API keys (Tavily, Exa) + the active-provider selector for the agent `search_web` tool. Keys are encrypted at rest with `SATURN_CREDENTIALS__KEY` (same `credentials` table as BYOK, disjoint namespace) and resolved fresh on every search — no restart needed.
+
+Config/env keys (`[tools.web_search.keys]` / `SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>`) remain as fallbacks: a DB key wins over a config key for the same provider, and config keys show as `set` but not `removable`.
+
+Selection precedence: stored selection → config `provider` → first keyed provider in `tavily, exa` order — each candidate only counts if it has a key, so deleting the selected provider's key falls back automatically.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /web-search | Key status per provider + effective selection (booleans only) |
+| POST | /web-search/keys | Upsert a provider key |
+| DELETE | /web-search/keys/{provider} | Remove a DB-stored provider key |
+| POST | /web-search/provider | Select the active provider |
+
+### GET /web-search
+
+**Response:**
+```json
+{
+  "providers": {
+    "tavily": { "set": true, "removable": true },
+    "exa": { "set": false, "removable": false }
+  },
+  "selected": "tavily"
+}
+```
+
+`set` = a key is available (DB or config); `removable` = a DB row exists (config/env keys can't be removed via the API; an undecryptable stored row still reports `removable` so it can be cleared). `selected` is the *effective* provider (`null` when no provider has a key). **Never returns values.**
+
+**Status:** 200 (success), 401 (no session), 500.
+
+### POST /web-search/keys
+
+**Body:** `{ "provider": "tavily", "value": "tvly-..." }`
+
+`provider` must be `tavily` or `exa`. UPSERT semantics. The value is encrypted before persisting; the handler does not log it; the response body is empty; no SSE event payload carries it.
+
+**Status:** 204 (success), 400 (`invalid_provider`, `invalid_value` — empty), 401 (no session), 500.
+
+### DELETE /web-search/keys/{provider}
+
+**Status:** 204 (success), 400 (`invalid_provider`), 401 (no session), 404 (`not_found` — no DB row; config/env keys can't be removed here), 500.
+
+### POST /web-search/provider
+
+**Body:** `{ "provider": "exa" }`
+
+Persists the selection. Rejected when the provider has no key (config or DB).
+
+**Status:** 204 (success), 400 (`invalid_provider`, `provider_not_configured`), 401 (no session), 500.
+
+### SSE: `web_search.updated`
+
+Emitted on every mutation (best-effort — skipped if the post-write state re-read fails; the mutation itself still returns 204). Payload:
+
+```json
+{ "provider": "exa", "kind": "key_set", "selected": "exa", "set_by_user_id": "user-xyz" }
+```
+
+`kind` is `"key_set"` / `"key_removed"` / `"provider_selected"`; `provider` is the mutated/selected provider; `selected` is the post-mutation effective provider (`null` when no key remains). The key value is never in the payload.
+
 ---
 
 ## Events

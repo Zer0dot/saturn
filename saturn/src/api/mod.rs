@@ -19,6 +19,7 @@ mod skills;
 mod tier_heal;
 pub use tier_heal::heal_broken_tiers;
 mod uploads;
+mod web_search;
 mod webhooks;
 mod workstreams;
 
@@ -293,6 +294,7 @@ pub fn router(state: AppState) -> Router {
         .merge(files::routes())
         .merge(integrations::routes())
         .merge(provider_keys::routes())
+        .merge(web_search::routes())
         .merge(custom_providers::routes())
         .merge(models::routes())
         .merge(dispatcher::routes())

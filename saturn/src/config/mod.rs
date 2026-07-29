@@ -206,25 +206,4 @@ mod tests {
     fn workspace_mounts_note_defaults_none() {
         assert!(WorkspaceConfig::default().mounts_note.is_none());
     }
-
-    #[test]
-    fn resolved_key_picks_active_provider() {
-        let mut cfg = WebSearchConfig {
-            provider: "exa".into(),
-            ..Default::default()
-        };
-        cfg.keys.insert("tavily".into(), "tvly".into());
-        cfg.keys.insert("exa".into(), "exa".into());
-        assert_eq!(cfg.resolved_key(), Some("exa"));
-    }
-
-    #[test]
-    fn resolved_key_returns_none_when_active_provider_has_no_key() {
-        let mut cfg = WebSearchConfig {
-            provider: "exa".into(),
-            ..Default::default()
-        };
-        cfg.keys.insert("tavily".into(), "tvly".into());
-        assert_eq!(cfg.resolved_key(), None);
-    }
 }

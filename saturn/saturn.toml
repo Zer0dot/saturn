@@ -169,12 +169,13 @@ powerful = "claude-opus-4-8"
 # byok_provider = "moonshot"        # mutually exclusive with api_key_env
 # # api_key_env = "MOONSHOT_API_KEY" # alternative: operator-env auth (skips BYOK)
 
-# Web search — configure multiple providers' keys at once and switch by
-# changing `provider`. Keys are usually set via env vars rather than committed:
+# Web search — keys and the active provider are normally managed live via
+# the settings API/UI (encrypted in the DB); these are fallbacks and DB
+# values win. Env-var form:
 # SATURN_TOOLS__WEB_SEARCH__KEYS__TAVILY=..., SATURN_TOOLS__WEB_SEARCH__KEYS__EXA=...
 #
 # [tools.web_search]
-# provider = "exa"              # "tavily" or "exa"
+# provider = "exa"              # fallback provider: "tavily" or "exa"
 # max_results = 5
 # timeout_ms = 30000
 #

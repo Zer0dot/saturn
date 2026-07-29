@@ -373,6 +373,18 @@ pub enum SystemEvent {
         value: String,
         set_by_user_id: String,
     },
+    /// Web-search key set/removed or provider selected via `/api/v1/web-search`.
+    /// Wire never carries the key value. `selected` is the post-mutation
+    /// effective provider so clients update without a follow-up GET.
+    WebSearchUpdated {
+        /// The mutated/selected provider ("tavily"/"exa").
+        provider: String,
+        /// `"key_set"` / `"key_removed"` / `"provider_selected"`.
+        kind: String,
+        /// Effective provider after the mutation; `null` when no key remains.
+        selected: Option<String>,
+        set_by_user_id: String,
+    },
     /// Per-model context override set (POST) or removed (DELETE) via
     /// `/api/v1/settings/model-context`; `override` is `null` on removal.
     SettingsModelContextUpdated {
@@ -444,6 +456,7 @@ impl SystemEvent {
             Self::SettingsTierModelsUpdated { .. } => "settings.tier_models_updated",
             Self::SettingsDefaultTierUpdated { .. } => "settings.default_tier_updated",
             Self::SettingsReasoningEffortUpdated { .. } => "settings.reasoning_effort_updated",
+            Self::WebSearchUpdated { .. } => "web_search.updated",
             Self::SettingsModelContextUpdated { .. } => "settings.model_context_updated",
         }
     }

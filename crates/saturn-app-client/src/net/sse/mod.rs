@@ -54,6 +54,7 @@ pub struct SseSignals {
     pub tier_models: Signal<TierModelsState>,
     pub models_registry: Signal<ModelsState>,
     pub model_context: Signal<ModelContextState>,
+    pub web_search: Signal<WebSearchState>,
     pub presence: Signal<PresenceState>,
     pub ws_socket: Signal<Option<web_sys::WebSocket>>,
 }
@@ -109,6 +110,7 @@ const EVENT_NAMES: &[&str] = &[
     "settings.reasoning_effort_updated",
     "settings.model_context_updated",
     "models.updated",
+    "web_search.updated",
 ];
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -467,6 +469,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::ModelsUpdated { .. } => handle_models_updated(ctx),
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
+        SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
     }
 }
 fn schedule_reconnect(ctx: SseSignals) {

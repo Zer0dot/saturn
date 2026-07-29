@@ -24,6 +24,7 @@ mod sessions;
 mod settings;
 mod skills;
 mod users;
+mod web_search_keys;
 mod workstreams;
 
 pub use agents::*;
@@ -43,6 +44,7 @@ pub use sessions::*;
 pub use settings::*;
 pub use skills::*;
 pub use users::*;
+pub use web_search_keys::*;
 pub use workstreams::*;
 
 use uuid::Uuid;

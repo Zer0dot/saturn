@@ -25,6 +25,10 @@ pub async fn get_system_provider_keys(
 
     let mut keys = ProviderKeys::empty();
     for (name, blob) in rows {
+        // Web-search keys share this table under their own prefix; not ours.
+        if name.starts_with(super::web_search_keys::WEB_SEARCH_CRED_PREFIX) {
+            continue;
+        }
         let Some(provider) = ProviderName::parse(&name) else {
             warn!(
                 name = %name,

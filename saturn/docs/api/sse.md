@@ -86,6 +86,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `settings.default_tier_updated` | tier, set_by_user_id | Default-tier selector changed via `POST /settings/models/default`. `tier` is one of `cheap`/`normal`/`powerful`. |
 | `settings.reasoning_effort_updated` | value, set_by_user_id | Global default reasoning effort changed via `POST /settings/reasoning-effort`. `value` is one of `off`/`low`/`medium`/`high`. |
 | `settings.model_context_updated` | model, override, set_by_user_id | Per-model context override set (`override` = stored sparse object) or removed (`override = null`) via `POST/DELETE /settings/model-context`. `model` is the resolved concrete key. Visualizer refetches `GET /settings/model-context`. |
+| `web_search.updated` | provider, kind, selected, set_by_user_id | Web-search key set/removed (`kind="key_set"`/`"key_removed"`) or provider selected (`kind="provider_selected"`) via `/web-search`. `selected` = post-mutation effective provider (`null` when none keyed). Value NEVER in payload. |
 
 ## Event Details
 
@@ -727,6 +728,20 @@ The event is **not** emitted when zero agents end up receiving the message (orph
 ```
 
 Emitted when a BYOK provider key is set or removed via `POST /provider-keys` / `DELETE /provider-keys/{provider}`. `provider` is one of `anthropic`, `openai`, `groq`, `gemini`, `cohere`, `xai`, `deepseek`. `kind` is `"set"` (POST) or `"removed"` (DELETE). The key value is **never** part of the payload — visualizer should re-call `GET /provider-keys` only if it needs the updated boolean summary; the wire shape carries enough state to update inline.
+
+### web_search.updated
+
+```json
+{
+  "type": "web_search_updated",
+  "provider": "exa",
+  "kind": "key_set",
+  "selected": "exa",
+  "set_by_user_id": "user-xyz"
+}
+```
+
+Emitted on every `/web-search` mutation (key upsert/delete, provider selection). `provider` is `tavily` or `exa`; `kind` is `"key_set"` / `"key_removed"` / `"provider_selected"`; `selected` carries the post-mutation effective provider (`null` when no provider has a key) so clients can update inline without a follow-up GET. The key value is **never** part of the payload.
 
 ### skill.created / skill.updated / skill.deleted
 

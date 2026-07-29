@@ -15,6 +15,7 @@ mod provider_keys;
 mod reasoning_effort;
 mod system_prompt;
 mod tier_models;
+mod web_search;
 
 use backup::BackupSection;
 use canvas_controls::CanvasControlsSection;
@@ -28,6 +29,7 @@ use provider_keys::ProvidersAndModelsSection;
 use reasoning_effort::DefaultReasoningEffortSection;
 use system_prompt::SystemPromptSection;
 use tier_models::TierModelsSection;
+use web_search::WebSearchSection;
 
 #[component]
 pub fn SettingsModal(on_close: EventHandler) -> Element {
@@ -70,6 +72,8 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                     DefaultTierSection {}
                     div { class: "border-t border-gray-800" }
                     DefaultReasoningEffortSection {}
+                    div { class: "border-t border-gray-800" }
+                    WebSearchSection {}
                     div { class: "border-t border-gray-800" }
                     DisplaySection {}
                     div { class: "border-t border-gray-800" }

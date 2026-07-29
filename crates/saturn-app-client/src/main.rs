@@ -31,8 +31,8 @@ use models::{
     IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState,
     NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
     PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
-    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WorkstreamInfo,
-    WorkstreamState,
+    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
+    WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -86,6 +86,7 @@ fn App() -> Element {
     let tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
     let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
     let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
+    let web_search = use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
     let keymap = use_context_provider(|| Signal::new(Keymap::load()));
@@ -472,6 +473,7 @@ fn App() -> Element {
             tier_models,
             models_registry,
             model_context,
+            web_search,
             presence,
             ws_socket,
         });

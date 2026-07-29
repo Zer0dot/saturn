@@ -108,13 +108,13 @@ max_timeout_ms = 120000       # Maximum allowed bash timeout
 max_lines = 2000              # Max lines returned by read_file
 
 [tools.web_search]
-provider = "tavily"           # Active provider: "tavily" or "exa"
+provider = "tavily"           # Fallback provider: "tavily" or "exa"
 max_results = 5               # Results per search
 timeout_ms = 30000            # HTTP request timeout
 
-# Per-provider API keys. Configure multiple at once and switch providers by
-# changing the `provider` field above — no key re-pasting. Usually set via
-# env vars rather than this file:
+# Fallback per-provider API keys. Keys and the active provider are normally
+# managed live via the settings API/UI (`/api/v1/web-search`, encrypted in
+# the DB); DB values win over these. Env-var form:
 #   SATURN_TOOLS__WEB_SEARCH__KEYS__TAVILY=tvly-...
 #   SATURN_TOOLS__WEB_SEARCH__KEYS__EXA=exa-...
 # [tools.web_search.keys]

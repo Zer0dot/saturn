@@ -322,6 +322,20 @@ pub enum SseEvent {
         #[serde(default)]
         set_by_user_id: String,
     },
+
+    /// Web-search key set/removed or provider selected via `/web-search`;
+    /// key value never on the wire — refetch the GET for full status.
+    #[serde(rename = "web_search_updated")]
+    WebSearchUpdated {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        selected: Option<String>,
+        #[serde(default)]
+        set_by_user_id: String,
+    },
 }
 
 #[cfg(test)]
@@ -341,6 +355,34 @@ mod tests {
                 assert_eq!(model.as_deref(), Some("haiku"));
                 assert_eq!(set_by_user_id, "u1");
             }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn web_search_updated_deserializes_server_tag() {
+        let json = r#"{"type":"web_search_updated","provider":"exa","kind":"key_set","selected":"exa","set_by_user_id":"u1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::WebSearchUpdated {
+                provider,
+                kind,
+                selected,
+                set_by_user_id,
+            } => {
+                assert_eq!(provider, "exa");
+                assert_eq!(kind, "key_set");
+                assert_eq!(selected.as_deref(), Some("exa"));
+                assert_eq!(set_by_user_id, "u1");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn web_search_updated_null_selected_deserializes() {
+        let json = r#"{"type":"web_search_updated","provider":"tavily","kind":"key_removed","selected":null,"set_by_user_id":"u1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::WebSearchUpdated { selected, .. } => assert_eq!(selected, None),
             other => panic!("wrong variant: {other:?}"),
         }
     }

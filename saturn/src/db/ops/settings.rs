@@ -35,6 +35,9 @@ pub const TIER_KEY_DEFAULT: &str = "default_tier";
 
 pub const REASONING_EFFORT_KEY: &str = "default_reasoning_effort";
 
+/// Settings key for the user-selected web-search provider ("tavily"/"exa").
+pub const WEB_SEARCH_PROVIDER_KEY: &str = "web_search_provider";
+
 /// Settings key for the per-model context-override map (one JSON blob).
 pub const MODEL_CONTEXT_KEY: &str = "model_context_overrides";
 

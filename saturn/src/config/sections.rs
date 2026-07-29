@@ -184,13 +184,14 @@ pub struct ReadFileConfig {
 /// Configuration for the web_search tool.
 #[derive(Clone, Deserialize)]
 pub struct WebSearchConfig {
-    /// Active search provider (e.g. "tavily", "exa").
+    /// Fallback search provider (e.g. "tavily", "exa"); the DB-stored
+    /// selection (Settings UI) takes precedence when its provider has a key.
     #[serde(default = "default_web_search_provider")]
     pub provider: String,
 
-    /// Per-provider API keys, from `[tools.web_search.keys]` TOML or
-    /// `SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>` env vars — switch the
-    /// active provider by changing just the `provider` field.
+    /// Fallback per-provider API keys, from `[tools.web_search.keys]` TOML or
+    /// `SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>` env vars — DB-stored keys
+    /// win over these for the same provider.
     #[serde(default)]
     pub keys: HashMap<String, String>,
 
@@ -209,13 +210,6 @@ pub struct WebSearchConfig {
     /// Exa-specific tuning.
     #[serde(default)]
     pub exa: ExaConfig,
-}
-
-impl WebSearchConfig {
-    /// API key for the currently-active provider.
-    pub fn resolved_key(&self) -> Option<&str> {
-        self.keys.get(&self.provider).map(String::as_str)
-    }
 }
 
 impl std::fmt::Debug for WebSearchConfig {

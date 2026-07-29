@@ -155,6 +155,23 @@ pub(super) fn handle_model_context_updated(ctx: SseSignals) {
     refetch_model_context(model_context);
 }
 
+/// Payload carries `selected` but not post-delete config-fallback state, so
+/// the GET is authoritative. Skip while a local mutation's refetch is pending.
+pub(super) fn handle_web_search_updated(ctx: SseSignals) {
+    let SseSignals { mut web_search, .. } = ctx;
+    if web_search.read().pending > 0 {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(fresh) = crate::net::api::fetch_web_search().await {
+            if let Ok(mut st) = web_search.try_write() {
+                st.status = fresh;
+                st.loaded = true;
+            }
+        }
+    });
+}
+
 /// Toast copy for a tier-heal re-point. `None` for user-attributed changes
 /// (the settings UI already reflects those) or a model-less payload.
 fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Option<String> {

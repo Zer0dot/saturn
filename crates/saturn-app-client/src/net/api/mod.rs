@@ -14,6 +14,7 @@ mod integrations;
 mod messages;
 mod provider_keys;
 mod settings;
+mod web_search;
 
 // Glob re-exports avoid the bin-crate unused_imports lint per-name re-exports trip.
 pub use agents::*;
@@ -28,6 +29,7 @@ pub use integrations::*;
 pub use messages::*;
 pub use provider_keys::*;
 pub use settings::*;
+pub use web_search::*;
 
 pub const BASE_URL: &str = "/api/v1";
 

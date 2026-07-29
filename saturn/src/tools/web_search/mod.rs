@@ -1,15 +1,15 @@
 //! web_search tool - query the web for information.
 
 pub mod exa;
+pub mod resolve;
 pub mod tavily;
 pub mod types;
 
 use super::{ToolContext, ToolResult};
 use genai::chat::Tool;
 use serde_json::{json, Value};
-use std::str::FromStr;
 use tracing::debug;
-use types::{SearchProvider, SearchRequest};
+use types::SearchRequest;
 
 pub fn tool() -> Tool {
     // Deliberately NOT "web_search": genai's Anthropic adapter treats that
@@ -48,21 +48,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .unwrap_or(ctx.config.web_search.max_results)
         .min(20);
 
-    let provider = match SearchProvider::from_str(&ctx.config.web_search.provider) {
-        Ok(p) => p,
-        Err(e) => return ToolResult::Error(e),
+    let ws = match resolve::resolve(ctx.pool, ctx.credential_key, &ctx.config.web_search).await {
+        Ok(ws) => ws,
+        Err(e) => return ToolResult::Error(format!("Failed to load web-search settings: {}", e)),
     };
-
-    let api_key = match ctx.config.web_search.resolved_key() {
-        Some(key) if !key.is_empty() => key.to_string(),
-        _ => {
-            return ToolResult::Error(format!(
-                "Web search API key for provider '{0}' not configured. Set SATURN_TOOLS__WEB_SEARCH__KEYS__{1}=<key> (env var name is uppercased).",
-                ctx.config.web_search.provider,
-                ctx.config.web_search.provider.to_uppercase(),
-            ));
-        }
+    let Some((provider, api_key)) = ws.active() else {
+        return ToolResult::Error(
+            "Web search is not configured. Add a Tavily or Exa API key in Settings → Web Search \
+             (or set SATURN_TOOLS__WEB_SEARCH__KEYS__<PROVIDER>)."
+                .into(),
+        );
     };
+    let api_key = api_key.to_string();
 
     let request = SearchRequest {
         query: query.to_string(),
@@ -73,7 +70,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         agent_id = %ctx.agent_id,
         query = %query,
         max_results = %max_results,
-        provider = %ctx.config.web_search.provider,
+        provider = %provider.as_str(),
         "web_search: searching"
     );
 
