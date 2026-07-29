@@ -121,6 +121,38 @@ pub async fn halt_agent_on_llm_error(
     }
 }
 
+/// LLM-error halt for an ephemeral fork. Forks are never redispatched or
+/// retried, so parking one in Errored leaks it as an unreapable ghost:
+/// persist the error, then terminate — failing the spawn callback so the
+/// asker unblocks instead of waiting forever.
+pub async fn halt_fork_on_llm_error(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    workspace: &crate::config::WorkspaceConfig,
+    interrupt_map: &crate::InterruptMap,
+    agent_id: &str,
+    llm_error_display: &str,
+) -> bool {
+    // Errored halt first: error_message survives on the soft-deleted row.
+    let halted = halt_agent_on_llm_error(pool, events_tx, agent_id, llm_error_display).await;
+    match crate::lifecycle::terminate(
+        pool,
+        events_tx,
+        workspace,
+        interrupt_map,
+        agent_id,
+        "ephemeral_llm_error",
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(agent_id = %agent_id, error = %e, "Failed to terminate errored fork");
+            halted
+        }
+    }
+}
+
 /// All process-wide handles the dispatcher needs.
 pub struct DispatcherDeps {
     pub pool: SqlitePool,
@@ -613,6 +645,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
             let handle = tokio::spawn(async move {
                 let agent_id = agent.id.clone();
+                let is_fork = agent.ephemeral_parent_id.is_some();
 
                 let exec_result = ctx.execute(agent, interrupt_rx).await;
 
@@ -622,9 +655,23 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
                 // LLM error or BYOK gate: halt into Errored, skipping the idle flip — else
                 // the dispatcher re-dispatches the same prompt forever, burning tokens.
+                // Forks additionally terminate: Errored forks are unreachable ghosts.
                 if let Err(ref e) = exec_result {
                     if let Some(msg) = halt_message_for_error(e) {
-                        if halt_agent_on_llm_error(&ctx.pool, &ctx.events, &agent_id, &msg).await {
+                        let halted = if is_fork {
+                            halt_fork_on_llm_error(
+                                &ctx.pool,
+                                &ctx.events,
+                                &ctx.workspace_config,
+                                &interrupt_map_worker,
+                                &agent_id,
+                                &msg,
+                            )
+                            .await
+                        } else {
+                            halt_agent_on_llm_error(&ctx.pool, &ctx.events, &agent_id, &msg).await
+                        };
+                        if halted {
                             idle_set.store(true, Ordering::Release);
                         }
                         return;

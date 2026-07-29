@@ -1,9 +1,10 @@
 //! Behavioral coverage for the executor's genai-error halt path and
 //! `POST /agents/:id/retry`. Locks the contract:
-//! - `ExecutorError::Llm` transitions the agent to `Errored`, persists
-//!   `agents.error_message`, fires `AgentStatusChanged`+`AgentErrored`,
+//! - `ExecutorError::Llm` transitions a persistent agent to `Errored`,
+//!   persists `agents.error_message`, fires `AgentStatusChanged`+`AgentErrored`,
 //!   skips the Executing→Idle flip, and is excluded from `list_ready_agents`.
-//! - `POST /retry` clears it (200); 409 if not errored, 404 if missing.
+//! - `POST /retry` clears it (200); 409 `not_errored` if not errored,
+//!   409 `not_retryable` for ephemeral forks, 404 if missing.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -168,6 +169,38 @@ async fn retry_endpoint_returns_409_for_non_errored_agent() {
             agent_id
         );
     }
+}
+
+#[tokio::test]
+async fn retry_endpoint_rejects_ephemeral_fork() {
+    // Forks terminate on LLM error instead of parking errored; a retried
+    // fork would come back as an unreapable ghost.
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let parent = crate::common::create_test_agent(&pool, "parent", None).await;
+    let fork = db::create_ephemeral_agent(
+        &pool, "fork", None, None, None, None, None, None, &parent.id, None,
+    )
+    .await
+    .unwrap();
+    set_executing(&pool, &fork.id).await;
+    db::set_agent_errored(&pool, &fork.id, "boom")
+        .await
+        .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/agents/{}/retry", fork.id))
+                .header("Cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = crate::common::body_json(resp).await;
+    assert_eq!(body["code"], "not_retryable");
 }
 
 #[tokio::test]

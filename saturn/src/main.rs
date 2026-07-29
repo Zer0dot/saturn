@@ -500,6 +500,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::warn!(error = %e, "failed to query orphaned skill forks"),
     }
 
+    // Reap forks whose auto-termination can no longer fire: errored mid-turn,
+    // setup interrupted by a crash, or a terminate lost after callback resolve.
+    match saturn::lifecycle::reap_orphaned_forks(
+        &pool,
+        &events_tx,
+        &config.workspace,
+        &interrupt_map,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "Reaped orphaned ephemeral forks"),
+        Err(e) => tracing::warn!(error = %e, "failed to reap orphaned forks"),
+    }
+
     // Per-model context overrides from `settings`; Arc<RwLock> so settings-API
     // writes reach the dispatcher on the very next turn.
     let model_context = saturn::db::get_model_context_overrides(&pool).await?;

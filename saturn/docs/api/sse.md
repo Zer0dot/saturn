@@ -112,7 +112,7 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 {
   "type": "agent_terminated",
   "id": "uuid",
-  "reason": "expired | forced | ephemeral_completed | ephemeral_setup_failed"
+  "reason": "expired | forced | ephemeral_completed | ephemeral_setup_failed | ephemeral_llm_error | ephemeral_orphaned | orphaned_skill_fork_after_restart"
 }
 ```
 
@@ -120,6 +120,9 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 - `"forced"`: terminated via API `POST /agents/{id}/terminate`
 - `"ephemeral_completed"`: ephemeral fork auto-terminated after its spawn callback was fulfilled
 - `"ephemeral_setup_failed"`: rollback after a failed ephemeral fork setup (`ask_agent`, user-ask, schedule fork)
+- `"ephemeral_llm_error"`: fork's turn hit a fatal LLM/provider error — terminated (spawn callback failed) instead of parked in `errored`, which forks can never leave
+- `"ephemeral_orphaned"`: boot-time reap of a fork whose auto-termination could no longer fire (errored, or spawn callback missing/already resolved)
+- `"orphaned_skill_fork_after_restart"`: boot-time reap of a skill fork whose synchronous `use_skill` waiter died with the previous process
 
 Always preceded by `agent.status_changed { status: "terminated" }` so a single event stream carries both the status flip and the lifecycle marker. Persistent clients use the status-change to flip UI off "executing" without waiting for the (more semantically heavy) `agent.terminated` event.
 
@@ -157,7 +160,7 @@ Emitted when the dispatcher or executor transitions the agent's lifecycle status
 - `"executing"` — dispatcher picked the agent up; about to call LLM. Also re-emitted mid-turn when a `"reconnecting"` agent's stream re-establishes.
 - `"reconnecting"` — mid-turn: the LLM call failed on a retryable class (network unreachable, connection cut mid-stream, provider 5xx/429/529) and the executor is retrying with jittered backoff. Connect-phase failures retry indefinitely; failures that may have billed the request are bounded. The agent leaves this state via `"executing"` (stream restored), `"idle"` (turn ended), `"errored"` (retry budget exhausted / fatal), or `"terminated"`. Interrupts (stop, priority, terminate) still land during the backoff wait.
 - `"idle"` — turn complete (success path) OR retry endpoint cleared an errored state.
-- `"errored"` — turn halted (LLM error, missing provider key, or safety refusal); paired with an `agent.errored` event carrying the error message (see below). Agent stays halted until `POST /agents/{id}/retry`.
+- `"errored"` — turn halted (LLM error, missing provider key, or safety refusal); paired with an `agent.errored` event carrying the error message (see below). Persistent agents stay halted until `POST /agents/{id}/retry`; ephemeral forks are immediately terminated instead (reason `"ephemeral_llm_error"`), so on a fork this status is transient.
 - `"terminated"` — emitted by `lifecycle::terminate` immediately before `agent.terminated`. Lets clients flip the status pill without inspecting the heavier termination event.
 
 ### agent.errored
@@ -176,6 +179,8 @@ Fires alongside `agent.status_changed { status: "errored" }` when the dispatcher
 - `Refusal` — Anthropic safety classifier declined the request (HTTP 200 success with `stop_reason: "refusal"` and empty content, not a transport error); terminal only after any configured server-side fallback model also declined. `error_message` reads `LLM error: model '<id>' declined the request (safety refusal)`.
 
 The agent transitions to the `errored` state, its inbox message stays un-processed, and the agent is excluded from future dispatch ticks until `POST /agents/{id}/retry`. Clients use `error_message` to populate an error banner on the agent panel; the message is also persisted to `agents.error_message` and exposed via `GET /agents/{id}` for late SSE subscribers.
+
+Exception — ephemeral forks: a fork is never left in `errored` (it would be an unreapable ghost — retry is rejected for forks). The halt is immediately followed by `callback.failed` (spawn callback), `agent.status_changed { status: "terminated" }`, and `agent.terminated { reason: "ephemeral_llm_error" }` for the same id.
 
 ### agent.workstream_entered
 

@@ -207,7 +207,7 @@ async fn cleanup_workspace_and_emit_terminated(
 /// agent's interrupt channel so the executor halts any in-flight LLM round
 /// without writing a misleading "[Turn ..." entry into the now-final history.
 /// `reason` is the granular wire string on the `AgentTerminated` SSE event
-/// ("forced", "expired", "ephemeral_completed", "ephemeral_setup_failed").
+/// (e.g. "forced", "expired", "ephemeral_completed", "ephemeral_orphaned").
 pub async fn terminate(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -253,6 +253,36 @@ pub async fn terminate(
         user_callbacks_failed,
         outgoing_asks_failed,
     })
+}
+
+/// Boot-time reap of ephemeral forks whose spawn-callback auto-termination
+/// can no longer fire (see `db::list_orphaned_forks`); without it they stay
+/// in the graph as unreapable ghost nodes. Returns the count terminated.
+pub async fn reap_orphaned_forks(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    workspace: &WorkspaceConfig,
+    interrupt_map: &InterruptMap,
+) -> Result<usize, sqlx::Error> {
+    let orphans = db::list_orphaned_forks(pool).await?;
+    let mut reaped = 0;
+    for fork in orphans {
+        match terminate(
+            pool,
+            events_tx,
+            workspace,
+            interrupt_map,
+            &fork.id,
+            "ephemeral_orphaned",
+        )
+        .await
+        {
+            Ok(outcome) if outcome.transitioned => reaped += 1,
+            Ok(_) => {}
+            Err(e) => warn!(fork_id = %fork.id, error = %e, "failed to reap orphaned fork"),
+        }
+    }
+    Ok(reaped)
 }
 
 /// Outcome of `stop_agent`. Mirrors `TerminateOutcome` but the agent stays

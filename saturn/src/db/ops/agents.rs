@@ -641,6 +641,28 @@ pub async fn pending_skill_fork_ids(pool: &SqlitePool) -> Result<Vec<String>, sq
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// Ephemeral forks whose spawn-callback auto-termination can never fire:
+/// errored (forks are never redispatched or retried), spawn callback never
+/// pinned, or spawn callback already resolved. Idle forks with a pending
+/// spawn callback are excluded — the callback ping wakes those. Boot-only:
+/// assumes stuck-executing reset ran and no fork setup is in flight.
+pub async fn list_orphaned_forks(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Error> {
+    sqlx::query_as::<_, AgentRow>(&format!(
+        "SELECT {AGENT_COLUMNS_A}
+         FROM agents a
+         WHERE a.ephemeral_parent_id IS NOT NULL
+           AND a.status != 'terminated'
+           AND (a.status = 'errored'
+                OR a.spawn_callback_id IS NULL
+                OR NOT EXISTS (
+                    SELECT 1 FROM callbacks c
+                    WHERE c.id = a.spawn_callback_id AND c.status = 'pending'))"
+    ))
+    .fetch_all(pool)
+    .await
+    .map(|rows| rows.into_iter().map(row_to_agent).collect())
+}
+
 /// Find idle agents with a qualifying unprocessed message. Priority/callback/
 /// system messages bypass the workstream filter; otherwise workstream-tagged
 /// agents only take messages matching their workstream.

@@ -498,7 +498,7 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 | `idle` | Ready for next message |
 | `executing` | Currently processing a message (LLM call or tool execution) |
 | `reconnecting` | Mid-turn: LLM unreachable (network loss, stream cut, provider 5xx); executor is retrying with jittered backoff — unbounded for connect-phase failures (nothing billed), bounded for failures that may have billed the request (post-connect transport, provider-side). Still occupies a dispatch-concurrency slot; interrupts still land. |
-| `errored` | LLM call failed and the agent is halted. `error_message` column is populated. Excluded from dispatch until `POST /agents/{id}/retry` clears the state. |
+| `errored` | LLM call failed and the agent is halted. `error_message` column is populated. Excluded from dispatch until `POST /agents/{id}/retry` clears the state. Transient for ephemeral forks — they are immediately terminated (`ephemeral_llm_error`) and cannot be retried. |
 | `terminated` | Permanently stopped; cannot receive messages |
 
 ### MessageType

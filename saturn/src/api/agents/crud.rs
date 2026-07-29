@@ -417,6 +417,16 @@ pub(super) async fn retry_agent_handler(
         Err(e) => return db_error(e),
     };
 
+    // Ephemeral forks are terminated on LLM error (spawn callback failed),
+    // never parked errored — a retried fork would be an unreapable ghost.
+    if agent.ephemeral_parent_id.is_some() {
+        return error_response(
+            StatusCode::CONFLICT,
+            "not_retryable",
+            "Ephemeral forks cannot be retried",
+        );
+    }
+
     if agent.status != AgentStatus::Errored {
         return error_response(
             StatusCode::CONFLICT,

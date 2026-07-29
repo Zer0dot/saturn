@@ -686,6 +686,8 @@ Pairs with `POST /dispatcher/pause` for the panic-button composition — pause f
 
 Clears the agent's `errored` state and lets the dispatcher pick it up again on its next tick. Use after any halt (LLM error — rate limit / 5xx / auth / schema-reject — missing provider key, or safety refusal) — the agent's original un-processed message is still queued, so the next dispatch re-runs the same turn against the LLM. If the queued message itself is the problem (it keeps tripping the LLM or the refusal classifier), `DELETE /agents/{id}/inbox/{msg_id}` first, then retry.
 
+Ephemeral forks are rejected with 409 (`not_retryable`): a fork's LLM error terminates it (spawn callback failed) rather than parking it errored, so there is nothing to retry.
+
 **Response:**
 ```json
 {
@@ -693,7 +695,7 @@ Clears the agent's `errored` state and lets the dispatcher pick it up again on i
 }
 ```
 
-**Status:** 200, 404 (`not_found`), 409 (`not_errored`), 500
+**Status:** 200, 404 (`not_found`), 409 (`not_errored` | `not_retryable`), 500
 
 **Behavior:** UPDATE filtered on `status='errored'` — only errored agents can be retried (idle / executing / reconnecting / terminated all return 409). Emits `agent.status_changed { status: "idle" }`. No retry-specific event; the existing status_changed signal is enough. The `error_message` column is cleared atomically with the status transition.
 

@@ -8,5 +8,6 @@ mod continue_conversation;
 mod ephemeral_questions;
 mod ephemeral_spawn;
 mod lifecycle;
+mod orphaned_forks;
 mod restore;
 mod stop_agent;
