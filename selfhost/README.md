@@ -38,6 +38,15 @@ Growth happens offline before boot (`e2fsck -f -p` + `resize2fs`) and is
 beyond the host's free space is on you: ext4 will happily promise space the
 host can't back.
 
+### Runtime limits (`--cap`, `--tool-rounds`)
+
+```sh
+saturn up --cap 20           # max agents on the canvas; 0 = uncapped (env: SATURN_CAP)
+saturn up --tool-rounds 250  # max tool-call rounds per agent turn (env: SATURN_TOOL_ROUNDS)
+```
+
+Unset, both keep the image defaults (50 agents, 100 rounds per turn).
+
 ### Networking & isolation
 
 The guest runs on a real virtio-net device backed by host-side **passt**, not

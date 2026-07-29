@@ -86,6 +86,10 @@ pub(crate) fn build_vm_spec_for(
         Some(n) => env.push(("SATURN_LIMITS__MAX_PERSISTENT_AGENTS".into(), n.to_string())),
         None => {}
     }
+    // Tool-loop bound per agent turn; unset keeps the image default.
+    if let Some(n) = cfg.tool_rounds {
+        env.push(("SATURN_TOOLS__MAX_TOOL_ROUNDS".into(), n.to_string()));
+    }
 
     let disks = vec![Disk {
         id: "data".into(),
@@ -850,6 +854,7 @@ mod tests {
             mounts: vec![],
             rust_log: None,
             cap: None,
+            tool_rounds: None,
             data_size_gib: None,
         }
     }
@@ -955,6 +960,24 @@ mod tests {
         let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
         assert_eq!(env["SATURN_LIMITS__ENABLED"], "false");
         assert!(!env.contains_key("SATURN_LIMITS__MAX_PERSISTENT_AGENTS"));
+    }
+
+    #[test]
+    fn spec_injects_tool_rounds_only_when_set() {
+        // Unset: no override — the image default stays in force.
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert!(!spec
+            .env
+            .iter()
+            .any(|(k, _)| k == "SATURN_TOOLS__MAX_TOOL_ROUNDS"));
+
+        let cfg = Config {
+            tool_rounds: Some(250),
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
+        assert_eq!(env["SATURN_TOOLS__MAX_TOOL_ROUNDS"], "250");
     }
 
     #[test]

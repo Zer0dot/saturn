@@ -65,6 +65,10 @@ struct Cli {
     /// default 50).
     #[arg(long = "cap", global = true, value_name = "AGENTS")]
     cap: Option<u32>,
+    /// Max tool-call rounds per agent turn (overrides SATURN_TOOL_ROUNDS;
+    /// image default 100).
+    #[arg(long = "tool-rounds", global = true, value_name = "ROUNDS")]
+    tool_rounds: Option<u32>,
     /// Size of the /data image in GiB (overrides SATURN_DATA_SIZE_GIB; default
     /// 8). Grows an existing image in place; shrinking is refused.
     #[arg(long = "size", global = true, value_name = "GIB")]
@@ -110,6 +114,7 @@ fn main() -> Result<()> {
         cli.data_dir,
         cli.mount,
         cli.cap,
+        cli.tool_rounds,
         cli.data_size_gib,
     )?;
 
