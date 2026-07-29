@@ -9,5 +9,6 @@ mod credential_lifecycle;
 mod github_repo_grant_callback;
 mod message_batching;
 mod send_message_fulfill_reopen;
+mod send_message_priority;
 mod send_to_terminated_asker;
 mod watcher_credential_callback;

@@ -501,7 +501,7 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 | `callback_request` | Sender expects a response; creates a callback obligation |
 | `callback_response` | Response fulfilling a callback obligation. A user's `ask_user` answer also signals the asker's interrupt channel (priority treatment). |
 | `callback_failed` | System notification: responder terminated without responding. Delivery to an agent asker also signals its interrupt channel. |
-| `priority` | High-priority message that bypasses workstream filtering and interrupts executing agents. Source-agnostic — emitted by `POST /agents/{id}/priority` and by schedule fires that need to wake the recipient on time. |
+| `priority` | High-priority message that bypasses workstream filtering and interrupts executing agents. Source-agnostic — emitted by `POST /agents/{id}/priority`, by the agent-side `send_message` tool with `priority: true`, and by schedule fires that need to wake the recipient on time. |
 | `workstream_invite` | Invitation to join a workstream |
 | `system` | System-generated message (e.g., dispatcher callback ping to remind an agent of pending obligations) |
 

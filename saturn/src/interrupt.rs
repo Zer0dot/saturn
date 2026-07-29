@@ -1,8 +1,9 @@
 //! Per-agent interrupt signaling.
 //!
-//! Emitters that wake an executing agent: user priority POST, schedule
-//! fires, callback answers/failure notices delivered to a waiting asker,
-//! and operator stop/terminate. All go through this single helper
+//! Emitters that wake an executing agent: priority sends (user POST or the
+//! agent `send_message` tool), schedule fires, callback answers/failure
+//! notices delivered to a waiting asker, and operator stop/terminate.
+//! All go through this single helper
 //! so interrupt semantics (a watch channel guarded by a Mutex) live in one
 //! place; the carried `InterruptCause` picks the history framing on fire.
 
@@ -13,9 +14,10 @@ use crate::InterruptMap;
 /// is a silent merge (no framing, no badge); `OperatorStop` writes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptCause {
-    /// A Priority message (user POST or schedule fire) ends the turn
-    /// silently: partial output is saved as a normal turn (no framing/badge),
-    /// and the new message merges into the next turn rather than interrupting.
+    /// A Priority message (user POST, agent priority send, or schedule fire)
+    /// ends the turn silently: partial output is saved as a normal turn (no
+    /// framing/badge), and the new message merges into the next turn rather
+    /// than interrupting.
     PriorityMessage,
     /// Operator Stop (`/agents/{id}/stop` or `/stop-all`): turn ends, agent
     /// stays alive and resumes on next dispatch if work is queued.

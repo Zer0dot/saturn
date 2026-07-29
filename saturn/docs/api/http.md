@@ -825,7 +825,7 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 
 **Behavior:** Without `callback_id`: creates a `priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message, and signals the asker's interrupt channel — answers get priority treatment on both the inbox and priority endpoints. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
 
-The `priority` type is source-agnostic — schedule fires (and any future emitter that needs to wake an executing agent) use the same type. The `MessageSender` field on `message.sent` distinguishes origin.
+The `priority` type is source-agnostic — schedule fires and the agent-side `send_message` tool with `priority: true` use the same type (the tool rejects combining `priority` with `request_callback` or `callback_id`, and rejects priority-to-self). The `MessageSender` field on `message.sent` distinguishes origin.
 
 ---
 

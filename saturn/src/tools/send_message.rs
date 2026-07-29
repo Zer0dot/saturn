@@ -17,6 +17,8 @@ pub fn tool() -> Tool {
              target must retain. For callback responses, only `callback_id` and `payload` are \
              needed (recipient derived). For new messages, provide `to_agent` (ID or title). \
              `request_callback=true` requires a response (you'll get a reply or a failure). \
+             `priority=true` interrupts a mid-turn recipient and jumps their queue — \
+             reserve it for information that changes what they're doing right now. \
              Forward files via `attachments` (paths under uploads dir); `[File: <name> \
              (<type>)]` markers in payload control inline placement.",
         )
@@ -38,6 +40,10 @@ pub fn tool() -> Tool {
                 "request_callback": {
                     "type": "boolean",
                     "description": "If true, recipient MUST respond (creates an obligation)"
+                },
+                "priority": {
+                    "type": "boolean",
+                    "description": "Deliver as a priority message: jumps the recipient's queue, bypasses workstream filtering, and interrupts them mid-turn. Reserve for information that changes what the recipient is doing right now. Cannot be combined with request_callback or callback_id."
                 },
                 "expected_wait_secs": {
                     "type": "integer",
@@ -68,6 +74,27 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let callback_id = args.get("callback_id").and_then(|v| v.as_str());
+    let priority = args
+        .get("priority")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // Priority is a delivery mode for new standalone messages only: a message
+    // can carry one msg_type, and callback classes already outrank standard.
+    if priority && callback_id.is_some() {
+        return ToolResult::Error(
+            "'priority' cannot be combined with 'callback_id' — callback responses \
+             already outrank standard messages"
+                .into(),
+        );
+    }
+    if priority && request_callback {
+        return ToolResult::Error(
+            "'priority' cannot be combined with 'request_callback' — send the priority \
+             message first, then request a callback separately if needed"
+                .into(),
+        );
+    }
 
     let attachments: Vec<String> = match args.get("attachments") {
         Some(Value::Array(arr)) => {
@@ -259,6 +286,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
         let to = resolved.id;
 
+        if priority && to == ctx.agent_id {
+            return ToolResult::Error(
+                "Cannot send a priority message to yourself — it would interrupt this \
+                 very turn. Use a standard send_message to queue work for your next turn."
+                    .into(),
+            );
+        }
+
         if request_callback {
             let ping_interval = ctx.config.callback_ping_interval_secs;
             let expected_wait = args
@@ -292,6 +327,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 },
             );
             (to, MessageType::CallbackRequest, Some(callback.id))
+        } else if priority {
+            (to, MessageType::Priority, None)
         } else {
             (to, MessageType::Standard, None)
         }
@@ -310,6 +347,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     } else {
         Some(attachments.clone())
     };
+    // Signal BEFORE creating the message — create-first lets the dispatcher
+    // install the turn's channel before the signal fires, aborting that turn.
+    if msg_type == MessageType::Priority {
+        crate::interrupt::signal(
+            ctx.interrupt_map,
+            &to_id,
+            crate::interrupt::InterruptCause::PriorityMessage,
+        );
+    }
     // CallbackResponse delivery is liveness-conditional: the asker can be
     // terminated after the fulfill CAS, and the fail sweep skips fulfilled rows.
     let created = if msg_type == MessageType::CallbackResponse {
@@ -498,6 +544,48 @@ mod tests {
         assert!(
             desc.contains("permanent history"),
             "send_message description must surface the target-history cost"
+        );
+        assert!(
+            desc.contains("priority=true") && desc.contains("interrupts"),
+            "send_message description must explain the priority flag's interrupt semantics"
+        );
+    }
+
+    /// Source-level check mirroring `post_message_impl`'s: the race isn't
+    /// behaviorally exercisable (idle → no-op; executing → receives either
+    /// way), but `interrupt::signal` MUST precede `db::create_message` in
+    /// `exec` — creating first lets the dispatcher install the turn's channel
+    /// before the signal fires, aborting the turn dispatched for the message.
+    #[test]
+    fn priority_signal_precedes_message_create() {
+        let src = include_str!("send_message.rs");
+        let body = src
+            .split("pub async fn exec")
+            .nth(1)
+            .and_then(|s| s.split("\nasync fn ").next())
+            .expect("exec present in source");
+        // Uniqueness keeps first-match anchoring honest: a second signal or
+        // create call site in exec must consciously update this test.
+        assert_eq!(
+            body.matches("interrupt::signal(").count(),
+            1,
+            "exec must contain exactly one interrupt::signal call site"
+        );
+        assert_eq!(
+            body.matches("db::create_message(").count(),
+            1,
+            "exec must contain exactly one db::create_message call site"
+        );
+        let signal_at = body
+            .find("interrupt::signal(")
+            .expect("exec must signal the priority interrupt");
+        let create_at = body
+            .find("db::create_message(")
+            .expect("exec must create the message");
+        assert!(
+            signal_at < create_at,
+            "interrupt::signal must precede db::create_message in exec \
+             (signal@{signal_at} vs create@{create_at})"
         );
     }
 }

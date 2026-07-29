@@ -409,8 +409,8 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
         }
         MessageType::Standard | MessageType::System => {}
         MessageType::Priority => {
-            // Source-agnostic: Priority comes from user POSTs and schedule
-            // fires alike; `From:` above already names the sender.
+            // Source-agnostic: Priority comes from user POSTs, agent priority
+            // sends, and schedule fires alike; `From:` above names the sender.
             text.push_str("*** PRIORITY MESSAGE ***\n");
         }
         MessageType::WorkstreamInvite => {

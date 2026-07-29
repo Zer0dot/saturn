@@ -1,0 +1,308 @@
+//! Agent-sent priority messages: `send_message` with `priority: true` creates
+//! a `priority`-typed message and signals the recipient's interrupt channel;
+//! the flag is rejected alongside `request_callback`/`callback_id` and for
+//! self-sends, and a plain send must not signal.
+
+use saturn::config::Config;
+use saturn::credentials::CredentialKey;
+use saturn::db::{self, MessageSender, MessageType};
+use saturn::events::SystemEvent;
+use saturn::interrupt::InterruptCause;
+use saturn::mcp::{McpSpawnConfig, McpSupervisor};
+use saturn::skills::sync_wait;
+use saturn::tools::{execute_tool, ToolContext, ToolResult};
+use saturn::watcher::WatcherRuntime;
+use serde_json::json;
+use sqlx::SqlitePool;
+use std::collections::HashMap;
+use tokio::sync::{broadcast, watch};
+
+use crate::common::{create_test_agent, test_pool};
+
+/// Owns every `ToolContext` dependency so tests can borrow a context per call.
+struct Harness {
+    config: Config,
+    resolved_tiers: saturn::config::ResolvedTiers,
+    sandbox: saturn::tools::sandbox::SandboxPolicy,
+    protected_paths: saturn::tools::protected::ProtectedPaths,
+    credential_key: CredentialKey,
+    mcp: McpSupervisor,
+    watcher_runtime: WatcherRuntime,
+    interrupt_map: saturn::InterruptMap,
+    sync_parked: sync_wait::SyncParked,
+    injected_integrations: Vec<saturn::db::Integration>,
+    mcp_namespace_map: HashMap<String, (String, String)>,
+    events: broadcast::Sender<SystemEvent>,
+}
+
+impl Harness {
+    fn new(pool: &SqlitePool) -> Self {
+        let config = Config::default();
+        let resolved_tiers = config.resolve_tiers().expect("default tiers resolve");
+        let (events, _) = broadcast::channel(64);
+        Self {
+            resolved_tiers,
+            sandbox: saturn::tools::sandbox::SandboxPolicy::default(),
+            protected_paths: saturn::tools::protected::ProtectedPaths::default(),
+            credential_key: CredentialKey::from_secret("test-credential-key-at-least-32-bytes!"),
+            mcp: McpSupervisor::new(pool.clone(), McpSpawnConfig::default()),
+            watcher_runtime: WatcherRuntime::new(),
+            interrupt_map: saturn::InterruptMap::default(),
+            sync_parked: sync_wait::new_parked(),
+            injected_integrations: Vec::new(),
+            mcp_namespace_map: HashMap::new(),
+            events,
+            config,
+        }
+    }
+
+    fn ctx<'a>(&'a self, pool: &'a SqlitePool, agent_id: &'a str) -> ToolContext<'a> {
+        ToolContext {
+            pool,
+            agent_id,
+            config: &self.config.tools,
+            workspace: &self.config.workspace,
+            limits: &self.config.limits,
+            skills: &self.config.skills,
+            mcp_config: &self.config.mcp,
+            api: &self.config.api,
+            events: &self.events,
+            sandbox: &self.sandbox,
+            protected_paths: &self.protected_paths,
+            uploads_dir: "data/uploads",
+            injected_integrations: &self.injected_integrations,
+            resolved_tiers: &self.resolved_tiers,
+            workspace_dir: None,
+            shared_dir: None,
+            github: None,
+            github_config: &self.config.github,
+            credential_key: &self.credential_key,
+            mcp: &self.mcp,
+            mcp_namespace_map: &self.mcp_namespace_map,
+            ephemeral_parent_id: None,
+            is_skill_scout: false,
+            interrupt_map: &self.interrupt_map,
+            sync_parked: &self.sync_parked,
+            watcher_runtime: &self.watcher_runtime,
+        }
+    }
+
+    fn install_channel(&self, agent_id: &str) -> watch::Receiver<Option<InterruptCause>> {
+        let (tx, rx) = watch::channel::<Option<InterruptCause>>(None);
+        self.interrupt_map
+            .lock()
+            .unwrap()
+            .insert(agent_id.to_string(), tx);
+        rx
+    }
+}
+
+#[tokio::test]
+async fn priority_send_creates_priority_message_and_signals_interrupt() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let receiver = create_test_agent(&pool, "receiver", None).await;
+    let mut interrupt_rx = harness.install_channel(&receiver.id);
+    let mut events_rx = harness.events.subscribe();
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &sender.id),
+        "send_message",
+        &json!({ "to_agent": "receiver", "payload": "critical update", "priority": true }),
+    )
+    .await;
+
+    assert!(
+        matches!(result, ToolResult::Success(_)),
+        "priority send must succeed"
+    );
+
+    let inbox = db::get_agent_inbox(&pool, &receiver.id, true)
+        .await
+        .unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].msg_type, MessageType::Priority);
+    assert_eq!(inbox[0].sender, MessageSender::Agent(sender.id.clone()));
+
+    assert!(
+        interrupt_rx.has_changed().unwrap(),
+        "recipient's interrupt channel must be signaled"
+    );
+    assert_eq!(
+        *interrupt_rx.borrow_and_update(),
+        Some(InterruptCause::PriorityMessage)
+    );
+
+    let event = events_rx.try_recv().expect("a message.sent event");
+    match event {
+        SystemEvent::MessageSent {
+            msg_type,
+            sender: event_sender,
+            ..
+        } => {
+            assert_eq!(msg_type, "priority");
+            assert_eq!(event_sender, MessageSender::Agent(sender.id.clone()));
+        }
+        other => panic!("expected MessageSent, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn standard_send_does_not_signal_interrupt() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let receiver = create_test_agent(&pool, "receiver", None).await;
+    let interrupt_rx = harness.install_channel(&receiver.id);
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &sender.id),
+        "send_message",
+        &json!({ "to_agent": "receiver", "payload": "routine update" }),
+    )
+    .await;
+
+    assert!(matches!(result, ToolResult::Success(_)));
+    let inbox = db::get_agent_inbox(&pool, &receiver.id, true)
+        .await
+        .unwrap();
+    assert_eq!(inbox[0].msg_type, MessageType::Standard);
+    assert!(
+        !interrupt_rx.has_changed().unwrap(),
+        "a standard send must not signal the interrupt channel"
+    );
+}
+
+#[tokio::test]
+async fn priority_bypasses_recipient_workstream_filter() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let receiver = create_test_agent(&pool, "receiver", None).await;
+    db::set_agent_workstream(&pool, &receiver.id, Some("alpha"))
+        .await
+        .unwrap();
+
+    // Sender has no workstream, so both messages land untagged (NULL).
+    for (payload, priority) in [("routine", false), ("urgent", true)] {
+        let result = execute_tool(
+            &harness.ctx(&pool, &sender.id),
+            "send_message",
+            &json!({ "to_agent": "receiver", "payload": payload, "priority": priority }),
+        )
+        .await;
+        assert!(matches!(result, ToolResult::Success(_)));
+    }
+
+    // Dequeue as the dispatcher would for a receiver working in "alpha":
+    // the untagged standard message is filtered out, priority jumps through.
+    let head = db::get_next_message(&pool, &receiver.id, Some("alpha"))
+        .await
+        .unwrap()
+        .expect("priority message must dequeue despite the workstream filter");
+    assert_eq!(head.msg_type, MessageType::Priority);
+    assert_eq!(head.payload, "urgent");
+
+    db::mark_message_processed(&pool, &head.id).await.unwrap();
+    assert!(
+        db::get_next_message(&pool, &receiver.id, Some("alpha"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the untagged standard message must stay filtered by the workstream"
+    );
+}
+
+#[tokio::test]
+async fn priority_with_request_callback_rejected() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let receiver = create_test_agent(&pool, "receiver", None).await;
+    let interrupt_rx = harness.install_channel(&receiver.id);
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &sender.id),
+        "send_message",
+        &json!({
+            "to_agent": "receiver",
+            "payload": "urgent + answer me",
+            "priority": true,
+            "request_callback": true
+        }),
+    )
+    .await;
+
+    assert!(
+        matches!(result, ToolResult::Error(_)),
+        "priority + request_callback must be rejected"
+    );
+    let inbox = db::get_agent_inbox(&pool, &receiver.id, true)
+        .await
+        .unwrap();
+    assert!(inbox.is_empty(), "no message may be created on rejection");
+    let callbacks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM callbacks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(callbacks, 0, "no callback may be created on rejection");
+    assert!(!interrupt_rx.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn priority_with_callback_id_rejected_and_callback_stays_pending() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let responder = create_test_agent(&pool, "responder", None).await;
+    let cb = crate::common::create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
+    let interrupt_rx = harness.install_channel(&asker.id);
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &responder.id),
+        "send_message",
+        &json!({ "callback_id": cb.id, "payload": "answer", "priority": true }),
+    )
+    .await;
+
+    assert!(
+        matches!(result, ToolResult::Error(_)),
+        "priority + callback_id must be rejected"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM callbacks WHERE id = ?")
+        .bind(&cb.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending", "rejection must not consume the callback");
+    let inbox = db::get_agent_inbox(&pool, &asker.id, true).await.unwrap();
+    assert!(inbox.is_empty());
+    assert!(!interrupt_rx.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn priority_to_self_rejected() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let interrupt_rx = harness.install_channel(&sender.id);
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &sender.id),
+        "send_message",
+        &json!({ "to_agent": "sender", "payload": "note to self", "priority": true }),
+    )
+    .await;
+
+    assert!(
+        matches!(result, ToolResult::Error(_)),
+        "priority-to-self must be rejected"
+    );
+    let inbox = db::get_agent_inbox(&pool, &sender.id, true).await.unwrap();
+    assert!(inbox.is_empty());
+    assert!(
+        !interrupt_rx.has_changed().unwrap(),
+        "a rejected self-priority must not signal the sender's own channel"
+    );
+}
