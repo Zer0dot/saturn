@@ -126,6 +126,10 @@ pub async fn logout() -> Result<(), AuthError> {
     }
 }
 
+/// Shared by `fetch_me`'s unexpected-status error and the retry classifier —
+/// a one-sided edit would silently stop `fetch_me_bootstrap` from retrying.
+const FETCH_ME_STATUS_PREFIX: &str = "fetch_me returned status ";
+
 /// `GET /me` — current user, or `Unauthorized`; used for the bootstrap probe.
 pub async fn fetch_me() -> Result<User, AuthError> {
     let resp = get(&format!("{BASE_URL}/me"))
@@ -143,8 +147,30 @@ pub async fn fetch_me() -> Result<User, AuthError> {
         return Err(AuthError::Unauthorized);
     }
     Err(AuthError::Network(format!(
-        "fetch_me returned status {status}"
+        "{FETCH_ME_STATUS_PREFIX}{status}"
     )))
+}
+
+/// `fetch_me` for the bootstrap probe: retries gateway statuses (502/503/504)
+/// with backoff — the reverse proxy can be up before the runtime listens.
+pub async fn fetch_me_bootstrap() -> Result<User, AuthError> {
+    for delay_ms in [500u32, 1000, 2000, 4000] {
+        match fetch_me().await {
+            Err(AuthError::Network(msg)) if is_transient_gateway(&msg) => {
+                gloo_timers::future::TimeoutFuture::new(delay_ms).await;
+            }
+            other => return other,
+        }
+    }
+    fetch_me().await
+}
+
+/// True only for `fetch_me`'s own unexpected-status error carrying 502/503/504.
+fn is_transient_gateway(msg: &str) -> bool {
+    matches!(
+        msg.strip_prefix(FETCH_ME_STATUS_PREFIX),
+        Some("502" | "503" | "504")
+    )
 }
 
 /// `GET /users` — all users ever logged in; resolves sender names for attribution.
@@ -166,4 +192,26 @@ pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
     Err(AuthError::Network(format!(
         "fetch_users returned status {status}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_transient_gateway, FETCH_ME_STATUS_PREFIX};
+
+    #[test]
+    fn gateway_statuses_are_transient() {
+        for s in ["502", "503", "504"] {
+            assert!(is_transient_gateway(&format!(
+                "{FETCH_ME_STATUS_PREFIX}{s}"
+            )));
+        }
+    }
+
+    #[test]
+    fn other_errors_are_not_transient() {
+        assert!(!is_transient_gateway("fetch_me returned status 500"));
+        assert!(!is_transient_gateway("fetch_me returned status 401"));
+        assert!(!is_transient_gateway("fetch_me request failed: err 502"));
+        assert!(!is_transient_gateway("fetch_me parse failed: eof"));
+    }
 }

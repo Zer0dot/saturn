@@ -412,7 +412,7 @@ fn App() -> Element {
     use_effect(move || {
         current_user.write().loading = true;
         wasm_bindgen_futures::spawn_local(async move {
-            match net::api::fetch_me().await {
+            match net::api::fetch_me_bootstrap().await {
                 Ok(user) => {
                     // Sync stored timezone to browser's; failures are silent.
                     if let Some(browser_tz) = helpers::timezone::browser_timezone() {

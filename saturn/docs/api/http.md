@@ -1528,6 +1528,16 @@ The `integration.test_failed` SSE event is emitted on any failure, but its `reas
 
 ---
 
+## Health
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /health | Liveness probe: `200` + body `ok` once the server accepts requests |
+
+Mounted **outside `/api/v1`** — no session cookie, no edge proof. Deploy proxies
+gate readiness on it (tenant Caddy proxies its `/health` here; the selfhost boot
+gate and Fly Machine checks poll that).
+
 ## Inbound webhooks
 
 Public, un-authenticated receiver mounted **outside `/api/v1`** because external senders (Stripe / Zapier / GitHub / forms) can't carry session cookies. Authentication is the URL token itself: `webhook_token` is 32 bytes of CSPRNG randomness embedded in the path. URL leak = revoke + regenerate.

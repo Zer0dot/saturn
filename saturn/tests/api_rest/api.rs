@@ -2724,3 +2724,20 @@ async fn rename_notice_append_failure_suppresses_sse_but_rename_succeeds() {
         }
     }
 }
+
+#[tokio::test]
+async fn health_answers_without_auth() {
+    let (app, _pool) = test_app().await;
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"ok");
+}

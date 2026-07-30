@@ -235,6 +235,11 @@ pub(crate) fn validate_attachments_in_uploads_dir(
     Ok(())
 }
 
+/// Liveness probe: 200 once the HTTP server accepts requests.
+async fn health() -> &'static str {
+    "ok"
+}
+
 /// Helper to build error responses.
 fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
     let body = serde_json::to_string(&ApiError {
@@ -321,9 +326,12 @@ pub fn router(state: AppState) -> Router {
 
     // `/webhooks/{token}` is public, outside `/api/v1`: external senders
     // can't carry cookies, so auth is the URL token; module caps body at 64KB.
+    // `/health` is public too: deploy proxies gate readiness on it, so it must
+    // answer without a cookie or edge proof.
     Router::new()
         .nest("/api/v1", api)
         .merge(webhooks::routes())
+        .route("/health", axum::routing::get(health))
         .layer(cors)
         .with_state(state)
 }
