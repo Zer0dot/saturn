@@ -200,7 +200,7 @@ async fn post_inbox(
     Path(id): Path<String>,
     Json(body): Json<MessagePayload>,
 ) -> Response {
-    post_message_impl(state, user, id, body, MessageType::Standard, false).await
+    post_message_impl(state, user, id, body, db::Urgency::Normal).await
 }
 
 async fn post_priority(
@@ -209,18 +209,18 @@ async fn post_priority(
     Path(id): Path<String>,
     Json(body): Json<MessagePayload>,
 ) -> Response {
-    post_message_impl(state, user, id, body, MessageType::Priority, true).await
+    post_message_impl(state, user, id, body, db::Urgency::Priority).await
 }
 
-/// Shared body for `POST /agents/{id}/inbox` and `/priority`; only the
-/// priority path (`interrupt_after`) emits `PriorityMessage` interrupts.
+/// Shared body for `POST /agents/{id}/inbox` and `/priority`; both create a
+/// Standard message — only urgency differs, and only the urgent path emits
+/// `PriorityMessage` interrupts.
 async fn post_message_impl(
     state: AppState,
     user: User,
     id: String,
     body: MessagePayload,
-    msg_type: MessageType,
-    interrupt_after: bool,
+    urgency: db::Urgency,
 ) -> Response {
     if let Err(resp) = require_live_agent(
         &state.pool,
@@ -240,10 +240,8 @@ async fn post_message_impl(
         }
     }
 
-    let type_str = msg_type.as_str();
-
     if let Some(ref cb_id) = body.callback_id {
-        return handle_callback_response(&state, &user, &id, &body, cb_id, type_str).await;
+        return handle_callback_response(&state, &user, &id, &body, cb_id, urgency.as_str()).await;
     }
 
     let atts = if body.attachments.is_empty() {
@@ -254,7 +252,7 @@ async fn post_message_impl(
     let sender = MessageSender::User(user.id.clone());
     // Signal BEFORE creating the message — create-first risks the dispatcher
     // installing the interrupt channel before the signal fires, aborting it (idle = no-op).
-    if interrupt_after {
+    if urgency.is_priority() {
         crate::interrupt::signal(
             &state.interrupt_map,
             &id,
@@ -265,7 +263,8 @@ async fn post_message_impl(
         &state.pool,
         &sender,
         &id,
-        msg_type,
+        MessageType::Standard,
+        urgency,
         None,
         &body.payload,
         None,
@@ -274,25 +273,14 @@ async fn post_message_impl(
     .await
     {
         Ok(msg) => {
-            if interrupt_after {
-                tracing::info!(
-                    target: "saturn::api",
-                    agent_id = %id,
-                    message_id = %msg.id,
-                    message_type = %type_str,
-                    payload_preview = %truncate(&body.payload, 200),
-                    "Priority user message received via HTTP API"
-                );
-            } else {
-                tracing::info!(
-                    target: "saturn::api",
-                    agent_id = %id,
-                    message_id = %msg.id,
-                    message_type = %type_str,
-                    payload_preview = %truncate(&body.payload, 200),
-                    "User message received via HTTP API"
-                );
-            }
+            tracing::info!(
+                target: "saturn::api",
+                agent_id = %id,
+                message_id = %msg.id,
+                urgency = %urgency.as_str(),
+                payload_preview = %truncate(&body.payload, 200),
+                "User message received via HTTP API"
+            );
             let attachments = msg.attachments.clone().unwrap_or_default();
             events::emit(
                 &state.events,
@@ -300,7 +288,8 @@ async fn post_message_impl(
                     id: msg.id.clone(),
                     sender: sender.clone(),
                     to: id.clone(),
-                    msg_type: type_str.to_string(),
+                    msg_type: MessageType::Standard.as_str().to_string(),
+                    urgency: urgency.as_str().to_string(),
                     payload: msg.payload.clone(),
                     created_at: msg.created_at,
                     workstream: None,
@@ -320,7 +309,7 @@ async fn handle_callback_response(
     agent_id: &str,
     body: &MessagePayload,
     callback_id: &str,
-    log_type: &str,
+    urgency_label: &str,
 ) -> Response {
     let callback = match db::get_callback(&state.pool, callback_id).await {
         Ok(Some(cb)) => cb,
@@ -471,6 +460,7 @@ async fn handle_callback_response(
         &sender,
         agent_id,
         MessageType::CallbackResponse,
+        db::Urgency::Normal,
         None,
         &framed_payload,
         Some(callback_id),
@@ -484,7 +474,7 @@ async fn handle_callback_response(
                 agent_id = %agent_id,
                 message_id = %msg.id,
                 callback_id = %callback_id,
-                message_type = %log_type,
+                urgency = %urgency_label,
                 payload_preview = %callback_payload_log_preview(callback.purpose.as_deref(), &body.payload),
                 "User callback response received via HTTP API"
             );
@@ -496,6 +486,7 @@ async fn handle_callback_response(
                     sender: sender.clone(),
                     to: agent_id.to_string(),
                     msg_type: "callback_response".to_string(),
+                    urgency: "normal".to_string(),
                     payload: msg.payload.clone(),
                     created_at: msg.created_at,
                     workstream: None,
@@ -605,6 +596,7 @@ async fn apply_inbox_message_cascade(state: &AppState, msg: &db::Message) -> Inb
                 &MessageSender::Agent(msg.to_agent.clone()),
                 asker_agent,
                 MessageType::CallbackFailed,
+                db::Urgency::Normal,
                 None,
                 "Callback request message was deleted before processing",
                 Some(callback_id),

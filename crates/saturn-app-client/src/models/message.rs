@@ -17,7 +17,6 @@ pub enum MessageType {
     CallbackRequest,
     CallbackResponse,
     CallbackFailed,
-    Priority,
     WorkstreamInvite,
     System,
 }
@@ -29,7 +28,6 @@ impl MessageType {
             Self::CallbackRequest => "callback_req",
             Self::CallbackResponse => "callback_res",
             Self::CallbackFailed => "callback_fail",
-            Self::Priority => "priority",
             Self::WorkstreamInvite => "ws_invite",
             Self::System => "system",
         }
@@ -41,11 +39,28 @@ impl MessageType {
             "callback_request" => Self::CallbackRequest,
             "callback_response" => Self::CallbackResponse,
             "callback_failed" => Self::CallbackFailed,
-            "priority" => Self::Priority,
             "workstream_invite" => Self::WorkstreamInvite,
             "system" => Self::System,
+            // Pre-urgency runtimes typed urgent messages 'priority'.
+            "priority" => Self::Standard,
             _ => Self::Standard,
         }
+    }
+}
+
+/// Delivery class, orthogonal to `MessageType`. Priority = queue-jumping,
+/// workstream-bypassing, interrupts the recipient mid-turn.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Urgency {
+    #[default]
+    Normal,
+    Priority,
+}
+
+impl Urgency {
+    pub fn is_priority(&self) -> bool {
+        matches!(self, Self::Priority)
     }
 }
 
@@ -66,6 +81,8 @@ pub struct InboxMessage {
     #[serde(default)]
     pub from_agent: Option<String>,
     pub msg_type: MessageType,
+    #[serde(default)]
+    pub urgency: Urgency,
     pub payload: String,
     pub processed: bool,
     pub created_at: i64,

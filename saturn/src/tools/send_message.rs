@@ -17,8 +17,8 @@ pub fn tool() -> Tool {
              target must retain. For callback responses, only `callback_id` and `payload` are \
              needed (recipient derived). For new messages, provide `to_agent` (ID or title). \
              `request_callback=true` requires a response (you'll get a reply or a failure). \
-             `priority=true` interrupts a mid-turn recipient and jumps their queue — \
-             reserve it for information that changes what they're doing right now. \
+             `priority=true` interrupts a mid-turn recipient and jumps their queue; \
+             add `request_callback` for an urgent ask. \
              Forward files via `attachments` (paths under uploads dir); `[File: <name> \
              (<type>)]` markers in payload control inline placement.",
         )
@@ -43,7 +43,7 @@ pub fn tool() -> Tool {
                 },
                 "priority": {
                     "type": "boolean",
-                    "description": "Deliver as a priority message: jumps the recipient's queue, bypasses workstream filtering, and interrupts them mid-turn. Reserve for information that changes what the recipient is doing right now. Cannot be combined with request_callback or callback_id."
+                    "description": "Deliver urgently: jumps the queue, bypasses workstream filtering, interrupts the recipient mid-turn. Reserve for info that changes their current work. Combines with request_callback (urgent ask); not callback_id (answers are already urgent)."
                 },
                 "expected_wait_secs": {
                     "type": "integer",
@@ -79,19 +79,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // Priority is a delivery mode for new standalone messages only: a message
-    // can carry one msg_type, and callback classes already outrank standard.
+    // Redundant on answers: callback responses already outrank standard
+    // messages and always signal the asker's interrupt.
     if priority && callback_id.is_some() {
         return ToolResult::Error(
             "'priority' cannot be combined with 'callback_id' — callback responses \
-             already outrank standard messages"
-                .into(),
-        );
-    }
-    if priority && request_callback {
-        return ToolResult::Error(
-            "'priority' cannot be combined with 'request_callback' — send the priority \
-             message first, then request a callback separately if needed"
+             always get urgent treatment"
                 .into(),
         );
     }
@@ -136,7 +129,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Explicit workstream overrides the sender's auto-tag.
     let workstream = explicit_workstream.map(String::from).or(sender_workstream);
 
-    let (to_id, msg_type, cb_id) = if let Some(cb_id) = callback_id {
+    let (to_id, msg_type, urgency, cb_id) = if let Some(cb_id) = callback_id {
         // Callback response — recipient derived from the callback record.
         let callback = match db::get_callback(ctx.pool, cb_id).await {
             Ok(Some(cb)) => cb,
@@ -259,7 +252,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 "note": "Result delivered synchronously to the waiting caller; no inbox message."
             }));
         }
-        (to, MessageType::CallbackResponse, Some(cb_id.to_string()))
+        (
+            to,
+            MessageType::CallbackResponse,
+            db::Urgency::Normal,
+            Some(cb_id.to_string()),
+        )
     } else {
         // Non-callback message — to_agent is required.
         let Some(to_agent) = to_agent else {
@@ -294,6 +292,12 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             );
         }
 
+        let urgency = if priority {
+            db::Urgency::Priority
+        } else {
+            db::Urgency::Normal
+        };
+
         if request_callback {
             let ping_interval = ctx.config.callback_ping_interval_secs;
             let expected_wait = args
@@ -326,11 +330,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     to: to.clone(),
                 },
             );
-            (to, MessageType::CallbackRequest, Some(callback.id))
-        } else if priority {
-            (to, MessageType::Priority, None)
+            (to, MessageType::CallbackRequest, urgency, Some(callback.id))
         } else {
-            (to, MessageType::Standard, None)
+            (to, MessageType::Standard, urgency, None)
         }
     };
 
@@ -349,7 +351,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     // Signal BEFORE creating the message — create-first lets the dispatcher
     // install the turn's channel before the signal fires, aborting that turn.
-    if msg_type == MessageType::Priority {
+    // Urgent sends wake the recipient; callback answers always wake the asker
+    // (mirrors the user-answer and failure-notice paths).
+    if urgency.is_priority() || msg_type == MessageType::CallbackResponse {
         crate::interrupt::signal(
             ctx.interrupt_map,
             &to_id,
@@ -364,6 +368,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             &sender,
             &to_id,
             msg_type.clone(),
+            urgency,
             workstream.as_deref(),
             payload,
             cb_id.as_deref(),
@@ -376,6 +381,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             &sender,
             &to_id,
             msg_type.clone(),
+            urgency,
             workstream.as_deref(),
             payload,
             cb_id.as_deref(),
@@ -393,6 +399,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     sender: sender.clone(),
                     to: to_id.clone(),
                     msg_type: msg_type.as_str().to_string(),
+                    urgency: urgency.as_str().to_string(),
                     payload: msg.payload.clone(),
                     created_at: msg.created_at,
                     workstream: workstream.clone(),
@@ -548,6 +555,10 @@ mod tests {
         assert!(
             desc.contains("priority=true") && desc.contains("interrupts"),
             "send_message description must explain the priority flag's interrupt semantics"
+        );
+        assert!(
+            desc.contains("urgent ask"),
+            "send_message description must surface the priority+request_callback combo"
         );
     }
 

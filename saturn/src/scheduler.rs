@@ -23,7 +23,7 @@ pub struct ScheduleView {
     pub fire_at: Option<i64>,
     pub message: String,
     pub enabled: bool,
-    /// When true, fires spawn ephemeral forks instead of a Priority message.
+    /// When true, fires spawn ephemeral forks instead of an urgent System message.
     /// Default true — most schedule outcomes shouldn't bloat permanent history;
     /// set false when the work IS part of the target's ongoing record.
     pub ephemeral: bool,
@@ -199,7 +199,7 @@ async fn fire_schedule(
         )
         .await
     } else {
-        fire_as_priority(
+        fire_as_urgent_system(
             pool,
             events,
             interrupt_map,
@@ -240,9 +240,10 @@ async fn fire_schedule(
     Ok(true)
 }
 
-/// Persistent fire path: enqueue a `Priority` message for each non-terminated
-/// target + signal its interrupt channel; returns ids for the caller's `TriggerFired` emit.
-async fn fire_as_priority(
+/// Persistent fire path: enqueue an urgent `System` message for each
+/// non-terminated target + signal its interrupt channel; returns ids for the
+/// caller's `TriggerFired` emit.
+async fn fire_as_urgent_system(
     pool: &SqlitePool,
     events: &broadcast::Sender<SystemEvent>,
     interrupt_map: &crate::InterruptMap,
@@ -262,7 +263,8 @@ async fn fire_as_priority(
             pool,
             &sender,
             &target.id,
-            MessageType::Priority,
+            MessageType::System,
+            db::Urgency::Priority,
             None, // no workstream — triggers cross workstreams
             &payload,
             None,
@@ -277,7 +279,8 @@ async fn fire_as_priority(
                         id: msg.id,
                         sender: sender.clone(),
                         to: target.id.clone(),
-                        msg_type: MessageType::Priority.as_str().to_string(),
+                        msg_type: MessageType::System.as_str().to_string(),
+                        urgency: db::Urgency::Priority.as_str().to_string(),
                         payload: msg.payload,
                         created_at: msg.created_at,
                         workstream: None,

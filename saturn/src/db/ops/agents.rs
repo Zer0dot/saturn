@@ -663,9 +663,10 @@ pub async fn list_orphaned_forks(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Find idle agents with a qualifying unprocessed message. Priority/callback/
+/// Find idle agents with a qualifying unprocessed message. Urgent/callback/
 /// system messages bypass the workstream filter; otherwise workstream-tagged
-/// agents only take messages matching their workstream.
+/// agents only take messages matching their workstream. Must mirror
+/// `get_next_message`'s eligibility, else ready agents dispatch to no-ops.
 pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Error> {
     sqlx::query_as::<_, AgentRow>(&format!(
         "SELECT DISTINCT {AGENT_COLUMNS_A}
@@ -673,7 +674,8 @@ pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Er
          INNER JOIN messages m ON m.to_agent = a.id AND m.processed = 0
          WHERE a.status = 'idle'
            AND (
-               m.msg_type IN ('priority', 'callback_response', 'callback_failed', 'system')
+               m.urgency = 'priority'
+               OR m.msg_type IN ('callback_response', 'callback_failed', 'system')
                OR a.workstream IS NULL
                OR m.workstream = a.workstream
            )"

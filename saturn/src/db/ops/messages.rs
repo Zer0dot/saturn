@@ -6,10 +6,25 @@ use tracing::warn;
 use super::{new_id, now};
 
 fn row_to_message(r: MessageRow) -> Message {
-    let msg_type = MessageType::from_str(&r.msg_type).unwrap_or_else(|_| {
-        warn!(id = %r.id, msg_type = %r.msg_type, "Invalid message type, defaulting to Standard");
-        MessageType::Standard
-    });
+    // Legacy rows a downgraded writer might leave: 'priority' msg_type maps
+    // to standard + priority urgency (migration 018 backfills the rest).
+    let (msg_type, legacy_priority) = if r.msg_type == "priority" {
+        (MessageType::Standard, true)
+    } else {
+        let t = MessageType::from_str(&r.msg_type).unwrap_or_else(|_| {
+            warn!(id = %r.id, msg_type = %r.msg_type, "Invalid message type, defaulting to Standard");
+            MessageType::Standard
+        });
+        (t, false)
+    };
+    let urgency = if legacy_priority {
+        Urgency::Priority
+    } else {
+        Urgency::from_str(&r.urgency).unwrap_or_else(|_| {
+            warn!(id = %r.id, urgency = %r.urgency, "Invalid urgency, defaulting to Normal");
+            Urgency::Normal
+        })
+    };
     let sender = match (r.sender_kind.as_str(), r.sender_id) {
         ("agent", Some(id)) => MessageSender::Agent(id),
         ("user", Some(id)) => MessageSender::User(id),
@@ -25,6 +40,7 @@ fn row_to_message(r: MessageRow) -> Message {
         sender,
         to_agent: r.to_agent,
         msg_type,
+        urgency,
         workstream: r.workstream,
         payload: r.payload,
         callback_id: r.callback_id,
@@ -37,7 +53,7 @@ fn row_to_message(r: MessageRow) -> Message {
     }
 }
 
-const MESSAGE_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments";
+const MESSAGE_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, msg_type, urgency, workstream, payload, callback_id, processed, created_at, attachments";
 
 /// Create a message from any sender to an agent. Attachments are stored as a
 /// JSON path array; the executor resolves them at processing time.
@@ -46,6 +62,7 @@ pub async fn create_message<'e, E>(
     sender: &MessageSender,
     to_agent: &str,
     msg_type: MessageType,
+    urgency: Urgency,
     workstream: Option<&str>,
     payload: &str,
     callback_id: Option<&str>,
@@ -59,12 +76,13 @@ where
     let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
 
     sqlx::query(
-        "INSERT INTO messages (id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, to_agent, msg_type, urgency, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(to_agent)
     .bind(msg_type.as_str())
+    .bind(urgency.as_str())
     .bind(workstream)
     .bind(payload)
     .bind(callback_id)
@@ -80,6 +98,7 @@ where
         sender: sender.clone(),
         to_agent: to_agent.to_string(),
         msg_type,
+        urgency,
         workstream: workstream.map(String::from),
         payload: payload.to_string(),
         callback_id: callback_id.map(String::from),
@@ -96,6 +115,7 @@ pub async fn create_message_if_recipient_active(
     sender: &MessageSender,
     to_agent: &str,
     msg_type: MessageType,
+    urgency: Urgency,
     workstream: Option<&str>,
     payload: &str,
     callback_id: Option<&str>,
@@ -106,13 +126,14 @@ pub async fn create_message_if_recipient_active(
     let attachments_json = attachments.map(|a| serde_json::to_string(a).unwrap());
 
     let result = sqlx::query(
-        "INSERT INTO messages (id, to_agent, msg_type, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
-         SELECT ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?
+        "INSERT INTO messages (id, to_agent, msg_type, urgency, workstream, payload, callback_id, processed, created_at, attachments, sender_kind, sender_id)
+         SELECT ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?
          WHERE EXISTS (SELECT 1 FROM agents WHERE id = ? AND status != 'terminated')",
     )
     .bind(&id)
     .bind(to_agent)
     .bind(msg_type.as_str())
+    .bind(urgency.as_str())
     .bind(workstream)
     .bind(payload)
     .bind(callback_id)
@@ -133,6 +154,7 @@ pub async fn create_message_if_recipient_active(
         sender: sender.clone(),
         to_agent: to_agent.to_string(),
         msg_type,
+        urgency,
         workstream: workstream.map(String::from),
         payload: payload.to_string(),
         callback_id: callback_id.map(String::from),
@@ -142,10 +164,22 @@ pub async fn create_message_if_recipient_active(
     }))
 }
 
-/// Oldest unprocessed message, priority-ordered: priority, callback_response,
-/// callback_failed, callback_request, system, then standard (only standard
-/// respects the workstream filter); callback_request outranks system so a
-/// fresh agent reads its spawn task before any nudge about it.
+/// Class rank shared by dequeue and any ordering asserts: within an urgency
+/// tier, callback_response, callback_failed, callback_request, system, then
+/// standard/invite; callback_request outranks system so a fresh agent reads
+/// its spawn task before any nudge about it.
+const CLASS_RANK_SQL: &str = "CASE msg_type
+    WHEN 'callback_response' THEN 1
+    WHEN 'callback_failed' THEN 2
+    WHEN 'callback_request' THEN 3
+    WHEN 'system' THEN 4
+    ELSE 5
+END";
+
+/// Oldest unprocessed message, two-key ordered: urgency first (priority
+/// beats everything, so an urgent ask precedes an urgent standard), then
+/// class rank, then FIFO. Only normal-urgency standard/invite classes
+/// respect the workstream filter; urgency bypasses it.
 pub async fn get_next_message(
     pool: &SqlitePool,
     agent_id: &str,
@@ -154,31 +188,14 @@ pub async fn get_next_message(
     let row = match workstream {
         Some(ws) => {
             sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM (
-                    SELECT *, 1 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'priority'
-                    UNION ALL
-                    SELECT *, 2 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_response'
-                    UNION ALL
-                    SELECT *, 3 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_failed'
-                    UNION ALL
-                    SELECT *, 4 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_request'
-                    UNION ALL
-                    SELECT *, 5 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'system'
-                    UNION ALL
-                    SELECT *, 6 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND workstream = ?
-                ) ORDER BY priority ASC, created_at ASC LIMIT 1"
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE to_agent = ? AND processed = 0
+                   AND (urgency = 'priority'
+                        OR msg_type IN ('callback_response', 'callback_failed', 'callback_request', 'system')
+                        OR workstream = ?)
+                 ORDER BY (urgency = 'priority') DESC, {CLASS_RANK_SQL} ASC, created_at ASC
+                 LIMIT 1"
             ))
-            .bind(agent_id)
-            .bind(agent_id)
-            .bind(agent_id)
-            .bind(agent_id)
-            .bind(agent_id)
             .bind(agent_id)
             .bind(ws)
             .fetch_optional(pool)
@@ -186,31 +203,11 @@ pub async fn get_next_message(
         }
         None => {
             sqlx::query_as::<_, MessageRow>(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM (
-                    SELECT *, 1 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'priority'
-                    UNION ALL
-                    SELECT *, 2 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_response'
-                    UNION ALL
-                    SELECT *, 3 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_failed'
-                    UNION ALL
-                    SELECT *, 4 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'callback_request'
-                    UNION ALL
-                    SELECT *, 5 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0 AND msg_type = 'system'
-                    UNION ALL
-                    SELECT *, 6 as priority FROM messages
-                    WHERE to_agent = ? AND processed = 0
-                ) ORDER BY priority ASC, created_at ASC LIMIT 1"
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE to_agent = ? AND processed = 0
+                 ORDER BY (urgency = 'priority') DESC, {CLASS_RANK_SQL} ASC, created_at ASC
+                 LIMIT 1"
             ))
-            .bind(agent_id)
-            .bind(agent_id)
-            .bind(agent_id)
-            .bind(agent_id)
-            .bind(agent_id)
             .bind(agent_id)
             .fetch_optional(pool)
             .await?
@@ -219,10 +216,11 @@ pub async fn get_next_message(
     Ok(row.map(row_to_message))
 }
 
-/// Next eligible message plus pending same-class user messages as one FIFO
-/// batch (rapid user messages collapse into one turn); head matches
-/// `get_next_message` ordering. Only user Standard/Priority batch — Standard
-/// respects the workstream filter, Priority bypasses it; others turn solo.
+/// Next eligible message plus pending same-class messages as one FIFO batch
+/// (rapid sends collapse into one turn); head matches `get_next_message`
+/// ordering. Batching arms: user standard (normal or urgent, any user) and
+/// urgent agent standard (same sender only); everything else turns solo.
+/// Normal standard respects the workstream filter, urgent bypasses it.
 pub async fn get_next_message_batch(
     pool: &SqlitePool,
     agent_id: &str,
@@ -233,22 +231,33 @@ pub async fn get_next_message_batch(
         None => return Ok(Vec::new()),
     };
 
-    // Batch only user-origin Standard/Priority: agent-to-agent traffic also
-    // rides Standard, so msg_type alone would wrongly fold it into a user's turn.
-    let batch_type = match (&head.sender, &head.msg_type) {
-        (MessageSender::User(_), MessageType::Standard) => "standard",
-        (MessageSender::User(_), MessageType::Priority) => "priority",
+    // Batch only standard-class runs: any-user for user heads (normal and
+    // urgent alike), same-sender-only for urgent agent heads (agent standard
+    // traffic must not fold into another sender's turn). Callback/system/
+    // invite classes and normal agent messages turn solo.
+    enum BatchArm<'a> {
+        UserNormal,
+        UserUrgent,
+        AgentUrgent(&'a str),
+    }
+    let arm = match (&head.sender, &head.msg_type, head.urgency) {
+        (MessageSender::User(_), MessageType::Standard, Urgency::Normal) => BatchArm::UserNormal,
+        (MessageSender::User(_), MessageType::Standard, Urgency::Priority) => BatchArm::UserUrgent,
+        (MessageSender::Agent(id), MessageType::Standard, Urgency::Priority) => {
+            BatchArm::AgentUrgent(id)
+        }
         _ => return Ok(vec![head]),
     };
 
     // Same-class pending messages, FIFO order; `id != ?` excludes the head
     // (re-prepended below) so it leads even on created_at ties.
-    let rest: Vec<MessageRow> = match (batch_type, workstream) {
-        ("standard", Some(ws)) => {
+    let rest: Vec<MessageRow> = match (arm, workstream) {
+        (BatchArm::UserNormal, Some(ws)) => {
             sqlx::query_as::<_, MessageRow>(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages
                  WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
-                   AND sender_kind = 'user' AND workstream = ? AND id != ?
+                   AND urgency = 'normal' AND sender_kind = 'user'
+                   AND workstream = ? AND id != ?
                  ORDER BY created_at ASC, id ASC"
             ))
             .bind(agent_id)
@@ -257,11 +266,11 @@ pub async fn get_next_message_batch(
             .fetch_all(pool)
             .await?
         }
-        ("standard", None) => {
+        (BatchArm::UserNormal, None) => {
             sqlx::query_as::<_, MessageRow>(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages
                  WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
-                   AND sender_kind = 'user' AND id != ?
+                   AND urgency = 'normal' AND sender_kind = 'user' AND id != ?
                  ORDER BY created_at ASC, id ASC"
             ))
             .bind(agent_id)
@@ -269,15 +278,29 @@ pub async fn get_next_message_batch(
             .fetch_all(pool)
             .await?
         }
-        // Priority bypasses the workstream filter in both arms.
-        (_, _) => {
+        // Urgent arms bypass the workstream filter, like the dequeue.
+        (BatchArm::UserUrgent, _) => {
             sqlx::query_as::<_, MessageRow>(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages
-                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'priority'
-                   AND sender_kind = 'user' AND id != ?
+                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
+                   AND urgency = 'priority' AND sender_kind = 'user' AND id != ?
                  ORDER BY created_at ASC, id ASC"
             ))
             .bind(agent_id)
+            .bind(&head.id)
+            .fetch_all(pool)
+            .await?
+        }
+        (BatchArm::AgentUrgent(sender_id), _) => {
+            sqlx::query_as::<_, MessageRow>(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages
+                 WHERE to_agent = ? AND processed = 0 AND msg_type = 'standard'
+                   AND urgency = 'priority' AND sender_kind = 'agent'
+                   AND sender_id = ? AND id != ?
+                 ORDER BY created_at ASC, id ASC"
+            ))
+            .bind(agent_id)
+            .bind(sender_id)
             .bind(&head.id)
             .fetch_all(pool)
             .await?

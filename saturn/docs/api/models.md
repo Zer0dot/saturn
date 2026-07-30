@@ -153,6 +153,7 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
   "sender": "MessageSender",
   "to_agent": "string",
   "msg_type": "MessageType",
+  "urgency": "normal | priority",
   "workstream": "string | null",
   "payload": "string",
   "callback_id": "string | null",
@@ -163,7 +164,8 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 ```
 
 - `sender`: typed sender identity — see `MessageSender` above
-- `workstream`: tag for workstream filtering; messages without matching workstream are invisible to agents in a workstream
+- `urgency`: delivery class — see `Urgency` below; orthogonal to `msg_type`
+- `workstream`: tag for workstream filtering; messages without matching workstream are invisible to agents in a workstream (urgent messages bypass the filter)
 - `callback_id`: links callback_response/callback_failed messages back to the original callback_request
 - `processed`: `true` once the executor has finished processing this message
 - `attachments`: optional array of file paths (from uploads). The executor resolves these to binary/text content at processing time. Use `[attachment:N]` markers in `payload` to control interleaving (1-indexed); if absent, all attachments are appended after text
@@ -341,7 +343,7 @@ Two flavors share the same kind. Recurring (`oneshot: false`, with `cron`) and o
 
 `fire_at` is the epoch second (UTC) at which the schedule fires once and then deletes itself (and its `agent_integrations` rows). One-shots have no `enabled` toggle — to cancel, call `delete_schedule`.
 
-**`ephemeral`** (default `true`): each fire spawns an ephemeral fork of the target agent that processes the trigger in one turn and then terminates. The target's permanent `agent_history` is untouched. Set `ephemeral: false` only when the fire's output should land in the target's ongoing record (weekly planning, review compilations). Persistent fires create a `priority` message in the target's inbox and signal its interrupt channel; ephemeral fires create a fork with a system-asker spawn callback and do not signal the target. Absent from older config rows defaults to `true`.
+**`ephemeral`** (default `true`): each fire spawns an ephemeral fork of the target agent that processes the trigger in one turn and then terminates. The target's permanent `agent_history` is untouched. Set `ephemeral: false` only when the fire's output should land in the target's ongoing record (weekly planning, review compilations). Persistent fires create an urgent `system` message (`urgency: "priority"`) in the target's inbox and signal its interrupt channel; ephemeral fires create a fork with a system-asker spawn callback and do not signal the target. Absent from older config rows defaults to `true`.
 
 **Both flavors** also expose `next_fire_at` and `last_fire_at` columns in the `Integration` envelope's surrounding fields (not in `config`). For one-shots, `next_fire_at == fire_at` until the row is deleted.
 
@@ -503,15 +505,30 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 
 ### MessageType
 
+Conversation role of a message; orthogonal to `urgency` (below). The
+`priority` value was retired by migration 018 — legacy rows are folded into
+`standard` + `urgency: "priority"`.
+
 | Value | Meaning |
 |-------|---------|
 | `standard` | Normal agent-to-agent or user-to-agent message |
 | `callback_request` | Sender expects a response; creates a callback obligation |
-| `callback_response` | Response fulfilling a callback obligation. A user's `ask_user` answer also signals the asker's interrupt channel (priority treatment). |
+| `callback_response` | Response fulfilling a callback obligation. Answer deliveries (user `ask_user` answers and agent `send_message` answers alike) also signal the asker's interrupt channel. |
 | `callback_failed` | System notification: responder terminated without responding. Delivery to an agent asker also signals its interrupt channel. |
-| `priority` | High-priority message that bypasses workstream filtering and interrupts executing agents. Source-agnostic — emitted by `POST /agents/{id}/priority`, by the agent-side `send_message` tool with `priority: true`, and by schedule fires that need to wake the recipient on time. |
 | `workstream_invite` | Invitation to join a workstream |
-| `system` | System-generated message (e.g., dispatcher callback ping to remind an agent of pending obligations) |
+| `system` | System-generated message (e.g., dispatcher callback ping, schedule fire) |
+
+### Urgency
+
+Delivery class on every message, orthogonal to `msg_type`. Source-agnostic —
+emitted by `POST /agents/{id}/priority`, by the agent-side `send_message` tool
+with `priority: true`, and by persistent schedule fires. `MessageSender`
+distinguishes origin.
+
+| Value | Meaning |
+|-------|---------|
+| `normal` | Default delivery |
+| `priority` | Sorts ahead of everything in the recipient's queue, bypasses workstream filtering, and signals the recipient's interrupt channel at send. Combined with `callback_request` it forms an urgent ask. |
 
 ### CallbackStatus
 
@@ -523,12 +540,15 @@ Agents receive live GitHub identity via their system prompt — the visualizer d
 
 ## Message Ordering
 
-Messages are dequeued by the executor in this priority order (highest first):
+Messages are dequeued two-key: urgency first (`priority` beats everything),
+then class rank, then FIFO by `created_at`. Class rank (highest first):
 
-1. `priority` (bypasses workstream filter)
-2. `callback_response` (bypasses workstream filter)
-3. `callback_failed` (bypasses workstream filter)
+1. `callback_response` (bypasses workstream filter)
+2. `callback_failed` (bypasses workstream filter)
+3. `callback_request` (bypasses workstream filter)
 4. `system` (bypasses workstream filter)
 5. All other types matching the agent's current workstream
 
-Within each priority level: FIFO by `created_at`.
+Urgent messages bypass the workstream filter regardless of class, so an
+urgent ask precedes an urgent standard message, which precedes any
+normal-urgency message.

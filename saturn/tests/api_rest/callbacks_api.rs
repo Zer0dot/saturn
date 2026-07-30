@@ -525,6 +525,7 @@ async fn fulfill_callback_compare_and_swap_blocks_duplicate_response() {
                 &MessageSender::User("user-a".into()),
                 &asker.id,
                 db::MessageType::CallbackResponse,
+                saturn::db::Urgency::Normal,
                 None,
                 answer,
                 Some(&cb.id),

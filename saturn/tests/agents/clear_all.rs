@@ -189,6 +189,7 @@ async fn clear_all_dedup_guard_prevents_double_cascade() {
         &MessageSender::Agent(asker.id.clone()),
         &responder.id,
         MessageType::CallbackRequest,
+        saturn::db::Urgency::Normal,
         None,
         "status?",
         Some(&cb.id),

@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::components::shell::ModalBackdrop;
-use crate::helpers::color::message_type_color;
+use crate::helpers::color::message_color;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{relative_time, truncate_text};
 use crate::helpers::hooks::use_tick;
@@ -233,8 +233,13 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
             .map(|u| u.display_name.clone())
             .unwrap_or_else(|| "user".to_string()),
     };
-    let type_label = msg.msg_type.label();
-    let type_color = message_type_color(&msg.msg_type);
+    // Urgent messages keep the old "priority" badge regardless of type.
+    let type_label = if msg.urgency.is_priority() {
+        "priority"
+    } else {
+        msg.msg_type.label()
+    };
+    let type_color = message_color(&msg.msg_type, msg.urgency);
     let time_str = relative_time(msg.created_at as f64);
 
     let content = if expanded() {

@@ -54,6 +54,8 @@ pub enum SystemEvent {
         sender: MessageSender,
         to: String,
         msg_type: String,
+        /// `"normal"` or `"priority"` — orthogonal to `msg_type`.
+        urgency: String,
         payload: String,
         created_at: i64,
         workstream: Option<String>,

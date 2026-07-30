@@ -1,4 +1,4 @@
-use crate::models::{AgentStatus, MessageType};
+use crate::models::{AgentStatus, MessageType, Urgency};
 
 /// Generate a deterministic HSL color from a workstream ID.
 /// Uses a hash to pick a hue, fixed saturation and lightness for dark-theme readability.
@@ -10,12 +10,14 @@ pub fn workstream_color(workstream_id: &str) -> String {
     format!("hsl({hue}, 70%, 60%)")
 }
 
-/// Color for a message-type particle/badge; warm-toned, sky/good break out
-/// for the callback request/response pair.
-pub fn message_type_color(msg_type: &MessageType) -> &'static str {
+/// Color for a message particle/badge; urgency wins (gold), then warm-toned
+/// by type, sky/good breaking out for the callback request/response pair.
+pub fn message_color(msg_type: &MessageType, urgency: Urgency) -> &'static str {
+    if urgency.is_priority() {
+        return "#d4a857"; // gold — denser warm
+    }
     match msg_type {
         MessageType::Standard => "#e89a3c",         // amber — workhorse
-        MessageType::Priority => "#d4a857",         // gold — denser warm
         MessageType::CallbackRequest => "#7a92b0",  // sky — info request
         MessageType::CallbackResponse => "#5ec27a", // good — answer arrived
         MessageType::CallbackFailed => "#ff9a3c",   // hot — urgent warm

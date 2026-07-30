@@ -460,6 +460,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                         &sender,
                         &agent.id,
                         db::MessageType::System,
+                        db::Urgency::Normal,
                         None, // workstream
                         &payload,
                         None, // callback_id
@@ -475,6 +476,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                                     sender: sender.clone(),
                                     to: agent.id.clone(),
                                     msg_type: "system".to_string(),
+                                    urgency: "normal".to_string(),
                                     payload: msg.payload,
                                     created_at: msg.created_at,
                                     workstream: None,

@@ -180,6 +180,7 @@ pub(super) async fn handle_fire(
             &sender,
             &target.id,
             MessageType::System,
+            db::Urgency::Normal,
             None, // triggers cross workstreams
             &payload,
             None,
@@ -195,6 +196,7 @@ pub(super) async fn handle_fire(
                         sender: sender.clone(),
                         to: target.id.clone(),
                         msg_type: MessageType::System.as_str().to_string(),
+                        urgency: "normal".to_string(),
                         payload: msg.payload,
                         created_at: msg.created_at,
                         workstream: None,
@@ -489,6 +491,7 @@ async fn post_auto_disable_notification(
         &MessageSender::System,
         &target_id,
         MessageType::System,
+        db::Urgency::Normal,
         None,
         &payload,
         None,

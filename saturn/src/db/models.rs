@@ -158,7 +158,7 @@ pub struct GithubRepo {
     pub full_name: String,
 }
 
-/// Type of message determines how it's processed.
+/// Conversation role of a message; orthogonal to [`Urgency`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageType {
@@ -166,9 +166,6 @@ pub enum MessageType {
     CallbackRequest,  // Sender expects a response
     CallbackResponse, // Response to a CallbackRequest
     CallbackFailed,   // System notification: responder terminated
-    /// Bypasses workstream filtering and interrupts an executing turn via the
-    /// recipient's `InterruptMap`. Source-agnostic (user POST or schedule fire).
-    Priority,
     WorkstreamInvite, // Invitation to join a workstream
     System,           // System-generated message (e.g., callback ping from dispatcher)
 }
@@ -180,7 +177,6 @@ impl MessageType {
             Self::CallbackRequest => "callback_request",
             Self::CallbackResponse => "callback_response",
             Self::CallbackFailed => "callback_failed",
-            Self::Priority => "priority",
             Self::WorkstreamInvite => "workstream_invite",
             Self::System => "system",
         }
@@ -195,9 +191,44 @@ impl std::str::FromStr for MessageType {
             "callback_request" => Self::CallbackRequest,
             "callback_response" => Self::CallbackResponse,
             "callback_failed" => Self::CallbackFailed,
-            "priority" => Self::Priority,
             "workstream_invite" => Self::WorkstreamInvite,
             "system" => Self::System,
+            _ => return Err(()),
+        })
+    }
+}
+
+/// Delivery class, orthogonal to [`MessageType`]. `Priority` messages sort
+/// ahead of everything in the recipient's queue (msg_type rank breaks ties),
+/// bypass workstream filtering, and signal the recipient's `InterruptMap` at
+/// send. Source-agnostic: user POST, agent `send_message`, or schedule fire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Urgency {
+    #[default]
+    Normal,
+    Priority,
+}
+
+impl Urgency {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Priority => "priority",
+        }
+    }
+
+    pub fn is_priority(&self) -> bool {
+        matches!(self, Self::Priority)
+    }
+}
+
+impl std::str::FromStr for Urgency {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "normal" => Self::Normal,
+            "priority" => Self::Priority,
             _ => return Err(()),
         })
     }
@@ -239,6 +270,7 @@ pub struct Message {
     pub sender: MessageSender,
     pub to_agent: String,
     pub msg_type: MessageType,
+    pub urgency: Urgency,
     pub workstream: Option<String>,  // Tag for workstream filtering
     pub payload: String,             // The actual content (JSON or plain text)
     pub callback_id: Option<String>, // Links responses to requests
@@ -464,7 +496,6 @@ mod message_type_tests {
         assert_eq!(MessageType::CallbackRequest.as_str(), "callback_request");
         assert_eq!(MessageType::CallbackResponse.as_str(), "callback_response");
         assert_eq!(MessageType::CallbackFailed.as_str(), "callback_failed");
-        assert_eq!(MessageType::Priority.as_str(), "priority");
         assert_eq!(MessageType::WorkstreamInvite.as_str(), "workstream_invite");
         assert_eq!(MessageType::System.as_str(), "system");
     }
@@ -479,7 +510,6 @@ mod message_type_tests {
             MessageType::CallbackRequest,
             MessageType::CallbackResponse,
             MessageType::CallbackFailed,
-            MessageType::Priority,
             MessageType::WorkstreamInvite,
             MessageType::System,
         ] {
@@ -492,11 +522,30 @@ mod message_type_tests {
         }
     }
 
-    /// `user_priority` is a retired wire string for `Priority` — parsing it
-    /// must return Err so a stray reference fails loudly, not silently.
+    /// `user_priority` is a retired wire string for the old Priority type —
+    /// parsing it must return Err so a stray reference fails loudly.
     #[test]
     fn legacy_user_priority_literal_no_longer_parses() {
         assert_eq!(MessageType::from_str("user_priority"), Err(()));
+    }
+
+    /// `priority` left the msg_type enum in migration 017 — FromStr rejects
+    /// it; `row_to_message` handles the legacy literal explicitly instead.
+    #[test]
+    fn priority_is_no_longer_a_message_type() {
+        assert_eq!(MessageType::from_str("priority"), Err(()));
+    }
+
+    /// Wire-format stability + round-trip for the urgency column literals.
+    #[test]
+    fn urgency_wire_format_is_stable_and_round_trips() {
+        use super::Urgency;
+        assert_eq!(Urgency::Normal.as_str(), "normal");
+        assert_eq!(Urgency::Priority.as_str(), "priority");
+        assert_eq!(Urgency::default(), Urgency::Normal);
+        for u in [Urgency::Normal, Urgency::Priority] {
+            assert_eq!(Urgency::from_str(u.as_str()), Ok(u));
+        }
     }
 }
 
@@ -588,6 +637,7 @@ pub struct MessageRow {
     pub sender_id: Option<String>,
     pub to_agent: String,
     pub msg_type: String, // TEXT, converted to MessageType
+    pub urgency: String,  // TEXT, converted to Urgency
     pub workstream: Option<String>,
     pub payload: String,
     pub callback_id: Option<String>,

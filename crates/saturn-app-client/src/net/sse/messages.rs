@@ -11,6 +11,7 @@ pub(super) fn handle_message_sent(
     sender: MessageSender,
     to: String,
     msg_type: String,
+    urgency: Urgency,
     payload: String,
     created_at: i64,
     attachments: Vec<String>,
@@ -28,6 +29,7 @@ pub(super) fn handle_message_sent(
         sender: None,
         from_agent: sender.id.clone(),
         msg_type: MessageType::parse(&msg_type),
+        urgency,
         payload,
         processed: false,
         created_at,
@@ -42,7 +44,7 @@ pub(super) fn handle_message_sent(
     let is_synthetic = sender.kind == "system" || sender.kind == "user";
 
     let parsed_type = crate::models::MessageType::parse(&msg_type);
-    let color = crate::helpers::color::message_type_color(&parsed_type).to_string();
+    let color = crate::helpers::color::message_color(&parsed_type, urgency).to_string();
 
     let mut g = graph.write();
     if is_synthetic {

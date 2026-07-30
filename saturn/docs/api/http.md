@@ -825,7 +825,7 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 | GET | /agents/{id}/inbox | Get agent's inbox |
 | POST | /agents/{id}/inbox | Send standard message |
 | GET | /agents/{id}/outbox | Get agent's sent messages |
-| POST | /agents/{id}/priority | Send priority message (interrupts agent) |
+| POST | /agents/{id}/priority | Send urgent message (interrupts agent) |
 | DELETE | /agents/{id}/inbox/{msg_id} | Delete unprocessed message |
 | POST | /agents/{id}/inbox/clear | Drain all unprocessed messages with cascade |
 
@@ -886,15 +886,15 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 ```
 
 - `attachments` (optional): same semantics as POST inbox (see above).
-- `callback_id` (optional): same semantics as POST inbox — fulfills an `ask_user` callback, creating a `callback_response` message instead of `priority`.
+- `callback_id` (optional): same semantics as POST inbox — fulfills an `ask_user` callback, creating a `callback_response` message instead of an urgent standard one.
 
 **Response:** `Message` (201)
 
 **Status:** 201, 400 (`invalid_attachment`, `invalid_callback`, `wrong_agent`), 403 (`wrong_user`), 404 (`not_found`, `callback_not_found`), 409 (`agent_terminated`, `callback_already_resolved`), 500
 
-**Behavior:** Without `callback_id`: creates a `priority` type message and signals the agent's interrupt channel. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message, and signals the asker's interrupt channel — answers get priority treatment on both the inbox and priority endpoints. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
+**Behavior:** Without `callback_id`: creates a `standard` message with `urgency: "priority"` and signals the agent's interrupt channel — identical to POST inbox except for the urgency. With `callback_id`: validates and fulfills the callback, creates a `callback_response` message, and signals the asker's interrupt channel — answers get urgent treatment on both the inbox and priority endpoints. If the callback has a `target_user_id`, only that user can fulfill it (others get 403 `wrong_user`). In both cases, emits `message.sent` with the authenticated user's `MessageSender`.
 
-The `priority` type is source-agnostic — schedule fires and the agent-side `send_message` tool with `priority: true` use the same type (the tool rejects combining `priority` with `request_callback` or `callback_id`, and rejects priority-to-self). The `MessageSender` field on `message.sent` distinguishes origin.
+Urgency is source-agnostic — persistent schedule fires (urgent `system` messages) and the agent-side `send_message` tool with `priority: true` use the same `urgency: "priority"` delivery class (the tool also allows `priority` + `request_callback` — an urgent ask — but rejects `priority` with `callback_id` and priority-to-self). The `MessageSender` field on `message.sent` distinguishes origin.
 
 ---
 

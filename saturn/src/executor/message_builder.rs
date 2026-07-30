@@ -397,6 +397,12 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
         timestamp, sender_line, message.msg_type
     );
 
+    // Urgency banner composes with the role framing below (urgent asks get
+    // both); source-agnostic — `From:` above names the sender.
+    if message.urgency.is_priority() {
+        text.push_str("*** PRIORITY MESSAGE ***\n");
+    }
+
     match message.msg_type {
         MessageType::CallbackRequest => {
             if let Some(ref cb_id) = message.callback_id {
@@ -424,11 +430,6 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
             }
         }
         MessageType::Standard | MessageType::System => {}
-        MessageType::Priority => {
-            // Source-agnostic: Priority comes from user POSTs, agent priority
-            // sends, and schedule fires alike; `From:` above names the sender.
-            text.push_str("*** PRIORITY MESSAGE ***\n");
-        }
         MessageType::WorkstreamInvite => {
             text.push_str("*** WORKSTREAM INVITATION ***\n");
             text.push_str("You may use enter_workstream to accept, or ignore to decline.\n");

@@ -198,6 +198,7 @@ mod tests {
             &MessageSender::User("u1".into()),
             to,
             MessageType::Standard,
+            db::Urgency::Normal,
             None,
             payload,
             None,

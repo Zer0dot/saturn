@@ -56,6 +56,8 @@ pub enum SseEvent {
         sender: MessageSender,
         to: String,
         msg_type: String,
+        #[serde(default)]
+        urgency: crate::models::Urgency,
         payload: String,
         created_at: i64,
         // Unused: workstream is tracked on the agent node instead.

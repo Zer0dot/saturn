@@ -145,6 +145,7 @@ async fn deleting_queued_callback_request_signals_asker_interrupt() {
         &MessageSender::Agent(asker.id.clone()),
         &responder.id,
         MessageType::CallbackRequest,
+        saturn::db::Urgency::Normal,
         None,
         "please answer",
         Some(&cb.id),

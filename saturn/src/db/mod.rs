@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 17;
+pub const LATEST_MIGRATION_ID: i64 = 18;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -79,6 +79,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             include_str!("../../migrations/016_concrete_model_ids.sql"),
         ),
         (17, include_str!("../../migrations/017_github_pat.sql")),
+        (18, include_str!("../../migrations/018_message_urgency.sql")),
     ];
 
     for (id, schema) in migrations {
@@ -115,12 +116,13 @@ mod tests {
             .connect_with(SqliteConnectOptions::new().filename(":memory:"))
             .await
             .unwrap();
-        // Minimal stubs for the tables later data migrations (016) touch.
+        // Minimal stubs for the tables later data migrations (016, 018) touch.
         sqlx::raw_sql(
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
-             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);",
         )
         .execute(&pool)
         .await
@@ -142,6 +144,69 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(has_sessions, 1, "sessions table must exist after upgrade");
+    }
+
+    /// Pre-018 DBs carry `msg_type='priority'` rows; the migration must add
+    /// the urgency column and fold them into standard + urgency='priority' so
+    /// unprocessed urgent messages keep their queue-jump semantics on upgrade.
+    #[tokio::test]
+    async fn message_urgency_migration_backfills_legacy_priority_rows() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(":memory:"))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, to_agent TEXT NOT NULL, msg_type TEXT NOT NULL,
+                 workstream TEXT, payload TEXT NOT NULL, callback_id TEXT,
+                 processed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+                 attachments TEXT, sender_kind TEXT NOT NULL DEFAULT 'user', sender_id TEXT);
+             INSERT INTO messages (id, to_agent, msg_type, payload, created_at, sender_kind)
+             VALUES ('m1', 'a1', 'priority', 'urgent!', 0, 'user'),
+                    ('m2', 'a1', 'standard', 'routine', 0, 'user');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for id in 1..=16 {
+            sqlx::query("INSERT INTO schema_migrations (id, applied_at) VALUES (?, 0)")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        run_migrations(&pool).await.unwrap();
+
+        let (t1, u1): (String, String) =
+            sqlx::query_as("SELECT msg_type, urgency FROM messages WHERE id = 'm1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((t1.as_str(), u1.as_str()), ("standard", "priority"));
+        let (t2, u2): (String, String) =
+            sqlx::query_as("SELECT msg_type, urgency FROM messages WHERE id = 'm2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((t2.as_str(), u2.as_str()), ("standard", "normal"));
+    }
+
+    /// 018's ALTER+backfill must be one transaction: the runner wraps files
+    /// in none, SQLite auto-commits the ALTER, and a crash before the UPDATE
+    /// would wedge every re-run on a duplicate-column ALTER.
+    #[test]
+    fn message_urgency_migration_is_transaction_wrapped() {
+        let sql = include_str!("../../migrations/018_message_urgency.sql");
+        let begin = sql.find("BEGIN;").expect("018 must open a transaction");
+        let alter = sql.find("ALTER TABLE").expect("018 alters messages");
+        let commit = sql.find("COMMIT;").expect("018 must commit");
+        assert!(
+            begin < alter && alter < commit,
+            "ALTER+backfill must sit inside BEGIN/COMMIT"
+        );
     }
 
     /// Pre-016 DBs hold floating alias ids (`kimi`, `opus`, …); the migration
@@ -237,6 +302,7 @@ mod tests {
                  FOREIGN KEY (agent_id) REFERENCES agents(id)
              );
              CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);
              INSERT INTO agents (id) VALUES ('a1');",
         )
         .execute(&pool)

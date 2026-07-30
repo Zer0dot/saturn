@@ -233,6 +233,7 @@ pub async fn create_test_message(pool: &SqlitePool, to: &str, payload: &str) -> 
         &db::MessageSender::System,
         to,
         MessageType::Standard,
+        saturn::db::Urgency::Normal,
         None,
         payload,
         None,

@@ -380,12 +380,13 @@ async fn post_priority_success() {
 
     assert_eq!(resp.status(), StatusCode::CREATED);
     let body = body_json(resp).await;
-    assert_eq!(body["msg_type"], "priority");
+    assert_eq!(body["msg_type"], "standard");
+    assert_eq!(body["urgency"], "priority");
     assert_eq!(body["payload"], "urgent!");
 }
 
-/// Pins the `'priority'` literal in `list_ready_agents`'s IN-clause: if it
-/// drifts, workstreamed agents silently never wake on Priority traffic.
+/// Pins the urgency clause in `list_ready_agents`: if it drifts,
+/// workstreamed agents silently never wake on urgent traffic.
 #[tokio::test]
 async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
     let pool = crate::common::test_pool().await;
@@ -401,6 +402,7 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
         &saturn::db::MessageSender::System,
         &agent.id,
         saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
         None, // no workstream tag → does not match 'alpha'
         "standard out-of-stream",
         None,
@@ -418,7 +420,8 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
         &pool,
         &saturn::db::MessageSender::System,
         &agent.id,
-        saturn::db::MessageType::Priority,
+        saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Priority,
         None,
         "priority out-of-stream",
         None,
@@ -429,7 +432,7 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
     let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
     assert!(
         ready.iter().any(|a| a.id == agent.id),
-        "Priority message must bypass workstream filter — `list_ready_agents` IN-clause must include 'priority' literal"
+        "urgent message must bypass workstream filter — `list_ready_agents` must test m.urgency"
     );
 }
 
@@ -444,6 +447,7 @@ async fn get_outbox() {
         &saturn::db::MessageSender::Agent(sender.id.clone()),
         &receiver.id,
         saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
         None,
         "outbox msg 1",
         None,
@@ -456,6 +460,7 @@ async fn get_outbox() {
         &saturn::db::MessageSender::Agent(sender.id.clone()),
         &receiver.id,
         saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
         None,
         "outbox msg 2",
         None,
@@ -785,6 +790,7 @@ async fn graph_with_agents() {
         &saturn::db::MessageSender::Agent(a1.id.clone()),
         &a2.id,
         saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
         None,
         "hello from A",
         None,
@@ -797,6 +803,7 @@ async fn graph_with_agents() {
         &saturn::db::MessageSender::Agent(a2.id.clone()),
         &a1.id,
         saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
         None,
         "hello from B",
         None,
@@ -843,6 +850,7 @@ async fn graph_reports_unprocessed_count() {
             &saturn::db::MessageSender::Agent(a1.id.clone()),
             &a2.id,
             saturn::db::MessageType::Standard,
+            saturn::db::Urgency::Normal,
             None,
             "work to do",
             None,
@@ -888,6 +896,7 @@ async fn graph_reports_pending_callback_count() {
         &saturn::db::MessageSender::Agent(asker.id.clone()),
         &responder.id,
         saturn::db::MessageType::CallbackRequest,
+        saturn::db::Urgency::Normal,
         None,
         "please do the thing",
         None,
@@ -930,6 +939,7 @@ async fn graph_ignores_user_facing_callbacks() {
         &saturn::db::MessageSender::Agent(asker.id.clone()),
         &other.id,
         saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
         None,
         "hi",
         None,

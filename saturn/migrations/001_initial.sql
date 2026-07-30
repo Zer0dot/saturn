@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS agents (
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     to_agent TEXT NOT NULL,
-    msg_type TEXT NOT NULL,   -- 'standard', 'callback_request', 'callback_response', 'callback_failed', 'priority', 'workstream_invite', 'system'
+    msg_type TEXT NOT NULL,   -- 'standard', 'callback_request', 'callback_response', 'callback_failed', 'workstream_invite', 'system' (legacy 'priority' folded into urgency by 018)
     workstream TEXT,
     payload TEXT NOT NULL,
     callback_id TEXT,

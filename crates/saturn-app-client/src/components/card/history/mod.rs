@@ -860,7 +860,7 @@ mod reconcile_match_tests {
         sends.push("a".into(), "delivered second".into(), true, false);
         let fresh = vec![
             user_entry(
-                "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\ndelivered second",
+                "[t]\nFrom: Alice (human user)\nType: Standard\n*** PRIORITY MESSAGE ***\n\ndelivered second",
             ),
             HistoryEntry {
                 from: Some("self".to_string()),
@@ -884,7 +884,7 @@ mod reconcile_match_tests {
         let mut sends = PendingSendsState::default();
         sends.push("a".into(), "see [attachment:1] please".into(), true, false);
         let fresh = vec![user_entry(
-            "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nsee",
+            "[t]\nFrom: Alice (human user)\nType: Standard\n*** PRIORITY MESSAGE ***\n\nsee",
         )];
         let texts = user_row_texts(&fresh, OWN);
         assert_eq!(sends.reconcile_fresh("a", &texts), 1);
@@ -898,7 +898,7 @@ mod reconcile_match_tests {
         let mut sends = PendingSendsState::default();
         sends.push("a".into(), "\u{1F512} \u{2022}\u{2022}".into(), true, false);
         let fresh = vec![user_entry(
-            "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
+            "[t]\nFrom: Alice (human user)\nType: Standard\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
         )];
         let texts = user_row_texts(&fresh, OWN);
         assert_eq!(sends.reconcile_fresh("a", &texts), 1);
@@ -916,7 +916,7 @@ mod reconcile_match_tests {
             "[t]\nFrom: Alice (human user)\nType: Standard\n\nearlier message",
         )];
         let drained = vec![user_entry(
-            "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
+            "[t]\nFrom: Alice (human user)\nType: Standard\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
         )];
         let stale = user_row_texts(&rest_batch, OWN);
         let fresh = user_row_texts(&drained, OWN);
@@ -1031,7 +1031,7 @@ mod reconcile_match_tests {
         stream.push(
             "a".into(),
             user_entry_seq(
-                "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
+                "[t]\nFrom: Alice (human user)\nType: Standard\n*** PRIORITY MESSAGE ***\n\nQuestion: token?\n\nAnswer: [credential provided]",
                 42,
             ),
         );
@@ -1076,6 +1076,8 @@ mod reconcile_match_tests {
 
     #[test]
     fn delivered_bubble_reconciles_when_its_row_is_present() {
+        // Legacy envelope shape (pre-urgency `Type: Priority`) — old history
+        // rows persist it, so reconcile must stay shape-agnostic.
         let batch = vec![user_entry(
             "[t]\nFrom: Alice (human user)\nType: Priority\n*** PRIORITY MESSAGE ***\n\nhi there",
         )];

@@ -394,7 +394,8 @@ async fn sse_priority_message_event() {
 
     assert_eq!(event.event_name(), "message.sent");
     let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["msg_type"], "priority");
+    assert_eq!(json["msg_type"], "standard");
+    assert_eq!(json["urgency"], "priority");
 }
 
 /// Terminating an agent with obligations fires `callback.failed` SSE per

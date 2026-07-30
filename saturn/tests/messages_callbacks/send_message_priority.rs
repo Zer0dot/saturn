@@ -1,11 +1,12 @@
-//! Agent-sent priority messages: `send_message` with `priority: true` creates
-//! a `priority`-typed message and signals the recipient's interrupt channel;
-//! the flag is rejected alongside `request_callback`/`callback_id` and for
-//! self-sends, and a plain send must not signal.
+//! Agent-sent urgent messages: `send_message` with `priority: true` creates a
+//! standard-typed message with priority urgency and signals the recipient's
+//! interrupt channel; combined with `request_callback` it makes an urgent ask.
+//! The flag is rejected alongside `callback_id` and for self-sends; a plain
+//! send must not signal, while callback answers always signal the asker.
 
 use saturn::config::Config;
 use saturn::credentials::CredentialKey;
-use saturn::db::{self, MessageSender, MessageType};
+use saturn::db::{self, MessageSender, MessageType, Urgency};
 use saturn::events::SystemEvent;
 use saturn::interrupt::InterruptCause;
 use saturn::mcp::{McpSpawnConfig, McpSupervisor};
@@ -122,7 +123,8 @@ async fn priority_send_creates_priority_message_and_signals_interrupt() {
         .await
         .unwrap();
     assert_eq!(inbox.len(), 1);
-    assert_eq!(inbox[0].msg_type, MessageType::Priority);
+    assert_eq!(inbox[0].msg_type, MessageType::Standard);
+    assert_eq!(inbox[0].urgency, Urgency::Priority);
     assert_eq!(inbox[0].sender, MessageSender::Agent(sender.id.clone()));
 
     assert!(
@@ -138,10 +140,12 @@ async fn priority_send_creates_priority_message_and_signals_interrupt() {
     match event {
         SystemEvent::MessageSent {
             msg_type,
+            urgency,
             sender: event_sender,
             ..
         } => {
-            assert_eq!(msg_type, "priority");
+            assert_eq!(msg_type, "standard");
+            assert_eq!(urgency, "priority");
             assert_eq!(event_sender, MessageSender::Agent(sender.id.clone()));
         }
         other => panic!("expected MessageSent, got {other:?}"),
@@ -201,7 +205,7 @@ async fn priority_bypasses_recipient_workstream_filter() {
         .await
         .unwrap()
         .expect("priority message must dequeue despite the workstream filter");
-    assert_eq!(head.msg_type, MessageType::Priority);
+    assert_eq!(head.urgency, Urgency::Priority);
     assert_eq!(head.payload, "urgent");
 
     db::mark_message_processed(&pool, &head.id).await.unwrap();
@@ -215,12 +219,12 @@ async fn priority_bypasses_recipient_workstream_filter() {
 }
 
 #[tokio::test]
-async fn priority_with_request_callback_rejected() {
+async fn urgent_ask_creates_urgent_callback_request_and_signals() {
     let pool = test_pool().await;
     let harness = Harness::new(&pool);
     let sender = create_test_agent(&pool, "sender", None).await;
     let receiver = create_test_agent(&pool, "receiver", None).await;
-    let interrupt_rx = harness.install_channel(&receiver.id);
+    let mut interrupt_rx = harness.install_channel(&receiver.id);
 
     let result = execute_tool(
         &harness.ctx(&pool, &sender.id),
@@ -234,20 +238,71 @@ async fn priority_with_request_callback_rejected() {
     )
     .await;
 
-    assert!(
-        matches!(result, ToolResult::Error(_)),
-        "priority + request_callback must be rejected"
-    );
+    let ToolResult::Success(response) = result else {
+        panic!("urgent ask must succeed");
+    };
+    let cb_id = response["callback_id"]
+        .as_str()
+        .expect("urgent ask returns a callback_id");
+
     let inbox = db::get_agent_inbox(&pool, &receiver.id, true)
         .await
         .unwrap();
-    assert!(inbox.is_empty(), "no message may be created on rejection");
-    let callbacks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM callbacks")
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].msg_type, MessageType::CallbackRequest);
+    assert_eq!(inbox[0].urgency, Urgency::Priority);
+    assert_eq!(inbox[0].callback_id.as_deref(), Some(cb_id));
+
+    let status: String = sqlx::query_scalar("SELECT status FROM callbacks WHERE id = ?")
+        .bind(cb_id)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(callbacks, 0, "no callback may be created on rejection");
-    assert!(!interrupt_rx.has_changed().unwrap());
+    assert_eq!(status, "pending", "urgent ask creates a live obligation");
+
+    assert!(
+        interrupt_rx.has_changed().unwrap(),
+        "urgent ask must signal the recipient's interrupt channel"
+    );
+    assert_eq!(
+        *interrupt_rx.borrow_and_update(),
+        Some(InterruptCause::PriorityMessage)
+    );
+}
+
+#[tokio::test]
+async fn agent_callback_answer_signals_asker_interrupt() {
+    // Decision: answers always wake a mid-turn asker, matching the user-answer
+    // and failure-notice paths.
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let responder = create_test_agent(&pool, "responder", None).await;
+    let cb = crate::common::create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
+    let mut interrupt_rx = harness.install_channel(&asker.id);
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &responder.id),
+        "send_message",
+        &json!({ "callback_id": cb.id, "payload": "here is the answer" }),
+    )
+    .await;
+
+    assert!(matches!(result, ToolResult::Success(_)));
+    let inbox = db::get_agent_inbox(&pool, &asker.id, true).await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    // Urgent treatment must not change the wire type — pairing survives.
+    assert_eq!(inbox[0].msg_type, MessageType::CallbackResponse);
+    assert_eq!(inbox[0].urgency, Urgency::Normal);
+
+    assert!(
+        interrupt_rx.has_changed().unwrap(),
+        "an agent's callback answer must signal the asker's interrupt channel"
+    );
+    assert_eq!(
+        *interrupt_rx.borrow_and_update(),
+        Some(InterruptCause::PriorityMessage)
+    );
 }
 
 #[tokio::test]

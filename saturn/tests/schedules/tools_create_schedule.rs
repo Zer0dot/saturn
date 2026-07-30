@@ -807,7 +807,7 @@ async fn schedule_fire_creates_priority_message_and_signals_interrupt() {
     .unwrap();
     assert_eq!(fired, 1);
 
-    // (a) the trigger message lands with msg_type=Priority — not System.
+    // (a) the trigger message lands as an urgent System message.
     let inbox = saturn::db::get_agent_inbox(&pool, &target.id, true)
         .await
         .unwrap();
@@ -815,10 +815,11 @@ async fn schedule_fire_creates_priority_message_and_signals_interrupt() {
         .iter()
         .find(|m| m.payload.contains("wake up"))
         .expect("trigger message should land in inbox");
+    assert_eq!(trigger.msg_type, saturn::db::MessageType::System);
     assert_eq!(
-        trigger.msg_type,
-        saturn::db::MessageType::Priority,
-        "schedule fires must produce Priority (not System) — the latter wouldn't interrupt an executing target"
+        trigger.urgency,
+        saturn::db::Urgency::Priority,
+        "schedule fires must be urgent — normal urgency wouldn't interrupt an executing target"
     );
 
     // (b) interrupt watch fired PriorityMessage; changed() resolves once

@@ -269,6 +269,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 "standard"
             }
             .to_string(),
+            urgency: "normal".to_string(),
             payload: msg.payload,
             created_at: msg.created_at,
             workstream: sender_workstream.clone(),
@@ -337,6 +338,7 @@ async fn write_spawn_task(
         &sender,
         child_id,
         msg_type,
+        db::Urgency::Normal,
         workstream,
         message,
         callback.as_ref().map(|c| c.id.as_str()),
@@ -424,6 +426,7 @@ mod tests {
             &MessageSender::System,
             &child.id,
             MessageType::System,
+            db::Urgency::Normal,
             None,
             "SYSTEM REMINDER: unfulfilled callbacks",
             None,

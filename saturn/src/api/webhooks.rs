@@ -201,6 +201,7 @@ async fn receive_webhook(
                 sender: MessageSender::System,
                 to: agent_id.clone(),
                 msg_type: MessageType::System.as_str().to_string(),
+                urgency: "normal".to_string(),
                 payload: payload.clone(),
                 created_at: *created_at,
                 workstream: None,
