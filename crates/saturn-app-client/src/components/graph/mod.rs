@@ -17,8 +17,8 @@ use dioxus::prelude::*;
 
 use crate::helpers::color::user_color;
 use crate::models::{
-    AskUserState, AskedEdgesState, CurrentUserState, GraphState, NodePositions, PointerState,
-    PresenceState, SimState, UiState,
+    AskUserState, AskedEdgesState, BoxSelectState, CurrentUserState, GraphState, NodePositions,
+    PointerState, PresenceState, SimState, UiState,
 };
 use node::NODE_RADIUS;
 
@@ -34,6 +34,7 @@ pub fn GraphLayer() -> Element {
     let asked_edges = use_context::<Signal<AskedEdgesState>>();
     let presence = use_context::<Signal<PresenceState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
+    let box_select = use_context::<Signal<BoxSelectState>>();
 
     // Gate render until display_ready (positions + auto-fit both settled) to
     // avoid a seeded-layout flash. Empty canvas never sets display_ready, so
@@ -76,6 +77,7 @@ pub fn GraphLayer() -> Element {
         .user
         .as_ref()
         .map(|u| user_color(&u.id).to_string());
+    let box_selected: HashSet<String> = box_select.read().selected.clone();
     // Read `pointer` only while placing, else it re-renders on every mouse move.
     let (ghost_gx, ghost_gy) = if placing {
         let (lx, ly) = {
@@ -153,6 +155,7 @@ pub fn GraphLayer() -> Element {
                 remote_focus: remote_focus_by_agent.get(&node.id).cloned(),
                 current_user_color: current_user_color.clone(),
                 is_ephemeral: node.is_ephemeral(),
+                box_selected: box_selected.contains(&node.id),
             }
         }
 

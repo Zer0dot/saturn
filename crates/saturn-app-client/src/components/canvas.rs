@@ -4,7 +4,8 @@ use crate::components::graph::{
     BackdropDefs, GraphLayer, ViewportBackdrop, ViewportRingBand, ViewportStarfield,
 };
 use crate::models::{
-    AgentNode, AgentStatus, GraphState, NodePositions, PointerState, Position, RestoreDraft,
+    contains_center, drag_exceeds_threshold, menu_side, normalize_rect, AgentNode, AgentStatus,
+    BoxMenuAnchor, BoxSelectState, GraphState, NodePositions, PointerState, Position, RestoreDraft,
     SimState, ToastKind, ToastState, UiState,
 };
 use crate::net::ws;
@@ -17,6 +18,7 @@ pub fn Canvas() -> Element {
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
     let mut sim = use_context::<Signal<SimState>>();
+    let mut box_select = use_context::<Signal<BoxSelectState>>();
     let toasts = use_context::<Signal<ToastState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
     let mut last_cursor_send = use_signal(|| 0.0f64);
@@ -27,7 +29,15 @@ pub fn Canvas() -> Element {
         "translate({},{}) scale({})",
         camera.x, camera.y, camera.zoom
     );
-    let cur = cursor(&ui.read());
+    let box_dragging = box_select.read().drag.is_some();
+    let cur = cursor(&ui.read(), box_dragging);
+
+    // Marquee in screen space (no viewBox: svg user units == element coords).
+    let marquee = box_select.read().drag.map(|(a, b)| normalize_rect(a, b));
+    let (mq_opacity, mq_x, mq_y, mq_w, mq_h) = match &marquee {
+        Some(r) => ("1", r.min_x, r.min_y, r.max_x - r.min_x, r.max_y - r.min_y),
+        None => ("0", 0.0, 0.0, 0.0, 0.0),
+    };
 
     rsx! {
         svg {
@@ -38,6 +48,11 @@ pub fn Canvas() -> Element {
             // Pan on empty space; also closes floating panels here since native
             // popover light-dismiss is unreliable for SVG click targets.
             onmousedown: move |evt| {
+                // Any canvas mousedown (placement modes included) dismisses a
+                // prior selection/menu.
+                if !box_select.peek().is_inactive() {
+                    box_select.write().clear();
+                }
                 let ui_read = ui.read();
                 if ui_read.dragging_node.is_none()
                     && ui_read.creating_node.is_none()
@@ -50,8 +65,16 @@ pub fn Canvas() -> Element {
                     // handler compares page coords); ghost uses element coords.
                     let coords = evt.page_coordinates();
                     let el = evt.element_coordinates();
+                    // Shift+drag draws the selection marquee; plain drag pans.
+                    // Canvas-frame seed: same frame as the move/up gesture points.
+                    if evt.modifiers().shift() {
+                        let client = evt.client_coordinates();
+                        let seed = crate::helpers::dom::client_to_canvas(client.x, client.y)
+                            .unwrap_or((el.x, el.y));
+                        box_select.write().drag = Some((seed, seed));
+                    }
                     let mut ui_w = ui.write();
-                    ui_w.panning = true;
+                    ui_w.panning = !evt.modifiers().shift();
                     ui_w.mouse_down_x = coords.x;
                     ui_w.mouse_down_y = coords.y;
                     if close_questions { ui_w.questions_panel_open = false; }
@@ -69,6 +92,21 @@ pub fn Canvas() -> Element {
                 let el = evt.element_coordinates();
                 let mx = el.x;
                 let my = el.y;
+
+                // Marquee tracks the cursor; skips pan/drag + cursor broadcast.
+                // Canvas-frame coords: element_coordinates is target-relative,
+                // so sweeping over a node's hit circle would corrupt the rect.
+                if box_select.peek().drag.is_some() {
+                    let client = evt.client_coordinates();
+                    if let Some((cx, cy)) =
+                        crate::helpers::dom::client_to_canvas(client.x, client.y)
+                    {
+                        if let Some(drag) = box_select.write().drag.as_mut() {
+                            drag.1 = (cx, cy);
+                        }
+                    }
+                    return;
+                }
 
                 let ui_read = ui.read();
                 let panning = ui_read.panning;
@@ -168,6 +206,52 @@ pub fn Canvas() -> Element {
             },
 
             onmouseup: move |evt| {
+                // Marquee finalize: select centers inside the rect, park the
+                // menu at the drag-end corner. Sub-threshold or empty → clear.
+                let marquee_drag = box_select.peek().drag;
+                if let Some((start, current)) = marquee_drag {
+                    // Canvas-frame coords: mouseup often lands on a node's hit
+                    // circle, making element_coordinates target-relative.
+                    let client = evt.client_coordinates();
+                    let end = crate::helpers::dom::client_to_canvas(client.x, client.y)
+                        .unwrap_or(current);
+                    let mut ids = std::collections::HashSet::new();
+                    if drag_exceeds_threshold(start, end) {
+                        let cam = ui.read().camera.clone();
+                        let rect = normalize_rect(
+                            cam.screen_to_world(start.0, start.1),
+                            cam.screen_to_world(end.0, end.1),
+                        );
+                        let graph_r = graph.read();
+                        let pos_r = positions.read();
+                        ids = graph_r
+                            .nodes
+                            .keys()
+                            // `local-` drafts have no server agent yet.
+                            .filter(|id| !id.starts_with("local-"))
+                            .filter(|id| {
+                                pos_r
+                                    .xy(id)
+                                    .is_some_and(|(x, y)| contains_center(&rect, x, y))
+                            })
+                            .cloned()
+                            .collect();
+                    }
+                    let mut bs = box_select.write();
+                    if ids.is_empty() {
+                        bs.clear();
+                    } else {
+                        bs.drag = None;
+                        bs.selected = ids;
+                        bs.menu = Some(BoxMenuAnchor {
+                            x: end.0,
+                            y: end.1,
+                            side: menu_side(start.0, end.0),
+                        });
+                    }
+                    return;
+                }
+
                 let mut ui_w = ui.write();
 
                 // Optimistic restore-placement; rolls back on failure (e.g. name
@@ -211,14 +295,7 @@ pub fn Canvas() -> Element {
                                     ui_w.agent_panel_open = false;
                                 }
                             }
-                            let msg = if e.contains("name_collision") {
-                                "Can't restore — a live agent now has that name. Rename it first."
-                                    .to_string()
-                            } else if e.contains("agent_cap_reached") {
-                                "Agent cap reached — terminate an agent to make room.".to_string()
-                            } else {
-                                format!("Restore failed: {e}")
-                            };
+                            let msg = crate::net::api::restore_error_message(&e);
                             toasts_c.write().push(ToastKind::Error, msg);
                         }
                     });
@@ -295,6 +372,10 @@ pub fn Canvas() -> Element {
             // Stops pan/drag but NOT `creating_node` — armed placement must
             // survive a cursor sweep off-canvas; Esc/toggle-off cancel it.
             onmouseleave: move |_| {
+                // Cancel an in-flight marquee only; selection/menu survive.
+                if box_select.peek().drag.is_some() {
+                    box_select.write().drag = None;
+                }
                 let mut ui_w = ui.write();
                 ui_w.panning = false;
                 let drag_id = ui_w.dragging_node.take();
@@ -339,12 +420,26 @@ pub fn Canvas() -> Element {
                 transform: "{transform}",
                 GraphLayer {}
             }
+
+            // Always rendered, hidden via opacity (Dioxus 0.7 VDOM workaround).
+            rect {
+                x: "{mq_x}",
+                y: "{mq_y}",
+                width: "{mq_w}",
+                height: "{mq_h}",
+                fill: "rgba(232,154,60,0.06)",
+                stroke: "#e89a3c",
+                stroke_width: "1",
+                stroke_dasharray: "4 3",
+                opacity: "{mq_opacity}",
+                pointer_events: "none",
+            }
         }
     }
 }
 
-fn cursor(ui: &UiState) -> &'static str {
-    if ui.creating_node.is_some() || ui.restoring_agent.is_some() {
+fn cursor(ui: &UiState, box_dragging: bool) -> &'static str {
+    if box_dragging || ui.creating_node.is_some() || ui.restoring_agent.is_some() {
         "crosshair"
     } else if ui.dragging_node.is_some() || ui.panning {
         "grabbing"

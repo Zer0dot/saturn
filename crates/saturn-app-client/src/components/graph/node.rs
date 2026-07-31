@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::helpers::color::node_fill;
-use crate::models::{AgentStatus, NodePositions, PointerState, UiState};
+use crate::models::{AgentStatus, BoxSelectState, NodePositions, PointerState, UiState};
 
 /// Node visible radius, tuned for legibility and click precision; crosshair/
 /// pulse/focus geometry below scales in lockstep.
@@ -33,10 +33,12 @@ pub fn NodeCircle(
     remote_focus: Option<String>,
     current_user_color: Option<String>,
     is_ephemeral: bool,
+    box_selected: bool,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
+    let mut box_select = use_context::<Signal<BoxSelectState>>();
 
     // Position lives in its own signal so AgentPanel/HistoryView (subscribed
     // to `graph` only) don't re-render at 60Hz during drag or sim tick.
@@ -118,6 +120,8 @@ pub fn NodeCircle(
     // Pre-negated: Dioxus rsx attributes reject a `-{expr}` format prefix.
     let tick_in_neg = -CROSSHAIR_TICK_INNER;
     let tick_out_neg = -CROSSHAIR_TICK_OUTER;
+
+    let box_ring_opacity = if box_selected { "0.75" } else { "0" };
 
     rsx! {
         g {
@@ -217,6 +221,17 @@ pub fn NodeCircle(
                 }
             }
 
+            // (2b) Box-select marker — crosshair inner ring without the ticks.
+            circle {
+                cx: "0", cy: "0",
+                r: "{CROSSHAIR_INNER_R}",
+                fill: "none",
+                stroke: "{SATURN_AMBER}",
+                stroke_width: "1.2",
+                opacity: "{box_ring_opacity}",
+                pointer_events: "none",
+            }
+
             // (3) Remote-user focus ring, outside the crosshair so both coexist.
             {
                 let (focus_stroke, focus_opacity) = match &remote_focus {
@@ -302,6 +317,10 @@ pub fn NodeCircle(
                 },
                 onmousedown: move |evt| {
                     evt.stop_propagation();
+                    // Suppressed canvas mousedown can't dismiss — do it here.
+                    if !box_select.peek().is_inactive() {
+                        box_select.write().clear();
+                    }
                     if is_ephemeral {
                         return;
                     }

@@ -1,4 +1,5 @@
 mod asked;
+mod box_select;
 mod graph;
 mod misc;
 mod net;
@@ -7,6 +8,7 @@ mod streams;
 mod ui;
 
 pub use asked::*;
+pub use box_select::*;
 pub use graph::*;
 pub use misc::*;
 pub use net::*;

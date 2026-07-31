@@ -26,13 +26,13 @@ use models::{
 };
 use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
-    ConnectionState, CurrentUserState, DispatcherState, Edge, EdgeKey, EscapeOutcome, FilesState,
-    GithubAuthState, GithubPatState, GraphState, HistoryStreamState, InboxStreamState,
-    IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState,
-    NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
-    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
-    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
-    WorkstreamInfo, WorkstreamState,
+    BoxSelectState, ConnectionState, CurrentUserState, DispatcherState, Edge, EdgeKey,
+    EscapeOutcome, FilesState, GithubAuthState, GithubPatState, GraphState, HistoryStreamState,
+    InboxStreamState, IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState,
+    ModelsState, NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState,
+    PendingSendsState, PointerState, Position, PresenceState, ProviderKeysState, SimState,
+    StreamingState, TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState,
+    WebSearchState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -58,6 +58,7 @@ fn App() -> Element {
     let mut positions = use_context_provider(|| Signal::new(NodePositions::default()));
     let pointer = use_context_provider(|| Signal::new(PointerState::default()));
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
+    let mut box_select = use_context_provider(|| Signal::new(BoxSelectState::default()));
     // Split out so 60Hz drag writes don't re-render every UiState subscriber.
     let _panel_width = use_context_provider(|| Signal::new(AgentPanelWidth::default()));
     let mut sim = use_context_provider(|| Signal::new(SimState::default()));
@@ -285,6 +286,7 @@ fn App() -> Element {
                             settings_open: ui_r.settings_modal_open,
                             lightbox_open: lightbox.read().url.is_some(),
                             tutorial_launched: tutorial.read().launched,
+                            box_select_active: !box_select.read().is_inactive(),
                             agent_launcher_open: ui_r.agent_launcher_open,
                             creating_node: ui_r.creating_node.is_some(),
                             restoring_agent: ui_r.restoring_agent.is_some(),
@@ -297,6 +299,7 @@ fn App() -> Element {
                     };
                     match resolve_escape(&flags) {
                         EscapeOutcome::Ignore => {}
+                        EscapeOutcome::DismissBoxSelect => box_select.write().clear(),
                         EscapeOutcome::CloseLauncher => ui.write().agent_launcher_open = false,
                         EscapeOutcome::ClearCreatingNode => ui.write().creating_node = None,
                         EscapeOutcome::ClearRestoring => ui.write().restoring_agent = None,

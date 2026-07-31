@@ -1,0 +1,251 @@
+//! Shift+drag rectangle selection: marquee state, hit-test helpers, and the
+//! one-action (Delete/Restore) menu decision.
+
+use std::collections::HashSet;
+
+use crate::models::AgentStatus;
+
+/// All coords are canvas element (screen) space; hit tests convert to world
+/// via `Camera::screen_to_world`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BoxSelectState {
+    /// In-flight drag: (start, current) corners.
+    pub drag: Option<((f64, f64), (f64, f64))>,
+    /// Node ids captured at drag end; empty when nothing is selected.
+    pub selected: HashSet<String>,
+    /// Anchor of the open action menu; `None` when closed.
+    pub menu: Option<BoxMenuAnchor>,
+}
+
+impl BoxSelectState {
+    pub fn is_inactive(&self) -> bool {
+        self.drag.is_none() && self.selected.is_empty() && self.menu.is_none()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxMenuAnchor {
+    pub x: f64,
+    pub y: f64,
+    pub side: MenuSide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuSide {
+    Right,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxMenuAction {
+    Delete,
+    Restore,
+}
+
+/// Axis-aligned selection rect; corner order normalized.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldRect {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+pub fn normalize_rect(a: (f64, f64), b: (f64, f64)) -> WorldRect {
+    WorldRect {
+        min_x: a.0.min(b.0),
+        min_y: a.1.min(b.1),
+        max_x: a.0.max(b.0),
+        max_y: a.1.max(b.1),
+    }
+}
+
+/// Inclusive AABB test against a node center.
+pub fn contains_center(rect: &WorldRect, x: f64, y: f64) -> bool {
+    x >= rect.min_x && x <= rect.max_x && y >= rect.min_y && y <= rect.max_y
+}
+
+/// Complement of the 5px node-click test: at or past 5px it's a drag.
+pub fn drag_exceeds_threshold(start: (f64, f64), end: (f64, f64)) -> bool {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    dx * dx + dy * dy >= 25.0
+}
+
+/// Menu sits beside the corner the mouse dragged to; a rightward drag ends on
+/// a right corner (tie counts as rightward).
+pub fn menu_side(start_x: f64, end_x: f64) -> MenuSide {
+    if end_x >= start_x {
+        MenuSide::Right
+    } else {
+        MenuSide::Left
+    }
+}
+
+/// Restore only when every selected agent is terminated; any live agent
+/// (mixed included) means Delete. Empty selection has no action.
+pub fn menu_action<'a>(
+    statuses: impl IntoIterator<Item = &'a AgentStatus>,
+) -> Option<BoxMenuAction> {
+    let mut any = false;
+    let mut all_terminated = true;
+    for status in statuses {
+        any = true;
+        if !matches!(status, AgentStatus::Terminated) {
+            all_terminated = false;
+        }
+    }
+    if !any {
+        None
+    } else if all_terminated {
+        Some(BoxMenuAction::Restore)
+    } else {
+        Some(BoxMenuAction::Delete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Camera;
+
+    #[test]
+    fn normalize_rect_orders_corners_for_all_four_drag_directions() {
+        let expected = WorldRect {
+            min_x: 1.0,
+            min_y: 2.0,
+            max_x: 3.0,
+            max_y: 4.0,
+        };
+        assert_eq!(normalize_rect((1.0, 2.0), (3.0, 4.0)), expected); // SE
+        assert_eq!(normalize_rect((3.0, 2.0), (1.0, 4.0)), expected); // SW
+        assert_eq!(normalize_rect((1.0, 4.0), (3.0, 2.0)), expected); // NE
+        assert_eq!(normalize_rect((3.0, 4.0), (1.0, 2.0)), expected); // NW
+    }
+
+    #[test]
+    fn contains_center_is_inclusive_on_boundary() {
+        let rect = normalize_rect((0.0, 0.0), (10.0, 10.0));
+        assert!(contains_center(&rect, 0.0, 0.0));
+        assert!(contains_center(&rect, 10.0, 10.0));
+        assert!(contains_center(&rect, 5.0, 5.0));
+        assert!(!contains_center(&rect, 10.1, 5.0));
+        assert!(!contains_center(&rect, 5.0, -0.1));
+    }
+
+    #[test]
+    fn drag_threshold_click_below_five_px_is_not_a_drag() {
+        assert!(!drag_exceeds_threshold((0.0, 0.0), (4.9, 0.0)));
+        assert!(drag_exceeds_threshold((0.0, 0.0), (5.0, 0.0)));
+        assert!(drag_exceeds_threshold((0.0, 0.0), (4.0, 3.0))); // diagonal, dist 5
+        assert!(!drag_exceeds_threshold((0.0, 0.0), (3.0, 3.0))); // dist ~4.24
+    }
+
+    #[test]
+    fn menu_side_follows_drag_direction_tie_is_right() {
+        assert_eq!(menu_side(0.0, 10.0), MenuSide::Right);
+        assert_eq!(menu_side(10.0, 0.0), MenuSide::Left);
+        assert_eq!(menu_side(5.0, 5.0), MenuSide::Right);
+    }
+
+    #[test]
+    fn menu_action_all_live_is_delete() {
+        let statuses = [
+            AgentStatus::Idle,
+            AgentStatus::Executing,
+            AgentStatus::Errored,
+            AgentStatus::Reconnecting,
+        ];
+        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Delete));
+    }
+
+    #[test]
+    fn menu_action_all_terminated_is_restore() {
+        let statuses = [AgentStatus::Terminated, AgentStatus::Terminated];
+        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Restore));
+    }
+
+    #[test]
+    fn menu_action_mixed_is_delete() {
+        let statuses = [AgentStatus::Terminated, AgentStatus::Idle];
+        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Delete));
+    }
+
+    #[test]
+    fn menu_action_only_errored_is_delete() {
+        // Errored is live (restorable states are Terminated only).
+        let statuses = [AgentStatus::Errored];
+        assert_eq!(menu_action(statuses.iter()), Some(BoxMenuAction::Delete));
+    }
+
+    #[test]
+    fn menu_action_empty_is_none() {
+        assert_eq!(menu_action(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn screen_to_world_rect_selects_zoomed_center() {
+        // Drag (100,50)->(300,250) at zoom 2 with camera (100,50) covers world
+        // (0,0)-(100,100); a node centered at (50,50) is inside, (150,50) not.
+        let camera = Camera {
+            x: 100.0,
+            y: 50.0,
+            zoom: 2.0,
+        };
+        let rect = normalize_rect(
+            camera.screen_to_world(100.0, 50.0),
+            camera.screen_to_world(300.0, 250.0),
+        );
+        assert!(contains_center(&rect, 50.0, 50.0));
+        assert!(!contains_center(&rect, 150.0, 50.0));
+    }
+
+    #[test]
+    fn is_inactive_requires_every_field_clear() {
+        // Post-drag state is drag=None + selected/menu set — still active, so
+        // Escape/mousedown dismissal of an open menu keeps working.
+        assert!(BoxSelectState::default().is_inactive());
+
+        let drag_only = BoxSelectState {
+            drag: Some(((0.0, 0.0), (1.0, 1.0))),
+            ..Default::default()
+        };
+        assert!(!drag_only.is_inactive());
+
+        let selected_only = BoxSelectState {
+            selected: HashSet::from(["a".to_string()]),
+            ..Default::default()
+        };
+        assert!(!selected_only.is_inactive());
+
+        let menu_only = BoxSelectState {
+            menu: Some(BoxMenuAnchor {
+                x: 0.0,
+                y: 0.0,
+                side: MenuSide::Left,
+            }),
+            ..Default::default()
+        };
+        assert!(!menu_only.is_inactive());
+    }
+
+    #[test]
+    fn clear_resets_to_inactive() {
+        let mut state = BoxSelectState {
+            drag: Some(((0.0, 0.0), (10.0, 10.0))),
+            selected: HashSet::from(["a".to_string()]),
+            menu: Some(BoxMenuAnchor {
+                x: 10.0,
+                y: 10.0,
+                side: MenuSide::Right,
+            }),
+        };
+        assert!(!state.is_inactive());
+        state.clear();
+        assert!(state.is_inactive());
+    }
+}

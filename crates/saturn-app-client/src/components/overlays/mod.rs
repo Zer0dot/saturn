@@ -5,6 +5,7 @@
 //! CreateButton (top-left), CameraHud (bottom-left), Thumbnail (bottom-right),
 //! HintPill (top-center).
 
+mod box_select_menu;
 mod camera_hud;
 mod create_button;
 mod hint_pill;
@@ -13,6 +14,7 @@ mod thumbnail;
 
 use dioxus::prelude::*;
 
+use box_select_menu::BoxSelectMenu;
 use camera_hud::CameraHud;
 use create_button::CreateButton;
 use hint_pill::HintPill;
@@ -29,6 +31,7 @@ pub fn OverlayLayer() -> Element {
             CameraHud {}
             Thumbnail {}
             HintPill {}
+            BoxSelectMenu {}
         }
     }
 }

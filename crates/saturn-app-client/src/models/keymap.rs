@@ -185,6 +185,7 @@ impl Keymap {
 #[derive(Debug, PartialEq, Eq)]
 pub enum EscapeOutcome {
     Ignore,
+    DismissBoxSelect,
     CloseLauncher,
     ClearCreatingNode,
     ClearRestoring,
@@ -200,6 +201,7 @@ pub struct OverlayFlags {
     pub settings_open: bool,
     pub lightbox_open: bool,
     pub tutorial_launched: bool,
+    pub box_select_active: bool,
     pub agent_launcher_open: bool,
     pub creating_node: bool,
     pub restoring_agent: bool,
@@ -214,6 +216,10 @@ pub fn resolve_escape(f: &OverlayFlags) -> EscapeOutcome {
     // Modal overlays (ModalBackdrop/Spotlight) own their own Esc handling.
     if f.settings_open || f.lightbox_open || f.tutorial_launched {
         return EscapeOutcome::Ignore;
+    }
+    // Most-transient overlay wins: an open marquee/menu dies before panels.
+    if f.box_select_active {
+        return EscapeOutcome::DismissBoxSelect;
     }
     if f.agent_launcher_open {
         EscapeOutcome::CloseLauncher
@@ -243,6 +249,7 @@ mod tests {
             settings_open: false,
             lightbox_open: false,
             tutorial_launched: false,
+            box_select_active: false,
             agent_launcher_open: false,
             creating_node: false,
             restoring_agent: false,
@@ -455,6 +462,22 @@ mod tests {
     #[test]
     fn resolve_escape_all_false_opens_settings() {
         assert_eq!(resolve_escape(&no_overlays()), EscapeOutcome::OpenSettings);
+    }
+
+    #[test]
+    fn resolve_escape_dismisses_box_select_first() {
+        let mut f = no_overlays();
+        f.box_select_active = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::DismissBoxSelect);
+
+        // box-select beats launcher and panels...
+        f.agent_launcher_open = true;
+        f.agent_panel_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::DismissBoxSelect);
+
+        // ...but modal overlays still own Esc.
+        f.settings_open = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
     }
 
     #[test]

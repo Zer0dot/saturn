@@ -129,12 +129,25 @@ pub async fn restore_agent(agent_id: &str) -> Result<(), String> {
     .await
 }
 
+/// User-facing message for a restore failure; shared by every restore caller.
+pub fn restore_error_message(e: &str) -> String {
+    if e.contains("name_collision") {
+        "Can't restore — a live agent now has that name. Rename it first.".to_string()
+    } else if e.contains("agent_cap_reached") {
+        "Agent cap reached — terminate an agent to make room.".to_string()
+    } else {
+        format!("Restore failed: {e}")
+    }
+}
+
+/// Verbose so a 409 `already_terminated` (raced termination) is
+/// distinguishable from real failures.
 pub async fn terminate_agent(agent_id: &str) -> Result<(), String> {
     api_call_unit(
         post(&format!("{BASE_URL}/agents/{agent_id}/terminate")),
         None,
         "terminate_agent",
-        false,
+        true,
     )
     .await
 }
