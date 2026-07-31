@@ -133,6 +133,47 @@ pub async fn set_default_reasoning_effort(value: &str) -> Result<(), String> {
     .await
 }
 
+/// Response for `GET /settings/dispatcher-cap`. `value` is the live cap
+/// (may be a boot-flag override); `config_default` the saturn.toml value.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DispatcherCapResponse {
+    pub value: u32,
+    pub config_default: u32,
+}
+
+pub async fn fetch_dispatcher_cap() -> Result<DispatcherCapResponse, String> {
+    api_call(
+        get(&format!("{BASE_URL}/settings/dispatcher-cap")),
+        None,
+        "fetch_dispatcher_cap",
+        false,
+    )
+    .await
+}
+
+/// Persists + applies on the dispatcher's next tick. Saturn rejects 0.
+pub async fn set_dispatcher_cap(value: u32) -> Result<(), String> {
+    let body = serde_json::json!({ "value": value });
+    api_call_unit(
+        post(&format!("{BASE_URL}/settings/dispatcher-cap")),
+        Some(&body),
+        "set_dispatcher_cap",
+        true,
+    )
+    .await
+}
+
+/// Reverts to the saturn.toml value. Idempotent.
+pub async fn clear_dispatcher_cap() -> Result<(), String> {
+    api_call_unit(
+        delete(&format!("{BASE_URL}/settings/dispatcher-cap")),
+        None,
+        "clear_dispatcher_cap",
+        false,
+    )
+    .await
+}
+
 pub async fn fetch_model_context() -> Result<ModelContextResponse, String> {
     api_call(
         get(&format!("{BASE_URL}/settings/model-context")),

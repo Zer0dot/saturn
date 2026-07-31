@@ -170,6 +170,8 @@ pub struct DispatcherDeps {
     pub watcher: crate::watcher::WatcherRuntime,
     /// Shared pause flag; when set the loop skips every per-tick step.
     pub dispatcher_control: Arc<std::sync::Mutex<crate::api::DispatcherControl>>,
+    /// Live concurrency cap; settings writes (and the boot flag) land here.
+    pub dispatcher_cap: Arc<std::sync::atomic::AtomicUsize>,
     /// Shared BYOK provider keys, threaded into each turn's `ExecutorContext`.
     pub provider_keys: Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
     /// `[models.X]` override map, shared with the resolver so the pre-LLM
@@ -184,7 +186,7 @@ pub struct DispatcherDeps {
 /// Dispatch slots this tick. Parked sync-`use_skill` callers are excluded
 /// from the executing count — counting them would starve the forks that
 /// resolve them (deadlock). Forks still count, preserving backpressure.
-fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked: usize) -> usize {
+pub fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked: usize) -> usize {
     max_concurrent.saturating_sub(executing.saturating_sub(parked))
 }
 
@@ -292,6 +294,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
         mcp,
         watcher,
         dispatcher_control,
+        dispatcher_cap,
         provider_keys,
         models_overrides,
         model_context,
@@ -330,7 +333,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
     info!(
         "Dispatcher starting: poll={}ms, max_concurrent={}, default_model={}",
         config.dispatcher.poll_interval_ms,
-        config.dispatcher.max_concurrent,
+        dispatcher_cap.load(Ordering::Relaxed),
         resolved_tiers
             .read()
             .expect("tiers RwLock poisoned")
@@ -526,17 +529,14 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
         // Exclude parked sync-skill callers (see available_dispatch_slots).
         let parked = sync_parked.lock().unwrap().len();
-        let available_slots = available_dispatch_slots(
-            config.dispatcher.max_concurrent,
-            currently_executing,
-            parked,
-        );
+        let max_concurrent = dispatcher_cap.load(Ordering::Relaxed);
+        let available_slots = available_dispatch_slots(max_concurrent, currently_executing, parked);
         if parked > 0 {
             debug!(
                 raw_executing = currently_executing,
                 parked,
                 available_slots,
-                max_concurrent = config.dispatcher.max_concurrent,
+                max_concurrent,
                 "Dispatch slots adjusted for parked sync-skill callers"
             );
         }
@@ -544,7 +544,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             debug!(
                 "Max concurrent reached ({}/{}), {} agents waiting",
                 currently_executing,
-                config.dispatcher.max_concurrent,
+                max_concurrent,
                 ready_agents.len()
             );
             sleep(poll_interval).await;

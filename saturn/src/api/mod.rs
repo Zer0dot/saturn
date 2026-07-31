@@ -66,6 +66,8 @@ pub struct AppState {
     pub watcher: crate::watcher::WatcherRuntime,
     /// Shared pause flag; dispatcher reads at top-of-tick, pause/resume routes write it.
     pub dispatcher_control: Arc<Mutex<DispatcherControl>>,
+    /// Live dispatcher concurrency cap; settings writes land on the next tick.
+    pub dispatcher_cap: Arc<std::sync::atomic::AtomicUsize>,
     /// BYOK provider API keys — written by `/api/v1/provider-keys`, read by
     /// the genai resolver on every dispatch (reads uncontended in practice).
     pub provider_keys: Arc<RwLock<ProviderKeys>>,

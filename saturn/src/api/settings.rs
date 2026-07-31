@@ -34,6 +34,12 @@ pub fn routes() -> axum::Router<AppState> {
             get(get_reasoning_effort).post(post_reasoning_effort),
         )
         .route(
+            "/settings/dispatcher-cap",
+            get(get_dispatcher_cap)
+                .post(post_dispatcher_cap)
+                .delete(delete_dispatcher_cap),
+        )
+        .route(
             "/settings/model-context",
             get(get_model_context).post(post_model_context),
         )
@@ -344,6 +350,77 @@ async fn post_reasoning_effort(
         SystemEvent::SettingsReasoningEffortUpdated {
             value: body.value,
             set_by_user_id: user.id.clone(),
+        },
+    );
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_dispatcher_cap(State(state): State<AppState>) -> Response {
+    Json(serde_json::json!({
+        "value": state.dispatcher_cap.load(std::sync::atomic::Ordering::Relaxed),
+        "config_default": state.config.dispatcher.max_concurrent,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PostDispatcherCapRequest {
+    value: usize,
+}
+
+async fn post_dispatcher_cap(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Json(body): Json<PostDispatcherCapRequest>,
+) -> Response {
+    if body.value == 0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_cap",
+            "`value` must be at least 1 (use /dispatcher/pause to halt dispatch).",
+        );
+    }
+
+    if let Err(e) =
+        db::set_setting(&state.pool, db::DISPATCHER_CAP_KEY, &body.value.to_string()).await
+    {
+        return db_error(e);
+    }
+    state
+        .dispatcher_cap
+        .store(body.value, std::sync::atomic::Ordering::Relaxed);
+
+    events::emit(
+        &state.events,
+        SystemEvent::SettingsDispatcherCapUpdated {
+            value: body.value,
+            set_by_user_id: user.id,
+        },
+    );
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Reverts to the `saturn.toml [dispatcher]` value; idempotent. A boot-flag
+/// override is not restored — the flag lives only in the launch args.
+async fn delete_dispatcher_cap(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Response {
+    if let Err(e) = db::delete_setting(&state.pool, db::DISPATCHER_CAP_KEY).await {
+        return db_error(e);
+    }
+    let value = state.config.dispatcher.max_concurrent;
+    state
+        .dispatcher_cap
+        .store(value, std::sync::atomic::Ordering::Relaxed);
+
+    events::emit(
+        &state.events,
+        SystemEvent::SettingsDispatcherCapUpdated {
+            value,
+            set_by_user_id: user.id,
         },
     );
 

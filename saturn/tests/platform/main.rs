@@ -2,6 +2,7 @@
 mod common;
 
 mod compaction_tail;
+mod dispatcher_cap;
 mod dispatcher_pause;
 mod genai_error_catch;
 mod history_seq_emit;

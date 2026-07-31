@@ -44,6 +44,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             w[1].as_str()
         });
 
+    // --max-concurrent N (per-launch dispatcher-cap override, not persisted)
+    let max_concurrent_arg = args
+        .windows(2)
+        .enumerate()
+        .find(|(_, w)| w[0] == "--max-concurrent")
+        .map(|(i, w)| {
+            consumed_indices.insert(i);
+            consumed_indices.insert(i + 1);
+            w[1].as_str()
+        });
+
     for (i, a) in args.iter().enumerate() {
         if a == "-q" || a == "--quiet" {
             consumed_indices.insert(i);
@@ -59,12 +70,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
-            "Usage: {} [-q|--quiet] [--default-model tier] [-p port] [message]",
+            "Usage: {} [-q|--quiet] [--default-model tier] [-p port] [--max-concurrent n] [message]",
             args[0]
         );
         eprintln!("  -q, --quiet                    Show only INFO level logs (hide DEBUG)");
         eprintln!("  --default-model <tier>         Default model tier: cheap, normal, powerful");
         eprintln!("  -p, --port <port>              HTTP API port (default: 3000)");
+        eprintln!(
+            "  --max-concurrent <n>           Dispatcher concurrency cap for this run (>=1);"
+        );
+        eprintln!("                                 overrides the saved setting, not persisted");
         eprintln!();
         eprintln!("Tier mappings are configured in [tiers] section of saturn.toml.");
         eprintln!("Default: cheap=haiku, normal=sonnet, powerful=opus.");
@@ -196,6 +211,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         });
     }
+
+    // Validated up front; applied after the DB-stored cap loads (flag wins
+    // for this launch, never persisted).
+    let max_concurrent_flag: Option<usize> = max_concurrent_arg.map(|s| {
+        parse_dispatcher_cap(s).unwrap_or_else(|| {
+            eprintln!("Invalid --max-concurrent '{}'. Must be an integer >= 1.", s);
+            std::process::exit(1);
+        })
+    });
 
     if let Some(parent) = std::path::Path::new(&config.database.path).parent() {
         if !parent.as_os_str().is_empty() {
@@ -522,6 +546,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_context = saturn::db::get_model_context_overrides(&pool).await?;
     let model_context = std::sync::Arc::new(std::sync::RwLock::new(model_context));
 
+    // Live dispatcher cap: `--max-concurrent` > stored setting > saturn.toml.
+    // Settings writes land in the atomic; the loop reads it every tick.
+    let stored_cap = saturn::db::get_dispatcher_cap(&pool, &config).await?;
+    let dispatcher_cap = Arc::new(std::sync::atomic::AtomicUsize::new(initial_dispatcher_cap(
+        max_concurrent_flag,
+        stored_cap,
+    )));
+
     // One Arc-backed WatcherRuntime shared between the dispatcher loop (spawns
     // polls) and AppState (cancels an in-flight poll on REST delete).
     let watcher = saturn::watcher::WatcherRuntime::new();
@@ -538,6 +570,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mcp: mcp.clone(),
         watcher: watcher.clone(),
         dispatcher_control: dispatcher_control.clone(),
+        dispatcher_cap: dispatcher_cap.clone(),
         provider_keys: provider_keys.clone(),
         models_overrides: models_overrides.clone(),
         model_context: model_context.clone(),
@@ -558,6 +591,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mcp,
         watcher,
         dispatcher_control,
+        dispatcher_cap,
         provider_keys,
         tiers: resolved_tiers,
         models_overrides,
@@ -573,6 +607,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     api::serve(state, &config.api.host, config.api.port).await;
 
     Ok(())
+}
+
+/// A `--max-concurrent` value: an integer >= 1, else `None`.
+fn parse_dispatcher_cap(s: &str) -> Option<usize> {
+    s.parse::<usize>().ok().filter(|n| *n >= 1)
+}
+
+/// Boot cap: the flag wins over the stored/config value for this launch
+/// only — it is never persisted.
+fn initial_dispatcher_cap(flag: Option<usize>, stored_cap: usize) -> usize {
+    flag.unwrap_or(stored_cap)
 }
 
 /// Stdout tracing with `filter`, plus a daily-rolling `saturn.log` in `dir`
@@ -605,4 +650,25 @@ fn init_tracing(
         .with_filter(EnvFilter::new("saturn=info"));
     registry.with(file).init();
     Some(guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{initial_dispatcher_cap, parse_dispatcher_cap};
+
+    #[test]
+    fn parse_dispatcher_cap_accepts_positive_integers_only() {
+        assert_eq!(parse_dispatcher_cap("1"), Some(1));
+        assert_eq!(parse_dispatcher_cap("50"), Some(50));
+        assert_eq!(parse_dispatcher_cap("0"), None);
+        assert_eq!(parse_dispatcher_cap("-3"), None);
+        assert_eq!(parse_dispatcher_cap("five"), None);
+        assert_eq!(parse_dispatcher_cap(""), None);
+    }
+
+    #[test]
+    fn boot_flag_overrides_stored_cap_for_the_launch() {
+        assert_eq!(initial_dispatcher_cap(Some(2), 8), 2);
+        assert_eq!(initial_dispatcher_cap(None, 8), 8);
+    }
 }

@@ -38,6 +38,33 @@ pub const REASONING_EFFORT_KEY: &str = "default_reasoning_effort";
 /// Settings key for the user-selected web-search provider ("tavily"/"exa").
 pub const WEB_SEARCH_PROVIDER_KEY: &str = "web_search_provider";
 
+/// Settings key for the dispatcher concurrency cap override.
+pub const DISPATCHER_CAP_KEY: &str = "dispatcher_max_concurrent";
+
+/// Stored dispatcher cap, or the `saturn.toml [dispatcher]` value when
+/// absent or not a positive integer (WARN + fallback, never a hard error).
+pub async fn get_dispatcher_cap(
+    pool: &SqlitePool,
+    config: &crate::config::Config,
+) -> Result<usize, sqlx::Error> {
+    let fallback = config.dispatcher.max_concurrent;
+    match get_setting(pool, DISPATCHER_CAP_KEY).await? {
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n >= 1 => Ok(n),
+            _ => {
+                tracing::warn!(
+                    "Stored {} = '{}' is not a positive integer; falling back to config value {}",
+                    DISPATCHER_CAP_KEY,
+                    v,
+                    fallback
+                );
+                Ok(fallback)
+            }
+        },
+        None => Ok(fallback),
+    }
+}
+
 /// Settings key for the per-model context-override map (one JSON blob).
 pub const MODEL_CONTEXT_KEY: &str = "model_context_overrides";
 

@@ -125,6 +125,9 @@ async fn build_app(
     let tiers = saturn::db::get_tier_settings(&pool, &cfg, &Vec::new())
         .await
         .expect("get_tier_settings must succeed on a fresh test DB");
+    let dispatcher_cap = saturn::db::get_dispatcher_cap(&pool, &cfg)
+        .await
+        .expect("get_dispatcher_cap must succeed on a fresh test DB");
     let test_merged_models = cfg.merged_models();
     let watcher = saturn::watcher::WatcherRuntime::new();
     let state = AppState {
@@ -137,6 +140,7 @@ async fn build_app(
         mcp: McpSupervisor::new(pool.clone(), Default::default()),
         watcher: watcher.clone(),
         dispatcher_control: Arc::new(std::sync::Mutex::new(Default::default())),
+        dispatcher_cap: Arc::new(std::sync::atomic::AtomicUsize::new(dispatcher_cap)),
         provider_keys: Arc::new(std::sync::RwLock::new(
             saturn::provider_keys::ProviderKeys::empty(),
         )),

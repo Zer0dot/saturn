@@ -387,6 +387,13 @@ pub enum SystemEvent {
         selected: Option<String>,
         set_by_user_id: String,
     },
+    /// Dispatcher concurrency cap set (POST) or reverted to the config
+    /// default (DELETE) via `/api/v1/settings/dispatcher-cap`; `value` is
+    /// the post-mutation effective cap either way.
+    SettingsDispatcherCapUpdated {
+        value: usize,
+        set_by_user_id: String,
+    },
     /// Per-model context override set (POST) or removed (DELETE) via
     /// `/api/v1/settings/model-context`; `override` is `null` on removal.
     SettingsModelContextUpdated {
@@ -459,6 +466,7 @@ impl SystemEvent {
             Self::SettingsDefaultTierUpdated { .. } => "settings.default_tier_updated",
             Self::SettingsReasoningEffortUpdated { .. } => "settings.reasoning_effort_updated",
             Self::WebSearchUpdated { .. } => "web_search.updated",
+            Self::SettingsDispatcherCapUpdated { .. } => "settings.dispatcher_cap_updated",
             Self::SettingsModelContextUpdated { .. } => "settings.model_context_updated",
         }
     }
@@ -524,6 +532,25 @@ pub fn build_trigger_prefix(kind: &str, integration_id: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Locks the dispatcher-cap settings event wire shape.
+    #[test]
+    fn settings_dispatcher_cap_updated_wire_shape() {
+        let event = SystemEvent::SettingsDispatcherCapUpdated {
+            value: 12,
+            set_by_user_id: "user-xyz".to_string(),
+        };
+        assert_eq!(event.event_name(), "settings.dispatcher_cap_updated");
+        let payload = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "type": "settings_dispatcher_cap_updated",
+                "value": 12,
+                "set_by_user_id": "user-xyz"
+            })
+        );
+    }
 
     /// Locks the model-context settings event wire shape (SSE name + type
     /// tag + sparse `override` object) — the visualizer keys off both.

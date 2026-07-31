@@ -1832,6 +1832,44 @@ Emitted on `POST /settings/reasoning-effort`. Payload:
 { "value": "high", "set_by_user_id": "user-xyz" }
 ```
 
+## Dispatcher concurrency cap
+
+The maximum number of agents executing concurrently. Stored in the `settings` table; the live value is held in an atomic shared with the dispatcher loop, so writes apply on the very next tick — no restart needed.
+
+Boot resolution: the `--max-concurrent <n>` CLI flag > stored setting > `saturn.toml [dispatcher] max_concurrent` (default 5). The flag is a per-launch override and is never persisted — a later POST replaces it live (and persists), and a restart without the flag reverts to the stored setting.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /settings/dispatcher-cap | Read the live cap + the `saturn.toml` default |
+| POST | /settings/dispatcher-cap | Set + persist the cap (applies next tick) |
+| DELETE | /settings/dispatcher-cap | Revert to the `saturn.toml` default |
+
+### GET /settings/dispatcher-cap
+
+**Response:** `{value: number, config_default: number}` — `value` is the live cap (which may be a boot-flag override), `config_default` the `saturn.toml [dispatcher]` value.
+
+**Status:** 200, 401.
+
+### POST /settings/dispatcher-cap
+
+**Body:** `{value: number}` — integer >= 1. Zero is rejected with `invalid_cap`; use `POST /dispatcher/pause` to halt dispatch entirely. Negative, fractional, or overflowing values never reach the handler — the JSON extractor rejects them with 400/422.
+
+**Status:** 204 (success), 400 (`invalid_cap`), 400/422 (malformed body), 401.
+
+### DELETE /settings/dispatcher-cap
+
+Removes the stored override; the live cap reverts to the `saturn.toml` value (a boot-flag override is not restored). Idempotent.
+
+**Status:** 204 (success), 401.
+
+### SSE: `settings.dispatcher_cap_updated`
+
+Emitted on POST and DELETE; `value` is the post-mutation effective cap either way. Payload:
+
+```json
+{ "value": 12, "set_by_user_id": "user-xyz" }
+```
+
 ## Per-model context overrides
 
 Per-model overrides for the global `[context]` config (`max_tokens` / `compact_threshold` / `compact_tail_tokens`). Stored as one JSON map under a single `settings` key, held in `AppState.model_context: Arc<RwLock<…>>` — writes reach the dispatcher on the very next agent turn.
