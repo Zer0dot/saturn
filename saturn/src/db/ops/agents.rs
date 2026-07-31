@@ -663,26 +663,40 @@ pub async fn list_orphaned_forks(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
+fn row_to_ready_agent(r: ReadyAgentRow) -> ReadyAgent {
+    ReadyAgent {
+        agent: row_to_agent(r.agent),
+        user_priority: r.user_priority != 0,
+        urgent: r.urgent != 0,
+    }
+}
+
 /// Find idle agents with a qualifying unprocessed message. Urgent/callback/
 /// system messages bypass the workstream filter; otherwise workstream-tagged
 /// agents only take messages matching their workstream. Must mirror
 /// `get_next_message`'s eligibility, else ready agents dispatch to no-ops.
-pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Error> {
-    sqlx::query_as::<_, AgentRow>(&format!(
-        "SELECT DISTINCT {AGENT_COLUMNS_A}
+/// Ordered for slot contention: user-priority first (cap bypass), then any
+/// urgent, then oldest-waiting message; flags aggregate eligible rows only.
+pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<ReadyAgent>, sqlx::Error> {
+    sqlx::query_as::<_, ReadyAgentRow>(&format!(
+        "SELECT {AGENT_COLUMNS_A},
+                MAX(m.urgency = 'priority' AND m.sender_kind = 'user') AS user_priority,
+                MAX(m.urgency = 'priority') AS urgent
          FROM agents a
          INNER JOIN messages m ON m.to_agent = a.id AND m.processed = 0
          WHERE a.status = 'idle'
            AND (
                m.urgency = 'priority'
-               OR m.msg_type IN ('callback_response', 'callback_failed', 'system')
+               OR m.msg_type IN ('callback_response', 'callback_failed', 'callback_request', 'system')
                OR a.workstream IS NULL
                OR m.workstream = a.workstream
-           )"
+           )
+         GROUP BY a.id
+         ORDER BY user_priority DESC, urgent DESC, MIN(m.created_at) ASC"
     ))
     .fetch_all(pool)
     .await
-    .map(|rows| rows.into_iter().map(row_to_agent).collect())
+    .map(|rows| rows.into_iter().map(row_to_ready_agent).collect())
 }
 
 /// Find agents eligible for auto-termination: idle past the timeout, no

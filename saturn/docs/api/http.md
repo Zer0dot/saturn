@@ -896,6 +896,8 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 
 Urgency is source-agnostic — persistent schedule fires (urgent `system` messages) and the agent-side `send_message` tool with `priority: true` use the same `urgency: "priority"` delivery class (the tool also allows `priority` + `request_callback` — an urgent ask — but rejects `priority` with `callback_id` and priority-to-self). The `MessageSender` field on `message.sent` distinguishes origin.
 
+One sender-scoped exception: without `callback_id`, user-sent priority to an idle agent dispatches past the `max_concurrent` cap, yielding a prompt `agent.status_changed: executing` even on a saturated canvas. Machine-originated priority waits for a slot (first in line), as does the `callback_id` arm — its `callback_response` is normal-urgency and does not bypass.
+
 ---
 
 ### DELETE /agents/{id}/inbox/{msg_id}

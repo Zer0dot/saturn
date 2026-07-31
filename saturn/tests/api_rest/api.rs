@@ -412,7 +412,7 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
     .unwrap();
     let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
     assert!(
-        !ready.iter().any(|a| a.id == agent.id),
+        !ready.iter().any(|r| r.agent.id == agent.id),
         "Standard out-of-workstream message must NOT make a workstreamed agent ready"
     );
 
@@ -431,8 +431,130 @@ async fn priority_message_bypasses_workstream_filter_in_list_ready_agents() {
     .unwrap();
     let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
     assert!(
-        ready.iter().any(|a| a.id == agent.id),
+        ready.iter().any(|r| r.agent.id == agent.id),
         "urgent message must bypass workstream filter — `list_ready_agents` must test m.urgency"
+    );
+}
+
+/// Pins the class-bypass mirror with `get_next_message`: a callback_request
+/// carries the sender's workstream, so an out-of-stream one must still make
+/// a workstreamed recipient ready — else asks sit undispatched forever.
+#[tokio::test]
+async fn out_of_stream_callback_request_makes_workstreamed_agent_ready() {
+    let pool = crate::common::test_pool().await;
+    let agent = create_test_agent(&pool, "WorkstreamedAskee", None).await;
+    saturn::db::set_agent_workstream(&pool, &agent.id, Some("alpha"))
+        .await
+        .unwrap();
+
+    saturn::db::create_message(
+        &pool,
+        &saturn::db::MessageSender::System,
+        &agent.id,
+        saturn::db::MessageType::CallbackRequest,
+        saturn::db::Urgency::Normal,
+        Some("beta"), // sender's workstream ≠ recipient's
+        "please answer",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
+    assert!(
+        ready.iter().any(|r| r.agent.id == agent.id),
+        "out-of-stream callback_request must make a workstreamed agent ready"
+    );
+}
+
+/// Pins the flags + ordering `select_dispatch_batch` relies on: user-sent
+/// priority sets `user_priority` and sorts first; agent priority sets only
+/// `urgent`; the sender check must read m.sender_kind, not the msg class.
+#[tokio::test]
+async fn list_ready_agents_flags_user_priority_and_orders_it_first() {
+    let pool = crate::common::test_pool().await;
+    let normal = create_test_agent(&pool, "NormalReady", None).await;
+    let agent_urgent = create_test_agent(&pool, "AgentUrgent", None).await;
+    let user_urgent = create_test_agent(&pool, "UserUrgent", None).await;
+    let user_normal = create_test_agent(&pool, "UserNormal", None).await;
+    let user = saturn::db::create_user(&pool, "alice").await.unwrap();
+
+    saturn::db::create_message(
+        &pool,
+        &saturn::db::MessageSender::System,
+        &normal.id,
+        saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
+        None,
+        "plain work",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    saturn::db::create_message(
+        &pool,
+        &saturn::db::MessageSender::Agent(normal.id.clone()),
+        &agent_urgent.id,
+        saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Priority,
+        None,
+        "agent urgent",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    saturn::db::create_message(
+        &pool,
+        &saturn::db::MessageSender::User(user.id.clone()),
+        &user_urgent.id,
+        saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Priority,
+        None,
+        "user urgent",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    saturn::db::create_message(
+        &pool,
+        &saturn::db::MessageSender::User(user.id.clone()),
+        &user_normal.id,
+        saturn::db::MessageType::Standard,
+        saturn::db::Urgency::Normal,
+        None,
+        "user normal",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
+    assert_eq!(ready.len(), 4);
+    // Flag tiers are strict; normal-tier agents tie on second-precision
+    // created_at, so assert the prefix order and per-agent flags by lookup.
+    assert_eq!(ready[0].agent.id, user_urgent.id);
+    assert_eq!(ready[1].agent.id, agent_urgent.id);
+    let flags: std::collections::HashMap<&str, (bool, bool)> = ready
+        .iter()
+        .map(|r| (r.agent.id.as_str(), (r.user_priority, r.urgent)))
+        .collect();
+    assert_eq!(flags[user_urgent.id.as_str()], (true, true));
+    assert_eq!(
+        flags[agent_urgent.id.as_str()],
+        (false, true),
+        "agent priority must not set user_priority — sender check must read sender_kind"
+    );
+    assert_eq!(flags[normal.id.as_str()], (false, false));
+    assert_eq!(
+        flags[user_normal.id.as_str()],
+        (false, false),
+        "user NORMAL must not set user_priority — sender check must pair with urgency"
     );
 }
 

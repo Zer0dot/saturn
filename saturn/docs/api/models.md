@@ -530,6 +530,12 @@ distinguishes origin.
 | `normal` | Default delivery |
 | `priority` | Sorts ahead of everything in the recipient's queue, bypasses workstream filtering, and signals the recipient's interrupt channel at send. Combined with `callback_request` it forms an urgent ask. |
 
+One urgency behavior is sender-scoped: a *user-sent* priority message also
+bypasses the dispatcher concurrency cap — an idle recipient dispatches
+immediately even when `max_concurrent` is saturated. Agent- and
+schedule-originated priority respects the cap (unbounded machine-generated
+bypass could swamp the host) but takes freed slots ahead of normal traffic.
+
 ### CallbackStatus
 
 | Value | Meaning |

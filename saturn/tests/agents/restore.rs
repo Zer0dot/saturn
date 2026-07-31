@@ -308,7 +308,7 @@ async fn restore_drains_unprocessed_inbox() {
     );
     let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
-        !ready.iter().any(|a| a.id == agent.id),
+        !ready.iter().any(|r| r.agent.id == agent.id),
         "a restored agent with a drained inbox must not be dispatch-ready"
     );
 }

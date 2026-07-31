@@ -288,7 +288,7 @@ async fn paused_dispatcher_does_not_dispatch_queued_agents() {
         1,
         "unpaused dispatcher must see the queued agent"
     );
-    assert_eq!(dispatchable[0].id, agent.id);
+    assert_eq!(dispatchable[0].agent.id, agent.id);
 }
 
 #[tokio::test]

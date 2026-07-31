@@ -97,7 +97,7 @@ async fn errored_agent_excluded_from_list_ready_agents() {
 
     let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
-        ready.iter().all(|a| a.id != agent.id),
+        ready.iter().all(|r| r.agent.id != agent.id),
         "errored agent must be excluded from list_ready_agents"
     );
 }
@@ -306,13 +306,13 @@ async fn retried_agent_redispatches_with_same_unprocessed_message() {
         .unwrap();
 
     let ready = db::list_ready_agents(&pool).await.unwrap();
-    assert!(ready.iter().all(|a| a.id != agent.id));
+    assert!(ready.iter().all(|r| r.agent.id != agent.id));
 
     db::clear_agent_error(&pool, &agent.id).await.unwrap();
 
     let ready = db::list_ready_agents(&pool).await.unwrap();
     assert!(
-        ready.iter().any(|a| a.id == agent.id),
+        ready.iter().any(|r| r.agent.id == agent.id),
         "after retry, the dispatcher must see the agent + queued message"
     );
 }

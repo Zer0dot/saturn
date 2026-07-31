@@ -1,11 +1,12 @@
 //! Dispatcher loop, per tick: fire due schedules, spawn watcher polls,
 //! auto-terminate idle agents, dissolve idle workstreams, ping unfulfilled
-//! callbacks, then dispatch ready agents up to max_concurrent (fire-and-forget).
+//! callbacks, then dispatch ready agents up to max_concurrent (fire-and-
+//! forget; user-sent priority messages dispatch past the cap).
 
 pub mod ping;
 
 use crate::config::{Config, ResolvedTiers};
-use crate::db::{self, Agent, AgentStatus, SqlitePool};
+use crate::db::{self, Agent, AgentStatus, ReadyAgent, SqlitePool};
 use crate::events::{self, SystemEvent};
 use crate::executor::ExecutorContext;
 use crate::tools::protected::ProtectedPaths;
@@ -188,6 +189,19 @@ pub struct DispatcherDeps {
 /// resolve them (deadlock). Forks still count, preserving backpressure.
 pub fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked: usize) -> usize {
     max_concurrent.saturating_sub(executing.saturating_sub(parked))
+}
+
+/// This tick's dispatch batch. User-sent priority dispatches unconditionally
+/// (a human is waiting; a saturated cap must not read as a dead send); the
+/// rest fill `available_slots` in ready order (urgent-first from the query).
+/// Over-cap dispatches self-heal: slot math saturates to zero on later ticks.
+fn select_dispatch_batch(ready: Vec<ReadyAgent>, available_slots: usize) -> Vec<Agent> {
+    let (bypass, capped): (Vec<_>, Vec<_>) = ready.into_iter().partition(|r| r.user_priority);
+    bypass
+        .into_iter()
+        .chain(capped.into_iter().take(available_slots))
+        .map(|r| r.agent)
+        .collect()
 }
 
 /// Shared handles snapshotted once per `run_dispatcher`; the single source
@@ -540,18 +554,16 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 "Dispatch slots adjusted for parked sync-skill callers"
             );
         }
-        if available_slots == 0 {
+        let waiting = ready_agents.len();
+        let batch = select_dispatch_batch(ready_agents, available_slots);
+        if batch.is_empty() {
             debug!(
                 "Max concurrent reached ({}/{}), {} agents waiting",
-                currently_executing,
-                max_concurrent,
-                ready_agents.len()
+                currently_executing, max_concurrent, waiting
             );
             sleep(poll_interval).await;
             continue;
         }
-
-        let batch: Vec<Agent> = ready_agents.into_iter().take(available_slots).collect();
 
         debug!(
             "Dispatching {} agent(s) (currently executing: {})",
@@ -794,6 +806,76 @@ mod tests {
         assert_eq!(available_dispatch_slots(5, 2, 9), 5);
         // Saturating: more executing than the cap (forks counted) → zero, not panic.
         assert_eq!(available_dispatch_slots(5, 8, 0), 0);
+    }
+
+    fn ready(id: &str, user_priority: bool, urgent: bool) -> ReadyAgent {
+        ReadyAgent {
+            agent: Agent {
+                id: id.to_string(),
+                title: id.to_string(),
+                role: None,
+                workstream: None,
+                status: AgentStatus::Idle,
+                last_activity: 0,
+                parent_id: None,
+                idle_timeout_secs: None,
+                system_prompt: None,
+                model: None,
+                reasoning_effort: None,
+                created_at: 0,
+                auto_terminate_after_callback: false,
+                spawn_callback_id: None,
+                ephemeral_parent_id: None,
+                ephemeral_history_snapshot_rowid: None,
+                error_message: None,
+                is_skill_scout: false,
+            },
+            user_priority,
+            urgent,
+        }
+    }
+
+    fn batch_ids(ready_list: Vec<ReadyAgent>, slots: usize) -> Vec<String> {
+        select_dispatch_batch(ready_list, slots)
+            .into_iter()
+            .map(|a| a.id)
+            .collect()
+    }
+
+    /// Pins the cap bypass: a user priority message must dispatch even when
+    /// every slot is taken — the saturated-canvas "sent but nothing happens" bug.
+    #[test]
+    fn user_priority_dispatches_with_zero_slots() {
+        assert_eq!(batch_ids(vec![ready("u", true, true)], 0), ["u"]);
+    }
+
+    /// Machine-generated urgent (agent sends, schedule fires) must NOT bypass
+    /// the cap — unbounded trigger fan-out would swamp the host.
+    #[test]
+    fn non_user_urgent_respects_zero_slots() {
+        assert!(batch_ids(vec![ready("a", false, true)], 0).is_empty());
+        assert!(batch_ids(vec![ready("n", false, false)], 0).is_empty());
+    }
+
+    #[test]
+    fn capped_agents_fill_slots_in_ready_order() {
+        let list = vec![
+            ready("a", false, true),
+            ready("b", false, false),
+            ready("c", false, false),
+        ];
+        assert_eq!(batch_ids(list, 2), ["a", "b"]);
+    }
+
+    #[test]
+    fn bypass_and_capped_combine_without_double_spending_slots() {
+        // "u" rides the bypass; both capped agents still fit in the 2 slots.
+        let list = vec![
+            ready("a", false, true),
+            ready("u", true, true),
+            ready("b", false, false),
+        ];
+        assert_eq!(batch_ids(list, 2), ["u", "a", "b"]);
     }
 
     async fn memory_pool() -> SqlitePool {
