@@ -392,6 +392,21 @@ jobs:
             '/<!-- WHATS-NEW -->/ { while ((getline line < f) > 0) print line; next } { print }' \
             notes-rendered.md > notes.md
           cat notes.md
+      - name: Stamp release commit
+        # The releases page sorts by tag-target commit date (ties broken
+        # reverse-lex by tag name, so v0.2.9 outsorts v0.2.12); stamping
+        # VERSION gives each release a fresh commit to tag via --target.
+        id: stamp
+        run: |
+          sha_arg=()
+          sha="$(gh api "/repos/${RELEASE_REPO}/contents/VERSION" --jq '.sha' 2>/dev/null || true)"
+          [ -n "${sha}" ] && sha_arg=(-f sha="${sha}")
+          commit="$(gh api -X PUT "/repos/${RELEASE_REPO}/contents/VERSION" \
+            -f message="release selfhost-v${VERSION}" \
+            -f content="$(printf '%s\n' "${VERSION}" | base64 -w0)" \
+            "${sha_arg[@]}" --jq '.commit.sha')"
+          [ -n "${commit}" ] || { echo "::error::VERSION stamp commit failed"; exit 1; }
+          echo "sha=${commit}" >> "$GITHUB_OUTPUT"
       - name: Create draft release
         # Draft: the generated notes are review material — polish in the UI,
         # then publish (tag + latest are applied on publish).
@@ -400,6 +415,7 @@ jobs:
             --repo "${RELEASE_REPO}" \
             --title "Saturn self-host v${VERSION}" \
             --draft \
+            --target "${{ steps.stamp.outputs.sha }}" \
             --notes-file notes.md \
             dist/saturn-x86_64.AppImage dist/saturn-x86_64.tar.gz \
             dist-mac/saturn-aarch64-apple.tar.gz SHA256SUMS
