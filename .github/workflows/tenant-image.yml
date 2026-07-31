@@ -38,6 +38,11 @@ on:
         type: boolean
         required: false
         default: true
+      version:
+        description: "Version baked in as the org.opencontainers.image.version label"
+        type: string
+        required: false
+        default: ""
   # Callable from selfhost-release.yml, which pins the release tag and
   # promotes :latest itself only after the smoke boot passes.
   workflow_call:
@@ -50,6 +55,10 @@ on:
         type: boolean
         required: false
         default: true
+      version:
+        type: string
+        required: false
+        default: ""
 
 env:
   IMAGE: ghcr.io/zer0dot/saturn-tenant
@@ -95,6 +104,9 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           # push-by-digest: no tag lands here; the merge job tags the manifest.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # Baked per-arch, so it survives the merge job's manifest-only retag;
+          # the self-host launcher records it at pull for `saturn -V`.
+          labels: ${{ inputs.version != '' && format('org.opencontainers.image.version={0}', inputs.version) || '' }}
           # Per-arch cache keys — one arch's layers must never satisfy the other.
           cache-from: type=gha,scope=tenant-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=tenant-${{ matrix.arch }}

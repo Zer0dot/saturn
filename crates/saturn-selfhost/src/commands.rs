@@ -531,8 +531,12 @@ pub fn up(cfg: &Config) -> Result<()> {
     // `update` is the explicit re-pull path.
     if !is_rootfs_present(&cfg.image_dir) {
         println!("pulling image (first run)…");
-        crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir)?;
-        println!("image unpacked → {}", cfg.image_dir.display());
+        let version =
+            crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir, &cfg.image_version_file())?;
+        println!(
+            "image unpacked → {} (image {version})",
+            cfg.image_dir.display()
+        );
     }
 
     // First run creates the /data ext4 image; later runs reuse it (persistent)
@@ -658,7 +662,7 @@ pub fn down(cfg: &Config) -> Result<()> {
 }
 
 /// Report running state, paths, what's provisioned, a live health probe, and the
-/// image tag as a version proxy.
+/// installed image's version.
 pub fn status(cfg: &Config) -> Result<()> {
     let rt = host_runtime(cfg);
     let running = rt.is_running();
@@ -687,10 +691,32 @@ pub fn status(cfg: &Config) -> Result<()> {
         }
     );
     println!("image    : {}", cfg.image);
-    // No Saturn /version endpoint exists; the image ref's tag is the only version
-    // we can truthfully derive.
-    println!("version  : {}", image_version(&cfg.image));
+    println!("version  : {}", status_version(cfg));
     Ok(())
+}
+
+/// Version line for `status`: the version recorded at pull time, else the image
+/// ref's tag proxy (a rootfs pulled by a launcher that predates recording).
+fn status_version(cfg: &Config) -> String {
+    recorded_image_version(cfg).unwrap_or_else(|| image_version(&cfg.image).to_string())
+}
+
+/// The version recorded by the last pull/update, if any.
+fn recorded_image_version(cfg: &Config) -> Option<String> {
+    let raw = fs::read_to_string(cfg.image_version_file()).ok()?;
+    let v = raw.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// The `-V` report: the installed image's version, recorded at pull/update.
+pub fn image_version_report(cfg: &Config) -> String {
+    match recorded_image_version(cfg) {
+        Some(v) => format!("saturn image {v}"),
+        None if is_rootfs_present(&cfg.image_dir) => {
+            "saturn image unknown (pulled by an older launcher; run 'saturn update')".into()
+        }
+        None => "saturn image none (run 'saturn up' to pull one)".into(),
+    }
 }
 
 fn running_label(running: bool) -> &'static str {
@@ -784,8 +810,9 @@ fn rotate_prev_log(path: &Path) {
 /// volume untouched — it's a host dir, not part of the rootfs).
 pub fn update(cfg: &Config) -> Result<()> {
     println!("pulling {}…", cfg.image);
-    crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir)?;
-    println!("updated → {}", cfg.image_dir.display());
+    let version =
+        crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir, &cfg.image_version_file())?;
+    println!("updated → {} (image {version})", cfg.image_dir.display());
     Ok(())
 }
 
@@ -1632,6 +1659,41 @@ mod tests {
             image_version("localhost:5000/saturn-tenant@sha256:abc123"),
             "localhost:5000/saturn-tenant@sha256:abc123"
         );
+    }
+
+    #[test]
+    fn recorded_version_beats_the_tag_proxy_in_status() {
+        let dir = tmp_scratch();
+        let mut cfg = test_cfg();
+        cfg.image_dir = dir.join("rootfs");
+        cfg.image = "ghcr.io/zer0dot/saturn-tenant:latest".into();
+        // No record yet → the tag proxy.
+        assert_eq!(status_version(&cfg), "latest");
+        std::fs::write(cfg.image_version_file(), "0.3.1\n").unwrap();
+        assert_eq!(status_version(&cfg), "0.3.1");
+        // A blank record reads as absent, not as an empty version.
+        std::fs::write(cfg.image_version_file(), "  \n").unwrap();
+        assert_eq!(status_version(&cfg), "latest");
+    }
+
+    #[test]
+    fn image_version_report_distinguishes_recorded_unrecorded_and_missing() {
+        let dir = tmp_scratch();
+        let mut cfg = test_cfg();
+        cfg.image_dir = dir.join("rootfs");
+        // Nothing pulled yet.
+        assert_eq!(
+            image_version_report(&cfg),
+            "saturn image none (run 'saturn up' to pull one)"
+        );
+        // A rootfs without a record: pulled by a launcher predating recording.
+        std::fs::create_dir_all(cfg.image_dir.join("etc")).unwrap();
+        assert_eq!(
+            image_version_report(&cfg),
+            "saturn image unknown (pulled by an older launcher; run 'saturn update')"
+        );
+        std::fs::write(cfg.image_version_file(), "0.2.0\n").unwrap();
+        assert_eq!(image_version_report(&cfg), "saturn image 0.2.0");
     }
 
     #[test]

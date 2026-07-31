@@ -102,6 +102,7 @@ jobs:
     with:
       tag: selfhost-v${{ inputs.version }}
       push_latest: false
+      version: ${{ inputs.version }}
 
   test:
     # Dispatch-only: ci.yml already lints/tests the crate on PRs.
@@ -240,6 +241,7 @@ jobs:
       # Set only when the image job ran: smoke then boots the exact image the
       # release will pin, not whatever :latest currently points at.
       RELEASE_IMAGE: ${{ needs.image.result == 'success' && format('ghcr.io/zer0dot/saturn-tenant:selfhost-v{0}', inputs.version) || '' }}
+      RELEASE_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -268,6 +270,12 @@ jobs:
           SATURN_NO_OPEN=1 timeout 600 ./saturn-x86_64.AppImage up --port 18080
           curl -fsS http://localhost:18080/health
           ./saturn-x86_64.AppImage status
+          # Only when the labeled release image was pulled: -V must surface the
+          # baked image version, --launcher-version this build's own.
+          if [ -n "${RELEASE_IMAGE}" ]; then
+            ./saturn-x86_64.AppImage -V | grep -Fx "saturn image ${RELEASE_VERSION}"
+            ./saturn-x86_64.AppImage --launcher-version | grep -Fx "saturn-selfhost ${RELEASE_VERSION}"
+          fi
           ./saturn-x86_64.AppImage down
       - name: Boot tarball
         # Second boot is cheap: the rootfs cache and /data image persist on the
@@ -277,6 +285,11 @@ jobs:
           tar -xzf saturn-x86_64.tar.gz
           SATURN_NO_OPEN=1 timeout 300 ./saturn/AppRun up --port 18080
           curl -fsS http://localhost:18080/health
+          # Same version asserts as the AppImage leg — this artifact ships too.
+          if [ -n "${RELEASE_IMAGE}" ]; then
+            ./saturn/AppRun -V | grep -Fx "saturn image ${RELEASE_VERSION}"
+            ./saturn/AppRun --launcher-version | grep -Fx "saturn-selfhost ${RELEASE_VERSION}"
+          fi
           ./saturn/AppRun down
       - name: Guest console log
         if: always()

@@ -31,6 +31,8 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 # Layer decompression + unpack. Verified on crates.io (flate2 1.1.9, tar 0.4.46).
 flate2 = "1"
 tar = "0.4"
+# Parse the image config blob for the version label. Verified on crates.io (serde_json 1.0.149).
+serde_json = "1"
 # Consume oci-client's blob byte stream (StreamExt::next). Already a transitive
 # dep of oci-client; pinned to the version in Cargo.lock (futures-util 0.3.32).
 futures-util = "0.3.32"

@@ -17,9 +17,13 @@ use oci_client::manifest::OciDescriptor;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{manifest, Client, Reference};
 
+/// OCI label carrying the release version, baked in by the image build.
+const VERSION_LABEL: &str = "org.opencontainers.image.version";
+
 /// Pull `image_ref` and unpack its layers into `dest` as a rootfs, replacing any
 /// existing tree (a re-pull / `update` gets a clean slate, never a stale blend).
-pub fn pull_and_unpack(image_ref: &str, dest: &Path) -> Result<()> {
+/// Records the pulled image's version in `version_file` and returns it.
+pub fn pull_and_unpack(image_ref: &str, dest: &Path, version_file: &Path) -> Result<String> {
     let reference: Reference = image_ref
         .parse()
         .with_context(|| format!("invalid image reference {image_ref:?}"))?;
@@ -46,14 +50,18 @@ pub fn pull_and_unpack(image_ref: &str, dest: &Path) -> Result<()> {
         .context("starting async runtime")?;
 
     // Clean slate before fetching: a re-pull / update must never blend new layers
-    // onto a stale tree.
+    // onto a stale tree. The version record describes that tree — clear it too.
     if dest.exists() {
         fs::remove_dir_all(dest).with_context(|| format!("clearing {}", dest.display()))?;
     }
+    let _ = fs::remove_file(version_file);
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
 
     let result = rt.block_on(fetch_and_apply(&client, &reference, &auth, dest));
-    clear_on_failure(dest, result).with_context(|| format!("pulling {image_ref}"))
+    let version = clear_on_failure(dest, result).with_context(|| format!("pulling {image_ref}"))?;
+    fs::write(version_file, &version)
+        .with_context(|| format!("recording image version at {}", version_file.display()))?;
+    Ok(version)
 }
 
 /// Pass `result` through, but on `Err` clear the partial rootfs first. Streaming
@@ -61,7 +69,7 @@ pub fn pull_and_unpack(image_ref: &str, dest: &Path) -> Result<()> {
 /// `is_rootfs_present` treats any non-empty dir as a finished pull, so that
 /// partial would be booted (and never re-pulled) on the next `up`. An
 /// absent/empty dir forces a clean re-pull next run.
-fn clear_on_failure(dest: &Path, result: Result<()>) -> Result<()> {
+fn clear_on_failure<T>(dest: &Path, result: Result<T>) -> Result<T> {
     if result.is_err() {
         let _ = fs::remove_dir_all(dest);
     }
@@ -72,18 +80,21 @@ fn clear_on_failure(dest: &Path, result: Result<()>) -> Result<()> {
 /// — streaming bytes through a progress bar — and apply it. Applying in manifest
 /// order is the rootfs-correctness invariant: a base layer landing after a higher
 /// one would overwrite its files (e.g. the agent user vanishing from /etc/passwd).
+/// Returns the image's version (label, else tag, else digest — see
+/// `derive_version`).
 async fn fetch_and_apply(
     client: &Client,
     reference: &Reference,
     auth: &RegistryAuth,
     dest: &Path,
-) -> Result<()> {
+) -> Result<String> {
     // pull_image_manifest resolves an image index to the running platform's
     // manifest AND caches the bearer token, so the blob pulls below reuse auth.
-    let (manifest, _digest) = client
+    let (manifest, digest) = client
         .pull_image_manifest(reference, auth)
         .await
         .context("resolving image manifest")?;
+    let label = fetch_version_label(client, reference, &manifest.config).await;
 
     let total = total_layer_bytes(&manifest.layers);
     let bar = progress_bar(total);
@@ -107,7 +118,54 @@ async fn fetch_and_apply(
         apply_layer(&image_layer, dest)?;
     }
     bar.finish_and_clear();
-    Ok(())
+    Ok(derive_version(label, reference.tag(), &digest))
+}
+
+/// The config blob's version-label value, if it has one. Every failure degrades
+/// to `None` — version metadata must never fail an otherwise good pull.
+async fn fetch_version_label(
+    client: &Client,
+    reference: &Reference,
+    config: &OciDescriptor,
+) -> Option<String> {
+    let mut stream = client.pull_blob_stream(reference, config).await.ok()?;
+    let mut buf = Vec::with_capacity(config.size.max(0) as usize);
+    while let Some(chunk) = stream.next().await {
+        buf.extend_from_slice(&chunk.ok()?);
+    }
+    parse_version_label(&buf)
+}
+
+/// The version label out of a raw config-blob body; `None` for any malformed or
+/// truncated body (a mid-stream error can hand us a JSON prefix).
+fn parse_version_label(buf: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(buf).ok()?;
+    version_label(&parsed).map(str::to_string)
+}
+
+/// The version label from a parsed OCI image config (`.config.Labels`).
+fn version_label(config: &serde_json::Value) -> Option<&str> {
+    config
+        .get("config")?
+        .get("Labels")?
+        .get(VERSION_LABEL)?
+        .as_str()
+}
+
+/// Best available version for a pulled image: the version label when the build
+/// baked one, else a pinned tag (`selfhost-v` prefix stripped; `latest` names
+/// nothing), else the manifest digest's leading hex.
+fn derive_version(label: Option<String>, tag: Option<&str>, manifest_digest: &str) -> String {
+    if let Some(l) = label.filter(|l| !l.is_empty()) {
+        return l;
+    }
+    if let Some(t) = tag.filter(|t| !t.is_empty() && *t != "latest") {
+        return t.strip_prefix("selfhost-v").unwrap_or(t).to_string();
+    }
+    let hex = manifest_digest
+        .strip_prefix("sha256:")
+        .unwrap_or(manifest_digest);
+    hex.get(..12).unwrap_or(hex).to_string()
 }
 
 /// Sum of layer sizes (a negative `size`, which is legal in the descriptor type
@@ -444,6 +502,49 @@ mod tests {
             media_type: media_type.to_string(),
             annotations: None,
         }
+    }
+
+    #[test]
+    fn version_label_reads_oci_config_labels() {
+        let cfg = serde_json::json!({
+            "config": {"Labels": {"org.opencontainers.image.version": "0.2.0"}}
+        });
+        assert_eq!(version_label(&cfg), Some("0.2.0"));
+        assert_eq!(version_label(&serde_json::json!({"config": {}})), None);
+        assert_eq!(version_label(&serde_json::json!({})), None);
+        let non_string = serde_json::json!({
+            "config": {"Labels": {"org.opencontainers.image.version": 2}}
+        });
+        assert_eq!(version_label(&non_string), None);
+    }
+
+    #[test]
+    fn derive_version_prefers_label_then_pinned_tag_then_digest() {
+        let d = "sha256:0123456789abcdef";
+        assert_eq!(
+            derive_version(Some("0.2.0".into()), Some("latest"), d),
+            "0.2.0"
+        );
+        // A pinned release tag reads as its version; other tags pass through.
+        assert_eq!(derive_version(None, Some("selfhost-v0.1.2"), d), "0.1.2");
+        assert_eq!(derive_version(None, Some("abc123"), d), "abc123");
+        // `latest`, no tag, and an empty label all fall to the short digest.
+        assert_eq!(derive_version(None, Some("latest"), d), "0123456789ab");
+        assert_eq!(derive_version(None, None, d), "0123456789ab");
+        assert_eq!(derive_version(Some(String::new()), None, d), "0123456789ab");
+        assert_eq!(derive_version(None, Some(""), d), "0123456789ab");
+        assert_eq!(derive_version(None, None, "sha256:ab"), "ab");
+    }
+
+    #[test]
+    fn parse_version_label_degrades_to_none_on_bad_bodies() {
+        let good = br#"{"config":{"Labels":{"org.opencontainers.image.version":"0.2.0"}}}"#;
+        assert_eq!(parse_version_label(good), Some("0.2.0".into()));
+        // Truncated (mid-stream error prefix), garbage, and empty bodies must
+        // all read as "no label", never an error that fails the pull.
+        assert_eq!(parse_version_label(&good[..30]), None);
+        assert_eq!(parse_version_label(b"\x1f\x8b not json"), None);
+        assert_eq!(parse_version_label(b""), None);
     }
 
     #[test]
@@ -813,7 +914,7 @@ mod tests {
         // as "present" and booted (never re-pulled) on the next run.
         let dest = scratch();
         fs::write(dest.join("partial-layer-file"), b"x").unwrap();
-        let err = clear_on_failure(&dest, Err(anyhow::anyhow!("layer 2 truncated")));
+        let err = clear_on_failure::<()>(&dest, Err(anyhow::anyhow!("layer 2 truncated")));
         assert!(err.is_err());
         assert!(!dest.exists(), "partial rootfs must be cleared on failure");
     }

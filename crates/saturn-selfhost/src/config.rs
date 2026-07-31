@@ -206,6 +206,12 @@ impl Config {
         Ok(())
     }
 
+    /// Where pull/update record the unpacked image's version. A sibling of the
+    /// rootfs, never inside it — a file at the rootfs root would leak into guest /.
+    pub fn image_version_file(&self) -> PathBuf {
+        self.image_dir.with_file_name("image-version")
+    }
+
     /// Guest console log path.
     pub fn log_file(&self) -> PathBuf {
         self.run_dir.join("vm.log")
@@ -397,6 +403,16 @@ mod tests {
             c.passt_sock(),
             PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock")
         );
+    }
+
+    #[test]
+    fn image_version_file_is_a_rootfs_sibling_not_inside_it() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(
+            c.image_version_file(),
+            PathBuf::from("/home/u/.cache/saturn-selfhost/image-version")
+        );
+        assert!(!c.image_version_file().starts_with(&c.image_dir));
     }
 
     #[test]

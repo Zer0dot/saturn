@@ -34,8 +34,10 @@ use config::Config;
 #[derive(Parser)]
 #[command(
     name = "saturn-selfhost",
-    version = env!("SATURN_VERSION"),
-    about = "Run Saturn locally in a microVM"
+    about = "Run Saturn locally in a microVM",
+    // -V/--version reports the *image*, not this binary — so clap's built-in
+    // (which can only print a static string) is replaced by the flags below.
+    disable_version_flag = true
 )]
 struct Cli {
     /// Host port forwarded to the guest (overrides SATURN_PORT).
@@ -73,6 +75,13 @@ struct Cli {
     /// 8). Grows an existing image in place; shrinking is refused.
     #[arg(long = "size", global = true, value_name = "GIB")]
     data_size_gib: Option<u64>,
+    /// Print the installed image's version (recorded at pull, refreshed by
+    /// `update`).
+    #[arg(short = 'V', long, global = true)]
+    version: bool,
+    /// Print this launcher binary's own version.
+    #[arg(long, global = true)]
+    launcher_version: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -104,6 +113,11 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.launcher_version {
+        println!("saturn-selfhost {}", env!("SATURN_VERSION"));
+        return Ok(());
+    }
+
     // Flags win over env, which wins over defaults.
     let mut cfg = Config::from_env()?;
     cfg.apply_overrides(
@@ -117,6 +131,12 @@ fn main() -> Result<()> {
         cli.tool_rounds,
         cli.data_size_gib,
     )?;
+
+    // After cfg resolution: the record lives beside the rootfs the cfg locates.
+    if cli.version {
+        println!("{}", commands::image_version_report(&cfg));
+        return Ok(());
+    }
 
     // Every fd-heavy path (image pull/unpack under up AND update, the VM fork,
     // net-backend spawn) descends from this process; raise before dispatch.
@@ -165,11 +185,28 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     #[test]
     fn injected_version_is_never_empty() {
         // Guards the env::var Ok("") trap: build.rs must never bake an empty
-        // version, or `saturn --version` would print nothing.
+        // version, or `saturn --launcher-version` would print nothing.
         assert!(!env!("SATURN_VERSION").is_empty());
+    }
+
+    #[test]
+    fn version_flags_parse_and_stay_distinct() {
+        let cli = super::Cli::try_parse_from(["saturn", "-V"]).unwrap();
+        assert!(cli.version && !cli.launcher_version);
+        let cli = super::Cli::try_parse_from(["saturn", "--version"]).unwrap();
+        assert!(cli.version);
+        let cli = super::Cli::try_parse_from(["saturn", "--launcher-version"]).unwrap();
+        assert!(cli.launcher_version && !cli.version);
+        // Global like every other flag: subcommand position must keep working.
+        let cli = super::Cli::try_parse_from(["saturn", "up", "-V"]).unwrap();
+        assert!(cli.version);
+        let cli = super::Cli::try_parse_from(["saturn", "status", "--launcher-version"]).unwrap();
+        assert!(cli.launcher_version);
     }
 
     #[test]

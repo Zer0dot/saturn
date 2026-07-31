@@ -4110,6 +4110,7 @@ dependencies = [
  "oci-client",
  "oci-spec",
  "open",
+ "serde_json",
  "tar",
  "tokio",
 ]
