@@ -34,6 +34,7 @@ pub fn NodeCircle(
     current_user_color: Option<String>,
     is_ephemeral: bool,
     box_selected: bool,
+    avatar_path: Option<String>,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
@@ -47,6 +48,16 @@ pub fn NodeCircle(
     let fill = node_fill(&status);
     // workstream/current_user_color intentionally unused; kept for prop API.
     let _ = (workstream, &current_user_color);
+
+    // Always-rendered <image> needs a real href when unset: "" would make the
+    // browser fetch the page URL itself.
+    const TRANSPARENT_PX: &str =
+        "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+    let avatar_opacity = if avatar_path.is_some() { "1" } else { "0" };
+    let avatar_href = avatar_path
+        .as_deref()
+        .map(crate::helpers::files::upload_url)
+        .unwrap_or_else(|| TRANSPARENT_PX.to_string());
 
     // Ephemeral forks render smaller + dimmer as transient probes; positioned
     // by `sim::update_orbits` around their parent, no drag/right-click.
@@ -275,6 +286,36 @@ pub fn NodeCircle(
                 cy: "0",
                 r: "{radius}",
                 fill: "{fill}",
+                pointer_events: "none",
+            }
+
+            // (4b) Avatar over the dot, status color demoted to a rim ring.
+            // Always-rendered + opacity-toggled like every other decoration.
+            defs {
+                clipPath {
+                    id: "avatar-clip-{id}",
+                    circle { cx: "0", cy: "0", r: "{radius}" }
+                }
+            }
+            image {
+                href: "{avatar_href}",
+                x: "{-radius}",
+                y: "{-radius}",
+                width: "{radius * 2.0}",
+                height: "{radius * 2.0}",
+                clip_path: "url(#avatar-clip-{id})",
+                preserve_aspect_ratio: "xMidYMid slice",
+                opacity: "{avatar_opacity}",
+                pointer_events: "none",
+            }
+            circle {
+                cx: "0",
+                cy: "0",
+                r: "{radius}",
+                fill: "none",
+                stroke: "{fill}",
+                stroke_width: "1.5",
+                opacity: "{avatar_opacity}",
                 pointer_events: "none",
             }
 

@@ -57,6 +57,16 @@ impl std::str::FromStr for AgentStatus {
     }
 }
 
+/// Client crop state over the original avatar image. `x`/`y` = crop-square
+/// top-left in source-image pixels; `zoom` >= 1 is the multiplier over the
+/// minimum "cover" zoom (crop side = min(width, height) / zoom).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AvatarTransform {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
 /// A persistent LLM instance that processes messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
@@ -84,6 +94,15 @@ pub struct Agent {
     pub error_message: Option<String>,
     // True = ephemeral skill-scout fork; grants narrow create_skill carve-out
     pub is_skill_scout: bool,
+    // Cropped avatar upload path (POST /files); NULL = no picture
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+    // Original upload the crop was cut from; NULL = no picture
+    #[serde(default)]
+    pub avatar_source_path: Option<String>,
+    // Crop state over the original; opaque to the runtime
+    #[serde(default)]
+    pub avatar_transform: Option<AvatarTransform>,
 }
 
 /// Connected GitHub App installation (singleton row, `id = 1`). No token is
@@ -627,6 +646,9 @@ pub struct AgentRow {
     pub ephemeral_history_snapshot_rowid: Option<i64>,
     pub error_message: Option<String>,
     pub is_skill_scout: i64, // INTEGER 0/1, converted to bool
+    pub avatar_path: Option<String>,
+    pub avatar_source_path: Option<String>,
+    pub avatar_transform: Option<String>, // JSON AvatarTransform
 }
 
 /// Dispatch-ready agent + urgency flags over its eligible unprocessed messages.

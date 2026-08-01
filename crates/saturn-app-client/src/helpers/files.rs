@@ -5,6 +5,13 @@ use serde_json::Value;
 
 use crate::models::{FileRef, HistoryEntry};
 
+/// Served URL for a `POST /files` upload path (or bare filename). Uploads
+/// live flat in one dir, so the basename is the whole route key.
+pub fn upload_url(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    format!("{}/files/{name}", crate::net::api::BASE_URL)
+}
+
 /// Token in a message body: literal text or a parsed `[File: ...]` marker.
 #[derive(Debug, Clone)]
 pub enum FileMarkerToken<'a> {
@@ -92,5 +99,19 @@ fn scan_text(text: &str, agent_id: &str, created_at: f64, out: &mut Vec<FileRef>
                 created_at,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_url_takes_basename_of_server_path() {
+        assert_eq!(
+            upload_url("data/uploads/abc123.png"),
+            "/api/v1/files/abc123.png"
+        );
+        assert_eq!(upload_url("abc123.png"), "/api/v1/files/abc123.png");
     }
 }

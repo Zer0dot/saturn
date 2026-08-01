@@ -48,6 +48,18 @@ impl GraphState {
         }
     }
 
+    /// Display avatar for a node; ephemeral forks have none of their own and
+    /// mirror their target's. Shared by the graph node and the card header.
+    pub fn avatar_for(&self, id: &str) -> Option<String> {
+        let node = self.nodes.get(id)?;
+        node.avatar_path.clone().or_else(|| {
+            node.ephemeral_parent_id
+                .as_deref()
+                .and_then(|p| self.nodes.get(p))
+                .and_then(|parent| parent.avatar_path.clone())
+        })
+    }
+
     pub fn find_edge_mut(&mut self, from: &str, to: &str) -> Option<&mut Edge> {
         self.edges.get_mut(&(from.to_string(), to.to_string()))
     }
@@ -257,5 +269,41 @@ mod tests {
         // No node added; restoring a missing id must not panic or insert one.
         g.restore_node("ghost");
         assert!(!g.nodes.contains_key("ghost"));
+    }
+
+    #[test]
+    fn avatar_for_prefers_own_then_falls_back_to_fork_target() {
+        let mut g = GraphState::default();
+        let mut parent = node("parent", AgentStatus::Idle);
+        parent.avatar_path = Some("data/uploads/face.png".to_string());
+        g.nodes.insert(parent.id.clone(), parent);
+        g.nodes
+            .insert("fork".into(), fork("fork", "parent", AgentStatus::Idle));
+        let mut own = node("own", AgentStatus::Idle);
+        own.avatar_path = Some("data/uploads/own.png".to_string());
+        g.nodes.insert(own.id.clone(), own);
+
+        assert_eq!(g.avatar_for("own").as_deref(), Some("data/uploads/own.png"));
+        assert_eq!(
+            g.avatar_for("fork").as_deref(),
+            Some("data/uploads/face.png"),
+            "fork mirrors its target's avatar"
+        );
+        assert_eq!(
+            g.avatar_for("parent").as_deref(),
+            Some("data/uploads/face.png")
+        );
+    }
+
+    #[test]
+    fn avatar_for_none_when_unset_or_missing() {
+        let mut g = GraphState::default();
+        g.nodes
+            .insert("bare".into(), node("bare", AgentStatus::Idle));
+        g.nodes
+            .insert("orphan".into(), fork("orphan", "gone", AgentStatus::Idle));
+        assert_eq!(g.avatar_for("bare"), None);
+        assert_eq!(g.avatar_for("orphan"), None, "missing fork target is None");
+        assert_eq!(g.avatar_for("ghost"), None);
     }
 }

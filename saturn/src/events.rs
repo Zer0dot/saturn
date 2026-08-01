@@ -35,6 +35,9 @@ pub enum SystemEvent {
         id: String,
         title: String,
         role: Option<String>,
+        // Authoritative on restore: fresh clients re-add the node from this
+        // event alone, so the avatar must ride along.
+        avatar_path: Option<String>,
     },
     AgentStatusChanged {
         id: String,

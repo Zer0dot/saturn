@@ -112,7 +112,10 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
   "spawn_callback_id": "string | null",
   "ephemeral_parent_id": "string | null",
   "ephemeral_history_snapshot_rowid": "i64 | null",
-  "error_message": "string | null"
+  "error_message": "string | null",
+  "avatar_path": "string | null",
+  "avatar_source_path": "string | null",
+  "avatar_transform": "AvatarTransform | null"
 }
 ```
 
@@ -128,6 +131,23 @@ A human participant on the canvas. Identity is persistent across Saturn restarts
 - `ephemeral_parent_id`: set on ephemeral forks — points at the persistent target agent whose history this fork inherited. `null` for persistent agents. Forks are answer-only: cannot be revived, are excluded from `search_agents` and `get_agent_by_title`, and reject inbound `ask_agent` requests.
 - `ephemeral_history_snapshot_rowid`: parent's max `agent_history.rowid` at fork creation time. The fork's executor reads parent's history WHERE `rowid <= this`, plus the fork's own rows. SQLite ROWID is monotonic so this gives correct insertion-order bounds.
 - `error_message`: populated when `status == "errored"`. Holds the `Display` rendering of the halt cause (LLM error, missing provider key, or safety refusal). Cleared atomically with the status transition on `POST /agents/{id}/retry`.
+- `avatar_path`: cropped profile picture — a `POST /files` upload path; serve via `GET /files/{filename}` (basename). `null` = no picture.
+- `avatar_source_path`: the original upload the crop was cut from; lets clients re-open the crop editor on the full image.
+- `avatar_transform`: crop state over the original (see `AvatarTransform`). All three avatar fields are set/cleared together by clients; the runtime treats them as opaque.
+
+### AvatarTransform
+
+```json
+{
+  "x": "f64",
+  "y": "f64",
+  "zoom": "f64"
+}
+```
+
+- `x`/`y`: crop-square top-left corner in source-image pixels.
+- `zoom`: >= 1, multiplier over the minimum "cover" zoom; the crop-square side is `min(width, height) / zoom`.
+- Opaque to the runtime — persisted and echoed verbatim for the visualizer's crop editor.
 
 ## MessageSender
 

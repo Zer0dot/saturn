@@ -60,6 +60,7 @@ pub fn CardHeader(
     let mut editing_name = use_signal(|| false);
     let mut draft_name = use_signal(String::new);
     let mut did_consume_focus = use_signal(|| false);
+    let mut avatar_modal_open = use_signal(|| false);
     let mut current_header_agent = use_signal(String::new);
     // Reset edit state on agent switch (Dioxus reuses component instances);
     // also covers the panel re-key on a draft's first save.
@@ -67,6 +68,7 @@ pub fn CardHeader(
         current_header_agent.set(agent_id.clone());
         editing_name.set(false);
         did_consume_focus.set(false);
+        avatar_modal_open.set(false);
     }
     // One-shot focus request: `peek` (not `read`) avoids subscribing to
     // UiState churn; the flag is set in the same write that mounts us.
@@ -88,6 +90,20 @@ pub fn CardHeader(
     let delete_id = agent_id.clone();
     let restore_id = agent_id.clone();
     let is_local = is_local_draft(&agent_id);
+    // Memo: GraphState churns on every message (edge counters); only an
+    // avatar change should re-render the header. Reads the agent id through
+    // `current_header_agent` (not a captured String) so instance reuse on
+    // agent switch recomputes. Forks mirror their target's avatar.
+    let avatar_memo = use_memo(move || {
+        let id = current_header_agent.read().clone();
+        graph.read().avatar_for(&id)
+    });
+    let avatar_path = avatar_memo();
+    let avatar_initial = crate::helpers::avatar_crop::initial_for(&title);
+    // Drafts aren't server-backed yet; PUT rejects terminated; forks are
+    // transient (display-only mirror) — none get the editor.
+    let avatar_editable = !is_local && !is_terminated && !is_ephemeral;
+    let avatar_modal_agent_id = agent_id.clone();
     let stop_id = agent_id.clone();
     let ask_id = agent_id.clone();
     let name_field_id = agent_id.clone();
@@ -105,9 +121,27 @@ pub fn CardHeader(
                 class: "flex items-center justify-between gap-2 mb-1.5",
                 div {
                     class: "flex items-center gap-2.5 min-w-0",
-                    span {
-                        class: "shrink-0 inline-block w-2.5 h-2.5 bg-cream",
-                        style: "border-radius: 50%;",
+                    button {
+                        class: "shrink-0 w-7 h-7 rounded-full overflow-hidden border border-gold/40 bg-gold/10 flex items-center justify-center hover:border-gold transition-colors disabled:cursor-default",
+                        disabled: !avatar_editable,
+                        title: if avatar_editable { "Set profile picture" } else { "" },
+                        onclick: move |_| {
+                            if avatar_editable {
+                                avatar_modal_open.set(true);
+                            }
+                        },
+                        if let Some(ref path) = avatar_path {
+                            img {
+                                src: "{crate::helpers::files::upload_url(path)}",
+                                class: "w-full h-full object-cover",
+                                draggable: "false",
+                            }
+                        } else {
+                            span {
+                                class: "font-mono text-[11px] font-bold text-gold",
+                                "{avatar_initial}"
+                            }
+                        }
                     }
                     if editing_name() {
                         input {
@@ -353,6 +387,13 @@ pub fn CardHeader(
                             }
                         }
                     }
+                }
+            }
+
+            if avatar_modal_open() {
+                crate::components::card::avatar_modal::AvatarModal {
+                    agent_id: avatar_modal_agent_id.clone(),
+                    on_close: move |_| avatar_modal_open.set(false),
                 }
             }
         }

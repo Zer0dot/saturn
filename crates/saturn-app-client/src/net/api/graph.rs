@@ -24,6 +24,8 @@ pub struct GraphNodeData {
     /// see the banner without the live `agent.errored` SSE event.
     #[serde(default)]
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
 }
 
 impl From<GraphNodeData> for AgentNode {
@@ -51,6 +53,7 @@ impl From<GraphNodeData> for AgentNode {
             compacting: false,
             interrupted: false,
             error_message: data.error_message,
+            avatar_path: data.avatar_path,
         }
     }
 }
@@ -170,5 +173,27 @@ mod tests {
         let nodes = nodes_for(&[("a", None)]);
         assert!(!keep_bootstrap_edge(&nodes, "a", "ghost"));
         assert!(!keep_bootstrap_edge(&nodes, "ghost", "a"));
+    }
+
+    #[test]
+    fn graph_node_avatar_path_propagates_and_defaults() {
+        let with: GraphNodeData = serde_json::from_value(serde_json::json!({
+            "id": "a", "title": "A", "role": null, "status": "idle",
+            "workstream": null, "parent_id": null,
+            "avatar_path": "data/uploads/face.png",
+        }))
+        .unwrap();
+        assert_eq!(
+            AgentNode::from(with).avatar_path.as_deref(),
+            Some("data/uploads/face.png")
+        );
+
+        // Old-server payload without the field must still deserialize.
+        let without: GraphNodeData = serde_json::from_value(serde_json::json!({
+            "id": "a", "title": "A", "role": null, "status": "idle",
+            "workstream": null, "parent_id": null,
+        }))
+        .unwrap();
+        assert_eq!(AgentNode::from(without).avatar_path, None);
     }
 }

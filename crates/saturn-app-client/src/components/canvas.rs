@@ -290,7 +290,12 @@ pub fn Canvas() -> Element {
                     let RestoreDraft { id, title, role } = draft;
                     let mut node = AgentNode::new(id.clone(), title, role, None, None);
                     node.status = AgentStatus::Idle;
-                    graph.write().nodes.insert(id.clone(), node);
+                    // Persistent terminate keeps the node on canvas — carry its
+                    // avatar over so this insert doesn't wipe it.
+                    let mut g = graph.write();
+                    node.avatar_path = g.nodes.get(&id).and_then(|n| n.avatar_path.clone());
+                    g.nodes.insert(id.clone(), node);
+                    drop(g);
                     positions.write().insert(
                         id.clone(),
                         Position { x: wx, y: wy, pinned: true, ..Default::default() },

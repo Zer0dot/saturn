@@ -14,6 +14,8 @@ pub struct GraphNode {
     pub parent_id: Option<String>,
     /// Ephemeral fork: the persistent agent whose history was inherited.
     pub ephemeral_parent_id: Option<String>,
+    /// Cropped avatar upload path; serve via GET /files/{basename}.
+    pub avatar_path: Option<String>,
 }
 
 /// Graph edge for visualization (message flow between agents/users/system).
@@ -71,6 +73,7 @@ pub async fn get_graph_data(
             workstream: agent.workstream,
             parent_id: agent.parent_id,
             ephemeral_parent_id: agent.ephemeral_parent_id,
+            avatar_path: agent.avatar_path,
         }
     })
     .collect();

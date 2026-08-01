@@ -35,6 +35,9 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
         ephemeral_history_snapshot_rowid: None,
         error_message: None,
         is_skill_scout: false,
+        avatar_path: None,
+        avatar_source_path: None,
+        avatar_transform: None,
     };
 
     if workspace_mode {

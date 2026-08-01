@@ -42,6 +42,8 @@ pub enum SseEvent {
         id: String,
         title: String,
         role: Option<String>,
+        #[serde(default)]
+        avatar_path: Option<String>,
     },
 
     #[serde(rename = "agent_workstream_entered")]

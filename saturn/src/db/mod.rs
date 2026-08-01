@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 18;
+pub const LATEST_MIGRATION_ID: i64 = 19;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -80,6 +80,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         ),
         (17, include_str!("../../migrations/017_github_pat.sql")),
         (18, include_str!("../../migrations/018_message_urgency.sql")),
+        (19, include_str!("../../migrations/019_agent_avatars.sql")),
     ];
 
     for (id, schema) in migrations {
@@ -158,6 +159,7 @@ mod tests {
             .unwrap();
         sqlx::raw_sql(
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE agents (id TEXT PRIMARY KEY);
              CREATE TABLE messages (
                  id TEXT PRIMARY KEY, to_agent TEXT NOT NULL, msg_type TEXT NOT NULL,
                  workstream TEXT, payload TEXT NOT NULL, callback_id TEXT,
@@ -202,10 +204,26 @@ mod tests {
         let sql = include_str!("../../migrations/018_message_urgency.sql");
         let begin = sql.find("BEGIN;").expect("018 must open a transaction");
         let alter = sql.find("ALTER TABLE").expect("018 alters messages");
+        let backfill = sql.rfind("UPDATE messages").expect("018 backfills");
         let commit = sql.find("COMMIT;").expect("018 must commit");
         assert!(
-            begin < alter && alter < commit,
+            begin < alter && alter < commit && backfill < commit,
             "ALTER+backfill must sit inside BEGIN/COMMIT"
+        );
+    }
+
+    /// 019's three ALTERs must be one transaction: a crash between them would
+    /// wedge every re-run on a duplicate-column ALTER.
+    #[test]
+    fn agent_avatars_migration_is_transaction_wrapped() {
+        let sql = include_str!("../../migrations/019_agent_avatars.sql");
+        let begin = sql.find("BEGIN;").expect("019 must open a transaction");
+        let first_alter = sql.find("ALTER TABLE").expect("019 alters agents");
+        let last_alter = sql.rfind("ALTER TABLE").unwrap();
+        let commit = sql.find("COMMIT;").expect("019 must commit");
+        assert!(
+            begin < first_alter && last_alter < commit,
+            "every ALTER must sit inside BEGIN/COMMIT"
         );
     }
 

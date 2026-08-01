@@ -1585,6 +1585,241 @@ async fn update_terminated_agent_rejected() {
     assert_eq!(body["code"], "agent_terminated");
 }
 
+async fn put_agent_json(
+    app: &axum::Router,
+    cookie: &str,
+    agent_id: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .header("Cookie", cookie)
+                .method(Method::PUT)
+                .uri(format!("/api/v1/agents/{agent_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp).await
+}
+
+async fn get_agent_json(app: &axum::Router, cookie: &str, agent_id: &str) -> serde_json::Value {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .header("Cookie", cookie)
+                .uri(format!("/api/v1/agents/{agent_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp).await
+}
+
+#[tokio::test]
+async fn update_agent_avatar_persists_and_returns() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Pictured", None).await;
+
+    let body = put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({
+            "avatar_path": "data/uploads/abc123.png",
+            "avatar_source_path": "data/uploads/def456.jpg",
+            "avatar_transform": {"x": 12.5, "y": 40.0, "zoom": 2.0},
+        }),
+    )
+    .await;
+    assert_eq!(body["avatar_path"], "data/uploads/abc123.png");
+    assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
+    assert_eq!(body["avatar_transform"]["x"], 12.5);
+    assert_eq!(body["avatar_transform"]["y"], 40.0);
+    assert_eq!(body["avatar_transform"]["zoom"], 2.0);
+
+    // Round-trips through the TEXT column, not just the response echo.
+    let fetched = get_agent_json(&app, &cookie, &agent.id).await;
+    assert_eq!(fetched["avatar_path"], "data/uploads/abc123.png");
+    assert_eq!(fetched["avatar_transform"]["zoom"], 2.0);
+}
+
+#[tokio::test]
+async fn update_agent_avatar_omitted_fields_unchanged() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Keeper", None).await;
+
+    put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({
+            "avatar_path": "data/uploads/abc123.png",
+            "avatar_source_path": "data/uploads/def456.jpg",
+            "avatar_transform": {"x": 0.0, "y": 0.0, "zoom": 1.0},
+        }),
+    )
+    .await;
+
+    // Absent avatar keys must not clear (absent != null).
+    let body = put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"title": "Renamed"}),
+    )
+    .await;
+    assert_eq!(body["title"], "Renamed");
+    assert_eq!(body["avatar_path"], "data/uploads/abc123.png");
+    assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
+    assert_eq!(body["avatar_transform"]["zoom"], 1.0);
+}
+
+#[tokio::test]
+async fn update_agent_avatar_null_clears() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Cleared", None).await;
+
+    put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({
+            "avatar_path": "data/uploads/abc123.png",
+            "avatar_source_path": "data/uploads/def456.jpg",
+            "avatar_transform": {"x": 0.0, "y": 0.0, "zoom": 1.0},
+        }),
+    )
+    .await;
+
+    let body = put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({
+            "avatar_path": null,
+            "avatar_source_path": null,
+            "avatar_transform": null,
+        }),
+    )
+    .await;
+    assert!(body["avatar_path"].is_null());
+    assert!(body["avatar_source_path"].is_null());
+    assert!(body["avatar_transform"].is_null());
+
+    let fetched = get_agent_json(&app, &cookie, &agent.id).await;
+    assert!(fetched["avatar_path"].is_null());
+    assert!(fetched["avatar_transform"].is_null());
+}
+
+#[tokio::test]
+async fn update_agent_avatar_partial_and_mixed_updates() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Partial", None).await;
+
+    put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({
+            "avatar_path": "data/uploads/abc123.png",
+            "avatar_source_path": "data/uploads/def456.jpg",
+            "avatar_transform": {"x": 1.0, "y": 2.0, "zoom": 1.0},
+        }),
+    )
+    .await;
+
+    // One avatar field alone: the other two stay untouched.
+    let body = put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"avatar_transform": {"x": 9.0, "y": 8.0, "zoom": 3.0}}),
+    )
+    .await;
+    assert_eq!(body["avatar_path"], "data/uploads/abc123.png");
+    assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
+    assert_eq!(body["avatar_transform"]["zoom"], 3.0);
+
+    // Mixed request: pins bind order across the plain + avatar SET chains.
+    let body = put_agent_json(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({
+            "title": "Partial2",
+            "role": "mixer",
+            "avatar_path": "data/uploads/new789.png",
+        }),
+    )
+    .await;
+    assert_eq!(body["title"], "Partial2");
+    assert_eq!(body["role"], "mixer");
+    assert_eq!(body["avatar_path"], "data/uploads/new789.png");
+    assert_eq!(body["avatar_source_path"], "data/uploads/def456.jpg");
+    assert_eq!(body["avatar_transform"]["x"], 9.0);
+}
+
+#[tokio::test]
+async fn corrupt_avatar_transform_reads_as_null_not_error() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "Corrupt", None).await;
+
+    sqlx::query("UPDATE agents SET avatar_transform = 'not json{' WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Tolerant parse: corrupt stored JSON must degrade to null, not 500.
+    let fetched = get_agent_json(&app, &cookie, &agent.id).await;
+    assert!(fetched["avatar_transform"].is_null());
+}
+
+#[tokio::test]
+async fn graph_includes_avatar_path() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let pictured = create_test_agent(&pool, "Pictured", None).await;
+    let bare = create_test_agent(&pool, "Bare", None).await;
+
+    put_agent_json(
+        &app,
+        &cookie,
+        &pictured.id,
+        serde_json::json!({
+            "avatar_path": "data/uploads/abc123.png",
+            "avatar_source_path": "data/uploads/def456.jpg",
+            "avatar_transform": {"x": 0.0, "y": 0.0, "zoom": 1.0},
+        }),
+    )
+    .await;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .uri("/api/v1/graph")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let nodes = body["nodes"].as_array().unwrap();
+    let node = |id: &str| nodes.iter().find(|n| n["id"] == id).unwrap();
+    assert_eq!(node(&pictured.id)["avatar_path"], "data/uploads/abc123.png");
+    assert!(node(&bare.id)["avatar_path"].is_null());
+}
+
 #[tokio::test]
 async fn login_creates_new_user() {
     let (app, _pool) = test_app().await;

@@ -206,6 +206,7 @@ pub(super) fn handle_agent_restored(
     id: String,
     title: String,
     role: Option<String>,
+    avatar_path: Option<String>,
 ) {
     let SseSignals {
         mut graph,
@@ -217,10 +218,16 @@ pub(super) fn handle_agent_restored(
     let mut g = graph.write();
     if g.nodes.contains_key(&id) {
         g.restore_node(&id);
+        // Payload is authoritative — heals the optimistic restore-placement
+        // node, which is inserted before this echo arrives.
+        if let Some(node) = g.nodes.get_mut(&id) {
+            node.avatar_path = avatar_path;
+        }
         drop(g);
     } else {
         let mut node = AgentNode::new(id.clone(), title, role, None, None);
         node.status = AgentStatus::Idle;
+        node.avatar_path = avatar_path;
         g.nodes.insert(id.clone(), node);
         drop(g);
         if !positions.read().positions.contains_key(&id) {

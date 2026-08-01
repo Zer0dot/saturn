@@ -31,7 +31,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 |-------|------------|---------|
 | `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. |
 | `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
-| `agent.restored` | id, title, role | Terminated persistent agent brought back to idle via `POST /agents/{id}/restore` |
+| `agent.restored` | id, title, role, avatar_path | Terminated persistent agent brought back to idle via `POST /agents/{id}/restore` |
 | `agent.status_changed` | id, status | Agent transitions: idle/executing/reconnecting/errored/terminated |
 | `agent.errored` | id, error_message | LLM call failed; agent halted into errored state |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
@@ -135,7 +135,8 @@ Always preceded by `agent.status_changed { status: "terminated" }` so a single e
   "type": "agent_restored",
   "id": "uuid",
   "title": "Researcher",
-  "role": "researcher | null"
+  "role": "researcher | null",
+  "avatar_path": "string | null"
 }
 ```
 

@@ -156,6 +156,7 @@ pub fn GraphLayer() -> Element {
                 current_user_color: current_user_color.clone(),
                 is_ephemeral: node.is_ephemeral(),
                 box_selected: box_selected.contains(&node.id),
+                avatar_path: graph_read.avatar_for(&node.id),
             }
         }
 

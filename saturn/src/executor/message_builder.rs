@@ -763,6 +763,9 @@ mod tests {
             ephemeral_history_snapshot_rowid: None,
             error_message: None,
             is_skill_scout: false,
+            avatar_path: None,
+            avatar_source_path: None,
+            avatar_transform: None,
         }
     }
 
@@ -796,6 +799,9 @@ mod tests {
             ephemeral_history_snapshot_rowid: Some(42),
             error_message: None,
             is_skill_scout: false,
+            avatar_path: None,
+            avatar_source_path: None,
+            avatar_transform: None,
         };
 
         assert_eq!(

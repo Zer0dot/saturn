@@ -19,6 +19,16 @@ pub(super) struct CreateAgentRequest {
     reasoning_effort: Option<String>,
 }
 
+// Serde maps JSON null to the OUTER None on a plain double-Option; wrapping
+// the value in Some here preserves present-null (clear) vs absent (unchanged).
+fn deserialize_some<'de, T, D>(d: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct UpdateAgentRequest {
     title: Option<String>,
@@ -27,6 +37,12 @@ pub(super) struct UpdateAgentRequest {
     system_prompt: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    avatar_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    avatar_source_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    avatar_transform: Option<Option<db::AvatarTransform>>,
 }
 
 pub(super) async fn create_agent_handler(
@@ -174,6 +190,9 @@ pub(super) async fn update_agent_handler(
         system_prompt: body.system_prompt,
         model: body.model,
         reasoning_effort: body.reasoning_effort,
+        avatar_path: body.avatar_path,
+        avatar_source_path: body.avatar_source_path,
+        avatar_transform: body.avatar_transform,
     };
 
     match db::update_agent(&state.pool, &id, &fields).await {
@@ -552,6 +571,7 @@ pub(super) async fn restore_agent_handler(
             id: agent.id.clone(),
             title: agent.title.clone(),
             role: agent.role.clone(),
+            avatar_path: agent.avatar_path.clone(),
         },
     );
     // Must follow `AgentRestored` so status-only consumers see an existing node.

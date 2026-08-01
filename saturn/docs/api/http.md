@@ -549,9 +549,20 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
   "model": "string",               // optional, model id OR namespaced genai string
-  "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
+  "reasoning_effort": "string",    // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
+  "avatar_path": "string | null",         // optional, tri-state (see below)
+  "avatar_source_path": "string | null",  // optional, tri-state
+  "avatar_transform": {}                  // optional AvatarTransform | null, tri-state
 }
 ```
+
+The three `avatar_*` fields are **tri-state**: omitted = unchanged, `null` =
+cleared, value = set (the other fields keep plain omitted-or-value semantics).
+`avatar_path`/`avatar_source_path` are `POST /files` upload paths;
+`avatar_transform` is opaque client crop state — see `AvatarTransform` in
+models.md. Beyond JSON shape (a malformed `avatar_transform` object rejects
+the whole request at deserialization with 422), the runtime does not validate
+the three — paths aren't checked against uploaded files.
 
 The `model` field accepts the same value space as `POST /agents` — see that
 endpoint for the full model resolution contract. Typos are rejected with
@@ -1092,7 +1103,9 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
       "role": "string | null",
       "status": "AgentStatus",
       "workstream": "string | null",
-      "parent_id": "string | null"
+      "parent_id": "string | null",
+      "ephemeral_parent_id": "string | null",
+      "avatar_path": "string | null"
     }
   ],
   "edges": [
@@ -1113,6 +1126,7 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
   - An agent UUID for agent senders
   - `"user:<user_id>"` for user senders
   - `"system"` for system-generated messages
+- `avatar_path`: cropped avatar upload path (`null` = no picture). Build the image URL from its basename via `GET /files/{filename}`.
 - `unprocessed_count`: messages on this edge still in the recipient's inbox (`processed = 0`). Lets the visualizer keep an edge rendered past its fade TTL when there's queued work on it.
 - `pending_callback_count`: agent-to-agent callbacks from `from` → `to` with `status = 'pending'`. Always `0` for user / system edges (users don't owe callbacks to agents). User-facing callbacks (`ask_user`, `to_agent IS NULL`) are excluded — the visualizer tracks those separately as questions, not graph edges.
 

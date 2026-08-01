@@ -209,6 +209,23 @@ async fn restore_emits_agent_restored_event() {
         .await
         .unwrap();
     let agent = crate::common::create_test_agent(&pool, "comeback", Some("scout")).await;
+    db::update_agent(
+        &pool,
+        &agent.id,
+        &db::UpdateAgentFields {
+            title: None,
+            role: None,
+            idle_timeout_secs: None,
+            system_prompt: None,
+            model: None,
+            reasoning_effort: None,
+            avatar_path: Some(Some("data/uploads/face.png".into())),
+            avatar_source_path: None,
+            avatar_transform: None,
+        },
+    )
+    .await
+    .unwrap();
     db::force_terminate_agent(&pool, &agent.id).await.unwrap();
 
     let mut rx = events.subscribe();
@@ -222,10 +239,17 @@ async fn restore_emits_agent_restored_event() {
 
     let evt = rx.try_recv().expect("an event must be emitted on restore");
     match evt {
-        SystemEvent::AgentRestored { id, title, role } => {
+        SystemEvent::AgentRestored {
+            id,
+            title,
+            role,
+            avatar_path,
+        } => {
             assert_eq!(id, agent.id);
             assert_eq!(title, "comeback");
             assert_eq!(role.as_deref(), Some("scout"));
+            // Fresh clients re-add the node from this event alone.
+            assert_eq!(avatar_path.as_deref(), Some("data/uploads/face.png"));
         }
         other => panic!("expected AgentRestored, got {other:?}"),
     }

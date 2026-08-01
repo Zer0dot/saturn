@@ -50,6 +50,9 @@ pub struct AgentNode {
     /// Set when `status == Errored`: raw error text from Saturn. Cleared
     /// atomically on `/retry`; mirrored client-side in `handle_status_changed`.
     pub error_message: Option<String>,
+
+    /// Cropped profile-picture upload path; serve via `GET /files/{basename}`.
+    pub avatar_path: Option<String>,
 }
 
 impl AgentNode {
@@ -75,6 +78,7 @@ impl AgentNode {
             compacting: false,
             interrupted: false,
             error_message: None,
+            avatar_path: None,
         }
     }
 

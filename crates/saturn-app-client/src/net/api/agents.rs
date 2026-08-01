@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{api_call, api_call_unit, get, post, put, BASE_URL};
 
@@ -80,6 +80,15 @@ pub async fn continue_conversation(
     .await
 }
 
+/// Crop state over the original avatar image: `x`/`y` = crop-square top-left
+/// in source-image pixels; `zoom` >= 1 over the minimum "cover" zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AvatarTransform {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AgentResponse {
     pub id: String,
@@ -90,6 +99,36 @@ pub struct AgentResponse {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+    #[serde(default)]
+    pub avatar_source_path: Option<String>,
+    #[serde(default)]
+    pub avatar_transform: Option<AvatarTransform>,
+}
+
+/// PUT only the avatar fields (tri-state server-side; all three always sent,
+/// so `None` = JSON null = clear). Keep `update_agent` avatar-free — its
+/// config saves must never touch these.
+pub async fn update_agent_avatar(
+    id: &str,
+    avatar_path: Option<&str>,
+    avatar_source_path: Option<&str>,
+    transform: Option<&AvatarTransform>,
+) -> Result<AgentResponse, String> {
+    let body = serde_json::json!({
+        "avatar_path": avatar_path,
+        "avatar_source_path": avatar_source_path,
+        "avatar_transform": transform,
+    });
+    api_call(
+        put(&format!("{BASE_URL}/agents/{id}")),
+        Some(&body),
+        "update_agent_avatar",
+        false,
+    )
+    .await
 }
 
 /// A terminated agent from `GET /agents?status=terminated`; only fields the

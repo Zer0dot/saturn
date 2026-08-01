@@ -1,4 +1,5 @@
 pub mod asked;
+pub mod avatar_modal;
 pub mod config;
 pub mod ephemeral_forks;
 pub mod header;
