@@ -48,16 +48,23 @@ impl GraphState {
         }
     }
 
-    /// Display avatar for a node; ephemeral forks have none of their own and
-    /// mirror their target's. Shared by the graph node and the card header.
-    pub fn avatar_for(&self, id: &str) -> Option<String> {
-        let node = self.nodes.get(id)?;
-        node.avatar_path.clone().or_else(|| {
-            node.ephemeral_parent_id
+    /// Display avatar for a node: its own picture, else the nearest ancestor's
+    /// (fork target first, then spawn lineage). `true` = inherited, so
+    /// renderers tint it "not the original". Shared by node and card header.
+    pub fn avatar_for(&self, id: &str) -> Option<(String, bool)> {
+        let mut current = self.nodes.get(id)?;
+        // Hop cap: parent_id lineage should be acyclic; don't hang if not.
+        for hops in 0..32 {
+            if let Some(path) = &current.avatar_path {
+                return Some((path.clone(), hops > 0));
+            }
+            let next = current
+                .ephemeral_parent_id
                 .as_deref()
-                .and_then(|p| self.nodes.get(p))
-                .and_then(|parent| parent.avatar_path.clone())
-        })
+                .or(current.parent_id.as_deref())?;
+            current = self.nodes.get(next)?;
+        }
+        None
     }
 
     pub fn find_edge_mut(&mut self, from: &str, to: &str) -> Option<&mut Edge> {
@@ -271,39 +278,57 @@ mod tests {
         assert!(!g.nodes.contains_key("ghost"));
     }
 
+    fn spawned(id: &str, parent: &str) -> AgentNode {
+        AgentNode::new(
+            id.to_string(),
+            id.to_string(),
+            None,
+            Some(parent.to_string()),
+            None,
+        )
+    }
+
     #[test]
-    fn avatar_for_prefers_own_then_falls_back_to_fork_target() {
+    fn avatar_for_own_is_not_inherited_fork_and_children_are() {
         let mut g = GraphState::default();
         let mut parent = node("parent", AgentStatus::Idle);
         parent.avatar_path = Some("data/uploads/face.png".to_string());
         g.nodes.insert(parent.id.clone(), parent);
         g.nodes
             .insert("fork".into(), fork("fork", "parent", AgentStatus::Idle));
-        let mut own = node("own", AgentStatus::Idle);
+        g.nodes.insert("child".into(), spawned("child", "parent"));
+        // Grandchild inherits through an avatar-less intermediate.
+        g.nodes
+            .insert("grandchild".into(), spawned("grandchild", "child"));
+        let mut own = spawned("own", "parent");
         own.avatar_path = Some("data/uploads/own.png".to_string());
         g.nodes.insert(own.id.clone(), own);
 
-        assert_eq!(g.avatar_for("own").as_deref(), Some("data/uploads/own.png"));
+        let face = "data/uploads/face.png".to_string();
         assert_eq!(
-            g.avatar_for("fork").as_deref(),
-            Some("data/uploads/face.png"),
-            "fork mirrors its target's avatar"
+            g.avatar_for("own"),
+            Some(("data/uploads/own.png".to_string(), false)),
+            "own picture wins over lineage and is untinted"
         );
-        assert_eq!(
-            g.avatar_for("parent").as_deref(),
-            Some("data/uploads/face.png")
-        );
+        assert_eq!(g.avatar_for("parent"), Some((face.clone(), false)));
+        assert_eq!(g.avatar_for("fork"), Some((face.clone(), true)));
+        assert_eq!(g.avatar_for("child"), Some((face.clone(), true)));
+        assert_eq!(g.avatar_for("grandchild"), Some((face, true)));
     }
 
     #[test]
-    fn avatar_for_none_when_unset_or_missing() {
+    fn avatar_for_none_when_unset_missing_or_cyclic() {
         let mut g = GraphState::default();
         g.nodes
             .insert("bare".into(), node("bare", AgentStatus::Idle));
         g.nodes
             .insert("orphan".into(), fork("orphan", "gone", AgentStatus::Idle));
+        // parent_id cycle must terminate via the hop cap, not hang.
+        g.nodes.insert("a".into(), spawned("a", "b"));
+        g.nodes.insert("b".into(), spawned("b", "a"));
         assert_eq!(g.avatar_for("bare"), None);
         assert_eq!(g.avatar_for("orphan"), None, "missing fork target is None");
         assert_eq!(g.avatar_for("ghost"), None);
+        assert_eq!(g.avatar_for("a"), None);
     }
 }

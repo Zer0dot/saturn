@@ -60,7 +60,7 @@ pub fn CardHeader(
     let mut editing_name = use_signal(|| false);
     let mut draft_name = use_signal(String::new);
     let mut did_consume_focus = use_signal(|| false);
-    let mut avatar_modal_open = use_signal(|| false);
+    let mut avatar_modal = use_context::<Signal<crate::models::AvatarModalState>>();
     let mut current_header_agent = use_signal(String::new);
     // Reset edit state on agent switch (Dioxus reuses component instances);
     // also covers the panel re-key on a draft's first save.
@@ -68,7 +68,6 @@ pub fn CardHeader(
         current_header_agent.set(agent_id.clone());
         editing_name.set(false);
         did_consume_focus.set(false);
-        avatar_modal_open.set(false);
     }
     // One-shot focus request: `peek` (not `read`) avoids subscribing to
     // UiState churn; the flag is set in the same write that mounts us.
@@ -93,12 +92,16 @@ pub fn CardHeader(
     // Memo: GraphState churns on every message (edge counters); only an
     // avatar change should re-render the header. Reads the agent id through
     // `current_header_agent` (not a captured String) so instance reuse on
-    // agent switch recomputes. Forks mirror their target's avatar.
+    // agent switch recomputes. Lineage/fork inheritance renders tinted.
     let avatar_memo = use_memo(move || {
         let id = current_header_agent.read().clone();
         graph.read().avatar_for(&id)
     });
-    let avatar_path = avatar_memo();
+    let avatar = avatar_memo();
+    let avatar_tint = match &avatar {
+        Some((_, true)) => format!("filter: {};", crate::helpers::color::INHERITED_AVATAR_TINT),
+        _ => String::new(),
+    };
     let avatar_initial = crate::helpers::avatar_crop::initial_for(&title);
     // Drafts aren't server-backed yet; PUT rejects terminated; forks are
     // transient (display-only mirror) — none get the editor.
@@ -127,13 +130,15 @@ pub fn CardHeader(
                         title: if avatar_editable { "Set profile picture" } else { "" },
                         onclick: move |_| {
                             if avatar_editable {
-                                avatar_modal_open.set(true);
+                                avatar_modal.write().agent_id =
+                                    Some(avatar_modal_agent_id.clone());
                             }
                         },
-                        if let Some(ref path) = avatar_path {
+                        if let Some((ref path, _)) = avatar {
                             img {
                                 src: "{crate::helpers::files::upload_url(path)}",
                                 class: "w-full h-full object-cover",
+                                style: "{avatar_tint}",
                                 draggable: "false",
                             }
                         } else {
@@ -387,13 +392,6 @@ pub fn CardHeader(
                             }
                         }
                     }
-                }
-            }
-
-            if avatar_modal_open() {
-                crate::components::card::avatar_modal::AvatarModal {
-                    agent_id: avatar_modal_agent_id.clone(),
-                    on_close: move |_| avatar_modal_open.set(false),
                 }
             }
         }

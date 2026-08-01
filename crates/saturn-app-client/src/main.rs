@@ -26,13 +26,13 @@ use models::{
 };
 use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
-    BoxSelectState, ConnectionState, CurrentUserState, DispatcherState, Edge, EdgeKey,
-    EscapeOutcome, FilesState, GithubAuthState, GithubPatState, GraphState, HistoryStreamState,
-    InboxStreamState, IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState,
-    ModelsState, NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState,
-    PendingSendsState, PointerState, Position, PresenceState, ProviderKeysState, SimState,
-    StreamingState, TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState,
-    WebSearchState, WorkstreamInfo, WorkstreamState,
+    AvatarModalState, BoxSelectState, ConnectionState, CurrentUserState, DispatcherState, Edge,
+    EdgeKey, EscapeOutcome, FilesState, GithubAuthState, GithubPatState, GraphState,
+    HistoryStreamState, InboxStreamState, IntegrationsState, KeyBinding, Keymap, LightboxState,
+    ModelContextState, ModelsState, NodePositions, OverlayFlags, ParticleState,
+    PendingBuiltinKeysState, PendingSendsState, PointerState, Position, PresenceState,
+    ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind, ToastState,
+    TutorialState, UiState, UsersState, WebSearchState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -80,6 +80,7 @@ fn App() -> Element {
     let mut github_pat = use_context_provider(|| Signal::new(GithubPatState::default()));
     let mut toasts = use_context_provider(|| Signal::new(ToastState::default()));
     let lightbox = use_context_provider(|| Signal::new(LightboxState::default()));
+    let _avatar_modal = use_context_provider(|| Signal::new(AvatarModalState::default()));
     let integrations = use_context_provider(|| Signal::new(IntegrationsState::default()));
     let provider_keys = use_context_provider(|| Signal::new(ProviderKeysState::default()));
     let _pending_builtin_keys =
@@ -822,6 +823,7 @@ fn App() -> Element {
         }
         Toasts {}
         Lightbox {}
+        components::card::avatar_modal::AvatarModalHost {}
         if show_app {
             components::tutorial::TutorialOverlay {}
         }

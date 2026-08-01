@@ -17,13 +17,31 @@ use crate::helpers::avatar_crop::{
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::errors::report_api_error;
 use crate::helpers::files::upload_url;
-use crate::models::{GraphState, ToastState};
+use crate::models::{AvatarModalState, GraphState, ToastState};
 use crate::net::api;
 
 /// Viewport side (CSS px); the cutout circle is centered in it.
 const VIEW: f64 = 420.0;
 /// Cutout circle radius (CSS px).
 const RADIUS: f64 = 150.0;
+
+/// App-root host (Lightbox pattern): renders the modal outside the agent
+/// panel, whose `transform` would trap a fixed-pos backdrop inside its box.
+#[component]
+pub fn AvatarModalHost() -> Element {
+    let mut state = use_context::<Signal<AvatarModalState>>();
+
+    let Some(agent_id) = state.read().agent_id.clone() else {
+        return rsx! {};
+    };
+
+    rsx! {
+        AvatarModal {
+            agent_id,
+            on_close: move |_| state.write().agent_id = None,
+        }
+    }
+}
 
 #[derive(Clone)]
 enum AvatarSource {
@@ -369,9 +387,10 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
                             },
                         }
                     } else {
-                        div {
-                            class: "absolute inset-0 flex items-center justify-center font-mono text-[11px] text-mute",
+                        button {
+                            class: "absolute inset-0 flex items-center justify-center font-mono text-[11px] text-mute hover:text-gold transition-colors cursor-pointer",
                             style: "letter-spacing: 0.18em;",
+                            onclick: open_picker.clone(),
                             "UPLOAD AN IMAGE TO BEGIN"
                         }
                     }
@@ -411,7 +430,7 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
                     div {
                         class: "flex items-center gap-1.5",
                         button {
-                            class: "font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute hover:text-gold hover:border-gold/50 transition-colors disabled:opacity-60",
+                            class: "font-mono text-[10px] font-bold px-2 py-1 border border-gold/60 text-gold hover:bg-gold/10 transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
                             style: "letter-spacing: 0.18em; border-radius: 2px;",
                             disabled: is_saving,
                             onclick: open_picker,

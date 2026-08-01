@@ -375,6 +375,14 @@ pub struct LightboxState {
     pub url: Option<String>,
 }
 
+/// Avatar crop modal state: `Some(agent_id)` shows it, `None` hides it.
+/// App-root mounted — the agent panel's `transform` makes it the containing
+/// block for fixed-pos descendants, trapping an inline modal in the panel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AvatarModalState {
+    pub agent_id: Option<String>,
+}
+
 /// One live installation of the App on GitHub, offered by the picker when
 /// several exist and none is connected.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]

@@ -34,7 +34,7 @@ pub fn NodeCircle(
     current_user_color: Option<String>,
     is_ephemeral: bool,
     box_selected: bool,
-    avatar_path: Option<String>,
+    avatar: Option<(String, bool)>,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
@@ -53,11 +53,15 @@ pub fn NodeCircle(
     // browser fetch the page URL itself.
     const TRANSPARENT_PX: &str =
         "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-    let avatar_opacity = if avatar_path.is_some() { "1" } else { "0" };
-    let avatar_href = avatar_path
-        .as_deref()
-        .map(crate::helpers::files::upload_url)
+    let avatar_opacity = if avatar.is_some() { "1" } else { "0" };
+    let avatar_href = avatar
+        .as_ref()
+        .map(|(path, _)| crate::helpers::files::upload_url(path))
         .unwrap_or_else(|| TRANSPARENT_PX.to_string());
+    let avatar_filter = match &avatar {
+        Some((_, true)) => format!("filter: {};", crate::helpers::color::INHERITED_AVATAR_TINT),
+        _ => String::new(),
+    };
 
     // Ephemeral forks render smaller + dimmer as transient probes; positioned
     // by `sim::update_orbits` around their parent, no drag/right-click.
@@ -299,6 +303,7 @@ pub fn NodeCircle(
             }
             image {
                 href: "{avatar_href}",
+                style: "{avatar_filter}",
                 x: "{-radius}",
                 y: "{-radius}",
                 width: "{radius * 2.0}",
