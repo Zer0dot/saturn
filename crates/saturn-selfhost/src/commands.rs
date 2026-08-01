@@ -873,7 +873,9 @@ mod tests {
             port: 9000,
             data_dir: PathBuf::from("/home/u/.saturn"),
             secrets_file: PathBuf::from("/home/u/.config/saturn-selfhost/secrets.env"),
-            run_dir: PathBuf::from("/run/user/1000/saturn-selfhost"),
+            // Never a real path: precheck reads run_dir's pidfile, so a live
+            // VM on this machine would flip is_running under the tests.
+            run_dir: PathBuf::from("/nonexistent/run/saturn-selfhost"),
             image_dir: PathBuf::from("/home/u/.cache/saturn-selfhost/rootfs"),
             image: "ghcr.io/zer0dot/saturn-tenant:latest".into(),
             cpus: 4,
@@ -1021,17 +1023,17 @@ mod tests {
         };
         assert_eq!(
             passt.sock,
-            PathBuf::from("/run/user/1000/saturn-selfhost/passt.sock")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/passt.sock")
         );
         assert_eq!(
             passt.pid_file,
-            PathBuf::from("/run/user/1000/saturn-selfhost/passt.pid")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/passt.pid")
         );
         // Not vm.log: libkrun truncates the console log at VM start, which
         // would wipe passt's startup lines from a shared file.
         assert_eq!(
             passt.log_file,
-            PathBuf::from("/run/user/1000/saturn-selfhost/passt.log")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/passt.log")
         );
     }
 
@@ -1043,25 +1045,25 @@ mod tests {
         };
         assert_eq!(
             gv.vfkit_sock,
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-net.sock")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy-net.sock")
         );
         assert_eq!(
             gv.api_sock,
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy-api.sock")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy-api.sock")
         );
         assert_eq!(
             gv.config_file,
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.yaml")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy.yaml")
         );
         assert_eq!(
             gv.pid_file,
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.pid")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy.pid")
         );
         // Not vm.log: libkrun truncates the console log at VM start, which
         // would wipe gvproxy's startup lines from a shared file.
         assert_eq!(
             gv.log_file,
-            PathBuf::from("/run/user/1000/saturn-selfhost/gvproxy.log")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/gvproxy.log")
         );
     }
 
@@ -1409,7 +1411,7 @@ mod tests {
         };
         assert_eq!(
             share.host,
-            PathBuf::from("/run/user/1000/saturn-selfhost/boot")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/boot")
         );
         assert_eq!(share.guest, PathBuf::from("/run/saturn-boot"));
         assert!(!share.writable, "boot share must be read-only");
@@ -1448,7 +1450,7 @@ mod tests {
         assert!(disk.read_only, "boot-env image must be read-only");
         assert_eq!(
             disk.image,
-            PathBuf::from("/run/user/1000/saturn-selfhost/bootenv.img")
+            PathBuf::from("/nonexistent/run/saturn-selfhost/bootenv.img")
         );
         // The block boot-env is added after the data disks, so its guest node is
         // the next letter; macOS mounts it through the syscall helper (util-linux
@@ -1609,6 +1611,13 @@ mod tests {
         assert!(w.contains("read AND WRITE") && w.contains("/home/u/project"));
         let ro = mount_warning(&workspace_mount("/data/workspace/p", false));
         assert!(ro.contains("read ") && !ro.contains("WRITE"));
+    }
+
+    #[test]
+    fn test_cfg_run_dir_is_hermetic() {
+        // precheck's is_running probes run_dir's pidfile; a real path lets a
+        // live VM on the host machine leak into the suite.
+        assert!(!test_cfg().run_dir.exists());
     }
 
     #[test]
