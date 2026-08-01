@@ -115,6 +115,39 @@ pub async fn get_pre_inflight_snapshot_rowid(
     get_latest_history_rowid(pool, agent_id).await
 }
 
+/// True if a message delivery OUTSIDE `batch_ids` landed after the batch's
+/// own rows. A trailing assistant answer then belongs to that later message
+/// (e.g. an urgency-jumped priority turn), not to this batch — the
+/// re-dispatch skip must not consume the batch as "answered".
+pub async fn has_delivery_after_batch(
+    pool: &SqlitePool,
+    agent_id: &str,
+    batch_ids: &[String],
+) -> Result<bool, sqlx::Error> {
+    if batch_ids.is_empty() {
+        return Ok(true);
+    }
+    let placeholders = vec!["?"; batch_ids.len()].join(", ");
+    // COALESCE(-1): no batch rows at all counts every delivery as later —
+    // fail toward "don't skip".
+    let sql = format!(
+        "SELECT COUNT(*) FROM agent_history
+         WHERE agent_id = ? AND message_id IS NOT NULL AND message_id NOT IN ({placeholders})
+           AND rowid > (SELECT COALESCE(MAX(rowid), -1) FROM agent_history
+                        WHERE agent_id = ? AND message_id IN ({placeholders}))",
+    );
+    let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(agent_id);
+    for id in batch_ids {
+        q = q.bind(id);
+    }
+    q = q.bind(agent_id);
+    for id in batch_ids {
+        q = q.bind(id);
+    }
+    let (count,) = q.fetch_one(pool).await?;
+    Ok(count > 0)
+}
+
 /// Drop trailing inherited rows whose `from_label` isn't `self`/`system` —
 /// else a dangling parent prompt + the fork's question yield two consecutive
 /// user-role messages, confusing the LLM.
@@ -229,7 +262,38 @@ pub async fn get_history_entries(
         .collect())
 }
 
+/// Retarget live fork snapshots after their parent's history rows moved.
+/// `map_snap` translates each fork's old bound to its post-compaction rowid;
+/// seqs are AUTOINCREMENT (never reused), so every reinserted row sits above
+/// any pre-compaction bound — an unremapped fork inherits an empty view.
+async fn remap_fork_snapshots(
+    tx: &mut sqlx::SqliteConnection,
+    parent_id: &str,
+    map_snap: impl Fn(i64) -> i64,
+) -> Result<(), sqlx::Error> {
+    let forks: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT id, ephemeral_history_snapshot_rowid FROM agents
+         WHERE ephemeral_parent_id = ? AND ephemeral_history_snapshot_rowid IS NOT NULL",
+    )
+    .bind(parent_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (fork_id, snap) in forks {
+        let new_snap = map_snap(snap);
+        if new_snap != snap {
+            sqlx::query("UPDATE agents SET ephemeral_history_snapshot_rowid = ? WHERE id = ?")
+                .bind(new_snap)
+                .bind(&fork_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Replace all history for an agent with a single compacted summary.
+/// Fresh rowid on purpose: `seq` is never reused (clients dedup on it);
+/// live fork snapshots are remapped to the summary row.
 pub async fn replace_history_with_summary(
     pool: &SqlitePool,
     agent_id: &str,
@@ -247,7 +311,7 @@ pub async fn replace_history_with_summary(
         .execute(&mut *tx)
         .await?;
 
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
          VALUES (?, ?, ?, NULL, 'system', ?)",
     )
@@ -258,13 +322,19 @@ pub async fn replace_history_with_summary(
     .execute(&mut *tx)
     .await?;
 
+    let summary_rowid = result.last_insert_rowid();
+    remap_fork_snapshots(&mut tx, agent_id, |_| summary_rowid).await?;
+
     tx.commit().await?;
 
     Ok(())
 }
 
 /// Replace rows before `tail_start_rowid` with one summary; tail rows are
-/// reinserted after so fresh rowids read summary-then-tail, keeping their metadata.
+/// reinserted after so fresh rowids read summary-then-tail, keeping their
+/// metadata (`seq` is never reused — clients dedup on it). Live fork
+/// snapshots are remapped through the old→new rowid mapping in the same
+/// transaction.
 pub async fn replace_history_prefix_with_summary(
     pool: &SqlitePool,
     agent_id: &str,
@@ -285,21 +355,22 @@ pub async fn replace_history_prefix_with_summary(
 
     let mut tx = pool.begin().await?;
 
-    let tail_rows: Vec<(String, String, Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT id, message_json, message_id, from_label, created_at
+    let tail_rows: Vec<(i64, String, String, Option<String>, Option<String>, i64)> =
+        sqlx::query_as(
+            "SELECT rowid, id, message_json, message_id, from_label, created_at
          FROM agent_history
          WHERE agent_id = ? AND rowid >= ?
          ORDER BY rowid ASC",
-    )
-    .bind(agent_id)
-    .bind(tail_start_rowid)
-    .fetch_all(&mut *tx)
-    .await?;
+        )
+        .bind(agent_id)
+        .bind(tail_start_rowid)
+        .fetch_all(&mut *tx)
+        .await?;
 
     // Summary inserted first, so rowid order (what the public history endpoint sorts by) already reads summary-then-tail. Still pin its `created_at` before the earliest tail row so timestamp-based views stay coherent; fall back to now() only when the tail is empty.
     let summary_ts = tail_rows
         .iter()
-        .map(|(_, _, _, _, ts)| *ts)
+        .map(|(_, _, _, _, _, ts)| *ts)
         .min()
         .map(|earliest| earliest.saturating_sub(1))
         .unwrap_or_else(now);
@@ -309,7 +380,7 @@ pub async fn replace_history_prefix_with_summary(
         .execute(&mut *tx)
         .await?;
 
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
          VALUES (?, ?, ?, NULL, 'system', ?)",
     )
@@ -319,9 +390,11 @@ pub async fn replace_history_prefix_with_summary(
     .bind(summary_ts)
     .execute(&mut *tx)
     .await?;
+    let summary_rowid = result.last_insert_rowid();
 
-    for (id, json, message_id, from_label, created_at) in tail_rows {
-        sqlx::query(
+    let mut rowid_map: Vec<(i64, i64)> = Vec::with_capacity(tail_rows.len());
+    for (old_rowid, id, json, message_id, from_label, created_at) in tail_rows {
+        let result = sqlx::query(
             "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -333,7 +406,20 @@ pub async fn replace_history_prefix_with_summary(
         .bind(created_at)
         .execute(&mut *tx)
         .await?;
+        rowid_map.push((old_rowid, result.last_insert_rowid()));
     }
+
+    // Old bound → the last surviving row at or under it: the summary when the
+    // bound fell inside the summarized prefix, else the mapped tail row.
+    remap_fork_snapshots(&mut tx, agent_id, |snap| {
+        rowid_map
+            .iter()
+            .take_while(|(old, _)| *old <= snap)
+            .last()
+            .map(|(_, new)| *new)
+            .unwrap_or(summary_rowid)
+    })
+    .await?;
 
     tx.commit().await?;
 

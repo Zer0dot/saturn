@@ -259,6 +259,40 @@ fn emit_history_entry(
 }
 
 impl ExecutorContext {
+    /// Make loaded history safe for the outgoing provider: re-home/repair
+    /// tool rounds, then rewrite call ids Anthropic rejects. Must run on any
+    /// history entering `messages` — prompt build AND the mid-turn
+    /// compaction rebuild.
+    pub(super) fn normalize_history_for_provider(
+        &self,
+        agent_id: &str,
+        messages: &mut Vec<ChatMessage>,
+    ) {
+        let repairs = normalize_tool_rounds(messages);
+        if repairs.total() > 0 {
+            tracing::warn!(
+                agent_id = %agent_id,
+                moved = repairs.moved,
+                synthesized = repairs.synthesized,
+                deduped = repairs.deduped,
+                orphaned = repairs.orphaned,
+                "Normalized broken tool rounds in history"
+            );
+        }
+        let target_is_anthropic = matches!(
+            genai::adapter::AdapterKind::from_model(self.model.as_str()),
+            Ok(genai::adapter::AdapterKind::Anthropic)
+        );
+        let id_rewrites = sanitize_tool_call_ids_for_provider(messages, target_is_anthropic);
+        if id_rewrites > 0 {
+            tracing::warn!(
+                agent_id = %agent_id,
+                count = id_rewrites,
+                "Rewrote cross-provider tool_call ids to match Anthropic's strict pattern",
+            );
+        }
+    }
+
     /// Persist a history entry and emit the matching `AgentHistoryUpdated`
     /// SSE event. The pair must travel together — a DB row without the SSE
     /// emit leaves the visualizer stale until the next reload.
@@ -366,69 +400,188 @@ pub(super) fn strip_replayed_reasoning(
         .collect()
 }
 
-/// Scans history for assistant tool_calls not immediately followed by a tool
-/// message with responses; injects synthetic error responses at the correct
-/// position. Returns the number of repairs made.
-pub(super) fn repair_orphaned_tool_calls(messages: &mut Vec<ChatMessage>) -> usize {
-    let mut repairs = 0;
-    let mut i = 0;
-    while i < messages.len() {
-        if messages[i].role != ChatRole::Assistant {
-            i += 1;
+/// Outcome counts of a `normalize_tool_rounds` pass, for logging.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ToolRoundRepairs {
+    /// Real responses re-homed from a non-adjacent position to their tool_use.
+    pub moved: usize,
+    /// Synthetic error responses injected for tool_uses with no response.
+    pub synthesized: usize,
+    /// Extra responses dropped for a call_id that already had one.
+    pub deduped: usize,
+    /// Responses with no matching tool_use, reframed as user text.
+    pub orphaned: usize,
+}
+
+impl ToolRoundRepairs {
+    pub fn total(&self) -> usize {
+        self.moved + self.synthesized + self.deduped + self.orphaned
+    }
+}
+
+/// Rebuilds history so every assistant tool_use is immediately followed by
+/// exactly one tool message holding one response per call_id. Responses are
+/// pulled from anywhere later (rows interleaved mid-round by concurrent
+/// writers land after the round), missing ones get a synthetic error,
+/// duplicates are dropped, and responses whose tool_use no longer exists
+/// (e.g. summarized away by compaction) become plain user text.
+pub(super) fn normalize_tool_rounds(messages: &mut Vec<ChatMessage>) -> ToolRoundRepairs {
+    use std::collections::HashMap;
+    let mut repairs = ToolRoundRepairs::default();
+
+    // Requester (assistant) indices per call_id, ascending. Ids are NOT
+    // globally unique: Moonshot's `functions.<name>:<idx>` repeats across
+    // rounds, so a response must bind to the nearest preceding requester —
+    // FIFO claiming would let an earlier round with a persisted hole steal a
+    // later round's real response and shift every subsequent same-id round.
+    let mut requesters: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, m) in messages.iter().enumerate() {
+        if m.role != ChatRole::Assistant {
             continue;
         }
+        for p in m.content.parts() {
+            if let ContentPart::ToolCall(tc) = p {
+                requesters.entry(tc.call_id.clone()).or_default().push(i);
+            }
+        }
+    }
 
-        let tool_calls: Vec<ToolCall> = messages[i]
+    // (call_id, requester index) -> (source message index, response).
+    // A response binds only to a PRECEDING requester. A stray with none
+    // (e.g. its round was summarized away and the id got reused later) must
+    // not bind forward — it would shadow the later round's real response —
+    // so it reframes as orphan text below. Tracked by (msg, part) index.
+    let mut assigned: HashMap<(String, usize), (usize, ToolResponse)> = HashMap::new();
+    let mut stray_orphans: std::collections::HashSet<(usize, usize)> = Default::default();
+    for (i, m) in messages.iter().enumerate() {
+        if m.role != ChatRole::Tool {
+            continue;
+        }
+        for (pi, p) in m.content.parts().iter().enumerate() {
+            if let ContentPart::ToolResponse(tr) = p {
+                let Some(reqs) = requesters.get(&tr.call_id) else {
+                    continue; // no requester anywhere: orphan, handled below
+                };
+                match reqs.iter().rev().find(|&&r| r < i).copied() {
+                    Some(r) => match assigned.entry((tr.call_id.clone(), r)) {
+                        std::collections::hash_map::Entry::Occupied(_) => repairs.deduped += 1,
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert((i, tr.clone()));
+                        }
+                    },
+                    None => {
+                        stray_orphans.insert((i, pi));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            ChatRole::Assistant => {
+                let tool_calls: Vec<ToolCall> = m
+                    .content
+                    .parts()
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::ToolCall(tc) => Some(tc.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                out.push(m.clone());
+                if tool_calls.is_empty() {
+                    continue;
+                }
+                let mut responses = Vec::with_capacity(tool_calls.len());
+                for tc in &tool_calls {
+                    match assigned.remove(&(tc.call_id.clone(), i)) {
+                        Some((src, tr)) => {
+                            if src != i + 1 {
+                                repairs.moved += 1;
+                            }
+                            responses.push(tr);
+                        }
+                        None => {
+                            repairs.synthesized += 1;
+                            responses.push(ToolResponse::new(
+                                tc.call_id.clone(),
+                                serde_json::json!({
+                                    "error": format!(
+                                        "Tool '{}' did not complete — previous execution attempt failed. You may retry.",
+                                        tc.fn_name
+                                    )
+                                })
+                                .to_string(),
+                            ));
+                        }
+                    }
+                }
+                out.push(build_tool_results_message(responses));
+            }
+            ChatRole::Tool => {
+                // Matched responses were re-homed above; only orphans remain
+                // (unknown ids, plus strays with no preceding requester).
+                let orphans: Vec<String> = m
+                    .content
+                    .parts()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pi, p)| match p {
+                        ContentPart::ToolResponse(tr)
+                            if !requesters.contains_key(&tr.call_id)
+                                || stray_orphans.contains(&(i, pi)) =>
+                        {
+                            Some(format!(
+                                "[tool result from a summarized call: {}]",
+                                tr.content
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                repairs.orphaned += orphans.len();
+                if !orphans.is_empty() {
+                    out.push(ChatMessage::user(orphans.join("\n")));
+                }
+            }
+            _ => out.push(m.clone()),
+        }
+    }
+
+    *messages = out;
+    repairs
+}
+
+/// Anthropic 400s when the final message is assistant-role ("prefill") — a
+/// mid-turn WholeReplace compaction leaves exactly [system, summary]. Appends
+/// a synthetic continuation turn to the outgoing request only, never history.
+pub(super) fn ensure_trailing_user(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    if matches!(
+        messages.last().map(|m| &m.role),
+        Some(ChatRole::Assistant) | Some(ChatRole::System)
+    ) {
+        messages.push(ChatMessage::user(
+            "[The previous turn ended without a reply. Continue where you left off, or wrap up.]",
+        ));
+    }
+    messages
+}
+
+/// True when a re-dispatched batch needs no LLM call: nothing new was
+/// appended and the last message is a completed assistant answer (no pending
+/// tool_use). A trailing user/tool row means the turn died unanswered.
+pub(super) fn batch_already_answered(messages: &[ChatMessage]) -> bool {
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    last.role == ChatRole::Assistant
+        && !last
             .content
             .parts()
             .iter()
-            .filter_map(|p| match p {
-                ContentPart::ToolCall(tc) => Some(tc.clone()),
-                _ => None,
-            })
-            .collect();
-
-        if tool_calls.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        let next_is_tool_response = messages
-            .get(i + 1)
-            .map(|m| {
-                m.role == ChatRole::Tool
-                    && m.content
-                        .parts()
-                        .iter()
-                        .any(|p| matches!(p, ContentPart::ToolResponse(_)))
-            })
-            .unwrap_or(false);
-
-        if !next_is_tool_response {
-            let responses: Vec<ToolResponse> = tool_calls
-                .iter()
-                .map(|tc| {
-                    ToolResponse::new(
-                        tc.call_id.clone(),
-                        serde_json::json!({
-                            "error": format!(
-                                "Tool '{}' did not complete — previous execution attempt failed. You may retry.",
-                                tc.fn_name
-                            )
-                        })
-                        .to_string(),
-                    )
-                })
-                .collect();
-
-            messages.insert(i + 1, build_tool_results_message(responses));
-            repairs += 1;
-            // Skip the inserted message so iteration doesn't re-inspect it.
-            i += 1;
-        }
-        i += 1;
-    }
-    repairs
+            .any(|p| matches!(p, ContentPart::ToolCall(_)))
 }
 
 /// Assistant turn to persist when a silent-merge interrupt (priority message)
@@ -904,6 +1057,313 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("|")
+    }
+
+    fn assistant_with_calls(ids: &[&str]) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: MessageContent::from_tool_calls(
+                ids.iter()
+                    .map(|id| ToolCall {
+                        call_id: id.to_string(),
+                        fn_name: "bash".to_string(),
+                        fn_arguments: serde_json::json!({}),
+                        thought_signatures: None,
+                    })
+                    .collect(),
+            ),
+            options: None,
+        }
+    }
+
+    fn tool_msg(pairs: &[(&str, &str)]) -> ChatMessage {
+        build_tool_results_message(
+            pairs
+                .iter()
+                .map(|(id, body)| ToolResponse::new(id.to_string(), body.to_string()))
+                .collect(),
+        )
+    }
+
+    fn response_ids(msg: &ChatMessage) -> Vec<String> {
+        msg.content
+            .parts()
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ToolResponse(tr) => Some(tr.call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn normalize_rehomes_interleaved_round_without_synthetics() {
+        // The production bug: a concurrent writer (sysprompt/rename/skill
+        // notice) lands between the tool_use row and its results row. The old
+        // adjacency-only repair injected synthetics while the real results
+        // sat two rows later → duplicate tool_result ids → Anthropic 400.
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("do it"),
+            assistant_with_calls(&["call_1"]),
+            ChatMessage::user("[notice] system prompt changed"),
+            tool_msg(&[("call_1", "real result")]),
+        ];
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.moved, 1);
+        assert_eq!(r.synthesized, 0, "real result exists — no synthetic");
+        assert_eq!(r.deduped, 0);
+        assert_eq!(r.orphaned, 0);
+        // Round is adjacent again; the notice lands after it.
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[2].role, ChatRole::Assistant);
+        assert_eq!(msgs[3].role, ChatRole::Tool);
+        assert_eq!(response_ids(&msgs[3]), vec!["call_1"]);
+        assert!(matches!(
+            msgs[3].content.parts().first(),
+            Some(ContentPart::ToolResponse(tr)) if tr.content == "real result"
+        ));
+        assert_eq!(msgs[4].role, ChatRole::User);
+        // Exactly one response for the id across the whole prompt.
+        let total: usize = msgs.iter().map(|m| response_ids(m).len()).sum();
+        assert_eq!(total, 1, "duplicate tool_result would 400");
+    }
+
+    #[test]
+    fn normalize_synthesizes_only_truly_missing_results() {
+        let mut msgs = vec![
+            ChatMessage::user("go"),
+            assistant_with_calls(&["call_lost"]),
+        ];
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.synthesized, 1);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2].role, ChatRole::Tool);
+        assert!(matches!(
+            msgs[2].content.parts().first(),
+            Some(ContentPart::ToolResponse(tr))
+                if tr.call_id == "call_lost" && tr.content.contains("did not complete")
+        ));
+    }
+
+    #[test]
+    fn normalize_dedupes_duplicate_results_keeping_first() {
+        let mut msgs = vec![
+            assistant_with_calls(&["call_1"]),
+            tool_msg(&[("call_1", "first")]),
+            tool_msg(&[("call_1", "second copy")]),
+        ];
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.deduped, 1);
+        assert_eq!(r.synthesized, 0);
+        let all: Vec<String> = msgs.iter().flat_map(response_ids).collect();
+        assert_eq!(all, vec!["call_1"], "one response must survive");
+        assert!(matches!(
+            msgs[1].content.parts().first(),
+            Some(ContentPart::ToolResponse(tr)) if tr.content == "first"
+        ));
+    }
+
+    #[test]
+    fn normalize_reframes_orphan_result_as_user_text() {
+        // A compaction split that summarized away the tool_use leaves a
+        // response the API rejects; keep its content as plain user text.
+        let mut msgs = vec![
+            ChatMessage::user("hi"),
+            tool_msg(&[("call_gone", "stdout: 42")]),
+            ChatMessage::assistant("later"),
+        ];
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.orphaned, 1);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1].role, ChatRole::User);
+        assert!(matches!(
+            msgs[1].content.parts().first(),
+            Some(ContentPart::Text(t))
+                if t.contains("summarized call") && t.contains("stdout: 42")
+        ));
+        let total: usize = msgs.iter().map(|m| response_ids(m).len()).sum();
+        assert_eq!(total, 0, "orphan ToolResponse must not reach the API");
+    }
+
+    #[test]
+    fn normalize_is_noop_on_clean_history() {
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("go"),
+            assistant_with_calls(&["call_1"]),
+            tool_msg(&[("call_1", "ok")]),
+            ChatMessage::assistant("done"),
+        ];
+        let before = serde_json::to_string(&msgs).unwrap();
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r, ToolRoundRepairs::default());
+        assert_eq!(serde_json::to_string(&msgs).unwrap(), before);
+    }
+
+    #[test]
+    fn normalize_merges_split_response_messages_in_call_order() {
+        // In-memory rounds carry one Tool message per response; the round
+        // must collapse to a single message ordered by the tool_call list.
+        let mut msgs = vec![
+            assistant_with_calls(&["call_a", "call_b"]),
+            tool_msg(&[("call_b", "rb")]),
+            tool_msg(&[("call_a", "ra")]),
+        ];
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.synthesized, 0);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(response_ids(&msgs[1]), vec!["call_a", "call_b"]);
+    }
+
+    #[test]
+    fn normalize_binds_repeated_ids_to_nearest_preceding_round() {
+        // Moonshot-shaped ids repeat across rounds (`functions.bash:0` every
+        // turn). Round 1 has a persisted hole (crash between assistant-row
+        // and results-row); FIFO claiming would hand round 1 the response
+        // that belongs to round 2. Round 2 must keep its own result.
+        let mut msgs = vec![
+            ChatMessage::user("go"),
+            assistant_with_calls(&["functions.bash:0"]), // round 1: hole
+            ChatMessage::assistant("intermediate"),
+            assistant_with_calls(&["functions.bash:0"]), // round 2
+            tool_msg(&[("functions.bash:0", "round 2 result")]),
+        ];
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.synthesized, 1, "only round 1's hole synthesizes");
+        assert_eq!(r.deduped, 0);
+        // Layout: user, A1, tool(synth), intermediate, A2, tool(real).
+        assert_eq!(msgs.len(), 6);
+        assert!(matches!(
+            msgs[2].content.parts().first(),
+            Some(ContentPart::ToolResponse(tr)) if tr.content.contains("did not complete")
+        ));
+        assert!(
+            matches!(
+                msgs[5].content.parts().first(),
+                Some(ContentPart::ToolResponse(tr)) if tr.content == "round 2 result"
+            ),
+            "round 2 keeps its own real result"
+        );
+    }
+
+    #[test]
+    fn normalize_reframes_leading_stray_instead_of_forward_binding() {
+        // A stray response whose round was summarized away, with its id
+        // reused by a later round (Moonshot indices reset every turn), must
+        // NOT bind forward — that would shadow the round's real result.
+        let mut msgs = vec![
+            tool_msg(&[("functions.bash:0", "stale result")]),
+            ChatMessage::user("go again"),
+            assistant_with_calls(&["functions.bash:0"]),
+            tool_msg(&[("functions.bash:0", "real fresh result")]),
+        ];
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.orphaned, 1, "stray reframes as orphan text");
+        assert_eq!(r.deduped, 0, "real result must not be dropped as dup");
+        assert_eq!(r.synthesized, 0);
+        assert_eq!(msgs.len(), 4);
+        assert!(matches!(
+            msgs[0].content.parts().first(),
+            Some(ContentPart::Text(t)) if t.contains("stale result")
+        ));
+        assert!(
+            matches!(
+                msgs[3].content.parts().first(),
+                Some(ContentPart::ToolResponse(tr)) if tr.content == "real fresh result"
+            ),
+            "the round keeps its own real result"
+        );
+    }
+
+    #[test]
+    fn normalize_preserves_assistant_message_verbatim() {
+        // The rebuild clones assistant rows wholesale: text + tool_calls +
+        // reasoning + options (cache markers) must survive byte-identical.
+        let mut assistant = build_assistant_message_with_tools_and_reasoning(
+            "some text",
+            vec![ToolCall {
+                call_id: "call_1".to_string(),
+                fn_name: "bash".to_string(),
+                fn_arguments: serde_json::json!({"command": "ls"}),
+                thought_signatures: None,
+            }],
+            Some("thinking...".to_string()),
+        );
+        assistant.options = Some(CacheControl::Ephemeral.into());
+        let before = serde_json::to_string(&assistant).unwrap();
+
+        let mut msgs = vec![
+            assistant,
+            ChatMessage::user("interleaved"),
+            tool_msg(&[("call_1", "ok")]),
+        ];
+        normalize_tool_rounds(&mut msgs);
+        assert_eq!(serde_json::to_string(&msgs[0]).unwrap(), before);
+    }
+
+    #[test]
+    fn ensure_trailing_user_covers_assistant_and_system_tails() {
+        // Assistant tail = the prefill 400 (e.g. [system, summary] after a
+        // WholeReplace mid-turn compaction).
+        let out = ensure_trailing_user(vec![
+            ChatMessage::system("sys"),
+            ChatMessage::assistant("[COMPACTED HISTORY] summary"),
+        ]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].role, ChatRole::User);
+
+        let sys_only = ensure_trailing_user(vec![ChatMessage::system("sys")]);
+        assert_eq!(sys_only.len(), 2);
+        assert_eq!(sys_only[1].role, ChatRole::User);
+    }
+
+    #[test]
+    fn ensure_trailing_user_leaves_valid_tails_untouched() {
+        let user_tail = vec![ChatMessage::system("s"), ChatMessage::user("q")];
+        assert_eq!(ensure_trailing_user(user_tail.clone()).len(), 2);
+
+        let tool_tail = vec![
+            ChatMessage::system("s"),
+            assistant_with_calls(&["c1"]),
+            tool_msg(&[("c1", "ok")]),
+        ];
+        assert_eq!(ensure_trailing_user(tool_tail).len(), 3);
+
+        assert!(ensure_trailing_user(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn batch_already_answered_only_for_completed_assistant_tail() {
+        // Answered: trailing assistant with no pending tool_use → skip LLM.
+        let answered = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("q"),
+            ChatMessage::assistant("full answer"),
+        ];
+        assert!(batch_already_answered(&answered));
+
+        // Pending tool round → the turn died mid-way, must continue.
+        let pending = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("q"),
+            assistant_with_calls(&["c1"]),
+        ];
+        assert!(!batch_already_answered(&pending));
+
+        // Unanswered user tail → must run the LLM.
+        let unanswered = vec![ChatMessage::system("s"), ChatMessage::user("q")];
+        assert!(!batch_already_answered(&unanswered));
+
+        // Tool-results tail → mid-round, must continue.
+        let tool_tail = vec![
+            ChatMessage::system("s"),
+            assistant_with_calls(&["c1"]),
+            tool_msg(&[("c1", "ok")]),
+        ];
+        assert!(!batch_already_answered(&tool_tail));
+
+        assert!(!batch_already_answered(&[]));
     }
 
     #[test]

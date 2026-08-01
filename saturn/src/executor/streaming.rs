@@ -16,8 +16,9 @@ use super::message_builder::{
 };
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
-    interrupted_tool_result_payload, is_refusal_stop, partial_turn_to_save, record_tool_outcome,
-    redact_tool_args, stream_chat_options, strip_replayed_reasoning, with_tail_cache_breakpoint,
+    ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, partial_turn_to_save,
+    record_tool_outcome, redact_tool_args, stream_chat_options, strip_replayed_reasoning,
+    with_tail_cache_breakpoint,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -271,6 +272,10 @@ impl ExecutorContext {
                             messages.push(sys);
                         }
                         messages.extend(compacted);
+                        // The rebuilt tail comes straight from the DB and can
+                        // carry broken rounds or foreign call ids just like a
+                        // turn-start load.
+                        self.normalize_history_for_provider(&agent.id, messages);
                         mid_turn_compactions += 1;
                         // History prefix changed — invalidate cached SKILLS section.
                         crate::skills::prompt_cache::invalidate(
@@ -315,10 +320,10 @@ impl ExecutorContext {
             // last message so the prefix (tools+system+history) caches —
             // set on the clone, never persistent `messages`, or markers
             // accumulate across rounds. genai maps this per-provider.
-            // Reasoning strip runs on the clone too — DB history keeps it.
-            let chat_req = ChatRequest::new(with_tail_cache_breakpoint(strip_replayed_reasoning(
-                messages.clone(),
-                dispatch_provider,
+            // Reasoning strip + trailing-role guard run on the clone too —
+            // DB history keeps reasoning and never sees the synthetic turn.
+            let chat_req = ChatRequest::new(with_tail_cache_breakpoint(ensure_trailing_user(
+                strip_replayed_reasoning(messages.clone(), dispatch_provider),
             )))
             .with_tools(tools_def.clone());
             // Some Moonshot models (kimi-k2.7-code) reject an explicit
@@ -1036,6 +1041,50 @@ mod tests {
             src.matches("llm_retry::exit_reconnecting(").count(),
             1,
             "exactly one (gated) exit_reconnecting call expected"
+        );
+    }
+
+    /// Source-grep pin: the outgoing request chain must read
+    /// `with_tail_cache_breakpoint(ensure_trailing_user(strip_replayed_reasoning(…)))`
+    /// — strip first so the guard sees the final tail (strip can drop a
+    /// reasoning-only assistant), breakpoint outermost so the cache marker
+    /// lands on the true last message. Reordering silently reopens the
+    /// assistant-prefill 400.
+    #[test]
+    fn chat_request_chain_guards_trailing_role_in_order() {
+        let src = code_src();
+        assert!(
+            src.contains("with_tail_cache_breakpoint(ensure_trailing_user("),
+            "trailing-role guard must sit inside the cache-breakpoint wrapper"
+        );
+        let guard = src
+            .find("ensure_trailing_user(")
+            .expect("guard must be in the chat_req chain");
+        let strip = src
+            .find("strip_replayed_reasoning(")
+            .expect("strip must be in the chat_req chain");
+        assert!(
+            guard < strip,
+            "guard wraps strip: strip runs first, guard sees its output"
+        );
+    }
+
+    /// Source-grep pin: the mid-turn compaction rebuild must re-run history
+    /// normalization — the compacted tail comes straight from the DB and can
+    /// carry broken tool rounds / foreign call ids exactly like a turn-start
+    /// load. Deleting the call compiles clean; this pins it.
+    #[test]
+    fn mid_turn_rebuild_normalizes_history() {
+        let src = code_src();
+        let extend = src
+            .find("messages.extend(compacted);")
+            .expect("mid-turn rebuild must exist");
+        let norm = src[extend..]
+            .find("normalize_history_for_provider(&agent.id, messages)")
+            .expect("rebuild must be followed by normalize_history_for_provider");
+        assert!(
+            norm < 600,
+            "normalize must run in the rebuild block, before the next LLM call"
         );
     }
 

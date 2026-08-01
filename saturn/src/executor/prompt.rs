@@ -5,21 +5,20 @@ use tracing::warn;
 
 use super::message_builder::{self, build_system_prompt, split_binary_message};
 use super::setup::BatchItem;
-use super::utilities::{
-    coalesce_consecutive_user_messages, repair_orphaned_tool_calls,
-    sanitize_tool_call_ids_for_provider,
-};
+use super::utilities::coalesce_consecutive_user_messages;
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
-    /// Step 3: assemble prompt+history+batch; each message is its own FIFO turn.
+    /// Step 3: assemble prompt+history+batch; each message is its own FIFO
+    /// turn. Also returns how many batch items were newly appended — zero
+    /// means every item was already persisted by a prior partial attempt.
     pub(super) async fn build_message_history(
         &self,
         agent: &Agent,
         batch: &[BatchItem],
         history: Vec<ChatMessage>,
         github: Option<&GithubAuth>,
-    ) -> Result<Vec<ChatMessage>, ExecutorError> {
+    ) -> Result<(Vec<ChatMessage>, usize), ExecutorError> {
         let mut system_prompt = build_system_prompt(
             agent,
             self.workspace_dir.as_deref(),
@@ -67,25 +66,7 @@ impl ExecutorContext {
         let mut messages = vec![ChatMessage::system(system_prompt)];
         messages.extend(history);
 
-        let repairs = repair_orphaned_tool_calls(&mut messages);
-        if repairs > 0 {
-            warn!(agent_id = %agent.id, count = repairs, "Repaired orphaned tool calls in history");
-        }
-
-        // Anthropic rejects tool_use ids outside `^[a-zA-Z0-9_-]+$` (Kimi emits
-        // `functions.<name>:<idx>`); rewritten at load, storage stays raw.
-        let target_is_anthropic = matches!(
-            genai::adapter::AdapterKind::from_model(self.model.as_str()),
-            Ok(genai::adapter::AdapterKind::Anthropic)
-        );
-        let id_rewrites = sanitize_tool_call_ids_for_provider(&mut messages, target_is_anthropic);
-        if id_rewrites > 0 {
-            warn!(
-                agent_id = %agent.id,
-                count = id_rewrites,
-                "Rewrote cross-provider tool_call ids to match Anthropic's strict pattern",
-            );
-        }
+        self.normalize_history_for_provider(&agent.id, &mut messages);
 
         // Skip messages a prior partial attempt persisted; loaded history has them.
         let to_append = select_batch_items_to_append(&self.pool, &agent.id, batch).await?;
@@ -121,7 +102,7 @@ impl ExecutorContext {
             warn!(agent_id = %agent.id, count = merges, "Coalesced adjacent user turns before LLM call");
         }
 
-        Ok(messages)
+        Ok((messages, to_append.len()))
     }
 }
 

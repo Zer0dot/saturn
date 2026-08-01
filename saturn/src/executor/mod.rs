@@ -291,9 +291,27 @@ impl ExecutorContext {
         // Re-resolved every turn so connect/disconnect takes effect immediately.
         let github = self.resolve_github_auth(&agent.id).await;
 
-        let mut messages = self
+        let (mut messages, appended) = self
             .build_message_history(&agent, &batch, history, github.as_ref())
             .await?;
+
+        // Re-dispatch of a batch a prior attempt fully persisted AND answered
+        // (halt/crash struck before mark-processed): calling the LLM would
+        // send a request ending in that assistant answer (prefill 400) and
+        // generate a spurious extra turn. Mark processed and end. The
+        // delivery check keeps a later message's answer (e.g. an
+        // urgency-jumped priority turn) from being mistaken for this batch's.
+        if appended == 0 && utilities::batch_already_answered(&messages) {
+            let batch_ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
+            if !db::has_delivery_after_batch(&self.pool, &agent.id, &batch_ids).await? {
+                info!(
+                    agent_id = %agent.id,
+                    batch_len = batch.len(),
+                    "Batch already persisted and answered by a prior attempt; skipping LLM call"
+                );
+                return self.post_turn_cleanup(&agent, &batch, false).await;
+            }
+        }
 
         let interrupted = self
             .run_tool_loop(&agent, &mut messages, &mut interrupt_rx, github.as_ref())

@@ -126,6 +126,37 @@ pub fn pick_tail_split(history: &[ChatMessage], tail_tokens: usize) -> Option<us
         idx -= 1;
     }
 
+    // A row interleaved mid-round (concurrent history writer) defeats the
+    // Tool-walkback above: the tail could keep a tool_result whose tool_use
+    // falls in the summarized prefix — a durable orphan the API rejects.
+    // Pull the split back to the owning assistant of any such response.
+    // Ownership is nearest-preceding: ids repeat across rounds (Moonshot's
+    // `functions.<name>:<idx>`), and the earliest same-id round would drag
+    // the split to round 1, degrading every compaction to WholeReplace.
+    let owners = tool_call_owners(history);
+    loop {
+        let mut stranded: Option<usize> = None;
+        for (j, m) in history.iter().enumerate().skip(idx) {
+            for p in m.content.parts() {
+                if let genai::chat::ContentPart::ToolResponse(tr) = p {
+                    let owner = owners
+                        .get(tr.call_id.as_str())
+                        .and_then(|list| list.iter().rev().find(|&&o| o < j))
+                        .copied();
+                    if let Some(o) = owner {
+                        if o < idx {
+                            stranded = Some(stranded.map_or(o, |s| s.min(o)));
+                        }
+                    }
+                }
+            }
+        }
+        match stranded {
+            Some(o) => idx = o,
+            None => break,
+        }
+    }
+
     if idx == 0 {
         return None;
     }
@@ -136,6 +167,22 @@ pub fn pick_tail_split(history: &[ChatMessage], tail_tokens: usize) -> Option<us
     }
 
     Some(idx)
+}
+
+/// Ascending indices of assistant messages carrying each call_id's tool_use.
+fn tool_call_owners(history: &[ChatMessage]) -> std::collections::HashMap<&str, Vec<usize>> {
+    let mut owners: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, m) in history.iter().enumerate() {
+        if m.role != ChatRole::Assistant {
+            continue;
+        }
+        for p in m.content.parts() {
+            if let genai::chat::ContentPart::ToolCall(tc) = p {
+                owners.entry(tc.call_id.as_str()).or_default().push(i);
+            }
+        }
+    }
+    owners
 }
 
 /// What `compact_history` will do with the current history.

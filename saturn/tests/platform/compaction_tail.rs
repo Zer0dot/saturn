@@ -129,6 +129,231 @@ fn pick_tail_split_walks_back_over_tool_response() {
     );
 }
 
+#[test]
+fn pick_tail_split_pulls_back_past_interleaved_round() {
+    // A row interleaved mid-round (concurrent history writer) sits between
+    // the tool_use and its result. The Tool-walkback alone stops at that row,
+    // stranding the result in the tail with its tool_use summarized away — a
+    // durable orphan the API rejects. The split must land on the owner.
+    let history = vec![
+        user_msg(&padding(5_000)),
+        assistant_text(&padding(5_000)),
+        user_msg(&padding(5_000)),
+        assistant_tool_call("call_1", "bash"),
+        user_msg("[notice] system prompt changed"),
+        tool_response("call_1", &padding(100)),
+        assistant_text("final answer"),
+    ];
+
+    let split = pick_tail_split(&history, 50).expect("should split");
+    assert!(
+        split <= 3,
+        "tail keeps the round's tool_use (idx 3); got split={split}"
+    );
+}
+
+#[test]
+fn pick_tail_split_keeps_tail_rounds_with_repeated_ids() {
+    // Moonshot-shaped ids repeat across rounds. A tail response whose true
+    // (nearest-preceding) owner is also in the tail must not drag the split
+    // back to the FIRST same-id round — that degrades every compaction of
+    // such histories to WholeReplace.
+    let history = vec![
+        user_msg(&padding(5_000)),
+        assistant_tool_call("functions.bash:0", "bash"),
+        tool_response("functions.bash:0", "round 1 result"),
+        user_msg(&padding(5_000)),
+        assistant_tool_call("functions.bash:0", "bash"),
+        tool_response("functions.bash:0", &padding(100)),
+        assistant_text("final answer"),
+    ];
+
+    let split = pick_tail_split(&history, 50).expect("should split");
+    assert_eq!(
+        split, 4,
+        "tail starts at the round whose response it holds, not round 1"
+    );
+}
+
+#[tokio::test]
+async fn prefix_compaction_remaps_live_fork_snapshots() {
+    // Seqs are AUTOINCREMENT: reinserted tail rows all sit above any
+    // pre-compaction bound, so an unremapped fork would inherit an EMPTY
+    // view. The remap must keep the fork's logical view: summary + tail
+    // rows that were within its old bound.
+    let pool = test_pool().await;
+    let parent = db::create_agent(
+        &pool,
+        "remap-parent",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for (label, m) in [
+        ("user", user_msg("u1")),
+        ("self", assistant_text("a1")),
+        ("user", user_msg("u2")),
+        ("self", assistant_text("a2")),
+        ("self", assistant_text("a3")),
+    ] {
+        db::append_history_message(&pool, &parent.id, &m, None, Some(label))
+            .await
+            .unwrap();
+    }
+    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
+
+    // Fork snapshotted up to a2 (4th row) — sees [u1, a1, u2, a2] inherited.
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        "remap-fork",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &parent.id,
+        Some(rowids[3]),
+    )
+    .await
+    .unwrap();
+
+    // Compact keeping [a2, a3] as the tail.
+    db::replace_history_prefix_with_summary(
+        &pool,
+        &parent.id,
+        &assistant_text("summary of u1/a1/u2"),
+        rowids[3],
+    )
+    .await
+    .unwrap();
+
+    let view = db::get_history_messages(&pool, &fork.id).await.unwrap();
+    let texts: Vec<String> = view
+        .iter()
+        .map(|m| match m.content.parts().first() {
+            Some(ContentPart::Text(t)) => t.clone(),
+            other => panic!("expected text part, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["summary of u1/a1/u2".to_string(), "a2".to_string()],
+        "fork must see summary + the tail rows inside its old bound"
+    );
+}
+
+#[tokio::test]
+async fn prefix_compaction_maps_pre_tail_snapshot_to_summary() {
+    // Fork bound entirely inside the summarized prefix → its view becomes
+    // just the summary, never an empty inherited slice.
+    let pool = test_pool().await;
+    let parent = db::create_agent(
+        &pool,
+        "pretail-parent",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for m in [
+        user_msg("u1"),
+        assistant_text("a1"),
+        user_msg("u2"),
+        assistant_text("a2"),
+    ] {
+        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        "pretail-fork",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &parent.id,
+        Some(rowids[1]),
+    )
+    .await
+    .unwrap();
+
+    db::replace_history_prefix_with_summary(&pool, &parent.id, &assistant_text("S"), rowids[2])
+        .await
+        .unwrap();
+
+    let view = db::get_history_messages(&pool, &fork.id).await.unwrap();
+    assert_eq!(view.len(), 1, "pre-tail bound maps to the summary row");
+    assert!(matches!(
+        view[0].content.parts().first(),
+        Some(ContentPart::Text(t)) if t == "S"
+    ));
+}
+
+#[tokio::test]
+async fn whole_replace_remaps_fork_snapshots_to_summary() {
+    let pool = test_pool().await;
+    let parent = db::create_agent(
+        &pool,
+        "whole-parent",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for m in [user_msg("u1"), assistant_text("a1")] {
+        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        "whole-fork",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &parent.id,
+        Some(rowids[1]),
+    )
+    .await
+    .unwrap();
+
+    db::replace_history_with_summary(&pool, &parent.id, &assistant_text("W"))
+        .await
+        .unwrap();
+
+    let view = db::get_history_messages(&pool, &fork.id).await.unwrap();
+    assert_eq!(view.len(), 1);
+    assert!(matches!(
+        view[0].content.parts().first(),
+        Some(ContentPart::Text(t)) if t == "W"
+    ));
+}
+
 #[tokio::test]
 async fn replace_history_prefix_with_summary_keeps_tail_verbatim() {
     // View becomes [summary, ...tail]; tail rows keep from_label/created_at verbatim.
