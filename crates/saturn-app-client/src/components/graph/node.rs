@@ -34,6 +34,7 @@ pub fn NodeCircle(
     current_user_color: Option<String>,
     is_ephemeral: bool,
     box_selected: bool,
+    in_drag_group: bool,
     avatar: Option<(String, bool)>,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
@@ -109,9 +110,10 @@ pub fn NodeCircle(
 
     let tooltip = format!("{title} | {} | inbox: {}", status.label(), inbox_count);
 
-    // No CSS transition during local drag or the node lags behind the cursor.
+    // No CSS transition while locally dragged (handle or group member): the
+    // per-mousemove transform churn starves the transition and the dot freezes.
     let is_dragging = ui.read().dragging_node.as_deref() == Some(id.as_str());
-    let transition = if is_dragging {
+    let transition = if is_dragging || in_drag_group {
         "transition: none;"
     } else {
         "transition: transform 50ms linear;"

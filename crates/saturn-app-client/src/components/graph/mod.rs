@@ -53,6 +53,7 @@ pub fn GraphLayer() -> Element {
     // creating_node or restoring_agent arms click-to-place → ghost shows for both.
     let placing = ui_read.creating_node.is_some() || ui_read.restoring_agent.is_some();
     let camera = ui_read.camera.clone();
+    let dragging_node = ui_read.dragging_node.clone();
     drop(ui_read);
 
     // Hoisted out of the loop so per-signal writes don't re-render every node.
@@ -156,6 +157,7 @@ pub fn GraphLayer() -> Element {
                 current_user_color: current_user_color.clone(),
                 is_ephemeral: node.is_ephemeral(),
                 box_selected: box_selected.contains(&node.id),
+                in_drag_group: in_drag_group(dragging_node.as_deref(), &box_selected, &node.id),
                 avatar: graph_read.avatar_for(&node.id),
             }
         }
@@ -207,6 +209,14 @@ pub fn GraphLayer() -> Element {
     }
 }
 
+/// True when `node_id` rides the active group drag: the drag handle and the
+/// node are both selection members. Passed to `NodeCircle` as a prop — a
+/// `box_select` read there would subscribe every node to per-mousemove
+/// `shift_menu` writes.
+fn in_drag_group(dragging: Option<&str>, selected: &HashSet<String>, node_id: &str) -> bool {
+    dragging.is_some_and(|handle| selected.contains(handle)) && selected.contains(node_id)
+}
+
 /// Placement ghost anchor: live pointer position, or viewport center if the
 /// pointer has never moved (origin `(0, 0)`) — avoids pinning to the corner.
 fn ghost_screen_anchor(last_x: f64, last_y: f64, viewport_w: f64, viewport_h: f64) -> (f64, f64) {
@@ -240,6 +250,37 @@ fn viewport_size() -> (f64, f64) {
 mod tests {
     use super::*;
     use crate::models::Camera;
+
+    fn selection(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn drag_group_covers_every_member_when_handle_is_selected() {
+        let sel = selection(&["a", "b"]);
+        assert!(in_drag_group(Some("a"), &sel, "a"));
+        assert!(in_drag_group(Some("a"), &sel, "b"));
+        assert!(!in_drag_group(Some("a"), &sel, "c"));
+    }
+
+    #[test]
+    fn solo_drag_of_unselected_handle_is_not_a_group_drag() {
+        let sel = selection(&["a", "b"]);
+        assert!(!in_drag_group(Some("z"), &sel, "a"));
+        assert!(!in_drag_group(Some("z"), &sel, "z"));
+    }
+
+    #[test]
+    fn selection_at_rest_has_no_drag_group() {
+        let sel = selection(&["a", "b"]);
+        assert!(!in_drag_group(None, &sel, "a"));
+    }
+
+    #[test]
+    fn empty_selection_never_forms_a_drag_group() {
+        let sel = HashSet::new();
+        assert!(!in_drag_group(Some("a"), &sel, "a"));
+    }
 
     #[test]
     fn ghost_anchor_uses_live_pointer_position() {
