@@ -25,6 +25,27 @@ impl BoxSelectState {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+
+    /// Node press: a selected node becomes a group-drag handle (selection and
+    /// menu survive); any other node dismisses the selection. Returns whether
+    /// the press starts a group drag.
+    pub fn begin_node_drag(&mut self, node_id: &str) -> bool {
+        if self.selected.contains(node_id) {
+            return true;
+        }
+        if !self.is_inactive() {
+            self.clear();
+        }
+        false
+    }
+
+    /// Translates the open menu anchor (canvas-frame coords); no-op when closed.
+    pub fn shift_menu(&mut self, dx: f64, dy: f64) {
+        if let Some(anchor) = self.menu.as_mut() {
+            anchor.x += dx;
+            anchor.y += dy;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +252,64 @@ mod tests {
             ..Default::default()
         };
         assert!(!menu_only.is_inactive());
+    }
+
+    #[test]
+    fn begin_node_drag_on_member_keeps_selection_and_menu() {
+        let mut state = BoxSelectState {
+            selected: HashSet::from(["a".to_string(), "b".to_string()]),
+            menu: Some(BoxMenuAnchor {
+                x: 10.0,
+                y: 20.0,
+                side: MenuSide::Right,
+            }),
+            ..Default::default()
+        };
+        assert!(state.begin_node_drag("a"));
+        assert_eq!(state.selected.len(), 2);
+        assert!(state.menu.is_some());
+    }
+
+    #[test]
+    fn begin_node_drag_on_non_member_clears() {
+        let mut state = BoxSelectState {
+            selected: HashSet::from(["a".to_string()]),
+            menu: Some(BoxMenuAnchor {
+                x: 10.0,
+                y: 20.0,
+                side: MenuSide::Right,
+            }),
+            ..Default::default()
+        };
+        assert!(!state.begin_node_drag("z"));
+        assert!(state.is_inactive());
+    }
+
+    #[test]
+    fn begin_node_drag_on_inactive_state_is_solo() {
+        let mut state = BoxSelectState::default();
+        assert!(!state.begin_node_drag("a"));
+        assert!(state.is_inactive());
+    }
+
+    #[test]
+    fn shift_menu_translates_open_anchor_only() {
+        let mut state = BoxSelectState {
+            menu: Some(BoxMenuAnchor {
+                x: 10.0,
+                y: 20.0,
+                side: MenuSide::Left,
+            }),
+            ..Default::default()
+        };
+        state.shift_menu(5.0, -3.0);
+        let anchor = state.menu.clone().unwrap();
+        assert_eq!((anchor.x, anchor.y), (15.0, 17.0));
+        assert_eq!(anchor.side, MenuSide::Left);
+
+        let mut closed = BoxSelectState::default();
+        closed.shift_menu(5.0, -3.0);
+        assert!(closed.menu.is_none());
     }
 
     #[test]

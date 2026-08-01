@@ -202,6 +202,7 @@ pub struct OverlayFlags {
     pub lightbox_open: bool,
     pub tutorial_launched: bool,
     pub box_select_active: bool,
+    pub dragging_node: bool,
     pub agent_launcher_open: bool,
     pub creating_node: bool,
     pub restoring_agent: bool,
@@ -218,8 +219,14 @@ pub fn resolve_escape(f: &OverlayFlags) -> EscapeOutcome {
         return EscapeOutcome::Ignore;
     }
     // Most-transient overlay wins: an open marquee/menu dies before panels.
+    // Inert mid-drag: group membership derives from the selection, so a
+    // dismissal would strand every non-handle member pinned.
     if f.box_select_active {
-        return EscapeOutcome::DismissBoxSelect;
+        return if f.dragging_node {
+            EscapeOutcome::Ignore
+        } else {
+            EscapeOutcome::DismissBoxSelect
+        };
     }
     if f.agent_launcher_open {
         EscapeOutcome::CloseLauncher
@@ -250,6 +257,7 @@ mod tests {
             lightbox_open: false,
             tutorial_launched: false,
             box_select_active: false,
+            dragging_node: false,
             agent_launcher_open: false,
             creating_node: false,
             restoring_agent: false,
@@ -462,6 +470,20 @@ mod tests {
     #[test]
     fn resolve_escape_all_false_opens_settings() {
         assert_eq!(resolve_escape(&no_overlays()), EscapeOutcome::OpenSettings);
+    }
+
+    #[test]
+    fn resolve_escape_is_inert_for_box_select_mid_drag() {
+        let mut f = no_overlays();
+        f.box_select_active = true;
+        f.dragging_node = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::Ignore);
+        f.dragging_node = false;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::DismissBoxSelect);
+        // Inertness needs the conjunction: a solo drag doesn't gate Escape.
+        f.box_select_active = false;
+        f.dragging_node = true;
+        assert_eq!(resolve_escape(&f), EscapeOutcome::OpenSettings);
     }
 
     #[test]

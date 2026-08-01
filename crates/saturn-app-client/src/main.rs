@@ -287,6 +287,7 @@ fn App() -> Element {
                             lightbox_open: lightbox.read().url.is_some(),
                             tutorial_launched: tutorial.read().launched,
                             box_select_active: !box_select.read().is_inactive(),
+                            dragging_node: ui_r.dragging_node.is_some(),
                             agent_launcher_open: ui_r.agent_launcher_open,
                             creating_node: ui_r.creating_node.is_some(),
                             restoring_agent: ui_r.restoring_agent.is_some(),

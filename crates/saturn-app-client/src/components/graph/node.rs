@@ -318,8 +318,9 @@ pub fn NodeCircle(
                 onmousedown: move |evt| {
                     evt.stop_propagation();
                     // Suppressed canvas mousedown can't dismiss — do it here.
+                    // A selected node becomes a group-drag handle instead.
                     if !box_select.peek().is_inactive() {
-                        box_select.write().clear();
+                        box_select.write().begin_node_drag(&node_id_down);
                     }
                     if is_ephemeral {
                         return;

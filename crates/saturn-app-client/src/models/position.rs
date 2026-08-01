@@ -100,6 +100,49 @@ impl NodePositions {
     pub fn insert(&mut self, id: String, pos: Position) {
         self.positions.insert(id, pos);
     }
+
+    /// Rigid group translate for a drag: pins + kills momentum on each moved
+    /// node. Absent ids are skipped, never created — a node removed mid-drag
+    /// must not respawn at the origin. Returns final coords for broadcast.
+    pub fn translate_group<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a String>,
+        dx: f64,
+        dy: f64,
+    ) -> Vec<(String, f64, f64)> {
+        let mut moved = Vec::new();
+        for id in ids {
+            let Some(p) = self.positions.get_mut(id) else {
+                continue;
+            };
+            p.x += dx;
+            p.y += dy;
+            p.vx = 0.0;
+            p.vy = 0.0;
+            p.pinned = true;
+            moved.push((id.clone(), p.x, p.y));
+        }
+        moved
+    }
+
+    /// Drag-end counterpart: unpin + kill momentum so physics resumes cleanly.
+    /// Returns final coords for broadcast.
+    pub fn release_group<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a String>,
+    ) -> Vec<(String, f64, f64)> {
+        let mut released = Vec::new();
+        for id in ids {
+            let Some(p) = self.positions.get_mut(id) else {
+                continue;
+            };
+            p.vx = 0.0;
+            p.vy = 0.0;
+            p.pinned = false;
+            released.push((id.clone(), p.x, p.y));
+        }
+        released
+    }
 }
 
 #[cfg(test)]
@@ -192,5 +235,58 @@ mod tests {
     fn rekey_for_broadcast_none_when_no_entry_exists() {
         let mut np = NodePositions::default();
         assert_eq!(np.rekey_for_broadcast("local-1", "uuid-1"), None);
+    }
+
+    #[test]
+    fn translate_group_preserves_relative_offsets_across_steps() {
+        let mut np = NodePositions::default();
+        np.insert("a".into(), moving(0.0, 0.0));
+        np.insert("b".into(), moving(10.0, 5.0));
+        let ids = ["a".to_string(), "b".to_string()];
+        np.translate_group(&ids, 3.0, -1.0);
+        np.translate_group(&ids, -0.5, 2.5);
+        let (ax, ay) = np.xy("a").unwrap();
+        let (bx, by) = np.xy("b").unwrap();
+        assert_eq!((bx - ax, by - ay), (10.0, 5.0));
+        assert_eq!((ax, ay), (2.5, 1.5));
+    }
+
+    #[test]
+    fn translate_group_pins_and_zeroes_velocity() {
+        let mut np = NodePositions::default();
+        np.insert("a".into(), moving(1.0, 2.0));
+        let moved = np.translate_group(&["a".to_string()], 1.0, 1.0);
+        assert_eq!(moved, vec![("a".to_string(), 2.0, 3.0)]);
+        let p = &np.positions["a"];
+        assert_eq!((p.vx, p.vy), (0.0, 0.0));
+        assert!(p.pinned);
+    }
+
+    #[test]
+    fn translate_group_skips_absent_ids() {
+        let mut np = NodePositions::default();
+        np.insert("a".into(), Position::at(1.0, 1.0));
+        let moved = np.translate_group(&["a".to_string(), "gone".to_string()], 1.0, 0.0);
+        assert_eq!(moved, vec![("a".to_string(), 2.0, 1.0)]);
+        assert!(!np.positions.contains_key("gone"));
+    }
+
+    #[test]
+    fn release_group_unpins_and_reports_final_coords() {
+        let mut np = NodePositions::default();
+        np.insert(
+            "a".into(),
+            Position {
+                pinned: true,
+                vx: 3.0,
+                vy: -2.0,
+                ..Position::at(4.0, 5.0)
+            },
+        );
+        let released = np.release_group(&["a".to_string(), "gone".to_string()]);
+        assert_eq!(released, vec![("a".to_string(), 4.0, 5.0)]);
+        let p = &np.positions["a"];
+        assert!(!p.pinned);
+        assert_eq!((p.vx, p.vy), (0.0, 0.0));
     }
 }

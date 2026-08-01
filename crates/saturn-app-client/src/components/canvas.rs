@@ -154,31 +154,57 @@ pub fn Canvas() -> Element {
                     let dy = my - last_y;
                     let world_dx = dx / zoom;
                     let world_dy = dy / zoom;
-                    let is_agent = graph.read().nodes.contains_key(&node_id);
-                    let mut pos_w = positions.write();
-                    let pos = pos_w.positions.entry(node_id.clone()).or_default();
-                    pos.x += world_dx;
-                    pos.y += world_dy;
-                    pos.vx = 0.0;
-                    pos.vy = 0.0;
-                    if is_agent {
-                        pos.pinned = true;
-                    }
-                    let (nx, ny) = (pos.x, pos.y);
-                    drop(pos_w);
+                    // Bound first: an inline peek in the scrutinee would hold
+                    // its guard into the body, panicking on the menu write.
+                    let group = drag_group(&box_select.peek(), &node_id);
+                    if let Some(group_ids) = group {
+                        // Rigid group move: same delta each node keeps offsets.
+                        let moved =
+                            positions.write().translate_group(&group_ids, world_dx, world_dy);
+                        // Menu rides along in screen space.
+                        box_select.write().shift_menu(dx, dy);
+                        let now = js_sys::Date::now();
+                        if now - last_position_send() >= 33.0 {
+                            last_position_send.set(now);
+                            for (id, x, y) in moved {
+                                ws::send_message(
+                                    &ws_socket,
+                                    &ws::ClientMessage::PositionUpdate {
+                                        node_id: id,
+                                        x,
+                                        y,
+                                        pinned: true,
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        let is_agent = graph.read().nodes.contains_key(&node_id);
+                        let mut pos_w = positions.write();
+                        let pos = pos_w.positions.entry(node_id.clone()).or_default();
+                        pos.x += world_dx;
+                        pos.y += world_dy;
+                        pos.vx = 0.0;
+                        pos.vy = 0.0;
+                        if is_agent {
+                            pos.pinned = true;
+                        }
+                        let (nx, ny) = (pos.x, pos.y);
+                        drop(pos_w);
 
-                    let now = js_sys::Date::now();
-                    if now - last_position_send() >= 33.0 {
-                        last_position_send.set(now);
-                        ws::send_message(
-                            &ws_socket,
-                            &ws::ClientMessage::PositionUpdate {
-                                node_id,
-                                x: nx,
-                                y: ny,
-                                pinned: true,
-                            },
-                        );
+                        let now = js_sys::Date::now();
+                        if now - last_position_send() >= 33.0 {
+                            last_position_send.set(now);
+                            ws::send_message(
+                                &ws_socket,
+                                &ws::ClientMessage::PositionUpdate {
+                                    node_id,
+                                    x: nx,
+                                    y: ny,
+                                    pinned: true,
+                                },
+                            );
+                        }
                     }
                     let mut p = pointer.write();
                     p.last_mouse_x = mx;
@@ -332,26 +358,37 @@ pub fn Canvas() -> Element {
                 } else if ui_w.dragging_node.is_some() {
                     let node_id = ui_w.dragging_node.take().unwrap();
                     // SimLoop broadcasts settle-diff once the sim reaches equilibrium.
-                    ui_w.pending_settle_broadcast = ui_w.drag_snapshot.is_some();
+                    let moved = ui_w.drag_snapshot.is_some();
+                    ui_w.pending_settle_broadcast = moved;
                     drop(ui_w);
-                    // Unpin so physics resumes after release.
-                    let (x, y) = {
-                        let mut pos_w = positions.write();
-                        let pos = pos_w.positions.entry(node_id.clone()).or_default();
-                        pos.vx = 0.0;
-                        pos.vy = 0.0;
-                        pos.pinned = false;
-                        (pos.x, pos.y)
+                    // Unpin so physics resumes after release. Group release keeps
+                    // the selection + menu so delete-after-move still works.
+                    let group = drag_group(&box_select.peek(), &node_id);
+                    let released = match group {
+                        // Unmoved press = click: stripping the group's pins and
+                        // spamming N unpin broadcasts would undo placements.
+                        Some(_) if !moved => Vec::new(),
+                        Some(group_ids) => positions.write().release_group(&group_ids),
+                        None => {
+                            let mut pos_w = positions.write();
+                            let pos = pos_w.positions.entry(node_id.clone()).or_default();
+                            pos.vx = 0.0;
+                            pos.vy = 0.0;
+                            pos.pinned = false;
+                            vec![(node_id, pos.x, pos.y)]
+                        }
                     };
-                    ws::send_message(
-                        &ws_socket,
-                        &ws::ClientMessage::PositionUpdate {
-                            node_id,
-                            x,
-                            y,
-                            pinned: false,
-                        },
-                    );
+                    for (id, x, y) in released {
+                        ws::send_message(
+                            &ws_socket,
+                            &ws::ClientMessage::PositionUpdate {
+                                node_id: id,
+                                x,
+                                y,
+                                pinned: false,
+                            },
+                        );
+                    }
                     // Wake the sim so forces settle after the drag.
                     sim.write().running = true;
 
@@ -379,9 +416,36 @@ pub fn Canvas() -> Element {
                 let mut ui_w = ui.write();
                 ui_w.panning = false;
                 let drag_id = ui_w.dragging_node.take();
+                // Cancel consumes the settle baseline: a stale snapshot would
+                // turn the next unmoved click into a release + settle-diff of
+                // the cancelled drag's deltas.
+                let moved = drag_id.is_some() && ui_w.drag_snapshot.take().is_some();
+                if drag_id.is_some() {
+                    ui_w.pending_settle_broadcast = false;
+                }
                 drop(ui_w);
                 if let Some(id) = drag_id {
-                    if let Some(pos) = positions.write().positions.get_mut(&id) {
+                    // Group cancel unpins everything: `pinned_node` tracks one
+                    // id, so a stale multi-pin would never be released. Remotes
+                    // mirrored pinned:true mid-drag — tell them too. An unmoved
+                    // press pinned nothing, so there is nothing to release.
+                    let group = drag_group(&box_select.peek(), &id);
+                    if let Some(group_ids) = group {
+                        if moved {
+                            let released = positions.write().release_group(&group_ids);
+                            for (node_id, x, y) in released {
+                                ws::send_message(
+                                    &ws_socket,
+                                    &ws::ClientMessage::PositionUpdate {
+                                        node_id,
+                                        x,
+                                        y,
+                                        pinned: false,
+                                    },
+                                );
+                            }
+                        }
+                    } else if let Some(pos) = positions.write().positions.get_mut(&id) {
                         pos.vx = 0.0;
                         pos.vy = 0.0;
                     }
@@ -454,6 +518,13 @@ fn clamp_zoom(z: f64) -> f64 {
     z.clamp(0.5, 5.0)
 }
 
+/// A box-selected drag handle moves the whole selection; else solo drag.
+fn drag_group(bs: &BoxSelectState, handle: &str) -> Option<Vec<String>> {
+    bs.selected
+        .contains(handle)
+        .then(|| bs.selected.iter().cloned().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +542,18 @@ mod tests {
     #[test]
     fn clamp_zoom_passes_mid_range_through() {
         assert_eq!(clamp_zoom(2.0), 2.0);
+    }
+
+    #[test]
+    fn drag_group_only_for_selected_handles() {
+        let bs = BoxSelectState {
+            selected: std::collections::HashSet::from(["a".to_string(), "b".to_string()]),
+            ..Default::default()
+        };
+        let mut group = drag_group(&bs, "a").unwrap();
+        group.sort();
+        assert_eq!(group, vec!["a".to_string(), "b".to_string()]);
+        assert!(drag_group(&bs, "z").is_none());
+        assert!(drag_group(&BoxSelectState::default(), "a").is_none());
     }
 }
