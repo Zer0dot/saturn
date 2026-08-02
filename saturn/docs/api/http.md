@@ -506,11 +506,16 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "title": "string",
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
-  "system_prompt": "string",       // optional, per-agent system prompt addendum
+  "system_prompt": "string",       // optional, per-agent system prompt addendum (stored raw)
   "model": "string",               // optional, model id OR namespaced genai string
   "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
 }
 ```
+
+`system_prompt` is stored verbatim here. The `{{$SHARED/…}}` / `{{$WS/…}}`
+file-include markers are expanded only by the agent-side `spawn_agent` tool
+(they resolve against a spawning agent's workspace, which REST callers lack) —
+via REST they stay literal.
 
 The `model` field accepts the same value space as `POST /settings/tier-models`:
 - A built-in id from `GET /models` — a provider-recognized model name (`claude-opus-4-8`, `kimi-k3`). There are no client-side floating aliases; Anthropic's undated ids float to the newest snapshot provider-side.

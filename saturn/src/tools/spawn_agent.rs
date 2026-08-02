@@ -34,13 +34,140 @@ pub(super) fn resolve_cascade_flags(
     }
 }
 
-/// Normalizes the optional `system_prompt` arg: trims, treats blank/absent as
-/// `None` so a blank field never stores an empty addendum.
+/// Trims and drops blank → `None`; shared by the raw-arg and post-expansion
+/// paths so a blank field never stores an empty addendum.
+pub(super) fn normalize_prompt(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Normalizes the optional `system_prompt` arg before include expansion.
 pub(super) fn parse_system_prompt(args: &Value) -> Option<&str> {
-    args.get("system_prompt")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    normalize_prompt(args.get("system_prompt").and_then(|v| v.as_str()))
+}
+
+/// Cap on the expanded system prompt; keeps includes from bloating every turn.
+/// Only enforced once an include actually expands, so plain prompts stay uncapped.
+const MAX_EXPANDED_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Expands `{{$SHARED/<file>}}` / `{{$WS/<file>}}` markers by inlining file
+/// contents once at spawn (snapshot); any other `{{...}}` passes verbatim.
+pub(super) fn expand_prompt_includes(
+    prompt: &str,
+    workspace_dir: Option<&std::path::Path>,
+    shared_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    let mut expanded_any = false;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            // Unclosed marker: keep the tail verbatim.
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let inner = after[..end].trim();
+        // An include triggers only on an exact `$SHARED/` / `$WS/` prefix;
+        // everything else (incl. `$WSDL`, `$shared/…`) passes through verbatim.
+        if let Some(rel) = inner.strip_prefix("$SHARED/") {
+            out.push_str(&read_include("$SHARED", shared_dir, rel)?);
+            expanded_any = true;
+            enforce_prompt_cap(&out)?;
+        } else if let Some(rel) = inner.strip_prefix("$WS/") {
+            out.push_str(&read_include("$WS", workspace_dir, rel)?);
+            expanded_any = true;
+            enforce_prompt_cap(&out)?;
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &rest[start + 2 + end + 2..];
+    }
+    out.push_str(rest);
+    // Once any include fired, the whole expansion is capped — including literal
+    // text before/between/after markers that the per-include checks skip.
+    if expanded_any {
+        enforce_prompt_cap(&out)?;
+    }
+    Ok(out)
+}
+
+fn enforce_prompt_cap(out: &str) -> Result<(), String> {
+    if out.len() > MAX_EXPANDED_PROMPT_BYTES {
+        return Err(format!(
+            "Expanded system_prompt exceeds {MAX_EXPANDED_PROMPT_BYTES} bytes. Trim the included files."
+        ));
+    }
+    Ok(())
+}
+
+/// Real filesystem path behind an open fd; lets `read_include` re-verify
+/// containment *after* open so a symlink swapped in post-canonicalize can't
+/// redirect the read. Linux-primary; the macOS branch is dev-only best-effort.
+#[cfg(target_os = "linux")]
+fn fd_real_path(
+    file: &std::fs::File,
+    _fallback: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fd_real_path(
+    _file: &std::fs::File,
+    fallback: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    fallback.canonicalize()
+}
+
+/// Reads one include target with lexical + open-then-verify containment under
+/// `base`, bounding the per-file read so no single file can OOM the process.
+fn read_include(alias: &str, base: Option<&std::path::Path>, rel: &str) -> Result<String, String> {
+    use std::io::Read;
+    let Some(base) = base else {
+        return Err(format!(
+            "Include {alias}/{rel} unavailable: workspace isolation is disabled on this canvas"
+        ));
+    };
+    if rel.is_empty() {
+        return Err(format!("Include {alias}/ rejected: missing filename"));
+    }
+    let rel_path = std::path::Path::new(rel);
+    let lexical_ok = rel_path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !lexical_ok {
+        return Err(format!(
+            "Include {alias}/{rel} rejected: path escapes {alias}"
+        ));
+    }
+    let canon_base = base
+        .canonicalize()
+        .map_err(|e| format!("Include {alias}/{rel} failed: {alias} unavailable ({e})"))?;
+    let target = canon_base.join(rel_path);
+    let file =
+        std::fs::File::open(&target).map_err(|e| format!("Include {alias}/{rel} failed: {e}"))?;
+    let real =
+        fd_real_path(&file, &target).map_err(|e| format!("Include {alias}/{rel} failed: {e}"))?;
+    if !real.starts_with(&canon_base) {
+        return Err(format!(
+            "Include {alias}/{rel} rejected: path escapes {alias}"
+        ));
+    }
+    // take() bounds the read regardless of on-disk size; check size before
+    // UTF-8 so an over-cap file reports the cap, not a confusing decode error.
+    let mut bytes = Vec::new();
+    file.take(MAX_EXPANDED_PROMPT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Include {alias}/{rel} failed: {e}"))?;
+    if bytes.len() > MAX_EXPANDED_PROMPT_BYTES {
+        return Err(format!(
+            "Expanded system_prompt exceeds {MAX_EXPANDED_PROMPT_BYTES} bytes. Trim the included files."
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("Include {alias}/{rel} failed: not valid UTF-8"))
 }
 
 pub fn tool() -> Tool {
@@ -84,7 +211,7 @@ pub fn tool() -> Tool {
                 },
                 "system_prompt": {
                     "type": "string",
-                    "description": "Persistent custom instructions appended to the child's system prompt on every turn (after the global addendum). Use for a durable role/persona or standing constraints the child should always follow — not for one-off task details, which belong in `message`."
+                    "description": "Persistent custom instructions appended to the child's system prompt on every turn (after the global addendum). Use for a durable role/persona or standing constraints the child should always follow — not for one-off task details, which belong in `message`. Supports file includes: `{{$SHARED/<file>}}` and `{{$WS/<file>}}` are replaced with that file's contents once at spawn (snapshot — later edits to the file don't affect the agent). Paths resolve against YOUR (the spawning agent's) shared/private workspace, not the child's."
                 }
             },
             "required": ["title", "message"]
@@ -107,7 +234,15 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'message'".into());
     };
     let role = args.get("role").and_then(|v| v.as_str());
-    let system_prompt = parse_system_prompt(args);
+    let expanded_prompt = match parse_system_prompt(args)
+        .map(|sp| expand_prompt_includes(sp, ctx.workspace_dir, ctx.shared_dir))
+        .transpose()
+    {
+        Ok(sp) => sp,
+        Err(e) => return ToolResult::Error(e),
+    };
+    // Expanded-to-blank (e.g. an empty include) stores None, not an empty addendum.
+    let system_prompt = normalize_prompt(expanded_prompt.as_deref());
     let request_callback = args
         .get("request_callback")
         .and_then(|v| v.as_bool())
@@ -352,7 +487,10 @@ async fn write_spawn_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_cap_message, parse_system_prompt, resolve_cascade_flags, write_spawn_task};
+    use super::{
+        agent_cap_message, expand_prompt_includes, normalize_prompt, parse_system_prompt,
+        resolve_cascade_flags, write_spawn_task, MAX_EXPANDED_PROMPT_BYTES,
+    };
     use crate::db::{self, MessageSender, MessageType};
     use serde_json::json;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -519,6 +657,230 @@ mod tests {
     fn parse_system_prompt_ignores_non_string() {
         // Wrong-typed value is treated as absent, not a spawn error.
         assert_eq!(parse_system_prompt(&json!({ "system_prompt": 42 })), None);
+    }
+
+    #[test]
+    fn normalize_prompt_maps_blank_expansion_to_none() {
+        // Guards exec's post-expansion path: an all-whitespace/empty include
+        // stores None, not Some(""), matching the raw-arg semantics.
+        assert_eq!(normalize_prompt(Some("   \n ")), None);
+        assert_eq!(normalize_prompt(Some("")), None);
+        assert_eq!(normalize_prompt(None), None);
+        assert_eq!(normalize_prompt(Some("  role  ")), Some("role"));
+    }
+
+    fn include_dirs() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        (tmp, ws, shared)
+    }
+
+    #[test]
+    fn expand_passes_through_text_and_unrecognized_braces() {
+        let prompt = "stay {{cool}} and {single} braced";
+        assert_eq!(expand_prompt_includes(prompt, None, None).unwrap(), prompt);
+    }
+
+    #[test]
+    fn expand_inlines_shared_and_ws_files_between_text() {
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::create_dir_all(shared.join("docs")).unwrap();
+        std::fs::write(shared.join("docs/a.md"), "SHARED-RULES").unwrap();
+        std::fs::write(ws.join("b.md"), "WS-RULES").unwrap();
+        // Second marker has inner whitespace: `{{ $WS/b.md }}` must also work.
+        let out = expand_prompt_includes(
+            "Follow {{$SHARED/docs/a.md}} and {{ $WS/b.md }} always.",
+            Some(&ws),
+            Some(&shared),
+        )
+        .unwrap();
+        assert_eq!(out, "Follow SHARED-RULES and WS-RULES always.");
+    }
+
+    #[test]
+    fn expand_missing_include_is_hard_error() {
+        let (_tmp, ws, shared) = include_dirs();
+        let err =
+            expand_prompt_includes("{{$SHARED/nope.md}}", Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("$SHARED/nope.md"), "{err}");
+    }
+
+    #[test]
+    fn expand_rejects_traversal_and_absolute_paths() {
+        let (tmp, ws, shared) = include_dirs();
+        std::fs::write(tmp.path().join("secret"), "s").unwrap();
+        for p in ["{{$SHARED/../secret}}", "{{$WS//etc/passwd}}"] {
+            let err = expand_prompt_includes(p, Some(&ws), Some(&shared)).unwrap_err();
+            assert!(err.contains("escapes"), "{p}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_rejects_symlink_escape() {
+        let (tmp, ws, shared) = include_dirs();
+        std::fs::write(tmp.path().join("outside.md"), "LEAK").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside.md"), shared.join("link.md")).unwrap();
+        let err =
+            expand_prompt_includes("{{$SHARED/link.md}}", Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("escapes"), "{err}");
+    }
+
+    #[test]
+    fn expand_errors_when_workspace_disabled() {
+        let err = expand_prompt_includes("{{$SHARED/a.md}}", None, None).unwrap_err();
+        assert!(err.contains("disabled"), "{err}");
+    }
+
+    #[test]
+    fn expand_bare_alias_passes_through_verbatim() {
+        // No trailing slash → not an include; must not error, stays literal.
+        let (_tmp, ws, shared) = include_dirs();
+        for p in [
+            "{{$SHARED}}",
+            "{{$WS}}",
+            "{{$WSDL_URL}}",
+            "{{$shared/x.md}}",
+        ] {
+            assert_eq!(
+                expand_prompt_includes(p, Some(&ws), Some(&shared)).unwrap(),
+                p,
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_empty_filename_is_hard_error() {
+        let (_tmp, ws, shared) = include_dirs();
+        let err = expand_prompt_includes("{{$SHARED/}}", Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("missing filename"), "{err}");
+    }
+
+    #[test]
+    fn expand_does_not_re_expand_included_content() {
+        // Snapshot is single-pass: a marker inside an included file stays literal.
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::write(shared.join("a.md"), "see {{$SHARED/b.md}}").unwrap();
+        std::fs::write(shared.join("b.md"), "SECRET").unwrap();
+        assert_eq!(
+            expand_prompt_includes("{{$SHARED/a.md}}", Some(&ws), Some(&shared)).unwrap(),
+            "see {{$SHARED/b.md}}"
+        );
+    }
+
+    #[test]
+    fn expand_handles_adjacent_and_repeated_markers() {
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::write(shared.join("a.md"), "A").unwrap();
+        std::fs::write(ws.join("b.md"), "B").unwrap();
+        let out = expand_prompt_includes(
+            "{{$SHARED/a.md}}{{$WS/b.md}}{{$SHARED/a.md}}",
+            Some(&ws),
+            Some(&shared),
+        )
+        .unwrap();
+        assert_eq!(out, "ABA");
+    }
+
+    #[test]
+    fn expand_size_cap_boundary_at_limit_passes() {
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::write(shared.join("at.md"), "x".repeat(MAX_EXPANDED_PROMPT_BYTES)).unwrap();
+        std::fs::write(
+            shared.join("over.md"),
+            "x".repeat(MAX_EXPANDED_PROMPT_BYTES + 1),
+        )
+        .unwrap();
+        assert_eq!(
+            expand_prompt_includes("{{$SHARED/at.md}}", Some(&ws), Some(&shared))
+                .unwrap()
+                .len(),
+            MAX_EXPANDED_PROMPT_BYTES
+        );
+        let err =
+            expand_prompt_includes("{{$SHARED/over.md}}", Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("bytes"), "{err}");
+    }
+
+    #[test]
+    fn expand_cap_is_not_applied_to_marker_free_prompts() {
+        // A large plain prompt (no includes) was previously uncapped — stays so.
+        let big = "x".repeat(MAX_EXPANDED_PROMPT_BYTES + 1);
+        assert_eq!(expand_prompt_includes(&big, None, None).unwrap(), big);
+    }
+
+    #[test]
+    fn expand_cap_counts_aggregate_across_multiple_includes() {
+        // Two sub-cap files summing over the cap must be rejected.
+        let (_tmp, ws, shared) = include_dirs();
+        let half = "x".repeat(MAX_EXPANDED_PROMPT_BYTES * 2 / 3);
+        std::fs::write(shared.join("a.md"), &half).unwrap();
+        std::fs::write(shared.join("b.md"), &half).unwrap();
+        let err =
+            expand_prompt_includes("{{$SHARED/a.md}}{{$SHARED/b.md}}", Some(&ws), Some(&shared))
+                .unwrap_err();
+        assert!(err.contains("bytes"), "{err}");
+    }
+
+    #[test]
+    fn expand_cap_counts_literal_text_once_an_include_fires() {
+        // A tiny include plus a huge literal tail must not slip past the cap.
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::write(shared.join("t.md"), "T").unwrap();
+        let prompt = format!(
+            "{{{{$SHARED/t.md}}}}{}",
+            "x".repeat(MAX_EXPANDED_PROMPT_BYTES + 1)
+        );
+        let err = expand_prompt_includes(&prompt, Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("bytes"), "{err}");
+    }
+
+    #[test]
+    fn expand_directory_target_is_error() {
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::create_dir_all(shared.join("sub")).unwrap();
+        let err = expand_prompt_includes("{{$SHARED/sub}}", Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("$SHARED/sub"), "{err}");
+    }
+
+    #[test]
+    fn expand_non_utf8_include_is_error() {
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::write(shared.join("bin.md"), [0xff, 0xfe, 0x00]).unwrap();
+        let err =
+            expand_prompt_includes("{{$SHARED/bin.md}}", Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn expand_over_cap_file_reports_cap_not_utf8() {
+        // Size check precedes UTF-8 decode: an over-cap multibyte file whose
+        // final char would split at the read bound still reports the cap.
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::write(shared.join("m.md"), "é".repeat(MAX_EXPANDED_PROMPT_BYTES)).unwrap();
+        let err = expand_prompt_includes("{{$SHARED/m.md}}", Some(&ws), Some(&shared)).unwrap_err();
+        assert!(err.contains("bytes") && !err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn expand_keeps_unclosed_marker_verbatim() {
+        let prompt = "tail {{$SHARED/x.md";
+        assert_eq!(expand_prompt_includes(prompt, None, None).unwrap(), prompt);
+    }
+
+    #[test]
+    fn expand_empty_include_yields_empty_string() {
+        // exec's post-expand trim then stores None, matching parse semantics.
+        let (_tmp, ws, shared) = include_dirs();
+        std::fs::write(shared.join("e.md"), "").unwrap();
+        assert_eq!(
+            expand_prompt_includes("{{$SHARED/e.md}}", Some(&ws), Some(&shared)).unwrap(),
+            ""
+        );
     }
 
     #[test]
