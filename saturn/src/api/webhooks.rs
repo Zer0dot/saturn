@@ -194,18 +194,20 @@ async fn receive_webhook(
 
     // Emit per-recipient `MessageSent` SSE events (mirrors scheduler tick).
     for (msg_id, agent_id, created_at) in &delivered {
-        events::emit(
+        crate::api::messages::emit_message_sent(
             &state.events,
-            SystemEvent::MessageSent {
+            &db::Message {
                 id: msg_id.clone(),
                 sender: MessageSender::System,
-                to: agent_id.clone(),
-                msg_type: MessageType::System.as_str().to_string(),
-                urgency: "normal".to_string(),
-                payload: payload.clone(),
-                created_at: *created_at,
+                to_agent: agent_id.clone(),
+                msg_type: MessageType::System,
+                urgency: db::Urgency::Normal,
                 workstream: None,
-                attachments: vec![],
+                payload: payload.clone(),
+                callback_id: None,
+                processed: false,
+                created_at: *created_at,
+                attachments: None,
             },
         );
     }

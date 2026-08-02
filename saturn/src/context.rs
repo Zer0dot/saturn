@@ -304,10 +304,10 @@ pub async fn compact_history(
     }
 
     // Forks need whole-replace: tail index can't map across inherited/own rows.
-    let agent = db::get_agent(pool, agent_id)
+    let (ephemeral_parent_id, _) = db::get_agent_fork_bounds(pool, agent_id)
         .await?
         .ok_or(CompactionError::AgentMissing)?;
-    let is_fork = agent.ephemeral_parent_id.is_some();
+    let is_fork = ephemeral_parent_id.is_some();
 
     let strategy = pick_compaction_strategy(history, tail_tokens, is_fork);
     let split = match strategy {

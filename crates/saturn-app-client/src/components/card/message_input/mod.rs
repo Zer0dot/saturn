@@ -316,10 +316,6 @@ pub fn MessageInput(agent_id: String) -> Element {
             return;
         }
 
-        web_sys::console::log_1(
-            &format!("[do_send] payload={payload:?} attachments={attachments:?}").into(),
-        );
-
         let id = aid.read().clone();
         let priority = is_priority();
         // Capture executing-at-send once; push() derives the queued style from

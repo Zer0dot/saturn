@@ -113,10 +113,9 @@ pub(super) async fn ask_agent_as_user(
             .await
             .map_err(|e| format!("Failed to pin spawn callback: {}", e))?;
 
-        let sender = MessageSender::User(user.id.clone());
         let msg = db::create_message(
             &state.pool,
-            &sender,
+            &MessageSender::User(user.id.clone()),
             &fork.id,
             MessageType::CallbackRequest,
             db::Urgency::Normal,
@@ -128,11 +127,11 @@ pub(super) async fn ask_agent_as_user(
         .await
         .map_err(|e| format!("Failed to enqueue question: {}", e))?;
 
-        Ok::<_, String>((callback, msg, sender))
+        Ok::<_, String>((callback, msg))
     }
     .await;
 
-    let (callback, msg, sender) = match setup {
+    let (callback, msg) = match setup {
         Ok(t) => t,
         Err(err) => {
             // Best-effort rollback.
@@ -170,20 +169,7 @@ pub(super) async fn ask_agent_as_user(
             to: fork.id.clone(),
         },
     );
-    events::emit(
-        &state.events,
-        SystemEvent::MessageSent {
-            id: msg.id.clone(),
-            sender: sender.clone(),
-            to: fork.id.clone(),
-            workstream: target.workstream.clone(),
-            msg_type: MessageType::CallbackRequest.as_str().to_string(),
-            urgency: "normal".to_string(),
-            payload: body.question.clone(),
-            created_at: msg.created_at,
-            attachments: Vec::new(),
-        },
-    );
+    crate::api::messages::emit_message_sent(&state.events, &msg);
     events::emit(
         &state.events,
         SystemEvent::UserAskAgent {

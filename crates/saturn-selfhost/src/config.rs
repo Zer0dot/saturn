@@ -1,9 +1,7 @@
 //! Runtime configuration for the self-host launcher.
 //!
-//! Mirrors the env knobs of the `selfhost/saturn-selfhost` reference script, the
-//! behavioral spec for this binary. One deliberate divergence: the default image
-//! is the published ghcr ref (this binary *pulls* a prebuilt image) rather than a
-//! locally-built `localhost/...` tag (the script builds from source).
+//! Env-knob driven (`SATURN_*`). The default image is the published ghcr ref —
+//! the launcher pulls a prebuilt image; it never builds from source.
 
 use std::path::{Path, PathBuf};
 
@@ -11,14 +9,11 @@ use anyhow::{Context, Result};
 
 use crate::runtime::Mount;
 
-/// Default published image. The self-host binary pulls this; it does not build
-/// from source the way the reference script does.
+/// Default published image; pulled prebuilt, never built locally.
 pub const DEFAULT_IMAGE: &str = "ghcr.io/zer0dot/saturn-tenant:latest";
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_CPUS: u32 = 4;
 const DEFAULT_MEM_MIB: u32 = 4096;
-/// Fixed microVM name — single-instance per host, like the reference script.
-pub const VM_NAME: &str = "saturn";
 
 /// Fully-resolved launcher configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1998,6 +1998,132 @@ Visualizer should subscribe to refresh the settings panel inline without re-poll
 
 Every key mutation also runs the tier self-heal (see [Tier-model settings](#tier-model-settings)) — expect follow-up `settings.tier_models_updated` events when tiers pointed at models the mutation made un-dispatchable (or newly dispatchable alternatives exist).
 
+## Custom providers
+
+End-user-defined OpenAI-compatible LLM providers — each provider owns zero or more custom models, which surface in `GET /models` with `source: "custom"` (see [ModelEntry](models.md#modelentry)). `base_url` must use `https://` and passes through the SSRF guard (blocks private/loopback/link-local/6PN ranges); API keys are encrypted at rest with `SATURN_CREDENTIALS__KEY`, never echoed back, never logged. Every create/update/delete on a provider or model rebuilds the model-overrides map (built-in and operator-configured entries always win name collisions), emits `models.updated`, and runs the tier self-heal (see [Tier-model settings](#tier-model-settings)).
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | /custom-providers | List custom providers with their key status and registered models |
+| POST | /custom-providers | Create a custom provider |
+| PUT | /custom-providers/{id} | Update a custom provider |
+| DELETE | /custom-providers/{id} | Delete a custom provider (cascades its models) |
+| POST | /custom-providers/test | Test a base_url + api_key without persisting anything |
+| POST | /custom-providers/{id}/models | Register a model under a provider |
+| DELETE | /custom-models/{id} | Remove a registered model |
+
+### GET /custom-providers
+
+**Response:**
+```json
+{
+  "providers": [
+    {
+      "id": "string",
+      "display_name": "string",
+      "base_url": "string",
+      "wire_protocol": "openai",
+      "has_key": true,
+      "created_at": 0,
+      "models": [
+        {
+          "id": "string",
+          "provider_id": "string",
+          "model_id": "string",
+          "display_label": "string",
+          "tier_hint": "string | null",
+          "created_at": 0
+        }
+      ]
+    }
+  ]
+}
+```
+
+`has_key` is a boolean only — the encrypted key value is never returned. `wire_protocol` is one of `openai`, `openai_resp`, `anthropic`, `gemini`.
+
+**Status:** 200 (success), 401 (no session).
+
+### POST /custom-providers
+
+**Body:**
+```json
+{
+  "display_name": "string",
+  "base_url": "https://...",
+  "wire_protocol": "openai",
+  "api_key": "string"
+}
+```
+
+`wire_protocol` defaults to `openai` when omitted. `base_url` is normalized (see below) before storage.
+
+**Response:** `{ "id": "string" }`
+
+**Status:** 201 (created), 400 (`invalid_display_name`/`invalid_api_key` on empty field after trim, `invalid_wire_protocol` on an unrecognized value, `invalid_base_url` when not `https://`, `ssrf_blocked` when the URL fails the SSRF guard), 401 (no session).
+
+### PUT /custom-providers/{id}
+
+**Body:**
+```json
+{
+  "display_name": "string",
+  "base_url": "https://...",
+  "wire_protocol": "openai",
+  "api_key": "string | omit"
+}
+```
+
+`api_key` is optional — omit it for a metadata-only edit (display name / base_url / wire_protocol) that leaves the stored key untouched; when present, it replaces the stored key.
+
+**Status:** 204 (success), 400 (same validation codes as POST), 401 (no session), 404 (`not_found`, no such provider).
+
+### DELETE /custom-providers/{id}
+
+Deletes the provider and, via FK cascade, its registered custom models.
+
+**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such provider).
+
+### POST /custom-providers/test
+
+Connection test used by the add-provider flow: calls `GET {base_url}models` with the given key as a bearer token and parses an OpenAI-shaped model list. Does not persist anything.
+
+**Body:**
+```json
+{ "base_url": "https://...", "api_key": "string" }
+```
+
+**Response:**
+```json
+{
+  "ok": true,
+  "status": 200,
+  "models": ["model-id", "..."],
+  "error": "string | null"
+}
+```
+
+`status` is the upstream HTTP status code, or `null` if the request never completed (network/connect error). `models` is parsed from a `{"data": [{"id": "..."}]}` response body; empty on any non-2xx status or a body that doesn't match that shape. `error` is set whenever `ok` is `false`.
+
+**Status:** 200 (test ran, check `ok` for the outcome), 400 (`invalid_base_url` when not `https://`, `ssrf_blocked`), 401 (no session).
+
+### POST /custom-providers/{id}/models
+
+**Body:**
+```json
+{ "model_id": "string", "display_label": "string", "tier_hint": "string | omit" }
+```
+
+`model_id` must not contain `::` (reserved as the genai namespace separator).
+
+**Response:** `{ "id": "string" }`
+
+**Status:** 201 (created), 400 (`invalid_model_id`/`invalid_display_label` on empty field after trim, `invalid_model_id` when it contains `::`), 401 (no session), 404 (`not_found`, no such provider), 409 (`duplicate_model`, that `model_id` is already registered for this provider).
+
+### DELETE /custom-models/{id}
+
+**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such model).
+
 ## Web search settings
 
 Per-provider API keys (Tavily, Exa) + the active-provider selector for the agent `search_web` tool. Keys are encrypted at rest with `SATURN_CREDENTIALS__KEY` (same `credentials` table as BYOK, disjoint namespace) and resolved fresh on every search — no restart needed.

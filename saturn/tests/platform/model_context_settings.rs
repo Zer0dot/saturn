@@ -19,17 +19,9 @@ async fn post_json(
     cookie: &str,
     body: serde_json::Value,
 ) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header("cookie", cookie)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+    app.oneshot(crate::common::json_req(Method::POST, uri, cookie, &body))
+        .await
+        .unwrap()
 }
 
 async fn get_uri(app: axum::Router, uri: &str, cookie: &str) -> axum::response::Response {
@@ -39,16 +31,9 @@ async fn get_uri(app: axum::Router, uri: &str, cookie: &str) -> axum::response::
 }
 
 async fn delete_uri(app: axum::Router, uri: &str, cookie: &str) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::DELETE)
-            .uri(uri)
-            .header("cookie", cookie)
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+    app.oneshot(crate::common::req(Method::DELETE, uri, cookie))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]

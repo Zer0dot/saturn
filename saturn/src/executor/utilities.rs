@@ -40,21 +40,18 @@ pub(super) fn stream_chat_options(
         .with_capture_content(true)
         .with_capture_tool_calls(true)
         .with_capture_reasoning_content(true);
-    // Shim models get an explicit adaptive body instead of genai's derived
-    // thinking config (extra_body merges last in the Anthropic adapter, so
-    // these keys win). Skip genai's reasoning_effort so it can't emit a
-    // conflicting legacy body. `display:summarized` makes these models emit
-    // reasoning text (default is empty) so the thinking pane renders; the raw
-    // chain of thought is never returned regardless.
+    // Shim models: send an explicit adaptive body via extra_body (merged in,
+    // wins over genai's derived thinking config) and skip reasoning_effort so
+    // genai can't also emit a conflicting legacy body. `display:summarized`
+    // is required — these models default to empty reasoning text otherwise.
     if crate::config::anthropic_needs_adaptive_shim(model) {
         let mut body =
             serde_json::json!({"thinking": {"type": "adaptive", "display": "summarized"}});
         if let Some(kw) = anthropic_effort_keyword(effort) {
             body["output_config"] = serde_json::json!({ "effort": kw });
         }
-        // Classifier models: a decline is re-served by the fallback model in
-        // the same call. The beta header must ride the same request or the
-        // `fallbacks` param 400s.
+        // Classifier models: decline is re-served by the fallback model in
+        // the same call. Beta header must ride with `fallbacks` or it 400s.
         if crate::config::anthropic_wants_refusal_fallback(model) {
             body["fallbacks"] = serde_json::json!([{ "model": ANTHROPIC_REFUSAL_FALLBACK_MODEL }]);
             return opts
@@ -930,9 +927,8 @@ mod tests {
     #[tokio::test]
     async fn anthropic_wire_request_carries_fallbacks_and_beta_header() {
         // Wire-level lock: ChatOptions assertions alone can't prove genai
-        // forwards them (0.6.5's Anthropic adapter silently dropped both
-        // extra_body and there was no header path). Point a real genai client
-        // at a mock server and assert the outgoing request.
+        // actually forwards extra_body and extra_headers onto the request.
+        // Point a real genai client at a mock server and assert on the wire.
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 

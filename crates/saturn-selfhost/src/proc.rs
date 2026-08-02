@@ -1,10 +1,9 @@
 //! Pidfile-based lifecycle for the single microVM instance.
 //!
 //! `boot` forks a child that becomes the VM and records its PID here; `status`,
-//! `down`, and the boot-time "already running?" check all read it. Replaces the
-//! reference script's `pgrep -x krunvm`/`pgrep -x 'libkrun VM'` comm-matching,
-//! which was fragile precisely because libkrun renames the process mid-boot — a
-//! PID we wrote ourselves has no such ambiguity.
+//! `down`, and the boot-time "already running?" check all read it. A PID we
+//! wrote ourselves avoids comm-matching, which libkrun's mid-boot process
+//! rename makes ambiguous.
 
 use std::fs;
 use std::path::Path;

@@ -1,11 +1,9 @@
 //! edit_file tool - surgical find-and-replace with optimistic concurrency.
 
-use super::agent_fs::with_agent_fs;
 use super::file_lock;
 use super::protected::validate_tool_path;
-use super::read_file::{resolve_path, sha256_hex};
+use super::read_file::{read_verified, resolve_path, write_and_track};
 use super::{ToolContext, ToolResult};
-use crate::db;
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use tracing::debug;
@@ -81,38 +79,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let lock = file_lock(&abs_path);
     let _guard = lock.lock().await;
 
-    match db::get_file_read(ctx.pool, ctx.agent_id, &abs_path).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return ToolResult::Error(format!(
-                "You must read_file before editing. No read recorded for '{}'",
-                path_str
-            ));
-        }
-        Err(e) => {
-            return ToolResult::Error(format!("Failed to check file read record: {}", e));
-        }
-    };
-
-    let fs_user = ctx.config.bash.user.clone();
-    let read_path = path.clone();
-    let contents = match with_agent_fs(fs_user.as_deref(), move || {
-        std::fs::read_to_string(&read_path)
-    })
-    .await
-    {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
-        Err(e) => return ToolResult::Error(format!("Failed to read '{}': {}", path_str, e)),
-    };
-
-    let current_hash = sha256_hex(&contents);
-    if current_hash != expected_hash {
-        return ToolResult::Error(format!(
-            "File has changed since you read it. Expected {}, got {}. Re-read the file.",
-            expected_hash, current_hash
-        ));
-    }
+    let contents =
+        match read_verified(ctx, &path, path_str, &abs_path, expected_hash, "editing").await {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
 
     let count = contents.matches(old_string).count();
 
@@ -135,28 +106,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     let replacements = count;
 
-    let write_path = path.clone();
-    let to_write = new_contents.clone();
-    let write_res = with_agent_fs(fs_user.as_deref(), move || {
-        std::fs::write(&write_path, to_write.as_bytes())
-    })
-    .await;
-    match write_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e)),
-        Err(e) => return ToolResult::Error(format!("Failed to write '{}': {}", path_str, e)),
-    }
-
-    let new_hash = sha256_hex(&new_contents);
-
-    if let Err(e) = db::upsert_file_read(ctx.pool, ctx.agent_id, &abs_path, &new_hash).await {
-        tracing::warn!(
-            agent_id = %ctx.agent_id,
-            path = %abs_path,
-            error = %e,
-            "edit_file: failed to update file read hash in DB"
-        );
-    }
+    let new_hash =
+        match write_and_track(ctx, &path, path_str, &abs_path, &new_contents, false).await {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
 
     debug!(
         agent_id = %ctx.agent_id,

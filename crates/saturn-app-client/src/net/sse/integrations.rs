@@ -66,16 +66,39 @@ pub(super) fn handle_provider_key_updated(ctx: SseSignals, provider: String, kin
     provider_keys.write().summary.set(&provider, value);
 }
 
+/// Refetch a settings signal after an SSE update, suppressing stale writes: skip
+/// if a local POST's refetch is already pending, and let `apply` recheck after
+/// `.await` (a save started mid-fetch must still win). `apply` runs under
+/// `try_write` since the component may be mid-render.
+fn gated_refetch<S, T, Fut>(
+    mut signal: Signal<S>,
+    is_pending: impl Fn(&S) -> bool,
+    fetch: Fut,
+    apply: impl FnOnce(&mut S, T) + 'static,
+) where
+    S: 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + 'static,
+{
+    if is_pending(&signal.read()) {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(fresh) = fetch.await {
+            if let Ok(mut st) = signal.try_write() {
+                apply(&mut st, fresh);
+            }
+        }
+    });
+}
+
 pub(super) fn handle_tier_models_updated(
     ctx: SseSignals,
     tier: String,
     model: Option<String>,
     set_by_user_id: String,
 ) {
-    // Payload's `model` may be stale; always refetch. Skip if a POST already
-    // has a refetch pending, and recheck after `.await` for started races.
     let SseSignals {
-        mut tier_models,
+        tier_models,
         mut toasts,
         ..
     } = ctx;
@@ -84,92 +107,71 @@ pub(super) fn handle_tier_models_updated(
     if let Some(msg) = tier_heal_notice(&tier, model.as_deref(), &set_by_user_id) {
         toasts.write().push(crate::models::ToastKind::Info, msg);
     }
-    if tier_models.read().tier_models_pending > 0 {
-        return;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(fresh) = crate::net::api::fetch_tier_models().await {
-            if let Ok(mut st) = tier_models.try_write() {
-                if st.tier_models_pending == 0 {
-                    st.tiers = fresh;
-                }
+    gated_refetch(
+        tier_models,
+        |s| s.tier_models_pending > 0,
+        crate::net::api::fetch_tier_models(),
+        |st, fresh| {
+            if st.tier_models_pending == 0 {
+                st.tiers = fresh;
             }
-        }
-    });
+        },
+    );
 }
 
 pub(super) fn handle_default_tier_updated(ctx: SseSignals, _tier: String) {
-    // Same gating as `handle_tier_models_updated`.
-    let SseSignals {
-        mut tier_models, ..
-    } = ctx;
-    if tier_models.read().default_tier_pending > 0 {
-        return;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(fresh) = crate::net::api::fetch_default_tier().await {
-            if let Ok(mut st) = tier_models.try_write() {
-                if st.default_tier_pending == 0 {
-                    st.default_tier = fresh;
-                }
+    gated_refetch(
+        ctx.tier_models,
+        |s| s.default_tier_pending > 0,
+        crate::net::api::fetch_default_tier(),
+        |st, fresh| {
+            if st.default_tier_pending == 0 {
+                st.default_tier = fresh;
             }
-        }
-    });
+        },
+    );
 }
 
 pub(super) fn handle_reasoning_effort_updated(ctx: SseSignals, _value: String) {
-    // Same gating as `handle_tier_models_updated`.
-    let SseSignals {
-        mut tier_models, ..
-    } = ctx;
-    if tier_models.read().default_reasoning_effort_pending > 0 {
-        return;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(fresh) = crate::net::api::fetch_default_reasoning_effort().await {
-            if let Ok(mut st) = tier_models.try_write() {
-                if st.default_reasoning_effort_pending == 0 {
-                    st.default_reasoning_effort = fresh;
-                }
+    gated_refetch(
+        ctx.tier_models,
+        |s| s.default_reasoning_effort_pending > 0,
+        crate::net::api::fetch_default_reasoning_effort(),
+        |st, fresh| {
+            if st.default_reasoning_effort_pending == 0 {
+                st.default_reasoning_effort = fresh;
             }
-        }
-    });
+        },
+    );
 }
 
-/// Refetch `GET /settings/model-context`; gated like `handle_tier_models_updated`.
-fn refetch_model_context(mut model_context: Signal<ModelContextState>) {
-    if model_context.read().pending > 0 {
-        return;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(fresh) = crate::net::api::fetch_model_context().await {
-            if let Ok(mut st) = model_context.try_write() {
-                apply_model_context_refetch(&mut st, fresh);
-            }
-        }
-    });
+fn refetch_model_context(model_context: Signal<ModelContextState>) {
+    gated_refetch(
+        model_context,
+        |s| s.pending > 0,
+        crate::net::api::fetch_model_context(),
+        |st, fresh| {
+            apply_model_context_refetch(st, fresh);
+        },
+    );
 }
 
 pub(super) fn handle_model_context_updated(ctx: SseSignals) {
-    let SseSignals { model_context, .. } = ctx;
-    refetch_model_context(model_context);
+    refetch_model_context(ctx.model_context);
 }
 
 /// Payload carries `selected` but not post-delete config-fallback state, so
 /// the GET is authoritative. Skip while a local mutation's refetch is pending.
 pub(super) fn handle_web_search_updated(ctx: SseSignals) {
-    let SseSignals { mut web_search, .. } = ctx;
-    if web_search.read().pending > 0 {
-        return;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(fresh) = crate::net::api::fetch_web_search().await {
-            if let Ok(mut st) = web_search.try_write() {
-                st.status = fresh;
-                st.loaded = true;
-            }
-        }
-    });
+    gated_refetch(
+        ctx.web_search,
+        |s| s.pending > 0,
+        crate::net::api::fetch_web_search(),
+        |st, fresh| {
+            st.status = fresh;
+            st.loaded = true;
+        },
+    );
 }
 
 /// Toast copy for a tier-heal re-point. `None` for user-attributed changes

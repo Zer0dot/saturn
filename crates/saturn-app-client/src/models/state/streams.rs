@@ -86,16 +86,19 @@ impl HistoryStreamState {
     }
 }
 
-/// Merge `incoming` into `current`, returning the entries actually inserted (in insertion order).
+/// Merge `incoming` into `current`, returning entries actually inserted (insertion order).
 ///
-/// Dedup by `seq`: a `Some(seq)` entry is a duplicate iff `current` already holds that seq (content-agnostic, so identical same-second messages both survive); `None`-seq entries (older runtimes) fall back to full-struct equality against the pre-merge snapshot.
-///
-/// Ordering: existing entries never reorder. A seq-bearing entry inserts before the first greater seq, located by scanning from the end past the contiguous greater-seq tail. A `<=` seq or a `None`-seq entry (unknown order) is a hard barrier that stops the scan, so a low-seq straggler lands after trailing `None` rows rather than jumping ahead of them. `None`-seq incoming entries always append.
+/// Dedup by `seq` (content-agnostic, so identical same-second messages both
+/// survive); `None`-seq entries fall back to full-struct equality. Existing
+/// entries never reorder: a seq-bearing entry inserts before the first
+/// strictly-greater seq scanning from the end; a `<=` or `None` seq is a
+/// barrier that stops the scan, so a low straggler lands after a trailing
+/// `None` row instead of jumping it. `None`-seq incoming entries always append.
 pub fn merge_history_entries(
     current: &mut Vec<HistoryEntry>,
     incoming: Vec<HistoryEntry>,
 ) -> Vec<HistoryEntry> {
-    // Legacy equality fallback matches only pre-merge state, so identical None-seq entries within one batch are both kept.
+    // Snapshot is pre-merge only, so identical None-seq entries in one batch both survive.
     let snapshot = current.clone();
     let mut inserted = Vec::new();
     for entry in incoming {
@@ -104,7 +107,7 @@ pub fn merge_history_entries(
                 if current.iter().any(|e| e.seq == Some(seq)) {
                     continue;
                 }
-                // Scan from the end, moving the slot left only across strictly-greater seqs; a `<=` seq or a `None` barrier stops it. Keeps the insert deterministic and never reorders existing rows or jumps a None.
+                // Move left only across strictly-greater seqs; a `<=` or `None` barrier stops it.
                 let mut pos = current.len();
                 for i in (0..current.len()).rev() {
                     match current[i].seq {

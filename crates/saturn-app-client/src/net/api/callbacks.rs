@@ -40,33 +40,6 @@ pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {
     .await
 }
 
-/// Outbound ephemeral ask (`GET /callbacks/asked`); no response_payload = pending.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
-pub struct AskedCallback {
-    pub id: String,
-    /// The fork that's answering; persistent target via `ephemeral_parent_id`.
-    pub to_agent: String,
-    pub created_at: i64,
-    #[serde(default)]
-    pub question: Option<String>,
-    #[serde(default)]
-    pub options: Option<Vec<String>>,
-    #[serde(default)]
-    pub response_payload: Option<String>,
-}
-
-#[allow(dead_code)] // bootstrap surface for the asked-questions panel
-pub async fn fetch_asked_callbacks() -> Result<Vec<AskedCallback>, String> {
-    api_call(
-        get(&format!("{BASE_URL}/callbacks/asked")),
-        None,
-        "fetch_asked_callbacks",
-        false,
-    )
-    .await
-}
-
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct AskAgentResponse {

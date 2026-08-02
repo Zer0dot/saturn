@@ -72,6 +72,24 @@ pub fn validate_agent_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// True iff an active non-fork agent already holds this exact title. The
+/// single source for the agent-title uniqueness invariant (partial unique
+/// index is the race-safe backstop); callers layer their own error messages.
+pub(super) async fn active_agent_title_taken(
+    pool: &SqlitePool,
+    name: &str,
+) -> Result<bool, sqlx::Error> {
+    let existing: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM agents
+         WHERE title = ? AND status != 'terminated' AND ephemeral_parent_id IS NULL
+         LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(existing.is_some())
+}
+
 /// Check the agent-name namespace for a collision (active non-fork agents +
 /// users), giving a descriptive error before the SQL constraint fires. Not
 /// itself race-safe — the DB's unique index/constraint is the backstop.
@@ -82,18 +100,10 @@ pub async fn check_agent_name_available(pool: &SqlitePool, name: &str) -> Result
         return Err("'system' is a reserved name".to_string());
     }
     // Active non-fork agent collision.
-    let agent_exists: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM agents
-         WHERE title = ?
-           AND status != 'terminated'
-           AND ephemeral_parent_id IS NULL
-         LIMIT 1",
-    )
-    .bind(name)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("db error checking agent-name availability: {}", e))?;
-    if agent_exists.is_some() {
+    let agent_exists = active_agent_title_taken(pool, name)
+        .await
+        .map_err(|e| format!("db error checking agent-name availability: {}", e))?;
+    if agent_exists {
         return Err(format!(
             "an active agent named '{}' already exists; pick a different name",
             name
@@ -122,15 +132,7 @@ pub async fn is_agent_name_available(pool: &SqlitePool, name: &str) -> Result<bo
     if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
         return Ok(false);
     }
-    let agent_exists: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM agents
-         WHERE title = ? AND status != 'terminated' AND ephemeral_parent_id IS NULL
-         LIMIT 1",
-    )
-    .bind(name)
-    .fetch_optional(pool)
-    .await?;
-    if agent_exists.is_some() {
+    if active_agent_title_taken(pool, name).await? {
         return Ok(false);
     }
     let user_exists: Option<(String,)> =
@@ -506,6 +508,20 @@ pub async fn get_agent(pool: &SqlitePool, id: &str) -> Result<Option<Agent>, sql
         .map(|opt| opt.map(row_to_agent))
 }
 
+/// Just the two ephemeral-fork columns `(parent_id, snapshot_rowid)`, avoiding
+/// a full-agent load on hot paths that only need the fork bounds.
+pub async fn get_agent_fork_bounds(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<(Option<String>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ephemeral_parent_id, ephemeral_history_snapshot_rowid FROM agents WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Atomic status transition; false if the agent wasn't in the `from` state.
 pub async fn transition_agent_status(
     pool: &SqlitePool,
@@ -682,7 +698,6 @@ fn row_to_ready_agent(r: ReadyAgentRow) -> ReadyAgent {
     ReadyAgent {
         agent: row_to_agent(r.agent),
         user_priority: r.user_priority != 0,
-        urgent: r.urgent != 0,
     }
 }
 
@@ -695,8 +710,7 @@ fn row_to_ready_agent(r: ReadyAgentRow) -> ReadyAgent {
 pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<ReadyAgent>, sqlx::Error> {
     sqlx::query_as::<_, ReadyAgentRow>(&format!(
         "SELECT {AGENT_COLUMNS_A},
-                MAX(m.urgency = 'priority' AND m.sender_kind = 'user') AS user_priority,
-                MAX(m.urgency = 'priority') AS urgent
+                MAX(m.urgency = 'priority' AND m.sender_kind = 'user') AS user_priority
          FROM agents a
          INNER JOIN messages m ON m.to_agent = a.id AND m.processed = 0
          WHERE a.status = 'idle'
@@ -707,7 +721,7 @@ pub async fn list_ready_agents(pool: &SqlitePool) -> Result<Vec<ReadyAgent>, sql
                OR m.workstream = a.workstream
            )
          GROUP BY a.id
-         ORDER BY user_priority DESC, urgent DESC, MIN(m.created_at) ASC"
+         ORDER BY user_priority DESC, MAX(m.urgency = 'priority') DESC, MIN(m.created_at) ASC"
     ))
     .fetch_all(pool)
     .await

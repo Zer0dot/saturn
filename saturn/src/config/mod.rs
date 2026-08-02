@@ -14,7 +14,7 @@ mod tiers;
 
 pub use auth::{
     build_client, build_service_target_resolver, normalize_base_url, resolve_byok_auth,
-    resolve_dispatch_provider, resolve_required_byok_provider,
+    resolve_dispatch_provider, resolve_missing_byok_provider, resolve_required_byok_provider,
 };
 pub use model_context::{
     discovered_threshold, effective_context_config, ModelContextOverride, ModelContextOverrides,

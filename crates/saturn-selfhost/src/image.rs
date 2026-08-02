@@ -1,9 +1,8 @@
 //! Pull the tenant OCI image and unpack it to a bootable rootfs.
 //!
-//! Replaces the reference script's `buildah build` + `skopeo copy` into
-//! containers-storage: the binary pulls layers directly via `oci-client` and
-//! applies them — in order, honoring overlay whiteouts — into a plain directory
-//! that libkrun boots with `krun_set_root`.
+//! Pulls layers directly via `oci-client` and applies them — in order,
+//! honoring overlay whiteouts — into a plain directory that libkrun boots
+//! with `krun_set_root`. No external image toolchain.
 
 use std::fs;
 use std::io::Read;
@@ -353,10 +352,8 @@ fn safe_join(base: &Path, rel: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Remove a file, dir, or symlink if present; absence is fine (whiteout for an
-/// entry not in any lower layer we've applied).
-/// The guest is always Linux regardless of host OS: a darwin host would match
-/// nothing in a linux-only index under the host-platform resolver.
+/// Resolves against the guest's arch (host `ARCH`, guest is always Linux
+/// regardless of host OS) rather than the host's own platform.
 fn guest_platform_resolver(entries: &[manifest::ImageIndexEntry]) -> Option<String> {
     select_guest_manifest(entries, std::env::consts::ARCH)
 }
@@ -378,6 +375,8 @@ fn select_guest_manifest(entries: &[manifest::ImageIndexEntry], host_arch: &str)
         .map(|e| e.digest.clone())
 }
 
+/// Remove a file, dir, or symlink if present; absence is fine (whiteout for an
+/// entry not in any lower layer we've applied).
 fn remove_any(p: &Path) {
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => {

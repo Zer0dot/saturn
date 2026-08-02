@@ -2,12 +2,7 @@
   description = "saturn-selfhost microVM toolchain (libkrun >= 1.17.4, pinned)";
 
   # Pinned for reproducibility. libkrun 1.18.1 / libkrunfw 5.5.0 at this rev are
-  # cached. krunvm 0.2.6's upstream package is currently broken: its postInstall
-  # copies registries.conf + policy.json from buildah's source, which newer
-  # buildah no longer ships, so the build fails. krunvm reads those two files
-  # from its own share dir (its postPatch repoints "etc/containers" →
-  # "share/krunvm/containers"), so we override postInstall to generate valid
-  # ones in place. (libkrun 1.15.x panics on kernel >= 6.18 — don't downgrade.)
+  # cached. (libkrun 1.15.x panics on kernel >= 6.18 — don't downgrade.)
   inputs.nixpkgs.url = "github:nixos/nixpkgs/567a49d1913ce81ac6e9582e3553dd90a955875f";
 
   outputs = { self, nixpkgs }:
@@ -24,22 +19,9 @@
           libkrun = pkgs.libkrun.overrideAttrs (old: {
             makeFlags = (old.makeFlags or [ ]) ++ [ "BLK=1" "NET=1" ];
           });
-          krunvm = pkgs.krunvm.overrideAttrs (_: {
-            postInstall = ''
-              mkdir -p $out/share/krunvm/containers
-              printf '%s\n' 'unqualified-search-registries = ["docker.io"]' \
-                > $out/share/krunvm/containers/registries.conf
-              printf '%s\n' '{"default":[{"type":"insecureAcceptAnything"}]}' \
-                > $out/share/krunvm/containers/policy.json
-            '';
-          });
         in {
           default = pkgs.mkShell {
             packages = [
-              krunvm
-              pkgs.buildah
-              pkgs.skopeo
-              pkgs.crun
               pkgs.openssl
               pkgs.iproute2
               pkgs.curl

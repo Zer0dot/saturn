@@ -6,15 +6,12 @@
 //! immediately, rather than staying alive up to `timeout_seconds`.
 
 use super::{ToolContext, ToolResult};
-use crate::db::{self, DetachOutcome};
-use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools::integration_auth::{
-    integration_target_for_event, parse_integration_id_arg, purge_pending_trigger_messages,
-    reap_unreferenced_credentials_for_integration, require_integration_owner_or_attached,
-    require_kind,
+    delete_integration_generic, purge_pending_trigger_messages,
+    reap_unreferenced_credentials_for_integration, DeleteCopy,
 };
 use genai::chat::Tool;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub fn tool() -> Tool {
     Tool::new("delete_watcher")
@@ -38,111 +35,20 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let integration_id = match parse_integration_id_arg(args) {
-        Ok(id) => id,
-        Err(e) => return e,
+    let copy = DeleteCopy {
+        noun: "Watcher",
+        noun_lower: "watcher",
+        note_detached: "You are no longer attached. The watcher continues for other agents still attached.",
+        note_deleted_last: "Watcher deleted (you were the last agent attached).",
+        note_deleted_creator_orphan: "Watcher deleted (you were the creator; you weren't attached but no one else was either).",
+        detach_extra: Map::new(),
     };
-
-    let integration = match db::get_integration(ctx.pool, integration_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => return ToolResult::Error(format!("Watcher '{}' not found", integration_id)),
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
-    if let Err(e) = require_kind(&integration, "watcher") {
-        return e;
-    }
-
-    if let Err(msg) =
-        require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
-    {
-        return ToolResult::Error(msg);
-    }
-
-    // Compute the event's agent_id BEFORE detach — the row may be gone after.
-    let event_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
-
-    let outcome =
-        match db::detach_or_delete_integration(ctx.pool, ctx.agent_id, integration_id).await {
-            Ok(o) => o,
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-
-    let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
-
-    // Creator-but-not-attached: still runs full delete for owner cleanup.
-    if outcome == DetachOutcome::NotAttached {
-        if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
-            match db::delete_integration(ctx.pool, integration_id).await {
-                Ok(true) => {
-                    cleanup_after_delete(ctx, integration_id).await;
-                    reap_unreferenced_credentials_for_integration(ctx.pool, &integration).await;
-                    events::emit(
-                        ctx.events,
-                        SystemEvent::IntegrationDeleted {
-                            id: integration_id.to_string(),
-                            agent_id: event_agent_id,
-                            kind: "watcher".to_string(),
-                            by: actor,
-                        },
-                    );
-                    return ToolResult::Success(json!({
-                        "status": "deleted",
-                        "integration_id": integration_id,
-                        "note": "Watcher deleted (you were the creator; you weren't attached but no one else was either).",
-                    }));
-                }
-                Ok(false) => {
-                    return ToolResult::Error(format!(
-                        "Watcher '{}' could not be deleted (already gone?)",
-                        integration_id
-                    ))
-                }
-                Err(e) => return ToolResult::Error(format!("DB error during delete: {}", e)),
-            }
-        }
-        return ToolResult::Error(format!(
-            "You are not attached to watcher '{}' and not the creator.",
-            integration_id
-        ));
-    }
-
-    match outcome {
-        DetachOutcome::Detached => {
-            events::emit(
-                ctx.events,
-                SystemEvent::IntegrationDetached {
-                    id: integration_id.to_string(),
-                    agent_id: ctx.agent_id.to_string(),
-                    kind: "watcher".to_string(),
-                    by: actor,
-                },
-            );
-            ToolResult::Success(json!({
-                "status": "detached",
-                "integration_id": integration_id,
-                "note": "You are no longer attached. The watcher continues for other agents still attached.",
-            }))
-        }
-        DetachOutcome::DetachedAndDeleted => {
-            cleanup_after_delete(ctx, integration_id).await;
-            reap_unreferenced_credentials_for_integration(ctx.pool, &integration).await;
-            events::emit(
-                ctx.events,
-                SystemEvent::IntegrationDeleted {
-                    id: integration_id.to_string(),
-                    agent_id: event_agent_id,
-                    kind: "watcher".to_string(),
-                    by: actor,
-                },
-            );
-            ToolResult::Success(json!({
-                "status": "deleted",
-                "integration_id": integration_id,
-                "note": "Watcher deleted (you were the last agent attached).",
-            }))
-        }
-        DetachOutcome::NotAttached => unreachable!("handled above"),
-    }
+    delete_integration_generic(ctx, args, "watcher", &copy, |integration| async move {
+        cleanup_after_delete(ctx, &integration.id).await;
+        reap_unreferenced_credentials_for_integration(ctx.pool, &integration).await;
+        Map::new()
+    })
+    .await
 }
 
 /// Best-effort post-delete cleanup: cancels poll, purges pending messages, removes

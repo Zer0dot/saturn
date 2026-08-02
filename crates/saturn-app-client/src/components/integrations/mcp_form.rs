@@ -8,61 +8,18 @@ use dioxus::prelude::*;
 
 use crate::components::integrations::{DetailField, DetailModal};
 use crate::models::{
-    CredentialStatus, Integration, IntegrationConfig, IntegrationsState, McpIntegrationConfig,
-    McpServerKind, McpStatus, ToastKind, ToastState,
+    CredentialStatus, Integration, IntegrationConfig, McpIntegrationConfig, McpServerKind,
+    McpStatus,
 };
-use crate::net::api;
 
 #[component]
 pub fn McpDetailModal(integration: Integration, on_close: EventHandler<()>) -> Element {
-    let mut integrations = use_context::<Signal<IntegrationsState>>();
-    let mut toasts = use_context::<Signal<ToastState>>();
-
     let cfg: McpIntegrationConfig = match &integration.config {
         IntegrationConfig::Mcp(c) => c.clone(),
         _ => {
             on_close.call(());
             return rsx! {};
         }
-    };
-
-    let aid_remove = integration.agent_id.clone();
-    let id_remove = integration.id.clone();
-    let name_remove = integration.name.clone();
-    let on_remove = move |_| {
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(&format!(
-                    "Remove MCP integration \u{201C}{name_remove}\u{201D}? This cannot be undone."
-                ))
-                .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
-            return;
-        }
-        let aid = aid_remove.clone();
-        let id = id_remove.clone();
-        let close = on_close;
-        wasm_bindgen_futures::spawn_local(async move {
-            match api::delete_integration(&aid, &id).await {
-                Ok(()) => {
-                    let mut s = integrations.write();
-                    s.forget(&id);
-                    s.invalidate_agent(&aid);
-                    drop(s);
-                    toasts
-                        .write()
-                        .push(ToastKind::Success, "MCP integration removed");
-                    close.call(());
-                }
-                Err(e) => {
-                    toasts
-                        .write()
-                        .push(ToastKind::Error, format!("Remove failed: {e}"));
-                }
-            }
-        });
     };
 
     let kind_label = match cfg.server_kind {
@@ -95,8 +52,11 @@ pub fn McpDetailModal(integration: Integration, on_close: EventHandler<()>) -> E
             badge_text: kind_label.to_string(),
             badge_class: "bg-gray-800 text-gray-300".to_string(),
             header_truncate: true,
+            agent_id: integration.agent_id.clone(),
+            integration_id: integration.id.clone(),
+            remove_noun: "MCP integration".to_string(),
+            removed_toast: "MCP integration removed".to_string(),
             on_close: move |_| on_close.call(()),
-            on_remove: on_remove,
 
             div {
                 class: "px-4 py-3 space-y-3 text-xs text-gray-300",

@@ -9,13 +9,7 @@ use tower::ServiceExt;
 async fn list_agents_empty() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/agents")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/agents", &cookie))
         .await
         .unwrap();
 
@@ -40,13 +34,7 @@ async fn list_agents_filters() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/agents?status=idle")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/agents?status=idle", &cookie))
         .await
         .unwrap();
 
@@ -61,13 +49,7 @@ async fn list_agents_filters() {
 async fn list_agents_invalid_status() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/agents?status=bogus")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/agents?status=bogus", &cookie))
         .await
         .unwrap();
 
@@ -82,13 +64,7 @@ async fn get_agent_found() {
     let agent = create_test_agent(&pool, "Test Agent", Some("researcher")).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}", agent.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(&format!("/api/v1/agents/{}", agent.id), &cookie))
         .await
         .unwrap();
 
@@ -104,13 +80,7 @@ async fn get_agent_found() {
 async fn get_agent_not_found() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/agents/nonexistent-id")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/agents/nonexistent-id", &cookie))
         .await
         .unwrap();
 
@@ -123,14 +93,11 @@ async fn terminate_agent_success() {
     let agent = create_test_agent(&pool, "Doomed Agent", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/terminate", agent.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/terminate", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -153,14 +120,11 @@ async fn terminate_already_terminated() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/terminate", agent.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/terminate", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -173,14 +137,11 @@ async fn terminate_already_terminated() {
 async fn terminate_not_found() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/agents/nonexistent-id/terminate")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/agents/nonexistent-id/terminate",
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -193,13 +154,10 @@ async fn get_inbox_empty() {
     let agent = create_test_agent(&pool, "Inbox Agent", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -216,13 +174,10 @@ async fn get_inbox_with_messages() {
     create_test_message(&pool, &agent.id, "Hello 2").await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -239,13 +194,10 @@ async fn get_inbox_wire_shape_excludes_legacy_from_agent() {
     create_test_message(&pool, &agent.id, "hi").await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -272,13 +224,7 @@ async fn get_inbox_wire_shape_excludes_legacy_from_agent() {
 async fn get_inbox_agent_not_found() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/agents/nonexistent/inbox")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/agents/nonexistent/inbox", &cookie))
         .await
         .unwrap();
 
@@ -291,15 +237,12 @@ async fn post_inbox_success() {
     let agent = create_test_agent(&pool, "Receiver", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"payload":"test message"}"#))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &serde_json::json!({"payload": "test message"}),
+        ))
         .await
         .unwrap();
 
@@ -314,15 +257,12 @@ async fn post_inbox_success() {
 async fn post_inbox_not_found() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/agents/nonexistent/inbox")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"payload":"test"}"#))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            "/api/v1/agents/nonexistent/inbox",
+            &cookie,
+            &serde_json::json!({"payload": "test"}),
+        ))
         .await
         .unwrap();
 
@@ -343,15 +283,12 @@ async fn post_inbox_terminated() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"payload":"test"}"#))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &serde_json::json!({"payload": "test"}),
+        ))
         .await
         .unwrap();
 
@@ -366,15 +303,12 @@ async fn post_priority_success() {
     let agent = create_test_agent(&pool, "Priority Agent", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/priority", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"payload":"urgent!"}"#))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/priority", agent.id),
+            &cookie,
+            &serde_json::json!({"payload": "urgent!"}),
+        ))
         .await
         .unwrap();
 
@@ -469,8 +403,9 @@ async fn out_of_stream_callback_request_makes_workstreamed_agent_ready() {
 }
 
 /// Pins the flags + ordering `select_dispatch_batch` relies on: user-sent
-/// priority sets `user_priority` and sorts first; agent priority sets only
-/// `urgent`; the sender check must read m.sender_kind, not the msg class.
+/// priority sets `user_priority` and sorts first; agent priority sets no
+/// `user_priority` but still sorts ahead of normal (SQL urgent pre-sort);
+/// the sender check must read m.sender_kind, not the msg class.
 #[tokio::test]
 async fn list_ready_agents_flags_user_priority_and_orders_it_first() {
     let pool = crate::common::test_pool().await;
@@ -536,24 +471,22 @@ async fn list_ready_agents_flags_user_priority_and_orders_it_first() {
 
     let ready = saturn::db::list_ready_agents(&pool).await.unwrap();
     assert_eq!(ready.len(), 4);
-    // Flag tiers are strict; normal-tier agents tie on second-precision
-    // created_at, so assert the prefix order and per-agent flags by lookup.
+    // Prefix order pins the SQL urgent pre-sort: user-priority first, then the
+    // machine-urgent agent, ahead of the normal-tier agents.
     assert_eq!(ready[0].agent.id, user_urgent.id);
     assert_eq!(ready[1].agent.id, agent_urgent.id);
-    let flags: std::collections::HashMap<&str, (bool, bool)> = ready
+    let flags: std::collections::HashMap<&str, bool> = ready
         .iter()
-        .map(|r| (r.agent.id.as_str(), (r.user_priority, r.urgent)))
+        .map(|r| (r.agent.id.as_str(), r.user_priority))
         .collect();
-    assert_eq!(flags[user_urgent.id.as_str()], (true, true));
-    assert_eq!(
-        flags[agent_urgent.id.as_str()],
-        (false, true),
+    assert!(flags[user_urgent.id.as_str()]);
+    assert!(
+        !flags[agent_urgent.id.as_str()],
         "agent priority must not set user_priority — sender check must read sender_kind"
     );
-    assert_eq!(flags[normal.id.as_str()], (false, false));
-    assert_eq!(
-        flags[user_normal.id.as_str()],
-        (false, false),
+    assert!(!flags[normal.id.as_str()]);
+    assert!(
+        !flags[user_normal.id.as_str()],
         "user NORMAL must not set user_priority — sender check must pair with urgency"
     );
 }
@@ -592,13 +525,10 @@ async fn get_outbox() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}/outbox", sender.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/outbox", sender.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -614,14 +544,11 @@ async fn delete_message_success() {
     let msg = create_test_message(&pool, &agent.id, "to delete").await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::DELETE)
-                .uri(format!("/api/v1/agents/{}/inbox/{}", agent.id, msg.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::DELETE,
+            &format!("/api/v1/agents/{}/inbox/{}", agent.id, msg.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -638,14 +565,11 @@ async fn delete_message_wrong_agent() {
     let msg = create_test_message(&pool, &agent_a.id, "belongs to A").await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::DELETE)
-                .uri(format!("/api/v1/agents/{}/inbox/{}", agent_b.id, msg.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::DELETE,
+            &format!("/api/v1/agents/{}/inbox/{}", agent_b.id, msg.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -664,14 +588,11 @@ async fn delete_message_already_processed() {
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::DELETE)
-                .uri(format!("/api/v1/agents/{}/inbox/{}", agent.id, msg.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::DELETE,
+            &format!("/api/v1/agents/{}/inbox/{}", agent.id, msg.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -686,13 +607,10 @@ async fn get_callbacks_empty() {
     let agent = create_test_agent(&pool, "CB Agent", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}/callbacks", agent.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/callbacks", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -712,13 +630,10 @@ async fn get_callbacks_with_data() {
     create_test_callback(&pool, &requester.id, Some(&responder.id), 120).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}/callbacks", responder.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/callbacks", responder.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -751,13 +666,10 @@ async fn get_callbacks_endpoint_carries_purpose_for_credential_callbacks() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri(format!("/api/v1/agents/{}/callbacks", requester.id))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/callbacks", requester.id),
+            &cookie,
+        ))
         .await
         .unwrap();
 
@@ -796,13 +708,7 @@ async fn get_callbacks_endpoint_carries_purpose_for_credential_callbacks() {
 async fn get_callbacks_not_found() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/agents/nonexistent/callbacks")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/agents/nonexistent/callbacks", &cookie))
         .await
         .unwrap();
 
@@ -813,13 +719,7 @@ async fn get_callbacks_not_found() {
 async fn list_workstreams_empty() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/workstreams")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/workstreams", &cookie))
         .await
         .unwrap();
 
@@ -837,13 +737,7 @@ async fn list_workstreams_with_data() {
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/workstreams")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/workstreams", &cookie))
         .await
         .unwrap();
 
@@ -864,13 +758,7 @@ async fn get_workstream_agents() {
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/workstreams/frontend/agents")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/workstreams/frontend/agents", &cookie))
         .await
         .unwrap();
 
@@ -885,13 +773,7 @@ async fn get_workstream_agents() {
 async fn graph_empty() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/graph")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/graph", &cookie))
         .await
         .unwrap();
 
@@ -935,13 +817,7 @@ async fn graph_with_agents() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/graph")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/graph", &cookie))
         .await
         .unwrap();
 
@@ -983,13 +859,7 @@ async fn graph_reports_unprocessed_count() {
     }
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/graph")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/graph", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1029,13 +899,7 @@ async fn graph_reports_pending_callback_count() {
     create_test_callback(&pool, &asker.id, Some(&responder.id), 60).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/graph")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/graph", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1085,13 +949,7 @@ async fn graph_ignores_user_facing_callbacks() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/graph")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/graph", &cookie))
         .await
         .unwrap();
     let body = body_json(resp).await;
@@ -1116,13 +974,7 @@ async fn serve_file_success() {
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/files/test.png")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/files/test.png", &cookie))
         .await
         .unwrap();
 
@@ -1153,13 +1005,7 @@ async fn serve_file_not_found() {
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/files/nonexistent.png")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/files/nonexistent.png", &cookie))
         .await
         .unwrap();
 
@@ -1179,13 +1025,7 @@ async fn serve_file_path_traversal() {
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/files/../secret.txt")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/files/../secret.txt", &cookie))
         .await
         .unwrap();
 
@@ -1212,15 +1052,12 @@ async fn ask_user_callback_response() {
     });
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -1262,15 +1099,12 @@ async fn ask_user_response_is_framed_with_question_and_options() {
 
     let body = serde_json::json!({ "payload": "postgres", "callback_id": callback.id });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -1339,15 +1173,12 @@ async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
     .to_string();
     let body = serde_json::json!({ "payload": answer_payload, "callback_id": callback.id });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -1387,15 +1218,12 @@ async fn callback_response_without_question_passes_through_unframed() {
 
     let body = serde_json::json!({ "payload": "raw answer", "callback_id": callback.id });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -1419,15 +1247,12 @@ async fn ask_user_callback_already_fulfilled() {
     });
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -1449,15 +1274,12 @@ async fn ask_user_callback_wrong_agent() {
     });
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent_b.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent_b.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -1480,15 +1302,12 @@ async fn ask_user_callback_not_user_facing() {
 
     // Must fail — the callback isn't user-facing.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent_a.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent_a.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -1503,15 +1322,7 @@ async fn create_agent_via_api() {
         "system_prompt": "Be nice"
     });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/agents")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(Method::POST, "/api/v1/agents", &cookie, &body))
         .await
         .unwrap();
 
@@ -1534,15 +1345,12 @@ async fn update_agent_fields() {
         "system_prompt": "New prompt"
     });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::PUT)
-                .uri(format!("/api/v1/agents/{}", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -1568,15 +1376,12 @@ async fn update_terminated_agent_rejected() {
 
     let body = serde_json::json!({"title": "Nope"});
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::PUT)
-                .uri(format!("/api/v1/agents/{}", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -1593,15 +1398,12 @@ async fn put_agent_json(
 ) -> serde_json::Value {
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", cookie)
-                .method(Method::PUT)
-                .uri(format!("/api/v1/agents/{agent_id}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{agent_id}"),
+            cookie,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1611,13 +1413,7 @@ async fn put_agent_json(
 async fn get_agent_json(app: &axum::Router, cookie: &str, agent_id: &str) -> serde_json::Value {
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", cookie)
-                .uri(format!("/api/v1/agents/{agent_id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(&format!("/api/v1/agents/{agent_id}"), cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1803,13 +1599,7 @@ async fn graph_includes_avatar_path() {
     .await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/graph")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/graph", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1996,16 +1786,7 @@ async fn me_requires_auth() {
 #[tokio::test]
 async fn me_returns_current_user() {
     let (app, _pool, cookie) = test_app_authed().await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/me")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.oneshot(get_req("/api/v1/me", &cookie)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
     assert_eq!(body["display_name"], "test_user");
@@ -2015,14 +1796,7 @@ async fn me_returns_current_user() {
 async fn logout_clears_cookie() {
     let (app, _pool, cookie) = test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/logout")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/api/v1/logout", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2064,13 +1838,7 @@ async fn list_users_returns_all_users() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/users")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/users", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2091,13 +1859,7 @@ async fn ask_user_callback_targeted_user_can_answer() {
     let alice_cookie = make_test_cookie(&app, "alice").await.unwrap();
     let me_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/me")
-                .header("Cookie", &alice_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/me", &alice_cookie))
         .await
         .unwrap();
     let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
@@ -2122,15 +1884,12 @@ async fn ask_user_callback_targeted_user_can_answer() {
 
     let body = serde_json::json!({ "payload": "alice's answer", "callback_id": callback.id });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &alice_cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &alice_cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -2145,13 +1904,7 @@ async fn ask_user_callback_wrong_user_rejected() {
 
     let me_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/me")
-                .header("Cookie", &alice_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/me", &alice_cookie))
         .await
         .unwrap();
     let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
@@ -2176,15 +1929,12 @@ async fn ask_user_callback_wrong_user_rejected() {
 
     let body = serde_json::json!({ "payload": "bob's answer", "callback_id": callback.id });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &bob_cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &bob_cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -2205,15 +1955,12 @@ async fn ask_user_callback_untargeted_any_user_can_answer() {
 
     let body = serde_json::json!({ "payload": "bob answers", "callback_id": callback.id });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/inbox", agent.id))
-                .header("content-type", "application/json")
-                .header("Cookie", &bob_cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/inbox", agent.id),
+            &bob_cookie,
+            &body,
+        ))
         .await
         .unwrap();
 
@@ -2227,13 +1974,7 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
 
     let me_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/me")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/me", &cookie))
         .await
         .unwrap();
     let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
@@ -2258,14 +1999,11 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
     assert_eq!(callback.target_user_id.as_deref(), Some(alice_id.as_str()));
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/terminate", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/terminate", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2299,13 +2037,7 @@ async fn get_pending_callbacks_returns_untargeted() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/callbacks/pending")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2323,13 +2055,7 @@ async fn get_pending_callbacks_targeted_for_current_user() {
 
     let me_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/me")
-                .header("Cookie", &alice_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/me", &alice_cookie))
         .await
         .unwrap();
     let alice_id = body_json(me_resp).await["id"].as_str().unwrap().to_string();
@@ -2354,13 +2080,7 @@ async fn get_pending_callbacks_targeted_for_current_user() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/callbacks/pending")
-                .header("Cookie", &alice_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/callbacks/pending", &alice_cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2371,13 +2091,7 @@ async fn get_pending_callbacks_targeted_for_current_user() {
     assert_eq!(cbs[0]["options"], serde_json::json!(["yes", "no"]));
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/callbacks/pending")
-                .header("Cookie", &bob_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/callbacks/pending", &bob_cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2408,13 +2122,7 @@ async fn get_pending_callbacks_includes_question_and_options() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/callbacks/pending")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2462,13 +2170,7 @@ async fn get_pending_callbacks_includes_sub_questions() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/callbacks/pending")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2527,13 +2229,7 @@ async fn get_pending_callbacks_includes_purpose_for_credential_callbacks() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/callbacks/pending")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/callbacks/pending", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2558,13 +2254,10 @@ async fn history_rejects_negative_offset() {
     let agent = create_test_agent(&pool, "A", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history?offset=-1", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?offset=-1", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2579,13 +2272,10 @@ async fn history_rejects_zero_or_negative_limit() {
     let agent = create_test_agent(&pool, "A", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history?limit=0", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?limit=0", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2600,13 +2290,10 @@ async fn history_rejects_oversized_limit() {
     let agent = create_test_agent(&pool, "A", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history?limit=5000", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?limit=5000", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2650,16 +2337,10 @@ async fn history_order_desc_returns_most_recent_first() {
     let entries = seed_history_with_timestamps(&pool, &agent.id, 5).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/agents/{}/history?order=desc&limit=2",
-                    agent.id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?order=desc&limit=2", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2681,16 +2362,13 @@ async fn history_order_desc_with_offset_returns_next_older_batch() {
     let entries = seed_history_with_timestamps(&pool, &agent.id, 5).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/agents/{}/history?order=desc&limit=2&offset=2",
-                    agent.id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!(
+                "/api/v1/agents/{}/history?order=desc&limit=2&offset=2",
+                agent.id
+            ),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2710,16 +2388,10 @@ async fn history_order_desc_returns_all_entries() {
     let entries = seed_history_with_timestamps(&pool, &agent.id, 5).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/agents/{}/history?order=desc&limit=10",
-                    agent.id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?order=desc&limit=10", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2738,13 +2410,10 @@ async fn history_order_invalid_returns_400() {
     let agent = create_test_agent(&pool, "A", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history?order=invalid", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?order=invalid", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2758,13 +2427,10 @@ async fn history_returns_404_for_missing_agent() {
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/agents/00000000-0000-0000-0000-000000000000/history")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/agents/00000000-0000-0000-0000-000000000000/history",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -2779,13 +2445,10 @@ async fn history_order_uppercase_returns_400() {
     let agent = create_test_agent(&pool, "A", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history?order=ASC", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?order=ASC", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     // serde rejects uppercase since the enum uses #[serde(rename_all = "lowercase")]
@@ -2809,13 +2472,10 @@ async fn history_identical_entries_same_second_get_distinct_ascending_seq() {
     assert!(second.seq > first.seq, "rowids ascend per insertion");
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2858,16 +2518,10 @@ async fn history_order_follows_insertion_order_with_tied_timestamps() {
     ] {
         let resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!(
-                        "/api/v1/agents/{}/history?order={}",
-                        agent.id, order
-                    ))
-                    .header("Cookie", &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(get_req(
+                &format!("/api/v1/agents/{}/history?order={}", agent.id, order),
+                &cookie,
+            ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2899,13 +2553,10 @@ async fn history_order_empty_returns_400() {
     let agent = create_test_agent(&pool, "A", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history?order=", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?order=", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     // Empty string isn't a valid HistoryOrder variant; serde rejects.
@@ -2920,13 +2571,10 @@ async fn history_default_order_is_asc() {
     let entries = seed_history_with_timestamps(&pool, &agent.id, 5).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/history?limit=10", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?limit=10", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2946,13 +2594,10 @@ async fn outbox_rejects_negative_offset() {
     let agent = create_test_agent(&pool, "A", None).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/agents/{}/outbox?offset=-5", agent.id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/outbox?offset=-5", agent.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2998,15 +2643,12 @@ async fn rename_notice_sse_carries_persisted_row_identity() {
 
     let body = serde_json::json!({"title": "After"});
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::PUT)
-                .uri(format!("/api/v1/agents/{}", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -3057,15 +2699,12 @@ async fn rename_notice_append_failure_suppresses_sse_but_rename_succeeds() {
 
     let body = serde_json::json!({"title": "After"});
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::PUT)
-                .uri(format!("/api/v1/agents/{}", agent.id))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &body,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

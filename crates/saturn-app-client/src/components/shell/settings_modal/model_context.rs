@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::helpers::errors::report_api_error;
+use crate::components::shell::settings_modal::save_flow::{self, flash_saved};
 use crate::models::{
     parse_override_inputs, GlobalContextConfig, ModelContextOverride, ModelContextState, ToastState,
 };
@@ -365,60 +365,32 @@ fn fmt_thousands(n: u64) -> String {
     out
 }
 
-/// Refetch-after-write: pulls the canonical map, decrements `pending`,
-/// reports errors. Returns whether the write+refetch fully succeeded.
+/// Refetch-after-write specialized to the context map: pulls the canonical
+/// overrides/global/discovered and adopts them wholesale.
 async fn finish_write(
     res: Result<(), String>,
     model_context: &mut Signal<ModelContextState>,
     toasts: &mut Signal<ToastState>,
 ) -> bool {
-    match res {
-        Ok(()) => match api::fetch_model_context().await {
-            Ok(fresh) => {
-                if let Ok(mut st) = model_context.try_write() {
-                    st.overrides = fresh.overrides;
-                    st.global = fresh.global;
-                    st.discovered = fresh.discovered;
-                    st.loaded = true;
-                    if st.pending > 0 {
-                        st.pending -= 1;
-                    }
-                }
-                true
-            }
-            Err(e) => {
-                decrement_pending(model_context);
-                report_api_error(toasts, "Refetch model context", &e);
-                false
-            }
+    save_flow::finish_write(
+        res,
+        model_context,
+        toasts,
+        |st| &mut st.pending,
+        api::fetch_model_context,
+        |fresh, st| {
+            st.overrides = fresh.overrides;
+            st.global = fresh.global;
+            st.discovered = fresh.discovered;
+            st.loaded = true;
         },
-        Err(e) => {
-            decrement_pending(model_context);
-            report_api_error(toasts, "Save model context", e);
-            false
-        }
-    }
+        ("Save model context", "Refetch model context"),
+    )
+    .await
 }
 
 fn decrement_pending(model_context: &mut Signal<ModelContextState>) {
-    if let Ok(mut st) = model_context.try_write() {
-        if st.pending > 0 {
-            st.pending -= 1;
-        }
-    }
-}
-
-fn flash_saved(just_saved: Signal<bool>) {
-    let mut js = just_saved;
-    if let Ok(mut s) = js.try_write() {
-        *s = true;
-    }
-    wasm_bindgen_futures::spawn_local(async move {
-        gloo_timers::future::TimeoutFuture::new(1500).await;
-        if let Ok(mut s) = js.try_write() {
-            *s = false;
-        }
-    });
+    save_flow::decrement_pending(model_context, |st| &mut st.pending);
 }
 
 #[cfg(test)]

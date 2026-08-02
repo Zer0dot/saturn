@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::helpers::errors::report_api_error;
+use crate::components::shell::settings_modal::save_flow::{finish_write, flash_saved};
 use crate::models::{TierModelsState, TierName, ToastState};
 use crate::net::api;
 
@@ -35,7 +35,7 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
     let mut tier_models = use_context::<Signal<TierModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
-    let mut just_saved = use_signal(|| false);
+    let just_saved = use_signal(|| false);
 
     // Show the resolved alias alongside the tier name, e.g. "Cheap (haiku)".
     let alias = {
@@ -68,57 +68,23 @@ fn DefaultTierButton(tier: TierName, current: TierName) -> Element {
                 saving.set(true);
                 tier_models.write().default_tier_pending += 1;
                 wasm_bindgen_futures::spawn_local(async move {
-                    let mut ok = false;
-                    match api::set_default_tier(tier).await {
-                        Ok(()) => {
-                            // No optimistic write; refetch is authoritative. SSE
-                            // handler skips its refetch while pending > 0.
-                            match api::fetch_default_tier().await {
-                                Ok(fresh) => {
-                                    {
-                                        let mut st = tier_models.write();
-                                        st.default_tier = fresh;
-                                        if st.default_tier_pending > 0 {
-                                            st.default_tier_pending -= 1;
-                                        }
-                                    }
-                                    ok = true;
-                                }
-                                Err(e) => {
-                                    {
-                                        let mut st = tier_models.write();
-                                        if st.default_tier_pending > 0 {
-                                            st.default_tier_pending -= 1;
-                                        }
-                                    }
-                                    report_api_error(&mut toasts, "Refetch default tier", &e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            {
-                                let mut st = tier_models.write();
-                                if st.default_tier_pending > 0 {
-                                    st.default_tier_pending -= 1;
-                                }
-                            }
-                            report_api_error(&mut toasts, "Set default tier", e);
-                        }
-                    }
+                    // No optimistic write; refetch is authoritative.
+                    let res = api::set_default_tier(tier).await;
+                    let ok = finish_write(
+                        res,
+                        &mut tier_models,
+                        &mut toasts,
+                        |st| &mut st.default_tier_pending,
+                        api::fetch_default_tier,
+                        |fresh, st| st.default_tier = fresh,
+                        ("Set default tier", "Refetch default tier"),
+                    )
+                    .await;
                     if let Ok(mut s) = saving.try_write() {
                         *s = false;
                     }
                     if ok {
-                        if let Ok(mut js) = just_saved.try_write() {
-                            *js = true;
-                        }
-                        let mut js = just_saved;
-                        wasm_bindgen_futures::spawn_local(async move {
-                            gloo_timers::future::TimeoutFuture::new(1500).await;
-                            if let Ok(mut s) = js.try_write() {
-                                *s = false;
-                            }
-                        });
+                        flash_saved(just_saved);
                     }
                 });
             },

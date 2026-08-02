@@ -302,6 +302,126 @@ pub(super) fn sha256_hex(data: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Optimistic-concurrency read gate shared by write_file/edit_file: require a
+/// prior read record, re-read the file, and verify its hash still matches
+/// `expected`. Returns the current contents, or the caller-facing `ToolResult`
+/// error to return verbatim. Runs under the caller's `file_lock` guard, so the
+/// re-read and hash check can't race a concurrent write. `action` names the
+/// operation in the "must read_file before …" message (e.g. "overwriting").
+pub(super) async fn read_verified(
+    ctx: &ToolContext<'_>,
+    path: &Path,
+    path_str: &str,
+    abs_path: &str,
+    expected: &str,
+    action: &str,
+) -> Result<String, ToolResult> {
+    match db::get_file_read(ctx.pool, ctx.agent_id, abs_path).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(ToolResult::Error(format!(
+                "You must read_file before {}. No read recorded for '{}'",
+                action, path_str
+            )));
+        }
+        Err(e) => {
+            return Err(ToolResult::Error(format!(
+                "Failed to check file read record: {}",
+                e
+            )));
+        }
+    };
+
+    let fs_user = ctx.config.bash.user.clone();
+    let read_path = path.to_path_buf();
+    let current_contents = match with_agent_fs(fs_user.as_deref(), move || {
+        std::fs::read_to_string(&read_path)
+    })
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            return Err(ToolResult::Error(format!(
+                "Failed to read '{}': {}",
+                path_str, e
+            )))
+        }
+        Err(e) => {
+            return Err(ToolResult::Error(format!(
+                "Failed to read '{}': {}",
+                path_str, e
+            )))
+        }
+    };
+
+    let current_hash = sha256_hex(&current_contents);
+    if current_hash != expected {
+        return Err(ToolResult::Error(format!(
+            "File has changed since you read it. Expected {}, got {}. Re-read the file.",
+            expected, current_hash
+        )));
+    }
+
+    Ok(current_contents)
+}
+
+/// Write `contents` to `path` and refresh the DB read hash so the same agent
+/// can immediately edit again without a re-read. Creates parent dirs first when
+/// `create_parents` is set (write_file's new-file case). Returns the new hash,
+/// or the caller-facing error `ToolResult`. A failed hash upsert only warns —
+/// the write already succeeded.
+pub(super) async fn write_and_track(
+    ctx: &ToolContext<'_>,
+    path: &Path,
+    path_str: &str,
+    abs_path: &str,
+    contents: &str,
+    create_parents: bool,
+) -> Result<String, ToolResult> {
+    let fs_user = ctx.config.bash.user.clone();
+    let write_path = path.to_path_buf();
+    let content_owned = contents.to_string();
+    let write_res = with_agent_fs(fs_user.as_deref(), move || {
+        if create_parents {
+            if let Some(parent) = write_path.parent() {
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+        }
+        std::fs::write(&write_path, content_owned.as_bytes())
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(ToolResult::Error(format!(
+                "Failed to write '{}': {}",
+                path_str, e
+            )))
+        }
+        Err(e) => {
+            return Err(ToolResult::Error(format!(
+                "Failed to write '{}': {}",
+                path_str, e
+            )))
+        }
+    }
+
+    let new_hash = sha256_hex(contents);
+
+    if let Err(e) = db::upsert_file_read(ctx.pool, ctx.agent_id, abs_path, &new_hash).await {
+        tracing::warn!(
+            agent_id = %ctx.agent_id,
+            path = %abs_path,
+            error = %e,
+            "failed to update file read hash in DB"
+        );
+    }
+
+    Ok(new_hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve_path_from;

@@ -10,16 +10,10 @@ use crate::components::integrations::{DetailField, DetailModal};
 use crate::helpers::cron::human_readable_cron;
 use crate::helpers::format::{format_local_datetime, relative_future, relative_time};
 use crate::helpers::schedule::human_readable_schedule;
-use crate::models::{
-    Integration, IntegrationConfig, IntegrationsState, ScheduleConfig, ToastKind, ToastState,
-};
-use crate::net::api;
+use crate::models::{Integration, IntegrationConfig, ScheduleConfig};
 
 #[component]
 pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>) -> Element {
-    let mut integrations = use_context::<Signal<IntegrationsState>>();
-    let mut toasts = use_context::<Signal<ToastState>>();
-
     let cfg: ScheduleConfig = match &integration.config {
         IntegrationConfig::Schedule(c) => c.clone(),
         _ => {
@@ -29,43 +23,6 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
     };
 
     let is_oneshot = cfg.oneshot;
-
-    let aid_remove = integration.agent_id.clone();
-    let id_remove = integration.id.clone();
-    let name_remove = integration.name.clone();
-    let on_remove = move |_| {
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(&format!(
-                    "Remove schedule \u{201C}{name_remove}\u{201D}? This cannot be undone."
-                ))
-                .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
-            return;
-        }
-        let aid = aid_remove.clone();
-        let id = id_remove.clone();
-        let close = on_close;
-        wasm_bindgen_futures::spawn_local(async move {
-            match api::delete_integration(&aid, &id).await {
-                Ok(()) => {
-                    let mut s = integrations.write();
-                    s.forget(&id);
-                    s.invalidate_agent(&aid);
-                    drop(s);
-                    toasts.write().push(ToastKind::Success, "Schedule removed");
-                    close.call(());
-                }
-                Err(e) => {
-                    toasts
-                        .write()
-                        .push(ToastKind::Error, format!("Remove failed: {e}"));
-                }
-            }
-        });
-    };
 
     let cron_str = cfg.cron.clone().unwrap_or_default();
     // Envelope next_fire_at is the documented shape, config's is observed in
@@ -84,8 +41,11 @@ pub fn ScheduleDetailModal(integration: Integration, on_close: EventHandler<()>)
             badge_text: if is_oneshot { "one-shot".to_string() } else { "recurring".to_string() },
             badge_class: "bg-purple-900/40 text-purple-300".to_string(),
             header_truncate: false,
+            agent_id: integration.agent_id.clone(),
+            integration_id: integration.id.clone(),
+            remove_noun: "schedule".to_string(),
+            removed_toast: "Schedule removed".to_string(),
             on_close: move |_| on_close.call(()),
-            on_remove: on_remove,
 
             div {
                 class: "px-4 py-3 space-y-3 text-xs text-gray-300",

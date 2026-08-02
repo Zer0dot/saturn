@@ -8,6 +8,7 @@
 use super::{ToolContext, ToolResult};
 use crate::db::{self, Skill};
 use crate::events::{self, SystemEvent};
+use crate::skills::load::SupportingFileError;
 use crate::skills::{self, similarity};
 use genai::chat::{ChatMessage, ChatRole, MessageContent, Tool};
 use serde_json::{json, Value};
@@ -192,31 +193,22 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // Validate + write supporting files; roll back the whole skill on any failure.
     if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
-        for f in files {
-            let path = f.get("path").and_then(|v| v.as_str());
-            let content = f.get("content").and_then(|v| v.as_str());
-            let (Some(path), Some(content)) = (path, content) else {
-                let _ = skills::storage::soft_delete_skill(root, name);
-                return ToolResult::Error(
-                    "Each entry in 'files' needs string 'path' and 'content'.".into(),
-                );
-            };
-            if let Err(e) = skills::validate::validate_file_path(path) {
-                let _ = skills::storage::soft_delete_skill(root, name);
-                return ToolResult::Error(e.to_string());
-            }
-            if let Err(e) =
-                skills::validate::validate_file_extension(path, &ctx.skills.allowed_file_extensions)
-            {
-                let _ = skills::storage::soft_delete_skill(root, name);
-                return ToolResult::Error(e.to_string());
-            }
-            if let Err(e) =
-                skills::storage::write_supporting_file(root, name, path, content.as_bytes())
-            {
-                let _ = skills::storage::soft_delete_skill(root, name);
-                return ToolResult::Error(format!("Failed to write file '{}': {}", path, e));
-            }
+        if let Err(e) = skills::load::write_supporting_files(
+            root,
+            name,
+            files,
+            &ctx.skills.allowed_file_extensions,
+        ) {
+            let _ = skills::storage::soft_delete_skill(root, name);
+            return ToolResult::Error(match e {
+                SupportingFileError::MissingFields => {
+                    "Each entry in 'files' needs string 'path' and 'content'.".into()
+                }
+                SupportingFileError::Validation(e) => e.to_string(),
+                SupportingFileError::Write { path, source } => {
+                    format!("Failed to write file '{}': {}", path, source)
+                }
+            });
         }
     }
 

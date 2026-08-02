@@ -7,6 +7,8 @@ pub mod watcher_form;
 use dioxus::prelude::*;
 
 use crate::components::shell::ModalBackdrop;
+use crate::models::{IntegrationsState, ToastKind, ToastState};
+use crate::net::api;
 
 // Shared shell for read-only integration detail modals (schedule, MCP).
 #[component]
@@ -15,10 +17,52 @@ pub fn DetailModal(
     badge_text: String,
     badge_class: String,
     header_truncate: bool,
+    agent_id: String,
+    integration_id: String,
+    remove_noun: String,
+    removed_toast: String,
     on_close: EventHandler<()>,
-    on_remove: EventHandler<()>,
     children: Element,
 ) -> Element {
+    let mut integrations = use_context::<Signal<IntegrationsState>>();
+    let mut toasts = use_context::<Signal<ToastState>>();
+
+    let title_remove = title.clone();
+    let on_remove = move |_| {
+        let confirmed = web_sys::window()
+            .and_then(|w| {
+                w.confirm_with_message(&format!(
+                    "Remove {remove_noun} \u{201C}{title_remove}\u{201D}? This cannot be undone."
+                ))
+                .ok()
+            })
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        let aid = agent_id.clone();
+        let id = integration_id.clone();
+        let close = on_close;
+        let removed_toast = removed_toast.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::delete_integration(&aid, &id).await {
+                Ok(()) => {
+                    let mut s = integrations.write();
+                    s.forget(&id);
+                    s.invalidate_agent(&aid);
+                    drop(s);
+                    toasts.write().push(ToastKind::Success, removed_toast);
+                    close.call(());
+                }
+                Err(e) => {
+                    toasts
+                        .write()
+                        .push(ToastKind::Error, format!("Remove failed: {e}"));
+                }
+            }
+        });
+    };
+
     let header_row_class = if header_truncate {
         "flex items-center gap-2 min-w-0"
     } else {
@@ -81,7 +125,7 @@ pub fn DetailModal(
                     }
                     button {
                         class: "text-[11px] px-3 py-1 bg-red-600 hover:bg-red-500 text-white rounded",
-                        onclick: move |_| on_remove.call(()),
+                        onclick: on_remove,
                         "Remove"
                     }
                 }

@@ -6,9 +6,10 @@
 //! non-serializing forks with a reduced toolset whose spawns cascade ephemeral.
 
 use super::{ToolContext, ToolResult};
-use crate::db::{self, MessageSender, MessageType};
+use crate::db::{self, MessageSender};
 use crate::events::{self, SystemEvent};
-use genai::chat::{ChatMessage, ChatRole, MessageContent, Tool};
+use crate::trigger_fork::{self, AskForkParams, ForkSetupError, ForkSetupStep};
+use genai::chat::Tool;
 use serde_json::{json, Value};
 use tracing::info;
 
@@ -107,87 +108,13 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 
     // Snapshot taken pre-inflight so a mid-reply fork starts from the last
-    // settled turn; not transactional with the insert below, but the race is
+    // settled turn; not transactional with the fork setup, but the race is
     // invisible and acceptable since asks are best-effort.
     let snapshot_rowid = match db::get_pre_inflight_snapshot_rowid(ctx.pool, &target.id).await {
         Ok(r) => r,
         Err(e) => return ToolResult::Error(format!("Failed to read parent snapshot: {}", e)),
     };
 
-    // Fork inherits target's identity verbatim (title/role/workstream/
-    // system_prompt/model) so build_system_prompt stays cache-stable; parent_id
-    // mirrors target's (not asker's); fork/target link is ephemeral_parent_id.
-    let fork = match db::create_ephemeral_agent(
-        ctx.pool,
-        &target.title,
-        target.role.as_deref(),
-        target.parent_id.as_deref(),
-        target.system_prompt.as_deref(),
-        target.model.as_deref(),
-        target.reasoning_effort.as_deref(),
-        target.workstream.as_deref(),
-        &target.id,
-        snapshot_rowid,
-    )
-    .await
-    {
-        Ok(f) => f,
-        Err(e) => return ToolResult::Error(format!("Failed to create ephemeral fork: {}", e)),
-    };
-
-    // No unified transaction (db ops take &SqlitePool, not &mut Transaction);
-    // mid-setup failure leaves an immortal fork (idle_timeout_secs=0) with
-    // partial state, so errors here terminate the fork via lifecycle::terminate.
-    let setup_result = setup_fork(ctx, &fork, &target, question, &options, args).await;
-    match setup_result {
-        Ok((callback, msg)) => {
-            emit_and_return(ctx, &fork, &target, &callback, &msg, question, options)
-        }
-        Err(err_msg) => {
-            // Rollback via terminate; cleanup errors are logged, not surfaced.
-            if let Err(e) = crate::lifecycle::terminate(
-                ctx.pool,
-                ctx.events,
-                ctx.workspace,
-                ctx.interrupt_map,
-                &fork.id,
-                "ephemeral_setup_failed",
-            )
-            .await
-            {
-                tracing::warn!(
-                    fork_id = %fork.id,
-                    cleanup_error = %e,
-                    "Failed to clean up partially-created ephemeral fork after setup error"
-                );
-            }
-            ToolResult::Error(err_msg)
-        }
-    }
-}
-
-/// Post-`create_ephemeral_agent` setup. Returns the callback + queued
-/// message, or an error for the caller to propagate (and terminate the fork).
-async fn setup_fork(
-    ctx: &ToolContext<'_>,
-    fork: &db::Agent,
-    target: &db::Agent,
-    question: &str,
-    options: &[String],
-    args: &Value,
-) -> Result<(db::Callback, db::Message), String> {
-    // System marker row (from_label='system') survives the trailing-non-self
-    // trim; sorts after inherited rows, before the incoming question.
-    let marker = ChatMessage {
-        role: ChatRole::System,
-        content: MessageContent::from_text(FORK_GUIDANCE),
-        options: None,
-    };
-    db::append_history_message(ctx.pool, &fork.id, &marker, None, Some("system"))
-        .await
-        .map_err(|e| format!("Failed to insert fork system marker: {}", e))?;
-
-    // Callback asker→fork; resolving it (either way) auto-terminates the fork.
     let expected_wait = args
         .get("expected_wait_secs")
         .and_then(|v| v.as_u64())
@@ -196,93 +123,33 @@ async fn setup_fork(
     let opts_ref: Option<&[String]> = if options.is_empty() {
         None
     } else {
-        Some(options)
+        Some(&options)
     };
 
-    let callback = db::create_callback(
+    let spawn = trigger_fork::spawn_ask_fork(
         ctx.pool,
-        &MessageSender::Agent(ctx.agent_id.to_string()),
-        Some(&fork.id),
-        expected_wait,
-        None,
-        Some(question),
-        opts_ref,
-        None,
-        None,
-        None,
+        ctx.events,
+        ctx.interrupt_map,
+        ctx.workspace,
+        &target,
+        AskForkParams {
+            asker: MessageSender::Agent(ctx.agent_id.to_string()),
+            caller_label: ctx.agent_id.to_string(),
+            guidance: FORK_GUIDANCE,
+            expected_wait_secs: expected_wait,
+            question: Some(question),
+            options: opts_ref,
+            workstream: target.workstream.as_deref(),
+            payload: question,
+            snapshot_rowid,
+        },
     )
-    .await
-    .map_err(|e| format!("Failed to create callback: {}", e))?;
+    .await;
+    let (fork, callback) = match spawn {
+        Ok(t) => t,
+        Err(e) => return ToolResult::Error(setup_error_message(e)),
+    };
 
-    db::set_agent_spawn_callback_id(ctx.pool, &fork.id, &callback.id)
-        .await
-        .map_err(|e| format!("Failed to pin spawn callback: {}", e))?;
-
-    // Queue the question as a CallbackRequest; dispatcher picks it up next tick.
-    let sender = MessageSender::Agent(ctx.agent_id.to_string());
-    let msg = db::create_message(
-        ctx.pool,
-        &sender,
-        &fork.id,
-        MessageType::CallbackRequest,
-        db::Urgency::Normal,
-        target.workstream.as_deref(),
-        question,
-        Some(&callback.id),
-        None,
-    )
-    .await
-    .map_err(|e| format!("Failed to enqueue question: {}", e))?;
-
-    Ok((callback, msg))
-}
-
-/// Emit the four SSE events and return success (split from `exec` so the
-/// error branch doesn't need to thread these through).
-fn emit_and_return(
-    ctx: &ToolContext<'_>,
-    fork: &db::Agent,
-    target: &db::Agent,
-    callback: &db::Callback,
-    msg: &db::Message,
-    question: &str,
-    options: Vec<String>,
-) -> ToolResult {
-    let sender = MessageSender::Agent(ctx.agent_id.to_string());
-
-    events::emit(
-        ctx.events,
-        SystemEvent::AgentSpawned {
-            id: fork.id.clone(),
-            // parent_id inherited from target (not asker) — keeps prompt cache-stable.
-            parent_id: fork.parent_id.clone(),
-            title: fork.title.clone(),
-            role: fork.role.clone(),
-            ephemeral_parent_id: fork.ephemeral_parent_id.clone(),
-        },
-    );
-    events::emit(
-        ctx.events,
-        SystemEvent::CallbackCreated {
-            id: callback.id.clone(),
-            from: ctx.agent_id.to_string(),
-            to: fork.id.clone(),
-        },
-    );
-    events::emit(
-        ctx.events,
-        SystemEvent::MessageSent {
-            id: msg.id.clone(),
-            sender: sender.clone(),
-            to: fork.id.clone(),
-            workstream: target.workstream.clone(),
-            msg_type: MessageType::CallbackRequest.as_str().to_string(),
-            urgency: "normal".to_string(),
-            payload: question.to_string(),
-            created_at: msg.created_at,
-            attachments: Vec::new(),
-        },
-    );
     events::emit(
         ctx.events,
         SystemEvent::AgentAskAgent {
@@ -291,7 +158,7 @@ fn emit_and_return(
             fork_id: fork.id.clone(),
             callback_id: callback.id.clone(),
             question: question.to_string(),
-            options: options.clone(),
+            options,
         },
     );
 
@@ -309,6 +176,17 @@ fn emit_and_return(
         "callback_id": callback.id,
         "note": "Ephemeral fork created from the target with its history. Continue with other work; the answer arrives as a CallbackResponse message. The fork terminates after answering — no follow-up turn."
     }))
+}
+
+/// Maps spine failures to ask_agent's LLM-visible error strings.
+fn setup_error_message(e: ForkSetupError) -> String {
+    match e.step {
+        ForkSetupStep::CreateAgent => format!("Failed to create ephemeral fork: {}", e.source),
+        ForkSetupStep::Marker => format!("Failed to insert fork system marker: {}", e.source),
+        ForkSetupStep::CreateCallback => format!("Failed to create callback: {}", e.source),
+        ForkSetupStep::PinCallback => format!("Failed to pin spawn callback: {}", e.source),
+        ForkSetupStep::EnqueueMessage => format!("Failed to enqueue question: {}", e.source),
+    }
 }
 
 #[cfg(test)]

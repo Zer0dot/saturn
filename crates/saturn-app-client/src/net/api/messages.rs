@@ -4,36 +4,15 @@ use super::{api_call, api_call_unit, delete, get, post, BASE_URL};
 use crate::models::InboxMessage;
 
 pub async fn fetch_inbox(agent_id: &str) -> Result<Vec<InboxMessage>, String> {
-    let url = format!("{BASE_URL}/agents/{agent_id}/inbox?include_processed=true");
-    web_sys::console::log_1(&format!("[fetch_inbox] GET {url}").into());
-
-    let resp = get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("fetch_inbox request failed: {e}"))?;
-
-    if !resp.ok() {
-        let msg = format!("fetch_inbox returned status {}", resp.status());
-        web_sys::console::warn_1(&msg.clone().into());
-        return Err(msg);
-    }
-
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("fetch_inbox read body failed: {e}"))?;
-
-    let msgs = serde_json::from_str::<Vec<InboxMessage>>(&text).map_err(|e| {
-        let msg = format!("fetch_inbox parse failed: {e}");
-        web_sys::console::warn_1(&msg.clone().into());
-        msg
-    })?;
-
-    web_sys::console::log_1(
-        &format!("[fetch_inbox] {} items ({} bytes)", msgs.len(), text.len()).into(),
-    );
-
-    Ok(msgs)
+    api_call(
+        get(&format!(
+            "{BASE_URL}/agents/{agent_id}/inbox?include_processed=true"
+        )),
+        None,
+        "fetch_inbox",
+        false,
+    )
+    .await
 }
 
 pub async fn send_message(

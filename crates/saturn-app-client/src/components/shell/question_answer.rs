@@ -75,15 +75,27 @@ pub(crate) fn advance_after_answer(answers: &[String], current: usize) -> StepAd
 
 /// Previous question for Left-arrow nav. Free movement regardless of answered
 /// state, clamped at the first question (no wrap).
-pub(crate) fn nav_prev(_answers: &[String], current: usize) -> usize {
+pub(crate) fn nav_prev(current: usize) -> usize {
     current.saturating_sub(1)
 }
 
 /// Next question for Right-arrow nav. Free movement regardless of answered
 /// state, clamped at the last question (no wrap).
-pub(crate) fn nav_next(answers: &[String], current: usize) -> usize {
-    let last = answers.len().saturating_sub(1);
+pub(crate) fn nav_next(len: usize, current: usize) -> usize {
+    let last = len.saturating_sub(1);
     (current + 1).min(last)
+}
+
+/// Offset cream ring marking the current chip / keyboard-highlighted option —
+/// readable even on the gold answered fill, where a gold border vanishes.
+/// Explicit reset: an empty style string doesn't reliably clear a prior inline
+/// box-shadow on reconcile.
+fn highlight_ring_style(highlighted: bool) -> &'static str {
+    if highlighted {
+        "box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 3px var(--color-cream);"
+    } else {
+        "box-shadow: none;"
+    }
 }
 
 /// What a keydown should do to the batch stepper. Only Left/Right navigate,
@@ -503,6 +515,46 @@ pub(crate) fn submit_batched_answer(
     });
 }
 
+/// One selectable answer slot in the batch stepper: a real option or the
+/// trailing dashed "Other" escape. `selected` fills gold, `highlighted` adds the
+/// keyboard ring; `on_select` fires the parent's commit path with `index`.
+#[component]
+fn OptionButton(
+    index: usize,
+    label: String,
+    selected: bool,
+    highlighted: bool,
+    dashed: bool,
+    disabled: bool,
+    on_select: EventHandler<usize>,
+) -> Element {
+    // Selected wins (filled gold); else the keyboard highlight gets a solid
+    // amber border. The dashed variant marks the free-text "Other" escape.
+    let state_class = if selected {
+        "text-bg bg-gold border-gold"
+    } else if highlighted {
+        if dashed {
+            "text-cream bg-amber/15 border-amber border-dashed"
+        } else {
+            "text-cream bg-amber/15 border-amber"
+        }
+    } else if dashed {
+        "text-cream bg-amber/15 border-amber/40 border-dashed hover:bg-amber/25 hover:border-amber/60"
+    } else {
+        "text-cream bg-amber/15 border-amber/40 hover:bg-amber/25 hover:border-amber/60"
+    };
+    rsx! {
+        button {
+            class: "text-left px-3 py-1.5 rounded text-xs cursor-pointer border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+            class: "{state_class}",
+            style: highlight_ring_style(highlighted),
+            disabled,
+            onclick: move |_| on_select.call(index),
+            "{label}"
+        }
+    }
+}
+
 /// One-at-a-time stepper for a batched `ask_user` (2+ questions, one callback).
 /// Chips + Left/Right navigate freely; answering advances to the next open
 /// question; once all are answered the batch submits as ONE combined response.
@@ -721,8 +773,8 @@ pub(crate) fn BatchedQuestionForm(
                         return;
                     };
                     let next = match nav {
-                        ArrowNav::Prev => nav_prev(&a, c),
-                        ArrowNav::Next => nav_next(&a, c),
+                        ArrowNav::Prev => nav_prev(c),
+                        ArrowNav::Next => nav_next(a.len(), c),
                         ArrowNav::Ignore => return,
                     };
                     if let Ok(mut cur) = current.try_write() {
@@ -820,15 +872,7 @@ pub(crate) fn BatchedQuestionForm(
                         } else {
                             "text-mute border-gray-700 bg-transparent"
                         },
-                        // Offset cream ring marks the current chip — readable even
-                        // on the gold answered fill, where a gold border vanishes.
-                        style: if idx == cur {
-                            "box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 3px var(--color-cream);"
-                        } else {
-                            // Explicit reset: an empty style string doesn't reliably
-                            // clear a prior inline box-shadow on reconcile.
-                            "box-shadow: none;"
-                        },
+                        style: highlight_ring_style(idx == cur),
                         // Only sending locks chips; submission is gated elsewhere.
                         disabled: sending(),
                         onclick: move |_| current.set(idx),
@@ -860,75 +904,34 @@ pub(crate) fn BatchedQuestionForm(
                     div {
                         class: "flex flex-col gap-1.5",
                         for (opt_idx, option) in cur_sub.options.iter().enumerate() {
-                            {
-                                let opt_text = option.clone();
-                                let selected = cur_answer == opt_text;
-                                let highlighted = opt_idx == hl;
-                                let mut sel = select_option;
-                                rsx! {
-                                    button {
-                                        key: "{opt_idx}",
-                                        class: "text-left px-3 py-1.5 rounded text-xs cursor-pointer border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                                        // Selected wins (filled gold); else the keyboard
-                                        // highlight gets a solid amber border.
-                                        class: if selected {
-                                            "text-bg bg-gold border-gold"
-                                        } else if highlighted {
-                                            "text-cream bg-amber/15 border-amber"
-                                        } else {
-                                            "text-cream bg-amber/15 border-amber/40 hover:bg-amber/25 hover:border-amber/60"
-                                        },
-                                        // Offset cream ring marks the keyboard highlight;
-                                        // keyed on `highlighted` alone so it still reads
-                                        // when the highlighted option is also selected.
-                                        style: if highlighted {
-                                            "box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 3px var(--color-cream);"
-                                        } else {
-                                            // Explicit reset: an empty style string doesn't
-                                            // reliably clear a prior inline box-shadow.
-                                            "box-shadow: none;"
-                                        },
-                                        disabled: sending(),
-                                        onclick: move |_| {
-                                            // Sync the highlight so mouse + keyboard agree.
-                                            highlighted_option.set(opt_idx);
-                                            sel(opt_idx, false);
-                                        },
-                                        "{option}"
-                                    }
-                                }
+                            OptionButton {
+                                key: "{opt_idx}",
+                                index: opt_idx,
+                                label: option.clone(),
+                                selected: cur_answer == *option,
+                                highlighted: opt_idx == hl,
+                                dashed: false,
+                                disabled: sending(),
+                                on_select: move |idx| {
+                                    // Sync the highlight so mouse + keyboard agree.
+                                    highlighted_option.set(idx);
+                                    let mut sel = select_option;
+                                    sel(idx, false);
+                                },
                             }
                         }
-                        {
-                            let mut sel = select_option;
-                            let other_hl = hl == n_opts;
-                            rsx! {
-                                button {
-                                    class: "text-left px-3 py-1.5 rounded text-xs cursor-pointer border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                                    // Filled gold once a custom answer is committed;
-                                    // dashed border marks it as the free-text escape.
-                                    class: if custom_answer {
-                                        "text-bg bg-gold border-gold"
-                                    } else if other_hl {
-                                        "text-cream bg-amber/15 border-amber border-dashed"
-                                    } else {
-                                        "text-cream bg-amber/15 border-amber/40 border-dashed hover:bg-amber/25 hover:border-amber/60"
-                                    },
-                                    style: if other_hl {
-                                        "box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 3px var(--color-cream);"
-                                    } else {
-                                        // Explicit reset: an empty style string doesn't
-                                        // reliably clear a prior inline box-shadow.
-                                        "box-shadow: none;"
-                                    },
-                                    disabled: sending(),
-                                    onclick: move |_| {
-                                        highlighted_option.set(n_opts);
-                                        sel(n_opts, false);
-                                    },
-                                    "Other…"
-                                }
-                            }
+                        OptionButton {
+                            index: n_opts,
+                            label: "Other…".to_string(),
+                            selected: custom_answer,
+                            highlighted: hl == n_opts,
+                            dashed: true,
+                            disabled: sending(),
+                            on_select: move |idx| {
+                                highlighted_option.set(idx);
+                                let mut sel = select_option;
+                                sel(idx, false);
+                            },
                         }
                     }
                 }
@@ -1069,22 +1072,20 @@ mod tests {
 
     #[test]
     fn nav_prev_moves_one_left_regardless_of_answered_state() {
-        let a = answers(&["", "", "", ""]);
         // Free movement: Left steps to the adjacent index even when unanswered.
-        assert_eq!(nav_prev(&a, 3), 2);
-        assert_eq!(nav_prev(&a, 1), 0);
+        assert_eq!(nav_prev(3), 2);
+        assert_eq!(nav_prev(1), 0);
         // From the first question Left clamps — stay at 0, no wrap.
-        assert_eq!(nav_prev(&a, 0), 0);
+        assert_eq!(nav_prev(0), 0);
     }
 
     #[test]
     fn nav_next_moves_one_right_regardless_of_answered_state() {
-        let a = answers(&["", "", "", ""]);
         // Free movement: Right can land on an unanswered question.
-        assert_eq!(nav_next(&a, 0), 1);
-        assert_eq!(nav_next(&a, 2), 3);
+        assert_eq!(nav_next(4, 0), 1);
+        assert_eq!(nav_next(4, 2), 3);
         // From the last question Right clamps — stay at n-1, no wrap.
-        assert_eq!(nav_next(&a, 3), 3);
+        assert_eq!(nav_next(4, 3), 3);
     }
 
     #[test]

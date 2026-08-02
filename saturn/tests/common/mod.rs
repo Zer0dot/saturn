@@ -215,11 +215,32 @@ pub async fn body_json(response: axum::response::Response) -> serde_json::Value 
 /// Build a `GET` request carrying a session cookie; shared since each
 /// integration test is its own crate.
 pub fn get_req(uri: &str, cookie: &str) -> Request<Body> {
+    req(Method::GET, uri, cookie)
+}
+
+/// Build a bodyless request of any method carrying a session cookie.
+pub fn req(method: Method, uri: &str, cookie: &str) -> Request<Body> {
     Request::builder()
-        .method("GET")
+        .method(method)
         .uri(uri)
         .header("Cookie", cookie)
         .body(Body::empty())
+        .unwrap()
+}
+
+/// Build a JSON-body request of any method carrying a session cookie.
+pub fn json_req(
+    method: Method,
+    uri: &str,
+    cookie: &str,
+    body: &serde_json::Value,
+) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Cookie", cookie)
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
         .unwrap()
 }
 

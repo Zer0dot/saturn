@@ -4,14 +4,11 @@
 //! integration row too. Auth: creator or currently-attached only.
 
 use super::{ToolContext, ToolResult};
-use crate::db::{self, DetachOutcome};
-use crate::events::{self, IntegrationActor, SystemEvent};
 use crate::tools::integration_auth::{
-    integration_target_for_event, parse_integration_id_arg, purge_pending_trigger_messages,
-    require_integration_owner_or_attached, require_kind,
+    delete_integration_generic, purge_pending_trigger_messages, DeleteCopy,
 };
 use genai::chat::Tool;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub fn tool() -> Tool {
     Tool::new("delete_schedule")
@@ -35,107 +32,20 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let integration_id = match parse_integration_id_arg(args) {
-        Ok(id) => id,
-        Err(e) => return e,
+    let copy = DeleteCopy {
+        noun: "Schedule",
+        noun_lower: "schedule",
+        note_detached: "You are no longer attached. The schedule continues to fire for other agents still attached.",
+        note_deleted_last: "Schedule deleted (you were the last agent attached).",
+        note_deleted_creator_orphan: "Schedule deleted (you were the creator; you weren't attached but no one else was either).",
+        detach_extra: Map::new(),
     };
-
-    let integration = match db::get_integration(ctx.pool, integration_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => return ToolResult::Error(format!("Schedule '{}' not found", integration_id)),
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-    };
-    if let Err(e) = require_kind(&integration, "schedule") {
-        return e;
-    }
-
-    if let Err(msg) =
-        require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
-    {
-        return ToolResult::Error(msg);
-    }
-
-    // Compute the event's agent_id BEFORE detach — the row may be gone after.
-    let event_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
-
-    let outcome =
-        match db::detach_or_delete_integration(ctx.pool, ctx.agent_id, integration_id).await {
-            Ok(o) => o,
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-
-    let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
-
-    // Creator-but-not-attached: still runs full delete for owner cleanup.
-    if outcome == DetachOutcome::NotAttached {
-        if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
-            match db::delete_integration(ctx.pool, integration_id).await {
-                Ok(true) => {
-                    purge_pending_trigger_messages(ctx.pool, "schedule", integration_id).await;
-                    events::emit(
-                        ctx.events,
-                        SystemEvent::IntegrationDeleted {
-                            id: integration_id.to_string(),
-                            agent_id: event_agent_id,
-                            kind: "schedule".to_string(),
-                            by: actor,
-                        },
-                    );
-                    return ToolResult::Success(json!({
-                        "status": "deleted",
-                        "integration_id": integration_id,
-                        "note": "Schedule deleted (you were the creator; you weren't attached but no one else was either).",
-                    }));
-                }
-                Ok(false) => {
-                    return ToolResult::Error(format!(
-                        "Schedule '{}' could not be deleted (already gone?)",
-                        integration_id
-                    ))
-                }
-                Err(e) => return ToolResult::Error(format!("DB error during delete: {}", e)),
-            }
+    delete_integration_generic(ctx, args, "schedule", &copy, |integration| {
+        let pool = ctx.pool;
+        async move {
+            purge_pending_trigger_messages(pool, "schedule", &integration.id).await;
+            Map::new()
         }
-        return ToolResult::Error(format!(
-            "You are not attached to schedule '{}' and not the creator.",
-            integration_id
-        ));
-    }
-
-    match outcome {
-        DetachOutcome::Detached => {
-            events::emit(
-                ctx.events,
-                SystemEvent::IntegrationDetached {
-                    id: integration_id.to_string(),
-                    agent_id: ctx.agent_id.to_string(),
-                    kind: "schedule".to_string(),
-                    by: actor,
-                },
-            );
-            ToolResult::Success(json!({
-                "status": "detached",
-                "integration_id": integration_id,
-                "note": "You are no longer attached. The schedule continues to fire for other agents still attached.",
-            }))
-        }
-        DetachOutcome::DetachedAndDeleted => {
-            purge_pending_trigger_messages(ctx.pool, "schedule", integration_id).await;
-            events::emit(
-                ctx.events,
-                SystemEvent::IntegrationDeleted {
-                    id: integration_id.to_string(),
-                    agent_id: event_agent_id,
-                    kind: "schedule".to_string(),
-                    by: actor,
-                },
-            );
-            ToolResult::Success(json!({
-                "status": "deleted",
-                "integration_id": integration_id,
-                "note": "Schedule deleted (you were the last agent attached).",
-            }))
-        }
-        DetachOutcome::NotAttached => unreachable!("handled above"),
-    }
+    })
+    .await
 }

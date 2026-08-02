@@ -657,8 +657,6 @@ pub struct ReadyAgent {
     pub agent: Agent,
     /// Has a user-sent priority message: dispatches past the concurrency cap.
     pub user_priority: bool,
-    /// Has any priority message: first claim on free dispatch slots.
-    pub urgent: bool,
 }
 
 /// Raw row for `list_ready_agents`. Use row_to_ready_agent() to convert.
@@ -667,7 +665,6 @@ pub struct ReadyAgentRow {
     #[sqlx(flatten)]
     pub agent: AgentRow,
     pub user_priority: i64, // INTEGER 0/1, converted to bool
-    pub urgent: i64,        // INTEGER 0/1, converted to bool
 }
 
 /// Raw row from messages table. Use row_to_message() to convert to Message.

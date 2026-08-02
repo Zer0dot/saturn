@@ -487,7 +487,7 @@ fn IntegrationRow(
             }
 
             // Schedules show cached cron/next-fire; other kinds keep the status pill.
-            {row_body(&summary_for_body, status_pill, test_status.read().clone())}
+            {row_body(&summary_for_body, status_pill, test_status.read().clone(), integrations)}
 
             div {
                 class: "mt-1 flex items-center gap-1.5 text-[10px] text-gray-500",
@@ -518,14 +518,13 @@ fn row_body(
     summary: &IntegrationSummary,
     status_pill: Element,
     test_pill: Option<TestPill>,
+    integrations: Signal<IntegrationsState>,
 ) -> Element {
     if summary.kind == IntegrationKind::Schedule {
-        let integrations = use_context::<Signal<IntegrationsState>>();
         let detail = integrations.read().details.get(&summary.id).cloned();
         return render_schedule_body(detail);
     }
     if summary.kind == IntegrationKind::Watcher {
-        let integrations = use_context::<Signal<IntegrationsState>>();
         let detail = integrations.read().details.get(&summary.id).cloned();
         return render_watcher_body(detail);
     }

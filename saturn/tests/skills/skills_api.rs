@@ -70,28 +70,19 @@ async fn post_skills_creates_and_lists() {
     });
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(req.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &req,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/skills")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/skills", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -113,15 +104,12 @@ async fn post_skills_rejects_invalid_name() {
         "body": "y",
     });
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(req.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &req,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -144,27 +132,21 @@ async fn get_skill_returns_body_files_and_frontmatter() {
     });
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(req.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &req,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/skills/release-notes")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(
+            "/api/v1/skills/release-notes",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -188,15 +170,12 @@ async fn put_skills_updates_body_and_frontmatter() {
         "body": "BODY1",
     });
     app.clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(create.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &create,
+        ))
         .await
         .unwrap();
 
@@ -206,27 +185,21 @@ async fn put_skills_updates_body_and_frontmatter() {
     });
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::PUT)
-                .uri("/api/v1/skills/release-notes")
-                .header("content-type", "application/json")
-                .body(Body::from(update.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            "/api/v1/skills/release-notes",
+            &cookie,
+            &update,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/skills/release-notes")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(
+            "/api/v1/skills/release-notes",
+            &cookie,
+        ))
         .await
         .unwrap();
     let body = body_json(resp).await;
@@ -244,27 +217,21 @@ async fn delete_moves_to_archived_and_drops_index() {
 
     let create = serde_json::json!({"name": "foo", "description": "d", "body": "b"});
     app.clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(create.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &create,
+        ))
         .await
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::DELETE)
-                .uri("/api/v1/skills/foo")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            "/api/v1/skills/foo",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -291,28 +258,22 @@ async fn delete_drops_ghost_row_when_files_are_gone() {
 
     let create = serde_json::json!({"name": "foo", "description": "d", "body": "b"});
     app.clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(create.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &create,
+        ))
         .await
         .unwrap();
     std::fs::remove_dir_all(std::path::Path::new(&dir).join("foo")).unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::DELETE)
-                .uri("/api/v1/skills/foo")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            "/api/v1/skills/foo",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -331,26 +292,20 @@ async fn supporting_file_path_traversal_blocked_by_api() {
 
     let create = serde_json::json!({"name": "foo", "description": "d", "body": "b"});
     app.clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(create.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &create,
+        ))
         .await
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/skills/foo/files/..%2F..%2Fetc%2Fpasswd")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(
+            "/api/v1/skills/foo/files/..%2F..%2Fetc%2Fpasswd",
+            &cookie,
+        ))
         .await
         .unwrap();
     // 400 (validator) or 404 (canonicalize can't escape root) — key is no 200.
@@ -369,27 +324,21 @@ async fn delete_supporting_file_refuses_skill_md_via_api() {
 
     let create = serde_json::json!({"name": "foo", "description": "d", "body": "b"});
     app.clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(create.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &create,
+        ))
         .await
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::DELETE)
-                .uri("/api/v1/skills/foo/files/SKILL.md")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            "/api/v1/skills/foo/files/SKILL.md",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert!(
@@ -409,13 +358,7 @@ async fn enabled_false_returns_503() {
     let cookie = make_test_cookie(&app, "u").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/skills")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/skills", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -430,15 +373,12 @@ async fn directory_equals_frontmatter_name_enforced() {
 
     let req = serde_json::json!({"name": "abc", "description": "d", "body": "b"});
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(req.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie,
+            &req,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -454,26 +394,20 @@ async fn import_tarball_round_trips_through_export() {
     let create =
         serde_json::json!({"name": "exported", "description": "round-trip", "body": "hello"});
     app1.clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie1)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(create.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            &cookie1,
+            &create,
+        ))
         .await
         .unwrap();
 
     let resp = app1
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie1)
-                .uri("/api/v1/skills/exported/export")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(
+            "/api/v1/skills/exported/export",
+            &cookie1,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -515,13 +449,7 @@ async fn import_tarball_round_trips_through_export() {
     assert_eq!(resp.status(), StatusCode::CREATED, "import must succeed");
 
     let resp = app2
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie2)
-                .uri("/api/v1/skills/exported")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/skills/exported", &cookie2))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -605,13 +533,7 @@ async fn import_tarball_with_disallowed_file_is_rejected() {
     );
     let got = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .uri("/api/v1/skills/eviltar")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/skills/eviltar", &cookie))
         .await
         .unwrap();
     assert_eq!(
@@ -642,15 +564,12 @@ async fn import_tarball_with_invalid_name_is_rejected() {
 async fn create_skill_json(app: &axum::Router, cookie: &str, json: serde_json::Value) {
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", cookie)
-                .method(Method::POST)
-                .uri("/api/v1/skills")
-                .header("content-type", "application/json")
-                .body(Body::from(json.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/skills",
+            cookie,
+            &json,
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -684,15 +603,12 @@ async fn user_can_invoke_disable_model_invocation_skill() {
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"name":"reviewer"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "reviewer"}),
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -749,15 +665,12 @@ async fn user_invocation_defaults_to_contextual_isolated_still_selectable() {
     // Default (no `mode`) = contextual: fork inherits host's 2 turns + seed row.
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"name":"summary"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "summary"}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -775,15 +688,12 @@ async fn user_invocation_defaults_to_contextual_isolated_still_selectable() {
     // mode=isolated → bare fork (snapshot=None): only the seeded procedure row.
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"name":"summary","mode":"isolated"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "summary", "mode": "isolated"}),
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -826,15 +736,12 @@ async fn user_invocation_rejects_user_invocable_false() {
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"name":"model-only"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "model-only"}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -860,15 +767,12 @@ async fn user_invocation_rejects_inline_mode() {
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"name":"thing","mode":"inline"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "thing", "mode": "inline"}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -885,15 +789,12 @@ async fn user_invocation_unknown_skill_404() {
         .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .header("Cookie", &cookie)
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/use_skill", host.id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"name":"nope"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "nope"}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);

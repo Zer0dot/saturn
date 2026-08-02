@@ -321,21 +321,21 @@ pub async fn mark_message_processed(pool: &SqlitePool, id: &str) -> Result<(), s
     Ok(())
 }
 
-/// Mark all `ids` processed in one transaction, so a crash mid-batch can't
+/// Mark all `ids` processed in one statement, so a crash mid-batch can't
 /// leave siblings re-deliverable after their content already landed in the
 /// turn. No-op on an empty slice.
 pub async fn mark_messages_processed(pool: &SqlitePool, ids: &[String]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());
     }
-    let mut tx = pool.begin().await?;
+    let placeholders = "?,".repeat(ids.len());
+    let placeholders = placeholders.trim_end_matches(',');
+    let sql = format!("UPDATE messages SET processed = 1 WHERE id IN ({placeholders})");
+    let mut q = sqlx::query(&sql);
     for id in ids {
-        sqlx::query("UPDATE messages SET processed = 1 WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        q = q.bind(id);
     }
-    tx.commit().await?;
+    q.execute(pool).await?;
     Ok(())
 }
 

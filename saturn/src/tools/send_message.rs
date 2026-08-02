@@ -362,6 +362,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
     // CallbackResponse delivery is liveness-conditional: the asker can be
     // terminated after the fulfill CAS, and the fail sweep skips fulfilled rows.
+    let workstream_ref = workstream.as_deref();
+    let cb_id_ref = cb_id.as_deref();
+    let attachments_ref = attachments_opt.as_deref();
     let created = if msg_type == MessageType::CallbackResponse {
         db::create_message_if_recipient_active(
             ctx.pool,
@@ -369,10 +372,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             &to_id,
             msg_type.clone(),
             urgency,
-            workstream.as_deref(),
+            workstream_ref,
             payload,
-            cb_id.as_deref(),
-            attachments_opt.as_deref(),
+            cb_id_ref,
+            attachments_ref,
         )
         .await
     } else {
@@ -382,10 +385,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             &to_id,
             msg_type.clone(),
             urgency,
-            workstream.as_deref(),
+            workstream_ref,
             payload,
-            cb_id.as_deref(),
-            attachments_opt.as_deref(),
+            cb_id_ref,
+            attachments_ref,
         )
         .await
         .map(Some)

@@ -536,7 +536,7 @@ async fn agent_origin_standard_head_is_delivered_solo() {
 
 #[tokio::test]
 async fn batch_marks_roll_back_atomically_on_failure() {
-    // mark_messages_processed wraps the batch in one transaction; a crash mid-batch leaves
+    // mark_messages_processed is one batched UPDATE; an abort mid-statement leaves
     // ALL siblings re-deliverable. Abort on the 2nd id — 1st must stay processed=0.
     let pool = test_pool().await;
     let agent = create_test_agent(&pool, "alpha", None).await;
@@ -575,6 +575,27 @@ async fn batch_marks_roll_back_atomically_on_failure() {
         .await
         .unwrap();
     assert_eq!(next.len(), 2, "both messages re-deliverable after rollback");
+}
+
+#[tokio::test]
+async fn mark_messages_processed_ignores_unknown_id_mixed_in() {
+    let pool = test_pool().await;
+    let agent = create_test_agent(&pool, "alpha", None).await;
+
+    let first = insert_msg(&pool, &agent.id, "a", MessageType::Standard, None, 100).await;
+    let second = insert_msg(&pool, &agent.id, "b", MessageType::Standard, None, 200).await;
+
+    db::mark_messages_processed(
+        &pool,
+        &[first.clone(), "does-not-exist".to_string(), second.clone()],
+    )
+    .await
+    .expect("unknown id must not error the call");
+
+    for id in [&first, &second] {
+        let m = db::get_message(&pool, id).await.unwrap().unwrap();
+        assert!(m.processed, "known siblings still marked (id {id})");
+    }
 }
 
 #[tokio::test]

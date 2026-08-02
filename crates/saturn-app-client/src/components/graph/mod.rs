@@ -36,18 +36,18 @@ pub fn GraphLayer() -> Element {
     let current_user = use_context::<Signal<CurrentUserState>>();
     let box_select = use_context::<Signal<BoxSelectState>>();
 
+    // Memoed so 60Hz position writes don't re-render GraphLayer, only the flip.
+    let display_ready = use_memo(move || positions.read().display_ready);
+
     // Gate render until display_ready (positions + auto-fit both settled) to
     // avoid a seeded-layout flash. Empty canvas never sets display_ready, so
     // placement still falls through — nothing to flash yet.
-    if !positions.read().display_ready
-        && ui.read().creating_node.is_none()
-        && ui.read().restoring_agent.is_none()
+    if !display_ready() && ui.read().creating_node.is_none() && ui.read().restoring_agent.is_none()
     {
         return rsx! {};
     }
 
     let graph_read = graph.read();
-    let _positions_read = positions.read();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
     // creating_node or restoring_agent arms click-to-place → ghost shows for both.

@@ -2,8 +2,7 @@
 //!
 //! Links libkrun (via `krun-sys`), so this module only compiles where libkrun
 //! and its headers are available (the selfhost nix devShell, or the packaging
-//! build). It reproduces, through the libkrun C API, the boot the reference
-//! `selfhost/saturn-selfhost` script performs via `krunvm`:
+//! build). Boot sequence through the libkrun C API:
 //!   create ctx → vm config → root + extra mounts as virtiofs shares →
 //!   net device → env → exec the entrypoint → fork + `krun_start_enter`.
 //!

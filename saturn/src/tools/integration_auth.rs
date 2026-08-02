@@ -2,9 +2,11 @@
 //!
 //! Takes primitives, not `ToolContext`, so auth logic stays unit-testable.
 
-use super::ToolResult;
-use crate::db;
-use serde_json::Value;
+use super::{ToolContext, ToolResult};
+use crate::db::{self, DetachOutcome};
+use crate::events::{self, IntegrationActor, SystemEvent};
+use serde_json::{json, Map, Value};
+use std::future::Future;
 
 /// Parses `integration_id`, erroring via `ToolResult` if missing/empty.
 pub fn parse_integration_id_arg(args: &Value) -> Result<&str, ToolResult> {
@@ -153,4 +155,197 @@ pub async fn integration_target_for_event(
         }
     }
     caller_agent_id.to_string()
+}
+
+/// Authorizes the mutation and picks the event target in one attached-agents
+/// fetch (the delete path needs both; separate fns would query twice).
+/// `Ok(target)` = authorized, `Err(msg)` = denied with the caller-facing reason.
+async fn authorize_and_target(
+    pool: &sqlx::SqlitePool,
+    caller_agent_id: &str,
+    integration: &db::Integration,
+) -> Result<String, String> {
+    let is_creator =
+        integration.created_by_kind == "agent" && integration.created_by_id == caller_agent_id;
+    let agents = match db::get_agents_for_integration(pool, &integration.id).await {
+        Ok(a) => a,
+        Err(e) if is_creator => {
+            tracing::warn!(error = %e, "authorize_and_target: agent fetch failed; creator target falls back to caller");
+            return Ok(caller_agent_id.to_string());
+        }
+        Err(e) => return Err(format!("DB error checking integration auth: {}", e)),
+    };
+    let is_attached = agents.iter().any(|a| a.id == caller_agent_id);
+    if !is_creator && !is_attached {
+        return Err(format!(
+            "You are not authorized to mutate integration '{}': you are not the creator and not currently attached.",
+            integration.id
+        ));
+    }
+    let target = if is_attached {
+        caller_agent_id.to_string()
+    } else if let Some(first) = agents.first() {
+        first.id.clone()
+    } else {
+        caller_agent_id.to_string()
+    };
+    Ok(target)
+}
+
+/// Per-kind copy for [`delete_integration_generic`]; every string that differs
+/// between schedule/watcher/http lives here so shared control flow is verbatim.
+pub struct DeleteCopy {
+    /// Capitalized noun for error prose (`Schedule`/`Watcher`/`HTTP integration`).
+    pub noun: &'static str,
+    /// Lowercase noun for the not-attached error (`schedule`/`watcher`/`HTTP integration`).
+    pub noun_lower: &'static str,
+    /// Note on a bare detach (other agents remain attached).
+    pub note_detached: &'static str,
+    /// Note when the caller was the last agent attached.
+    pub note_deleted_last: &'static str,
+    /// Note when the caller was the creator but not attached (and alone).
+    pub note_deleted_creator_orphan: &'static str,
+    /// Extra payload fields on the bare-detach reply (http reports its
+    /// credential outcome as null here; schedule/watcher leave it empty).
+    pub detach_extra: Map<String, Value>,
+}
+
+/// Shared detach-or-delete state machine for schedule/watcher/http tools:
+/// parse id → fetch row → kind check → authorize (single attached-agents
+/// fetch, also yields the event target) → detach-or-delete → emit + reply.
+/// `on_delete` runs after a successful row delete (both delete paths) for
+/// per-kind cleanup; its returned entries extend the success payload (the
+/// http credential-outcome fields).
+pub async fn delete_integration_generic<F, Fut>(
+    ctx: &ToolContext<'_>,
+    args: &Value,
+    kind: &str,
+    copy: &DeleteCopy,
+    on_delete: F,
+) -> ToolResult
+where
+    F: Fn(db::Integration) -> Fut,
+    Fut: Future<Output = Map<String, Value>>,
+{
+    let integration_id = match parse_integration_id_arg(args) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+
+    let integration = match db::get_integration(ctx.pool, integration_id).await {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return ToolResult::Error(format!("{} '{}' not found", copy.noun, integration_id))
+        }
+        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
+    };
+    if let Err(e) = require_kind(&integration, kind) {
+        return e;
+    }
+
+    // Single attached-agents fetch: authorization verdict + event target.
+    // Computed BEFORE detach — the row may be gone after.
+    let event_agent_id = match authorize_and_target(ctx.pool, ctx.agent_id, &integration).await {
+        Ok(t) => t,
+        Err(msg) => return ToolResult::Error(msg),
+    };
+
+    let outcome =
+        match db::detach_or_delete_integration(ctx.pool, ctx.agent_id, integration_id).await {
+            Ok(o) => o,
+            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
+        };
+
+    let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
+
+    // Creator-but-not-attached: still runs full delete for owner cleanup.
+    if outcome == DetachOutcome::NotAttached {
+        if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
+            match db::delete_integration(ctx.pool, integration_id).await {
+                Ok(true) => {
+                    let extra = on_delete(integration).await;
+                    events::emit(
+                        ctx.events,
+                        SystemEvent::IntegrationDeleted {
+                            id: integration_id.to_string(),
+                            agent_id: event_agent_id,
+                            kind: kind.to_string(),
+                            by: actor,
+                        },
+                    );
+                    return ToolResult::Success(delete_payload(
+                        "deleted",
+                        integration_id,
+                        copy.note_deleted_creator_orphan,
+                        extra,
+                    ));
+                }
+                Ok(false) => {
+                    return ToolResult::Error(format!(
+                        "{} '{}' could not be deleted (already gone?)",
+                        copy.noun, integration_id
+                    ))
+                }
+                Err(e) => return ToolResult::Error(format!("DB error during delete: {}", e)),
+            }
+        }
+        return ToolResult::Error(format!(
+            "You are not attached to {} '{}' and not the creator.",
+            copy.noun_lower, integration_id
+        ));
+    }
+
+    match outcome {
+        DetachOutcome::Detached => {
+            events::emit(
+                ctx.events,
+                SystemEvent::IntegrationDetached {
+                    id: integration_id.to_string(),
+                    agent_id: ctx.agent_id.to_string(),
+                    kind: kind.to_string(),
+                    by: actor,
+                },
+            );
+            ToolResult::Success(delete_payload(
+                "detached",
+                integration_id,
+                copy.note_detached,
+                copy.detach_extra.clone(),
+            ))
+        }
+        DetachOutcome::DetachedAndDeleted => {
+            let extra = on_delete(integration).await;
+            events::emit(
+                ctx.events,
+                SystemEvent::IntegrationDeleted {
+                    id: integration_id.to_string(),
+                    agent_id: event_agent_id,
+                    kind: kind.to_string(),
+                    by: actor,
+                },
+            );
+            ToolResult::Success(delete_payload(
+                "deleted",
+                integration_id,
+                copy.note_deleted_last,
+                extra,
+            ))
+        }
+        DetachOutcome::NotAttached => unreachable!("handled above"),
+    }
+}
+
+/// Builds the tool-result JSON, merging any per-kind `extra` fields last.
+fn delete_payload(
+    status: &str,
+    integration_id: &str,
+    note: &str,
+    extra: Map<String, Value>,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("status".into(), json!(status));
+    obj.insert("integration_id".into(), json!(integration_id));
+    obj.insert("note".into(), json!(note));
+    obj.extend(extra);
+    Value::Object(obj)
 }

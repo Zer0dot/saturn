@@ -79,6 +79,23 @@ pub fn resolve_byok_auth(
     })
 }
 
+/// The BYOK provider a dispatch would route to *with no key present* — i.e.
+/// the pre-LLM gate's missing-key condition. `Some(p)` iff dispatch-time
+/// [`resolve_byok_auth`] lands on provider `p`'s empty slot (`AuthData::None`);
+/// `None` when resolution is keyed (resolved_key/api_key_env/present slot) or
+/// unmapped. Shares the same precedence so the gate can't drift from routing.
+pub fn resolve_missing_byok_provider(
+    overrides: &ModelOverridesMap,
+    provider_keys: &Arc<RwLock<ProviderKeys>>,
+    model_name: &str,
+    adapter_kind: AdapterKind,
+) -> Option<ProviderName> {
+    match resolve_byok_auth(overrides, provider_keys, model_name, adapter_kind)? {
+        AuthData::None => resolve_required_byok_provider(overrides, model_name, adapter_kind),
+        _ => None,
+    }
+}
+
 /// Build a `ServiceTargetResolver` that swaps in auth (and optional custom
 /// endpoint overrides) at every genai dispatch; delegates to `resolve_byok_auth`.
 pub fn build_service_target_resolver(

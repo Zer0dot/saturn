@@ -192,18 +192,10 @@ pub async fn check_user_name_available(pool: &SqlitePool, name: &str) -> Result<
     if name.eq_ignore_ascii_case(SYSTEM_USER_ID) {
         return Err("'system' is a reserved name".to_string());
     }
-    let agent_exists: Option<(String,)> = sqlx::query_as(
-        "SELECT id FROM agents
-         WHERE title = ?
-           AND status != 'terminated'
-           AND ephemeral_parent_id IS NULL
-         LIMIT 1",
-    )
-    .bind(name)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("db error checking agent-name collision: {}", e))?;
-    if agent_exists.is_some() {
+    let agent_exists = super::agents::active_agent_title_taken(pool, name)
+        .await
+        .map_err(|e| format!("db error checking agent-name collision: {}", e))?;
+    if agent_exists {
         return Err(format!(
             "an active agent named '{}' exists; user display names must not collide with agent titles",
             name

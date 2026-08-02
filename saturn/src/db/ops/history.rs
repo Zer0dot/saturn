@@ -2,7 +2,7 @@ use crate::db::models::*;
 use sqlx::SqlitePool;
 use tracing::warn;
 
-use super::agents::get_agent;
+use super::agents::get_agent_fork_bounds;
 use super::{new_id, now};
 
 use genai::chat::ChatMessage;
@@ -168,14 +168,11 @@ pub async fn get_history_messages(
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<Vec<ChatMessage>, sqlx::Error> {
-    let agent = get_agent(pool, agent_id).await?;
+    let fork_bounds = get_agent_fork_bounds(pool, agent_id).await?;
 
     let mut parent_rows: Vec<(String, Option<String>)> = Vec::new();
-    if let Some(a) = &agent {
-        if let (Some(parent_id), Some(snap)) = (
-            a.ephemeral_parent_id.as_deref(),
-            a.ephemeral_history_snapshot_rowid,
-        ) {
+    if let Some((parent_id, snapshot_rowid)) = &fork_bounds {
+        if let (Some(parent_id), Some(snap)) = (parent_id.as_deref(), *snapshot_rowid) {
             parent_rows = sqlx::query_as(
                 "SELECT message_json, from_label FROM agent_history
                  WHERE agent_id = ? AND rowid <= ? ORDER BY rowid ASC",

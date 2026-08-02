@@ -1,6 +1,10 @@
 //! Markdown string → Dioxus RSX renderer using pulldown-cmark.
 //! Parses markdown into an intermediate tree, then renders as native RSX elements.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -291,9 +295,43 @@ fn extract_lang(kind: &CodeBlockKind) -> Option<String> {
     }
 }
 
+const PARSE_CACHE_CAP: usize = 32;
+
+// Two generations: hot rotates to cold when full, so one-shot streaming
+// prefixes age out without evicting the stable bubbles they render beside.
+#[derive(Default)]
+struct ParseCache {
+    hot: HashMap<String, Rc<Vec<MdNode>>>,
+    cold: HashMap<String, Rc<Vec<MdNode>>>,
+}
+
+thread_local! {
+    static PARSE_CACHE: RefCell<ParseCache> = RefCell::new(ParseCache::default());
+}
+
+// Re-renders (stream ticks, timestamp ticks) re-parse identical strings.
+fn parse_markdown_cached(input: &str) -> Rc<Vec<MdNode>> {
+    PARSE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(hit) = cache.hot.get(input) {
+            return Rc::clone(hit);
+        }
+        let parsed = cache
+            .cold
+            .get(input)
+            .map(Rc::clone)
+            .unwrap_or_else(|| Rc::new(parse_markdown(input)));
+        if cache.hot.len() >= PARSE_CACHE_CAP {
+            cache.cold = std::mem::take(&mut cache.hot);
+        }
+        cache.hot.insert(input.to_string(), Rc::clone(&parsed));
+        parsed
+    })
+}
+
 /// Render a markdown string as Dioxus RSX elements.
 pub fn render_markdown(input: &str) -> Element {
-    let nodes = parse_markdown(input);
+    let nodes = parse_markdown_cached(input);
     render_blocks(&nodes)
 }
 
@@ -473,5 +511,46 @@ fn render_inline(inline: &MdInline, key: usize) -> Element {
         }
         MdInline::SoftBreak => rsx! { " " },
         MdInline::HardBreak => rsx! { br { key: "{key}" } },
+    }
+}
+
+#[cfg(test)]
+mod parse_cache_tests {
+    use super::*;
+
+    // Test threads get their own thread_local cache — no cross-test bleed.
+    #[test]
+    fn same_input_returns_the_cached_tree() {
+        let a = parse_markdown_cached("# hi\n\nsame **doc**");
+        let b = parse_markdown_cached("# hi\n\nsame **doc**");
+        assert!(Rc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn distinct_inputs_parse_to_distinct_trees() {
+        let a = parse_markdown_cached("one");
+        let b = parse_markdown_cached("two");
+        assert!(!Rc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn entry_survives_one_rotation_via_the_cold_generation() {
+        let first = parse_markdown_cached("doc-first");
+        for i in 0..PARSE_CACHE_CAP {
+            parse_markdown_cached(&format!("doc-{i}"));
+        }
+        let again = parse_markdown_cached("doc-first");
+        assert!(Rc::ptr_eq(&first, &again));
+    }
+
+    #[test]
+    fn untouched_entry_evicts_after_two_rotations() {
+        let first = parse_markdown_cached("doc-first");
+        for i in 0..(2 * PARSE_CACHE_CAP + 1) {
+            parse_markdown_cached(&format!("doc-{i}"));
+        }
+        let again = parse_markdown_cached("doc-first");
+        assert!(!Rc::ptr_eq(&first, &again));
+        assert_eq!(again.len(), first.len());
     }
 }

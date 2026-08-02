@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::config::{Config, VM_NAME};
+use crate::config::Config;
 use crate::health;
 use crate::runtime::{
     host_runtime, BootEnv, Disk, GvproxySpec, Mount, NetSpec, PasstSpec, Runtime, VmSpec,
@@ -107,7 +107,6 @@ pub(crate) fn build_vm_spec_for(
         guest_init_script(&disks, &boot_env, &mounts, net.backend()),
     ];
     VmSpec {
-        name: VM_NAME.to_string(),
         rootfs: rootfs.to_path_buf(),
         cpus: cfg.cpus,
         mem_mib: cfg.mem_mib,
@@ -478,7 +477,7 @@ fn mount_warning(m: &Mount) -> String {
 }
 
 /// Boot health-poll budget. Cold boot + Saturn migrations + Caddy can take a
-/// while on first run; the reference script waits ~180s (90 × 2s).
+/// while on first run.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -841,10 +840,9 @@ pub fn nuke(cfg: &Config) -> Result<()> {
         );
     }
     if cfg.data_dir.exists() {
-        // Under libkrun-direct virtiofs the guest writes through as the host user
-        // (no buildah subuid mapping like the reference script had), so a plain
-        // recursive remove suffices. The error arm stays as a safety net rather
-        // than failing the whole command on a stray permission quirk.
+        // Under libkrun-direct virtiofs the guest writes through as the host
+        // user (no subuid mapping), so a plain recursive remove suffices. The
+        // error arm is a safety net for stray permission quirks.
         match fs::remove_dir_all(&cfg.data_dir) {
             Ok(()) => println!("removed {}", cfg.data_dir.display()),
             Err(e) => println!("could not fully remove {} ({e})", cfg.data_dir.display()),

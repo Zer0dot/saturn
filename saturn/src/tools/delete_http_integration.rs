@@ -6,14 +6,10 @@
 //! unreferenced elsewhere (FK or `credential_lookup_name`).
 
 use super::{ToolContext, ToolResult};
-use crate::db::{self, DetachOutcome};
-use crate::events::{self, IntegrationActor, SystemEvent};
-use crate::tools::integration_auth::{
-    integration_target_for_event, parse_integration_id_arg, require_integration_owner_or_attached,
-    require_kind,
-};
+use crate::db;
+use crate::tools::integration_auth::{delete_integration_generic, DeleteCopy};
 use genai::chat::Tool;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub fn tool() -> Tool {
     Tool::new("delete_http_integration")
@@ -46,131 +42,34 @@ pub fn tool() -> Tool {
 }
 
 pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
-    let integration_id = match parse_integration_id_arg(args) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
     let also_delete_credential = args
         .get("also_delete_credential_if_unreferenced")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let integration = match db::get_integration(ctx.pool, integration_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return ToolResult::Error(format!("HTTP integration '{}' not found", integration_id))
-        }
-        Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
+    let copy = DeleteCopy {
+        noun: "HTTP integration",
+        noun_lower: "HTTP integration",
+        note_detached: "You are no longer attached. The HTTP integration continues to work for other agents still attached.",
+        note_deleted_last: "HTTP integration deleted (you were the last agent attached).",
+        note_deleted_creator_orphan: "HTTP integration deleted (you were the creator; you weren't attached but no one else was either).",
+        // Bare detach keeps the credential — integration row still in use elsewhere.
+        detach_extra: credential_payload(CredentialOutcome::NotApplicable),
     };
-    if let Err(e) = require_kind(&integration, "http") {
-        return e;
-    }
-
-    if let Err(msg) =
-        require_integration_owner_or_attached(ctx.pool, ctx.agent_id, &integration).await
-    {
-        return ToolResult::Error(msg);
-    }
-
-    let credential_id = integration.credential_id.clone();
-    let event_agent_id = integration_target_for_event(ctx.pool, ctx.agent_id, &integration).await;
-
-    let outcome =
-        match db::detach_or_delete_integration(ctx.pool, ctx.agent_id, integration_id).await {
-            Ok(o) => o,
-            Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
-        };
-
-    let actor = IntegrationActor::Agent(ctx.agent_id.to_string());
-
-    // Creator-but-not-attached: still runs full delete for owner cleanup.
-    if outcome == DetachOutcome::NotAttached {
-        if integration.created_by_kind == "agent" && integration.created_by_id == ctx.agent_id {
-            match db::delete_integration(ctx.pool, integration_id).await {
-                Ok(true) => {
-                    let cred_outcome = maybe_delete_credential(
-                        ctx.pool,
-                        also_delete_credential,
-                        credential_id.as_deref(),
-                        integration_id,
-                    )
-                    .await;
-                    events::emit(
-                        ctx.events,
-                        SystemEvent::IntegrationDeleted {
-                            id: integration_id.to_string(),
-                            agent_id: event_agent_id,
-                            kind: "http".to_string(),
-                            by: actor,
-                        },
-                    );
-                    return ToolResult::Success(success_payload(
-                        "deleted",
-                        integration_id,
-                        "HTTP integration deleted (you were the creator; you weren't attached but no one else was either).",
-                        cred_outcome,
-                    ));
-                }
-                Ok(false) => {
-                    return ToolResult::Error(format!(
-                        "HTTP integration '{}' could not be deleted (already gone?)",
-                        integration_id
-                    ))
-                }
-                Err(e) => return ToolResult::Error(format!("DB error during delete: {}", e)),
-            }
-        }
-        return ToolResult::Error(format!(
-            "You are not attached to HTTP integration '{}' and not the creator.",
-            integration_id
-        ));
-    }
-
-    match outcome {
-        DetachOutcome::Detached => {
-            events::emit(
-                ctx.events,
-                SystemEvent::IntegrationDetached {
-                    id: integration_id.to_string(),
-                    agent_id: ctx.agent_id.to_string(),
-                    kind: "http".to_string(),
-                    by: actor,
-                },
-            );
-            // Bare detach keeps the credential — integration row still in use elsewhere.
-            ToolResult::Success(success_payload(
-                "detached",
-                integration_id,
-                "You are no longer attached. The HTTP integration continues to work for other agents still attached.",
-                CredentialOutcome::NotApplicable,
-            ))
-        }
-        DetachOutcome::DetachedAndDeleted => {
+    delete_integration_generic(ctx, args, "http", &copy, |integration| {
+        let pool = ctx.pool;
+        async move {
             let cred_outcome = maybe_delete_credential(
-                ctx.pool,
+                pool,
                 also_delete_credential,
-                credential_id.as_deref(),
-                integration_id,
+                integration.credential_id.as_deref(),
+                &integration.id,
             )
             .await;
-            events::emit(
-                ctx.events,
-                SystemEvent::IntegrationDeleted {
-                    id: integration_id.to_string(),
-                    agent_id: event_agent_id,
-                    kind: "http".to_string(),
-                    by: actor,
-                },
-            );
-            ToolResult::Success(success_payload(
-                "deleted",
-                integration_id,
-                "HTTP integration deleted (you were the last agent attached).",
-                cred_outcome,
-            ))
+            credential_payload(cred_outcome)
         }
-        DetachOutcome::NotAttached => unreachable!("handled above"),
-    }
+    })
+    .await
 }
 
 /// Outcome of the optional credential-deletion step; `pub` for unit testing
@@ -227,12 +126,8 @@ pub async fn maybe_delete_credential(
     }
 }
 
-fn success_payload(
-    status: &str,
-    integration_id: &str,
-    note: &str,
-    cred: CredentialOutcome,
-) -> Value {
+/// Credential-outcome fields merged into the generic delete payload.
+fn credential_payload(cred: CredentialOutcome) -> Map<String, Value> {
     let (cred_deleted, cred_reason) = match cred {
         CredentialOutcome::NotApplicable => (Value::Null, Value::Null),
         CredentialOutcome::Deleted => (json!(true), Value::Null),
@@ -241,11 +136,8 @@ fn success_payload(
             json!("still referenced by other integrations"),
         ),
     };
-    json!({
-        "status": status,
-        "integration_id": integration_id,
-        "note": note,
-        "credential_deleted": cred_deleted,
-        "credential_kept_reason": cred_reason,
-    })
+    let mut map = Map::new();
+    map.insert("credential_deleted".into(), cred_deleted);
+    map.insert("credential_kept_reason".into(), cred_reason);
+    map
 }

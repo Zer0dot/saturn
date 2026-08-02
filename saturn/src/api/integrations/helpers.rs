@@ -16,39 +16,6 @@ pub(super) async fn ensure_agent_exists(state: &AppState, agent_id: &str) -> Res
     }
 }
 
-async fn resolve_creator(
-    state: &AppState,
-    kind: &str,
-    id: &str,
-) -> Result<(Option<UserRef>, Option<String>), Response> {
-    match kind {
-        "user" => match db::get_user(&state.pool, id).await {
-            Ok(Some(u)) => Ok((
-                Some(UserRef {
-                    id: u.id,
-                    display_name: u.display_name,
-                }),
-                None,
-            )),
-            // User deleted: surface raw id so the caller can degrade instead of 500ing.
-            Ok(None) => Ok((
-                Some(UserRef {
-                    id: id.to_string(),
-                    display_name: "(deleted user)".to_string(),
-                }),
-                None,
-            )),
-            Err(e) => Err(db_error(e)),
-        },
-        "agent" => Ok((None, Some(id.to_string()))),
-        _ => Err(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid_creator_kind",
-            "Stored created_by_kind is not 'user' or 'agent'",
-        )),
-    }
-}
-
 /// Sync variant: display_name pre-resolved via JOIN, avoids N+1 `get_user` calls.
 #[allow(clippy::result_large_err)]
 pub(super) fn resolve_creator_with_name(
@@ -78,8 +45,16 @@ pub(super) async fn build_envelope(
     agent_id: &str,
     row: &db::Integration,
 ) -> Result<IntegrationEnvelope, Response> {
+    let display_name = if row.created_by_kind == "user" {
+        db::get_user(&state.pool, &row.created_by_id)
+            .await
+            .map_err(db_error)?
+            .map(|u| u.display_name)
+    } else {
+        None
+    };
     let (created_by, created_by_agent) =
-        resolve_creator(state, &row.created_by_kind, &row.created_by_id).await?;
+        resolve_creator_with_name(&row.created_by_kind, &row.created_by_id, display_name)?;
     let config = parse_config(&row.id, &row.kind, &row.config);
     Ok(IntegrationEnvelope {
         id: row.id.clone(),

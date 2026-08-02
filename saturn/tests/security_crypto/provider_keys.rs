@@ -149,17 +149,12 @@ async fn post_provider_key_stores_encrypted_and_updates_summary() {
     let (app, pool, cookie) = crate::common::test_app_authed().await;
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/provider-keys")
-                .header("Cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    r#"{"provider":"anthropic","value":"sk-ant-secret"}"#,
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "anthropic", "value": "sk-ant-secret"}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -178,14 +173,7 @@ async fn post_provider_key_stores_encrypted_and_updates_summary() {
 
     // GET summary reports it set.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/provider-keys")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/provider-keys", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -207,27 +195,21 @@ async fn delete_provider_key_clears_db_and_returns_204() {
     // Seed via POST so we exercise the full path.
     let _ = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/provider-keys")
-                .header("Cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"provider":"openai","value":"sk-x"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "openai", "value": "sk-x"}),
+        ))
         .await
         .unwrap();
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri("/api/v1/provider-keys/openai")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            "/api/v1/provider-keys/openai",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -245,14 +227,11 @@ async fn delete_provider_key_clears_db_and_returns_204() {
 async fn delete_unknown_provider_returns_404() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri("/api/v1/provider-keys/groq")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            "/api/v1/provider-keys/groq",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -262,15 +241,12 @@ async fn delete_unknown_provider_returns_404() {
 async fn post_rejects_invalid_provider_name() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/provider-keys")
-                .header("Cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"provider":"bogus","value":"k"}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "bogus", "value": "k"}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -280,15 +256,12 @@ async fn post_rejects_invalid_provider_name() {
 async fn post_rejects_empty_value() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/provider-keys")
-                .header("Cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"provider":"anthropic","value":"   "}"#))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "anthropic", "value": "   "}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -337,21 +310,14 @@ async fn provider_key_updated_event_fires_on_post_and_delete_and_does_not_leak_s
 
     // POST with a sentinel value — the broadcast event MUST NOT contain
     // it when serialized.
-    let body = format!(
-        r#"{{"provider":"anthropic","value":"{}"}}"#,
-        SENTINEL_SECRET
-    );
     let _ = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/provider-keys")
-                .header("Cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "anthropic", "value": SENTINEL_SECRET}),
+        ))
         .await
         .unwrap();
     let mut saw_set = false;
@@ -380,14 +346,11 @@ async fn provider_key_updated_event_fires_on_post_and_delete_and_does_not_leak_s
 
     // DELETE → expect kind: "removed"
     let _ = app
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri("/api/v1/provider-keys/anthropic")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            "/api/v1/provider-keys/anthropic",
+            &cookie,
+        ))
         .await
         .unwrap();
     let mut saw_removed = false;
@@ -483,20 +446,13 @@ async fn post_provider_key_does_not_log_value_anywhere() {
     let start = buf.lock().unwrap().len();
 
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    let body = format!(
-        r#"{{"provider":"anthropic","value":"{}"}}"#,
-        SENTINEL_SECRET
-    );
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/provider-keys")
-                .header("Cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "anthropic", "value": SENTINEL_SECRET}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -880,14 +836,7 @@ fn pre_llm_gate_still_halts_for_mapped_adapter_without_custom_env_override() {
 async fn system_user_is_filtered_from_get_users() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/users")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/users", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1242,31 +1191,20 @@ fn pre_llm_gate_still_halts_for_real_openai_when_only_moonshot_set() {
 #[tokio::test]
 async fn post_provider_key_accepts_moonshot_and_round_trips() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
-    let body = serde_json::json!({"provider": "moonshot", "value": "sk-moonshot-test"}).to_string();
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/provider-keys")
-                .header("cookie", cookie.clone())
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            "/api/v1/provider-keys",
+            &cookie,
+            &serde_json::json!({"provider": "moonshot", "value": "sk-moonshot-test"}),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/provider-keys")
-                .header("cookie", cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/provider-keys", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

@@ -7,7 +7,8 @@
 use super::{ToolContext, ToolResult};
 use crate::db;
 use crate::events::{self, SystemEvent};
-use crate::skills::{self, ownership};
+use crate::skills::load::OwnerGate;
+use crate::skills::{self};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -37,24 +38,24 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'name' (the skill to delete).".into());
     };
 
-    let existing = match db::get_skill(ctx.pool, name).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
+    match skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id).await {
+        OwnerGate::Allowed(_) => {}
+        OwnerGate::NotFound => {
             return ToolResult::Error(format!("No skill named '{}'.", name));
         }
-        Err(e) => return ToolResult::Error(format!("DB error looking up skill: {}", e)),
-    };
-
-    match ownership::can_edit(ctx.pool, &existing, ctx.agent_id).await {
-        Ok(true) => {}
-        Ok(false) => {
+        OwnerGate::Denied => {
             return ToolResult::Error(format!(
                 "You don't own skill '{}' and its owner is still active. Only the owner can delete \
                  it while they're alive.",
                 name
             ));
         }
-        Err(e) => return ToolResult::Error(format!("DB error checking ownership: {}", e)),
+        OwnerGate::LookupDb(e) => {
+            return ToolResult::Error(format!("DB error looking up skill: {}", e))
+        }
+        OwnerGate::OwnershipDb(e) => {
+            return ToolResult::Error(format!("DB error checking ownership: {}", e))
+        }
     }
 
     // Disk move BEFORE the index drop so "in the DB ⇒ exists on disk" holds;

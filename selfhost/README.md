@@ -3,8 +3,7 @@
 Run the Saturn visualizer as a **local libkrun microVM** — the same OCI image we
 deploy to Fly, booted in a microVM (libkrun standing in for Fly's Firecracker),
 with persistent state on the host and the agent-unreadable `/data/state` DB
-layout. The compiled engine lives at `crates/saturn-selfhost`; the shell script
-here remains its **behavioral spec**.
+layout. The implementation lives at `crates/saturn-selfhost`.
 
 ## Packaged release (Linux, x86_64)
 
@@ -139,46 +138,48 @@ The tap's `Formula/saturn.rb` is CI-synced from
 bundle into `libexec` and wraps `bin/saturn` with an exec-script so Homebrew never
 re-signs the Mach-O.
 
-## Reference script quick start (Linux, x86_64)
+## Dev build quick start (Linux, x86_64)
+
+Build and run `crates/saturn-selfhost` directly inside the pinned nix devShell
+(`nix develop ./selfhost`) instead of installing the packaged release:
 
 ```sh
-./saturn-selfhost up        # build image if needed → boot → prints http://localhost:8080
-./saturn-selfhost status
-./saturn-selfhost logs
-./saturn-selfhost down
-./saturn-selfhost nuke      # delete VM + image + ~/.saturn for a clean slate
+cargo build -p saturn-selfhost --features libkrun
+./target/debug/saturn-selfhost up      # pull image if needed → boot → prints http://localhost:8080
+./target/debug/saturn-selfhost status
+./target/debug/saturn-selfhost logs
+./target/debug/saturn-selfhost down
+./target/debug/saturn-selfhost nuke    # delete VM + image + ~/.saturn for a clean slate
 ```
 
 First run: log in (display-name, loopback — no Google), paste a provider key
 (the tiers default to `kimi-k2.6`/`kimi-k3`), type a goal. State persists in `~/.saturn`
 across restarts; secrets persist in `~/.config/saturn-selfhost/secrets.env`.
 
-**Requirements:** `nix` + `/dev/kvm` + hardware virtualization. The script
-re-execs itself inside a pinned `nix shell` for `krunvm`/`buildah`/`skopeo`
-(libkrun ≥ 1.17.4 — 1.15.x panics on kernel ≥ 6.18). Pin `SATURN_NIXPKGS` to a
-commit for reproducible builds. Docker + buildx are used for the image build.
+**Requirements:** `nix` + `/dev/kvm` + hardware virtualization (libkrun ≥ 1.17.4
+— 1.15.x panics on kernel ≥ 6.18, see `flake.nix`).
 
-## What each step does (= what the compiled launcher will do via libkrun)
+## Architecture
 
-| Script step | Compiled-binary equivalent |
-|---|---|
-| `nix shell …#krunvm` re-exec | bundle libkrun ≥1.17.4 (BLK=1 NET=1) + libkrunfw + passt in the artifact |
-| `build-image.sh` + `skopeo copy` → containers-storage | bake the OCI image in; unpack to a rootfs on first run (the genuinely new piece) |
-| `krunvm create -v ~/.saturn:/data --port` | `krun_set_root` + virtiofs data mount + `krun_add_net_unixstream` (passt, disables TSI) + passt `-t` host->guest forward |
-| generate/persist secrets `0600` outside `/data` | same, in the app data dir |
-| `--env …/data/state/…` + `/etc/hosts` seed + entrypoint | staged `0600` env file on a `bootenv` virtio-fs share, sourced-then-unmounted by init + seed `/etc/hosts`+`/etc/resolv.conf` + guest netns setup + `krun_set_exec` |
-| port-free check | refuses boot on a conflicting host-loopback listener (the forwarded host port would shadow the guest) |
+The binary pulls the OCI image directly via `oci-client` (no
+buildah/skopeo/containers-storage) and boots it via `krun-sys` FFI against
+libkrun (BLK=1 NET=1) — no `krunvm` shell-out. Notable isolation properties:
 
-Known shortcuts the compiled version removes: krunvm takes env via **argv**
-(visible in `ps`) — the launcher delivers env over a dedicated `bootenv`
-virtio-fs share, never argv/envp (libkrun serializes both onto the world-readable
-guest kernel cmdline, where `/proc/cmdline` would leak the secrets to the agent
-user); the init preamble mounts the share, sources the `0600` env file, and
-unmounts it before any Saturn process starts. `krun_set_exec` gets one harmless
-non-secret env var (a NULL envp would fall back to the full host env). We also
-wrap the entrypoint with a one-line `/etc/hosts` seed because krunvm doesn't
-auto-run the image `ENTRYPOINT` and the guest has no `localhost` — the launcher
-does both natively.
+- Secrets never cross argv/envp: libkrun serializes both onto the
+  world-readable guest kernel cmdline (`/proc/cmdline` would leak them to the
+  agent user), so env is staged as a `0600` file on a dedicated `bootenv`
+  virtio-fs share, sourced then unmounted by init before any Saturn process
+  starts. `krun_set_exec` gets one harmless non-secret env var (a NULL envp
+  would fall back to the full host env).
+- The guest has no `localhost` by default, so the entrypoint seeds
+  `/etc/hosts`/`/etc/resolv.conf` and sets up guest netns before exec'ing
+  Saturn.
+- Networking runs over a real virtio-net device backed by passt (disables
+  TSI, isolates guest loopback from the host) rather than libkrun's default
+  TSI — see "Networking & isolation" above.
+- `saturn up` refuses to boot when a conflicting host-loopback listener
+  already holds the forwarded port, since that process would shadow the
+  guest and serve host data on the Saturn tab.
 
 ## Mac (Apple Silicon) validation — krunvm spike runbook
 

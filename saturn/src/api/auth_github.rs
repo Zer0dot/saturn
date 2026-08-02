@@ -1217,24 +1217,35 @@ struct RepoListItem {
     in_pool: bool,
 }
 
-/// `GET /auth/github/repositories` — the universe of installed repos, each
-/// flagged with whether it's in the active canvas pool.
-async fn repositories(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> Response {
+/// Shared install-universe preamble for `/repositories` and `/pool`: resolves
+/// creds, loads the installation, lists its repos, then self-heals stored state
+/// (pool ids + per-agent extras) against that universe. Both endpoints must
+/// prune — a stale id makes GitHub reject the scoped-token mint, stranding ALL
+/// agent access — so a canvas that only ever PUTs a pool still heals. Carries
+/// the pruned pool so callers can reuse it without a second read.
+struct InstalledUniverse {
+    universe: Vec<github_app::RepoInfo>,
+    pruned_pool: Vec<crate::db::GithubRepo>,
+}
+
+/// `unreachable_msg` is the operator-facing text for a failed list — it differs
+/// per endpoint, so callers supply it.
+async fn installed_universe(
+    state: &AppState,
+    unreachable_msg: &'static str,
+) -> Result<InstalledUniverse, Response> {
     let cfg = &state.config.github;
-    let creds = match resolve_creds_or_error(&state, cfg).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+    let creds = resolve_creds_or_error(state, cfg).await?;
     let inst = match db::get_github_installation(&state.pool).await {
         Ok(Some(i)) => i,
         Ok(None) => {
-            return error_response(
+            return Err(error_response(
                 StatusCode::CONFLICT,
                 "github_not_connected",
                 "No GitHub App installation is connected",
-            )
+            ))
         }
-        Err(e) => return db_error(e),
+        Err(e) => return Err(db_error(e)),
     };
 
     let universe = match github_app::list_installation_repositories(
@@ -1247,39 +1258,56 @@ async fn repositories(State(state): State<AppState>, CurrentUser(_): CurrentUser
         Ok(r) => r,
         Err(e) => {
             tracing::error!("Failed to list installation repositories: {}", e);
-            return error_response(
+            return Err(error_response(
                 StatusCode::BAD_GATEWAY,
                 "github_unreachable",
-                "Could not list installed repositories",
-            );
+                unreachable_msg,
+            ));
         }
     };
 
     let pool = match db::get_repo_pool(&state.pool).await {
         Ok(p) => p,
-        Err(e) => return db_error(e),
+        Err(e) => return Err(db_error(e)),
     };
 
     // Self-heal: drop pool entries no longer in the installation — a stale
     // id makes GitHub reject the scoped-token mint, stranding ALL agent access.
     let universe_ids: std::collections::HashSet<i64> = universe.iter().map(|r| r.id).collect();
-    let pruned: Vec<_> = pool
+    let pruned_pool: Vec<_> = pool
         .iter()
         .filter(|r| universe_ids.contains(&r.id))
         .cloned()
         .collect();
-    if pruned.len() != pool.len() {
-        if let Err(e) = db::set_repo_pool(&state.pool, &pruned).await {
-            return db_error(e);
+    if pruned_pool.len() != pool.len() {
+        if let Err(e) = db::set_repo_pool(&state.pool, &pruned_pool).await {
+            return Err(db_error(e));
         }
     }
     // Same self-heal for per-agent extras — a stale one strands access at mint time.
     let universe_vec: Vec<i64> = universe_ids.iter().copied().collect();
     if let Err(e) = db::prune_agent_extras_to_universe(&state.pool, &universe_vec).await {
-        return db_error(e);
+        return Err(db_error(e));
     }
 
-    let pool_ids: std::collections::HashSet<i64> = pruned.iter().map(|r| r.id).collect();
+    Ok(InstalledUniverse {
+        universe,
+        pruned_pool,
+    })
+}
+
+/// `GET /auth/github/repositories` — the universe of installed repos, each
+/// flagged with whether it's in the active canvas pool.
+async fn repositories(State(state): State<AppState>, CurrentUser(_): CurrentUser) -> Response {
+    let InstalledUniverse {
+        universe,
+        pruned_pool,
+    } = match installed_universe(&state, "Could not list installed repositories").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+
+    let pool_ids: std::collections::HashSet<i64> = pruned_pool.iter().map(|r| r.id).collect();
     let selection_active = !pool_ids.is_empty();
 
     let repositories = universe
@@ -1311,39 +1339,14 @@ async fn set_pool(
     CurrentUser(_): CurrentUser,
     Json(req): Json<SetPoolRequest>,
 ) -> Response {
-    let cfg = &state.config.github;
-    let creds = match resolve_creds_or_error(&state, cfg).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let inst = match db::get_github_installation(&state.pool).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "github_not_connected",
-                "No GitHub App installation is connected",
-            )
-        }
-        Err(e) => return db_error(e),
-    };
-
-    let universe = match github_app::list_installation_repositories(
-        &creds,
-        inst.installation_id,
-        github_app::now_secs(),
+    let InstalledUniverse { universe, .. } = match installed_universe(
+        &state,
+        "Could not validate repositories against the installation",
     )
     .await
     {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("Failed to list installation repositories: {}", e);
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "github_unreachable",
-                "Could not validate repositories against the installation",
-            );
-        }
+        Ok(u) => u,
+        Err(resp) => return resp,
     };
     let by_id: std::collections::HashMap<i64, String> =
         universe.into_iter().map(|r| (r.id, r.full_name)).collect();

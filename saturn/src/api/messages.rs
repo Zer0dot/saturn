@@ -147,6 +147,28 @@ fn frame_batched_answer(subs: &[crate::db::SubQuestion], answer_payload: &str) -
     out
 }
 
+/// Emits `MessageSent` for a freshly created `Message` row, deriving
+/// `msg_type`/`urgency` from it so every call site produces an identical payload.
+pub(crate) fn emit_message_sent(
+    events: &tokio::sync::broadcast::Sender<SystemEvent>,
+    msg: &db::Message,
+) {
+    events::emit(
+        events,
+        SystemEvent::MessageSent {
+            id: msg.id.clone(),
+            sender: msg.sender.clone(),
+            to: msg.to_agent.clone(),
+            msg_type: msg.msg_type.as_str().to_string(),
+            urgency: msg.urgency.as_str().to_string(),
+            payload: msg.payload.clone(),
+            created_at: msg.created_at,
+            workstream: msg.workstream.clone(),
+            attachments: msg.attachments.clone().unwrap_or_default(),
+        },
+    );
+}
+
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/agents/{id}/inbox", get(get_inbox).post(post_inbox))
@@ -241,7 +263,7 @@ async fn post_message_impl(
     }
 
     if let Some(ref cb_id) = body.callback_id {
-        return handle_callback_response(&state, &user, &id, &body, cb_id, urgency.as_str()).await;
+        return handle_callback_response(&state, &user, &id, &body, cb_id).await;
     }
 
     let atts = if body.attachments.is_empty() {
@@ -281,21 +303,7 @@ async fn post_message_impl(
                 payload_preview = %truncate(&body.payload, 200),
                 "User message received via HTTP API"
             );
-            let attachments = msg.attachments.clone().unwrap_or_default();
-            events::emit(
-                &state.events,
-                SystemEvent::MessageSent {
-                    id: msg.id.clone(),
-                    sender: sender.clone(),
-                    to: id.clone(),
-                    msg_type: MessageType::Standard.as_str().to_string(),
-                    urgency: urgency.as_str().to_string(),
-                    payload: msg.payload.clone(),
-                    created_at: msg.created_at,
-                    workstream: None,
-                    attachments,
-                },
-            );
+            emit_message_sent(&state.events, &msg);
             (StatusCode::CREATED, Json(msg)).into_response()
         }
         Err(e) => db_error(e),
@@ -309,7 +317,6 @@ async fn handle_callback_response(
     agent_id: &str,
     body: &MessagePayload,
     callback_id: &str,
-    urgency_label: &str,
 ) -> Response {
     let callback = match db::get_callback(&state.pool, callback_id).await {
         Ok(Some(cb)) => cb,
@@ -474,25 +481,10 @@ async fn handle_callback_response(
                 agent_id = %agent_id,
                 message_id = %msg.id,
                 callback_id = %callback_id,
-                urgency = %urgency_label,
                 payload_preview = %callback_payload_log_preview(callback.purpose.as_deref(), &body.payload),
                 "User callback response received via HTTP API"
             );
-            let attachments = msg.attachments.clone().unwrap_or_default();
-            events::emit(
-                &state.events,
-                SystemEvent::MessageSent {
-                    id: msg.id.clone(),
-                    sender: sender.clone(),
-                    to: agent_id.to_string(),
-                    msg_type: "callback_response".to_string(),
-                    urgency: "normal".to_string(),
-                    payload: msg.payload.clone(),
-                    created_at: msg.created_at,
-                    workstream: None,
-                    attachments,
-                },
-            );
+            emit_message_sent(&state.events, &msg);
             (StatusCode::CREATED, Json(msg)).into_response()
         }
         Err(e) => db_error(e),

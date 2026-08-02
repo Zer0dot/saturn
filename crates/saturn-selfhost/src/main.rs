@@ -1,10 +1,8 @@
 //! `saturn-selfhost` — run Saturn locally as a single command.
 //!
 //! Boots the same tenant OCI image we deploy to Fly inside a libkrun microVM,
-//! reproducing Fly's Firecracker isolation on the user's own machine. The
-//! `selfhost/saturn-selfhost` shell script is the behavioral spec; this binary
-//! replaces its shell-out toolchain (krunvm/buildah/skopeo) with direct image
-//! pull + libkrun calls.
+//! reproducing Fly's Firecracker isolation on the user's own machine — direct
+//! image pull + libkrun calls, no external toolchain.
 
 mod bootenv;
 mod browser;
@@ -142,7 +140,7 @@ fn main() -> Result<()> {
     // net-backend spawn) descends from this process; raise before dispatch.
     nofile::raise();
 
-    // No subcommand → `up`, matching the reference script.
+    // No subcommand → `up`.
     match cli.command.unwrap_or(Command::Up) {
         // `up` boots the guest and `nuke` deletes guest-written (subuid-owned)
         // files; both need the rootless user-namespace mapping. reenter() either

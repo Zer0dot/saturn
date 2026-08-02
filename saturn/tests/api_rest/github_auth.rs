@@ -148,14 +148,7 @@ async fn start_returns_503_when_not_configured() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -169,14 +162,7 @@ async fn start_redirects_to_install_page_and_sets_state_cookie() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
 
@@ -244,14 +230,10 @@ async fn callback_without_state_cookie_lands_pending_and_writes_nothing() {
     let mut events_rx = events_tx.subscribe();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/callback?installation_id=42&state=xyz")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/callback?installation_id=42&state=xyz",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_callback_redirect(&resp, "pending", None);
@@ -268,14 +250,7 @@ async fn callback_state_mismatch_redirects_with_error() {
 
     let start_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
 
@@ -283,14 +258,10 @@ async fn callback_state_mismatch_redirects_with_error() {
     let combined_cookie = format!("{}; {}", cookie, state_cookie_line);
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/callback?installation_id=42&state=DIFFERENT")
-                .header("Cookie", &combined_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/callback?installation_id=42&state=DIFFERENT",
+            &combined_cookie,
+        ))
         .await
         .unwrap();
     assert_callback_redirect(&resp, "error", Some("invalid_state"));
@@ -307,14 +278,7 @@ async fn start_state_cookie_value_is_json_with_nonce_and_uid_fields() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let start_resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
 
@@ -350,14 +314,7 @@ async fn callback_session_mismatch_redirects_with_error() {
 
     let start_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &alice_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &alice_cookie))
         .await
         .unwrap();
     let alice_state_cookie = state_cookie_header(&start_resp).expect("alice state cookie set");
@@ -370,14 +327,7 @@ async fn callback_session_mismatch_redirects_with_error() {
         alice_state_param
     );
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&callback_uri)
-                .header("Cookie", &combined_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(&callback_uri, &combined_cookie))
         .await
         .unwrap();
 
@@ -399,14 +349,10 @@ async fn callback_install_cancelled_redirects_with_error() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/callback?error=access_denied&error_description=user+cancelled")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/callback?error=access_denied&error_description=user+cancelled",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_callback_redirect(&resp, "error", Some("install_denied"));
@@ -421,14 +367,7 @@ async fn callback_missing_installation_redirects_with_error() {
 
     // No `installation_id` param — just `state`.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/callback?state=xyz")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/callback?state=xyz", &cookie))
         .await
         .unwrap();
     assert_callback_redirect(&resp, "error", Some("missing_installation"));
@@ -443,14 +382,10 @@ async fn callback_non_integer_installation_redirects_with_error() {
 
     // A non-integer installation_id must be rejected before any GitHub call.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/callback?installation_id=not-a-number&state=xyz")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/callback?installation_id=not-a-number&state=xyz",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_callback_redirect(&resp, "error", Some("bad_installation"));
@@ -469,14 +404,7 @@ async fn callback_success_writes_row_and_emits_event() {
     // Start to get a real state cookie + matching state query param.
     let start_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
     let cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
@@ -488,14 +416,7 @@ async fn callback_success_writes_row_and_emits_event() {
         raw_state
     );
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&callback_uri)
-                .header("Cookie", &combined_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(&callback_uri, &combined_cookie))
         .await
         .unwrap();
     assert_callback_redirect(&resp, "success", None);
@@ -548,14 +469,7 @@ async fn callback_succeeds_without_state_param() {
 
     let start_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
     let cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
@@ -563,14 +477,10 @@ async fn callback_succeeds_without_state_param() {
 
     // Note: no `state` query param — mimics GitHub's Setup-URL redirect.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/callback?installation_id=42&setup_action=install")
-                .header("Cookie", &combined_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/callback?installation_id=42&setup_action=install",
+            &combined_cookie,
+        ))
         .await
         .unwrap();
     assert_callback_redirect(&resp, "success", None);
@@ -592,14 +502,7 @@ async fn callback_stale_session_redirects_with_session_lost() {
 
     let start_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
     let state_cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
@@ -618,14 +521,7 @@ async fn callback_stale_session_redirects_with_session_lost() {
         raw_state
     );
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&callback_uri)
-                .header("Cookie", &combined_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(&callback_uri, &combined_cookie))
         .await
         .unwrap();
 
@@ -643,14 +539,7 @@ async fn callback_without_session_redirects_with_session_lost() {
 
     let start_resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/start")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/start", &cookie))
         .await
         .unwrap();
     let state_cookie_line = state_cookie_header(&start_resp).expect("state cookie set");
@@ -661,14 +550,7 @@ async fn callback_without_session_redirects_with_session_lost() {
         raw_state
     );
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(&callback_uri)
-                .header("Cookie", &state_cookie_line)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(&callback_uri, &state_cookie_line))
         .await
         .unwrap();
 
@@ -697,14 +579,7 @@ async fn status_not_configured_reports_configured_false() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -722,14 +597,7 @@ async fn status_configured_but_disconnected() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -759,14 +627,7 @@ async fn status_connected_reports_installation() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -804,14 +665,7 @@ async fn status_reports_key_error_when_stored_key_unreadable() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -846,14 +700,7 @@ async fn repositories_returns_key_error_when_stored_key_unreadable() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/repositories")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -921,14 +768,7 @@ async fn repositories_requires_connection() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/repositories")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -956,14 +796,7 @@ async fn repositories_lists_universe_with_pool_flags() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/repositories")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1067,6 +900,105 @@ async fn set_pool_dedups_duplicates_when_normalizing() {
     assert!(db::get_repo_pool(&pool).await.unwrap().is_empty());
 }
 
+/// A canvas that only ever PUTs a pool must still self-heal per-agent extras —
+/// a stale one strands the agent's scoped-token mint even though the PUT never
+/// writes the extras table itself.
+#[tokio::test]
+async fn set_pool_prunes_stale_agent_extras() {
+    let mock = MockServer::start().await;
+    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
+    let (app, pool) =
+        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
+    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
+    seed_installation(&pool, &user.id).await;
+    let agent = create_test_agent(&pool, "Worker", None).await;
+
+    for repo in [
+        saturn::db::GithubRepo {
+            id: 11,
+            full_name: "acme/alpha".into(),
+        },
+        saturn::db::GithubRepo {
+            id: 99,
+            full_name: "acme/ghost".into(),
+        },
+    ] {
+        db::add_agent_repo_extra(&pool, &agent.id, &repo)
+            .await
+            .unwrap();
+    }
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/auth/github/pool")
+                .header("Cookie", &cookie)
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"repo_ids":[11]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let extras = db::get_agent_repo_extras(&pool, &agent.id).await.unwrap();
+    assert_eq!(extras.len(), 1, "stale extra must be pruned on PUT /pool");
+    assert_eq!(extras[0].id, 11);
+}
+
+/// A stale id already in the stored pool must not survive a PUT that doesn't
+/// reference it — the shared preamble prunes it before the write.
+#[tokio::test]
+async fn set_pool_prunes_stale_pool_entries() {
+    let mock = MockServer::start().await;
+    mount_repo_universe(&mock, &[(11, "acme/alpha"), (22, "acme/beta")]).await;
+    let (app, pool) =
+        test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
+    let cookie = make_test_cookie(&app, "alice").await.unwrap();
+    let user = db::get_user_by_name(&pool, "alice").await.unwrap().unwrap();
+    seed_installation(&pool, &user.id).await;
+
+    db::set_repo_pool(
+        &pool,
+        &[
+            saturn::db::GithubRepo {
+                id: 11,
+                full_name: "acme/alpha".into(),
+            },
+            saturn::db::GithubRepo {
+                id: 99,
+                full_name: "acme/ghost".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/auth/github/pool")
+                .header("Cookie", &cookie)
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"repo_ids":[22]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let stored = db::get_repo_pool(&pool).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, 22);
+    assert!(
+        !stored.iter().any(|r| r.id == 99),
+        "stale pool id must not survive a PUT"
+    );
+}
+
 #[tokio::test]
 async fn repositories_prunes_stale_pool_entries() {
     let mock = MockServer::start().await;
@@ -1095,14 +1027,7 @@ async fn repositories_prunes_stale_pool_entries() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/repositories")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1142,14 +1067,7 @@ async fn repositories_prunes_stale_agent_extras() {
     }
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/repositories")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/repositories", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1209,14 +1127,7 @@ async fn disconnect_clears_repo_pool() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/disconnect")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1249,14 +1160,7 @@ async fn disconnect_clears_agent_extras() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/disconnect")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1311,14 +1215,7 @@ async fn disconnect_clears_row_and_emits_event() {
     let mut events_rx = events_tx.subscribe();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/disconnect")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1351,14 +1248,7 @@ async fn disconnect_treats_gone_installation_as_success() {
     seed_installation(&pool, &user.id).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/disconnect")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1378,14 +1268,7 @@ async fn disconnect_keeps_row_when_github_uninstall_fails() {
     let mut events_rx = events_tx.subscribe();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/disconnect")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
         .await
         .unwrap();
     // Uninstall failed on GitHub: report it, change nothing locally.
@@ -1403,14 +1286,7 @@ async fn disconnect_without_installation_conflicts() {
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/disconnect")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(Method::POST, "/api/v1/auth/github/disconnect", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -1457,14 +1333,7 @@ async fn app_new_returns_autosubmit_manifest_form() {
     .await;
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/app/new", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1530,14 +1399,7 @@ async fn app_new_manifest_falls_back_to_config_without_host() {
     .await;
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/app/new", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1557,14 +1419,10 @@ async fn app_new_with_owner_targets_org_create_url() {
     .await;
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new?owner=acme-org")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/app/new?owner=acme-org",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1584,14 +1442,10 @@ async fn app_new_rejects_bad_owner() {
     .await;
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new?owner=acme/evil")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/app/new?owner=acme/evil",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -1607,14 +1461,7 @@ async fn app_new_conflicts_when_already_provisioned() {
         test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/app/new", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -1643,14 +1490,7 @@ async fn mount_conversions(mock: &MockServer, code: &str) {
 async fn provision_state(app: &axum::Router, session: &str) -> (String, String) {
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new")
-                .header("Cookie", session)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/app/new", session))
         .await
         .unwrap();
     let state_cookie = state_cookie_header(&resp).expect("state cookie");
@@ -1673,16 +1513,10 @@ async fn app_callback_provisions_and_stores_encrypted_app() {
     let (state_cookie, nonce) = provision_state(&app, &session).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"
-                ))
-                .header("Cookie", format!("{session}; {state_cookie}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
+            &format!("{session}; {state_cookie}"),
+        ))
         .await
         .unwrap();
     assert!(resp.status().is_redirection(), "callback redirects");
@@ -1722,14 +1556,10 @@ async fn app_callback_rejects_bad_state() {
 
     // Wrong state param (not the cookie's nonce) -> invalid_state, no provision.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/callback?code=thecode123&state=wrongnonce")
-                .header("Cookie", format!("{session}; {state_cookie}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            "/api/v1/auth/github/app/callback?code=thecode123&state=wrongnonce",
+            &format!("{session}; {state_cookie}"),
+        ))
         .await
         .unwrap();
     assert!(resp.status().is_redirection());
@@ -1761,16 +1591,10 @@ async fn app_callback_conversion_error_redirects_without_leaking_code() {
     let (state_cookie, nonce) = provision_state(&app, &session).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/v1/auth/github/app/callback?code=leakycode&state={nonce}"
-                ))
-                .header("Cookie", format!("{session}; {state_cookie}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/auth/github/app/callback?code=leakycode&state={nonce}"),
+            &format!("{session}; {state_cookie}"),
+        ))
         .await
         .unwrap();
     assert!(resp.status().is_redirection());
@@ -1845,14 +1669,10 @@ async fn app_callback_missing_code_redirects() {
 
     // Valid state, but no `code` param.
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/v1/auth/github/app/callback?state={nonce}"))
-                .header("Cookie", format!("{session}; {state_cookie}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/auth/github/app/callback?state={nonce}"),
+            &format!("{session}; {state_cookie}"),
+        ))
         .await
         .unwrap();
     assert!(resp.status().is_redirection());
@@ -1877,16 +1697,10 @@ async fn app_callback_rejects_session_uid_mismatch() {
     let (alice_state, nonce) = provision_state(&app, &alice).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"
-                ))
-                .header("Cookie", format!("{bob}; {alice_state}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
+            &format!("{bob}; {alice_state}"),
+        ))
         .await
         .unwrap();
     assert!(resp.status().is_redirection());
@@ -1929,16 +1743,10 @@ async fn app_callback_already_provisioned_does_not_overwrite() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"
-                ))
-                .header("Cookie", format!("{session}; {state_cookie}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
+            &format!("{session}; {state_cookie}"),
+        ))
         .await
         .unwrap();
     assert!(resp.status().is_redirection());
@@ -1969,16 +1777,10 @@ async fn app_callback_emits_provisioned_event() {
     let (state_cookie, nonce) = provision_state(&app, &session).await;
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"
-                ))
-                .header("Cookie", format!("{session}; {state_cookie}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req(
+            &format!("/api/v1/auth/github/app/callback?code=thecode123&state={nonce}"),
+            &format!("{session}; {state_cookie}"),
+        ))
         .await
         .unwrap();
     assert!(resp.status().is_redirection());
@@ -2023,14 +1825,7 @@ async fn app_new_conflicts_on_unreadable_key() {
     .await
     .unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/app/new")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/app/new", &cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -2048,14 +1843,7 @@ async fn status_unprovisioned_reports_no_url_configured_field() {
     .await;
     let cookie = make_test_cookie(&app, "alice").await.unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
         .await
         .unwrap();
     let body = body_json(resp).await;
@@ -2104,14 +1892,11 @@ async fn app_deprovision_forgets_manifest_app_and_installation() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/app/deprovision")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/auth/github/app/deprovision",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2152,14 +1937,11 @@ async fn app_deprovision_rejects_config_app() {
     .unwrap();
 
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/github/app/deprovision")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/auth/github/app/deprovision",
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -2213,14 +1995,7 @@ async fn status_reports_source_provenance() {
     .await
     .unwrap();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/status", &cookie))
         .await
         .unwrap();
     let body = body_json(resp).await;
@@ -2233,14 +2008,7 @@ async fn status_reports_source_provenance() {
         test_app_with_config(config_with_github(github_config_for_mock(&mock.uri()))).await;
     let cookie2 = make_test_cookie(&app2, "bob").await.unwrap();
     let resp2 = app2
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/auth/github/status")
-                .header("Cookie", &cookie2)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_req("/api/v1/auth/github/status", &cookie2))
         .await
         .unwrap();
     let body2 = body_json(resp2).await;

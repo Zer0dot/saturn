@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 
-use crate::helpers::errors::report_api_error;
+use crate::components::shell::settings_modal::save_flow::{finish_write, flash_saved};
 use crate::models::{TierModelsState, ToastState};
 use crate::net::api;
 
@@ -38,7 +38,7 @@ fn DefaultReasoningEffortButton(effort: String, current: String) -> Element {
     let mut tier_models = use_context::<Signal<TierModelsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut saving = use_signal(|| false);
-    let mut just_saved = use_signal(|| false);
+    let just_saved = use_signal(|| false);
 
     let label = match effort.as_str() {
         "xhigh" => "XHigh".to_string(),
@@ -63,53 +63,22 @@ fn DefaultReasoningEffortButton(effort: String, current: String) -> Element {
                 tier_models.write().default_reasoning_effort_pending += 1;
                 let effort = effort.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let mut ok = false;
-                    match api::set_default_reasoning_effort(&effort).await {
-                        Ok(()) => match api::fetch_default_reasoning_effort().await {
-                            Ok(fresh) => {
-                                {
-                                    let mut st = tier_models.write();
-                                    st.default_reasoning_effort = fresh;
-                                    if st.default_reasoning_effort_pending > 0 {
-                                        st.default_reasoning_effort_pending -= 1;
-                                    }
-                                }
-                                ok = true;
-                            }
-                            Err(e) => {
-                                {
-                                    let mut st = tier_models.write();
-                                    if st.default_reasoning_effort_pending > 0 {
-                                        st.default_reasoning_effort_pending -= 1;
-                                    }
-                                }
-                                report_api_error(&mut toasts, "Refetch reasoning effort", &e);
-                            }
-                        },
-                        Err(e) => {
-                            {
-                                let mut st = tier_models.write();
-                                if st.default_reasoning_effort_pending > 0 {
-                                    st.default_reasoning_effort_pending -= 1;
-                                }
-                            }
-                            report_api_error(&mut toasts, "Set reasoning effort", e);
-                        }
-                    }
+                    let res = api::set_default_reasoning_effort(&effort).await;
+                    let ok = finish_write(
+                        res,
+                        &mut tier_models,
+                        &mut toasts,
+                        |st| &mut st.default_reasoning_effort_pending,
+                        api::fetch_default_reasoning_effort,
+                        |fresh, st| st.default_reasoning_effort = fresh,
+                        ("Set reasoning effort", "Refetch reasoning effort"),
+                    )
+                    .await;
                     if let Ok(mut s) = saving.try_write() {
                         *s = false;
                     }
                     if ok {
-                        if let Ok(mut js) = just_saved.try_write() {
-                            *js = true;
-                        }
-                        let mut js = just_saved;
-                        wasm_bindgen_futures::spawn_local(async move {
-                            gloo_timers::future::TimeoutFuture::new(1500).await;
-                            if let Ok(mut s) = js.try_write() {
-                                *s = false;
-                            }
-                        });
+                        flash_saved(just_saved);
                     }
                 });
             },

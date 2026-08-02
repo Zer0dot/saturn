@@ -1,8 +1,7 @@
 //! Tier self-heal — provider-key and custom-provider mutations re-point any
 //! tier stuck on an un-dispatchable model, so tier defaults always dispatch.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
 use saturn::events::SystemEvent;
 use tower::ServiceExt;
 
@@ -16,30 +15,15 @@ async fn post_json(
     cookie: &str,
     body: serde_json::Value,
 ) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header("cookie", cookie)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+    app.oneshot(crate::common::json_req(Method::POST, uri, cookie, &body))
+        .await
+        .unwrap()
 }
 
 async fn delete_uri(app: axum::Router, uri: &str, cookie: &str) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::DELETE)
-            .uri(uri)
-            .header("cookie", cookie)
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+    app.oneshot(crate::common::req(Method::DELETE, uri, cookie))
+        .await
+        .unwrap()
 }
 
 async fn set_key(app: &axum::Router, cookie: &str, provider: &str) {
@@ -56,14 +40,7 @@ async fn set_key(app: &axum::Router, cookie: &str, provider: &str) {
 async fn tiers(app: &axum::Router, cookie: &str) -> (String, String, String) {
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(TIER_MODELS)
-                .header("cookie", cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(TIER_MODELS, cookie))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -241,22 +218,16 @@ async fn wire_protocol_change_heals_renamed_genai_ids() {
     // anthropic::glm-5, stranding the healed tiers on the old name.
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!("{CUSTOM_PROVIDERS}/{id}"))
-                .header("cookie", &cookie)
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "display_name": "OpenCode Zen",
-                        "base_url": "https://1.1.1.1/v1/",
-                        "wire_protocol": "anthropic",
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("{CUSTOM_PROVIDERS}/{id}"),
+            &cookie,
+            &serde_json::json!({
+                "display_name": "OpenCode Zen",
+                "base_url": "https://1.1.1.1/v1/",
+                "wire_protocol": "anthropic",
+            }),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -407,14 +378,7 @@ async fn heal_emits_per_tier_sse_events() {
         .unwrap();
     let me = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/me")
-                .header("cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req("/api/v1/me", &cookie))
         .await
         .unwrap();
     let acting_user_id = crate::common::body_json(me).await["id"]

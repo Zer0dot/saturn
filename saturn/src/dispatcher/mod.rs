@@ -196,6 +196,7 @@ pub fn available_dispatch_slots(max_concurrent: usize, executing: usize, parked:
 /// rest fill `available_slots` in ready order (urgent-first from the query).
 /// Over-cap dispatches self-heal: slot math saturates to zero on later ticks.
 fn select_dispatch_batch(ready: Vec<ReadyAgent>, available_slots: usize) -> Vec<Agent> {
+    // User-priority bypasses the cap; machine-urgent only pre-sorts, awaits a slot.
     let (bypass, capped): (Vec<_>, Vec<_>) = ready.into_iter().partition(|r| r.user_priority);
     bypass
         .into_iter()
@@ -808,7 +809,7 @@ mod tests {
         assert_eq!(available_dispatch_slots(5, 8, 0), 0);
     }
 
-    fn ready(id: &str, user_priority: bool, urgent: bool) -> ReadyAgent {
+    fn ready(id: &str, user_priority: bool) -> ReadyAgent {
         ReadyAgent {
             agent: Agent {
                 id: id.to_string(),
@@ -834,7 +835,6 @@ mod tests {
                 avatar_transform: None,
             },
             user_priority,
-            urgent,
         }
     }
 
@@ -849,35 +849,27 @@ mod tests {
     /// every slot is taken — the saturated-canvas "sent but nothing happens" bug.
     #[test]
     fn user_priority_dispatches_with_zero_slots() {
-        assert_eq!(batch_ids(vec![ready("u", true, true)], 0), ["u"]);
+        assert_eq!(batch_ids(vec![ready("u", true)], 0), ["u"]);
     }
 
     /// Machine-generated urgent (agent sends, schedule fires) must NOT bypass
     /// the cap — unbounded trigger fan-out would swamp the host.
     #[test]
     fn non_user_urgent_respects_zero_slots() {
-        assert!(batch_ids(vec![ready("a", false, true)], 0).is_empty());
-        assert!(batch_ids(vec![ready("n", false, false)], 0).is_empty());
+        assert!(batch_ids(vec![ready("a", false)], 0).is_empty());
+        assert!(batch_ids(vec![ready("n", false)], 0).is_empty());
     }
 
     #[test]
     fn capped_agents_fill_slots_in_ready_order() {
-        let list = vec![
-            ready("a", false, true),
-            ready("b", false, false),
-            ready("c", false, false),
-        ];
+        let list = vec![ready("a", false), ready("b", false), ready("c", false)];
         assert_eq!(batch_ids(list, 2), ["a", "b"]);
     }
 
     #[test]
     fn bypass_and_capped_combine_without_double_spending_slots() {
         // "u" rides the bypass; both capped agents still fit in the 2 slots.
-        let list = vec![
-            ready("a", false, true),
-            ready("u", true, true),
-            ready("b", false, false),
-        ];
+        let list = vec![ready("a", false), ready("u", true), ready("b", false)];
         assert_eq!(batch_ids(list, 2), ["u", "a", "b"]);
     }
 

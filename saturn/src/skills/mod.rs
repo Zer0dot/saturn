@@ -7,6 +7,7 @@
 
 pub mod index;
 pub mod invoke;
+pub mod load;
 pub mod models;
 pub mod ownership;
 pub mod parser;

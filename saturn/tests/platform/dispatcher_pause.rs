@@ -4,31 +4,13 @@
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use http_body_util::BodyExt;
 use saturn::events::SystemEvent;
 use tower::ServiceExt;
 
-async fn body_json(resp: axum::response::Response) -> serde_json::Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).unwrap()
-}
+use crate::common::{body_json, get_req as get, req};
 
 fn post(uri: &str, cookie: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("Cookie", cookie)
-        .body(Body::empty())
-        .unwrap()
-}
-
-fn get(uri: &str, cookie: &str) -> Request<Body> {
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header("Cookie", cookie)
-        .body(Body::empty())
-        .unwrap()
+    req(Method::POST, uri, cookie)
 }
 
 #[tokio::test]

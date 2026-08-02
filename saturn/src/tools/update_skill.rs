@@ -8,7 +8,8 @@
 use super::{ToolContext, ToolResult};
 use crate::db;
 use crate::events::{self, SystemEvent};
-use crate::skills::{self, ownership};
+use crate::skills::load::{LoadError, OwnerGate, SupportingFileError};
+use crate::skills::{self};
 use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -59,37 +60,39 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'name' (the skill to update).".into());
     };
 
-    let existing = match db::get_skill(ctx.pool, name).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
+    let existing = match skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id).await {
+        OwnerGate::Allowed(s) => s,
+        OwnerGate::NotFound => {
             return ToolResult::Error(format!(
                 "No skill named '{}'. Use `browse_skills` to see what's available.",
                 name
             ));
         }
-        Err(e) => return ToolResult::Error(format!("DB error looking up skill: {}", e)),
-    };
-
-    match ownership::can_edit(ctx.pool, &existing, ctx.agent_id).await {
-        Ok(true) => {}
-        Ok(false) => {
+        OwnerGate::Denied => {
             return ToolResult::Error(format!(
                 "You don't own skill '{}' and its owner is still active. To request a change, send \
                  the owner a message (see `browse_skills` for the owner).",
                 name
             ));
         }
-        Err(e) => return ToolResult::Error(format!("DB error checking ownership: {}", e)),
-    }
+        OwnerGate::LookupDb(e) => {
+            return ToolResult::Error(format!("DB error looking up skill: {}", e))
+        }
+        OwnerGate::OwnershipDb(e) => {
+            return ToolResult::Error(format!("DB error checking ownership: {}", e))
+        }
+    };
 
     let root = Path::new(&ctx.skills.dir);
-    let raw = match skills::storage::read_skill_md(root, name) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to read skill: {}", e)),
-    };
-    let mut parsed = match skills::parser::parse_skill_md(&raw) {
+    let mut parsed = match skills::load::read_and_parse(root, name) {
         Ok(p) => p,
-        Err(e) => return ToolResult::Error(format!("Existing skill is malformed: {}", e)),
+        Err(LoadError::Read(e)) => {
+            return ToolResult::Error(format!("Failed to read skill: {}", e))
+        }
+        Err(LoadError::Malformed(e)) => {
+            return ToolResult::Error(format!("Existing skill is malformed: {}", e))
+        }
+        Err(LoadError::NotFound | LoadError::Db(_)) => unreachable!("read_and_parse is disk-only"),
     };
 
     if let Some(v) = args.get("description").and_then(|v| v.as_str()) {
@@ -155,27 +158,21 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Overwrite-in-place; no rollback on mid-loop failure (unlike create). Index
     // may lag disk till reindex -- disk is the source of truth.
     if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
-        for f in files {
-            let path = f.get("path").and_then(|v| v.as_str());
-            let content = f.get("content").and_then(|v| v.as_str());
-            let (Some(path), Some(content)) = (path, content) else {
-                return ToolResult::Error(
-                    "Each entry in 'files' needs string 'path' and 'content'.".into(),
-                );
-            };
-            if let Err(e) = skills::validate::validate_file_path(path) {
-                return ToolResult::Error(e.to_string());
-            }
-            if let Err(e) =
-                skills::validate::validate_file_extension(path, &ctx.skills.allowed_file_extensions)
-            {
-                return ToolResult::Error(e.to_string());
-            }
-            if let Err(e) =
-                skills::storage::write_supporting_file(root, name, path, content.as_bytes())
-            {
-                return ToolResult::Error(format!("Failed to write file '{}': {}", path, e));
-            }
+        if let Err(e) = skills::load::write_supporting_files(
+            root,
+            name,
+            files,
+            &ctx.skills.allowed_file_extensions,
+        ) {
+            return ToolResult::Error(match e {
+                SupportingFileError::MissingFields => {
+                    "Each entry in 'files' needs string 'path' and 'content'.".into()
+                }
+                SupportingFileError::Validation(e) => e.to_string(),
+                SupportingFileError::Write { path, source } => {
+                    format!("Failed to write file '{}': {}", path, source)
+                }
+            });
         }
     }
 

@@ -2,8 +2,7 @@
 //! registry merge in `GET /models`, context seeding, and the provider-key
 //! refresh trigger — all against a local mock Models API (no network).
 
-use axum::body::Body;
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use saturn::config::Config;
 use saturn::events::SystemEvent;
 use saturn::model_discovery::{
@@ -88,17 +87,9 @@ async fn post_json(
     cookie: &str,
     body: serde_json::Value,
 ) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header("cookie", cookie)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+    app.oneshot(crate::common::json_req(Method::POST, uri, cookie, &body))
+        .await
+        .unwrap()
 }
 
 async fn put_json(
@@ -107,17 +98,9 @@ async fn put_json(
     cookie: &str,
     body: serde_json::Value,
 ) -> axum::response::Response {
-    app.oneshot(
-        Request::builder()
-            .method(Method::PUT)
-            .uri(uri)
-            .header("cookie", cookie)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
+    app.oneshot(crate::common::json_req(Method::PUT, uri, cookie, &body))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]

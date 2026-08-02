@@ -8,6 +8,7 @@
 use super::{ToolContext, ToolResult};
 use crate::db::{self, MessageSender};
 use crate::events::{self, SystemEvent};
+use crate::skills::load::LoadError;
 use crate::skills::run::{SkillForkError, SkillForkParams};
 use crate::skills::{self, invoke};
 use genai::chat::Tool;
@@ -127,15 +128,24 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error(err);
     }
 
-    let skill = match db::get_skill(ctx.pool, name).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
+    let root = Path::new(&ctx.skills.dir);
+    let (skill, parsed) = match skills::load::load_parsed(ctx.pool, root, name).await {
+        Ok(pair) => pair,
+        Err(LoadError::NotFound) => {
             return ToolResult::Error(format!(
                 "No skill named '{}'. Use `browse_skills` to see what's available.",
                 name
             ));
         }
-        Err(e) => return ToolResult::Error(format!("DB error looking up skill: {}", e)),
+        Err(LoadError::Db(e)) => {
+            return ToolResult::Error(format!("DB error looking up skill: {}", e))
+        }
+        Err(LoadError::Read(e)) => {
+            return ToolResult::Error(format!("Failed to read skill '{}': {}", name, e))
+        }
+        Err(LoadError::Malformed(e)) => {
+            return ToolResult::Error(format!("Skill '{}' is malformed: {}", name, e))
+        }
     };
 
     if skill.disable_model_invocation {
@@ -145,16 +155,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             name
         ));
     }
-
-    let root = Path::new(&ctx.skills.dir);
-    let raw = match skills::storage::read_skill_md(root, name) {
-        Ok(s) => s,
-        Err(e) => return ToolResult::Error(format!("Failed to read skill '{}': {}", name, e)),
-    };
-    let parsed = match skills::parser::parse_skill_md(&raw) {
-        Ok(p) => p,
-        Err(e) => return ToolResult::Error(format!("Skill '{}' is malformed: {}", name, e)),
-    };
 
     if let Some(err) =
         require_inputs_conflict(name, skill.argument_hint.as_deref(), &parsed.body, &inputs)

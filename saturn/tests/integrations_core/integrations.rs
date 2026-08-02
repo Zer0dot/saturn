@@ -1,8 +1,7 @@
 //! Tests for the `/agents/{id}/integrations` REST surface. HTTP integrations
 //! run end-to-end; MCP/Schedule/Webhook are validated only at the 501 boundary.
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -113,15 +112,12 @@ async fn post_http_integration(
     body: serde_json::Value,
 ) -> axum::response::Response {
     app.clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/agents/{}/integrations", agent_id))
-                .header("content-type", "application/json")
-                .header("Cookie", cookie)
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/integrations", agent_id),
+            cookie,
+            &body,
+        ))
         .await
         .unwrap()
 }
@@ -150,14 +146,10 @@ async fn http_integration_full_crud_round_trip() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/v1/agents/{}/integrations", agent_id))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(
+            &format!("/api/v1/agents/{}/integrations", agent_id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -170,17 +162,10 @@ async fn http_integration_full_crud_round_trip() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent_id, int_id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -191,20 +176,12 @@ async fn http_integration_full_crud_round_trip() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent_id, int_id
-                ))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(
-                    serde_json::json!({ "name": "renamed_thing" }).to_string(),
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
+            &cookie,
+            &serde_json::json!({ "name": "renamed_thing" }),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -213,34 +190,21 @@ async fn http_integration_full_crud_round_trip() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent_id, int_id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent_id, int_id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::get_req(
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -400,17 +364,11 @@ async fn integration_deleted_event_is_emitted() {
     let mut events_rx = events_tx.subscribe();
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent.id, int_id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            &format!("/api/v1/agents/{}/integrations/{}", agent.id, int_id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -459,20 +417,12 @@ async fn test_endpoint_hits_real_server_and_returns_status() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}/test",
-                    agent_id, int_id
-                ))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(
-                    serde_json::json!({ "payload": { "ping": "pong" } }).to_string(),
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/integrations/{}/test", agent_id, int_id),
+            &cookie,
+            &serde_json::json!({ "payload": { "ping": "pong" } }),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -510,17 +460,11 @@ async fn test_endpoint_emits_event_on_failure() {
     let mut events_rx = events_tx.subscribe();
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}/test",
-                    agent.id, int_id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/integrations/{}/test", agent.id, int_id),
+            &cookie,
+        ))
         .await
         .unwrap();
     // Failure returns 502 with the same {ok,status,...} envelope shape.
@@ -579,17 +523,11 @@ async fn test_endpoint_rejects_non_http_kind() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}/test",
-                    agent_id, int.id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/integrations/{}/test", agent_id, int.id),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -612,23 +550,14 @@ async fn put_partial_config_patch_merges() {
     // Patch only the URL — other config fields should survive.
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent_id, int_id
-                ))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(
-                    serde_json::json!({
-                        "config_patch": { "kind": "http", "url": "https://example.com/v2" }
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
+            &cookie,
+            &serde_json::json!({
+                "config_patch": { "kind": "http", "url": "https://example.com/v2" }
+            }),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -666,23 +595,14 @@ async fn put_rejects_forbidden_headers() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent_id, int_id
-                ))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(
-                    serde_json::json!({
-                        "config_patch": { "kind": "http", "headers": { "Cookie": "session=stolen" } }
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
+            &cookie,
+            &serde_json::json!({
+                "config_patch": { "kind": "http", "headers": { "Cookie": "session=stolen" } }
+            }),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -708,20 +628,14 @@ async fn put_tool_name_collision_with_sibling_rejected() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!("/api/v1/agents/{}/integrations/{}", agent_id, b_id))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(
-                    serde_json::json!({
-                        "config_patch": { "kind": "http", "tool_name": "foo_a" }
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, b_id),
+            &cookie,
+            &serde_json::json!({
+                "config_patch": { "kind": "http", "tool_name": "foo_a" }
+            }),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -745,23 +659,14 @@ async fn put_tool_name_unchanged_is_accepted() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent_id, int_id
-                ))
-                .header("content-type", "application/json")
-                .header("Cookie", &cookie)
-                .body(Body::from(
-                    serde_json::json!({
-                        "config_patch": { "kind": "http", "tool_name": "post_thing" }
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}/integrations/{}", agent_id, int_id),
+            &cookie,
+            &serde_json::json!({
+                "config_patch": { "kind": "http", "tool_name": "post_thing" }
+            }),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -877,17 +782,14 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
 
     let resp = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::DELETE)
-                .uri(format!(
-                    "/api/v1/agents/{}/integrations/{}",
-                    agent.id, integration.id
-                ))
-                .header("Cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(crate::common::req(
+            Method::DELETE,
+            &format!(
+                "/api/v1/agents/{}/integrations/{}",
+                agent.id, integration.id
+            ),
+            &cookie,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);

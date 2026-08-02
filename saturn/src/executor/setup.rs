@@ -27,26 +27,15 @@ pub fn check_provider_key_required(
 ) -> Option<ExecutorError> {
     use genai::adapter::AdapterKind;
     let adapter = AdapterKind::from_model(model).ok()?;
-    // Custom-provider models carry their own key/`api_key_env`, not a BYOK
-    // slot — skip the gate or it false-halts them (e.g. carried-auth models).
-    if matches!(
-        models_overrides.get(model),
-        Some(ovr) if ovr.resolved_key.is_some() || ovr.api_key_env.is_some()
-    ) {
-        return None;
-    }
-    let provider = crate::config::resolve_required_byok_provider(models_overrides, model, adapter)?;
-    let has_key = match provider_keys.read() {
-        Ok(guard) => guard.get(provider).is_some(),
-        Err(poisoned) => poisoned.into_inner().get(provider).is_some(),
-    };
-    if has_key {
-        None
-    } else {
-        Some(ExecutorError::MissingProviderKey {
-            adapter: provider.as_str().to_string(),
-        })
-    }
+    let provider = crate::config::resolve_missing_byok_provider(
+        models_overrides,
+        provider_keys,
+        model,
+        adapter,
+    )?;
+    Some(ExecutorError::MissingProviderKey {
+        adapter: provider.as_str().to_string(),
+    })
 }
 
 impl ExecutorContext {
@@ -230,5 +219,56 @@ mod tests {
             .unwrap();
         assert_eq!(title, "unknown user");
         assert_eq!(label, "user:gone:unknown");
+    }
+
+    // Gate must agree with dispatch-time auth resolution: fires only when the
+    // resolved BYOK slot is empty, defers to any carried key/api_key_env.
+    mod byok_gate {
+        use super::*;
+        use crate::config::{ModelOverride, ModelOverridesMap};
+        use crate::provider_keys::{ProviderKeys, ProviderName};
+        use std::sync::RwLock;
+
+        fn keys(with: Option<ProviderName>) -> Arc<RwLock<ProviderKeys>> {
+            let mut pk = ProviderKeys::empty();
+            if let Some(p) = with {
+                pk.set(p, "sk-test".to_string());
+            }
+            Arc::new(RwLock::new(pk))
+        }
+
+        #[test]
+        fn mapped_provider_without_key_fires() {
+            let err =
+                check_provider_key_required("gpt-4o", &keys(None), &ModelOverridesMap::default());
+            assert!(matches!(
+                err,
+                Some(ExecutorError::MissingProviderKey { adapter }) if adapter == "openai"
+            ));
+        }
+
+        #[test]
+        fn mapped_provider_with_key_does_not_fire() {
+            let err = check_provider_key_required(
+                "gpt-4o",
+                &keys(Some(ProviderName::OpenAI)),
+                &ModelOverridesMap::default(),
+            );
+            assert!(err.is_none());
+        }
+
+        #[test]
+        fn api_key_env_override_does_not_fire() {
+            let mut overrides = ModelOverridesMap::default();
+            overrides.insert(
+                "openai::kimi".to_string(),
+                ModelOverride {
+                    api_key_env: Some("MOONSHOT_API_KEY".to_string()),
+                    ..Default::default()
+                },
+            );
+            let err = check_provider_key_required("openai::kimi", &keys(None), &overrides);
+            assert!(err.is_none());
+        }
     }
 }

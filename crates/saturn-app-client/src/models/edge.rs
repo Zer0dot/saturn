@@ -35,11 +35,6 @@ impl Edge {
         !self.pending_callbacks.is_empty()
     }
 
-    #[allow(dead_code)]
-    pub fn log_thickness(&self) -> f64 {
-        1.0 + (1.0 + self.message_count as f64).ln()
-    }
-
     /// True unless empty (no spawn/messages/queued work); fade lives in `opacity()`.
     pub fn should_render(&self) -> bool {
         self.is_spawn

@@ -120,14 +120,11 @@ impl NetSpec {
 /// Everything libkrun needs to boot one guest. Built by the `up` command from
 /// the unpacked image rootfs, the resolved config, and the secret pair.
 ///
-// Fields are consumed by the libkrun boot impl (the follow-on increment); the
-// current `boot` stub ignores the spec, so the non-test binary reads none of
-// them yet. The contract is exercised by the commands tests.
+// Most fields are read only by the `libkrun` boot path; the default build's
+// `boot` is a `bail!` stub, so they'd trip dead_code there.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct VmSpec {
-    /// Single-instance VM name on the host.
-    pub name: String,
     /// Unpacked OCI image rootfs the guest boots from (`krun_set_root`).
     pub rootfs: PathBuf,
     pub cpus: u32,
@@ -327,7 +324,6 @@ mod tests {
         );
         let err = rt
             .boot(&VmSpec {
-                name: "t".into(),
                 rootfs: PathBuf::new(),
                 cpus: 1,
                 mem_mib: 1,

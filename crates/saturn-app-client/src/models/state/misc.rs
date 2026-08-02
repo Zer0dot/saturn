@@ -57,20 +57,16 @@ impl AskUserState {
 /// lands, or flipped to `failed` (inline error) if the POST fails.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingSend {
-    /// Process-unique id from [`PendingSendsState::push`], so `mark_failed`/
-    /// `dismiss` target the exact send even when identical-text POSTs race.
+    /// Distinguishes identical-text POSTs so `mark_failed`/`dismiss` hit the right one.
     pub id: u64,
     pub agent_id: String,
     pub payload: String,
-    /// Targets the priority endpoint.
     pub priority: bool,
     pub failed: bool,
-    /// Standard send to a then-executing agent: waits in the inbox, so its
-    /// bubble renders as dimmed "Sending…" below the activity indicator.
-    /// Captured at push so the send's own pickup can't restyle the bubble.
+    /// Standard send to a then-executing agent: renders dimmed "Sending…"
+    /// until the agent picks it up. Fixed at push time.
     pub queued: bool,
-    /// Uploaded files, ordered to match `[attachment:N]` markers (N = idx+1),
-    /// so the bubble renders the same chips the finalized row will.
+    /// Ordered to match `[attachment:N]` markers (N = idx+1).
     pub attachments: Vec<PendingAttachment>,
 }
 
@@ -149,21 +145,17 @@ impl PendingSendsState {
         self.messages.len() != before
     }
 
-    /// Drain reconcile for freshly-arrived rows only: exact text matches
-    /// consume first, then each leftover row releases the oldest unmatched
-    /// non-failed bubble, delivered before queued. The server reframes some
-    /// payloads (ask_user Q/A framing, credential redaction, attachment-marker
-    /// splitting) so their rows never text-match; without the fallback those
-    /// bubbles would stand forever. Returns the number removed.
+    /// Exact text matches consume first; leftover rows fall back to releasing
+    /// the oldest unmatched bubble, since the server reframes some payloads
+    /// (ask_user Q/A framing, credential redaction, marker splitting) so they
+    /// never text-match. Returns the number removed.
     pub fn reconcile_fresh(&mut self, agent_id: &str, row_texts: &[String]) -> usize {
         self.reconcile_inner(agent_id, row_texts, &[])
     }
 
-    /// Card-(re)open reconcile: `stale_texts` (the REST batch) are match-only,
-    /// while `fresh_texts` (SSE rows drained on open, which landed while the
-    /// card was closed) also fallback like [`Self::reconcile_fresh`] — so a
-    /// reframed answer row arriving with the card closed still releases its
-    /// bubble instead of persisting forever. Returns the number removed.
+    /// Card-(re)open reconcile: `stale_texts` (REST batch) are match-only;
+    /// `fresh_texts` (SSE rows drained while closed) also fall back like
+    /// [`Self::reconcile_fresh`]. Returns the number removed.
     pub fn reconcile_initial(
         &mut self,
         agent_id: &str,
@@ -179,13 +171,12 @@ impl PendingSendsState {
         fresh_texts: &[String],
         stale_texts: &[String],
     ) -> usize {
-        // Fresh rows first: an exact match consumes the fresh copy over a
-        // stale duplicate, so a matched fresh row never reaches the fallback.
+        // Fresh-before-stale order: an exact match consumes the fresh copy
+        // over a stale duplicate, so it never reaches the fallback.
         let texts: Vec<&String> = fresh_texts.iter().chain(stale_texts.iter()).collect();
         let mut consumed = vec![false; texts.len()];
         let mut remove_ids: Vec<u64> = Vec::new();
-        // Delivered bubbles match first: an identical-text row landing mid-turn
-        // belongs to the delivered send — a queued row only lands at its turn.
+        // Delivered before queued: a queued send's row only lands at its own turn.
         for queued_pass in [false, true] {
             for send in self
                 .messages
@@ -203,9 +194,9 @@ impl PendingSendsState {
                 }
             }
         }
-        // A failed bubble's row can still land (POST errored client-side only);
-        // absorb its fresh text so it can't fallback-release another bubble.
-        // The failed bubble itself stays — Dismiss is its only exit.
+        // A failed bubble's row can still land server-side; absorb its text so
+        // it can't fallback-release another bubble. The bubble itself stays —
+        // Dismiss is its only exit.
         for send in self
             .messages
             .iter()
@@ -221,13 +212,11 @@ impl PendingSendsState {
             }
         }
         // Only leftover FRESH rows release unmatched bubbles; stale leftovers
-        // are just old history and must not clear a still-queued bubble.
+        // are old history and must not clear a still-queued bubble.
         let mut leftover = consumed[..fresh_texts.len()]
             .iter()
             .filter(|c| !**c)
             .count();
-        // Delivered bubbles first: a queued send's row only lands at its
-        // own turn, so a mid-turn reframed row belongs to a delivered one.
         for queued_pass in [false, true] {
             while leftover > 0 {
                 let next = self.messages.iter().find(|s| {
@@ -403,49 +392,34 @@ pub struct GithubCandidate {
 /// AppUnreachable are stuck-but-provisioned states with explicit exits.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum GithubAuthState {
-    /// Before bootstrap fetch has resolved.
     #[default]
     Unknown,
-    /// No App exists yet (no manifest row, no config key). Offer "Set up
-    /// GitHub" — URLs derive from the request origin, nothing to configure.
     NotProvisioned,
-    /// A stored App registration exists but its private key won't decrypt with
-    /// this instance's credential key — provisioned-but-unusable. Re-provision.
+    /// Stored App's private key won't decrypt with this instance's credential key.
     KeyError,
-    /// GitHub answered 401/404 to the App probe: the App was deleted (or its
-    /// key revoked) on GitHub. Offer "Forget App".
+    /// GitHub answered 401/404 to the App probe: deleted or key-revoked upstream.
     AppUnreachable {
-        /// `"manifest"` | `"config"` — how the App was provisioned.
         source: Option<String>,
-        /// Last-known account the App was created under.
         owner_login: Option<String>,
     },
-    /// An App is provisioned (manifest or config) but not yet installed on any
-    /// repositories. Offer "Install on repos".
+    /// Provisioned but not yet installed on any repositories.
     Provisioned {
-        /// `"manifest"` | `"config"` — how the App was provisioned.
         source: Option<String>,
-        /// Account the App was created under (manifest only).
         owner_login: Option<String>,
     },
-    /// Several live installations exist on GitHub and none is connected —
-    /// the user picks which one this canvas uses.
-    PickInstallation { candidates: Vec<GithubCandidate> },
-    /// App installed — agents can act on the installed repos.
+    /// Several live installations exist and none is connected; user picks one.
+    PickInstallation {
+        candidates: Vec<GithubCandidate>,
+    },
     Connected {
-        /// Account (org/user) the App is installed on.
         account: String,
-        /// Bot identity `{slug}[bot]` agents act as.
         bot_login: String,
-        /// `"all"` | `"selected"` — how the user scoped the App at install time.
         repository_selection: String,
         connected_by: Option<crate::models::UserRef>,
-        /// `"manifest"` | `"config"` — provenance of the resolved App. Only a
-        /// `manifest` App can be "forgotten" (deprovisioned) from the UI.
+        /// Only a `manifest` App can be "forgotten" (deprovisioned) from the UI.
         source: Option<String>,
-        /// The installation is suspended on GitHub — agent tokens will fail.
         suspended: bool,
-        /// GitHub was unreachable; fields are last-known local state.
+        /// GitHub was unreachable for the probe; fields are last-known.
         stale: bool,
     },
 }
