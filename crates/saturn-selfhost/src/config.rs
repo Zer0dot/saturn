@@ -46,6 +46,9 @@ pub struct Config {
     /// Max tool-call rounds per agent turn (from `--tool-rounds` /
     /// `SATURN_TOOL_ROUNDS`). `None` = the image's baked default.
     pub tool_rounds: Option<u32>,
+    /// Dispatcher concurrency cap — max agents executing at once (from
+    /// `--max-concurrent` / `SATURN_MAX_CONCURRENT`). `None` = image default.
+    pub max_concurrent: Option<u32>,
     /// Requested `/data` image size in GiB (from `--size` /
     /// SATURN_DATA_SIZE_GIB). Grow-only; `None` = keep the current size
     /// (8 GiB default on first boot).
@@ -118,6 +121,12 @@ impl Config {
                     anyhow::anyhow!("SATURN_TOOL_ROUNDS={raw:?} is not a valid value: {e}")
                 })?),
             },
+            max_concurrent: match get("SATURN_MAX_CONCURRENT") {
+                None => None,
+                Some(raw) => Some(raw.parse().map_err(|e| {
+                    anyhow::anyhow!("SATURN_MAX_CONCURRENT={raw:?} is not a valid value: {e}")
+                })?),
+            },
             data_size_gib: match get("SATURN_DATA_SIZE_GIB") {
                 None => None,
                 Some(raw) => Some(raw.parse().map_err(|e| {
@@ -142,6 +151,7 @@ impl Config {
         mounts: Vec<String>,
         cap: Option<u32>,
         tool_rounds: Option<u32>,
+        max_concurrent: Option<u32>,
         data_size_gib: Option<u64>,
     ) -> Result<()> {
         if let Some(p) = port {
@@ -152,6 +162,9 @@ impl Config {
         }
         if tool_rounds.is_some() {
             self.tool_rounds = tool_rounds;
+        }
+        if max_concurrent.is_some() {
+            self.max_concurrent = max_concurrent;
         }
         if data_size_gib.is_some() {
             self.data_size_gib = data_size_gib;
@@ -194,6 +207,11 @@ impl Config {
         }
         if self.tool_rounds == Some(0) {
             anyhow::bail!("tool rounds must be >= 1, got 0 (SATURN_TOOL_ROUNDS / --tool-rounds)");
+        }
+        if self.max_concurrent == Some(0) {
+            anyhow::bail!(
+                "max concurrent must be >= 1, got 0 (SATURN_MAX_CONCURRENT / --max-concurrent)"
+            );
         }
         if self.data_size_gib == Some(0) {
             anyhow::bail!("data size must be >= 1 GiB, got 0 (SATURN_DATA_SIZE_GIB / --size)");
@@ -446,8 +464,19 @@ mod tests {
         assert!(cfg(&[("SATURN_CAP", "lots")]).is_err());
 
         let mut c = cfg(&[("SATURN_CAP", "30")]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![], Some(20), None, None)
-            .unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            Some(20),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(c.cap, Some(20));
     }
 
@@ -461,8 +490,19 @@ mod tests {
         assert!(cfg(&[("SATURN_TOOL_ROUNDS", "lots")]).is_err());
 
         let mut c = cfg(&[("SATURN_TOOL_ROUNDS", "250")]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![], None, Some(500), None)
-            .unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            Some(500),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(c.tool_rounds, Some(500));
     }
 
@@ -470,7 +510,69 @@ mod tests {
     fn zero_tool_rounds_flag_is_rejected() {
         let mut c = cfg(&[]).unwrap();
         assert!(c
-            .apply_overrides(None, None, None, None, None, vec![], None, Some(0), None)
+            .apply_overrides(
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                Some(0),
+                None,
+                None
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn max_concurrent_parses_from_env_and_flag_wins() {
+        assert_eq!(cfg(&[]).unwrap().max_concurrent, None);
+        assert_eq!(
+            cfg(&[("SATURN_MAX_CONCURRENT", "10")])
+                .unwrap()
+                .max_concurrent,
+            Some(10)
+        );
+        assert!(cfg(&[("SATURN_MAX_CONCURRENT", "lots")]).is_err());
+
+        let mut c = cfg(&[("SATURN_MAX_CONCURRENT", "10")]).unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            Some(25),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.max_concurrent, Some(25));
+        // Positional-arg transposition guard: sibling knobs must stay untouched.
+        assert_eq!(c.cap, None);
+        assert_eq!(c.tool_rounds, None);
+        assert_eq!(c.data_size_gib, None);
+    }
+
+    #[test]
+    fn zero_max_concurrent_flag_is_rejected() {
+        let mut c = cfg(&[]).unwrap();
+        assert!(c
+            .apply_overrides(
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                None,
+                Some(0),
+                None
+            )
             .is_err());
     }
 
@@ -486,8 +588,19 @@ mod tests {
         assert!(cfg(&[("SATURN_DATA_SIZE_GIB", "lots")]).is_err());
 
         let mut c = cfg(&[("SATURN_DATA_SIZE_GIB", "32")]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![], None, None, Some(64))
-            .unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            Some(64),
+        )
+        .unwrap();
         assert_eq!(c.data_size_gib, Some(64));
     }
 
@@ -495,7 +608,18 @@ mod tests {
     fn zero_data_size_flag_is_rejected() {
         let mut c = cfg(&[]).unwrap();
         assert!(c
-            .apply_overrides(None, None, None, None, None, vec![], None, None, Some(0))
+            .apply_overrides(
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                Some(0)
+            )
             .is_err());
     }
 
@@ -595,6 +719,7 @@ mod tests {
             ("SATURN_CPUS", "cpus"),
             ("SATURN_MEM_MIB", "mem"),
             ("SATURN_TOOL_ROUNDS", "tool rounds"),
+            ("SATURN_MAX_CONCURRENT", "max concurrent"),
             ("SATURN_DATA_SIZE_GIB", "data size"),
         ] {
             let err = cfg(&[(k, "0")]).unwrap_err();
@@ -608,8 +733,19 @@ mod tests {
     #[test]
     fn flags_win_over_env() {
         let mut c = cfg(&[("SATURN_PORT", "9000"), ("SATURN_CPUS", "8")]).unwrap();
-        c.apply_overrides(Some(7000), None, None, None, None, vec![], None, None, None)
-            .unwrap();
+        c.apply_overrides(
+            Some(7000),
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(c.port, 7000, "flag must override env");
         assert_eq!(c.cpus, 8, "untouched knob keeps its env value");
     }
@@ -618,7 +754,18 @@ mod tests {
     fn zero_flag_override_is_rejected() {
         let mut c = cfg(&[]).unwrap();
         assert!(c
-            .apply_overrides(Some(0), None, None, None, None, vec![], None, None, None)
+            .apply_overrides(
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                None
+            )
             .is_err());
     }
 
@@ -654,6 +801,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(c.mounts.len(), 1);
@@ -667,7 +815,7 @@ mod tests {
     fn no_flag_mounts_keeps_env_mounts() {
         let env_host = scratch();
         let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![], None, None, None)
+        c.apply_overrides(None, None, None, None, None, vec![], None, None, None, None)
             .unwrap();
         assert_eq!(c.mounts.len(), 1);
         assert_eq!(c.mounts[0].host, env_host);

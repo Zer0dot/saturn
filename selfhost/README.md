@@ -37,14 +37,17 @@ Growth happens offline before boot (`e2fsck -f -p` + `resize2fs`) and is
 beyond the host's free space is on you: ext4 will happily promise space the
 host can't back.
 
-### Runtime limits (`--cap`, `--tool-rounds`)
+### Runtime limits (`--cap`, `--tool-rounds`, `--max-concurrent`)
 
 ```sh
-saturn up --cap 20           # max agents on the canvas; 0 = uncapped (env: SATURN_CAP)
-saturn up --tool-rounds 250  # max tool-call rounds per agent turn (env: SATURN_TOOL_ROUNDS)
+saturn up --cap 20            # max agents on the canvas; 0 = uncapped (env: SATURN_CAP)
+saturn up --tool-rounds 250   # max tool-call rounds per agent turn (env: SATURN_TOOL_ROUNDS)
+saturn up --max-concurrent 10 # max agents executing at once (env: SATURN_MAX_CONCURRENT)
 ```
 
-Unset, both keep the image defaults (50 agents, 100 rounds per turn).
+Unset, all keep the image defaults (50 agents, 100 rounds per turn, 50
+concurrent). `--max-concurrent` sets the runtime's config default — a cap saved
+in the app's settings takes precedence until cleared there.
 
 ### Networking & isolation
 

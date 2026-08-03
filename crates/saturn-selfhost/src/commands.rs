@@ -90,6 +90,11 @@ pub(crate) fn build_vm_spec_for(
     if let Some(n) = cfg.tool_rounds {
         env.push(("SATURN_TOOLS__MAX_TOOL_ROUNDS".into(), n.to_string()));
     }
+    // Dispatcher cap; unset keeps the image default. Lands in the config
+    // layer, so a cap saved via the app's settings still wins over it.
+    if let Some(n) = cfg.max_concurrent {
+        env.push(("SATURN_DISPATCHER__MAX_CONCURRENT".into(), n.to_string()));
+    }
 
     let disks = vec![Disk {
         id: "data".into(),
@@ -882,6 +887,7 @@ mod tests {
             rust_log: None,
             cap: None,
             tool_rounds: None,
+            max_concurrent: None,
             data_size_gib: None,
         }
     }
@@ -1005,6 +1011,24 @@ mod tests {
         let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
         let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
         assert_eq!(env["SATURN_TOOLS__MAX_TOOL_ROUNDS"], "250");
+    }
+
+    #[test]
+    fn spec_injects_max_concurrent_only_when_set() {
+        // Unset: no override — the image default stays in force.
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert!(!spec
+            .env
+            .iter()
+            .any(|(k, _)| k == "SATURN_DISPATCHER__MAX_CONCURRENT"));
+
+        let cfg = Config {
+            max_concurrent: Some(10),
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
+        assert_eq!(env["SATURN_DISPATCHER__MAX_CONCURRENT"], "10");
     }
 
     #[test]

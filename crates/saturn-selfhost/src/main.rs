@@ -69,6 +69,11 @@ struct Cli {
     /// image default 100).
     #[arg(long = "tool-rounds", global = true, value_name = "ROUNDS")]
     tool_rounds: Option<u32>,
+    /// Max agents executing concurrently — the dispatcher cap (overrides
+    /// SATURN_MAX_CONCURRENT; image default 50). A cap saved in the app's
+    /// settings takes precedence over this.
+    #[arg(long = "max-concurrent", global = true, value_name = "AGENTS")]
+    max_concurrent: Option<u32>,
     /// Size of the /data image in GiB (overrides SATURN_DATA_SIZE_GIB; default
     /// 8). Grows an existing image in place; shrinking is refused.
     #[arg(long = "size", global = true, value_name = "GIB")]
@@ -127,6 +132,7 @@ fn main() -> Result<()> {
         cli.mount,
         cli.cap,
         cli.tool_rounds,
+        cli.max_concurrent,
         cli.data_size_gib,
     )?;
 
@@ -205,6 +211,12 @@ mod tests {
         assert!(cli.version);
         let cli = super::Cli::try_parse_from(["saturn", "status", "--launcher-version"]).unwrap();
         assert!(cli.launcher_version);
+    }
+
+    #[test]
+    fn max_concurrent_flag_parses() {
+        let cli = super::Cli::try_parse_from(["saturn", "up", "--max-concurrent", "10"]).unwrap();
+        assert_eq!(cli.max_concurrent, Some(10));
     }
 
     #[test]
