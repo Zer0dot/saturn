@@ -1080,18 +1080,14 @@ mod tests {
         assert!(out.ends_with("migrations"), "got {out}");
     }
 
-    #[test]
-    fn canonicalize_uploads_dir_falls_back_on_missing_path() {
-        // Nonexistent path falls back to as-configured (degraded, not catastrophic).
-        let out = canonicalize_uploads_dir("/nonexistent/path/that/does/not/exist");
-        assert_eq!(out, "/nonexistent/path/that/does/not/exist");
-    }
-
     /// The WARN log is the only operator signal that the uploads dir didn't
     /// resolve; lock the emit so a future refactor can't demote it to `debug!`
-    /// or drop it silently.
+    /// or drop it silently. This must stay the ONLY unit test reaching the
+    /// fallback `warn!` — add new Err-arm cases HERE, not as siblings: a
+    /// parallel subscriber-less hit poisons tracing's callsite-interest
+    /// cache and swallows the emit (CI flake).
     #[test]
-    fn canonicalize_uploads_dir_emits_warn_on_fallback() {
+    fn canonicalize_uploads_dir_falls_back_on_missing_path_and_warns() {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
 
@@ -1123,9 +1119,11 @@ mod tests {
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
 
-        let _ = canonicalize_uploads_dir("/nonexistent/canonicalize-warn-test");
+        // Nonexistent path falls back to as-configured (degraded, not catastrophic).
+        let out = canonicalize_uploads_dir("/nonexistent/path/that/does/not/exist");
 
         drop(guard);
+        assert_eq!(out, "/nonexistent/path/that/does/not/exist");
         let captured = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         assert!(
             captured.contains("WARN"),
