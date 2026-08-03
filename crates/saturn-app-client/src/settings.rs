@@ -6,6 +6,7 @@ pub const DEV_SETTINGS_KEY: &str = "saturn_dev_settings";
 pub const SIM_SETTINGS_KEY: &str = "saturn_settings_sim";
 pub const UI_SETTINGS_KEY: &str = "saturn_settings_ui";
 pub const KEYMAP_SETTINGS_KEY: &str = "saturn_settings_keymap";
+pub const DRAFTS_KEY: &str = "saturn_drafts_v1";
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct DevSettings {
@@ -22,6 +23,16 @@ pub struct DevSettings {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SimSettings {
     pub params: SimParams,
+}
+
+/// Per-agent draft text (chat + ask). Attachments/priority/height are
+/// session-only — blob URLs and upload state can't survive a reload.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub struct DraftSettings {
+    #[serde(default)]
+    pub chat: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub ask: std::collections::HashMap<String, String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

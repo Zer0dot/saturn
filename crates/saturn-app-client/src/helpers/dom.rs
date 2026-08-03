@@ -20,6 +20,15 @@ impl Drop for ListenerHandle {
     }
 }
 
+/// Revokes the blob preview URLs of removed draft attachments.
+pub fn revoke_object_urls(files: &[crate::models::PendingFile]) {
+    for file in files {
+        if let Some(ref url) = file.preview_url {
+            let _ = web_sys::Url::revoke_object_url(url);
+        }
+    }
+}
+
 /// Client-space point → canvas-relative offset; None if canvas isn't mounted.
 pub fn client_to_canvas(client_x: f64, client_y: f64) -> Option<(f64, f64)> {
     let rect = web_sys::window()

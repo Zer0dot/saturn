@@ -1,54 +1,13 @@
 use dioxus::prelude::*;
 
 use crate::helpers::format::format_file_size;
-
-#[derive(Clone, PartialEq)]
-pub(super) struct PendingFile {
-    pub(super) local_id: usize,
-    pub(super) name: String,
-    pub(super) mime_type: String,
-    pub(super) size_bytes: u64,
-    /// Browser `File.lastModified` (ms epoch); dedup-key part so an in-place
-    /// edit re-uploads instead of serving the stale cached path.
-    pub(super) last_modified: f64,
-    pub(super) preview_url: Option<String>,
-    pub(super) status: UploadStatus,
-    pub(super) uploaded_path: Option<String>,
-}
-
-/// True iff name+size+last_modified all match; a differing last_modified
-/// means an in-place edit, which must re-upload rather than reuse the path.
-pub(super) fn is_duplicate_file(
-    existing: &PendingFile,
-    name: &str,
-    size_bytes: u64,
-    last_modified: f64,
-) -> bool {
-    existing.name == name
-        && existing.size_bytes == size_bytes
-        && existing.last_modified == last_modified
-}
-
-#[derive(Clone, PartialEq)]
-pub(super) enum UploadStatus {
-    Uploading,
-    Done,
-    Error(String),
-}
+use crate::models::{PendingFile, UploadStatus};
 
 pub(super) fn is_image_mime(mime: &str) -> bool {
     matches!(
         mime,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
     )
-}
-
-pub(super) fn revoke_all_object_urls(files: &[PendingFile]) {
-    for file in files {
-        if let Some(ref url) = file.preview_url {
-            let _ = web_sys::Url::revoke_object_url(url);
-        }
-    }
 }
 
 pub(super) fn file_extension(name: &str) -> &str {
@@ -103,70 +62,5 @@ pub(super) fn AttachmentChip(file: PendingFile, on_remove: EventHandler<usize>) 
                 "x"
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pending(name: &str, size_bytes: u64, last_modified: f64) -> PendingFile {
-        PendingFile {
-            local_id: 0,
-            name: name.into(),
-            mime_type: "text/plain".into(),
-            size_bytes,
-            last_modified,
-            preview_url: None,
-            status: UploadStatus::Done,
-            uploaded_path: Some("/uploads/x".into()),
-        }
-    }
-
-    #[test]
-    fn dedupes_only_when_last_modified_also_matches() {
-        // Same name+size; assert the match flips solely on last_modified.
-        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
-        assert!(is_duplicate_file(
-            &existing,
-            "report.csv",
-            1024,
-            1_700_000_000_000.0
-        ));
-        assert!(!is_duplicate_file(
-            &existing,
-            "report.csv",
-            1024,
-            1_700_000_000_001.0
-        ));
-    }
-
-    #[test]
-    fn reuploads_when_last_modified_differs() {
-        // Overwritten file: same name/size, newer timestamp -> not a duplicate.
-        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
-        assert!(!is_duplicate_file(
-            &existing,
-            "report.csv",
-            1024,
-            1_700_000_005_000.0
-        ));
-    }
-
-    #[test]
-    fn not_duplicate_when_name_or_size_differ() {
-        let existing = pending("report.csv", 1024, 1_700_000_000_000.0);
-        assert!(!is_duplicate_file(
-            &existing,
-            "other.csv",
-            1024,
-            1_700_000_000_000.0
-        ));
-        assert!(!is_duplicate_file(
-            &existing,
-            "report.csv",
-            2048,
-            1_700_000_000_000.0
-        ));
     }
 }

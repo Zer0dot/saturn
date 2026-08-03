@@ -3,7 +3,9 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 
-use crate::models::{GraphState, ModelsState, NodePositions, TierModelsState, ToastState, UiState};
+use crate::models::{
+    DraftsState, GraphState, ModelsState, NodePositions, TierModelsState, ToastState, UiState,
+};
 use crate::net::{api, ws};
 
 const DEBOUNCE_MS: u32 = 1000;
@@ -31,14 +33,15 @@ enum SaveMode {
     Immediate,
 }
 
-/// Signals [`save_agent`] needs: graph/ui for the local-N → UUID re-key,
-/// positions + ws for persisting the draft's placement.
+/// Signals [`save_agent`] needs: graph/ui/drafts for the local-N → UUID
+/// re-key, positions + ws for persisting the draft's placement.
 #[derive(Clone, Copy)]
 pub(crate) struct SaveSignals {
     pub graph: Signal<GraphState>,
     pub ui: Signal<UiState>,
     pub positions: Signal<NodePositions>,
     pub ws_socket: Signal<Option<web_sys::WebSocket>>,
+    pub drafts: Signal<DraftsState>,
 }
 
 #[component]
@@ -49,11 +52,13 @@ pub fn ConfigView(agent_id: String) -> Element {
     let tier_models = use_context::<Signal<TierModelsState>>();
     let positions = use_context::<Signal<NodePositions>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
+    let drafts = use_context::<Signal<DraftsState>>();
     let save_signals = SaveSignals {
         graph,
         ui,
         positions,
         ws_socket,
+        drafts,
     };
 
     // Ticket bumped per edit (Debounced) or Enter/Save (Immediate); the save
@@ -610,6 +615,7 @@ fn replace_node_id(sig: SaveSignals, old_id: &str, new_id: &str) {
         mut ui,
         mut positions,
         ws_socket,
+        mut drafts,
     } = sig;
     let mut g = graph.write();
     if let Some(mut node) = g.nodes.remove(old_id) {
@@ -632,6 +638,7 @@ fn replace_node_id(sig: SaveSignals, old_id: &str, new_id: &str) {
     }
 
     ui.write().rekey_node(old_id, new_id);
+    drafts.write().rekey_node(old_id, new_id);
 }
 
 #[cfg(test)]

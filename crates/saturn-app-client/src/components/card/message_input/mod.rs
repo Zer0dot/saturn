@@ -10,7 +10,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
-use attachments::{revoke_all_object_urls, AttachmentChip, PendingFile, UploadStatus};
+use attachments::AttachmentChip;
 use handlers::{get_file_input, ingest_files};
 use markers::{pending_attachment_meta, resolve_markers, strip_marker};
 
@@ -18,11 +18,11 @@ use crate::components::shell::question_answer::{
     can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
     QuestionAnswerControls, DECLINE_ANSWER,
 };
-use crate::helpers::dom::{add_listener, ListenerHandle};
+use crate::helpers::dom::{add_listener, revoke_object_urls, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
 use crate::models::{
-    AgentStatus, AskUserState, CurrentUserState, GraphState, PendingQuestion, PendingSendsState,
-    ToastKind, ToastState, UiState,
+    AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, PendingQuestion,
+    PendingSendsState, ToastKind, ToastState, UiState, UploadStatus,
 };
 use crate::net::{api, ws};
 
@@ -61,20 +61,16 @@ fn apply_composer_escape(ui: &mut UiState) {
 
 #[component]
 pub fn MessageInput(agent_id: String) -> Element {
-    let mut input_text = use_signal(String::new);
-    // Default ON: routes through POST /agents/{id}/priority; off = inbox queue.
-    let mut is_priority = use_signal(|| true);
+    // Draft text/files/priority/height live in the app-lifetime store so they
+    // survive panel unmounts (agent switches, Asked-tab swap) — keyed by agent.
+    let mut drafts = use_context::<Signal<DraftsState>>();
     // `false` = click-to-name button, `true` = open text entry (draft naming).
     let mut naming = use_signal(|| false);
-    let mut pending_files: Signal<Vec<PendingFile>> = use_signal(Vec::new);
-    let mut next_file_id = use_signal(|| 0usize);
     let mut is_dragging = use_signal(|| false);
     let mut last_typing_sent = use_signal(|| 0.0_f64);
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
 
     let mut aid = use_signal(|| agent_id.clone());
-    // None = auto-grow based on content; set by resize drag, cleared on send.
-    let mut manual_height = use_signal(|| None::<f64>);
     let mut resizing = use_signal(|| false);
     let mut resize_start = use_signal(|| (0.0_f64, 0.0_f64)); // (mouse_y, height)
                                                               // Re-expands takeover over a typed draft (banner trigger); restored on defer.
@@ -83,12 +79,6 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut sending_answer = use_signal(|| false);
     if *aid.read() != agent_id {
         aid.set(agent_id.clone());
-        input_text.set(String::new());
-        is_priority.set(true);
-        revoke_all_object_urls(&pending_files.read());
-        pending_files.set(Vec::new());
-        next_file_id.set(0);
-        manual_height.set(None);
         force_open.set(false);
         sending_answer.set(false);
         naming.set(false);
@@ -113,13 +103,8 @@ pub fn MessageInput(agent_id: String) -> Element {
                             if let Some(files) = dt.files() {
                                 if files.length() > 0 {
                                     evt.prevent_default();
-                                    ingest_files(
-                                        &files,
-                                        pending_files,
-                                        next_file_id,
-                                        input_text,
-                                        &aid.read(),
-                                    );
+                                    let id = aid.read().clone();
+                                    ingest_files(&files, drafts, &id);
                                 }
                             }
                         }
@@ -141,13 +126,8 @@ pub fn MessageInput(agent_id: String) -> Element {
                     if let Some(drag) = evt.dyn_ref::<web_sys::DragEvent>() {
                         if let Some(dt) = drag.data_transfer() {
                             if let Some(files) = dt.files() {
-                                ingest_files(
-                                    &files,
-                                    pending_files,
-                                    next_file_id,
-                                    input_text,
-                                    &aid.read(),
-                                );
+                                let id = aid.read().clone();
+                                ingest_files(&files, drafts, &id);
                             }
                         }
                     }
@@ -158,8 +138,8 @@ pub fn MessageInput(agent_id: String) -> Element {
 
     {
         let handles = handles.clone();
+        // No URL revocation here — cached attachments outlive the composer.
         use_drop(move || {
-            revoke_all_object_urls(&pending_files.read());
             handles.borrow_mut().clear();
         });
     }
@@ -183,7 +163,8 @@ pub fn MessageInput(agent_id: String) -> Element {
                 // Top-right handle: dragging up grows the textarea (delta_y > 0).
                 let delta_y = start_y - mouse_evt.client_y() as f64;
                 let new_h = (start_h + delta_y).clamp(TEXTAREA_MIN_HEIGHT, TEXTAREA_MAX_HEIGHT);
-                manual_height.set(Some(new_h));
+                let id = aid.read().clone();
+                drafts.write().chat_mut(&id).manual_height = Some(new_h);
             }));
 
             h.push(add_listener(target, "mouseup", move |_| {
@@ -204,9 +185,9 @@ pub fn MessageInput(agent_id: String) -> Element {
     let textarea_id_for_effect = format!("textarea-{}", aid.read());
     use_effect(move || {
         // Reads establish reactivity: rerun on edits / agent switch.
-        let _ = input_text.read();
-        let _ = aid.read();
-        if manual_height.read().is_some() {
+        let id = aid.read().clone();
+        let manual = drafts.read().chat.get(&id).and_then(|d| d.manual_height);
+        if manual.is_some() {
             return;
         }
         let id = textarea_id_for_effect.clone();
@@ -240,21 +221,30 @@ pub fn MessageInput(agent_id: String) -> Element {
     let on_file_input_change = move |_evt: Event<FormData>| {
         if let Some(input) = get_file_input(&aid.read()) {
             if let Some(files) = input.files() {
-                ingest_files(&files, pending_files, next_file_id, input_text, &aid.read());
+                let id = aid.read().clone();
+                ingest_files(&files, drafts, &id);
             }
             input.set_value("");
         }
     };
 
-    let files_ref = pending_files.read();
-    let can_send = !files_ref
+    // One-scope render snapshot of this agent's draft (subscribes to drafts).
+    let (draft_text, files_snapshot, is_priority, manual_height) = {
+        let d = drafts.read();
+        let c = d.chat.get(&agent_id);
+        (
+            c.map(|c| c.text.clone()).unwrap_or_default(),
+            c.map(|c| c.files.clone()).unwrap_or_default(),
+            c.map(|c| c.is_priority).unwrap_or(true),
+            c.and_then(|c| c.manual_height),
+        )
+    };
+    let can_send = !files_snapshot
         .iter()
         .any(|f| f.status == UploadStatus::Uploading)
-        && !files_ref
+        && !files_snapshot
             .iter()
             .any(|f| matches!(f.status, UploadStatus::Error(_)));
-    let files_snapshot = files_ref.clone();
-    drop(files_ref);
 
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
@@ -266,6 +256,7 @@ pub fn MessageInput(agent_id: String) -> Element {
         ui,
         positions,
         ws_socket,
+        drafts,
     };
     let mut ask_user = use_context::<Signal<AskUserState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
@@ -304,11 +295,15 @@ pub fn MessageInput(agent_id: String) -> Element {
         if !can_send {
             return;
         }
-        let text = input_text.read().clone();
+        let id = aid.read().clone();
         let (payload, attachments, attachment_meta) = {
-            let files = pending_files.read();
-            let (payload, attachments) = resolve_markers(&text, &files);
-            let meta = pending_attachment_meta(&attachments, &files);
+            let d = drafts.read();
+            let (text, files) = match d.chat.get(&id) {
+                Some(c) => (&c.text, &c.files),
+                None => return,
+            };
+            let (payload, attachments) = resolve_markers(text, files);
+            let meta = pending_attachment_meta(&attachments, files);
             (payload, attachments, meta)
         };
 
@@ -316,8 +311,7 @@ pub fn MessageInput(agent_id: String) -> Element {
             return;
         }
 
-        let id = aid.read().clone();
-        let priority = is_priority();
+        let priority = is_priority;
         // Capture executing-at-send once; push() derives the queued style from
         // it, so the agent flipping to executing on THIS send can't restyle it.
         let executing = graph.read().nodes.get(&id).is_some_and(|n| {
@@ -332,11 +326,12 @@ pub fn MessageInput(agent_id: String) -> Element {
             executing,
             attachment_meta,
         );
+        let send_target = id.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = if priority {
-                api::send_priority_message(&id, &payload, &attachments, None).await
+                api::send_priority_message(&send_target, &payload, &attachments, None).await
             } else {
-                api::send_message(&id, &payload, &attachments).await
+                api::send_message(&send_target, &payload, &attachments).await
             };
             if let Err(e) = result {
                 // Keep the bubble, flip it to an inline error instead of a transient toast.
@@ -345,10 +340,8 @@ pub fn MessageInput(agent_id: String) -> Element {
             }
         });
 
-        input_text.set(String::new());
-        revoke_all_object_urls(&pending_files.read());
-        pending_files.set(Vec::new());
-        manual_height.set(None);
+        let removed = drafts.write().clear_chat(&id);
+        revoke_object_urls(&removed);
     };
 
     // Unnamed local- draft: name step replaces the chat box; live edits write
@@ -432,7 +425,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     if force_open() && active_idx.is_none() {
         force_open.set(false);
     }
-    let composer_empty = input_text.read().trim().is_empty();
+    let composer_empty = draft_text.trim().is_empty();
     if should_take_over(active_idx.is_some(), composer_empty, force_open()) {
         let idx = active_idx.expect("should_take_over implies an active question");
         let q = &pending_for_agent[idx];
@@ -591,21 +584,18 @@ pub fn MessageInput(agent_id: String) -> Element {
                             key: "{file.local_id}",
                             file: file.clone(),
                             on_remove: move |local_id: usize| {
-                                let mut files = pending_files.write();
-                                if let Some(idx) = files.iter().position(|f| f.local_id == local_id) {
-                                    if let Some(ref url) = files[idx].preview_url {
+                                let id = aid.read().clone();
+                                // One write guard: remove + strip must not re-acquire drafts.
+                                let mut d = drafts.write();
+                                if let Some(file) = d.remove_file(&id, local_id) {
+                                    if let Some(ref url) = file.preview_url {
                                         let _ = web_sys::Url::revoke_object_url(url);
                                     }
-                                    files.remove(idx);
                                 }
-                                drop(files);
                                 let marker = format!("[attachment:{}]", local_id + 1);
-                                let stripped = {
-                                    let text = input_text.read();
-                                    strip_marker(&text, &marker)
-                                };
+                                let stripped = strip_marker(d.chat_text(&id), &marker);
                                 if let Some(new_text) = stripped {
-                                    input_text.set(new_text);
+                                    d.set_chat_text(&id, new_text);
                                 }
                             },
                         }
@@ -618,14 +608,15 @@ pub fn MessageInput(agent_id: String) -> Element {
                 textarea {
                     id: "{textarea_id}",
                     class: "w-full bg-gray-800 text-gray-200 text-xs p-2 rounded resize-none border border-gray-600 focus:border-blue-500 focus:outline-none overflow-y-auto",
-                    style: match manual_height() {
+                    style: match manual_height {
                         Some(h) => format!("min-height: {TEXTAREA_MIN_HEIGHT}px; max-height: {TEXTAREA_MAX_HEIGHT}px; height: {h}px;"),
                         None => format!("min-height: {TEXTAREA_MIN_HEIGHT}px; max-height: {TEXTAREA_MAX_HEIGHT}px;"),
                     },
                     placeholder: "Send message...",
-                    value: "{input_text}",
+                    value: "{draft_text}",
                     oninput: move |evt| {
-                        input_text.set(evt.value());
+                        let id = aid.read().clone();
+                        drafts.write().set_chat_text(&id, evt.value());
                         let now = js_sys::Date::now();
                         if now - last_typing_sent() >= 1000.0 {
                             last_typing_sent.set(now);
@@ -683,16 +674,18 @@ pub fn MessageInput(agent_id: String) -> Element {
                         class: "font-mono text-[10px] font-bold px-2 py-1 border transition-colors",
                         style: "letter-spacing: 0.18em; border-radius: 2px;",
                         // Saturn voice: Priority ON pops amber-tinted; OFF is mute ghost.
-                        class: if is_priority() {
+                        class: if is_priority {
                             "text-amber border-amber/60 bg-amber/15 hover:bg-amber/20"
                         } else {
                             "text-mute border-gray-700 hover:text-cream hover:border-mute/60"
                         },
                         onclick: move |_| {
-                            let current = is_priority();
-                            is_priority.set(!current);
+                            let id = aid.read().clone();
+                            let mut d = drafts.write();
+                            let draft = d.chat_mut(&id);
+                            draft.is_priority = !draft.is_priority;
                         },
-                        if is_priority() { "PRIORITY ON" } else { "PRIORITY" }
+                        if is_priority { "PRIORITY ON" } else { "PRIORITY" }
                     }
                     button {
                         class: "text-xs px-2 py-1 text-mute hover:text-cream transition-colors",

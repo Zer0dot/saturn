@@ -2,7 +2,9 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::errors::report_api_error;
-use crate::models::{AgentStatus, GraphState, NodePositions, ToastKind, ToastState, UiState};
+use crate::models::{
+    AgentStatus, DraftsState, GraphState, NodePositions, ToastKind, ToastState, UiState,
+};
 use crate::net::api;
 
 #[component]
@@ -18,11 +20,13 @@ pub fn CardHeader(
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut ui = use_context::<Signal<UiState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
+    let mut drafts = use_context::<Signal<DraftsState>>();
     let save_signals = crate::components::card::config::SaveSignals {
         graph,
         ui,
         positions,
         ws_socket,
+        drafts,
     };
 
     // Status pill: tinted text + faint matching border + low-opacity bg.
@@ -330,11 +334,15 @@ pub fn CardHeader(
                                             // Local-only id; drop from client state only.
                                             graph.write().nodes.remove(&id);
                                             positions.write().positions.remove(&id);
-                                            let mut ui_w = ui.write();
-                                            ui_w.cards.remove(&id);
-                                            if ui_w.selected_node.as_deref() == Some(id.as_str()) {
-                                                ui_w.selected_node = None;
+                                            {
+                                                let mut ui_w = ui.write();
+                                                ui_w.cards.remove(&id);
+                                                if ui_w.selected_node.as_deref() == Some(id.as_str()) {
+                                                    ui_w.selected_node = None;
+                                                }
                                             }
+                                            let files = drafts.write().remove_agent(&id);
+                                            crate::helpers::dom::revoke_object_urls(&files);
                                             return;
                                         }
                                         wasm_bindgen_futures::spawn_local(async move {

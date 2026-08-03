@@ -57,6 +57,7 @@ pub struct SseSignals {
     pub web_search: Signal<WebSearchState>,
     pub presence: Signal<PresenceState>,
     pub ws_socket: Signal<Option<web_sys::WebSocket>>,
+    pub drafts: Signal<DraftsState>,
 }
 
 const EVENT_NAMES: &[&str] = &[

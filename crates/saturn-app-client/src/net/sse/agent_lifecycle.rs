@@ -20,6 +20,7 @@ pub(super) fn handle_agent_spawned(
         mut ui,
         ws_socket,
         presence,
+        mut drafts,
         ..
     } = ctx;
     let peer = {
@@ -62,6 +63,7 @@ pub(super) fn handle_agent_spawned(
             }
         }
         ui.write().rekey_node(&local_id, &id);
+        drafts.write().rekey_node(&local_id, &id);
     } else {
         let node = AgentNode::new(
             id.clone(),
@@ -250,6 +252,7 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
         mut ui,
         mut asked_edges,
         mut streaming,
+        mut drafts,
         ..
     } = ctx;
 
@@ -289,6 +292,9 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
         );
         graph.write().nodes.remove(&id);
         positions.write().positions.remove(&id);
+        // Node is gone for good (no restore for ephemerals) — drop its drafts.
+        let files = drafts.write().remove_agent(&id);
+        crate::helpers::dom::revoke_object_urls(&files);
 
         if let Some((bx, by)) = pos {
             let dust = generate_dust(BURST_PARTICLE_COUNT);

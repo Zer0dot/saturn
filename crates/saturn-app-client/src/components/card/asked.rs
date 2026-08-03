@@ -10,7 +10,7 @@ use crate::helpers::format::{friendly_callback_reason, relative_time, truncate_t
 use crate::helpers::markdown::render_markdown;
 use crate::models::{
     AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, CurrentUserState,
-    GraphState, ToastKind, ToastState, UiState, UsersState, ASKED_PAGE_SIZE,
+    DraftsState, GraphState, ToastKind, ToastState, UiState, UsersState, ASKED_PAGE_SIZE,
 };
 use crate::net::api;
 
@@ -416,26 +416,27 @@ pub fn AskedComposer(agent_id: String) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut ui = use_context::<Signal<UiState>>();
 
-    let mut question = use_signal(String::new);
+    // Draft lives in the app-lifetime store, keyed per agent, so it survives
+    // panel unmounts and agent switches.
+    let mut drafts = use_context::<Signal<DraftsState>>();
     let mut submitting = use_signal(|| false);
 
     // Stale-hook reset — component is reused across agent switches.
     let mut aid = use_signal(|| agent_id.clone());
     if *aid.read() != agent_id {
         aid.set(agent_id.clone());
-        question.set(String::new());
         submitting.set(false);
     }
 
     // `do_send` is moved into two closures (keydown + click), so it must be
     // Copy — meaning it can only capture Copy values (Signals qualify).
     let mut do_send = move || {
-        let q = question.read().trim().to_string();
+        let target = aid.read().clone();
+        let q = drafts.read().ask_text(&target).trim().to_string();
         if q.is_empty() || submitting() {
             return;
         }
         submitting.set(true);
-        let target = aid.read().clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = api::ask_agent(&target, &q, &[]).await;
             if let Ok(mut s) = submitting.try_write() {
@@ -452,8 +453,8 @@ pub fn AskedComposer(agent_id: String) -> Element {
                     toasts
                         .write()
                         .push(ToastKind::Info, format!("Asked {title}…"));
-                    if let Ok(mut q_sig) = question.try_write() {
-                        q_sig.clear();
+                    if let Ok(mut d) = drafts.try_write() {
+                        d.clear_ask(&target);
                     }
                 }
                 Err(e) => {
@@ -466,7 +467,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
     // Auto-grow, deferred to rAF so the new value is in the DOM before measuring.
     let textarea_id_for_effect = format!("asked-composer-{}", aid.read());
     use_effect(move || {
-        let _ = question.read();
+        let _ = drafts.read();
         let _ = aid.read();
         let id = textarea_id_for_effect.clone();
         let cb = Closure::once(move || {
@@ -489,6 +490,7 @@ pub fn AskedComposer(agent_id: String) -> Element {
     });
 
     let textarea_id = format!("asked-composer-{}", aid.read());
+    let question_text = drafts.read().ask_text(&agent_id).to_string();
     // SEND stays armed even when empty (do_send no-ops on empty); only
     // gated on in-flight to avoid a second ask mid-await.
     let can_send = !submitting();
@@ -501,8 +503,11 @@ pub fn AskedComposer(agent_id: String) -> Element {
                 class: "w-full bg-gray-800 text-gray-200 text-xs p-2 rounded resize-none border border-gray-600 focus:border-blue-500 focus:outline-none overflow-y-auto",
                 style: "min-height: {ASKED_COMPOSER_MIN_HEIGHT}px; max-height: {ASKED_COMPOSER_MAX_HEIGHT}px;",
                 placeholder: "Ask a one-off question (Enter to send, Shift+Enter for newline)",
-                value: "{question}",
-                oninput: move |evt| question.set(evt.value()),
+                value: "{question_text}",
+                oninput: move |evt| {
+                    let id = aid.read().clone();
+                    drafts.write().set_ask_text(&id, evt.value());
+                },
                 onkeydown: move |evt| {
                     // Esc closes the panel; duplicates the window-level handler,
                     // which skips a focused textarea.

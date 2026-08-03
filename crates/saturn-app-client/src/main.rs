@@ -26,17 +26,18 @@ use models::{
 };
 use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
-    AvatarModalState, BoxSelectState, ConnectionState, CurrentUserState, DispatcherState, Edge,
-    EdgeKey, EscapeOutcome, FilesState, GithubAuthState, GithubPatState, GraphState,
-    HistoryStreamState, InboxStreamState, IntegrationsState, KeyBinding, Keymap, LightboxState,
-    ModelContextState, ModelsState, NodePositions, OverlayFlags, ParticleState,
+    AvatarModalState, BoxSelectState, ConnectionState, CurrentUserState, DispatcherState,
+    DraftsState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState, GithubPatState,
+    GraphState, HistoryStreamState, InboxStreamState, IntegrationsState, KeyBinding, Keymap,
+    LightboxState, ModelContextState, ModelsState, NodePositions, OverlayFlags, ParticleState,
     PendingBuiltinKeysState, PendingSendsState, PointerState, Position, PresenceState,
     ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind, ToastState,
     TutorialState, UiState, UsersState, WebSearchState, WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
-    DevSettings, SimSettings, UiSettings, DEV_SETTINGS_KEY, SIM_SETTINGS_KEY, UI_SETTINGS_KEY,
+    DevSettings, DraftSettings, SimSettings, UiSettings, DEV_SETTINGS_KEY, DRAFTS_KEY,
+    SIM_SETTINGS_KEY, UI_SETTINGS_KEY,
 };
 
 /// Retry cadence/cap for auto-fit while `#canvas` has no laid-out area yet
@@ -90,6 +91,11 @@ fn App() -> Element {
     let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
     let web_search = use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
+    // Seeded from localStorage: draft text survives reloads (files/priority don't).
+    let drafts = use_context_provider(|| {
+        let stored = helpers::storage::get_json::<DraftSettings>(DRAFTS_KEY).unwrap_or_default();
+        Signal::new(DraftsState::from_texts(stored.chat, stored.ask))
+    });
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
     let keymap = use_context_provider(|| Signal::new(Keymap::load()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
@@ -185,6 +191,13 @@ fn App() -> Element {
         }
         let bindings = keymap.read().bindings.clone();
         helpers::storage::set_json(settings::KEYMAP_SETTINGS_KEY, &bindings);
+    });
+
+    // Memo dedupes the text projection so file/height churn skips localStorage.
+    let draft_texts = use_memo(move || drafts.read().persisted_texts());
+    use_effect(move || {
+        let (chat, ask) = draft_texts();
+        helpers::storage::set_json(DRAFTS_KEY, &DraftSettings { chat, ask });
     });
 
     // Bind on window (not the app div) so shortcuts fire regardless of focus.
@@ -481,6 +494,7 @@ fn App() -> Element {
             web_search,
             presence,
             ws_socket,
+            drafts,
         });
 
         // Sibling task to the graph fetch (not nested in its Ok arm), so it still

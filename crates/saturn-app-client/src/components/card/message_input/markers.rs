@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::attachments::PendingFile;
-use crate::models::PendingAttachment;
+use crate::models::{PendingAttachment, PendingFile};
 
 /// Maps resolved attachment paths to bubble display metadata. `filename` is
 /// the path basename — the label/URL the finalized history placeholder uses.
@@ -122,8 +121,8 @@ pub(super) fn resolve_markers(text: &str, files: &[PendingFile]) -> (String, Vec
 
 #[cfg(test)]
 mod pending_attachment_meta_tests {
-    use super::super::attachments::UploadStatus;
     use super::*;
+    use crate::models::UploadStatus;
 
     fn uploaded(local_id: usize, mime: &str, path: &str) -> PendingFile {
         PendingFile {
