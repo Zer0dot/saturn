@@ -2,9 +2,9 @@
 #
 # This is the self-host supply line: the self-host tooling pulls
 # ghcr.io/zer0dot/saturn-tenant:<tag> instead of requiring a local Docker
-# build from source. The Fly deploy path (scripts/build-image.sh →
-# registry.fly.io) is unchanged and unaffected — both invoke the same
-# Dockerfile, only the destination registry + tags differ.
+# build from source. The Fly deploy path (fly-deploy.yml → registry.fly.io)
+# is unchanged and unaffected — both invoke the same Dockerfile, only the
+# destination registry + tags differ.
 #
 # On-demand only (manual dispatch, or called by selfhost-release.yml): image
 # builds are ~15-25 min (the Dockerfile's RUN --mount=type=cache mounts are
@@ -99,7 +99,7 @@ jobs:
         with:
           context: .
           # Public image = the edge-free stage; edge ships only via the Fly
-          # registry path (scripts/build-image.sh, no --target → full image).
+          # registry path (fly-deploy.yml, no --target → full image).
           target: tenant
           platforms: linux/${{ matrix.arch }}
           # push-by-digest: no tag lands here; the merge job tags the manifest.

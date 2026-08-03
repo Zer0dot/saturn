@@ -202,8 +202,8 @@ kernel-6.18 finding doesn't transfer — it needs its own pass). ~15 min.
    emulation). Needs Docker/Podman + this repo (the Saturn runtime is in-repo
    at `saturn/`). From the repo root:
    ```sh
-   PLATFORM=linux/arm64 NO_PUSH=1 IMAGE_REPO=localhost/saturn-selfhost IMAGE_TAG=latest \
-     ./scripts/build-image.sh
+   docker buildx build --tag localhost/saturn-selfhost:latest \
+     --platform linux/arm64 --load .
    ```
    *(One portability fix may be needed first: `Dockerfile:122` hardcodes
    `caddy_…_linux_amd64`. Parameterize via `ARG TARGETARCH` →

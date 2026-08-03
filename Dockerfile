@@ -9,7 +9,7 @@
 # Role-dispatch happens at runtime via docker/entrypoint.sh on $ROLE; the
 # tenant stage cannot serve ROLE=edge (binary absent by design).
 #
-# Build with scripts/build-image.sh (Fly, full) or tenant-image.yml (ghcr,
+# Built by fly-deploy.yml (Fly, full) or tenant-image.yml (ghcr,
 # --target tenant). Manual:
 #   docker buildx build \
 #     --tag registry.example.com/app:<sha> \
@@ -205,7 +205,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
 # -----------------------------------------------------------------------------
 # Stage 3: edge — tenant + the Fly-only binaries. Last stage, so a bare build
-# (scripts/build-image.sh) ships it; ghcr builds pass --target tenant instead.
+# (fly-deploy.yml) ships it; ghcr builds pass --target tenant instead.
 # `provision` is the tenant-row INSERT tool; baked in so provision-tenant.sh
 # can `fly ssh console -C` it (the only place with both Fly-network
 # reachability to MPG and the DATABASE_URL secret in its env).
