@@ -38,8 +38,8 @@ jobs:
           # Untagged here excludes platform children of tagged indices, so only
           # genuinely-orphaned manifests are eligible; keep a buffer so an
           # in-flight pull of a just-superseded digest doesn't 404. Tagged
-          # versions are never deleted (no keep-n-tagged set).
-          delete-untagged: true
+          # versions are never deleted (no keep-n-tagged set). Mutually
+          # exclusive with delete-untagged (which keep-n-untagged: 0 equals).
           keep-n-untagged: 5
           # Tripwire: fail if any multi-arch image is missing platform children
           # after cleanup — the exact break this workflow once caused.
