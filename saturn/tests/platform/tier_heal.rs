@@ -126,6 +126,22 @@ async fn first_moonshot_key_heals_all_tiers_to_kimi() {
 }
 
 #[tokio::test]
+async fn first_deepseek_key_heals_all_tiers_to_deepseek() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    set_key(&app, &cookie, "deepseek").await;
+    // normal has no DeepSeek hint match → falls back to the first row;
+    // powerful heals to the powerful-hinted pro.
+    assert_eq!(
+        tiers(&app, &cookie).await,
+        (
+            "deepseek-v4-flash".into(),
+            "deepseek-v4-flash".into(),
+            "deepseek-v4-pro".into()
+        )
+    );
+}
+
+#[tokio::test]
 async fn custom_provider_model_heals_all_tiers() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let id = create_custom_provider(&app, &cookie, "OpenCode Zen").await;

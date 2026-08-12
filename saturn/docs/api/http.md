@@ -1734,7 +1734,7 @@ Discovery is Anthropic-only; other providers keep the static registry.
 ```
 
 - `id` — what `POST /agents` / `PUT /agents/{id}` accept in the `model` field (e.g. `claude-opus-4-8`, `kimi-k3`).
-- `genai_name` — fully resolved genai model string. Bare (`"claude-opus-4-8"`) for native-adapter entries; namespaced (`"openai::kimi-k3"`) for entries that need entry-level routing (custom endpoint, entry-specific BYOK provider).
+- `genai_name` — fully resolved genai model string. Bare (`"claude-opus-4-8"`) for native-adapter entries; namespaced (`"openai::kimi-k3"`) for entries that need entry-level routing (custom endpoint, entry-specific BYOK provider, or an adapter whose prefix inference genai's own docs leave unguaranteed).
 - `provider` — BYOK slot that backs the entry, or `"custom"` for custom-provider models. For built-ins, matches the `provider` field on `/provider-keys`.
 - `label` — human-readable display name for the dropdown.
 - `group` — display grouping for the picker (provider family, or custom provider name).

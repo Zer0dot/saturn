@@ -169,6 +169,52 @@ async fn get_models_marks_kimi_dispatchable_when_moonshot_key_set() {
 }
 
 #[tokio::test]
+async fn get_models_lists_deepseek_built_ins() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let body: serde_json::Value =
+        crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
+    let models = body["models"].as_array().unwrap();
+
+    let flash = entry(models, "deepseek-v4-flash");
+    assert_eq!(flash["genai_name"], "deepseek::deepseek-v4-flash");
+    assert_eq!(flash["provider"], "deepseek");
+    assert_eq!(flash["group"], "DeepSeek");
+    assert_eq!(flash["source"], "builtin");
+    assert_eq!(flash["tier_hint"], "cheap");
+
+    let pro = entry(models, "deepseek-v4-pro");
+    assert_eq!(pro["genai_name"], "deepseek::deepseek-v4-pro");
+    assert_eq!(pro["provider"], "deepseek");
+    assert_eq!(pro["tier_hint"], "powerful");
+}
+
+#[tokio::test]
+async fn get_models_marks_deepseek_dispatchable_when_deepseek_key_set() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let _ = post(
+        app.clone(),
+        "/api/v1/provider-keys",
+        &cookie,
+        serde_json::json!({"provider": "deepseek", "value": "sk-deepseek-test"}),
+    )
+    .await;
+
+    let body: serde_json::Value =
+        crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
+    let models = body["models"].as_array().unwrap();
+    // Without this the provider-keyed loop below passes on an empty set.
+    assert!(models.iter().any(|m| m["provider"] == "deepseek"));
+    for m in models {
+        let expected = m["provider"] == "deepseek";
+        assert_eq!(
+            m["dispatchable"], expected,
+            "entry {} dispatchable mismatch",
+            m["id"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn get_models_ignores_operator_alias_in_saturn_toml() {
     // Scope lock: operator [models.X] entries MUST NOT surface here — still
     // reachable via CLI flag / direct POST /agents, just not the dropdown.

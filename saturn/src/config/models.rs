@@ -178,6 +178,28 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         recommended: false,
         supports_thinking_disable: false,
     },
+    // Namespaced unlike the bare Anthropic rows: genai's own docs disagree on
+    // whether the `deepseek-` prefix is contractual, so pin the adapter.
+    BuiltinModel {
+        id: "deepseek-v4-flash",
+        genai_name: "deepseek::deepseek-v4-flash",
+        provider: ProviderName::DeepSeek,
+        label: "DeepSeek V4 Flash",
+        endpoint: None,
+        tier_hint: Some("cheap"),
+        recommended: false,
+        supports_thinking_disable: true,
+    },
+    BuiltinModel {
+        id: "deepseek-v4-pro",
+        genai_name: "deepseek::deepseek-v4-pro",
+        provider: ProviderName::DeepSeek,
+        label: "DeepSeek V4 Pro",
+        endpoint: None,
+        tier_hint: Some("powerful"),
+        recommended: false,
+        supports_thinking_disable: true,
+    },
 ];
 
 /// Built-in rows as `ModelConfig` for `merged_models()` overlay; only
@@ -262,6 +284,29 @@ mod tests {
             assert_eq!(
                 crate::config::resolve_dispatch_provider(&map, name),
                 Some(ProviderName::Moonshot)
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_deepseek_resolves_to_deepseek_byok_slot() {
+        // Namespacing is what makes routing registry-backed rather than a
+        // genai prefix guess: drop the rows and the map lookup misses.
+        let cfg = Config::default();
+        let map = build_models_overrides(&builtin_models());
+        for id in ["deepseek-v4-flash", "deepseek-v4-pro"] {
+            let genai_name = cfg.resolve_model(id);
+            assert_eq!(genai_name, format!("deepseek::{id}"));
+            assert_eq!(
+                map.get(&genai_name).and_then(|o| o.byok_provider),
+                Some(ProviderName::DeepSeek),
+                "`{id}` must carry an explicit DeepSeek BYOK override"
+            );
+            // Endpoint stays unset so genai's DeepSeek default applies.
+            assert!(map[&genai_name].endpoint.is_none());
+            assert_eq!(
+                crate::config::resolve_dispatch_provider(&map, &genai_name),
+                Some(ProviderName::DeepSeek)
             );
         }
     }
