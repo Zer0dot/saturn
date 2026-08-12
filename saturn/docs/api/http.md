@@ -1541,7 +1541,35 @@ HTTP integrations only. Runs the configured HTTP request once (no template subst
 
 The `integration.test_failed` SSE event is emitted on any failure, but its `reason` is the coarse `failure_category` only — verbatim upstream content is never broadcast to all subscribers.
 
-**SSRF guards:** the URL must be `http`/`https` and resolve to a public IP. Loopback / RFC1918 / link-local / unique-local IPv6 / multicast / CGNAT addresses are rejected up front. Redirects are disabled. The headers `Authorization`, `Cookie`, `Host`, and any `Proxy-*` are stripped from the configured `headers` map before the upstream call.
+**SSRF guards:** the URL must be `http`/`https` and resolve to a public IP, or to an address the user has approved for this agent (see [Private-host approvals](#private-host-approvals)). Redirects are disabled. The headers `Authorization`, `Cookie`, `Host`, and any `Proxy-*` are stripped from the configured `headers` map before the upstream call.
+
+<a id="private-host-approvals"></a>
+**Private-host approvals:** non-public addresses split two ways.
+
+- **Grantable** — RFC1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT `100.64/10` (Tailscale), and IPv6 ULA `fc00::/7`. Blocked by default. An agent calls the `request_private_host` tool, which resolves the host and raises an Approve/Deny `ask_user` callback; on **Approve**, the resolved `(host, ip)` pairs are recorded for **that agent only**. The guard re-resolves on every later request and requires the address to match a granted pair, so a hostname later resolving elsewhere is still refused.
+- **Hard-denied** — loopback (`127/8`, `::1`), link-local `169.254/16` (AWS/GCP/Azure IMDS and ECS `169.254.170.2`), the metadata endpoints outside link-local (`100.100.100.200`, Oracle `192.0.0.192`, Azure WireServer `168.63.129.16`, `fd00:ec2::254`), Fly 6PN `fdaa::/16`, `fe80::/10`, multicast, broadcast, and `0/8`. No approval path exists; `request_private_host` refuses to raise a callback for these, and the approval handler refuses to persist one. Addresses that embed IPv4 (`::ffff:`/`::`/`64:ff9b::`/`2002::`/`2001::`) are decoded and classified by the address they stand for, so a DNS64 or 6to4 spelling of a denied address is denied too.
+
+The request is issued with the connection **pinned** to the addresses the guard checked, so a host that re-resolves between validation and connect cannot land the request somewhere unchecked.
+
+Grants are per-agent and outlive the turn, so a scheduled agent or watcher poll keeps working after a one-time approval; an ephemeral fork reads its parent's grants, since it runs the parent's integrations. Canvas bundles are scrubbed of grants on **both** export and import, so a bundle never carries network approvals the importer didn't give. Custom LLM provider `base_url`s are canvas-wide and never consult these grants.
+
+Audit and retire them with the two routes below.
+
+### GET /host-grants
+
+Every live agent's private-host reach, for an audit view. Terminated agents are excluded — their grants are already unreachable.
+
+**Response:** `200` with an array of `{agent_id, agent_title, host, ip, granted_at}`, ordered by host then agent title. One row per approved address, so a host that resolved to two addresses appears twice for the same agent.
+
+### DELETE /agents/{id}/host-grants?host=&lt;host&gt;
+
+Revokes every address approved for `host` on that agent — they were minted together by one approval, so they retire together. Other hosts on the same agent, and other agents' grants for the same host, are untouched.
+
+`host` is a **query parameter**, not a path segment: IPv6 grants are stored bracketed (`[fd00::1]`). The value is canonicalized server-side the same way the guard canonicalizes a URL host (IDNA/punycode, lowercased, bare IPv6 literals bracketed), so `fd00::1`, `[fd00::1]`, and `NAS.Internal` all match their stored rows.
+
+Revocation takes effect on the agent's **next request** — every outbound path loads grants per request, so there is no cache to invalidate.
+
+**Status:** 204 (revoked), 400 (`invalid_host`), 401 (no session), 404 (`not_found` — no grant for that agent and host; a no-op revoke is an error, not a silent success). Emits `host_grant.revoked`.
 
 **Request body (optional):** `{ "payload": <json> }` — sent as the request body for non-GET methods.
 

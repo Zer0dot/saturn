@@ -336,6 +336,7 @@ async fn perform_watcher_request(
     cursor: &str,
     item: Option<&serde_json::Value>,
     timeout: Duration,
+    grants: &crate::tools::ssrf_guard::HostGrants,
 ) -> Result<(u16, String), String> {
     let url = render_request_template(&req.url, credential, cursor, item);
     let body = req
@@ -364,6 +365,7 @@ async fn perform_watcher_request(
         body,
         false,
         timeout,
+        grants,
     )
     .await
 }
@@ -392,10 +394,15 @@ async fn run_http_poll(
     let cursor = hp.cursor.clone().unwrap_or_default();
     let timeout = Duration::from_secs(cfg.timeout_seconds.max(1) as u64);
     let started = Instant::now();
+    // Watcher polls run unattended; grants come from the owning agent's
+    // approvals, so an unapproved private host stays blocked here too.
+    let grants = crate::tools::ssrf_guard::agent_host_grants(pool, &target.id).await;
 
     // 1. Credentialed fetch, in-process.
     let (status, resp_body) =
-        match perform_watcher_request(&hp.request, credential, &cursor, None, timeout).await {
+        match perform_watcher_request(&hp.request, credential, &cursor, None, timeout, &grants)
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
                 handle_error(
@@ -540,7 +547,8 @@ async fn run_http_poll(
     if let Some(ack_req) = &hp.ack_request {
         for item in &result.ack {
             if let Err(e) =
-                perform_watcher_request(ack_req, credential, &cursor, Some(item), timeout).await
+                perform_watcher_request(ack_req, credential, &cursor, Some(item), timeout, &grants)
+                    .await
             {
                 debug!(
                     integration_id = %watcher.id,

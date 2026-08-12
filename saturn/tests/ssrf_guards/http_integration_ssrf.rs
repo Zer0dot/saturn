@@ -57,8 +57,14 @@ async fn runtime_rejects_aws_metadata_url() {
     )
     .await;
 
-    let result =
-        saturn::tools::http_integration::exec(&int, &serde_json::json!({}), &pool, &key).await;
+    let result = saturn::tools::http_integration::exec(
+        &int,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         ToolResult::Error(e) => {
@@ -84,8 +90,14 @@ async fn runtime_rejects_loopback_url() {
 
     let int = seed_integration_with_url(&pool, "http://127.0.0.1:3000/api/v1/agents").await;
 
-    let result =
-        saturn::tools::http_integration::exec(&int, &serde_json::json!({}), &pool, &key).await;
+    let result = saturn::tools::http_integration::exec(
+        &int,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         ToolResult::Error(e) => {
@@ -111,8 +123,14 @@ async fn runtime_rejects_rfc1918_url() {
 
     let int = seed_integration_with_url(&pool, "http://10.0.0.5/internal-admin").await;
 
-    let result =
-        saturn::tools::http_integration::exec(&int, &serde_json::json!({}), &pool, &key).await;
+    let result = saturn::tools::http_integration::exec(
+        &int,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         ToolResult::Error(e) => {
@@ -186,9 +204,14 @@ async fn runtime_rejects_credential_substituted_to_private_host() {
         .unwrap()
         .unwrap();
 
-    let result =
-        saturn::tools::http_integration::exec(&int_loaded, &serde_json::json!({}), &pool, &key)
-            .await;
+    let result = saturn::tools::http_integration::exec(
+        &int_loaded,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         ToolResult::Error(e) => {
@@ -269,9 +292,15 @@ fn http_integration_uses_no_redirect_policy() {
          to a private destination will silently bypass the SSRF gate."
     );
     assert!(
-        src.contains("validate_url_for_ssrf"),
-        "http_integration.rs no longer calls validate_url_for_ssrf at runtime — \
-         pre-existing private-URL integrations (created before the create-time \
-         gate) would silently fire requests."
+        src.contains("validate_url_resolving"),
+        "http_integration.rs no longer validates at runtime — pre-existing \
+         private-URL integrations (created before the create-time gate) would \
+         silently fire requests."
+    );
+    assert!(
+        src.contains("pin_resolution"),
+        "http_integration.rs no longer pins the connection to the addresses it \
+         validated — reqwest re-resolves, so a rebinding host could land the \
+         request on an address the guard never checked."
     );
 }

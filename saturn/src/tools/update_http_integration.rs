@@ -111,7 +111,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // SSRF guard on updated URL (mirrors create's gate) — blocks
     // create-benign-then-edit-malicious against internal/metadata IPs.
     if let Some(u) = new_url {
-        if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(u) {
+        let grants = super::ssrf_guard::agent_host_grants(ctx.pool, ctx.agent_id).await;
+        if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(u, &grants) {
             return ToolResult::Error(format!("URL rejected: {}", reason));
         }
     }

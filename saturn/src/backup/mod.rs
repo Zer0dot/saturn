@@ -77,6 +77,10 @@ pub async fn stage_import(
     let runtime_tmp = runtime_tmp.ok_or(BackupError::MissingRuntimeDb)?;
 
     validate_runtime_db(&runtime_tmp).await?;
+    // Scrub on the way IN as well as out: a bundle from an older build, or a
+    // hand-edited one, would otherwise pre-arm private-host reach on the
+    // importer's network without the importer ever approving it.
+    scrub_imported_grants(&runtime_tmp).await?;
     if let Some(ref v) = viz_tmp {
         validate_integrity(v).await?;
     }
@@ -89,6 +93,32 @@ pub async fn stage_import(
         staged_viz = true;
     }
     Ok(staged_viz)
+}
+
+/// Drops private-host grants from an incoming bundle. Approvals are scoped to
+/// the network of the human who gave them; on the importer's machine the same
+/// address is a different host, and no one has approved it.
+async fn scrub_imported_grants(staged: &Path) -> Result<(), BackupError> {
+    let opts = SqliteConnectOptions::new()
+        .filename(staged)
+        .journal_mode(SqliteJournalMode::Delete)
+        .create_if_missing(false);
+    let conn = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
+    // Pre-020 bundles have no such table; absence is success, not an error.
+    let result = sqlx::query("DELETE FROM agent_host_grant")
+        .execute(&conn)
+        .await
+        .map(|_| ())
+        .or_else(|e| match &e {
+            sqlx::Error::Database(db) if db.message().contains("no such table") => Ok(()),
+            _ => Err(e),
+        });
+    conn.close().await;
+    result?;
+    Ok(())
 }
 
 /// Swap a staged `{path}.import` into place, if present. Call at boot *before*
@@ -173,6 +203,12 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
             .await?;
         // Per-agent repo grants are likewise tied to the dropped installation.
         sqlx::query("DELETE FROM github_agent_repo")
+            .execute(&conn)
+            .await?;
+        // Private-host grants are approvals for one human's own network. On
+        // another machine the same address is a different host entirely, and
+        // importing must not re-arm them without that human approving.
+        sqlx::query("DELETE FROM agent_host_grant")
             .execute(&conn)
             .await?;
         // Encrypted App private key = full App control, tied to this
@@ -415,9 +451,20 @@ mod tests {
         crate::db::save_github_pat(&pool, b"enc-pat-blob", "octocat", Some(7), None)
             .await
             .unwrap();
-        crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
-            .await
-            .unwrap();
+        let agent =
+            crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
+                .await
+                .unwrap();
+        // Private-host approval: valid on the author's LAN, meaningless — and
+        // unapproved — anywhere the bundle is imported.
+        crate::db::add_agent_host_grant(
+            &pool,
+            &agent.id,
+            "nas.internal",
+            &["10.1.2.3".to_string()],
+        )
+        .await
+        .unwrap();
         // Webhook integration: plaintext token lives in both column and config URL.
         sqlx::query(
             "INSERT INTO integrations \
@@ -469,6 +516,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pat, 0, "github_pat must be scrubbed");
+        let host_grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(
+            host_grants, 0,
+            "private-host grants must be scrubbed — importing must not re-arm \
+             network approvals the importer never gave"
+        );
         let live_tokens: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM integrations WHERE webhook_token IS NOT NULL")
                 .fetch_one(&snap)
@@ -574,6 +630,104 @@ mod tests {
         assert!(applied);
         assert!(dest.exists());
         assert!(!Path::new(&import_path(dest_str)).exists());
+
+        let cfg = DatabaseConfig {
+            path: dest_str.to_string(),
+            ..Default::default()
+        };
+        let reopened = crate::create_pool(&cfg).await.unwrap();
+        let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+        assert_eq!(agents, 1);
+        reopened.close().await;
+    }
+
+    /// Export scrubbing alone is not enough: a bundle from an older build, or
+    /// a hand-edited one, must not pre-arm private-host reach on the importer's
+    /// network. Builds the archive from a DB whose grants were never scrubbed.
+    #[tokio::test]
+    async fn stage_import_scrubs_private_host_grants() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        let pool = seed_runtime_db(db_str).await;
+
+        // Snapshot + pack directly, deliberately skipping `export_bundle`'s
+        // scrub so the archive carries live grants the way an old build's would.
+        let snap_dir = tempfile::TempDir::new().unwrap();
+        let snap = snap_dir.path().join("runtime.db");
+        vacuum_into(&pool, &snap).await.unwrap();
+        pool.close().await;
+        let grants_in_bundle: i64 = {
+            let c = open_readonly(&snap).await.unwrap();
+            let n = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
+                .fetch_one(&c)
+                .await
+                .unwrap();
+            c.close().await;
+            n
+        };
+        assert_eq!(grants_in_bundle, 1, "bundle must actually carry a grant");
+        let bytes = pack_tar_gz(&[(&snap, RUNTIME_DB_MEMBER)]).unwrap();
+
+        let dest_dir = tempfile::TempDir::new().unwrap();
+        let dest = dest_dir.path().join("saturn.db");
+        let dest_str = dest.to_str().unwrap();
+        stage_import(&bytes, dest_str, None, 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        apply_staged(dest_str).unwrap();
+
+        let cfg = DatabaseConfig {
+            path: dest_str.to_string(),
+            ..Default::default()
+        };
+        let reopened = crate::create_pool(&cfg).await.unwrap();
+        let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+        assert_eq!(
+            grants, 0,
+            "import must drop grants the importer never approved"
+        );
+        let agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+        assert_eq!(agents, 1, "the rest of the canvas must survive");
+        reopened.close().await;
+    }
+
+    /// A bundle predating migration 020 has no `agent_host_grant` table; the
+    /// scrub must treat that as success. Nothing else exercises the tolerant
+    /// error match, so a sqlx change could silently break every old import.
+    #[tokio::test]
+    async fn stage_import_accepts_a_bundle_predating_the_grants_table() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("saturn.db");
+        let db_str = db.to_str().unwrap();
+        let pool = seed_runtime_db(db_str).await;
+        sqlx::query("DROP TABLE agent_host_grant")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let snap_dir = tempfile::TempDir::new().unwrap();
+        let snap = snap_dir.path().join("runtime.db");
+        vacuum_into(&pool, &snap).await.unwrap();
+        pool.close().await;
+        let bytes = pack_tar_gz(&[(&snap, RUNTIME_DB_MEMBER)]).unwrap();
+
+        let dest_dir = tempfile::TempDir::new().unwrap();
+        let dest = dest_dir.path().join("saturn.db");
+        let dest_str = dest.to_str().unwrap();
+        stage_import(&bytes, dest_str, None, 64 * 1024 * 1024)
+            .await
+            .expect("a pre-020 bundle must import, not error on the missing table");
+        assert!(apply_staged(dest_str).unwrap());
 
         let cfg = DatabaseConfig {
             path: dest_str.to_string(),

@@ -103,6 +103,7 @@ pub async fn exec(
     node: &Integration,
     args: &Value,
     pool: &SqlitePool,
+    agent_id: &str,
     credential_key: &CredentialKey,
 ) -> ToolResult {
     let url_template = match node.config.get("url").and_then(|v| v.as_str()) {
@@ -251,6 +252,7 @@ pub async fn exec(
         (header_auth_kind, credential_value.as_deref())
     };
 
+    let grants = super::ssrf_guard::agent_host_grants(pool, agent_id).await;
     match send_guarded_request(
         &url,
         method,
@@ -260,6 +262,7 @@ pub async fn exec(
         Some(body),
         body_is_json,
         Duration::from_secs(30),
+        &grants,
     )
     .await
     {
@@ -294,14 +297,16 @@ pub async fn send_guarded_request(
     body: Option<String>,
     body_is_json: bool,
     timeout: Duration,
+    grants: &super::ssrf_guard::HostGrants,
 ) -> Result<(u16, String), String> {
     // SSRF guard on final URL — substitution can move host past create-time gates.
-    if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(url) {
-        return Err(format!("URL rejected at request time: {}", reason));
-    }
+    let addrs = super::ssrf_guard::validate_url_resolving(url, grants)
+        .map_err(|reason| format!("URL rejected at request time: {}", reason))?;
     // No redirects: a 3xx to a private host would bypass the SSRF check above.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    // Pinning to the checked addresses closes the re-resolve gap between here
+    // and connect.
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let client = super::ssrf_guard::pin_resolution(builder, url, &addrs)
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
     let mut req = match method.to_uppercase().as_str() {

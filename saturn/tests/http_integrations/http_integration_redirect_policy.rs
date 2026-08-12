@@ -68,8 +68,14 @@ async fn runtime_does_not_follow_redirects() {
         .unwrap()
         .unwrap();
 
-    let result =
-        saturn::tools::http_integration::exec(&int, &serde_json::json!({}), &pool, &key).await;
+    let result = saturn::tools::http_integration::exec(
+        &int,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     let body_seen = match &result {
         ToolResult::Success(v) => v.to_string(),

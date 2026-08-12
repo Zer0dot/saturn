@@ -9,9 +9,9 @@ use super::{
     delete_http_integration, delete_schedule, delete_skill, delete_watcher, edit_file,
     get_timezone, install_common_integration, list_common_integrations, list_http_integrations,
     list_pending_callbacks, list_schedules, list_watchers, read_file, read_skill, read_upload,
-    request_github_repo, search_agents, search_integrations, send_message, spawn_agent,
-    uninstall_common_integration, update_http_integration, update_schedule, update_skill,
-    update_watcher, use_skill, web_search, workstream, write_file,
+    request_github_repo, request_private_host, search_agents, search_integrations, send_message,
+    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
+    update_skill, update_watcher, use_skill, web_search, workstream, write_file,
 };
 
 /// Get all tool definitions for the LLM.
@@ -24,6 +24,7 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         ask_agent::tool(),
         list_pending_callbacks::tool(),
         request_github_repo::tool(),
+        request_private_host::tool(),
         workstream::enter_tool(),
         workstream::exit_tool(),
         workstream::invite_tool(),
@@ -72,6 +73,7 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "ask_agent",
         "list_pending_callbacks",
         "request_github_repo",
+        "request_private_host",
         "enter_workstream",
         "exit_workstream",
         "invite_to_workstream",
@@ -121,6 +123,7 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "ask_user"
             // Approval obligation a one-turn fork would never see answered.
             | "request_github_repo"
+            | "request_private_host"
             | "enter_workstream"
             | "exit_workstream"
             | "invite_to_workstream"
@@ -173,6 +176,7 @@ mod tests {
             "edit_file",
             "ask_user",
             "request_github_repo",
+            "request_private_host",
             "enter_workstream",
             "exit_workstream",
             "invite_to_workstream",

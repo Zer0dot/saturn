@@ -2,6 +2,7 @@
 mod common;
 
 mod http_integration_forbidden_headers;
+mod http_integration_pinned_resolution;
 mod http_integration_redirect_policy;
 mod tools_create_http_integration;
 mod tools_http_integration_crud;

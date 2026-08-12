@@ -28,11 +28,12 @@ use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
     AvatarModalState, BoxSelectState, ConnectionState, CurrentUserState, DispatcherState,
     DraftsState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState, GithubPatState,
-    GraphState, HistoryStreamState, InboxStreamState, IntegrationsState, KeyBinding, Keymap,
-    LightboxState, ModelContextState, ModelsState, NodePositions, OverlayFlags, ParticleState,
-    PendingBuiltinKeysState, PendingSendsState, PointerState, Position, PresenceState,
-    ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind, ToastState,
-    TutorialState, UiState, UsersState, WebSearchState, WorkstreamInfo, WorkstreamState,
+    GraphState, HistoryStreamState, HostGrantsRevision, InboxStreamState, IntegrationsState,
+    KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState, NodePositions, OverlayFlags,
+    ParticleState, PendingBuiltinKeysState, PendingSendsState, PointerState, Position,
+    PresenceState, ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind,
+    ToastState, TutorialState, UiState, UsersState, WebSearchState, WorkstreamInfo,
+    WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -96,6 +97,7 @@ fn App() -> Element {
         let stored = helpers::storage::get_json::<DraftSettings>(DRAFTS_KEY).unwrap_or_default();
         Signal::new(DraftsState::from_texts(stored.chat, stored.ask))
     });
+    let host_grants_rev = use_context_provider(|| Signal::new(HostGrantsRevision::default()));
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
     let keymap = use_context_provider(|| Signal::new(Keymap::load()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
@@ -495,6 +497,7 @@ fn App() -> Element {
             presence,
             ws_socket,
             drafts,
+            host_grants_rev,
         });
 
         // Sibling task to the graph fetch (not nested in its Ok arm), so it still

@@ -317,6 +317,24 @@ pub enum SseEvent {
         provider: String,
     },
 
+    /// An agent gained or lost approved reach to a private host; refetch
+    /// `GET /host-grants`. Carries the host only — the approved addresses
+    /// stay out of a payload that fans out to every subscriber.
+    #[serde(rename = "host_grant_granted")]
+    HostGrantGranted {
+        #[serde(default)]
+        agent_id: String,
+        #[serde(default)]
+        host: String,
+    },
+    #[serde(rename = "host_grant_revoked")]
+    HostGrantRevoked {
+        #[serde(default)]
+        agent_id: String,
+        #[serde(default)]
+        host: String,
+    },
+
     /// Per-model context override set or removed via
     /// `/settings/model-context`; refetch the GET.
     #[serde(rename = "settings_model_context_updated")]

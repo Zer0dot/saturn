@@ -291,9 +291,14 @@ async fn http_integration_with_bearer_credential_authenticates_outbound_request(
         .unwrap();
     assert_eq!(int_loaded.credential_id.as_deref(), Some(cred.id.as_str()));
 
-    let result =
-        saturn::tools::http_integration::exec(&int_loaded, &serde_json::json!({}), &pool, &key)
-            .await;
+    let result = saturn::tools::http_integration::exec(
+        &int_loaded,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         saturn::tools::ToolResult::Success(v) => {
@@ -372,9 +377,14 @@ async fn http_integration_with_bot_credential_sends_bot_prefix() {
         .unwrap()
         .unwrap();
 
-    let result =
-        saturn::tools::http_integration::exec(&int_loaded, &serde_json::json!({}), &pool, &key)
-            .await;
+    let result = saturn::tools::http_integration::exec(
+        &int_loaded,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
     match result {
         saturn::tools::ToolResult::Success(v) => {
             assert_eq!(v["status"], 200);
@@ -442,9 +452,14 @@ async fn http_integration_without_credential_returns_pending_error() {
     assert!(int_loaded.credential_id.is_none());
 
     let key = saturn::credentials::CredentialKey::from_secret(crate::common::TEST_CREDENTIAL_KEY);
-    let result =
-        saturn::tools::http_integration::exec(&int_loaded, &serde_json::json!({}), &pool, &key)
-            .await;
+    let result = saturn::tools::http_integration::exec(
+        &int_loaded,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         saturn::tools::ToolResult::Error(e) => {
@@ -565,6 +580,7 @@ async fn body_schema_drives_tool_schema_request_body_and_json_content_type() {
             "priority": 3,
         }),
         &pool,
+        "test-agent",
         &key,
     )
     .await;
@@ -627,9 +643,14 @@ async fn caller_content_type_wins_over_default_json() {
         .unwrap()
         .unwrap();
     let key = saturn::credentials::CredentialKey::from_secret(crate::common::TEST_CREDENTIAL_KEY);
-    let result =
-        saturn::tools::http_integration::exec(&int_loaded, &serde_json::json!({}), &pool, &key)
-            .await;
+    let result = saturn::tools::http_integration::exec(
+        &int_loaded,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
     assert!(matches!(result, saturn::tools::ToolResult::Success(_)));
 }
 
@@ -696,6 +717,7 @@ async fn http_url_inline_substitutes_credential_into_url() {
         &int_loaded,
         &serde_json::json!({"chat_id": 1, "text": "hi"}),
         &pool,
+        "test-agent",
         &key,
     )
     .await;
@@ -758,9 +780,14 @@ async fn http_url_inline_without_placeholder_errors_clearly() {
         .unwrap()
         .unwrap();
 
-    let result =
-        saturn::tools::http_integration::exec(&int_loaded, &serde_json::json!({}), &pool, &key)
-            .await;
+    let result = saturn::tools::http_integration::exec(
+        &int_loaded,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         saturn::tools::ToolResult::Error(e) => {
@@ -818,9 +845,14 @@ async fn http_credential_lookup_name_missing_credential_returns_pending() {
         .unwrap();
 
     let key = saturn::credentials::CredentialKey::from_secret(crate::common::TEST_CREDENTIAL_KEY);
-    let result =
-        saturn::tools::http_integration::exec(&int_loaded, &serde_json::json!({}), &pool, &key)
-            .await;
+    let result = saturn::tools::http_integration::exec(
+        &int_loaded,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
 
     match result {
         saturn::tools::ToolResult::Error(e) => {

@@ -1,0 +1,29 @@
+use super::{api_call, api_call_unit, delete, get, BASE_URL};
+use crate::models::HostGrantEntry;
+
+pub async fn fetch_host_grants() -> Result<Vec<HostGrantEntry>, String> {
+    api_call(
+        get(&format!("{BASE_URL}/host-grants")),
+        None,
+        "fetch_host_grants",
+        false,
+    )
+    .await
+}
+
+/// Revokes every address approved for `host` on this agent. `host` is
+/// percent-encoded — grants for IPv6 are stored bracketed (`[fd00::1]`).
+pub async fn revoke_host_grant(agent_id: &str, host: &str) -> Result<(), String> {
+    let encoded = js_sys::encode_uri_component(host)
+        .as_string()
+        .unwrap_or_else(|| host.to_string());
+    api_call_unit(
+        delete(&format!(
+            "{BASE_URL}/agents/{agent_id}/host-grants?host={encoded}"
+        )),
+        None,
+        "revoke_host_grant",
+        true,
+    )
+    .await
+}

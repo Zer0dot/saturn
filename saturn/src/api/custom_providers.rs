@@ -111,7 +111,9 @@ fn validate_base_url(raw: &str) -> Result<(), Response> {
             "base_url must use https",
         ));
     }
-    if let Err(e) = ssrf_guard::validate_url_for_ssrf(raw) {
+    // No grants here: provider base_urls are canvas-wide, not agent-scoped, so
+    // a per-agent private-host approval must not widen them.
+    if let Err(e) = ssrf_guard::validate_url_for_ssrf(raw, &ssrf_guard::HostGrants::none()) {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
             "ssrf_blocked",

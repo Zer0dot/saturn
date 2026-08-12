@@ -115,6 +115,29 @@ pub async fn get_integration(
         .map(|opt| opt.map(row_to_integration))
 }
 
+/// Whether `agent_id` created `int_id` or has it attached — the same reach
+/// test `list_integrations_of_kind_visible_to_agent` applies, for one row.
+pub async fn agent_can_reach_integration(
+    pool: &SqlitePool,
+    agent_id: &str,
+    int_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM integrations \
+         WHERE id = ? \
+           AND ( \
+             (created_by_kind = 'agent' AND created_by_id = ?) \
+             OR id IN (SELECT integration_id FROM agent_integrations WHERE agent_id = ?) \
+           )",
+    )
+    .bind(int_id)
+    .bind(agent_id)
+    .bind(agent_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
 pub async fn list_integrations(pool: &SqlitePool) -> Result<Vec<Integration>, sqlx::Error> {
     let sql = format!("SELECT {INTEGRATION_COLUMNS} FROM integrations ORDER BY created_at");
     sqlx::query_as::<_, IntegrationRow>(&sql)

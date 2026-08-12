@@ -14,10 +14,10 @@ use super::{
     delete_http_integration, delete_schedule, delete_skill, delete_watcher, edit_file,
     get_timezone, http_integration, install_common_integration, list_common_integrations,
     list_http_integrations, list_pending_callbacks, list_schedules, list_watchers, read_file,
-    read_skill, read_upload, request_github_repo, search_agents, search_integrations, send_message,
-    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
-    update_skill, update_watcher, use_skill, web_search, workstream, write_file, ToolContext,
-    ToolResult,
+    read_skill, read_upload, request_github_repo, request_private_host, search_agents,
+    search_integrations, send_message, spawn_agent, uninstall_common_integration,
+    update_http_integration, update_schedule, update_skill, update_watcher, use_skill, web_search,
+    workstream, write_file, ToolContext, ToolResult,
 };
 
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
@@ -127,6 +127,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "ask_agent" => ask_agent::exec(ctx, args).await,
         "list_pending_callbacks" => list_pending_callbacks::exec(ctx, args).await,
         "request_github_repo" => request_github_repo::exec(ctx, args).await,
+        "request_private_host" => request_private_host::exec(ctx, args).await,
         "enter_workstream" => workstream::exec_enter(ctx, args).await,
         "exit_workstream" => workstream::exec_exit(ctx, args).await,
         "invite_to_workstream" => workstream::exec_invite(ctx, args).await,
@@ -213,7 +214,12 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
                 .iter()
                 .find(|n| n.config.get("tool_name").and_then(|v| v.as_str()) == Some(name))
             {
-                http_integration::exec(node, args, ctx.pool, ctx.credential_key).await
+                // Host grants follow the integration: a fork runs the parent's
+                // injected tools, so it must read the parent's approvals or an
+                // inherited private-host integration dead-ends (the fork can't
+                // call request_private_host — it's on the ephemeral denylist).
+                let grant_owner = ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id);
+                http_integration::exec(node, args, ctx.pool, grant_owner, ctx.credential_key).await
             } else {
                 ToolResult::Error(format!("Unknown tool: {}", name))
             }

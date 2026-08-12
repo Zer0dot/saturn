@@ -310,6 +310,17 @@ pub enum SystemEvent {
         kind: String,
         by: IntegrationActor,
     },
+    /// Private-host reach granted or revoked for one agent. `host` only — the
+    /// approved addresses are an implementation detail of the guard, and the
+    /// event fans out to every subscriber.
+    HostGrantGranted {
+        agent_id: String,
+        host: String,
+    },
+    HostGrantRevoked {
+        agent_id: String,
+        host: String,
+    },
     /// Agent unhooked from an integration that still exists for others;
     /// distinct from `IntegrationDeleted` (row gone). Emitted by
     /// `delete_schedule` when other agents stay attached.
@@ -461,6 +472,8 @@ impl SystemEvent {
             Self::IntegrationUpdated { .. } => "integration.updated",
             Self::IntegrationDeleted { .. } => "integration.deleted",
             Self::IntegrationDetached { .. } => "integration.detached",
+            Self::HostGrantGranted { .. } => "host_grant.granted",
+            Self::HostGrantRevoked { .. } => "host_grant.revoked",
             Self::TriggerFired { .. } => "trigger.fired",
             Self::IntegrationTestFailed { .. } => "integration.test_failed",
             Self::ProviderKeyUpdated { .. } => "provider_key.updated",

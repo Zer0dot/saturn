@@ -1,4 +1,4 @@
-use super::helpers::{build_envelope, ensure_agent_exists};
+use super::helpers::{build_envelope, ensure_agent_exists, ensure_integration_belongs_to_agent};
 use super::{
     http_credential_status, CreateIntegrationRequest, HttpAuthKind, HttpIntegrationConfig,
     IntegrationConfig, UpdateIntegrationConfig, UpdateIntegrationRequest,
@@ -36,8 +36,10 @@ pub(super) async fn create_integration(
             tool_name,
             tool_description,
         } => {
-            // SSRF guard: reject non-public hosts (metadata/loopback/RFC1918/link-local).
-            if let Err(reason) = validate_url_for_ssrf(&url) {
+            // SSRF guard: reject non-public hosts (metadata/loopback/RFC1918/link-local)
+            // unless the user approved this agent for the host.
+            let grants = tools::ssrf_guard::agent_host_grants(&state.pool, &agent_id).await;
+            if let Err(reason) = validate_url_for_ssrf(&url, &grants) {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_url",
@@ -188,6 +190,9 @@ pub(super) async fn update_integration(
     if let Err(resp) = ensure_agent_exists(&state, &agent_id).await {
         return resp;
     }
+    if let Err(resp) = ensure_integration_belongs_to_agent(&state, &agent_id, &int_id).await {
+        return resp;
+    }
 
     let existing = match db::get_integration(&state.pool, &int_id).await {
         Ok(Some(r)) => r,
@@ -275,6 +280,9 @@ pub(super) async fn delete_integration(
     if let Err(resp) = ensure_agent_exists(&state, &agent_id).await {
         return resp;
     }
+    if let Err(resp) = ensure_integration_belongs_to_agent(&state, &agent_id, &int_id).await {
+        return resp;
+    }
 
     let existing = match db::get_integration(&state.pool, &int_id).await {
         Ok(Some(r)) => r,
@@ -360,7 +368,8 @@ async fn apply_config_patch(
             if let Some(v) = url {
                 // SSRF guard on update (mirrors the agent-tool gate) — blocks
                 // PUTting a metadata IP via REST.
-                if let Err(reason) = validate_url_for_ssrf(v) {
+                let grants = tools::ssrf_guard::agent_host_grants(pool, agent_id).await;
+                if let Err(reason) = validate_url_for_ssrf(v, &grants) {
                     return Err(error_response(
                         StatusCode::BAD_REQUEST,
                         "invalid_url",

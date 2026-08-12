@@ -58,6 +58,7 @@ pub struct SseSignals {
     pub presence: Signal<PresenceState>,
     pub ws_socket: Signal<Option<web_sys::WebSocket>>,
     pub drafts: Signal<DraftsState>,
+    pub host_grants_rev: Signal<HostGrantsRevision>,
 }
 
 const EVENT_NAMES: &[&str] = &[
@@ -111,6 +112,8 @@ const EVENT_NAMES: &[&str] = &[
     "settings.reasoning_effort_updated",
     "settings.model_context_updated",
     "models.updated",
+    "host_grant.granted",
+    "host_grant.revoked",
     "web_search.updated",
 ];
 
@@ -476,10 +479,23 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             handle_reasoning_effort_updated(ctx, value)
         }
         SseEvent::ModelsUpdated { .. } => handle_models_updated(ctx),
+        SseEvent::HostGrantGranted { .. } | SseEvent::HostGrantRevoked { .. } => {
+            bump_host_grants(ctx)
+        }
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
         SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
     }
 }
+/// Grants live behind a `use_resource` in Settings, not a context signal —
+/// bumping the revision is the whole refresh mechanism.
+fn bump_host_grants(ctx: SseSignals) {
+    let mut rev = ctx.host_grants_rev;
+    let updated = rev.try_write().map(|mut r| {
+        r.0 = r.0.wrapping_add(1);
+    });
+    let _ = updated;
+}
+
 fn schedule_reconnect(ctx: SseSignals) {
     let mut conn = ctx.conn;
     {

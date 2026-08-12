@@ -625,8 +625,14 @@ async fn http_exec_resolves_fk_id_over_lookup_name() {
         .await
         .unwrap();
     let int = db::get_integration(&pool, &int_id).await.unwrap().unwrap();
-    if let saturn::tools::ToolResult::Error(e) =
-        saturn::tools::http_integration::exec(&int, &serde_json::json!({}), &pool, &key).await
+    if let saturn::tools::ToolResult::Error(e) = saturn::tools::http_integration::exec(
+        &int,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await
     {
         assert!(
             !e.contains("doesn't exist yet"),

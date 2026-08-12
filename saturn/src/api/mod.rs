@@ -9,6 +9,7 @@ mod events;
 mod files;
 mod graph;
 mod history;
+mod host_grants;
 // Public so test crates can construct the typed configs; already the wire shape.
 pub mod integrations;
 mod messages;
@@ -301,6 +302,7 @@ pub fn router(state: AppState) -> Router {
         .merge(files::routes())
         .merge(integrations::routes())
         .merge(provider_keys::routes())
+        .merge(host_grants::routes())
         .merge(web_search::routes())
         .merge(custom_providers::routes())
         .merge(models::routes())

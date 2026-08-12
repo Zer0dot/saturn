@@ -66,8 +66,14 @@ async fn runtime_skips_forbidden_headers_from_stored_config() {
         .unwrap()
         .unwrap();
 
-    let result =
-        saturn::tools::http_integration::exec(&int, &serde_json::json!({}), &pool, &key).await;
+    let result = saturn::tools::http_integration::exec(
+        &int,
+        &serde_json::json!({}),
+        &pool,
+        "test-agent",
+        &key,
+    )
+    .await;
     match result {
         ToolResult::Success(_) => {}
         ToolResult::Error(e) => panic!("expected success against wiremock, got error: {e}"),

@@ -1,6 +1,6 @@
 // HTTP test runner — SSRF-hardened.
 
-use super::helpers::ensure_agent_exists;
+use super::helpers::{ensure_agent_exists, ensure_integration_belongs_to_agent};
 use super::{HttpIntegrationConfig, TestRequest, TestResponse};
 use crate::api::{db_error, error_response, AppState};
 use crate::db;
@@ -17,6 +17,10 @@ pub(super) async fn test_integration(
     body: Option<Json<TestRequest>>,
 ) -> Response {
     if let Err(resp) = ensure_agent_exists(&state, &agent_id).await {
+        return resp;
+    }
+    // The path agent selects which host grants apply — it must own the row.
+    if let Err(resp) = ensure_integration_belongs_to_agent(&state, &agent_id, &int_id).await {
         return resp;
     }
 
@@ -48,7 +52,8 @@ pub(super) async fn test_integration(
     };
 
     let payload = body.map(|Json(b)| b).unwrap_or_default();
-    let resp = run_http_test(&cfg, payload.payload).await;
+    let grants = crate::tools::ssrf_guard::agent_host_grants(&state.pool, &agent_id).await;
+    let resp = run_http_test(&cfg, payload.payload, &grants).await;
     if !resp.ok {
         // Sanitize for broadcast: SSE reaches every subscriber, so never include
         // verbatim bodies/errors; body_preview stays in the direct response only.
@@ -76,10 +81,6 @@ pub(super) async fn test_integration(
 // guard; write paths reject these headers, this runner strips them instead.
 use crate::tools::ssrf_guard::is_forbidden_header;
 
-// SSRF guard shared by this module, create/update_http_integration, and
-// http_integration::exec (runtime) — lives in tools/ near other agent code.
-use crate::tools::ssrf_guard::validate_url_for_ssrf;
-
 /// Single HTTP request against an integration's config, for `POST /test`.
 /// No template substitution (that's the injected-tool path from a turn).
 ///
@@ -90,21 +91,24 @@ use crate::tools::ssrf_guard::validate_url_for_ssrf;
 async fn run_http_test(
     cfg: &HttpIntegrationConfig,
     body_override: Option<serde_json::Value>,
+    grants: &crate::tools::ssrf_guard::HostGrants,
 ) -> TestResponse {
-    if let Err(reason) = validate_url_for_ssrf(&cfg.url) {
-        return TestResponse {
-            ok: false,
-            status: None,
-            body_preview: None,
-            error: Some(format!("URL rejected: {}", reason)),
-            failure_category: Some("dns".to_string()),
-        };
-    }
+    let addrs = match crate::tools::ssrf_guard::validate_url_resolving(&cfg.url, grants) {
+        Ok(a) => a,
+        Err(reason) => {
+            return TestResponse {
+                ok: false,
+                status: None,
+                body_preview: None,
+                error: Some(format!("URL rejected: {}", reason)),
+                failure_category: Some("dns".to_string()),
+            };
+        }
+    };
 
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    // Pinned to the checked addresses — see `pin_resolution`.
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let client = match crate::tools::ssrf_guard::pin_resolution(builder, &cfg.url, &addrs).build() {
         Ok(c) => c,
         Err(e) => {
             return TestResponse {

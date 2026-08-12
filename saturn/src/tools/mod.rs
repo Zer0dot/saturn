@@ -37,6 +37,7 @@ mod read_skill;
 mod read_upload;
 mod registry;
 pub mod request_github_repo;
+pub mod request_private_host;
 pub mod sandbox;
 mod search_agents;
 mod search_integrations;

@@ -14,6 +14,7 @@ use axum::Json;
 
 mod credentials;
 mod github_grant;
+mod private_host_grant;
 
 #[derive(serde::Deserialize)]
 pub struct InboxQuery {
@@ -436,6 +437,16 @@ async fn handle_callback_response(
     if callback.purpose.as_deref() == Some(crate::tools::request_github_repo::PURPOSE) {
         if let Err(resp) =
             github_grant::handle_github_repo_grant(state, agent_id, &callback, &body.payload).await
+        {
+            return resp;
+        }
+    }
+
+    // Same shape: records the per-agent private-host grant on approval.
+    if callback.purpose.as_deref() == Some(crate::tools::request_private_host::PURPOSE) {
+        if let Err(resp) =
+            private_host_grant::handle_private_host_grant(state, agent_id, &callback, &body.payload)
+                .await
         {
             return resp;
         }

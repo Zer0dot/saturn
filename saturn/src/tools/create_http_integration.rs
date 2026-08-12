@@ -72,9 +72,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Some(u) if !u.is_empty() => u,
         _ => return ToolResult::Error("Missing or empty 'url'".into()),
     };
-    // SSRF guard: rejects non-public targets (metadata/loopback/RFC1918/link-local);
-    // {{placeholder}} host templating intentionally fails DNS (SSRF vector).
-    if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(url) {
+    // SSRF guard: rejects non-public targets (metadata/loopback/RFC1918/link-local)
+    // unless the user approved this agent for the host; {{placeholder}} host
+    // templating intentionally fails DNS (SSRF vector).
+    let grants = super::ssrf_guard::agent_host_grants(ctx.pool, ctx.agent_id).await;
+    if let Err(reason) = super::ssrf_guard::validate_url_for_ssrf(url, &grants) {
         return ToolResult::Error(format!("URL rejected: {}", reason));
     }
     let method = match args.get("method").and_then(|v| v.as_str()) {

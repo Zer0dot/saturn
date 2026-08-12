@@ -16,6 +16,25 @@ pub(super) async fn ensure_agent_exists(state: &AppState, agent_id: &str) -> Res
     }
 }
 
+/// Rejects an `/agents/{agent_id}/integrations/{int_id}` path where the row
+/// isn't the agent's. Without it the path agent only selects *whose* SSRF host
+/// grants apply, while the write lands on someone else's integration.
+pub(super) async fn ensure_integration_belongs_to_agent(
+    state: &AppState,
+    agent_id: &str,
+    int_id: &str,
+) -> Result<(), Response> {
+    match db::agent_can_reach_integration(&state.pool, agent_id, int_id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Integration not found",
+        )),
+        Err(e) => Err(db_error(e)),
+    }
+}
+
 /// Sync variant: display_name pre-resolved via JOIN, avoids N+1 `get_user` calls.
 #[allow(clippy::result_large_err)]
 pub(super) fn resolve_creator_with_name(

@@ -9,6 +9,7 @@ mod default_tier;
 mod display;
 mod display_name;
 mod github;
+mod host_grants;
 mod keyboard;
 mod model_context;
 mod provider_keys;
@@ -25,6 +26,7 @@ use default_tier::DefaultTierSection;
 use display::DisplaySection;
 use display_name::DisplayNameSection;
 use github::GithubSection;
+use host_grants::HostGrantsSection;
 use keyboard::KeyboardSection;
 use provider_keys::ProvidersAndModelsSection;
 use reasoning_effort::DefaultReasoningEffortSection;
@@ -83,6 +85,8 @@ pub fn SettingsModal(on_close: EventHandler) -> Element {
                     DisplayNameSection {}
                     div { class: "border-t border-gray-800" }
                     GithubSection {}
+                    div { class: "border-t border-gray-800" }
+                    HostGrantsSection {}
                     div { class: "border-t border-gray-800" }
                     BackupSection {}
                     div { class: "border-t border-gray-800" }
