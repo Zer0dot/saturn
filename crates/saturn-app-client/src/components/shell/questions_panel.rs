@@ -105,11 +105,27 @@ pub fn QuestionsPanel() -> Element {
                             let Some(panel) = doc.get_element_by_id(PANEL_ID) else {
                                 return;
                             };
-                            // Document order picks the first card's control;
-                            // `.answer-option` excludes header chrome (Dismiss).
-                            let Ok(Some(textarea)) =
-                                panel.query_selector("textarea, input, .answer-option")
-                            else {
+                            // Scoped to the first card so a later batch can't
+                            // outrank it; `.answer-option` excludes header
+                            // chrome (Dismiss). Within the card a batch's live
+                            // highlight wins ("true" is the rendered bool), else
+                            // reopening would refocus slot 0 and reset it.
+                            let scope = panel
+                                .query_selector("[data-question-card]")
+                                .ok()
+                                .flatten()
+                                .unwrap_or(panel);
+                            let target = scope
+                                .query_selector("[data-batch-current=\"true\"]")
+                                .ok()
+                                .flatten()
+                                .or_else(|| {
+                                    scope
+                                        .query_selector("textarea, input, .answer-option")
+                                        .ok()
+                                        .flatten()
+                                });
+                            let Some(textarea) = target else {
                                 return;
                             };
                             let Ok(ta_html) = textarea.dyn_into::<web_sys::HtmlElement>() else {
@@ -235,6 +251,8 @@ fn QuestionCard(
     rsx! {
         div {
             class: "bg-gray-800/80 border border-gray-700/50 rounded-lg p-3",
+            // Scope marker for the panel's open-focus lookup.
+            "data-question-card": "1",
 
             div {
                 class: "flex items-center gap-2 mb-2 pb-2 border-b border-gray-700/50",

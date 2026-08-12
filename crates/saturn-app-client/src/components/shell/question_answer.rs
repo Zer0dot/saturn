@@ -210,11 +210,143 @@ pub(crate) fn free_text_visible(
     n_options == 0 || other_open || answer_is_custom
 }
 
-/// Whether the window keydown listener should act. A closed `popover="auto"`
-/// panel hides via display:none without unmounting, so gate on visibility —
-/// else keys could silently advance/submit a stepper the user never saw.
-pub(crate) fn stepper_keys_enabled(surface_visible: bool) -> bool {
-    surface_visible
+/// Clamp a highlight to the live question's slots. The index outlives a
+/// question switch, so a stale "Other" slot must never select here.
+pub(crate) fn clamp_highlight(highlighted: usize, slots: usize) -> usize {
+    highlighted.min(slots.saturating_sub(1))
+}
+
+/// Where real DOM focus belongs for the visible question: the keyboard
+/// highlight IS the browser's focus, never a painted ring on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FocusTarget {
+    FreeText,
+    Slot(usize),
+    None,
+}
+
+/// The free-text box when it is showing and the highlight sits off the real
+/// options, else the highlighted option button; nothing without either.
+pub(crate) fn focus_target(
+    n_options: usize,
+    highlighted: usize,
+    free_text_shown: bool,
+) -> FocusTarget {
+    if free_text_shown && highlighted >= n_options {
+        FocusTarget::FreeText
+    } else if n_options > 0 {
+        FocusTarget::Slot(clamp_highlight(highlighted, option_slot_count(n_options)))
+    } else {
+        FocusTarget::None
+    }
+}
+
+/// Whether this instance's window keydown listener should act.
+pub(crate) fn stepper_keys_enabled(surface_visible: bool, owns_focus: bool) -> bool {
+    surface_visible && owns_focus
+}
+
+/// Which batched stepper a keydown belongs to: the one holding focus, or — with
+/// focus resting on `<body>` — the only one on screen. Several mount at once (a
+/// panel card per batched ask, plus the composer takeover) holding separate
+/// answers, so two must never answer one keypress together. The lone-stepper
+/// branch is only sound alongside this instance's own visibility gate.
+pub(crate) fn stepper_owns_focus(
+    focus_at_body: bool,
+    focus_inside_root: bool,
+    visible_steppers: usize,
+) -> bool {
+    if focus_at_body {
+        visible_steppers == 1
+    } else {
+        focus_inside_root
+    }
+}
+
+/// Whether to suppress a key's default action. A form holding focus suppresses
+/// even off screen: its focused option button still activates natively.
+pub(crate) fn suppress_default(
+    owns_key: bool,
+    focus_inside_root: bool,
+    keys_enabled: bool,
+) -> bool {
+    owns_key && (focus_inside_root || keys_enabled)
+}
+
+/// On-screen test for a surface: area, and overlap with the viewport. A closed
+/// popover and the agent drawer parked at `translateX(100%)` stay mounted.
+pub(crate) fn rect_on_screen(
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> bool {
+    right > left
+        && bottom > top
+        && right > 0.0
+        && bottom > 0.0
+        && left < viewport_w
+        && top < viewport_h
+}
+
+/// Keys the stepper consumes. Editable focus yields to the caret; Enter yields
+/// to any focused control that is not an option slot (chip, Next, Dismiss).
+pub(crate) fn stepper_owns_key(
+    key: &str,
+    editable: bool,
+    is_option_question: bool,
+    enter_targets_slot: bool,
+) -> bool {
+    if editable {
+        return false;
+    }
+    match key {
+        "ArrowLeft" | "ArrowRight" => true,
+        "ArrowUp" | "ArrowDown" => is_option_question,
+        "Enter" => is_option_question && enter_targets_slot,
+        _ => false,
+    }
+}
+
+/// A keydown's two independent effects. Auto-repeat still suppresses the
+/// default while never acting: applying `prevent` only when `act` holds would
+/// let a held Enter insert newlines and natively re-click the focused option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyOutcome {
+    pub prevent: bool,
+    pub act: bool,
+}
+
+/// Window-listener decision: the stepper prevents every key it owns, and acts
+/// on all but auto-repeat.
+pub(crate) fn stepper_key_outcome(
+    key: &str,
+    editable: bool,
+    is_option_question: bool,
+    enter_targets_slot: bool,
+    is_repeat: bool,
+) -> KeyOutcome {
+    let owns = stepper_owns_key(key, editable, is_option_question, enter_targets_slot);
+    KeyOutcome {
+        prevent: owns,
+        act: owns && !is_repeat,
+    }
+}
+
+/// Answer-box Enter decision. Shift keeps the newline; auto-repeat, an empty
+/// answer and an in-flight send suppress it without committing.
+pub(crate) fn enter_outcome(
+    shift: bool,
+    is_repeat: bool,
+    empty: bool,
+    sending: bool,
+) -> KeyOutcome {
+    KeyOutcome {
+        prevent: !shift,
+        act: !shift && !is_repeat && !empty && !sending,
+    }
 }
 
 /// A credential ask: any `purpose` ending in `_credential`. Drives the masked
@@ -232,6 +364,50 @@ pub(crate) fn can_answer_question(target_user: &Option<String>, my_id: Option<&s
         None => true,
         Some(tid) => my_id == Some(tid.as_str()),
     }
+}
+
+/// The focused element, or None when focus rests nowhere.
+fn active_element() -> Option<web_sys::Element> {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+}
+
+/// `<body>` is where focus lands after the focused node unmounts — treated as
+/// "focus rests nowhere", not as another control holding it.
+fn is_body(el: &web_sys::Element) -> bool {
+    el.tag_name().eq_ignore_ascii_case("body")
+}
+
+/// How many mounted batch steppers are currently on screen. Single-question
+/// cards carry no marker and never contend for a keypress.
+fn visible_stepper_count() -> usize {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return 0;
+    };
+    let Ok(roots) = doc.query_selector_all("[data-stepper-root]") else {
+        return 0;
+    };
+    (0..roots.length())
+        .filter_map(|i| roots.item(i))
+        .filter_map(|n| n.dyn_into::<web_sys::Element>().ok())
+        .filter(surface_on_screen)
+        .count()
+}
+
+/// Whether the surface is actually on screen, measured against the viewport.
+fn surface_on_screen(root: &web_sys::Element) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let (Ok(w), Ok(h)) = (window.inner_width(), window.inner_height()) else {
+        return false;
+    };
+    let (Some(w), Some(h)) = (w.as_f64(), h.as_f64()) else {
+        return false;
+    };
+    let r = root.get_bounding_client_rect();
+    rect_on_screen(r.left(), r.top(), r.right(), r.bottom(), w, h)
 }
 
 /// Fulfill an `ask_user` callback: sends `answer` as a priority message
@@ -286,7 +462,11 @@ pub(crate) fn submit_user_answer(
                 // Free the dedup claim so the user can retry.
                 ask_user.write().release_submit(&callback_id);
                 crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
-                sending.set(false);
+                // `sending` belongs to the parent card: closing it mid-send
+                // drops the storage while this task still resolves.
+                if let Ok(mut s) = sending.try_write() {
+                    *s = false;
+                }
             }
         }
     });
@@ -355,12 +535,20 @@ pub(crate) fn QuestionAnswerControls(
     let on_keydown = {
         let send = send_answer.clone();
         move |evt: KeyboardEvent| {
-            if evt.key() != Key::Enter || evt.modifiers().shift() {
+            if evt.key() != Key::Enter {
                 return;
             }
-            evt.prevent_default();
             let text = reply_text.read().clone();
-            if text.trim().is_empty() || sending() {
+            let outcome = enter_outcome(
+                evt.modifiers().shift(),
+                evt.is_auto_repeating(),
+                text.trim().is_empty(),
+                sending(),
+            );
+            if outcome.prevent {
+                evt.prevent_default();
+            }
+            if !outcome.act {
                 return;
             }
             send(text);
@@ -509,7 +697,11 @@ pub(crate) fn submit_batched_answer(
                 // Free the dedup claim so the user can retry.
                 ask_user.write().release_submit(&callback_id);
                 crate::helpers::errors::report_api_error(&mut toasts, "Send reply", e);
-                sending.set(false);
+                // `sending` belongs to the parent card: closing it mid-send
+                // drops the storage while this task still resolves.
+                if let Ok(mut s) = sending.try_write() {
+                    *s = false;
+                }
             }
         }
     });
@@ -527,6 +719,7 @@ fn OptionButton(
     dashed: bool,
     disabled: bool,
     on_select: EventHandler<usize>,
+    on_focus: EventHandler<usize>,
 ) -> Element {
     // Selected wins (filled gold); else the keyboard highlight gets a solid
     // amber border. The dashed variant marks the free-text "Other" escape.
@@ -545,11 +738,17 @@ fn OptionButton(
     };
     rsx! {
         button {
-            class: "text-left px-3 py-1.5 rounded text-xs cursor-pointer border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+            // `answer-option` is the panel's auto-focus marker, not a style class.
+            class: "answer-option text-left px-3 py-1.5 rounded text-xs cursor-pointer border transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
             class: "{state_class}",
             style: highlight_ring_style(highlighted),
+            // Lookup key for focus-follows-highlight and for Enter ownership.
+            "data-batch-slot": "{index}",
+            // Reopening the panel refocuses the highlight, not slot 0.
+            "data-batch-current": "{highlighted}",
             disabled,
             onclick: move |_| on_select.call(index),
+            onfocusin: move |_| on_focus.call(index),
             "{label}"
         }
     }
@@ -588,9 +787,11 @@ pub(crate) fn BatchedQuestionForm(
     let mut agent_sig = use_signal(|| agent_id.clone());
     let mut cb_sig = use_signal(|| callback_id.clone());
     // Root element, captured once on mount; the window keydown listener reads it
-    // to gate on visibility (a closed popover keeps the form mounted but
-    // display:none, where the listener must NOT act).
+    // to gate on visibility and on focus ownership.
     let mut root_el = use_signal(|| None::<web_sys::Element>);
+    // Set by every user-initiated step; never on mount, so an appearing
+    // surface cannot steal focus.
+    let mut focus_pending = use_signal(|| false);
     let mut current_cb = use_signal(String::new);
     if *current_cb.read() != callback_id {
         current_cb.set(callback_id.clone());
@@ -602,6 +803,7 @@ pub(crate) fn BatchedQuestionForm(
         subs_sig.set(sub_questions.clone());
         agent_sig.set(agent_id.clone());
         cb_sig.set(callback_id.clone());
+        focus_pending.set(false);
         sending.set(false);
     }
 
@@ -624,7 +826,7 @@ pub(crate) fn BatchedQuestionForm(
     let n_opts = cur_sub.options.len();
     let slots = option_slot_count(n_opts);
     // Read into a var (subscribes this render) and clamp defensively.
-    let hl = highlighted_option().min(slots.saturating_sub(1));
+    let hl = clamp_highlight(highlighted_option(), slots);
     let custom_answer = is_other_answer(&cur_answer, &cur_sub.options);
     let other_flag = other_open.read().get(cur).copied().unwrap_or(false);
     let show_free_text = free_text_visible(n_opts, other_flag, custom_answer);
@@ -659,8 +861,13 @@ pub(crate) fn BatchedQuestionForm(
                 return;
             };
             submit_batched_answer(ask_user, pending_sends, toasts, sending, aid, cid, subs, a);
-        } else if let Ok(mut cur) = current.try_write() {
-            *cur = step.next;
+        } else {
+            if let Ok(mut cur) = current.try_write() {
+                *cur = step.next;
+            }
+            if let Ok(mut f) = focus_pending.try_write() {
+                *f = true;
+            }
         }
     };
 
@@ -668,6 +875,9 @@ pub(crate) fn BatchedQuestionForm(
     // shared by button onclick and keyboard Enter; `try_*` so it is safe from
     // the window listener too.
     let select_option = move |opt_index: usize, via_keyboard: bool| {
+        if sending.try_read().map(|s| *s).unwrap_or(true) {
+            return;
+        }
         let Ok(c) = current.try_read().map(|c| *c) else {
             return;
         };
@@ -694,6 +904,10 @@ pub(crate) fn BatchedQuestionForm(
                 if c < o.len() {
                     o[c] = true;
                 }
+            }
+            // A reused box skips `onmounted`, so focus it from the effect.
+            if let Ok(mut f) = focus_pending.try_write() {
+                *f = true;
             }
             return;
         }
@@ -738,53 +952,12 @@ pub(crate) fn BatchedQuestionForm(
                 let Ok(kev) = evt.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
-                // Bail while hidden: a closed popover keeps the form mounted but
-                // display:none (offset_parent None); acting would swallow
-                // arrows/Enter globally and advance a stepper no one can see.
-                let visible = root_el
-                    .try_read()
-                    .ok()
-                    .and_then(|g| (*g).clone())
-                    .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-                    .map(|el| el.offset_parent().is_some())
-                    .unwrap_or(false);
-                if !stepper_keys_enabled(visible) {
-                    return;
-                }
                 let key = kev.key();
-                let editable = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.active_element())
-                    .map(|el| {
-                        let tag = el.tag_name().to_ascii_lowercase();
-                        tag == "input" || tag == "textarea"
-                    })
-                    .unwrap_or(false);
-
-                // Left/Right: free question navigation.
-                let nav = arrow_nav_decision(&key, editable);
-                if nav != ArrowNav::Ignore {
-                    // Stop the page/canvas from also scrolling/panning.
-                    kev.prevent_default();
-                    let Ok(a) = answers.try_read().map(|a| a.clone()) else {
-                        return;
-                    };
-                    let Ok(c) = current.try_read().map(|c| *c) else {
-                        return;
-                    };
-                    let next = match nav {
-                        ArrowNav::Prev => nav_prev(c),
-                        ArrowNav::Next => nav_next(a.len(), c),
-                        ArrowNav::Ignore => return,
-                    };
-                    if let Ok(mut cur) = current.try_write() {
-                        *cur = next;
-                    }
-                    return;
-                }
-
-                // Up/Down/Enter: highlight + select on the CURRENT option
-                // question, resolved from live signals (not registration-time state).
+                let focus = active_element();
+                let editable = focus.as_ref().is_some_and(|el| {
+                    let tag = el.tag_name().to_ascii_lowercase();
+                    tag == "input" || tag == "textarea"
+                });
                 let Ok(c) = current.try_read().map(|c| *c) else {
                     return;
                 };
@@ -796,25 +969,79 @@ pub(crate) fn BatchedQuestionForm(
                         .unwrap_or((false, 0)),
                     Err(_) => return,
                 };
-                let hl = highlighted_option.try_read().map(|h| *h).unwrap_or(0);
-                let act = option_key_decision(&key, slots, hl, editable, is_option);
-                // Prevent default even at a clamped boundary: no page scroll, and
-                // Enter must not also fire a focused button's native activation.
-                if is_option
-                    && !editable
-                    && matches!(key.as_str(), "ArrowUp" | "ArrowDown" | "Enter")
-                {
+                let focus_at_body = focus.as_ref().map(is_body).unwrap_or(true);
+                // Enter belongs to a focused chip/Next/Dismiss, not the stepper.
+                let enter_targets_slot = focus_at_body
+                    || focus
+                        .as_ref()
+                        .is_some_and(|el| matches!(el.closest("[data-batch-slot]"), Ok(Some(_))));
+                // Decided before measuring anything: most keydowns in the app
+                // are not ours, and the gates below cost layout.
+                let outcome = stepper_key_outcome(
+                    &key,
+                    editable,
+                    is_option,
+                    enter_targets_slot,
+                    kev.repeat(),
+                );
+                if !outcome.prevent {
+                    return;
+                }
+                let Ok(Some(root)) = root_el.try_read().map(|g| (*g).clone()) else {
+                    return;
+                };
+                let focus_inside = focus.as_ref().is_some_and(|el| root.contains(Some(el)));
+                let owns_focus =
+                    stepper_owns_focus(focus_at_body, focus_inside, visible_stepper_count());
+                let enabled = stepper_keys_enabled(surface_on_screen(&root), owns_focus);
+                if suppress_default(outcome.prevent, focus_inside, enabled) {
                     kev.prevent_default();
                 }
-                match act {
+                if !enabled || !outcome.act {
+                    return;
+                }
+
+                // Left/Right: free question navigation.
+                let nav = arrow_nav_decision(&key, editable);
+                if nav != ArrowNav::Ignore {
+                    let Ok(a) = answers.try_read().map(|a| a.clone()) else {
+                        return;
+                    };
+                    let next = match nav {
+                        ArrowNav::Prev => nav_prev(c),
+                        ArrowNav::Next => nav_next(a.len(), c),
+                        ArrowNav::Ignore => return,
+                    };
+                    if let Ok(mut cur) = current.try_write() {
+                        *cur = next;
+                    }
+                    if let Ok(mut f) = focus_pending.try_write() {
+                        *f = true;
+                    }
+                    return;
+                }
+
+                // Up/Down/Enter on the CURRENT option question, resolved from
+                // live signals (not registration-time state).
+                let hl = clamp_highlight(
+                    highlighted_option.try_read().map(|h| *h).unwrap_or(0),
+                    slots,
+                );
+                match option_key_decision(&key, slots, hl, editable, is_option) {
                     OptionKeyAction::MovePrev => {
                         if let Ok(mut h) = highlighted_option.try_write() {
                             *h = h.saturating_sub(1);
+                        }
+                        if let Ok(mut f) = focus_pending.try_write() {
+                            *f = true;
                         }
                     }
                     OptionKeyAction::MoveNext => {
                         if let Ok(mut h) = highlighted_option.try_write() {
                             *h = (*h + 1).min(slots.saturating_sub(1));
+                        }
+                        if let Ok(mut f) = focus_pending.try_write() {
+                            *f = true;
                         }
                     }
                     OptionKeyAction::Select => sel(hl, true),
@@ -828,21 +1055,66 @@ pub(crate) fn BatchedQuestionForm(
         listener.borrow_mut().clear();
     });
 
+    // Real DOM focus follows the highlight, so the ring is never painted while
+    // focus rests on <body>. The flag keeps this from self-triggering.
+    use_effect(move || {
+        if !focus_pending() {
+            return;
+        }
+        focus_pending.set(false);
+        let Some(root) = root_el.read().clone() else {
+            return;
+        };
+        // Never pull focus into an unseen surface: a closed popover and a parked
+        // agent drawer both stay mounted.
+        if !surface_on_screen(&root) {
+            return;
+        }
+        let c = current();
+        let Some(q) = subs_sig.read().get(c).cloned() else {
+            return;
+        };
+        let answer = answers.read().get(c).cloned().unwrap_or_default();
+        let free_shown = free_text_visible(
+            q.options.len(),
+            other_open.read().get(c).copied().unwrap_or(false),
+            is_other_answer(&answer, &q.options),
+        );
+        let selector = match focus_target(q.options.len(), highlighted_option(), free_shown) {
+            FocusTarget::FreeText => "textarea".to_string(),
+            FocusTarget::Slot(i) => format!("[data-batch-slot=\"{i}\"]"),
+            FocusTarget::None => return,
+        };
+        if let Ok(Some(el)) = root.query_selector(&selector) {
+            if let Ok(el) = el.dyn_into::<web_sys::HtmlElement>() {
+                let _ = el.focus();
+            }
+        }
+    });
+
     // Enter commits + advances (same path and guards as the Next/Send button);
     // Shift+Enter falls through to a newline.
     let on_textarea_keydown = {
         let mut adv = do_advance;
         move |evt: KeyboardEvent| {
-            if evt.key() != Key::Enter || evt.modifiers().shift() {
+            if evt.key() != Key::Enter {
                 return;
             }
-            evt.prevent_default();
             let empty = answers
                 .read()
                 .get(cur)
                 .map(|a| a.trim().is_empty())
                 .unwrap_or(true);
-            if sending() || empty {
+            let outcome = enter_outcome(
+                evt.modifiers().shift(),
+                evt.is_auto_repeating(),
+                empty,
+                sending(),
+            );
+            if outcome.prevent {
+                evt.prevent_default();
+            }
+            if !outcome.act {
                 return;
             }
             adv();
@@ -853,6 +1125,9 @@ pub(crate) fn BatchedQuestionForm(
         div {
             class: "flex flex-col gap-3",
             // Capture the root so the window listener can gate on visibility.
+            // Marks this instance for the visible-stepper count that decides
+            // which form a keypress belongs to while focus rests on <body>.
+            "data-stepper-root": "1",
             onmounted: move |evt: MountedEvent| {
                 root_el.set(evt.downcast::<web_sys::Element>().cloned());
             },
@@ -875,7 +1150,10 @@ pub(crate) fn BatchedQuestionForm(
                         style: highlight_ring_style(idx == cur),
                         // Only sending locks chips; submission is gated elsewhere.
                         disabled: sending(),
-                        onclick: move |_| current.set(idx),
+                        onclick: move |_| {
+                            current.set(idx);
+                            focus_pending.set(true);
+                        },
                         span {
                             class: "font-mono",
                             if checks.get(idx).copied().unwrap_or(false) {
@@ -918,6 +1196,12 @@ pub(crate) fn BatchedQuestionForm(
                                     let mut sel = select_option;
                                     sel(idx, false);
                                 },
+                                on_focus: move |idx| {
+                                    let hl_now = *highlighted_option.read();
+                                    if hl_now != idx {
+                                        highlighted_option.set(idx);
+                                    }
+                                },
                             }
                         }
                         OptionButton {
@@ -931,6 +1215,12 @@ pub(crate) fn BatchedQuestionForm(
                                 highlighted_option.set(idx);
                                 let mut sel = select_option;
                                 sel(idx, false);
+                            },
+                            on_focus: move |idx| {
+                                let hl_now = *highlighted_option.read();
+                                if hl_now != idx {
+                                    highlighted_option.set(idx);
+                                }
                             },
                         }
                     }
@@ -1318,8 +1608,174 @@ mod tests {
     #[test]
     fn stepper_keys_gated_on_surface_visibility() {
         // Hidden surface processes no keys; visible resumes handling.
-        assert!(!stepper_keys_enabled(false));
-        assert!(stepper_keys_enabled(true));
+        assert!(!stepper_keys_enabled(false, true));
+        assert!(stepper_keys_enabled(true, true));
+        assert!(!stepper_keys_enabled(true, false));
+    }
+
+    #[test]
+    fn only_the_focused_stepper_answers_a_keypress() {
+        // Focus inside one form picks it and rules out every sibling, so two
+        // pending asks can't both commit a default from one Enter.
+        assert!(stepper_owns_focus(false, true, 3));
+        assert!(!stepper_owns_focus(false, false, 3));
+    }
+
+    #[test]
+    fn body_focus_only_drives_a_lone_stepper() {
+        // Focus falls to <body> whenever the focused node unmounts; a sole
+        // on-screen form still takes keys, but siblings force a deliberate pick.
+        assert!(stepper_owns_focus(true, false, 1));
+        assert!(!stepper_owns_focus(true, false, 2));
+        assert!(!stepper_owns_focus(true, false, 0));
+        // The lone count is a sibling test, not a self test: an off-screen form
+        // sees a count of 1 too, and its own visibility gate is what excludes it.
+        assert!(!stepper_keys_enabled(
+            false,
+            stepper_owns_focus(true, false, 1)
+        ));
+    }
+
+    #[test]
+    fn a_focused_form_suppresses_defaults_even_off_screen() {
+        // Parking the drawer doesn't blur: the focused option button would
+        // still activate natively on Enter, walking the batch out of sight.
+        assert!(suppress_default(true, true, false));
+        assert!(suppress_default(true, false, true));
+        // Neither focused nor live, or not our key at all → leave it to the page.
+        assert!(!suppress_default(true, false, false));
+        assert!(!suppress_default(false, true, true));
+    }
+
+    #[test]
+    fn parked_surface_is_offscreen_despite_being_laid_out() {
+        // The agent drawer stays mounted at translateX(100%): full size, fully
+        // past the right edge; at 1040 it is on screen.
+        assert!(!rect_on_screen(1440.0, 0.0, 1840.0, 900.0, 1440.0, 900.0));
+        assert!(rect_on_screen(1040.0, 0.0, 1440.0, 900.0, 1440.0, 900.0));
+        // Parked off the left edge, and pushed below the fold.
+        assert!(!rect_on_screen(-400.0, 0.0, 0.0, 900.0, 1440.0, 900.0));
+        assert!(!rect_on_screen(10.0, 900.0, 300.0, 1200.0, 1440.0, 900.0));
+        // Collapsed to nothing: display:none, zero height, zero width.
+        assert!(!rect_on_screen(0.0, 0.0, 0.0, 0.0, 1440.0, 900.0));
+        assert!(!rect_on_screen(10.0, 40.0, 300.0, 40.0, 1440.0, 900.0));
+        assert!(!rect_on_screen(10.0, 40.0, 10.0, 300.0, 1440.0, 900.0));
+        // Scrolled fully above the fold, and partly off the top.
+        assert!(!rect_on_screen(10.0, -300.0, 300.0, 0.0, 1440.0, 900.0));
+        assert!(rect_on_screen(10.0, -50.0, 300.0, 40.0, 1440.0, 900.0));
+    }
+
+    #[test]
+    fn enter_yields_to_a_focused_control_that_is_not_an_option_slot() {
+        // Tabbing to Dismiss/ANSWER LATER/Next/a chip must activate it, not
+        // commit the highlighted option.
+        assert!(!stepper_owns_key("Enter", false, true, false));
+        assert!(stepper_owns_key("Enter", false, true, true));
+        // Text questions never take Enter — the answer box owns it.
+        assert!(!stepper_owns_key("Enter", false, false, true));
+        // Arrows don't care which control holds focus; Enter does.
+        assert!(stepper_owns_key("ArrowLeft", false, false, false));
+        assert!(stepper_owns_key("ArrowRight", false, true, false));
+        // Up/Down only move a highlight that exists.
+        assert!(stepper_owns_key("ArrowUp", false, true, true));
+        assert!(!stepper_owns_key("ArrowDown", false, false, true));
+        // Typing owns every key.
+        assert!(!stepper_owns_key("Enter", true, true, true));
+        assert!(!stepper_owns_key("ArrowLeft", true, false, false));
+        // Unhandled keys pass through to the page.
+        assert!(!stepper_owns_key("a", false, true, true));
+    }
+
+    #[test]
+    fn auto_repeat_is_prevented_but_never_acts() {
+        // The ordering that keeps a held Enter from walking the batch: focus
+        // sits on an option button, so failing to prevent re-clicks it natively.
+        let held = stepper_key_outcome("Enter", false, true, true, true);
+        assert_eq!(
+            held,
+            KeyOutcome {
+                prevent: true,
+                act: false
+            }
+        );
+        let tapped = stepper_key_outcome("Enter", false, true, true, false);
+        assert_eq!(
+            tapped,
+            KeyOutcome {
+                prevent: true,
+                act: true
+            }
+        );
+        // A key the stepper doesn't own is left entirely to the page.
+        let foreign = stepper_key_outcome("a", false, true, true, false);
+        assert_eq!(
+            foreign,
+            KeyOutcome {
+                prevent: false,
+                act: false
+            }
+        );
+    }
+
+    #[test]
+    fn answer_box_enter_commits_once_per_deliberate_press() {
+        let act = |o: KeyOutcome| o.act;
+        assert!(act(enter_outcome(false, false, false, false)));
+        // Held Enter still suppresses the newline but must not commit again.
+        assert_eq!(
+            enter_outcome(false, true, false, false),
+            KeyOutcome {
+                prevent: true,
+                act: false
+            }
+        );
+        // Shift keeps the newline; empty and in-flight sends suppress it.
+        assert_eq!(
+            enter_outcome(true, false, false, false),
+            KeyOutcome {
+                prevent: false,
+                act: false
+            }
+        );
+        // Empty and in-flight still swallow the newline, they just don't send.
+        assert_eq!(
+            enter_outcome(false, false, true, false),
+            KeyOutcome {
+                prevent: true,
+                act: false
+            }
+        );
+        assert_eq!(
+            enter_outcome(false, false, false, true),
+            KeyOutcome {
+                prevent: true,
+                act: false
+            }
+        );
+    }
+
+    #[test]
+    fn clamp_highlight_pins_a_stale_slot_to_the_live_question() {
+        // Highlight outlives a question switch: a 5-slot question's "Other"
+        // index must not select past a 3-slot one.
+        assert_eq!(clamp_highlight(4, 3), 2);
+        assert_eq!(clamp_highlight(1, 3), 1);
+        // No slots (text question) collapses to 0 rather than underflowing.
+        assert_eq!(clamp_highlight(4, 0), 0);
+    }
+
+    #[test]
+    fn focus_target_follows_the_highlight_across_slot_kinds() {
+        assert_eq!(focus_target(3, 1, false), FocusTarget::Slot(1));
+        // "Other" highlighted: the dashed button until its box opens.
+        assert_eq!(focus_target(3, 3, false), FocusTarget::Slot(3));
+        assert_eq!(focus_target(3, 3, true), FocusTarget::FreeText);
+        // Box open but the highlight moved back onto a real option.
+        assert_eq!(focus_target(3, 1, true), FocusTarget::Slot(1));
+        assert_eq!(focus_target(0, 0, true), FocusTarget::FreeText);
+        // A stale highlight clamps rather than missing every slot.
+        assert_eq!(focus_target(2, 9, false), FocusTarget::Slot(2));
+        assert_eq!(focus_target(0, 0, false), FocusTarget::None);
     }
 
     #[test]
