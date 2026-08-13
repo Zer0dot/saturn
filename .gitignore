@@ -19,3 +19,6 @@ viz-server.db
 # Self-host packaging outputs (build-appdir.sh)
 /dist/
 selfhost/package/.build/
+
+# `saturnctl up` default state dir (DB, cookie, logs) — cwd-relative
+.saturn-harness/

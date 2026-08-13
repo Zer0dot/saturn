@@ -1,0 +1,4 @@
+/target
+# `saturnctl up` scratch state (DB, logs, generated saturn.toml).
+.run/
+.saturn-harness/

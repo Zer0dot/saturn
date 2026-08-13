@@ -1,0 +1,22 @@
+# A two-agent scenario: the first agent spawns a helper, the helper answers,
+# and the first agent closes its tool loop with the [default] line.
+#
+# The helper's line is guarded on the role line the runtime writes into the
+# system prompt ("Your role: <role>"), not a bare word — a loose guard would
+# also match the delegator and make it answer on the helper's behalf. The
+# guard matters because `last_user` is unchanged across a tool loop, so
+# `match_user` alone cannot tell the two agents' turns apart.
+
+[[turn]]
+match_user = "research"
+[[turn.tool_calls]]
+name = "spawn_agent"
+arguments = '''{"title":"Helper","role":"researcher","message":"Find the answer."}'''
+
+[[turn]]
+match_system = "^Your role: researcher$"
+repeat = true
+text = "The answer is 42."
+
+[default]
+text = "Helper reported back: 42."

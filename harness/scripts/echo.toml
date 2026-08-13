@@ -1,0 +1,5 @@
+# Default script when `saturnctl up` is given no --script: every agent turn
+# answers in one line and stops, so the canvas goes quiet immediately.
+
+[default]
+text = "Acknowledged."

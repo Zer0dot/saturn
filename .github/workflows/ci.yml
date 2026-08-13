@@ -47,3 +47,24 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # Third cargo root: neither job above reaches it, so without this its
+  # tests never run on a PR.
+  harness:
+    name: harness (fmt/clippy/test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: harness
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test

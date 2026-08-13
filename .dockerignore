@@ -56,3 +56,7 @@ Caddyfile
 Caddyfile.prod
 dev.sh
 run.sh
+
+# Dev-only cargo root: never built into an image, and including it would
+# bust the build-context layer on every harness edit.
+harness/
