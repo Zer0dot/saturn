@@ -119,3 +119,13 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 wiremock = "0.6"
+
+# Dev-image profile: unoptimized crate, O1 deps so the runtime stays usable.
+# Inherits dev, so debug-assertions and overflow checks are ON — unlike the
+# release binary the prod image ships. Never strip: backtraces need symbols.
+[profile.dev-fast]
+inherits = "dev"
+debug = false
+
+[profile.dev-fast.package."*"]
+opt-level = 1

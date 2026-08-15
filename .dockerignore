@@ -1,10 +1,10 @@
 # Cargo build artifacts — built inside Docker, not copied from host.
 target/
 **/target/
-# …except the prebuilt dev runtime binary. The dev image (saturn/Dockerfile,
-# built from this root context by scripts/docker-rebuild.sh) COPYs it from the
-# host; the root tenant Dockerfile builds in-image and ignores it.
-!saturn/target/release/saturn
+# …except the prebuilt dev runtime binary that scripts/docker-rebuild.sh stages
+# for saturn/Dockerfile. The root tenant Dockerfile builds in-image and never
+# uses it, but its `COPY saturn/` layer still picks the file up.
+!saturn/target/docker-bin/saturn
 
 # Git internals + scripts that don't belong in the image.
 .git/
@@ -30,7 +30,8 @@ data/
 
 # Saturn runtime (saturn/) — COPY saturn/ needs the sources, but never local
 # runtime state: a dev DB or .env in the image would be a secret/data leak.
-# (saturn/target is already covered by **/target/ above.)
+# (saturn/target is covered by **/target/ above, minus the staged-binary
+# carve-out at the top of this file.)
 saturn/data/
 saturn/.env
 saturn/.env.*

@@ -1,15 +1,13 @@
 # Saturn Runtime — Ubuntu 24.04 runtime image.
 #
-# Build the binary inside a Debian-based container (required on NixOS —
+# The binary is built inside a Debian-based container (required on NixOS —
 # a host `cargo build` bakes a /nix/store/ interpreter path into the ELF
-# that doesn't exist in ubuntu:24.04):
+# that doesn't exist in ubuntu:24.04) and staged at target/docker-bin/saturn.
+# scripts/docker-rebuild.sh does that; it is the supported entry point, since
+# a bare `docker build` here bakes whatever binary was staged last.
 #
-#   docker run --rm -v "$PWD":/src -w /src \
-#     -v cargo-cache:/usr/local/cargo/registry \
-#     rust:1-bookworm cargo build --release
-#
-# Then build from the REPO ROOT so the shared docker/entrypoint.sh is in
-# context (it lives outside saturn/). scripts/docker-rebuild.sh does this:
+# The image builds from the REPO ROOT so the shared docker/entrypoint.sh is in
+# context (it lives outside saturn/):
 #   docker build -f saturn/Dockerfile -t saturn:latest <repo-root>
 #   docker run -d -p 3000:3000 \
 #     -v saturn-data:/app/data \
@@ -60,8 +58,9 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 
 WORKDIR /app
 
-# Prebuilt release binary. Paths are repo-root-relative (build context = root).
-COPY saturn/target/release/saturn /usr/local/bin/saturn
+# Prebuilt binary staged by scripts/docker-rebuild.sh (dev-fast or release);
+# path is repo-root-relative (build context = root).
+COPY saturn/target/docker-bin/saturn /usr/local/bin/saturn
 
 # Docker-specific config: sandbox off, API bound to 0.0.0.0,
 # protected_paths = ["data"], bash drops privileges to the `agent` user.
