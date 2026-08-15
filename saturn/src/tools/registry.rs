@@ -121,6 +121,8 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
         "write_file"
             | "edit_file"
             | "ask_user"
+            // A fork answers with its output; its own ask isn't its to manage.
+            | "list_pending_callbacks"
             // Approval obligation a one-turn fork would never see answered.
             | "request_github_repo"
             | "request_private_host"
@@ -175,6 +177,8 @@ mod tests {
             "write_file",
             "edit_file",
             "ask_user",
+            // A fork's own ask is settled by the executor, not chased by it.
+            "list_pending_callbacks",
             "request_github_repo",
             "request_private_host",
             "enter_workstream",
@@ -220,7 +224,6 @@ mod tests {
             "read_file",
             "read_upload",
             "search_web",
-            "list_pending_callbacks",
             "search_agents",
             "search_integrations",
             "get_timezone",

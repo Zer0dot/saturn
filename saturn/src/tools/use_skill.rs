@@ -1,7 +1,7 @@
 //! use_skill tool — the only entry point to invoke a procedural skill.
 //!
 //! `mode`: **contextual** (default) forks inheriting the caller's history,
-//! result via callback (like `ask_agent`); **isolated** forks with no
+//! result as its turn output (like `ask_agent`); **isolated** forks with no
 //! history; **inline** runs the procedure in the caller's own turn.
 //! On the ephemeral deny-list — a skill fork can't invoke another skill.
 
@@ -192,7 +192,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }));
     }
 
-    // Fork modes (isolated | contextual): fork-and-callback.
+    // Fork modes (isolated | contextual): fork, answer is its turn output.
     let caller = match db::get_agent(ctx.pool, ctx.agent_id).await {
         Ok(Some(a)) => a,
         Ok(None) => return ToolResult::Error("Calling agent not found.".into()),

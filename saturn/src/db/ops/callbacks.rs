@@ -86,6 +86,7 @@ const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_
 /// Idle agents with pending callbacks due for a ping: (1) no outbound
 /// pending → fire now; (2) outbound pending → wait `expected_wait_secs`;
 /// (3) else throttled by `last_pinged_at + ping_interval_secs`.
+/// Ephemeral forks are excluded — they owe no action a ping could prompt.
 pub async fn list_agents_needing_callback_ping(
     pool: &SqlitePool,
     ping_interval_secs: u64,
@@ -95,6 +96,7 @@ pub async fn list_agents_needing_callback_ping(
         "SELECT DISTINCT {AGENT_COLUMNS_A}
          FROM agents a
          WHERE a.status = 'idle'
+           AND a.ephemeral_parent_id IS NULL
            AND EXISTS (
              SELECT 1 FROM callbacks c
              WHERE c.to_agent = a.id AND c.status = 'pending'
@@ -373,6 +375,26 @@ pub struct OutboundPendingCallback {
     /// Per-question list for batched asks (scalar `question` NULL then).
     pub sub_questions: Option<Vec<SubQuestion>>,
     pub response_queued: bool,
+}
+
+/// Whether the agent is still genuinely waiting on an ask of its own.
+/// Strictly `pending`: an answered-but-unread reply means the wait is over —
+/// counting it would defer a fork's answer on the very turn that reply lands,
+/// and nothing would wake it again.
+pub async fn has_pending_outbound_ask(
+    pool: &SqlitePool,
+    from_agent: &str,
+) -> Result<bool, sqlx::Error> {
+    let row: (i64,) = sqlx::query_as(
+        "SELECT EXISTS (
+           SELECT 1 FROM callbacks
+           WHERE sender_kind = 'agent' AND sender_id = ? AND status = 'pending'
+         )",
+    )
+    .bind(from_agent)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0 != 0)
 }
 
 pub async fn list_outbound_pending_callbacks(

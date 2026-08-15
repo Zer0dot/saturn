@@ -1,11 +1,11 @@
 //! send_message tool - queue messages to other agents.
 
 use super::{ToolContext, ToolResult};
-use crate::db::{self, AgentStatus, CallbackStatus, MessageSender, MessageType};
+use crate::db::{self, AgentStatus, MessageSender, MessageType};
 use crate::events::{self, SystemEvent};
 use genai::chat::Tool;
 use serde_json::{json, Value};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 pub fn tool() -> Tool {
     Tool::new("send_message")
@@ -129,136 +129,24 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     // Explicit workstream overrides the sender's auto-tag.
     let workstream = explicit_workstream.map(String::from).or(sender_workstream);
 
-    let (to_id, msg_type, urgency, cb_id) = if let Some(cb_id) = callback_id {
-        // Callback response — recipient derived from the callback record.
-        let callback = match db::get_callback(ctx.pool, cb_id).await {
-            Ok(Some(cb)) => cb,
-            Ok(None) => return ToolResult::Error(format!("Callback {} not found", cb_id)),
+    // Answering an ask: the callback record names the asker, so `to_agent` is
+    // ignored. Ephemeral forks never take this path — their turn's output IS
+    // the answer, harvested by the executor.
+    if let Some(cb_id) = callback_id {
+        let spawn_callback = match db::get_agent(ctx.pool, ctx.agent_id).await {
+            Ok(Some(a)) => a.spawn_callback_id,
+            Ok(None) => None,
             Err(e) => return ToolResult::Error(format!("DB error: {}", e)),
         };
-
-        if callback.to_agent.as_deref() != Some(ctx.agent_id) {
-            return ToolResult::Error("You are not responsible for this callback".into());
-        }
-        if callback.status != CallbackStatus::Pending {
-            return ToolResult::Error(format!("Callback already {:?}", callback.status));
-        }
-
-        // User/system askers have no inbox (SSE-only); agent-askers get inbox delivery.
-        let asker_agent = match &callback.asker {
-            MessageSender::User(asker_user_id) => {
-                if let Err(err) = fulfill_callback_with_payload(
-                    ctx,
-                    cb_id,
-                    payload,
-                    callback.options.clone().unwrap_or_default(),
-                    Some(SystemEvent::UserCallbackFulfilled {
-                        callback_id: cb_id.to_string(),
-                        user_id: asker_user_id.clone(),
-                        response: payload.to_string(),
-                        options: callback.options.clone().unwrap_or_default(),
-                    }),
-                    Some("auto-terminate hook failed after user-callback fulfill"),
-                )
-                .await
-                {
-                    return err;
-                }
-                return ToolResult::Success(serde_json::json!({
-                    "status": "responded",
-                    "callback_id": cb_id,
-                    "note": "Response delivered to the asking user via SSE; no inbox message (users don't have one)."
-                }));
-            }
-            MessageSender::System => {
-                // No inbox: the fulfill is the signal; auto-terminate reaps the fork.
-                if let Err(err) = fulfill_callback_with_payload(
-                    ctx,
-                    cb_id,
-                    payload,
-                    callback.options.clone().unwrap_or_default(),
-                    None,
-                    Some("auto-terminate hook failed after system-callback fulfill"),
-                )
-                .await
-                {
-                    return err;
-                }
-                return ToolResult::Success(serde_json::json!({
-                    "status": "responded",
-                    "callback_id": cb_id,
-                    "note": "System callback resolved; no inbox delivery (system asker)."
-                }));
-            }
-            MessageSender::Agent(id) => id.as_str(),
-        };
-
-        // to_agent is ignored for callback responses; the asker wins.
-        if let Some(explicit_to) = to_agent {
-            if explicit_to != asker_agent {
-                debug!(
-                    callback_id = %cb_id,
-                    explicit_to = %explicit_to,
-                    callback_from = %asker_agent,
-                    "send_message: to_agent ignored for callback response, using callback asker"
-                );
-            }
-        }
-
-        let to = asker_agent.to_string();
-
-        // Persists the answer; auto-terminate is deferred — sync_parked handles
-        // parked skill callbacks, others wait until the inbox response is durable.
-        if let Err(err) = fulfill_callback_with_payload(
-            ctx,
-            cb_id,
-            payload,
-            callback.options.clone().unwrap_or_default(),
-            None,
-            None,
-        )
-        .await
+        if let Some(rejection) =
+            reject_fork_answer(ctx.ephemeral_parent_id, spawn_callback.as_deref(), cb_id)
         {
-            return err;
+            return rejection;
         }
+        return answer_ask(ctx, cb_id, payload, &attachments, workstream.as_deref()).await;
+    }
 
-        // A sync use_skill caller reads response_payload directly, so suppress
-        // inbox delivery here (keyed per-callback; unrelated replies still deliver).
-        if crate::skills::sync_wait::is_awaited(ctx.sync_parked, cb_id) {
-            debug!(
-                callback_id = %cb_id,
-                fork_id = %ctx.agent_id,
-                "send_message: suppressing inbox delivery for synchronous skill callback"
-            );
-            if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
-                ctx.pool,
-                ctx.events,
-                ctx.workspace,
-                ctx.interrupt_map,
-                ctx.agent_id,
-                cb_id,
-            )
-            .await
-            {
-                tracing::warn!(
-                    callback_id = %cb_id,
-                    error = %e,
-                    "auto-terminate hook failed after sync-skill fulfill"
-                );
-            }
-            return ToolResult::Success(serde_json::json!({
-                "status": "responded",
-                "callback_id": cb_id,
-                "note": "Result delivered synchronously to the waiting caller; no inbox message."
-            }));
-        }
-        (
-            to,
-            MessageType::CallbackResponse,
-            db::Urgency::Normal,
-            Some(cb_id.to_string()),
-        )
-    } else {
+    let (to_id, msg_type, urgency, cb_id) = {
         // Non-callback message — to_agent is required.
         let Some(to_agent) = to_agent else {
             return ToolResult::Error(
@@ -351,55 +239,33 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     };
     // Signal BEFORE creating the message — create-first lets the dispatcher
     // install the turn's channel before the signal fires, aborting that turn.
-    // Urgent sends wake the recipient; callback answers always wake the asker
-    // (mirrors the user-answer and failure-notice paths).
-    if urgency.is_priority() || msg_type == MessageType::CallbackResponse {
+    if urgency.is_priority() {
         crate::interrupt::signal(
             ctx.interrupt_map,
             &to_id,
             crate::interrupt::InterruptCause::PriorityMessage,
         );
     }
-    // CallbackResponse delivery is liveness-conditional: the asker can be
-    // terminated after the fulfill CAS, and the fail sweep skips fulfilled rows.
-    let workstream_ref = workstream.as_deref();
-    let cb_id_ref = cb_id.as_deref();
-    let attachments_ref = attachments_opt.as_deref();
-    let created = if msg_type == MessageType::CallbackResponse {
-        db::create_message_if_recipient_active(
-            ctx.pool,
-            &sender,
-            &to_id,
-            msg_type.clone(),
-            urgency,
-            workstream_ref,
-            payload,
-            cb_id_ref,
-            attachments_ref,
-        )
-        .await
-    } else {
-        db::create_message(
-            ctx.pool,
-            &sender,
-            &to_id,
-            msg_type.clone(),
-            urgency,
-            workstream_ref,
-            payload,
-            cb_id_ref,
-            attachments_ref,
-        )
-        .await
-        .map(Some)
-    };
+    let created = db::create_message(
+        ctx.pool,
+        &sender,
+        &to_id,
+        msg_type.clone(),
+        urgency,
+        workstream.as_deref(),
+        payload,
+        cb_id.as_deref(),
+        attachments_opt.as_deref(),
+    )
+    .await;
+
     match created {
-        Ok(Some(msg)) => {
+        Ok(msg) => {
             events::emit(
                 ctx.events,
                 SystemEvent::MessageSent {
                     id: msg.id.clone(),
-                    sender: sender.clone(),
+                    sender,
                     to: to_id.clone(),
                     msg_type: msg_type.as_str().to_string(),
                     urgency: urgency.as_str().to_string(),
@@ -409,128 +275,79 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     attachments: attachments.clone(),
                 },
             );
-
-            // Terminate now — response is durable, so the parent will see it.
-            if msg_type == MessageType::CallbackResponse {
-                if let Some(ref fulfilled_cb) = cb_id {
-                    if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
-                        ctx.pool,
-                        ctx.events,
-                        ctx.workspace,
-                        ctx.interrupt_map,
-                        ctx.agent_id,
-                        fulfilled_cb,
-                    )
-                    .await
-                    {
-                        warn!(
-                            agent_id = %ctx.agent_id,
-                            error = %e,
-                            "auto-terminate after spawn callback failed"
-                        );
-                    }
-                }
-            }
-
             let mut response = json!({"status": "sent", "message_id": msg.id});
             if let Some(ref cb) = cb_id {
                 response["callback_id"] = json!(cb);
-            }
-            if msg_type == MessageType::CallbackRequest {
                 response["note"] = json!("Recipient must respond with this callback_id");
             }
             ToolResult::Success(response)
-        }
-        Ok(None) => {
-            // The hook still runs so a fork that won the CAS race reaps itself.
-            if let Some(ref fulfilled_cb) = cb_id {
-                if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
-                    ctx.pool,
-                    ctx.events,
-                    ctx.workspace,
-                    ctx.interrupt_map,
-                    ctx.agent_id,
-                    fulfilled_cb,
-                )
-                .await
-                {
-                    warn!(
-                        agent_id = %ctx.agent_id,
-                        error = %e,
-                        "auto-terminate after undeliverable callback response failed"
-                    );
-                }
-            }
-            ToolResult::Error(format!(
-                "Agent '{}' was terminated; response recorded on the callback but not delivered",
-                to_id
-            ))
         }
         Err(e) => ToolResult::Error(format!("DB error: {}", e)),
     }
 }
 
-/// Persists payload, flips to fulfilled, emits `CallbackFulfilled` before
-/// `follow_up_event` (SSE order-dependent); `auto_terminate_warn` failure just warns.
-async fn fulfill_callback_with_payload(
+/// A fork's own ask is answered by its turn output, delivered by the executor;
+/// honoring a `callback_id` for it would resolve the same ask twice. Callbacks
+/// it owes anyone else (a child's `request_callback`) still go through here.
+fn reject_fork_answer(
+    ephemeral_parent_id: Option<&str>,
+    spawn_callback_id: Option<&str>,
+    callback_id: &str,
+) -> Option<ToolResult> {
+    if ephemeral_parent_id.is_none() || spawn_callback_id != Some(callback_id) {
+        return None;
+    }
+    Some(ToolResult::Error(
+        "That is the ask you were forked to answer, and your reply text answers it. \
+         Write the answer as your response and end your turn."
+            .into(),
+    ))
+}
+
+/// Answer an ask this agent owes, via the shared delivery path.
+async fn answer_ask(
     ctx: &ToolContext<'_>,
     cb_id: &str,
     payload: &str,
-    options: Vec<String>,
-    follow_up_event: Option<SystemEvent>,
-    auto_terminate_warn: Option<&'static str>,
-) -> Result<(), ToolResult> {
-    // CAS-claim on `pending` backstops races — a lost claim means another path
-    // already owns delivery; bail without persisting or emitting.
-    match db::fulfill_callback(ctx.pool, cb_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(ToolResult::Error("Callback already resolved".to_string()));
-        }
-        Err(e) => {
-            return Err(ToolResult::Error(format!(
-                "Failed to fulfill callback: {}",
-                e
-            )));
-        }
-    }
-    if let Err(e) = db::set_callback_response_payload(ctx.pool, cb_id, payload).await {
-        // Nothing delivered yet — revert claim to pending; a retry re-claims
-        // cleanly and single-delivery still holds.
-        let _ = db::reopen_callback(ctx.pool, cb_id).await;
-        return Err(ToolResult::Error(format!(
-            "Failed to store response: {}",
-            e
-        )));
-    }
-    events::emit(
-        ctx.events,
-        SystemEvent::CallbackFulfilled {
-            id: cb_id.to_string(),
-            response: payload.to_string(),
-            options,
-        },
-    );
-    if let Some(event) = follow_up_event {
-        events::emit(ctx.events, event);
-    }
-    if let Some(warn_context) = auto_terminate_warn {
-        if let Err(e) = crate::lifecycle::maybe_auto_terminate_after_callback(
-            ctx.pool,
-            ctx.events,
-            ctx.workspace,
-            ctx.interrupt_map,
-            ctx.agent_id,
-            cb_id,
-        )
-        .await
-        {
-            warn!(callback_id = %cb_id, error = %e, "{}", warn_context);
-        }
-    }
-    Ok(())
-}
+    attachments: &[String],
+    workstream: Option<&str>,
+) -> ToolResult {
+    use crate::callback_answer::{answer_callback, AnswerCtx, Delivered};
 
+    let actx = AnswerCtx {
+        pool: ctx.pool,
+        events: ctx.events,
+        workspace: ctx.workspace,
+        interrupt_map: ctx.interrupt_map,
+        sync_parked: ctx.sync_parked,
+    };
+    let attachments = (!attachments.is_empty()).then_some(attachments);
+    match answer_callback(&actx, ctx.agent_id, cb_id, payload, attachments, workstream).await {
+        Ok(Delivered::Inbox { message_id }) => ToolResult::Success(
+            json!({"status": "responded", "callback_id": cb_id, "message_id": message_id}),
+        ),
+        Ok(Delivered::User) => ToolResult::Success(json!({
+            "status": "responded",
+            "callback_id": cb_id,
+            "note": "Response delivered to the asking user via SSE; no inbox message (users don't have one)."
+        })),
+        Ok(Delivered::System) => ToolResult::Success(json!({
+            "status": "responded",
+            "callback_id": cb_id,
+            "note": "System callback resolved; no inbox delivery (system asker)."
+        })),
+        Ok(Delivered::SyncSkill) => ToolResult::Success(json!({
+            "status": "responded",
+            "callback_id": cb_id,
+            "note": "Result delivered synchronously to the waiting caller; no inbox message."
+        })),
+        Ok(Delivered::RecipientGone { asker_title }) => ToolResult::Error(format!(
+            "Agent '{}' was terminated; response recorded on the callback but not delivered",
+            asker_title
+        )),
+        Err(e) => ToolResult::Error(e.to_string()),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,6 +417,27 @@ mod tests {
             signal_at < create_at,
             "interrupt::signal must precede db::create_message in exec \
              (signal@{signal_at} vs create@{create_at})"
+        );
+    }
+
+    /// A fork answering its OWN ask by tool would resolve it twice — the
+    /// executor delivers its turn output too. The refusal states the rule.
+    #[test]
+    fn a_fork_is_refused_only_for_the_ask_it_was_forked_to_answer() {
+        match reject_fork_answer(Some("parent"), Some("cb-spawn"), "cb-spawn") {
+            Some(ToolResult::Error(msg)) => assert!(
+                msg.contains("your reply text answers it"),
+                "the refusal must teach the replacement, got: {msg}"
+            ),
+            _ => panic!("a fork must not resolve its own spawn callback by tool"),
+        }
+        assert!(
+            reject_fork_answer(Some("parent"), Some("cb-spawn"), "cb-from-my-child").is_none(),
+            "a fork still owes callbacks it took on from its own children"
+        );
+        assert!(
+            reject_fork_answer(None, None, "cb-any").is_none(),
+            "persistent agents keep answering their asks via send_message"
         );
     }
 }

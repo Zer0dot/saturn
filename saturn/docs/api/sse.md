@@ -116,7 +116,7 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 {
   "type": "agent_terminated",
   "id": "uuid",
-  "reason": "expired | forced | ephemeral_completed | ephemeral_setup_failed | ephemeral_llm_error | ephemeral_orphaned | orphaned_skill_fork_after_restart"
+  "reason": "expired | forced | ephemeral_completed | ephemeral_setup_failed | ephemeral_llm_error | ephemeral_orphaned | ephemeral_no_answer | orphaned_skill_fork_after_restart"
 }
 ```
 
@@ -125,7 +125,8 @@ For ephemeral forks, `parent_id` mirrors the *target's* `parent_id` (not the ask
 - `"ephemeral_completed"`: ephemeral fork auto-terminated after its spawn callback was fulfilled
 - `"ephemeral_setup_failed"`: rollback after a failed ephemeral fork setup (`ask_agent`, user-ask, schedule fork)
 - `"ephemeral_llm_error"`: fork's turn hit a fatal LLM/provider error — terminated (spawn callback failed) instead of parked in `errored`, which forks can never leave
-- `"ephemeral_orphaned"`: boot-time reap of a fork whose auto-termination could no longer fire (errored, or spawn callback missing/already resolved)
+- `"ephemeral_orphaned"`: boot-time reap of a fork whose auto-termination could no longer fire (errored, spawn callback missing/already resolved, or idle with nothing left to dispatch)
+- `"ephemeral_no_answer"`: a fork's turn ended without producing an answer (tool-round cap, aborted compaction, empty completion, operator stop) — the ask fails rather than delivering silence
 - `"orphaned_skill_fork_after_restart"`: boot-time reap of a skill fork whose synchronous `use_skill` waiter died with the previous process
 
 Always preceded by `agent.status_changed { status: "terminated" }` so a single event stream carries both the status flip and the lifecycle marker. Persistent clients use the status-change to flip UI off "executing" without waiting for the (more semantically heavy) `agent.terminated` event.
@@ -532,7 +533,7 @@ Visualizers may use `purpose` to render credential asks with a lock affordance +
 }
 ```
 
-An agent forked another agent for a one-turn answer via the `ask_agent` tool. The fork inherits the target's history virtually (up to a snapshot rowid), answers via callback, and auto-terminates. Multiple parallel asks to the same target run as concurrent forks.
+An agent forked another agent for a one-turn answer via the `ask_agent` tool. The fork inherits the target's history virtually (up to a snapshot rowid), answers with its turn output, and auto-terminates. Multiple parallel asks to the same target run as concurrent forks.
 
 Visualizer guidance: render the fork (`fork_id`) as a dashed/translucent orbital satellite of `target_id`, plus a transient dotted "asked" edge from `asker_id` → `target_id` (NOT to the fork). Both fade on the matching `callback.fulfilled` / `callback.failed` + `agent.terminated`.
 

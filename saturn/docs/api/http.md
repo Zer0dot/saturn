@@ -776,7 +776,7 @@ Current dispatcher pause state. Visualizer uses this to render a "paused" banner
 
 ### POST /agents/{id}/ask
 
-Forks the target agent into a one-turn ephemeral responder that inherits the target's history, answers the user's question via callback, then auto-terminates. The target's permanent history is **not** touched. Multiple parallel asks against the same target run as concurrent forks.
+Forks the target agent into a one-turn ephemeral responder that inherits the target's history, answers the user's question with its turn output, then auto-terminates. The target's permanent history is **not** touched. Multiple parallel asks against the same target run as concurrent forks.
 
 **Request:**
 ```json
@@ -801,7 +801,7 @@ Forks the target agent into a one-turn ephemeral responder that inherits the tar
 
 **Status:** 202 (Accepted), 400 (`target_terminated` / `target_is_ephemeral_fork` / `setup_failed`), 401 (`unauthorized`), 404 (`target_not_found`), 500
 
-**Behavior:** Creates an ephemeral fork (auto-terminate on callback resolve), inserts a fork-specific system marker row in the fork's history, creates a user-asker callback (`asker = {kind: "user", id: current_user.id}`, `to_agent = fork.id`), pins it as the fork's spawn callback, and queues the question as a `CallbackRequest` message with `MessageSender::User(...)` sender. Emits `agent.spawned`, `callback.created`, `message.sent`, and `user.ask_agent` SSE events. The fork answers via the agent-side `send_message` tool with `callback_id` set; the response is persisted on the callback's `response_payload` column and emitted as `user.callback_fulfilled`. If the fork terminates before answering (any path), `user.callback_failed` fires.
+**Behavior:** Creates an ephemeral fork (auto-terminate on callback resolve), inserts a fork-specific system marker row in the fork's history, creates a user-asker callback (`asker = {kind: "user", id: current_user.id}`, `to_agent = fork.id`), pins it as the fork's spawn callback, and queues the question as a `CallbackRequest` message with `MessageSender::User(...)` sender. Emits `agent.spawned`, `callback.created`, `message.sent`, and `user.ask_agent` SSE events. **The fork answers with its ordinary turn output** — no tool call: when its turn ends (and it holds no callbacks of its own), the runtime takes what it wrote and resolves the ask with it, persisting it on the callback's `response_payload` column and emitting `user.callback_fulfilled`. The answer therefore streams live over `agent.stream_chunk` for the fork's id as it's written. `send_message` with a `callback_id` is rejected for forks. If the fork terminates before answering (any path), `user.callback_failed` fires.
 
 If the target is itself an ephemeral fork (`ephemeral_parent_id IS NOT NULL`), the request is rejected — forks are answer-only; ask the persistent target instead.
 
@@ -1431,7 +1431,7 @@ A **user** invokes a skill, hosted on agent `{id}`. This is the legitimate chann
 
 **Status:** 201, 400 (`invalid_mode` / `host_terminated` / `host_is_ephemeral_fork`), 403 (`user_invocation_disabled` — skill has `user-invocable: false`), 404 (`host_not_found` / `skill_not_found`), 401, 503 (`skills_disabled`), 500 (`fork_create_failed` / `setup_failed`).
 
-**Behavior:** Forks the host with `asker = {kind: "user", id: current_user.id}`, seeds the rendered skill procedure as a `from_label='system'` row, pins a user-asker spawn callback, and queues a trigger as a `CallbackRequest`. Emits `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`. The fork answers via `send_message` with the `callback_id`; the result is persisted on the callback's `response_payload` and emitted as `user.callback_fulfilled` (or `user.callback_failed` if the fork dies first). Honors `user_invocable` but NOT `disable_model_invocation`. On setup failure the fork is rolled back via `lifecycle::terminate`.
+**Behavior:** Forks the host with `asker = {kind: "user", id: current_user.id}`, seeds the rendered skill procedure as a `from_label='system'` row, pins a user-asker spawn callback, and queues a trigger as a `CallbackRequest`. Emits `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`. The fork answers with its ordinary turn output (no tool call); the result is persisted on the callback's `response_payload` and emitted as `user.callback_fulfilled` (or `user.callback_failed` if the fork dies first). Honors `user_invocable` but NOT `disable_model_invocation`. On setup failure the fork is rolled back via `lifecycle::terminate`.
 
 ---
 

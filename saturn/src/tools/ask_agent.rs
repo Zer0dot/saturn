@@ -1,7 +1,7 @@
 //! ask_agent tool - ephemerally ask another agent a question.
 //!
 //! Forks the target into a one-turn ephemeral responder that inherits its
-//! history via `ephemeral_history_snapshot_rowid`, answers via callback, then
+//! history via `ephemeral_history_snapshot_rowid`, answers with its turn output,
 //! auto-terminates — history stays untouched; parallel asks run as concurrent,
 //! non-serializing forks with a reduced toolset whose spawns cascade ephemeral.
 
@@ -24,9 +24,9 @@ pub fn tool() -> Tool {
             "Ask another agent a question — N parallel calls fan out as N concurrent forks; \
              target's permanent history is untouched. Default tool for any read-only query \
              (knowledge lookups, status checks, \"what do you know about X?\"). Each call \
-             forks the target with their current state, runs one turn, answers via callback, \
-             then the fork terminates. The target itself is never woken. Use `send_message` \
-             only when the target must remember the exchange.",
+             forks the target with their current state, runs one turn, and its reply text \
+             comes back to you; the fork then terminates. The target itself is never woken. \
+             Use `send_message` only when the target must remember the exchange.",
         )
         .with_schema(json!({
             "type": "object",

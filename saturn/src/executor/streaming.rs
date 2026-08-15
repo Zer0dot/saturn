@@ -22,6 +22,22 @@ use super::utilities::{
 };
 use super::{ExecutorContext, ExecutorError};
 
+/// How a turn finished. Only `Answered` leaves the model's own words as the
+/// last history row; the others end on executor-authored prose (or nothing),
+/// which must never be delivered as a fork's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnEnd {
+    Answered,
+    Interrupted(InterruptCause),
+    Aborted,
+}
+
+impl TurnEnd {
+    pub(super) fn is_interrupted(self) -> bool {
+        matches!(self, Self::Interrupted(_))
+    }
+}
+
 impl ExecutorContext {
     /// Builds the per-turn tool catalog (builtin + HTTP-integration +
     /// namespaced MCP tools) and the namespaced → `(integration_id, name)`
@@ -148,15 +164,14 @@ impl ExecutorContext {
         self.emit_interrupt_notice(agent_id, cause).await
     }
 
-    /// Streams LLM responses and executes tool calls in a loop. Returns
-    /// `Ok(true)` if interrupted, `Ok(false)` on normal completion.
+    /// Streams LLM responses and executes tool calls in a loop.
     pub(super) async fn run_tool_loop(
         &self,
         agent: &Agent,
         messages: &mut Vec<ChatMessage>,
         interrupt_rx: &mut watch::Receiver<Option<crate::interrupt::InterruptCause>>,
         github: Option<&GithubAuth>,
-    ) -> Result<bool, ExecutorError> {
+    ) -> Result<TurnEnd, ExecutorError> {
         // Resolved at turn start, refreshed mid-turn after any
         // `INTEGRATION_MUTATING_TOOLS` call so newly-attached integrations
         // become callable in the SAME turn.
@@ -166,6 +181,10 @@ impl ExecutorContext {
         // on integration-mutating tools) to avoid re-tokenizing ~25 schemas/round.
         let mut tools_def_tokens = context::count_tools_def_tokens(&tools_def);
         let mut final_text = String::new();
+        // Fail closed: only the branch that persists the model's own final
+        // turn flips this to `Answered`, so any exit path added later can't
+        // silently hand executor prose (or nothing) to a fork's asker.
+        let mut end = TurnEnd::Aborted;
         let max_tool_rounds = self.tools_config.max_tool_rounds;
         let send_message_dup_cap = self.tools_config.max_same_target_send_messages_per_turn;
         let mut tool_round = 0;
@@ -211,7 +230,7 @@ impl ExecutorContext {
             if let Some(cause) = cause_opt {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Turn interrupted");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
-                return Ok(true);
+                return Ok(TurnEnd::Interrupted(cause));
             }
 
             // If prompt tokens (messages + tools_def) hit threshold, compact
@@ -343,7 +362,7 @@ impl ExecutorContext {
             // lazily, so a dead network can surface as the FIRST stream item
             // error — phases A and B share one retry path.
             let mut retry = super::llm_retry::RetryState::default();
-            let mut interrupted = false;
+            let mut interrupted: Option<InterruptCause> = None;
 
             let stream_end = 'attempt: loop {
                 // Phase A: establish the stream connection, racing interrupt.
@@ -360,7 +379,7 @@ impl ExecutorContext {
                             .expect("interrupt::signal must always send Some(cause)");
                         info!(agent_id = %agent.id, tool_round, cause = ?cause, "LLM stream connection interrupted");
                         self.emit_interrupt_notice(&agent.id, cause).await?;
-                        return Ok(true);
+                        return Ok(TurnEnd::Interrupted(cause));
                     }
                 };
                 let stream_response = match stream_result {
@@ -381,7 +400,7 @@ impl ExecutorContext {
                             Some(cause) => {
                                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
                                 self.emit_interrupt_notice(&agent.id, cause).await?;
-                                return Ok(true);
+                                return Ok(TurnEnd::Interrupted(cause));
                             }
                         }
                     }
@@ -419,7 +438,7 @@ impl ExecutorContext {
                             &mut reasoning_buffer,
                         )
                         .await?;
-                        interrupted = true;
+                        interrupted = Some(cause);
                         break 'attempt None;
                     }
 
@@ -442,7 +461,7 @@ impl ExecutorContext {
                                 &mut reasoning_buffer,
                             )
                             .await?;
-                            interrupted = true;
+                            interrupted = Some(cause);
                             break 'attempt None;
                         }
                     };
@@ -533,7 +552,7 @@ impl ExecutorContext {
                                 Some(cause) => {
                                     info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
                                     self.emit_interrupt_notice(&agent.id, cause).await?;
-                                    return Ok(true);
+                                    return Ok(TurnEnd::Interrupted(cause));
                                 }
                             }
                         }
@@ -574,7 +593,7 @@ impl ExecutorContext {
                                 Some(cause) => {
                                     info!(agent_id = %agent.id, tool_round, cause = ?cause, "Interrupted during LLM reconnect backoff");
                                     self.emit_interrupt_notice(&agent.id, cause).await?;
-                                    return Ok(true);
+                                    return Ok(TurnEnd::Interrupted(cause));
                                 }
                             }
                         }
@@ -582,8 +601,8 @@ impl ExecutorContext {
                 }
             };
 
-            if interrupted {
-                return Ok(true);
+            if let Some(cause) = interrupted {
+                return Ok(TurnEnd::Interrupted(cause));
             }
 
             // Phase C: Extract final content from StreamEnd.
@@ -593,6 +612,7 @@ impl ExecutorContext {
                 Some(end) => end,
                 None => {
                     warn!(agent_id = %agent.id, "Stream ended without StreamEnd event");
+                    // Nothing was appended this round — no answer to harvest.
                     break;
                 }
             };
@@ -630,6 +650,8 @@ impl ExecutorContext {
                     );
                     self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                         .await?;
+                    // The one exit that leaves the model's own words last.
+                    end = TurnEnd::Answered;
                 } else {
                     // Fully-empty completion: nothing to persist, but the
                     // message still gets consumed — leave a diagnosable trace.
@@ -829,7 +851,7 @@ impl ExecutorContext {
             if let Some(cause) = tool_loop_interrupted {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Tool execution interrupted");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
-                return Ok(true);
+                return Ok(TurnEnd::Interrupted(cause));
             }
 
             // genai workaround: Binary content parts only serialize for
@@ -898,7 +920,7 @@ impl ExecutorContext {
             }
         }
 
-        Ok(false)
+        Ok(end)
     }
 }
 

@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{friendly_callback_reason, relative_time, truncate_text};
 use crate::helpers::markdown::render_markdown;
+use crate::models::StreamingState;
 use crate::models::{
     AgentNode, AskedQuestion, AskedQuestionStatus, AskedQuestionsState, Asker, CurrentUserState,
     DraftsState, GraphState, ToastKind, ToastState, UiState, UsersState, ASKED_PAGE_SIZE,
@@ -294,7 +295,7 @@ fn AskedQuestionCard(
                 }
             }
 
-            StatusBlock { status: question.status }
+            StatusBlock { status: question.status, fork_id: question.fork_id.clone() }
 
             // New forked agent arrives via SSE; focus it on success.
             if can_continue {
@@ -346,14 +347,52 @@ fn AskedQuestionCard(
 }
 
 #[component]
-fn StatusBlock(status: AskedQuestionStatus) -> Element {
+fn StatusBlock(status: AskedQuestionStatus, fork_id: String) -> Element {
+    // A fork's answer IS its output, so the live stream is the answer forming.
+    // Resolved cards skip the read so they stop re-rendering on stream chunks.
+    let streaming = use_context::<Signal<StreamingState>>();
+    let pending = matches!(status, AskedQuestionStatus::Pending);
+    let live = pending
+        .then(|| streaming.read().streams.get(&fork_id).cloned())
+        .flatten();
+
+    // `stream_end` clears the buffer at every tool round and just before the
+    // answer lands; holding the last text keeps the panel from blinking back
+    // to "thinking…" mid-answer. Reset when the card switches forks.
+    let mut last_seen = use_signal(String::new);
+    let mut shown_fork = use_signal(String::new);
+    if *shown_fork.read() != fork_id {
+        shown_fork.set(fork_id.clone());
+        last_seen.set(String::new());
+    }
+    if let Some(text) = live.as_ref().filter(|t| !t.trim().is_empty()) {
+        if *last_seen.read() != *text {
+            last_seen.set(text.clone());
+        }
+    }
+    let held = last_seen.read().clone();
+    let partial = pending.then_some(held).filter(|t| !t.is_empty());
+
     match status {
-        AskedQuestionStatus::Pending => rsx! {
-            div {
-                class: "px-3 py-2 border-t border-gray-700 bg-gray-900/40 text-xs text-blue-300 italic flex items-center gap-2",
-                span { class: "inline-block w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" }
-                "thinking…"
-            }
+        AskedQuestionStatus::Pending => match partial {
+            Some(text) if !text.trim().is_empty() => rsx! {
+                div {
+                    class: "px-3 py-2 border-t border-gray-700 bg-gray-900/40",
+                    div {
+                        class: "flex items-center gap-2 text-[10px] text-blue-300/80 uppercase tracking-wide mb-1",
+                        span { class: "inline-block w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" }
+                        "answering"
+                    }
+                    div { class: "text-sm text-gray-100 break-words whitespace-pre-wrap", "{text}" }
+                }
+            },
+            _ => rsx! {
+                div {
+                    class: "px-3 py-2 border-t border-gray-700 bg-gray-900/40 text-xs text-blue-300 italic flex items-center gap-2",
+                    span { class: "inline-block w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" }
+                    "thinking…"
+                }
+            },
         },
         AskedQuestionStatus::Resolved {
             response,

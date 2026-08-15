@@ -108,10 +108,10 @@ fn build_scout_brief(parent_title: &str, existing: &[(String, String)]) -> Strin
          - Do NOT pass `force`. If `create_skill` warns that a similar skill already exists, accept \
          that and create nothing.\n\
          - If nothing qualifies, create nothing — that's the common, correct outcome.\n\
-         When done (whether or not you created a skill), call `send_message` with your callback_id \
-         to finish. You terminate after responding.\n\n\
+         {ephemeral}\n\n\
          Existing skills (do not duplicate these):\n{skills}",
         parent = parent_title,
+        ephemeral = crate::fork_guidance::SCOUT_BRIEF_EPHEMERAL_LINE,
         skills = skills_block,
     )
 }
@@ -208,7 +208,8 @@ async fn setup_scout_fork(
         .await
         .map_err(|e| format!("scout brief insert failed: {}", e))?;
 
-    // System-asker callback: resolving it (send_message ack) fires auto-terminate.
+    // System-asker callback: the scout's turn output resolves it, which fires
+    // auto-terminate.
     let callback = db::create_callback(
         pool,
         &MessageSender::System,
@@ -229,7 +230,7 @@ async fn setup_scout_fork(
         .map_err(|e| format!("set_agent_spawn_callback_id failed: {}", e))?;
 
     let trigger = "Review the inherited history per your skill-scout brief above. Author at most \
-                   one skill if warranted, then call send_message with your callback_id to finish."
+                   one skill if warranted, then close with one line on what you did."
         .to_string();
     let sender = MessageSender::System;
     let msg = db::create_message(

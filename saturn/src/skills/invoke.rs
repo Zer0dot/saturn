@@ -104,12 +104,10 @@ pub fn build_fork_seed(
     };
     format!(
         "[SKILL EXECUTION: {name}]\n\
-         You are an ephemeral fork executing a skill. Follow the procedure below, \
-         then return your final result by calling send_message with the callback_id \
-         from your incoming message. You terminate after responding; any agents you \
-         spawn cascade-terminate with you.{tools}{files}\n\n\
+         {ephemeral}{tools}{files}\n\n\
          --- PROCEDURE ---\n{body}",
         name = skill_name,
+        ephemeral = crate::fork_guidance::SKILL_SEED_EPHEMERAL_LINE,
         tools = tools_line,
         files = files_line,
         body = rendered_body,
@@ -288,7 +286,9 @@ mod tests {
         assert!(seed.contains("[SKILL EXECUTION: release-notes]"));
         assert!(seed.contains("do the thing"));
         assert!(seed.contains("Bash, Read"));
-        assert!(seed.contains("send_message"));
+        // The seed must never teach a tool-based answer — the reply IS the result.
+        assert!(!seed.contains("send_message"));
+        assert!(seed.contains("that reply is what the caller receives"));
     }
 
     #[test]

@@ -109,11 +109,72 @@ async fn reap_terminates_errored_fork_and_fails_spawn_callback() {
 }
 
 #[tokio::test]
-async fn reap_skips_idle_fork_with_pending_spawn_callback() {
-    // Alive fork mid-ask: the callback ping wakes it, the reaper must not.
+async fn reap_skips_idle_fork_with_its_question_still_queued() {
+    // Alive fork mid-ask: the dispatcher will hand it the question, and its
+    // answer settles the callback. The reaper must not race that.
     let pool = test_pool().await;
     let asker = create_test_agent(&pool, "asker", None).await;
-    let (fork_id, _) = make_fork(&pool, &asker.id, "alive").await;
+    let (fork_id, cb_id) = make_fork(&pool, &asker.id, "alive").await;
+    db::create_message(
+        &pool,
+        &MessageSender::Agent(asker.id.clone()),
+        &fork_id,
+        db::MessageType::CallbackRequest,
+        db::Urgency::Normal,
+        None,
+        "q",
+        Some(&cb_id),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(reap(&pool).await, 0);
+    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
+    assert_eq!(fork.status, AgentStatus::Idle);
+}
+
+/// A fork answers only by taking a turn, and nothing pings one. Idle with an
+/// empty inbox and no outstanding ask of its own, it can never answer — so
+/// the reaper must free its asker instead of leaving it waiting forever.
+#[tokio::test]
+async fn reap_terminates_an_idle_fork_with_nothing_left_to_dispatch() {
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let (fork_id, cb_id) = make_fork(&pool, &asker.id, "stranded").await;
+
+    assert_eq!(reap(&pool).await, 1);
+    let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();
+    assert_eq!(fork.status, AgentStatus::Terminated);
+    let cb = db::get_callback(&pool, &cb_id).await.unwrap().unwrap();
+    assert_eq!(
+        cb.status,
+        db::CallbackStatus::Failed,
+        "the asker must learn the fork can't answer"
+    );
+}
+
+/// A fork waiting on help it delegated is woken by that reply — not stranded.
+#[tokio::test]
+async fn reap_skips_idle_fork_awaiting_its_own_delegated_ask() {
+    let pool = test_pool().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let helper = create_test_agent(&pool, "helper", None).await;
+    let (fork_id, _) = make_fork(&pool, &asker.id, "delegating").await;
+    db::create_callback(
+        &pool,
+        &MessageSender::Agent(fork_id.clone()),
+        Some(&helper.id),
+        60,
+        None,
+        Some("help me"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(reap(&pool).await, 0);
     let fork = db::get_agent(&pool, &fork_id).await.unwrap().unwrap();

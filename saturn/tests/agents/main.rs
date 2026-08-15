@@ -7,6 +7,7 @@ mod clear_all;
 mod continue_conversation;
 mod ephemeral_questions;
 mod ephemeral_spawn;
+mod fork_answers;
 mod lifecycle;
 mod orphaned_forks;
 mod restore;

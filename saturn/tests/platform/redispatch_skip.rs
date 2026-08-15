@@ -216,3 +216,97 @@ async fn answered_redispatch_skips_llm_and_marks_processed() {
     let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
     assert_eq!(history.len(), 2, "skip must not append history rows");
 }
+
+/// A fork's ask is settled by the executor, not by the fork — including on
+/// the re-dispatch fast path, where a prior attempt persisted the answer but
+/// died before delivering it. Without this the asker waits forever.
+#[tokio::test]
+async fn redispatch_of_an_answered_fork_still_delivers_its_answer() {
+    let pool = test_pool().await;
+    let server = wiremock::MockServer::start().await;
+    let asker = create_test_agent(&pool, "asker", None).await;
+    let target = create_test_agent(&pool, "target", None).await;
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        &target.title,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &target.id,
+        None,
+    )
+    .await
+    .unwrap();
+    let callback = db::create_callback(
+        &pool,
+        &db::MessageSender::Agent(asker.id.clone()),
+        Some(&fork.id),
+        60,
+        None,
+        Some("where are the tapes?"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    db::set_agent_spawn_callback_id(&pool, &fork.id, &callback.id)
+        .await
+        .unwrap();
+    let message = create_test_message(&pool, &fork.id, "where are the tapes?").await;
+
+    // Prior attempt persisted the question and the fork's answer, then died.
+    db::append_history_message(
+        &pool,
+        &fork.id,
+        &ChatMessage::user("where are the tapes?"),
+        Some(&message.id),
+        Some("user:u1:Test"),
+    )
+    .await
+    .unwrap();
+    db::append_history_message(
+        &pool,
+        &fork.id,
+        &ChatMessage::assistant("in the basement"),
+        None,
+        Some("self"),
+    )
+    .await
+    .unwrap();
+
+    let ctx = executor_for(
+        pool.clone(),
+        format!("{}/", server.uri()),
+        "ollama::llama3.2",
+    );
+    let fork = db::get_agent(&pool, &fork.id).await.unwrap().unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    ctx.execute(fork.clone(), rx)
+        .await
+        .expect("skip path must complete cleanly");
+
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "no LLM request may be issued for an already-answered batch"
+    );
+    let resolved = db::get_callback(&pool, &callback.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved.status,
+        db::CallbackStatus::Fulfilled,
+        "the executor must settle the fork's ask"
+    );
+    assert_eq!(
+        resolved.response_payload.as_deref(),
+        Some("in the basement")
+    );
+    let reaped = db::get_agent(&pool, &fork.id).await.unwrap().unwrap();
+    assert_eq!(reaped.status, db::AgentStatus::Terminated);
+}

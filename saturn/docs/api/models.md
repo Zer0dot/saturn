@@ -218,7 +218,7 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 
 - `{"kind": "agent", "id": "<agent_id>"}` — agent asking. Set for `ask_user`, `ask_agent`, and `spawn_agent + request_callback=true` callbacks.
 - `{"kind": "user", "id": "<user_id>"}` — user asking. Set for `POST /agents/{id}/ask` callbacks. The fork's response is delivered via SSE (`user.callback_fulfilled`) and persisted on `response_payload`, since users have no inbox.
-- `{"kind": "system"}` — system asking. Used by ephemeral-schedule fork spawn callbacks: the fork resolves the callback to terminate; fulfillment emits `CallbackFulfilled` SSE and fires the auto-terminate hook, with no inbox delivery (system has no inbox).
+- `{"kind": "system"}` — system asking. Used by ephemeral-schedule fork spawn callbacks: the fork's turn output resolves the callback and terminates it; fulfillment emits `CallbackFulfilled` SSE and fires the auto-terminate hook, with no inbox delivery (system has no inbox).
 
 **Responder side:**
 
@@ -234,7 +234,7 @@ A tagged enum identifying who sent a message. Used in both the `Message` model a
 - `sub_questions`: a **batched** `ask_user` (2+ questions in one call) carries the full set here as an array of `{"question", "options"}` objects, in order; `null` for single-question and agent-to-agent callbacks. When set, `question`/`options` are `null`. The user answers the whole batch at once (one combined `callback_response` pairing each question to its answer); the answer payload is a JSON `[{"question", "answer"}, …]` array. Each entry's `options` is empty for a free-form sub-question.
 - `purpose`: server-side intent that drives special handling on fulfillment. Today's values: `"integration_credential"` (HTTP integration credential collection), `"mcp_credential"` (one per env var the MCP server needs), `"watcher_credential"` (watcher poll-command env credential). `null` for plain `ask_user`. Visualizers should render non-null `_credential` values with masked input + a lock affordance; encryption-at-rest is server-side regardless.
 - `purpose_ref`: referenced entity id when `purpose` is set (integration_id for credential callbacks)
-- `response_payload`: the fork's answer when the asker is a user. `null` until fulfilled. Populated by the `send_message` tool when responding to a user-asker callback.
+- `response_payload`: the fork's answer when the asker is a user. `null` until fulfilled. Populated by `callback_answer` — from a fork's turn output, or from the `send_message` tool when a persistent agent answers.
 - `resolved_at`: unix secs when `status` left `pending` (fulfilled or failed); `null` while pending.
 - `fail_reason`: wire reason string when `status == "failed"` (e.g. `message_deleted`, `responder_terminated`, `responder_stopped`, `asker_terminated`); `null` otherwise.
 - `target_id`: the **persistent** target agent the callback was asked of — the responder fork's `ephemeral_parent_id` (or `to_agent` itself for a non-fork responder; `null` for user-facing callbacks). Lets clients filter "asks of agent X" without joining through forks. Populated on `GET /callbacks/{id}`, `GET /callbacks`, and `GET /agents/{id}/asked-questions`; `null` on the legacy `/callbacks/asked` + `/callbacks/pending` aliases.

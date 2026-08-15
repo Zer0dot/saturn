@@ -1,12 +1,44 @@
 use crate::context;
 use crate::db::{self, Agent};
 use crate::events::{self, SystemEvent};
+use genai::chat::{ChatMessage, ChatRole};
 use tracing::{debug, info, warn};
 
 use super::setup::BatchItem;
+use super::streaming::TurnEnd;
 use super::{ExecutorContext, ExecutorError};
 
 impl ExecutorContext {
+    /// Hand the turn's outcome to the fork-ask settlement: only a model-
+    /// authored turn carries an answer. An interrupted turn settles nothing —
+    /// the fork keeps its ask and the stop/priority path owns what follows.
+    pub(super) async fn settle_fork_ask(
+        &self,
+        agent: &Agent,
+        end: TurnEnd,
+    ) -> Result<(), ExecutorError> {
+        if agent.ephemeral_parent_id.is_none() || !settles_this_turn(end) {
+            return Ok(());
+        }
+        let answer = match end {
+            // An empty turn is silence, not an answer: deliver nothing and
+            // let the asker be told instead.
+            TurnEnd::Answered => last_assistant_text(&self.pool, &agent.id).await?,
+            // Aborted turns end on executor prose (tool-round cap, compaction
+            // bail) or nothing at all — never the model's answer.
+            _ => None,
+        };
+        let ctx = crate::callback_answer::AnswerCtx {
+            pool: &self.pool,
+            events: &self.events,
+            workspace: &self.workspace_config,
+            interrupt_map: &self.interrupt_map,
+            sync_parked: &self.sync_parked,
+        };
+        crate::callback_answer::settle_fork_ask(&ctx, agent, answer.as_deref()).await?;
+        Ok(())
+    }
+
     /// Step 5: mark batch processed, emit MessageProcessed events, run post-turn compaction.
     pub(super) async fn post_turn_cleanup(
         &self,
@@ -37,6 +69,13 @@ impl ExecutorContext {
             "Agent {} finished {} batched message(s)",
             agent.id, batch_len
         );
+
+        // Forks usually terminate on the answer this turn just delivered, so
+        // compacting now can burn an LLM call on a dead agent; the rare
+        // multi-turn fork is covered by pre-turn compaction.
+        if agent.ephemeral_parent_id.is_some() {
+            return Ok(());
+        }
 
         // Compact now so the next message doesn't wait.
         let (history, token_count) =
@@ -167,5 +206,161 @@ impl ExecutorContext {
                 agent_id: agent_id.to_string(),
             },
         );
+    }
+}
+
+/// Whether this turn ends the fork's chance to answer. A priority interrupt
+/// merges into its next turn, so the ask stays open; every other ending is
+/// terminal for the fork, and leaving the ask unsettled strands the asker.
+fn settles_this_turn(end: TurnEnd) -> bool {
+    match end {
+        TurnEnd::Interrupted(cause) => !cause.is_silent_merge(),
+        TurnEnd::Answered | TurnEnd::Aborted => true,
+    }
+}
+
+/// The text of the agent's own last turn — what it "said" this round. `None`
+/// when the turn said nothing (tool row, inbound message, reasoning-only
+/// completion): silence is not an answer anyone can use.
+async fn last_assistant_text(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+) -> Result<Option<String>, ExecutorError> {
+    let Some((json, from_label)) = db::latest_history_entry(pool, agent_id).await? else {
+        return Ok(None);
+    };
+    if from_label.as_deref() != Some("self") {
+        return Ok(None);
+    }
+    let Ok(msg) = serde_json::from_str::<ChatMessage>(&json) else {
+        return Ok(None);
+    };
+    if msg.role != ChatRole::Assistant {
+        return Ok(None);
+    }
+    let text: Vec<&str> = msg.content.iter().filter_map(|p| p.as_text()).collect();
+    let text = text.join("\n").trim().to_string();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use genai::chat::{MessageContent, ToolResponse};
+
+    async fn mem_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        pool
+    }
+
+    async fn agent(pool: &sqlx::SqlitePool) -> String {
+        db::create_agent(pool, "Scribe", None, None, None, None, None, None, false)
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn append(pool: &sqlx::SqlitePool, id: &str, msg: &ChatMessage, from: &str) {
+        db::append_history_message(pool, id, msg, None, Some(from))
+            .await
+            .unwrap();
+    }
+
+    /// Nothing pings a fork any more, so the only turn that may leave its ask
+    /// open is the one that merges into the fork's next turn.
+    #[test]
+    fn only_a_priority_merge_leaves_the_ask_open() {
+        use crate::interrupt::InterruptCause;
+
+        assert!(!settles_this_turn(TurnEnd::Interrupted(
+            InterruptCause::PriorityMessage
+        )));
+        for end in [
+            TurnEnd::Answered,
+            TurnEnd::Aborted,
+            TurnEnd::Interrupted(InterruptCause::OperatorStop),
+            TurnEnd::Interrupted(InterruptCause::Terminated),
+        ] {
+            assert!(
+                settles_this_turn(end),
+                "{end:?} ends the fork — its ask must not be left open"
+            );
+        }
+    }
+
+    /// The executor is the only thing that settles a fork's ask now: both the
+    /// normal turn and the already-answered re-dispatch must call it, and the
+    /// normal one before cleanup, or a crash window drops the answer.
+    #[test]
+    fn every_turn_path_settles_the_fork_ask() {
+        let src = include_str!("mod.rs");
+        let fast_path = src
+            .find("Batch already persisted and answered by a prior attempt")
+            .expect("re-dispatch fast path must exist");
+        let fast_settle = src[fast_path..]
+            .find("settle_fork_ask")
+            .expect("the re-dispatch fast path must settle the fork's ask");
+        assert!(
+            !src[fast_path..fast_path + fast_settle].contains("post_turn_cleanup"),
+            "the fast path must settle before it returns through cleanup"
+        );
+        let loop_at = src
+            .find("run_tool_loop(&agent")
+            .expect("the tool loop call must exist");
+        let settle_at = src[loop_at..]
+            .find("settle_fork_ask")
+            .expect("a normal turn must settle the fork's ask");
+        let cleanup_at = src[loop_at..]
+            .find("post_turn_cleanup(&agent")
+            .expect("post_turn_cleanup must follow the tool loop");
+        assert!(
+            settle_at < cleanup_at,
+            "settle must precede post_turn_cleanup so a crash can't drop the answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn harvests_the_agents_own_last_text() {
+        let pool = mem_pool().await;
+        let id = agent(&pool).await;
+        append(&pool, &id, &ChatMessage::user("what color?"), "user:u1:t").await;
+        append(&pool, &id, &ChatMessage::assistant("  blue  "), "self").await;
+
+        let answer = last_assistant_text(&pool, &id).await.unwrap();
+        assert_eq!(
+            answer.as_deref(),
+            Some("blue"),
+            "the reply is the answer, trimmed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_ending_on_a_tool_row_yields_no_answer() {
+        let pool = mem_pool().await;
+        let id = agent(&pool).await;
+        append(&pool, &id, &ChatMessage::assistant("working"), "self").await;
+        let tool = ChatMessage::tool(MessageContent::from_tool_responses(vec![
+            ToolResponse::new("call-1", "{}"),
+        ]));
+        append(&pool, &id, &tool, "self").await;
+
+        let answer = last_assistant_text(&pool, &id).await.unwrap();
+        assert!(
+            answer.is_none(),
+            "a tool row is not something the agent said"
+        );
+    }
+
+    /// An inbound message is the last row when a turn produced no output at
+    /// all; it is the asker's own words and must never echo back as an answer.
+    #[tokio::test]
+    async fn an_inbound_message_is_never_harvested() {
+        let pool = mem_pool().await;
+        let id = agent(&pool).await;
+        append(&pool, &id, &ChatMessage::user("what color?"), "user:u1:t").await;
+
+        let answer = last_assistant_text(&pool, &id).await.unwrap();
+        assert!(answer.is_none(), "the question is not the answer");
     }
 }

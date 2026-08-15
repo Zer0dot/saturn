@@ -115,7 +115,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
     let args = repaired.as_ref().unwrap_or(args);
     if ephemeral_tool_denied(name, ctx.ephemeral_parent_id.is_some(), ctx.is_skill_scout) {
         return ToolResult::Error(format!(
-            "Tool '{}' is unavailable to ephemeral forks. You're a one-turn responder, not a state-changer — answer your callback via send_message and finish your turn. Read-only tools (read_file, bash, web_search, ask_agent, search_agents, etc.) remain available.",
+            "Tool '{}' is unavailable to ephemeral forks. You're a one-turn responder, not a state-changer — write your answer as your reply and end your turn; it goes back to whoever asked. Read-only tools (read_file, bash, web_search, ask_agent, search_agents, etc.) remain available.",
             name
         ));
     }

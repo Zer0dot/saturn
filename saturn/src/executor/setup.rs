@@ -86,7 +86,12 @@ impl ExecutorContext {
                 payload_preview = %truncate(&message.payload, 200),
                 "Processing message"
             );
-            let user_parts = build_user_content(&message, &sender_title);
+            // Only a fork's own spawn ask is answered by its output.
+            let spawn_ask = agent
+                .ephemeral_parent_id
+                .as_ref()
+                .and(agent.spawn_callback_id.as_deref());
+            let user_parts = build_user_content(&message, &sender_title, spawn_ask);
             items.push(BatchItem {
                 message,
                 user_parts,

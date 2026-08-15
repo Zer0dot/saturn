@@ -245,3 +245,39 @@ async fn get_pending_callback_details_respects_delegator_grace() {
         "details must surface the callback once delegator grace elapses"
     );
 }
+
+/// A fork answers by taking a turn, and its answer is delivered by the
+/// executor — a ping would only teach it to reach for a tool it can't use.
+#[tokio::test]
+async fn ephemeral_forks_are_never_pinged() {
+    let pool = crate::common::test_pool().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let target = crate::common::create_test_agent(&pool, "target", None).await;
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        &target.title,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &target.id,
+        None,
+    )
+    .await
+    .unwrap();
+    let cb_id = insert_pending_callback(&pool, &asker.id, &fork.id, 3600).await;
+    db::set_agent_spawn_callback_id(&pool, &fork.id, &cb_id)
+        .await
+        .unwrap();
+
+    let agents = db::list_agents_needing_callback_ping(&pool, 30)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    assert!(
+        !ids.contains(&fork.id.as_str()),
+        "an ephemeral fork must never be pinged (got: {ids:?})"
+    );
+}

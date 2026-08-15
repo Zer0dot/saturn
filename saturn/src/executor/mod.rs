@@ -7,6 +7,7 @@ mod message_builder;
 mod prompt;
 mod setup;
 mod streaming;
+use streaming::TurnEnd;
 mod utilities;
 
 pub use setup::check_provider_key_required;
@@ -312,15 +313,20 @@ impl ExecutorContext {
                     batch_len = batch.len(),
                     "Batch already persisted and answered by a prior attempt; skipping LLM call"
                 );
+                // The prior attempt may have died before delivering; the CAS
+                // claim makes a second settle a no-op if it didn't.
+                self.settle_fork_ask(&agent, TurnEnd::Answered).await?;
                 return self.post_turn_cleanup(&agent, &batch, false).await;
             }
         }
 
-        let interrupted = self
+        let end = self
             .run_tool_loop(&agent, &mut messages, &mut interrupt_rx, github.as_ref())
             .await?;
 
-        self.post_turn_cleanup(&agent, &batch, interrupted).await
+        self.settle_fork_ask(&agent, end).await?;
+        self.post_turn_cleanup(&agent, &batch, end.is_interrupted())
+            .await
     }
 }
 

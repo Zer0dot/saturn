@@ -294,6 +294,64 @@ pub async fn create_ephemeral_agent(
     })
 }
 
+/// Whether a history row is the fork's own ephemeral notice. Matched by
+/// opening sentence: the row was written by whatever binary spawned the fork,
+/// which may predate a reword.
+fn is_fork_notice(message_json: &str) -> bool {
+    let Ok(msg) = serde_json::from_str::<ChatMessage>(message_json) else {
+        return false;
+    };
+    if msg.role != ChatRole::System {
+        return false;
+    }
+    msg.content.iter().any(|part| {
+        part.as_text().is_some_and(|text| {
+            crate::fork_guidance::FORK_GUIDANCE_PREFIXES
+                .iter()
+                .any(|prefix| text.trim_start().starts_with(prefix))
+        })
+    })
+}
+
+/// Skill and scout seeds carry the procedure the promoted agent still needs,
+/// so only their one-turn sentence is cut. `None` when nothing matched.
+fn strip_one_turn_sentence(message_json: &str) -> Option<String> {
+    use crate::fork_guidance::{SCOUT_BRIEF_EPHEMERAL_LINE, SKILL_SEED_EPHEMERAL_LINE};
+
+    let Ok(mut msg) = serde_json::from_str::<ChatMessage>(message_json) else {
+        return None;
+    };
+    if msg.role != ChatRole::System {
+        return None;
+    }
+    let mut changed = false;
+    let parts: Vec<genai::chat::ContentPart> = std::mem::take(&mut msg.content)
+        .into_iter()
+        .map(|part| {
+            let genai::chat::ContentPart::Text(text) = &part else {
+                return part;
+            };
+            let mut cut = text.clone();
+            for line in [SKILL_SEED_EPHEMERAL_LINE, SCOUT_BRIEF_EPHEMERAL_LINE] {
+                if cut.contains(line) {
+                    cut = cut.replace(line, "");
+                    changed = true;
+                }
+            }
+            if changed {
+                genai::chat::ContentPart::Text(cut.replace("\n\n\n", "\n\n"))
+            } else {
+                part
+            }
+        })
+        .collect();
+    if !changed {
+        return None;
+    }
+    msg.content = MessageContent::from_parts(parts);
+    serde_json::to_string(&msg).ok()
+}
+
 /// Materialize an ephemeral fork into a persistent agent: copies its
 /// effective conversation into fresh settled (`message_id = NULL`) rows.
 /// Caller pre-checks revivable shape + name availability.
@@ -357,8 +415,9 @@ pub async fn materialize_persistent_fork(
         rows.append(&mut parent_rows);
     }
 
-    // (2) The fork's own rows, verbatim — never drop `system` rows here: a
-    // mid-turn compaction collapses the whole turn into one system summary row.
+    // (2) The fork's own rows, minus its "you will terminate" notice — the one
+    // row promotion falsifies. Other `system` rows stay: a mid-turn compaction
+    // collapses the whole turn into one system summary row.
     let own_rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
         "SELECT message_json, from_label, created_at FROM agent_history
          WHERE agent_id = ? ORDER BY rowid ASC",
@@ -366,13 +425,23 @@ pub async fn materialize_persistent_fork(
     .bind(&fork.id)
     .fetch_all(&mut *tx)
     .await?;
-    rows.extend(own_rows);
+    rows.extend(
+        own_rows
+            .into_iter()
+            .filter(|(json, _, _)| !is_fork_notice(json))
+            .map(|(json, from_label, created_at)| {
+                let json = strip_one_turn_sentence(&json).unwrap_or(json);
+                (json, from_label, created_at)
+            }),
+    );
 
-    // (3) Final `system` row: continuation notice, most-recent by rowid and
-    // created_at, superseding the inherited "you will terminate" guidance.
+    // (3) Final `system` row: continuation notice, last by rowid (the order
+    // history is read in), replacing the dropped one.
     let notice = ChatMessage {
         role: ChatRole::System,
-        content: MessageContent::from_text(crate::fork_guidance::CONTINUATION_NOTICE),
+        content: MessageContent::from_text(crate::fork_guidance::continuation_notice(
+            source.as_ref().map(|s| s.title.as_str()),
+        )),
         options: None,
     };
     let notice_json = serde_json::to_string(&notice).map_err(|e| {
@@ -674,9 +743,9 @@ pub async fn pending_skill_fork_ids(pool: &SqlitePool) -> Result<Vec<String>, sq
 
 /// Ephemeral forks whose spawn-callback auto-termination can never fire:
 /// errored (forks are never redispatched or retried), spawn callback never
-/// pinned, or spawn callback already resolved. Idle forks with a pending
-/// spawn callback are excluded — the callback ping wakes those. Boot-only:
-/// assumes stuck-executing reset ran and no fork setup is in flight.
+/// pinned, spawn callback already resolved, or idle with nothing left to
+/// dispatch — a fork only answers by taking a turn, and nothing pings one.
+/// Boot-only: assumes stuck-executing reset ran and no fork setup is in flight.
 pub async fn list_orphaned_forks(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::Error> {
     sqlx::query_as::<_, AgentRow>(&format!(
         "SELECT {AGENT_COLUMNS_A}
@@ -687,7 +756,15 @@ pub async fn list_orphaned_forks(pool: &SqlitePool) -> Result<Vec<Agent>, sqlx::
                 OR a.spawn_callback_id IS NULL
                 OR NOT EXISTS (
                     SELECT 1 FROM callbacks c
-                    WHERE c.id = a.spawn_callback_id AND c.status = 'pending'))"
+                    WHERE c.id = a.spawn_callback_id AND c.status = 'pending')
+                OR (a.status = 'idle'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM messages m
+                        WHERE m.to_agent = a.id AND m.processed = 0)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM callbacks o
+                        WHERE o.sender_kind = 'agent' AND o.sender_id = a.id
+                          AND o.status = 'pending')))"
     ))
     .fetch_all(pool)
     .await

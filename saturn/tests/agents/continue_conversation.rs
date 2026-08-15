@@ -164,10 +164,15 @@ async fn continue_materializes_independent_persistent_agent() {
         blob.contains("what color is the sky?"),
         "the asked question must carry over"
     );
-    // Provenance kept: original ephemeral marker stays in history.
+    // The fork's own "you will terminate" notice is false once promoted.
     assert!(
-        blob.contains("ephemeral fork answering one question"),
-        "fork provenance (the original guidance marker) should be preserved: {blob}"
+        !blob.contains("ephemeral fork answering one question"),
+        "the fork notice must be dropped on promotion: {blob}"
+    );
+    // Provenance moves to the continuation notice, which names the source.
+    assert!(
+        blob.contains("ephemeral fork of 'Cartographer'"),
+        "the notice must name the agent this fork came from: {blob}"
     );
     // Corrected by an appended continuation notice as the final row.
     assert!(
@@ -278,6 +283,60 @@ async fn continue_explicit_title_collision_is_409() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["code"], "name_collision");
+}
+
+/// A skill fork's seed carries the procedure it ran, so promotion keeps the
+/// seed but cuts its "you terminate after this" sentence — otherwise the
+/// promoted agent reads it alongside a notice saying the opposite.
+#[tokio::test]
+async fn continue_keeps_a_skill_seed_but_drops_its_one_turn_sentence() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let source = crate::common::create_test_agent(&pool, "Deployer", None).await;
+    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
+        .await
+        .unwrap();
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        &source.title,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &source.id,
+        snapshot,
+    )
+    .await
+    .unwrap();
+    let seed = saturn::skills::invoke::build_fork_seed(
+        "release-notes",
+        "Collect the merged PRs and write the notes.",
+        &[],
+        None,
+    );
+    append(&pool, &fork.id, ChatRole::System, &seed, "system").await;
+
+    let resp = app
+        .clone()
+        .oneshot(continue_req(&fork.id, &cookie, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: serde_json::Value = {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let blob = history_blob(&pool, body["id"].as_str().unwrap()).await;
+
+    assert!(
+        blob.contains("Collect the merged PRs"),
+        "the procedure must survive promotion: {blob}"
+    );
+    assert!(
+        !blob.contains("you terminate after it"),
+        "the one-turn sentence must be cut: {blob}"
+    );
 }
 
 #[tokio::test]
@@ -676,7 +735,7 @@ async fn continue_rejects_an_invalid_explicit_title() {
 }
 
 #[tokio::test]
-async fn continue_keeps_schedule_provenance_and_appends_notice_last() {
+async fn continue_drops_schedule_notice_and_appends_notice_last() {
     // A schedule fork's distinct marker is kept as provenance, and the
     // continuation notice is appended as the FINAL row (read most recently).
     let (app, pool, cookie) = crate::common::test_app_authed().await;
@@ -738,10 +797,9 @@ async fn continue_keeps_schedule_provenance_and_appends_notice_last() {
         blob.contains("trigger handled"),
         "the fork's work must survive"
     );
-    // Provenance: the schedule marker is kept, not dropped.
     assert!(
-        blob.contains("ephemeral schedule fork"),
-        "the schedule guidance marker should be preserved as provenance: {blob}"
+        !blob.contains("ephemeral schedule fork"),
+        "the schedule notice must be dropped on promotion: {blob}"
     );
     // The continuation notice is the final row (history_blob is oldest-first).
     let last_line = blob.lines().next_back().unwrap_or_default();

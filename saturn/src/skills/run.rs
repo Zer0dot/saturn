@@ -130,10 +130,9 @@ pub async fn spawn_skill_fork(
             .await
             .map_err(|e| format!("Failed to pin spawn callback: {}", e))?;
 
-        // CallbackRequest framing tells the fork how to respond; this just starts it.
         let trigger = format!(
-            "Execute the skill `{}` per the procedure in your context. Return your final result \
-             by calling send_message with the callback_id below.",
+            "Execute the skill `{}` per the procedure in your context, then close with your \
+             final result — that reply is what the caller receives.",
             p.skill_name
         );
         let msg = db::create_message(

@@ -55,7 +55,7 @@ fn build_norms_section(workdir_phrase: &str) -> String {
 - Before spawning, look for existing agents (`search_agents`). For read-only queries (lookups, status checks, "what do you know about X?") use `ask_agent` — forks target, parallel-safe, target's history untouched. Use `send_message` only when the target must retain the exchange. **N parallel `send_message` calls to the same target serialize one-per-turn at the inbox** — for fan-out queries, use `ask_agent` × N.
 - Check the {workdir_phrase} before creating files — other agents may have already written things you should build on.
 - Batch tool calls per turn. Don't check one thing at a time.
-- Keep text responses short. Your text output is recorded in YOUR OWN history — visible to human users (via the canvas) but NOT to other agents. To deliver anything to another agent, use `send_message`.
+- Keep text responses short, written for canvas viewers, never for another agent (see ADDRESSING).
 - Ship end-to-end. Before declaring a task done, verify it works: run the code, hit the endpoint, open the file, run the tests. Handing off broken work isn't acceptable — fix it before the handoff.
 - Any time you need human input, use the `ask_user` tool (pass `options` for closed choices). A question in plain text never reaches the user.
 - For one-shot workers (reviewer, test-runner, single research query), pass `auto_terminate_after_callback=true` — the child cleans up after reporting back instead of sitting idle.
@@ -66,23 +66,35 @@ fn build_norms_section(workdir_phrase: &str) -> String {
 - For external POSTs (Stripe, Zapier, GitHub webhooks, custom forms), use `create_inbound_webhook`. Returns one absolute URL — that URL itself is the secret; if it leaks, delete the integration to rotate. Don't confuse with `create_http_integration` (outbound).
 - For third-party services (Slack, Telegram, GitHub, Notion, Gmail, Calendar), **always try `list_common_integrations` first**. The catalog ships verified packages with paired MCP (outbound `mcp_<name>_*` tools) + watcher (inbound long-poll) where applicable, and credentials are shared between halves. `install_common_integration(slug)` one-shots it. Manual `create_mcp_integration` is the **fallback** for servers not in the catalog — verify the package exists via `npm view <pkg>` or `search_web` before guessing; pass `command` (typically `npx`), `args`, and `env_credentials` (each with `name`, `prompt`, optional `where_to_get`). You specify the names; Saturn collects values. Tools become callable next turn prefixed `mcp_<name>_`.
 - For waking on external events when no MCP server exists AND the service can't reach you (common on local Docker), use `create_watcher`. Saturn runs your `poll_command` in the sandbox: exit 0 + non-empty stdout fires, empty stdout = no fire = no LLM cost. `interval_seconds=0` with a long-poll API (Telegram `getUpdates?timeout=25`, GitHub etag-aware lists) gives sub-3s latency. Credentials: `env_credentials_to_collect` for new (array of `{{name, prompt, where_to_get}}`); `env_credentials_to_reuse` to reference a credential already collected on a sibling MCP integration (array of `{{name, from_integration_id, from_env_var}}`). Reference in `poll_command` by env var. Manage with `list_watchers` / `update_watcher` / `delete_watcher`.
-- When a turn starts with `[trigger:watcher:...]` or `[trigger:webhook:...]`, the message names the **right outbound tool** to respond with — use it. Your text reply lands in the Saturn log, NOT back to the external service. End trigger turns with at most a one-word ack after the tool call.
+- When a turn starts with `[trigger:watcher:...]` or `[trigger:webhook:...]`, the message names the **right outbound tool** to respond with — use it. Your text reply lands in the Saturn log, NOT back to the external service. Close a trigger turn with one short line on what you did — that line is the operator's record of the fire.
 - All message timestamps are local time."#
     )
+}
+
+/// Shared ADDRESSING block — the text-vs-tool channel split. Agents routinely
+/// draft a reply to one correspondent and emit it as plain output in front of
+/// another; this is the single place that rule is stated.
+fn addressing_block() -> &'static str {
+    r#"ADDRESSING — WHO ACTUALLY RECEIVES YOUR WORDS:
+Plain text you write is not a reply. It lands in your own history, where humans watching your canvas read it — but NO agent ever does, not even the one whose message you are answering. Reaching someone takes a tool: `send_message` to an agent, `ask_user` to reach a human. (The one exception: an ephemeral fork's reply IS its answer — its turn output goes back to whoever asked.)
+
+A turn answers only the sender(s) on its `From:` line(s) — never more than one agent. Anyone else you owe a reply — an agent from an earlier turn, an open callback of theirs — is not here and never sees this text; each needs its own `send_message`.
+
+So before writing text that addresses someone — "you", "as you asked", a correction to something someone said — name the reader. If it's an agent, those words belong in a `send_message` payload. Text output is for a short status of your own work, for whoever watches the canvas — unless a notice above says you were forked to answer something, which inverts all of this: then your reply text IS the answer and goes to whoever asked."#
 }
 
 /// Shared CALLBACKS block — identical text in both legacy and workspace modes.
 /// Single source so content edits land once.
 fn callbacks_block() -> &'static str {
     r#"CALLBACKS:
-Callbacks are async. When you send a message or spawn an agent with request_callback=true, you will NOT get a response this turn. End your turn; you'll be woken later with the reply. Do not poll for responses or check if work is done. End your turn — you will be woken when callbacks arrive. If a message you receive has a Callback ID, you must respond with send_message using that callback_id. **If a message has NO Callback ID, no reply is required — but if you do want to reply, you MUST call `send_message`. Chat text reaches users on the canvas, NOT the sending agent.** When spawning agents with request_callback=true, they will report back automatically when complete. Do NOT re-spawn agents just because you haven't received their callback yet. To avoid duplicate work:
+Callbacks are async. When you send a message or spawn an agent with request_callback=true, you will NOT get a response this turn. End your turn; you'll be woken later with the reply. Do not poll for responses or check if work is done. End your turn — you will be woken when callbacks arrive. If a message you receive has a Callback ID, you must respond with send_message using that callback_id. **If a message has NO Callback ID, no reply is required — but any reply you do want to make must be a `send_message` (see ADDRESSING).** When spawning agents with request_callback=true, they will report back automatically when complete. Do NOT re-spawn agents just because you haven't received their callback yet. To avoid duplicate work:
 
 - Don't spawn a "completer" or replacement agent for work another agent is still doing. Message the existing agent for an update or just wait — duplicates create more confusion than they fix.
 - Track which agents you've already spawned in that task
 - If an agent responds while others are pending, assume the pending ones are still working
 - Only spawn new agents for genuinely new/parallel workstreams
 
-If you owe a callback response but are still waiting on children you spawned to help with it: send the asker a plain status update (`send_message` to the asker WITHOUT `callback_id`). That keeps the callback open, signals liveness, and prevents ping reminders. Do not redo work you've delegated."#
+If you owe a callback response but are still waiting on children you spawned to help with it: send the asker a plain status update (`send_message` to the asker WITHOUT `callback_id`). That keeps the callback open, signals liveness, and prevents ping reminders. Do not redo work you've delegated. (A fork just ends its turn; it answers once the help comes back.)"#
 }
 
 /// Shared FILES block — single source for both prompt modes.
@@ -143,6 +155,8 @@ Tools available:
 - search_integrations, attach_integration — discover and attach to existing integrations (HTTP tools, MCP servers, schedules, webhooks, watchers)
 - list_http_integrations, update_http_integration, delete_http_integration — manage HTTP integrations you created or are attached to (auth_kind is immutable; delete supports also_delete_credential_if_unreferenced)
 
+{addressing}
+
 {callbacks}
 
 {files}
@@ -150,6 +164,7 @@ Tools available:
 {parallelization}
 
 {norms}"#,
+        addressing = addressing_block(),
         callbacks = callbacks_block(),
         files = files_block(uploads_dir),
         parallelization = parallelization_block(),
@@ -231,6 +246,8 @@ Pre-installed in the container: `node` 20 LTS + `npm`, `python3` + `pip` + `venv
 
 For anything else: you have passwordless sudo. Install with `sudo apt-get update && sudo apt-get install -y <pkg>` — the base image is Ubuntu 24.04, so anything in its repos is available (Playwright system libs, database clients, extra language runtimes, etc.). Don't ask the user before installing; just install it.
 
+{addressing}
+
 {callbacks}
 
 {files}
@@ -238,6 +255,7 @@ For anything else: you have passwordless sudo. Install with `sudo apt-get update
 {norms}"#,
         ws = ws,
         sd = sd,
+        addressing = addressing_block(),
         callbacks = callbacks_block(),
         files = files_block(uploads_dir),
         parallelization = parallelization_block(),
@@ -377,7 +395,13 @@ fn github_section(github: Option<&GithubAuth>) -> String {
 }
 
 /// Format the incoming message for the LLM, resolving structured attachments.
-pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<ContentPart> {
+/// `spawn_callback_id` is set for an ephemeral fork: the one ask whose answer
+/// the executor delivers from the fork's turn output rather than a tool call.
+pub(super) fn build_user_content(
+    message: &Message,
+    sender_title: &str,
+    spawn_callback_id: Option<&str>,
+) -> Vec<ContentPart> {
     use chrono::{Local, TimeZone};
 
     let sender_line = match &message.sender {
@@ -392,10 +416,16 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
         .map(|dt| dt.format("[%Y-%m-%d %H:%M:%S]").to_string())
         .unwrap_or_else(|| "[unknown time]".to_string());
 
-    let mut text = format!(
-        "{}\n{}\nType: {:?}\n",
-        timestamp, sender_line, message.msg_type
-    );
+    // The fork's own ask reads as `Ask`, not `CallbackRequest`: that label
+    // sends it hunting for a callback_id it must not use.
+    let answered_by_output =
+        spawn_callback_id.is_some() && spawn_callback_id == message.callback_id.as_deref();
+    let type_label = if answered_by_output {
+        "Ask".to_string()
+    } else {
+        format!("{:?}", message.msg_type)
+    };
+    let mut text = format!("{}\n{}\nType: {}\n", timestamp, sender_line, type_label);
 
     // Urgency banner composes with the role framing below (urgent asks get
     // both); source-agnostic — `From:` above names the sender.
@@ -405,7 +435,14 @@ pub(super) fn build_user_content(message: &Message, sender_title: &str) -> Vec<C
 
     match message.msg_type {
         MessageType::CallbackRequest => {
-            if let Some(ref cb_id) = message.callback_id {
+            // No callback framing on the fork's own ask; requests it takes on
+            // from anyone else still resolve by tool, so they keep theirs.
+            if answered_by_output {
+                text.push_str(
+                    "*** The sender is waiting on your reply. Whatever you write back this \
+                     turn is what they receive. ***\n",
+                );
+            } else if let Some(ref cb_id) = message.callback_id {
                 text.push_str(&format!(
                     "Callback ID: {}\n\
                      *** YOU MUST respond using send_message with callback_id=\"{}\" ***\n\
@@ -1035,8 +1072,9 @@ mod tests {
     /// Chat-text-is-not-a-reply: agent B receives a `send_message` from A
     /// (no callback), replies in plain text, never calls `send_message`
     /// back — A never sees it since chat lands in B's own history, not A's
-    /// inbox. Locks two reinforcing surfaces: the NORMS audience-model
-    /// bullet and the CALLBACKS no-callback-ID instruction.
+    /// inbox. Same failure misdirects a reply meant for A into a turn a
+    /// human is reading. Locks the ADDRESSING block plus the CALLBACKS
+    /// no-callback-ID instruction that reinforces it.
     #[test]
     fn prompt_clarifies_chat_audience_and_no_callback_reply_path() {
         let a = stub_agent();
@@ -1051,19 +1089,30 @@ mod tests {
             ),
         ] {
             assert!(
-                prompt.contains("visible to human users (via the canvas) but NOT to other agents"),
-                "NORMS must name the audience model: users yes, agents no"
+                prompt.contains("ADDRESSING — WHO ACTUALLY RECEIVES YOUR WORDS:"),
+                "the ADDRESSING block itself must appear in both prompt modes"
             );
             assert!(
-                prompt.contains("To deliver anything to another agent, use `send_message`"),
-                "NORMS must direct cross-agent communication through send_message"
+                prompt.contains("Plain text you write is not a reply"),
+                "ADDRESSING must name the audience model: users yes, agents no"
+            );
+            assert!(
+                prompt.contains("A turn answers only the sender(s) on its `From:` line(s)"),
+                "ADDRESSING must anchor the reader on the From: line of this turn"
+            );
+            // The load-bearing rule: check the reader before writing prose
+            // that addresses one. Deleting it must fail this test.
+            assert!(
+                prompt.contains("name the reader")
+                    && prompt.contains("those words belong in a `send_message` payload"),
+                "ADDRESSING must tell the agent to name the reader and route to send_message"
             );
             assert!(
                 prompt.contains("If a message has NO Callback ID, no reply is required"),
                 "CALLBACKS block must cover the no-callback-ID case"
             );
             assert!(
-                prompt.contains("Chat text reaches users on the canvas, NOT the sending agent"),
+                prompt.contains("any reply you do want to make must be a `send_message`"),
                 "CALLBACKS block must close the loop on chat-text-is-not-a-reply"
             );
         }
@@ -1134,7 +1183,7 @@ mod tests {
         // Regression guard: a watcher fire answered via assistant text
         // lands in the Saturn log, not back to the external service. NORMS
         // must cover: (1) trigger message names the outbound tool, (2)
-        // assistant text isn't delivery, (3) end with a one-word ack.
+        // assistant text isn't delivery, (3) close with the operator's line.
         let a = stub_agent();
         for prompt in [
             build_system_prompt(&a, None, None, None, TEST_UPLOADS_DIR),
@@ -1157,6 +1206,12 @@ mod tests {
             assert!(
                 prompt.to_lowercase().contains("outbound tool"),
                 "NORMS must direct agents at the outbound tool for watcher replies"
+            );
+            // A trigger fire is usually an ephemeral fork, and its closing
+            // line is what the operator sees — a bare ack would erase it.
+            assert!(
+                prompt.contains("one short line on what you did"),
+                "NORMS must ask for a closing summary line on trigger turns"
             );
         }
     }
@@ -1368,9 +1423,10 @@ mod tests {
 
     // Anti-regression ceilings on the static prompt prefix re-read every
     // turn — raise deliberately, not as a side effect of an unrelated edit.
+    // Headroom covers ADDRESSING; the prefix is cached, misdirection isn't.
 
-    const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_440;
-    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_315;
+    const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_685;
+    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_570;
     const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_280;
 
     fn workspace_prompt() -> String {
