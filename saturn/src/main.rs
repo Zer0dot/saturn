@@ -271,6 +271,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Reclaim workspaces whose agent is gone (cleanup lost to a crash, or a
+    // replaced database); safe only here, before the dispatcher can spawn.
+    let reaped = saturn::workspace::reap_orphans_at_boot(&pool, &config.workspace).await?;
+    if reaped > 0 {
+        tracing::info!("Reaped {} orphaned agent workspace(s)", reaped);
+    }
+
     // Process resume: reset agents stuck mid-turn from previous process
     let recovered_count = saturn::db::reset_stuck_executing_agents(&pool).await?;
     if recovered_count > 0 {

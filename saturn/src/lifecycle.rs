@@ -190,16 +190,14 @@ async fn cleanup_workspace_and_emit_terminated(
         let agent_dir = std::path::PathBuf::from(&workspace.root)
             .join("agents")
             .join(agent_id);
-        if agent_dir.exists() {
-            let _ = tokio::process::Command::new("git")
-                .args(["worktree", "remove", "--force"])
-                .arg(&agent_dir)
-                .output()
-                .await;
-            if let Err(e) = tokio::fs::remove_dir_all(&agent_dir).await {
-                warn!("Failed to clean up workspace for {}: {}", agent_id, e);
-            }
-        }
+        // spawn_blocking, not async fs: terminate signals this agent's own
+        // interrupt above, so inside that agent's tool call the executor's
+        // select! drops this future — a blocking task still runs to completion.
+        let id = agent_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::workspace::remove_agent_dir(&agent_dir, &id)
+        })
+        .await;
     }
 }
 

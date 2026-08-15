@@ -908,6 +908,21 @@ pub async fn list_agents(
     }
 }
 
+/// Every agent row, terminated included — zero means an empty canvas, not a
+/// canvas whose agents are all gone.
+pub async fn count_agents(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agents")
+        .fetch_one(pool)
+        .await
+}
+
+/// Ids of every non-terminated agent — the keep-set for workspace reaping.
+pub async fn list_live_agent_ids(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>("SELECT id FROM agents WHERE status != 'terminated'")
+        .fetch_all(pool)
+        .await
+}
+
 /// Fields for partial agent update. Only `Some` fields are written.
 /// Avatar fields are double-Option: outer None = unchanged, Some(None) = clear.
 pub struct UpdateAgentFields {
