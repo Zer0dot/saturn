@@ -549,11 +549,33 @@ pub(super) fn build_assistant_message_with_tools_and_reasoning(
     tool_calls: Vec<ToolCall>,
     reasoning_content: Option<String>,
 ) -> ChatMessage {
+    build_assistant_message_full(text, tool_calls, reasoning_content, Vec::new())
+}
+
+/// As above, plus thought signatures. Order is Text → Signature → ToolCall:
+/// a signature ahead of text never reaches the tool call it authenticates.
+pub(super) fn build_assistant_message_full(
+    text: &str,
+    tool_calls: Vec<ToolCall>,
+    reasoning_content: Option<String>,
+    thought_signatures: Vec<String>,
+) -> ChatMessage {
     let mut parts: Vec<ContentPart> = Vec::new();
     if !text.is_empty() {
         parts.push(ContentPart::Text(text.to_string()));
     }
-    parts.extend(tool_calls.into_iter().map(ContentPart::ToolCall));
+    if !tool_calls.is_empty() {
+        parts.extend(
+            thought_signatures
+                .into_iter()
+                .map(ContentPart::ThoughtSignature),
+        );
+    }
+    parts.extend(tool_calls.into_iter().map(|mut call| {
+        // Signatures live in the parts only; carrying both replays them twice.
+        call.thought_signatures = None;
+        ContentPart::ToolCall(call)
+    }));
     ChatMessage::assistant(MessageContent::from_parts(parts))
         .with_reasoning_content(reasoning_content)
 }
@@ -733,6 +755,125 @@ mod tests {
     use super::*;
     use crate::db::{Agent, AgentStatus};
     use std::path::Path;
+
+    fn call(id: &str) -> ToolCall {
+        ToolCall {
+            call_id: id.to_string(),
+            fn_name: "bash".to_string(),
+            fn_arguments: serde_json::json!({}),
+            thought_signatures: None,
+        }
+    }
+
+    fn part_kinds(msg: &ChatMessage) -> Vec<&'static str> {
+        msg.content
+            .parts()
+            .iter()
+            .map(|p| match p {
+                ContentPart::ThoughtSignature(_) => "sig",
+                ContentPart::Text(_) => "text",
+                ContentPart::ToolCall(_) => "call",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn thought_signatures_sit_between_text_and_tool_calls() {
+        // A signature emitted before the text is dropped en route.
+        let msg = build_assistant_message_full(
+            "thinking done",
+            vec![call("c1")],
+            None,
+            vec!["sig-a".to_string()],
+        );
+        assert_eq!(part_kinds(&msg), vec!["text", "sig", "call"]);
+    }
+
+    fn signatures_of(msg: &ChatMessage) -> Vec<&str> {
+        msg.content
+            .parts()
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ThoughtSignature(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_signature_is_kept_in_capture_order() {
+        // Dropping any signature costs the provider a prefix-cache hit.
+        let msg = build_assistant_message_full(
+            "",
+            vec![call("c1"), call("c2")],
+            None,
+            vec!["sig-old".to_string(), "sig-new".to_string()],
+        );
+        assert_eq!(part_kinds(&msg), vec!["sig", "sig", "call", "call"]);
+        assert_eq!(signatures_of(&msg), vec!["sig-old", "sig-new"]);
+    }
+
+    #[test]
+    fn signatures_are_dropped_without_tool_calls() {
+        // A signature with no call to authenticate is meaningless.
+        let msg =
+            build_assistant_message_full("just text", Vec::new(), None, vec!["sig-a".to_string()]);
+        assert_eq!(part_kinds(&msg), vec!["text"]);
+    }
+
+    #[test]
+    fn tool_call_signature_field_is_cleared_to_avoid_double_replay() {
+        // Both representations present would replay every signature twice.
+        let mut carrying = call("c1");
+        carrying.thought_signatures = Some(vec!["sig-a".to_string()]);
+        let msg = build_assistant_message_full("", vec![carrying], None, vec!["sig-a".to_string()]);
+        let calls: Vec<&ToolCall> = msg
+            .content
+            .parts()
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ToolCall(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].thought_signatures.is_none(),
+            "signatures must survive only as parts, never on both"
+        );
+        assert_eq!(part_kinds(&msg), vec!["sig", "call"]);
+    }
+
+    #[test]
+    fn assistant_message_with_signatures_round_trips_through_json() {
+        // History round-trips as JSON; signatures must survive that hop.
+        let msg = build_assistant_message_full(
+            "",
+            vec![call("c1")],
+            None,
+            vec!["sig-a".to_string(), "sig-b".to_string()],
+        );
+        let json = serde_json::to_string(&msg).expect("serializes");
+        let back: ChatMessage = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(signatures_of(&back), vec!["sig-a", "sig-b"]);
+        assert_eq!(part_kinds(&back), vec!["sig", "sig", "call"]);
+    }
+
+    #[test]
+    fn no_signatures_leaves_assistant_parts_unchanged() {
+        // Signature-free turns keep the plain text-then-calls shape.
+        let plain = build_assistant_message_with_tools_and_reasoning(
+            "hi",
+            vec![call("c1"), call("c2")],
+            None,
+        );
+        assert_eq!(part_kinds(&plain), vec!["text", "call", "call"]);
+
+        // Empty text must not emit a stray empty Text part.
+        let no_text = build_assistant_message_with_tools_and_reasoning("", vec![call("c1")], None);
+        assert_eq!(part_kinds(&no_text), vec!["call"]);
+    }
 
     fn auth_with(effective: Option<Vec<String>>) -> GithubAuth {
         GithubAuth {

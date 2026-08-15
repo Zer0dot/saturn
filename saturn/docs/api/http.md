@@ -1719,13 +1719,18 @@ Built-in model registry surfaced to the visualizer so it can render the spawn-pi
 
 DB-registered custom-provider models are also enumerated (`source: "custom"`). Operator `[models.*]` entries in `saturn.toml` are NOT enumerated.
 
-**Anthropic discovery:** when an Anthropic key is set, Saturn fetches the Anthropic Models API in the background (on startup and after a successful anthropic `POST /provider-keys`; pagination followed page-by-page up to a safety cap — a runaway cursor fails the refresh and keeps the previous set) and merges the result:
+**Provider discovery:** when a discovery-capable provider's key is set, Saturn fetches that provider's models API in the background (on startup and after a successful `POST /provider-keys` for it; pagination followed page-by-page up to a safety cap — a runaway cursor fails the refresh and keeps the previous set) and merges the result:
 
-- A discovered id not in the built-in registry appears as a new entry (`source: "discovered"`, provider `anthropic`, label from the provider's `display_name`, no tier hint, not recommended) and is immediately dispatchable/valid everywhere a model value is accepted (`POST /agents`, tier settings, context overrides).
+- A discovered id not in the built-in registry appears as a new entry (`source: "discovered"`, `provider` set to the discovering provider, label from the provider's display name, no tier hint, not recommended) and is immediately dispatchable/valid everywhere a model value is accepted (`POST /agents`, tier settings, context overrides).
 - A discovered id already in the registry — exactly, or as a dated snapshot of a built-in genai name (`<genai_name>-YYYYMMDD`, the shape the Anthropic API uses for some generations) — keeps its built-in entry (tier hints, flags) but gains the context metadata (`max_input_tokens` / `max_output_tokens`); no duplicate `discovered` row appears. An exact-id match wins over a dated snapshot when both are listed.
-- A successful refresh **replaces** the previous discovered set — retired ids drop out (built-ins are never removed). A failed refresh keeps the last successful set, which persists across restarts.
+- A successful refresh **replaces that provider's slice** of the discovered set — its retired ids drop out, other providers' rows are untouched, and built-ins are never removed. A failed refresh keeps the last successful set, which persists across restarts.
 
-Discovery is Anthropic-only; other providers keep the static registry.
+Supported providers:
+
+- **Anthropic** — discovered `id` is the bare model id, which is also its genai name.
+- **Gemini** — discovered `id` is namespaced `gemini::<model>`, because genai only routes a *bare* name to the Gemini adapter when it starts with `gemini` (a bare `gemma-*` id would fall through to the Ollama default). Only agent-capable models are listed: the entry must support `generateContent`, and image/TTS/live/audio/embedding/robotics/computer-use lines are excluded. Gemma is included from major version 4 (the first with native function calling).
+
+Every other provider keeps the static registry.
 
 ### GET /models
 

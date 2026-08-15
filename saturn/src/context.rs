@@ -46,11 +46,26 @@ fn message_to_text(msg: &ChatMessage) -> String {
         .join("\n")
 }
 
+/// Weight of a message's thought-signature blobs. Kept out of
+/// `message_to_text`, which also renders the summarizer prompt.
+fn signature_tokens(msg: &ChatMessage) -> usize {
+    use genai::chat::ContentPart;
+
+    msg.content
+        .parts()
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ThoughtSignature(sig) => Some(count_tokens(sig)),
+            _ => None,
+        })
+        .sum()
+}
+
 /// Count total tokens across a slice of ChatMessages.
 pub fn count_history_tokens(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
-        .map(|m| count_tokens(&message_to_text(m)))
+        .map(|m| count_tokens(&message_to_text(m)) + signature_tokens(m))
         .sum()
 }
 
@@ -479,4 +494,41 @@ pub enum CompactionError {
         rowid_count: usize,
         history_len: usize,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use genai::chat::{ContentPart, MessageContent};
+
+    fn msg_with_signature(sig: &str) -> ChatMessage {
+        ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::Text("calling a tool".to_string()),
+            ContentPart::ThoughtSignature(sig.to_string()),
+        ]))
+    }
+
+    #[test]
+    fn signature_blobs_count_toward_history_tokens() {
+        let blob = "abcdefgh".repeat(200);
+        let with_sig = msg_with_signature(&blob);
+        let without = ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::Text(
+            "calling a tool".to_string(),
+        )]));
+        assert!(
+            count_history_tokens(&[with_sig]) > count_history_tokens(&[without]) + 100,
+            "signature weight must reach the compaction trigger"
+        );
+    }
+
+    #[test]
+    fn signature_blobs_never_reach_the_summarizer_prompt() {
+        // message_to_text also renders the compaction prompt.
+        let rendered = message_to_text(&msg_with_signature("SIGNATURE-BLOB-SENTINEL"));
+        assert!(rendered.contains("calling a tool"));
+        assert!(
+            !rendered.contains("SIGNATURE-BLOB-SENTINEL"),
+            "signature leaked into the summarizer prompt: {rendered}"
+        );
+    }
 }

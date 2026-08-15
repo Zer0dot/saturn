@@ -69,7 +69,8 @@ fn provider_id_static_fallback(id: &str) -> &'static str {
 }
 
 /// Tier-prefill for `/settings/tier-models`: Anthropic → haiku/sonnet/opus
-/// (wins over Moonshot); Moonshot → kimi×3; otherwise all `None`.
+/// (wins over the rest); Gemini → flash-lite/flash/flash; Moonshot → kimi×3;
+/// otherwise all `None`.
 pub fn prefill_tiers(
     summary: &ProviderKeysSummary,
 ) -> (
@@ -79,6 +80,13 @@ pub fn prefill_tiers(
 ) {
     if summary.anthropic {
         return (Some("haiku"), Some("sonnet"), Some("opus"));
+    }
+    if summary.gemini {
+        return (
+            Some("gemini-3.5-flash-lite"),
+            Some("gemini-3.6-flash"),
+            Some("gemini-3.7-flash"),
+        );
     }
     if summary.moonshot {
         return (Some("kimi"), Some("kimi"), Some("kimi"));
@@ -128,16 +136,40 @@ mod tests {
 
     #[test]
     fn prefill_other_providers_only_yields_no_aliases() {
-        // No built-in aliases for the other six providers.
+        // No built-in aliases for the remaining five providers.
         let s = summary_with(|s| {
             s.openai = true;
             s.groq = true;
-            s.gemini = true;
             s.cohere = true;
             s.xai = true;
             s.deepseek = true;
         });
         assert_eq!(prefill_tiers(&s), (None, None, None));
+    }
+
+    #[test]
+    fn prefill_gemini_only() {
+        let s = summary_with(|s| s.gemini = true);
+        assert_eq!(
+            prefill_tiers(&s),
+            (
+                Some("gemini-3.5-flash-lite"),
+                Some("gemini-3.6-flash"),
+                Some("gemini-3.7-flash")
+            )
+        );
+    }
+
+    #[test]
+    fn prefill_anthropic_wins_over_gemini() {
+        let s = summary_with(|s| {
+            s.anthropic = true;
+            s.gemini = true;
+        });
+        assert_eq!(
+            prefill_tiers(&s),
+            (Some("haiku"), Some("sonnet"), Some("opus"))
+        );
     }
 
     #[test]

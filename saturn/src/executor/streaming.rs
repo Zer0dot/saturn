@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::message_builder::{
-    build_assistant_message_with_tools_and_reasoning, build_tool_results_message,
-    split_binary_message,
+    build_assistant_message_full, build_assistant_message_with_tools_and_reasoning,
+    build_tool_results_message, split_binary_message,
 };
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
@@ -635,6 +635,14 @@ impl ExecutorContext {
                 }
             }
 
+            // Read before `captured_into_tool_calls` consumes `stream_end`.
+            let thought_signatures: Vec<String> = stream_end
+                .captured_thought_signatures()
+                .unwrap_or_default()
+                .into_iter()
+                .map(String::from)
+                .collect();
+
             let tool_calls = stream_end.captured_into_tool_calls().unwrap_or_default();
 
             // No tool calls = LLM is done with this message
@@ -643,6 +651,7 @@ impl ExecutorContext {
                 // attach reasoning_content here too, or a plain
                 // ChatMessage::assistant() silently drops captured thinking.
                 if !final_text.is_empty() || reasoning_content.is_some() {
+                    // Signatures ride only with tool calls; this branch has none.
                     let assistant_msg = build_assistant_message_with_tools_and_reasoning(
                         &final_text,
                         Vec::new(),
@@ -671,10 +680,11 @@ impl ExecutorContext {
             }
 
             // Save assistant message with tool_use blocks (include reasoning for history)
-            let assistant_msg = build_assistant_message_with_tools_and_reasoning(
+            let assistant_msg = build_assistant_message_full(
                 &final_text,
                 tool_calls.clone(),
                 reasoning_content,
+                thought_signatures,
             );
             self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                 .await?;

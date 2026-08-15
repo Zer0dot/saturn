@@ -93,13 +93,17 @@ async fn post_provider_key(
 
     // Fire-and-forget model discovery with the fresh key; never blocks the
     // response, and a failed refresh keeps the previously persisted set.
-    if provider == ProviderName::Anthropic {
+    if crate::model_discovery::supports_discovery(provider) {
         let key = trimmed.to_string();
         let st = state.clone();
         tokio::spawn(async move {
-            crate::model_discovery::refresh_anthropic_models(
+            let Some(url) = crate::model_discovery::discovery_url(&st.config, provider) else {
+                return;
+            };
+            crate::model_discovery::refresh_provider_models(
                 &st.pool,
-                &st.config.discovery.anthropic_models_url,
+                provider,
+                url,
                 &key,
                 &st.discovered_models,
                 &st.events,

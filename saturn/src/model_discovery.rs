@@ -1,9 +1,10 @@
-//! Anthropic model discovery: paginated fetch of the provider's Models API,
+//! Provider model discovery: paginated fetch of a provider's Models API,
 //! persisted as one settings blob and held in `Arc<RwLock<…>>` app-wide.
 //! Discovered ids extend the dispatchable registry and seed per-model
 //! context limits; a failed refresh always keeps the previous set.
 
 use crate::events::{self, SystemEvent};
+use crate::provider_keys::ProviderName;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::sync::{Arc, RwLock};
@@ -15,11 +16,19 @@ const MAX_PAGES: usize = 32;
 /// Wire header required by the Anthropic Models API.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Blobs written before discovery was multi-provider hold Anthropic rows only.
+fn default_provider() -> ProviderName {
+    ProviderName::Anthropic
+}
+
 /// One discovered model, as persisted in the `discovered_models` settings blob.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
     pub id: String,
     pub display_name: String,
+    /// Which BYOK slot dispatches this model; also its picker grouping.
+    #[serde(default = "default_provider")]
+    pub provider: ProviderName,
     /// Context window in tokens; seeds the effective per-model context config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<usize>,
@@ -27,10 +36,11 @@ pub struct DiscoveredModel {
     pub max_output_tokens: Option<usize>,
 }
 
-/// Latest successful refresh, API order preserved; replaced wholesale.
+/// Latest successful refresh, grouped by provider; a refresh moves its own
+/// slice to the tail, preserving the provider's API order within it.
 pub type DiscoveredModels = Vec<DiscoveredModel>;
 
-/// Look up a discovered model by id (= genai name for bare Anthropic models).
+/// Look up a discovered model by id (= genai name for every discovered row).
 pub fn find_discovered<'a>(models: &'a [DiscoveredModel], id: &str) -> Option<&'a DiscoveredModel> {
     models.iter().find(|m| m.id == id)
 }
@@ -94,10 +104,101 @@ impl PageModel {
         DiscoveredModel {
             id: self.id,
             display_name,
+            provider: ProviderName::Anthropic,
             max_input_tokens,
             max_output_tokens: self.max_tokens,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPage {
+    #[serde(default)]
+    models: Vec<GeminiPageModel>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPageModel {
+    name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    input_token_limit: Option<usize>,
+    #[serde(default)]
+    output_token_limit: Option<usize>,
+    #[serde(default)]
+    supported_generation_methods: Vec<String>,
+}
+
+impl GeminiPageModel {
+    /// Bare id with Google's `models/` collection prefix removed.
+    fn bare_name(&self) -> &str {
+        self.name.strip_prefix("models/").unwrap_or(&self.name)
+    }
+
+    fn into_discovered(self) -> DiscoveredModel {
+        let bare = self.bare_name().to_string();
+        let display_name = match self.display_name {
+            Some(name) if !name.trim().is_empty() => name,
+            _ => bare.clone(),
+        };
+        let max_input_tokens = self
+            .input_token_limit
+            .filter(|v| *v >= crate::config::MIN_CONTEXT_TOKENS);
+        DiscoveredModel {
+            // Namespaced so the id doubles as the dispatchable genai name.
+            id: format!("gemini::{bare}"),
+            display_name,
+            provider: ProviderName::Gemini,
+            max_input_tokens,
+            max_output_tokens: self.output_token_limit,
+        }
+    }
+}
+
+/// Whether a Gemini-listed model can back an agent: needs `generateContent`
+/// and must not be a generation/specialist line, which reject tool calls.
+fn gemini_model_is_agent_capable(name: &str, methods: &[String]) -> bool {
+    if !methods.iter().any(|m| m == "generateContent") {
+        return false;
+    }
+    let n = name.to_ascii_lowercase();
+    // Gemma gained native tool calling in 4; earlier lines can't drive agents.
+    if n.contains("gemma") {
+        return gemma_major_version(&n).is_some_and(|v| v >= 4);
+    }
+    const NON_AGENT_MARKERS: &[&str] = &[
+        "-image",
+        "-tts",
+        "-live",
+        "native-audio",
+        "computer-use",
+        "embedding",
+        "robotics",
+        "aqa",
+        "learnlm",
+        "omni",
+        "veo",
+        "imagen",
+        "lyria",
+        "deep-research",
+        "antigravity",
+    ];
+    !NON_AGENT_MARKERS.iter().any(|m| n.contains(m))
+}
+
+/// Major version of a `gemma-<n>…` id; `None` for prefixed variants such as
+/// `codegemma`/`paligemma`.
+fn gemma_major_version(name: &str) -> Option<u32> {
+    name.strip_prefix("gemma-")?
+        .split(['-', '.'])
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Fetch the full model list from `base_url`, following `after_id`/`has_more`
@@ -156,81 +257,219 @@ pub async fn fetch_anthropic_models(
     Err(format!("models API pagination exceeded {MAX_PAGES} pages"))
 }
 
-/// Serializes fetch→compare→persist→swap so concurrent refreshes can't leave
-/// the blob and store holding different sets, and a stale in-flight fetch
-/// can't land after (and clobber) a fresher one.
-static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Fetch the Gemini model list from `base_url`, following `nextPageToken` to
+/// exhaustion and keeping only agent-capable models. Same all-or-nothing
+/// contract as the Anthropic fetch: one bad page fails the whole refresh.
+pub async fn fetch_gemini_models(
+    base_url: &str,
+    api_key: &str,
+) -> Result<DiscoveredModels, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))?;
+
+    let mut out: DiscoveredModels = Vec::new();
+    let mut page_token: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        // Key rides the header, never `?key=`: logged URLs would leak it.
+        let mut req = client
+            .get(base_url)
+            .header("x-goog-api-key", api_key)
+            .query(&[("pageSize", "1000")]);
+        if let Some(ref token) = page_token {
+            req = req.query(&[("pageToken", token.as_str())]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("models request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("models API returned {}", resp.status()));
+        }
+        let page: GeminiPage = resp
+            .json()
+            .await
+            .map_err(|e| format!("models response malformed: {e}"))?;
+        for m in page.models {
+            // Only the `models/` collection is dispatchable as a plain id;
+            // `tunedModels/…` would mint an id that resolves to nothing.
+            if !m.name.starts_with("models/") {
+                continue;
+            }
+            if !gemini_model_is_agent_capable(m.bare_name(), &m.supported_generation_methods) {
+                continue;
+            }
+            let model = m.into_discovered();
+            if find_discovered(&out, &model.id).is_none() {
+                out.push(model);
+            }
+        }
+        match page.next_page_token.filter(|t| !t.is_empty()) {
+            Some(token) => page_token = Some(token),
+            None => return Ok(out),
+        }
+    }
+    Err(format!("models API pagination exceeded {MAX_PAGES} pages"))
+}
 
 /// Same model set regardless of API ordering (a reorder is not a change).
 fn same_models_ignoring_order(a: &[DiscoveredModel], b: &[DiscoveredModel]) -> bool {
     a.len() == b.len() && a.iter().all(|m| b.contains(m))
 }
 
-/// Fetch + persist + swap the shared store, emitting `models.updated` when
-/// the set changed. On any failure the previous set stays authoritative.
-/// Returns whether the store was replaced.
-pub async fn refresh_anthropic_models(
+/// Providers with a discovery fetcher. `discovery_url` and the fetch dispatch
+/// must cover every entry.
+pub const DISCOVERY_PROVIDERS: &[ProviderName] = &[ProviderName::Anthropic, ProviderName::Gemini];
+
+/// Whether `provider` has a discovery fetcher; the rest are registry-only.
+pub fn supports_discovery(provider: ProviderName) -> bool {
+    DISCOVERY_PROVIDERS.contains(&provider)
+}
+
+/// The discovery endpoint for `provider`, or `None` when it has no fetcher.
+pub fn discovery_url(config: &crate::config::Config, provider: ProviderName) -> Option<&str> {
+    match provider {
+        ProviderName::Anthropic => Some(&config.discovery.anthropic_models_url),
+        ProviderName::Gemini => Some(&config.discovery.gemini_models_url),
+        _ => None,
+    }
+}
+
+/// Serializes read→persist→swap across all providers; the merge reads every
+/// provider's rows, so concurrent commits would each drop the other's slice.
+static COMMIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Held across a provider's fetch so a stale result can't land after a
+/// fresher one; per-provider so one slow fetch can't stall a sibling.
+fn refresh_lock(provider: ProviderName) -> &'static tokio::sync::Mutex<()> {
+    static ANTHROPIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static GEMINI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static OTHER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    match provider {
+        ProviderName::Anthropic => &ANTHROPIC,
+        ProviderName::Gemini => &GEMINI,
+        _ => &OTHER,
+    }
+}
+
+/// Fetch + persist + swap `provider`'s slice, emitting `models.updated` when
+/// it changed. Other providers' rows pass through; on failure nothing moves.
+pub async fn refresh_provider_models(
     pool: &SqlitePool,
+    provider: ProviderName,
     base_url: &str,
     api_key: &str,
     store: &Arc<RwLock<DiscoveredModels>>,
     events: &broadcast::Sender<SystemEvent>,
 ) -> bool {
-    let _serialized = REFRESH_LOCK.lock().await;
-    let fetched = match fetch_anthropic_models(base_url, api_key).await {
+    let _serialized = refresh_lock(provider).lock().await;
+    let fetch = match provider {
+        ProviderName::Anthropic => fetch_anthropic_models(base_url, api_key).await,
+        ProviderName::Gemini => fetch_gemini_models(base_url, api_key).await,
+        other => {
+            tracing::warn!(
+                provider = other.as_str(),
+                "Discovery configured for a provider with no fetcher; skipping"
+            );
+            return false;
+        }
+    };
+    let fetched = match fetch {
         Ok(models) => models,
         Err(e) => {
-            tracing::warn!(error = %e, "Anthropic model discovery failed; keeping previous set");
+            tracing::warn!(
+                provider = provider.as_str(),
+                error = %e,
+                "Model discovery failed; keeping previous set"
+            );
             return false;
         }
     };
 
-    let changed = {
-        let guard = store.read().unwrap_or_else(|p| p.into_inner());
-        !same_models_ignoring_order(&guard, &fetched)
-    };
-    if !changed {
-        return false;
+    // Always taken after the provider lock — the fixed order is what keeps
+    // the two from deadlocking.
+    let _commit = COMMIT_LOCK.lock().await;
+
+    // A 200 whose body omits the models array parses as an empty success,
+    // which would otherwise delete the provider's slice.
+    if fetched.is_empty() {
+        let had_rows = {
+            let guard = store.read().unwrap_or_else(|p| p.into_inner());
+            guard.iter().any(|m| m.provider == provider)
+        };
+        if had_rows {
+            tracing::warn!(
+                provider = provider.as_str(),
+                "Model discovery returned no models; keeping previous set"
+            );
+            return false;
+        }
     }
-    if let Err(e) = crate::db::set_discovered_models(pool, &fetched).await {
+
+    let merged = {
+        let guard = store.read().unwrap_or_else(|p| p.into_inner());
+        let mine: Vec<DiscoveredModel> = guard
+            .iter()
+            .filter(|m| m.provider == provider)
+            .cloned()
+            .collect();
+        if same_models_ignoring_order(&mine, &fetched) {
+            return false;
+        }
+        let mut merged: Vec<DiscoveredModel> = guard
+            .iter()
+            .filter(|m| m.provider != provider)
+            .cloned()
+            .collect();
+        merged.extend(fetched);
+        merged
+    };
+    if let Err(e) = crate::db::set_discovered_models(pool, &merged).await {
         tracing::warn!(error = %e, "Failed to persist discovered models; keeping previous set");
         return false;
     }
     match store.write() {
-        Ok(mut guard) => *guard = fetched,
-        Err(poisoned) => *poisoned.into_inner() = fetched,
+        Ok(mut guard) => *guard = merged,
+        Err(poisoned) => *poisoned.into_inner() = merged,
     }
     events::emit(
         events,
         SystemEvent::ModelsUpdated {
-            provider: "anthropic".to_string(),
+            provider: provider.as_str().to_string(),
         },
     );
     true
 }
 
 /// Startup wiring: seed the shared store from the persisted blob, then spawn
-/// a background refresh when an Anthropic key is configured. Never blocks the
-/// caller; on refresh failure the persisted set stays authoritative.
+/// a background refresh for every discovery-capable provider that has a key.
+/// Never blocks the caller; on refresh failure the persisted set stays
+/// authoritative.
 pub async fn init_discovered_models(
     pool: &SqlitePool,
-    models_url: &str,
+    config: &crate::config::Config,
     provider_keys: &Arc<RwLock<crate::provider_keys::ProviderKeys>>,
     events: &broadcast::Sender<SystemEvent>,
 ) -> Result<Arc<RwLock<DiscoveredModels>>, sqlx::Error> {
     let store = Arc::new(RwLock::new(crate::db::get_discovered_models(pool).await?));
-    let anthropic_key = provider_keys
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(crate::provider_keys::ProviderName::Anthropic)
-        .map(str::to_string);
-    if let Some(key) = anthropic_key {
+    for &provider in DISCOVERY_PROVIDERS {
+        let Some(url) = discovery_url(config, provider) else {
+            continue;
+        };
+        let key = provider_keys
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(provider)
+            .map(str::to_string);
+        let Some(key) = key else { continue };
         let pool = pool.clone();
-        let url = models_url.to_string();
+        let url = url.to_string();
         let store = store.clone();
         let events = events.clone();
         tokio::spawn(async move {
-            refresh_anthropic_models(&pool, &url, &key, &store, &events).await;
+            refresh_provider_models(&pool, provider, &url, &key, &store, &events).await;
         });
     }
     Ok(store)

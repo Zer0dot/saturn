@@ -1015,6 +1015,7 @@ mod tests {
         let discovered = vec![crate::model_discovery::DiscoveredModel {
             id: cfg.resolve_model("claude-opus-4-8"),
             display_name: "Claude Opus".to_string(),
+            provider: crate::provider_keys::ProviderName::Anthropic,
             max_input_tokens: Some(500_000),
             max_output_tokens: Some(64_000),
         }];

@@ -679,18 +679,27 @@ pub struct DiscoveryConfig {
     /// Anthropic Models API endpoint, paginated via `after_id`/`has_more`.
     #[serde(default = "default_anthropic_models_url")]
     pub anthropic_models_url: String,
+
+    /// Gemini ListModels endpoint, paginated via `pageToken`/`nextPageToken`.
+    #[serde(default = "default_gemini_models_url")]
+    pub gemini_models_url: String,
 }
 
 impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             anthropic_models_url: default_anthropic_models_url(),
+            gemini_models_url: default_gemini_models_url(),
         }
     }
 }
 
 fn default_anthropic_models_url() -> String {
     "https://api.anthropic.com/v1/models".into()
+}
+
+fn default_gemini_models_url() -> String {
+    "https://generativelanguage.googleapis.com/v1beta/models".into()
 }
 
 fn default_db_path() -> String {

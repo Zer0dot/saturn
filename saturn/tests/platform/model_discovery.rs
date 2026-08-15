@@ -6,9 +6,10 @@ use axum::http::{header, Method, StatusCode};
 use saturn::config::Config;
 use saturn::events::SystemEvent;
 use saturn::model_discovery::{
-    fetch_anthropic_models, find_discovered_for_model, id_matches_model, refresh_anthropic_models,
-    DiscoveredModel,
+    fetch_anthropic_models, fetch_gemini_models, find_discovered_for_model, id_matches_model,
+    refresh_provider_models, DiscoveredModel,
 };
+use saturn::provider_keys::ProviderName;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -70,9 +71,17 @@ fn discovered(id: &str, max_input: Option<usize>) -> DiscoveredModel {
     DiscoveredModel {
         id: id.to_string(),
         display_name: format!("{id} (display)"),
+        provider: ProviderName::Anthropic,
         max_input_tokens: max_input,
         max_output_tokens: Some(64_000),
     }
+}
+
+/// Config whose Anthropic discovery endpoint is the mock.
+fn cfg_with_anthropic_url(url: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.discovery.anthropic_models_url = url.to_string();
+    cfg
 }
 
 async fn get(app: axum::Router, uri: &str, cookie: &str) -> axum::response::Response {
@@ -333,7 +342,15 @@ async fn malformed_page_fails_fetch_and_refresh_keeps_previous_set() {
     let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
     let mut rx = events.subscribe();
 
-    let changed = refresh_anthropic_models(&pool, &url, "sk-ant-test", &store, &events).await;
+    let changed = refresh_provider_models(
+        &pool,
+        ProviderName::Anthropic,
+        &url,
+        "sk-ant-test",
+        &store,
+        &events,
+    )
+    .await;
     assert!(!changed);
     assert_eq!(
         *store.read().unwrap(),
@@ -366,7 +383,15 @@ async fn refresh_replaces_set_persists_blob_and_emits_models_updated() {
     let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
     let mut rx = events.subscribe();
 
-    let changed = refresh_anthropic_models(&pool, &url, "sk-ant-test", &store, &events).await;
+    let changed = refresh_provider_models(
+        &pool,
+        ProviderName::Anthropic,
+        &url,
+        "sk-ant-test",
+        &store,
+        &events,
+    )
+    .await;
     assert!(changed);
 
     let now = store.read().unwrap().clone();
@@ -380,7 +405,15 @@ async fn refresh_replaces_set_persists_blob_and_emits_models_updated() {
     }
 
     // Identical second refresh: no persist, no event.
-    let changed = refresh_anthropic_models(&pool, &url, "sk-ant-test", &store, &events).await;
+    let changed = refresh_provider_models(
+        &pool,
+        ProviderName::Anthropic,
+        &url,
+        "sk-ant-test",
+        &store,
+        &events,
+    )
+    .await;
     assert!(!changed);
     assert!(rx.try_recv().is_err(), "unchanged refresh must not emit");
 }
@@ -652,12 +685,14 @@ async fn reordered_identical_set_is_not_a_change() {
         DiscoveredModel {
             id: "claude-nova-2".to_string(),
             display_name: "Claude Nova 2".to_string(),
+            provider: ProviderName::Anthropic,
             max_input_tokens: Some(200_000),
             max_output_tokens: Some(64_000),
         },
         DiscoveredModel {
             id: "claude-nova-1".to_string(),
             display_name: "Claude Nova 1".to_string(),
+            provider: ProviderName::Anthropic,
             max_input_tokens: Some(500_000),
             max_output_tokens: Some(64_000),
         },
@@ -669,7 +704,15 @@ async fn reordered_identical_set_is_not_a_change() {
     let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
     let mut rx = events.subscribe();
 
-    let changed = refresh_anthropic_models(&pool, &url, "sk-ant-test", &store, &events).await;
+    let changed = refresh_provider_models(
+        &pool,
+        ProviderName::Anthropic,
+        &url,
+        "sk-ant-test",
+        &store,
+        &events,
+    )
+    .await;
     assert!(!changed, "an API-side reorder is not a change");
     assert_eq!(*store.read().unwrap(), previous);
     assert!(rx.try_recv().is_err(), "no models.updated on a reorder");
@@ -701,10 +744,12 @@ async fn concurrent_refreshes_keep_store_and_blob_consistent() {
         let (p1, s1, e1, u1) = (pool.clone(), store.clone(), events.clone(), url_a.clone());
         let (p2, s2, e2, u2) = (pool.clone(), store.clone(), events.clone(), url_b.clone());
         let t1 = tokio::spawn(async move {
-            refresh_anthropic_models(&p1, &u1, "sk-ant-test", &s1, &e1).await
+            refresh_provider_models(&p1, ProviderName::Anthropic, &u1, "sk-ant-test", &s1, &e1)
+                .await
         });
         let t2 = tokio::spawn(async move {
-            refresh_anthropic_models(&p2, &u2, "sk-ant-test", &s2, &e2).await
+            refresh_provider_models(&p2, ProviderName::Anthropic, &u2, "sk-ant-test", &s2, &e2)
+                .await
         });
         let _ = (t1.await.unwrap(), t2.await.unwrap());
 
@@ -748,7 +793,15 @@ async fn stale_in_flight_fetch_cannot_clobber_fresher_refresh() {
 
     let (p1, s1, e1) = (pool.clone(), store.clone(), events.clone());
     let stale_task = tokio::spawn(async move {
-        refresh_anthropic_models(&p1, &stale_url, "sk-ant-test", &s1, &e1).await
+        refresh_provider_models(
+            &p1,
+            ProviderName::Anthropic,
+            &stale_url,
+            "sk-ant-test",
+            &s1,
+            &e1,
+        )
+        .await
     });
     // Wait until the stale fetch is in flight before starting the fresh one.
     for _ in 0..100 {
@@ -765,7 +818,15 @@ async fn stale_in_flight_fetch_cannot_clobber_fresher_refresh() {
     let fresh_task = {
         let (p2, s2, e2) = (pool.clone(), store.clone(), events.clone());
         tokio::spawn(async move {
-            refresh_anthropic_models(&p2, &fresh_url, "sk-ant-test", &s2, &e2).await
+            refresh_provider_models(
+                &p2,
+                ProviderName::Anthropic,
+                &fresh_url,
+                "sk-ant-test",
+                &s2,
+                &e2,
+            )
+            .await
         })
     };
     stale_task.await.unwrap();
@@ -857,9 +918,14 @@ async fn startup_init_seeds_from_blob_and_skips_refresh_without_key() {
     ));
     let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
 
-    let store = saturn::model_discovery::init_discovered_models(&pool, &url, &keys, &events)
-        .await
-        .unwrap();
+    let store = saturn::model_discovery::init_discovered_models(
+        &pool,
+        &cfg_with_anthropic_url(&url),
+        &keys,
+        &events,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         *store.read().unwrap(),
         persisted,
@@ -890,9 +956,14 @@ async fn startup_init_with_key_spawns_refresh_that_lands() {
     let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
     let mut rx = events.subscribe();
 
-    let store = saturn::model_discovery::init_discovered_models(&pool, &url, &keys, &events)
-        .await
-        .unwrap();
+    let store = saturn::model_discovery::init_discovered_models(
+        &pool,
+        &cfg_with_anthropic_url(&url),
+        &keys,
+        &events,
+    )
+    .await
+    .unwrap();
 
     // The refresh is fire-and-forget; poll until the new set replaces the blob-seeded one.
     let mut landed = false;
@@ -1049,4 +1120,436 @@ async fn threshold_only_override_validates_against_discovered_window() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Gemini ListModels page; `methods` drives the agent-capability filter.
+fn gemini_page(models: &[(&str, &str, usize, &[&str])], next_token: Option<&str>) -> String {
+    let listed: Vec<serde_json::Value> = models
+        .iter()
+        .map(|(name, display, input_limit, methods)| {
+            serde_json::json!({
+                "name": format!("models/{name}"),
+                "displayName": display,
+                "inputTokenLimit": input_limit,
+                "outputTokenLimit": 64_000,
+                "supportedGenerationMethods": methods,
+            })
+        })
+        .collect();
+    let mut page = serde_json::json!({ "models": listed });
+    if let Some(token) = next_token {
+        page["nextPageToken"] = serde_json::json!(token);
+    }
+    page.to_string()
+}
+
+async fn spawn_gemini_mock(pages: Vec<String>) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_handle = hits.clone();
+    let app = axum::Router::new().route(
+        "/v1beta/models",
+        axum::routing::get(move || {
+            let pages = pages.clone();
+            let hits = hits_handle.clone();
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                let body = pages[n.min(pages.len() - 1)].clone();
+                ([(header::CONTENT_TYPE, "application/json")], body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}/v1beta/models"), hits)
+}
+
+#[tokio::test]
+async fn gemini_fetch_namespaces_ids_and_follows_page_token() {
+    let (url, hits) = spawn_gemini_mock(vec![
+        gemini_page(
+            &[(
+                "gemini-3.7-flash",
+                "Gemini 3.7 Flash",
+                1_000_000,
+                &["generateContent"],
+            )],
+            Some("tok-2"),
+        ),
+        gemini_page(
+            &[(
+                "gemini-3.5-flash",
+                "Gemini 3.5 Flash",
+                900_000,
+                &["generateContent"],
+            )],
+            None,
+        ),
+    ])
+    .await;
+
+    let models = fetch_gemini_models(&url, "gk-test").await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "must follow nextPageToken");
+    assert_eq!(models.len(), 2);
+    // The id must be the dispatchable genai name.
+    assert_eq!(models[0].id, "gemini::gemini-3.7-flash");
+    assert_eq!(models[0].display_name, "Gemini 3.7 Flash");
+    assert_eq!(models[0].provider, ProviderName::Gemini);
+    assert_eq!(models[0].max_input_tokens, Some(1_000_000));
+    assert_eq!(models[0].max_output_tokens, Some(64_000));
+    assert_eq!(models[1].id, "gemini::gemini-3.5-flash");
+}
+
+#[tokio::test]
+async fn gemini_fetch_sends_key_by_header_never_in_the_query() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let handle = seen.clone();
+    let body = gemini_page(
+        &[(
+            "gemini-3.7-flash",
+            "Gemini 3.7 Flash",
+            1_000_000,
+            &["generateContent"],
+        )],
+        None,
+    );
+    let app = axum::Router::new().route(
+        "/v1beta/models",
+        axum::routing::get(
+            move |req_headers: axum::http::HeaderMap,
+                  axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                let body = body.clone();
+                let handle = handle.clone();
+                async move {
+                    let key = req_headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handle.lock().unwrap().push((key, q.unwrap_or_default()));
+                    ([(header::CONTENT_TYPE, "application/json")], body)
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    fetch_gemini_models(&format!("http://{addr}/v1beta/models"), "gk-secret")
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].0, "gk-secret", "key must ride the header");
+    assert!(
+        !seen[0].1.contains("gk-secret"),
+        "key must never reach the query string (URLs leak into logs): {}",
+        seen[0].1
+    );
+}
+
+#[tokio::test]
+async fn gemini_fetch_keeps_only_agent_capable_models() {
+    let (url, _) = spawn_gemini_mock(vec![gemini_page(
+        &[
+            ("gemini-3.7-flash", "Flash", 1_000_000, &["generateContent"]),
+            // Declare generateContent but are not chat models.
+            (
+                "gemini-3.1-flash-image",
+                "Image",
+                32_000,
+                &["generateContent"],
+            ),
+            ("gemini-3.1-flash-tts", "TTS", 32_000, &["generateContent"]),
+            (
+                "gemini-2.5-computer-use-preview",
+                "CU",
+                32_000,
+                &["generateContent"],
+            ),
+            // Embeddings never declare generateContent.
+            ("gemini-embedding-001", "Embed", 32_000, &["embedContent"]),
+            // Gemma 4 has native function calling; Gemma 3 does not.
+            ("gemma-4-31b-it", "Gemma 4", 256_000, &["generateContent"]),
+            ("gemma-3-27b-it", "Gemma 3", 128_000, &["generateContent"]),
+            ("codegemma-7b-it", "CodeGemma", 8_000, &["generateContent"]),
+            // Video generation — declares generateContent, rejects tools.
+            ("gemini-omni-flash", "Omni", 32_000, &["generateContent"]),
+        ],
+        None,
+    )])
+    .await;
+
+    let ids: Vec<String> = fetch_gemini_models(&url, "gk-test")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["gemini::gemini-3.7-flash", "gemini::gemma-4-31b-it"],
+        "only tool-capable chat models survive the filter"
+    );
+}
+
+#[tokio::test]
+async fn gemini_fetch_skips_non_models_collections() {
+    // `tunedModels/…` ids aren't dispatchable as plain model names.
+    let body = serde_json::json!({
+        "models": [
+            {
+                "name": "tunedModels/my-tune",
+                "displayName": "My Tune",
+                "inputTokenLimit": 1_000_000,
+                "outputTokenLimit": 64_000,
+                "supportedGenerationMethods": ["generateContent"],
+            },
+            {
+                "name": "models/gemini-3.7-flash",
+                "displayName": "Flash",
+                "inputTokenLimit": 1_000_000,
+                "outputTokenLimit": 64_000,
+                "supportedGenerationMethods": ["generateContent"],
+            },
+        ]
+    })
+    .to_string();
+    let (url, _) = spawn_gemini_mock(vec![body]).await;
+
+    let ids: Vec<String> = fetch_gemini_models(&url, "gk-test")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids, vec!["gemini::gemini-3.7-flash"]);
+}
+
+#[tokio::test]
+async fn refresh_replaces_only_its_own_provider_slice() {
+    let (url, _) = spawn_gemini_mock(vec![gemini_page(
+        &[("gemini-3.7-flash", "Flash", 1_000_000, &["generateContent"])],
+        None,
+    )])
+    .await;
+    let pool = crate::common::test_pool().await;
+
+    // An Anthropic row already discovered; a Gemini refresh must not evict it.
+    let anthropic_row = discovered("claude-nova-1", Some(500_000));
+    let store = Arc::new(std::sync::RwLock::new(vec![anthropic_row.clone()]));
+    saturn::db::set_discovered_models(&pool, &vec![anthropic_row.clone()])
+        .await
+        .unwrap();
+    let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
+
+    let changed = refresh_provider_models(
+        &pool,
+        ProviderName::Gemini,
+        &url,
+        "gk-test",
+        &store,
+        &events,
+    )
+    .await;
+    assert!(changed);
+
+    let after = store.read().unwrap().clone();
+    assert!(
+        after.contains(&anthropic_row),
+        "the sibling provider's rows must survive: {after:?}"
+    );
+    let fetched_row = after
+        .iter()
+        .find(|m| m.id == "gemini::gemini-3.7-flash")
+        .expect("fetched row must land");
+    // A mis-tagged provider makes the next refresh evict the wrong slice.
+    assert_eq!(fetched_row.provider, ProviderName::Gemini);
+    // Persistence must match the store, or a restart resurrects the old set.
+    assert_eq!(
+        saturn::db::get_discovered_models(&pool).await.unwrap(),
+        after
+    );
+}
+
+#[test]
+fn discovery_covers_every_provider() {
+    // A provider missing from any of the three lists is a silent no-op.
+    let cfg = Config::default();
+    for &p in saturn::model_discovery::DISCOVERY_PROVIDERS {
+        assert!(
+            saturn::model_discovery::supports_discovery(p),
+            "{} must report supports_discovery",
+            p.as_str()
+        );
+        assert!(
+            saturn::model_discovery::discovery_url(&cfg, p).is_some(),
+            "{} is in DISCOVERY_PROVIDERS but has no endpoint",
+            p.as_str()
+        );
+    }
+    // And nothing outside the list claims support.
+    for &p in ProviderName::all() {
+        assert_eq!(
+            saturn::model_discovery::supports_discovery(p),
+            saturn::model_discovery::discovery_url(&cfg, p).is_some(),
+            "{} disagrees between supports_discovery and discovery_url",
+            p.as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_refreshes_of_two_providers_keep_both_slices() {
+    // Two providers committing off one snapshot must not drop each other.
+    let (a_url, _, _) = spawn_mock(vec![page(
+        &[("claude-nova-1", "Claude Nova 1", 500_000)],
+        false,
+        "claude-nova-1",
+    )])
+    .await;
+    let (g_url, _) = spawn_gemini_mock(vec![gemini_page(
+        &[("gemini-3.7-flash", "Flash", 1_000_000, &["generateContent"])],
+        None,
+    )])
+    .await;
+    let pool = crate::common::test_pool().await;
+    let store = Arc::new(std::sync::RwLock::new(Vec::new()));
+    let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
+
+    let (a_changed, g_changed) = tokio::join!(
+        refresh_provider_models(
+            &pool,
+            ProviderName::Anthropic,
+            &a_url,
+            "sk-ant-test",
+            &store,
+            &events
+        ),
+        refresh_provider_models(
+            &pool,
+            ProviderName::Gemini,
+            &g_url,
+            "gk-test",
+            &store,
+            &events
+        ),
+    );
+    assert!(a_changed && g_changed, "both refreshes must land");
+
+    let after = store.read().unwrap().clone();
+    assert!(
+        after.iter().any(|m| m.provider == ProviderName::Anthropic),
+        "anthropic slice lost to the concurrent gemini commit: {after:?}"
+    );
+    assert!(
+        after.iter().any(|m| m.provider == ProviderName::Gemini),
+        "gemini slice lost to the concurrent anthropic commit: {after:?}"
+    );
+    assert_eq!(
+        saturn::db::get_discovered_models(&pool).await.unwrap(),
+        after,
+        "blob and store must agree after concurrent commits"
+    );
+}
+
+#[tokio::test]
+async fn empty_gemini_response_keeps_the_previous_slice() {
+    // A 200 omitting `models` parses as an empty success; it must not wipe.
+    let (url, _) = spawn_gemini_mock(vec!["{}".to_string()]).await;
+    let pool = crate::common::test_pool().await;
+    let existing = DiscoveredModel {
+        id: "gemini::gemini-3.7-flash".to_string(),
+        display_name: "Flash".to_string(),
+        provider: ProviderName::Gemini,
+        max_input_tokens: Some(1_000_000),
+        max_output_tokens: Some(64_000),
+    };
+    let store = Arc::new(std::sync::RwLock::new(vec![existing.clone()]));
+    saturn::db::set_discovered_models(&pool, &vec![existing.clone()])
+        .await
+        .unwrap();
+    let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
+
+    let changed = refresh_provider_models(
+        &pool,
+        ProviderName::Gemini,
+        &url,
+        "gk-test",
+        &store,
+        &events,
+    )
+    .await;
+    assert!(!changed, "an empty fetch must not count as a change");
+    assert_eq!(*store.read().unwrap(), vec![existing]);
+}
+
+#[tokio::test]
+async fn gemini_key_post_triggers_discovery_and_lists_the_models() {
+    let (url, hits) = spawn_gemini_mock(vec![gemini_page(
+        &[(
+            "gemini-9-flash",
+            "Gemini 9 Flash",
+            1_000_000,
+            &["generateContent"],
+        )],
+        None,
+    )])
+    .await;
+    let mut cfg = Config::default();
+    cfg.discovery.gemini_models_url = url.clone();
+    let (app, _state) = crate::common::test_app_with_config_and_state(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "gemini-key-trigger")
+        .await
+        .unwrap();
+
+    let resp = post_json(
+        app.clone(),
+        "/api/v1/provider-keys",
+        &cookie,
+        serde_json::json!({"provider": "gemini", "value": "gk-live"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Refresh is fire-and-forget; poll until the discovered row shows up.
+    let mut found = false;
+    for _ in 0..50 {
+        let resp = get(app.clone(), "/api/v1/models", &cookie).await;
+        let body = crate::common::body_json(resp).await;
+        found = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "gemini::gemini-9-flash" && m["dispatchable"] == true);
+        if found {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 1, "key POST must fetch");
+    assert!(found, "discovered Gemini model must reach GET /models");
+}
+
+#[tokio::test]
+async fn legacy_blob_without_provider_reads_back_as_anthropic() {
+    let pool = crate::common::test_pool().await;
+    // Exactly what pre-multi-provider Saturn persisted: no `provider` field.
+    let legacy = serde_json::json!([{
+        "id": "claude-nova-1",
+        "display_name": "Claude Nova 1",
+        "max_input_tokens": 500_000,
+    }])
+    .to_string();
+    saturn::db::set_setting(&pool, saturn::db::DISCOVERED_MODELS_KEY, &legacy)
+        .await
+        .unwrap();
+
+    let models = saturn::db::get_discovered_models(&pool).await.unwrap();
+    assert_eq!(models.len(), 1, "legacy blob must still deserialize");
+    assert_eq!(models[0].provider, ProviderName::Anthropic);
 }

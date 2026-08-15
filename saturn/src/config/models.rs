@@ -212,6 +212,63 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         supports_thinking_disable: true,
         supports_images: false,
     },
+    // Namespaced: a bare name reaches Gemini only on a `gemini` prefix, so
+    // any other Google id (gemma) would route to the Ollama fallback.
+    BuiltinModel {
+        id: "gemini-3.7-flash",
+        genai_name: "gemini::gemini-3.7-flash",
+        provider: ProviderName::Gemini,
+        label: "Gemini 3.7 Flash",
+        endpoint: None,
+        tier_hint: Some("powerful"),
+        recommended: true,
+        supports_thinking_disable: true,
+        supports_images: true,
+    },
+    BuiltinModel {
+        id: "gemini-3.6-flash",
+        genai_name: "gemini::gemini-3.6-flash",
+        provider: ProviderName::Gemini,
+        label: "Gemini 3.6 Flash",
+        endpoint: None,
+        tier_hint: Some("normal"),
+        recommended: false,
+        supports_thinking_disable: true,
+        supports_images: true,
+    },
+    BuiltinModel {
+        id: "gemini-3.5-flash",
+        genai_name: "gemini::gemini-3.5-flash",
+        provider: ProviderName::Gemini,
+        label: "Gemini 3.5 Flash",
+        endpoint: None,
+        tier_hint: Some("normal"),
+        recommended: false,
+        supports_thinking_disable: true,
+        supports_images: true,
+    },
+    BuiltinModel {
+        id: "gemini-3.5-flash-lite",
+        genai_name: "gemini::gemini-3.5-flash-lite",
+        provider: ProviderName::Gemini,
+        label: "Gemini 3.5 Flash-Lite",
+        endpoint: None,
+        tier_hint: Some("cheap"),
+        recommended: false,
+        supports_thinking_disable: true,
+        supports_images: true,
+    },
+    BuiltinModel {
+        id: "gemini-3.1-flash-lite",
+        genai_name: "gemini::gemini-3.1-flash-lite",
+        provider: ProviderName::Gemini,
+        label: "Gemini 3.1 Flash-Lite",
+        endpoint: None,
+        tier_hint: Some("cheap"),
+        recommended: false,
+        supports_thinking_disable: true,
+        supports_images: true,
+    },
 ];
 
 /// Whether a resolved model accepts image/audio content parts. Built-ins carry
@@ -351,6 +408,48 @@ mod tests {
             assert_eq!(
                 crate::config::resolve_dispatch_provider(&map, &genai_name),
                 Some(ProviderName::DeepSeek)
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_gemini_resolves_to_gemini_byok_slot() {
+        // Without the namespace a Google id routes to the Ollama fallback.
+        let cfg = Config::default();
+        let map = build_models_overrides(&builtin_models());
+        let gemini_ids: Vec<&str> = BUILTIN_MODELS
+            .iter()
+            .filter(|m| m.provider == ProviderName::Gemini)
+            .map(|m| m.id)
+            .collect();
+        assert!(!gemini_ids.is_empty(), "registry must carry Gemini rows");
+        for id in gemini_ids {
+            let genai_name = cfg.resolve_model(id);
+            assert_eq!(genai_name, format!("gemini::{id}"));
+            assert_eq!(
+                map.get(&genai_name).and_then(|o| o.byok_provider),
+                Some(ProviderName::Gemini),
+                "`{id}` must carry an explicit Gemini BYOK override"
+            );
+            assert!(map[&genai_name].endpoint.is_none());
+            assert_eq!(
+                crate::config::resolve_dispatch_provider(&map, &genai_name),
+                Some(ProviderName::Gemini)
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_gemini_ids_stay_on_genai_thinking_level_path() {
+        // An id off the `gemini-3` path silently drops to legacy thinking.
+        for m in BUILTIN_MODELS
+            .iter()
+            .filter(|m| m.provider == ProviderName::Gemini)
+        {
+            assert!(
+                m.genai_name.contains("gemini-3"),
+                "`{}` must match genai's gemini-3 thinking predicate",
+                m.genai_name
             );
         }
     }

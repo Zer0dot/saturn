@@ -94,7 +94,6 @@ fn builtin_and_discovered_entries(
         })
         .collect();
 
-    let anthropic_dispatchable = keys.get(ProviderName::Anthropic).is_some();
     for d in discovered {
         if BUILTIN_MODELS
             .iter()
@@ -105,16 +104,15 @@ fn builtin_and_discovered_entries(
         models.push(ModelEntry {
             id: d.id.clone(),
             genai_name: d.id.clone(),
-            provider: ProviderName::Anthropic.as_str().to_string(),
+            provider: d.provider.as_str().to_string(),
             label: d.display_name.clone(),
-            group: provider_group_label(ProviderName::Anthropic).to_string(),
+            group: provider_group_label(d.provider).to_string(),
             provider_id: None,
             source: "discovered",
             tier_hint: None,
             recommended: false,
-            dispatchable: anthropic_dispatchable,
-            // Discovery is Anthropic-only, and every Claude model takes images.
-            supports_images: true,
+            dispatchable: keys.get(d.provider).is_some(),
+            supports_images: crate::config::model_supports_images(&d.id),
             max_input_tokens: d.max_input_tokens,
             max_output_tokens: d.max_output_tokens,
         });

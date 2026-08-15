@@ -6,13 +6,13 @@
 //! catches any new variant missing a downstream case.
 
 use genai::adapter::AdapterKind;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// LLM providers the BYOK UI manages, mostly 1:1 with a genai `AdapterKind`.
 /// `Moonshot` never maps there (would steal real-OpenAI dispatches) — it
 /// routes via `byok_provider`; new variants must also join `all()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderName {
     Anthropic,

@@ -302,16 +302,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (events_tx, _) = broadcast::channel::<SystemEvent>(4096);
 
-    // Discovered Anthropic models from `settings`; loaded before tiers so a
+    // Discovered provider models from `settings`; loaded before tiers so a
     // tier pinned to a discovered id still validates. Arc<RwLock> — a
-    // background refresh (spawned when an Anthropic key exists) swaps it live.
-    let discovered_models = saturn::model_discovery::init_discovered_models(
-        &pool,
-        &config.discovery.anthropic_models_url,
-        &provider_keys,
-        &events_tx,
-    )
-    .await?;
+    // background refresh (one per keyed provider) swaps it live.
+    let discovered_models =
+        saturn::model_discovery::init_discovered_models(&pool, &config, &provider_keys, &events_tx)
+            .await?;
 
     // Tier-model overrides from `settings` (falls back per-key to
     // saturn.toml `[tiers]` / compile defaults). Arc<RwLock> so settings-API
