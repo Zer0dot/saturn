@@ -443,11 +443,20 @@ pub fn AgentPanel(agent_id: String) -> Element {
 
 /// Shown when an agent halts on an LLM error. Retry posts `/agents/{id}/retry`
 /// and clears via `status_changed{idle}` SSE; reachable without error_message.
+/// Saturn's compaction-halt marker: the one halt whose retry force-truncates
+/// history, so the button has to say so before the rows are gone.
+const COMPACTION_HALT_MARKER: &str = "history compaction failed and cannot self-recover";
+
+fn retry_drops_history(error_message: Option<&str>) -> bool {
+    error_message.is_some_and(|m| m.contains(COMPACTION_HALT_MARKER))
+}
+
 #[component]
 fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut retrying = use_signal(|| false);
     let aid = agent_id.clone();
+    let lossy = retry_drops_history(error_message.as_deref());
 
     rsx! {
         div { class: "bg-red-950/50 border-y border-red-700 px-3 py-2 flex items-start gap-2",
@@ -466,7 +475,13 @@ fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
             button {
                 class: "shrink-0 text-xs px-2 py-1 bg-red-700 hover:bg-red-600 text-white rounded font-medium transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
                 disabled: retrying(),
-                title: if retrying() { "Retrying…" } else { "Retry — re-runs the queued message against the LLM" },
+                title: if retrying() {
+                    "Retrying…"
+                } else if lossy {
+                    "Retry — compaction failed, so retrying discards the oldest messages to fit the context window. They are gone for good."
+                } else {
+                    "Retry — re-runs the queued message against the LLM"
+                },
                 onclick: move |_| {
                     if retrying() {
                         return;
@@ -484,6 +499,8 @@ fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
                 },
                 if retrying() {
                     span { class: "inline-block animate-spin", "⟳" }
+                } else if lossy {
+                    "Retry (drops old history)"
                 } else {
                     "Retry"
                 }
@@ -572,7 +589,23 @@ fn TerminatedRestoreBody(agent_id: String) -> Element {
 
 #[cfg(test)]
 mod tests {
-    use super::{config_tab_enabled, drawer_shown, drawer_translate_x, show_restore_body};
+    use super::{
+        config_tab_enabled, drawer_shown, drawer_translate_x, retry_drops_history,
+        show_restore_body,
+    };
+
+    #[test]
+    fn only_the_compaction_halt_warns_that_retry_drops_history() {
+        // Every other halt leaves history intact; warning there would train the
+        // operator to ignore the one case that really destroys it.
+        assert!(retry_drops_history(Some(
+            "LLM error: history compaction failed and cannot self-recover: LLM returned no summary"
+        )));
+        assert!(!retry_drops_history(Some(
+            "LLM error: no provider key set for 'openai'"
+        )));
+        assert!(!retry_drops_history(None));
+    }
 
     #[test]
     fn config_tab_gated_until_agent_is_named() {

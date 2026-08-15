@@ -105,6 +105,11 @@ pub enum SystemEvent {
         agent_id: String,
         summary_len: usize,
     },
+    /// Compaction attempt failed; the agent keeps its uncompacted history.
+    CompactionFailed {
+        agent_id: String,
+        reason: String,
+    },
     /// Skill mutation events. `agent_id` is None for operator/REST-driven
     /// mutations, Some(id) when an agent used create/update/delete_skill.
     SkillCreated {
@@ -445,6 +450,7 @@ impl SystemEvent {
             Self::AgentHistoryUpdated { .. } => "agent.history_updated",
             Self::CompactionStarted { .. } => "agent.compaction_started",
             Self::CompactionCompleted { .. } => "agent.compaction_completed",
+            Self::CompactionFailed { .. } => "agent.compaction_failed",
             Self::SkillCreated { .. } => "skill.created",
             Self::SkillUpdated { .. } => "skill.updated",
             Self::SkillDeleted { .. } => "skill.deleted",

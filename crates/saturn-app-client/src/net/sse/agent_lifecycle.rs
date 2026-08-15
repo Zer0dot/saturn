@@ -429,6 +429,9 @@ pub(super) fn handle_agent_errored(ctx: SseSignals, id: String, error_message: S
         // Set both regardless of arrival order vs the paired status_changed{errored}.
         node.status = AgentStatus::Errored;
         node.error_message = Some(error_message);
+        // Belt-and-braces: compaction always emits a terminal event, but a
+        // dropped SSE frame would otherwise leave the ring lit for good.
+        node.compacting = false;
         crate::trace!("[status] errored id={} {} -> errored", id, prev);
     } else {
         crate::trace_warn!("[status] errored id={} (node not in graph)", id);
@@ -463,7 +466,7 @@ pub(super) fn handle_compaction_started(ctx: SseSignals, agent_id: String) {
     }
 }
 
-pub(super) fn handle_compaction_completed(ctx: SseSignals, agent_id: String) {
+pub(super) fn handle_compaction_completed(ctx: SseSignals, agent_id: String, summary_len: usize) {
     let SseSignals {
         mut graph,
         mut history_stream,
@@ -475,9 +478,52 @@ pub(super) fn handle_compaction_completed(ctx: SseSignals, agent_id: String) {
             node.compacting = false;
         }
     }
-    // History was rewritten (N entries → 1 summary); invalidate the cached view
-    // so stale pre-compaction entries don't merge back in.
-    history_stream.write().invalidate(&agent_id);
+    // Only a rewrite invalidates: the cached view can't hold stale rows when
+    // nothing moved, and resetting it would collapse the reader's open tool
+    // calls and scroll position for an attempt that changed nothing.
+    if summary_len > 0 {
+        history_stream.write().invalidate(&agent_id);
+    }
+}
+
+/// Clear every compaction ring. Compaction is one LLM call and only its
+/// terminal event clears the ring, so a flag that outlived a disconnect is
+/// stale — Saturn drops the stream on broadcast lag, which is how it sticks.
+pub(super) fn clear_all_compacting(graph: &mut GraphState) {
+    for node in graph.nodes.values_mut() {
+        node.compacting = false;
+    }
+}
+
+/// Clear the compaction ring for one node; no-op when the node is gone.
+pub(super) fn clear_compacting(graph: &mut GraphState, agent_id: &str) {
+    if let Some(node) = graph.nodes.get_mut(agent_id) {
+        node.compacting = false;
+    }
+}
+
+/// Compaction attempt ended without rewriting history — clear the ring only.
+/// History is untouched, so no cache invalidation (unlike the completed path).
+/// Mid-turn and post-turn failures don't halt, so the toast is the only sign
+/// the agent is now running on a history nothing could shrink.
+pub(super) fn handle_compaction_failed(ctx: SseSignals, agent_id: String, reason: Option<String>) {
+    let SseSignals {
+        mut graph,
+        mut toasts,
+        ..
+    } = ctx;
+    let title = {
+        let mut g = graph.write();
+        clear_compacting(&mut g, &agent_id);
+        g.nodes.get(&agent_id).map(|n| n.title.clone())
+    };
+    if let Some(reason) = reason {
+        let who = title.unwrap_or(agent_id);
+        toasts.write().push(
+            ToastKind::Error,
+            format!("Compaction failed for {who}: {reason}"),
+        );
+    }
 }
 
 pub(super) fn handle_agent_interrupted(ctx: SseSignals, id: String) {
@@ -505,6 +551,23 @@ pub(super) fn handle_agent_stopped(ctx: SseSignals, id: String, was_executing: b
 mod tests {
     use super::*;
     use crate::models::{NodePositions, Position};
+
+    #[test]
+    fn reconnect_clears_every_stale_compaction_ring() {
+        // The terminal event is the only thing that clears a ring, and Saturn
+        // drops the stream on broadcast lag — so a reconnect must assume the
+        // frame was lost or the indicator stays lit until a page reload.
+        let mut graph = GraphState::default();
+        for id in ["a", "b"] {
+            let mut node = AgentNode::new(id.to_string(), id.to_string(), None, None, None);
+            node.compacting = true;
+            graph.nodes.insert(id.to_string(), node);
+        }
+
+        clear_all_compacting(&mut graph);
+
+        assert!(graph.nodes.values().all(|n| !n.compacting));
+    }
 
     #[test]
     fn seed_respects_existing_position() {
@@ -606,5 +669,22 @@ mod tests {
         assert!(has_remote_peer(Some("me"), ["me", "other"].into_iter()));
         // Pre-Welcome (no own id yet) any cursor counts as a peer.
         assert!(has_remote_peer(None, ["other"].into_iter()));
+    }
+
+    #[test]
+    fn clear_compacting_clears_the_ring_and_tolerates_a_missing_node() {
+        // The amber ring has no other exit: compaction's terminal event is
+        // what turns it off, so failing to clear leaves it lit until reload.
+        let mut graph = GraphState::default();
+        graph.nodes.insert(
+            "a1".to_string(),
+            AgentNode::new("a1".into(), "A".into(), None, None, None),
+        );
+        graph.nodes.get_mut("a1").unwrap().compacting = true;
+
+        clear_compacting(&mut graph, "a1");
+        assert!(!graph.nodes["a1"].compacting);
+
+        clear_compacting(&mut graph, "gone");
     }
 }

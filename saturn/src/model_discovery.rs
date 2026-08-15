@@ -58,17 +58,68 @@ pub fn id_matches_model(id: &str, name: &str) -> bool {
 
 /// `find_discovered` extended to dated snapshots: exact id wins, else the
 /// newest `<name>-YYYYMMDD` entry (date order, independent of API order).
+///
+/// Takes a *resolved* model string, which `[models.*]` entries and operator
+/// pins spell `adapter::model_name`. Discovered ids are bare for Anthropic but
+/// namespaced for Gemini, so the full name is tried before the stripped one —
+/// stripping first would make every Gemini model look undiscovered.
 pub fn find_discovered_for_model<'a>(
     models: &'a [DiscoveredModel],
     name: &str,
 ) -> Option<&'a DiscoveredModel> {
-    find_discovered(models, name).or_else(|| {
-        // Matched ids differ only in the 8-digit date, so id order = date order.
-        models
-            .iter()
-            .filter(|m| id_matches_model(&m.id, name))
-            .max_by_key(|m| &m.id)
+    let exact_or_dated = |n: &str| {
+        find_discovered(models, n).or_else(|| {
+            // Matched ids differ only in the 8-digit date, so id order = date order.
+            models
+                .iter()
+                .filter(|m| id_matches_model(&m.id, n))
+                .max_by_key(|m| &m.id)
+        })
+    };
+    exact_or_dated(name).or_else(|| {
+        let bare = name.rsplit("::").next().unwrap_or(name);
+        if bare == name {
+            return None;
+        }
+        exact_or_dated(bare)
     })
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+
+    fn discovered(id: &str, provider: ProviderName) -> DiscoveredModel {
+        DiscoveredModel {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            provider,
+            max_input_tokens: Some(1_000_000),
+            max_output_tokens: Some(64_000),
+        }
+    }
+
+    #[test]
+    fn lookup_resolves_bare_and_namespaced_discovered_ids() {
+        // Anthropic discovers bare ids while pins spell `adapter::name`, and
+        // Gemini discovers namespaced ones. Matching only one spelling leaves
+        // the other looking undiscovered — no window, no output cap.
+        let models = vec![
+            discovered("claude-opus-4-8", ProviderName::Anthropic),
+            discovered("gemini::gemini-3.7-flash", ProviderName::Gemini),
+        ];
+        for name in [
+            "claude-opus-4-8",
+            "anthropic::claude-opus-4-8",
+            "gemini::gemini-3.7-flash",
+        ] {
+            assert!(
+                find_discovered_for_model(&models, name).is_some(),
+                "{name} must resolve"
+            );
+        }
+        assert!(find_discovered_for_model(&models, "anthropic::other").is_none());
+    }
 }
 
 #[derive(Deserialize)]

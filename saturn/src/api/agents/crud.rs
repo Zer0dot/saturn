@@ -454,6 +454,62 @@ pub(super) async fn retry_agent_handler(
         );
     }
 
+    // Only a compaction halt earns truncation. Every other cause (missing
+    // key, provider 5xx) leaves a history compaction can still summarize —
+    // dropping rows there would destroy recoverable context.
+    let halted_on_compaction = agent
+        .error_message
+        .as_deref()
+        .is_some_and(|m| m.contains(crate::dispatcher::COMPACTION_HALT_MESSAGE));
+
+    let context_config = {
+        let overrides = state
+            .model_context
+            .read()
+            .expect("model_context RwLock poisoned");
+        let discovered = state
+            .discovered_models
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let tiers = state.tiers.read().unwrap_or_else(|p| p.into_inner());
+        let model = crate::dispatcher::resolve_agent_model(
+            agent.model.as_deref(),
+            &state.config,
+            &tiers.default_model,
+        );
+        crate::dispatcher::resolve_agent_context_config(
+            &model,
+            &overrides,
+            &discovered,
+            &state.config.context,
+        )
+    };
+    // The guard measures history + system prompt + tool schemas, so budgeting
+    // history at the whole threshold leaves the retried turn tripping it
+    // again; halving what the schemas leave covers the rest, which isn't
+    // measurable here. The floor keeps a threshold under the fixed overhead
+    // from wiping a history that truncation could never have rescued anyway.
+    let history_budget = {
+        let schemas = crate::context::count_tools_def_tokens(&crate::tools::get_tool_definitions());
+        let threshold = context_config.compact_threshold;
+        (threshold.saturating_sub(schemas) / 2).max(threshold / 4)
+    };
+    let dropped = if !halted_on_compaction {
+        0
+    } else {
+        match crate::context::force_truncate_to_budget(
+            &state.pool,
+            &id,
+            history_budget,
+            &state.events,
+        )
+        .await
+        {
+            Ok(n) => n,
+            Err(e) => return db_error(e),
+        }
+    };
+
     match db::clear_agent_error(&state.pool, &id).await {
         Ok(true) => {
             events::emit(
@@ -463,7 +519,8 @@ pub(super) async fn retry_agent_handler(
                     status: "idle".to_string(),
                 },
             );
-            Json(serde_json::json!({ "retried": true })).into_response()
+            Json(serde_json::json!({ "retried": true, "history_rows_dropped": dropped }))
+                .into_response()
         }
         Ok(false) => error_response(
             StatusCode::CONFLICT,

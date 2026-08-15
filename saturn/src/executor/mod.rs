@@ -11,6 +11,10 @@ use streaming::TurnEnd;
 mod utilities;
 
 pub use setup::check_provider_key_required;
+pub(crate) use utilities::is_refusal_stop;
+pub use utilities::{
+    output_budget, provider_chat_options, COMPACTION_MAX_OUTPUT_TOKENS, TURN_MAX_OUTPUT_TOKENS,
+};
 
 /// System prompt for a default agent; `workspace_mode` picks isolated vs legacy.
 pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> String {
@@ -89,6 +93,10 @@ pub struct ExecutorContext {
     pub api_config: crate::config::ApiConfig,
     /// Context window management settings (compaction thresholds).
     pub context_config: ContextConfig,
+    /// Model's own output cap from provider discovery; bounds the `max_tokens`
+    /// reservation, which window headroom alone would let exceed it. `None` =
+    /// undiscovered, so genai's model-aware default is used instead.
+    pub max_output_tokens: Option<u32>,
     /// Directory path for uploaded files.
     pub uploads_dir: String,
     /// Broadcast channel for SSE events.

@@ -1,3 +1,4 @@
+use crate::config::ContextConfig;
 use crate::db;
 use crate::events::{self, SystemEvent};
 use genai::chat::{
@@ -21,7 +22,7 @@ const ANTHROPIC_REFUSAL_FALLBACK_MODEL: &str = "claude-opus-4-8";
 /// `stop_reason:"refusal"`, empty content. Terminal here — the server-side
 /// fallback (when configured) already declined too. Must halt the agent, not
 /// fall through to the silent empty-completion path.
-pub(super) fn is_refusal_stop(reason: Option<&genai::chat::StopReason>) -> bool {
+pub(crate) fn is_refusal_stop(reason: Option<&genai::chat::StopReason>) -> bool {
     reason.is_some_and(|r| r.raw() == "refusal")
 }
 
@@ -46,12 +47,16 @@ pub(super) fn truncation_notice() -> ChatMessage {
     }
 }
 
-/// ChatOptions for streaming (captures content/tool calls/reasoning at
-/// StreamEnd). `effort`: off/low/medium/high/xhigh/max; Moonshot thinking-by-default
+/// Provider-shaped ChatOptions: adaptive-thinking shim, refusal fallback,
+/// reasoning effort, and the streaming capture flags (ignored by `exec_chat`).
+/// `effort`: off/low/medium/high/xhigh/max; Moonshot thinking-by-default
 /// models need explicit `thinking:{type:disabled}` for "off" (other providers
 /// leave it unset — OpenAI 400s on it); `supports_disable` skips that for
 /// models that themselves 400 on `disabled` (e.g. kimi-k2.7-code).
-pub(super) fn stream_chat_options(
+///
+/// Carries no output reservation — reach for [`ExecutorContext::chat_options`]
+/// instead so every LLM call this turn makes is bounded identically.
+pub fn provider_chat_options(
     effort: &str,
     provider: Option<crate::provider_keys::ProviderName>,
     supports_disable: bool,
@@ -276,7 +281,146 @@ pub(super) fn emit_history_entry(
     }
 }
 
+/// Output reservation for a normal turn: thinking + text + tool calls.
+pub const TURN_MAX_OUTPUT_TOKENS: u32 = 64_000;
+
+/// Output reservation for a compaction call. The summary itself is short, but
+/// models whose thinking can't be disabled (Fable) spend this budget thinking
+/// first — too tight and the response truncates before any text is emitted.
+pub const COMPACTION_MAX_OUTPUT_TOKENS: u32 = 32_000;
+
+/// Floor for any reservation — below this even a refusal notice won't fit.
+const MIN_OUTPUT_TOKENS: u32 = 1_024;
+
+/// True when we hand this model an explicit output reservation. Only
+/// Anthropic needs one (`input + max_tokens` must fit the window); the
+/// OpenAI-family adapters omit the field unless set, and some (DeepSeek)
+/// reject any value above their own output cap.
+fn reserves_output(model: &str) -> bool {
+    use genai::adapter::AdapterKind;
+    matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic))
+}
+
+/// Clamp an output reservation to the headroom the compaction threshold
+/// guarantees. Anthropic counts `input + max_tokens` against the context
+/// window, so an unclamped reservation turns a near-threshold prompt into a
+/// hard 400 before a single token is generated.
+///
+/// Window headroom says nothing about how much the model will emit: an older
+/// model caps output far below it (8K on claude-3-5), and a reservation over
+/// that cap is its own 400. Callers must clamp with the model's own limit —
+/// see [`ExecutorContext::with_reservation`].
+pub fn output_budget(context_config: &ContextConfig, ceiling: u32) -> u32 {
+    let headroom = context_config
+        .max_tokens
+        .saturating_sub(context_config.compact_threshold);
+    u32::try_from(headroom)
+        .unwrap_or(u32::MAX)
+        .min(ceiling)
+        .max(MIN_OUTPUT_TOKENS)
+}
+
 impl ExecutorContext {
+    /// Provider shim at a given effort; shared by both builders below.
+    fn provider_options(&self, effort: &str) -> ChatOptions {
+        let dispatch_provider = {
+            let overrides = self
+                .models_overrides
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::config::resolve_dispatch_provider(&overrides, self.model.as_str())
+        };
+        let supports_disable = crate::config::model_supports_thinking_disable(self.model.as_str());
+        provider_chat_options(
+            effort,
+            dispatch_provider,
+            supports_disable,
+            self.model.as_str(),
+        )
+    }
+
+    /// Attach the output reservation — Anthropic only, see [`reserves_output`].
+    /// Raised to clear the legacy thinking budget, then clamped by the model's
+    /// own output cap, which has the last word.
+    fn with_reservation(&self, opts: ChatOptions, ceiling: u32, effort: &str) -> ChatOptions {
+        if !reserves_output(self.model.as_str()) {
+            return opts;
+        }
+        // Anthropic rejects a `max_tokens` at or under the legacy
+        // `thinking.budget_tokens` genai derives for pre-effort models, so
+        // raise to clear it — then the provider's own cap has the last word.
+        // Never skip: an absent reservation hands the window back to the
+        // adapter's 64K/128K default, the overflow this exists to prevent.
+        let budget = crate::config::anthropic_legacy_thinking_budget(self.model.as_str(), effort);
+        let reservation = output_budget(&self.context_config, ceiling)
+            .max(budget.saturating_add(1))
+            .min(self.max_output_tokens.unwrap_or(u32::MAX));
+        opts.with_max_tokens(reservation)
+    }
+
+    /// Options for the streamed turn.
+    pub fn chat_options(&self, ceiling: u32) -> ChatOptions {
+        self.with_reservation(
+            self.provider_options(&self.reasoning_effort),
+            ceiling,
+            &self.reasoning_effort,
+        )
+    }
+
+    /// Compact this agent's history, owning the whole event pair. The three
+    /// turn phases differ only in the token count they report and whether
+    /// they already hold the history — nothing else may vary, or a phase
+    /// drifts onto different provider options the way compaction once did.
+    pub async fn compact(
+        &self,
+        agent_id: &str,
+        token_count: usize,
+        preloaded: Option<&[ChatMessage]>,
+    ) -> Result<Vec<ChatMessage>, crate::context::CompactionError> {
+        events::emit(
+            &self.events,
+            SystemEvent::CompactionStarted {
+                agent_id: agent_id.to_string(),
+                token_count,
+            },
+        );
+        let outcome = crate::context::compact_history(
+            &self.pool,
+            agent_id,
+            self.model.as_str(),
+            &self.client,
+            &self.events,
+            self.context_config.compact_tail_tokens,
+            preloaded.map(|h| (h, token_count)),
+            &self.compaction_chat_options(),
+        )
+        .await;
+        if let Err(e) = &outcome {
+            events::emit(
+                &self.events,
+                SystemEvent::CompactionFailed {
+                    agent_id: agent_id.to_string(),
+                    reason: e.to_string(),
+                },
+            );
+        }
+        outcome
+    }
+
+    /// Options for a compaction call. Same provider shim as the turn —
+    /// compaction drifted out of that path once already and silently lost the
+    /// refusal fallback the classifier models depend on — but at effort "off":
+    /// summarizing is mechanical, and on pre-effort Anthropic models an effort
+    /// makes genai emit a legacy `budget_tokens` that must stay under
+    /// `max_tokens` (24K at high vs a 32K reservation is too close to risk).
+    pub fn compaction_chat_options(&self) -> ChatOptions {
+        self.with_reservation(
+            self.provider_options("off"),
+            COMPACTION_MAX_OUTPUT_TOKENS,
+            "off",
+        )
+    }
+
     /// Make loaded history safe for the outgoing provider: re-home/repair
     /// tool rounds, then rewrite call ids Anthropic rejects. Must run on any
     /// history entering `messages` — prompt build AND the mid-turn
@@ -731,7 +875,7 @@ mod tests {
 
     #[test]
     fn off_plus_moonshot_sends_thinking_disabled_body() {
-        let opts = stream_chat_options("off", Some(ProviderName::Moonshot), true, "kimi-k2.6");
+        let opts = provider_chat_options("off", Some(ProviderName::Moonshot), true, "kimi-k2.6");
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({"thinking": {"type": "disabled"}})),
@@ -745,7 +889,7 @@ mod tests {
         // kimi-k2.7-code forces thinking on (400s on `disabled`). `off` must
         // become a best-effort no-op for it, not an error-triggering body.
         let opts =
-            stream_chat_options("off", Some(ProviderName::Moonshot), false, "kimi-k2.7-code");
+            provider_chat_options("off", Some(ProviderName::Moonshot), false, "kimi-k2.7-code");
         assert!(opts.extra_body.is_none());
         assert!(opts.reasoning_effort.is_none());
     }
@@ -760,7 +904,7 @@ mod tests {
             Some(ProviderName::Anthropic),
             None,
         ] {
-            let opts = stream_chat_options("off", provider, true, "claude-opus-4-8");
+            let opts = provider_chat_options("off", provider, true, "claude-opus-4-8");
             assert!(opts.extra_body.is_none());
             assert!(opts.reasoning_effort.is_none());
         }
@@ -858,7 +1002,7 @@ mod tests {
 
     #[test]
     fn effort_keyword_is_provider_agnostic() {
-        let opts = stream_chat_options("high", Some(ProviderName::Moonshot), true, "kimi-k2.6");
+        let opts = provider_chat_options("high", Some(ProviderName::Moonshot), true, "kimi-k2.6");
         assert!(matches!(
             opts.reasoning_effort,
             Some(genai::chat::ReasoningEffort::High)
@@ -873,7 +1017,7 @@ mod tests {
         // "openai::kimi-k3" is the real dispatch string (registry genai_name).
         for effort in ["xhigh", "max"] {
             for model in ["kimi-k3", "openai::kimi-k3"] {
-                let kimi = stream_chat_options(effort, Some(ProviderName::Moonshot), true, model);
+                let kimi = provider_chat_options(effort, Some(ProviderName::Moonshot), true, model);
                 assert!(
                     matches!(kimi.reasoning_effort, Some(ReasoningEffort::High)),
                     "{effort} must clamp to high for {model}"
@@ -882,13 +1026,13 @@ mod tests {
         }
         // Non-shim Anthropic models keep the requested tier (genai's adapter
         // downgrades per model capability itself).
-        let opus = stream_chat_options("xhigh", None, false, "claude-opus-4-8");
+        let opus = provider_chat_options("xhigh", None, false, "claude-opus-4-8");
         assert!(matches!(
             opus.reasoning_effort,
             Some(ReasoningEffort::XHigh)
         ));
         // Shim models route it through output_config.effort instead.
-        let fable = stream_chat_options("max", None, false, "claude-fable-5");
+        let fable = provider_chat_options("max", None, false, "claude-fable-5");
         assert_eq!(
             fable.extra_body.as_ref().unwrap()["output_config"]["effort"],
             "max"
@@ -899,7 +1043,7 @@ mod tests {
     #[test]
     fn unset_effort_is_not_off() {
         // "" means never-configured, not "disable" - no dialect fires.
-        let opts = stream_chat_options("", Some(ProviderName::Moonshot), true, "kimi-k2.6");
+        let opts = provider_chat_options("", Some(ProviderName::Moonshot), true, "kimi-k2.6");
         assert!(opts.extra_body.is_none());
         assert!(opts.reasoning_effort.is_none());
     }
@@ -916,7 +1060,7 @@ mod tests {
         // reasoning_effort (genai would derive a conflicting body). Classifier
         // models also opt into the server-side refusal fallback: body param +
         // the beta header on the same request (the param 400s headerless).
-        let opts = stream_chat_options("high", None, false, "claude-fable-5");
+        let opts = provider_chat_options("high", None, false, "claude-fable-5");
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({
@@ -936,7 +1080,7 @@ mod tests {
     fn opus_5_shimmed_with_refusal_fallback() {
         // Opus 5 needs the shim (genai's opus regex misses the bare id) and
         // carries refusal classifiers, so it gets fallbacks + header too.
-        let opts = stream_chat_options("high", None, false, "claude-opus-5");
+        let opts = provider_chat_options("high", None, false, "claude-opus-5");
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({
@@ -985,7 +1129,7 @@ mod tests {
             .with_service_target_resolver(resolver)
             .build();
 
-        let opts = stream_chat_options("high", None, false, "claude-fable-5");
+        let opts = provider_chat_options("high", None, false, "claude-fable-5");
         let req = genai::chat::ChatRequest::new(vec![ChatMessage::user("hi")]);
         client
             .exec_chat("claude-fable-5", req, Some(&opts))
@@ -1017,7 +1161,7 @@ mod tests {
         // sonnet-5 shims (explicit display/effort); sonnet-4-6 and opus-4-8
         // stay on the normal reasoning_effort path, no extra_body. sonnet-5
         // has no refusal classifier → no fallbacks key, no beta header.
-        let s5 = stream_chat_options("medium", None, false, "claude-sonnet-5");
+        let s5 = provider_chat_options("medium", None, false, "claude-sonnet-5");
         assert_eq!(
             s5.extra_body,
             Some(serde_json::json!({
@@ -1030,7 +1174,7 @@ mod tests {
             "no beta header without the param"
         );
         for m in ["claude-sonnet-4-6", "claude-opus-4-8"] {
-            let opts = stream_chat_options("high", None, false, m);
+            let opts = provider_chat_options("high", None, false, m);
             assert!(opts.extra_body.is_none(), "{m} must not be shimmed");
             assert!(matches!(
                 opts.reasoning_effort,
@@ -1043,7 +1187,7 @@ mod tests {
     fn fable_off_keeps_adaptive_without_effort() {
         // Always-on models can't disable thinking; "off" just omits the effort
         // knob, leaving adaptive thinking with the model's own default.
-        let opts = stream_chat_options("off", None, false, "claude-fable-5");
+        let opts = provider_chat_options("off", None, false, "claude-fable-5");
         assert_eq!(
             opts.extra_body,
             Some(serde_json::json!({
@@ -1202,6 +1346,33 @@ mod tests {
         // Exactly one response for the id across the whole prompt.
         let total: usize = msgs.iter().map(|m| response_ids(m).len()).sum();
         assert_eq!(total, 1, "duplicate tool_result would 400");
+    }
+
+    #[test]
+    fn normalize_rescues_a_tool_round_split_by_force_truncation() {
+        // Force-truncation drops a raw row prefix to fit the window, so it can
+        // cut between a tool_use and its results — the surviving orphan would
+        // 400 the very turn the truncation exists to make servable.
+        let full = [
+            ChatMessage::user("go"),
+            assistant_with_calls(&["call_1"]),
+            tool_msg(&[("call_1", "the result body")]),
+            ChatMessage::user("next"),
+        ];
+        let mut msgs = full[2..].to_vec();
+
+        let r = normalize_tool_rounds(&mut msgs);
+        assert_eq!(r.orphaned, 1, "the widowed response must be reframed");
+        assert!(
+            msgs.iter().all(|m| m.role != ChatRole::Tool),
+            "a tool message with no preceding tool_use is a 400"
+        );
+        // Reframed, not dropped: the work it recorded is still context.
+        assert!(
+            msgs.iter().any(|m| m.role == ChatRole::User
+                && format!("{:?}", m.content).contains("the result body")),
+            "orphan content must survive as user text: {msgs:?}"
+        );
     }
 
     #[test]

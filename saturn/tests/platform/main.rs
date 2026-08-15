@@ -1,6 +1,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod compaction_options;
 mod compaction_tail;
 mod dispatcher_cap;
 mod dispatcher_pause;

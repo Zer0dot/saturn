@@ -132,6 +132,135 @@ async fn retry_endpoint_clears_errored_state_and_returns_200() {
     assert!(row.error_message.is_none());
 }
 
+/// Retry force-truncates history, but ONLY after a compaction halt. Every
+/// other cause (missing key, provider 5xx) leaves history that compaction can
+/// still summarize — dropping rows there destroys recoverable context.
+#[tokio::test]
+async fn retry_only_truncates_history_after_a_compaction_halt() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+
+    let over_threshold = "lorem ipsum dolor sit amet ".repeat(40_000);
+    let seed = |id: String| {
+        let pool = pool.clone();
+        let text = over_threshold.clone();
+        async move {
+            for _ in 0..3 {
+                let m = genai::chat::ChatMessage::user(text.clone());
+                db::append_history_message(&pool, &id, &m, None, Some("self"))
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+
+    let retry = |id: String| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/agents/{id}/retry"))
+                    .header("Cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // Halted on a provider error: history must survive untouched.
+    let byok = crate::common::create_test_agent(&pool, "byok-halt", None).await;
+    seed(byok.id.clone()).await;
+    set_executing(&pool, &byok.id).await;
+    db::set_agent_errored(
+        &pool,
+        &byok.id,
+        "LLM error: no provider key set for 'openai'",
+    )
+    .await
+    .unwrap();
+    let before = db::get_own_history_rowids(&pool, &byok.id).await.unwrap();
+    let resp = retry(byok.id.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["history_rows_dropped"], 0);
+    assert_eq!(
+        db::get_own_history_rowids(&pool, &byok.id).await.unwrap(),
+        before,
+        "a non-compaction halt must not cost history"
+    );
+
+    // Halted on compaction: truncation is the only way back.
+    let stuck = crate::common::create_test_agent(&pool, "compaction-halt", None).await;
+    seed(stuck.id.clone()).await;
+    set_executing(&pool, &stuck.id).await;
+    let msg = format!(
+        "LLM error: {}: LLM returned no summary",
+        saturn::dispatcher::COMPACTION_HALT_MESSAGE
+    );
+    db::set_agent_errored(&pool, &stuck.id, &msg).await.unwrap();
+    let resp = retry(stuck.id.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        body["history_rows_dropped"].as_u64().unwrap() > 0,
+        "a compaction halt must be escapable: {body}"
+    );
+}
+
+#[tokio::test]
+async fn retry_truncation_leaves_room_for_the_prompt_the_guard_measures() {
+    // The guard the retried turn faces counts history + system prompt + tool
+    // schemas. Truncating history to the bare threshold trips it again on
+    // round one, burning the turn's only call on the same doomed compaction.
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let agent = crate::common::create_test_agent(&pool, "budget-halt", None).await;
+    // Rows small enough that the retained set can land just under the
+    // threshold — one huge row would clear it by luck, not by budget.
+    let row = "lorem ipsum dolor sit amet ".repeat(700);
+    for _ in 0..50 {
+        let m = genai::chat::ChatMessage::user(row.clone());
+        db::append_history_message(&pool, &agent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+    set_executing(&pool, &agent.id).await;
+    let msg = format!(
+        "LLM error: {}: LLM returned no summary",
+        saturn::dispatcher::COMPACTION_HALT_MESSAGE
+    );
+    db::set_agent_errored(&pool, &agent.id, &msg).await.unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/agents/{}/retry", agent.id))
+                .header("Cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let left = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    let prompt = saturn::context::count_history_tokens(&left)
+        + saturn::context::count_tools_def_tokens(&saturn::tools::get_tool_definitions());
+    // A quarter of the threshold stands in for what this can't measure: the
+    // system prompt, MCP/integration tools and skills the guard also counts.
+    let threshold = saturn::config::Config::default().context.compact_threshold;
+    let ceiling = threshold * 3 / 4;
+    assert!(
+        prompt < ceiling,
+        "retried prompt {prompt} leaves no room under the {threshold} guard"
+    );
+}
+
 #[tokio::test]
 async fn retry_endpoint_returns_409_for_non_errored_agent() {
     // Idle/Executing/Terminated all return 409 — retry only applies to errored agents.

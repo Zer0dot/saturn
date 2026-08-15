@@ -1,6 +1,5 @@
 use crate::context;
 use crate::db::{self, Agent, Message};
-use crate::events::{self, SystemEvent};
 use crate::util::truncate;
 use genai::chat::{ChatMessage, ContentPart};
 use std::sync::Arc;
@@ -103,9 +102,10 @@ impl ExecutorContext {
     }
 
     /// Step 2: compact history past the token threshold. Returns the
-    /// compacted summary on success, else the original history unchanged
-    /// (under threshold, or compaction failed — caller proceeds regardless).
-    pub(super) async fn pre_turn_compaction(
+    /// compacted summary on success, the original history when under
+    /// threshold or after a transient failure, and errors when the failure
+    /// would repeat identically next turn.
+    pub async fn pre_turn_compaction(
         &self,
         agent_id: &str,
         history: Vec<ChatMessage>,
@@ -116,35 +116,38 @@ impl ExecutorContext {
         }
 
         info!(agent_id = %agent_id, tokens = token_count, "History exceeds threshold, compacting");
-        events::emit(
-            &self.events,
-            SystemEvent::CompactionStarted {
-                agent_id: agent_id.to_string(),
-                token_count,
-            },
-        );
-        match context::compact_history(
-            &self.pool,
-            agent_id,
-            self.model.as_str(),
-            &self.client,
-            &self.events,
-            self.context_config.compact_tail_tokens,
-            Some((&history, token_count)),
-        )
-        .await
-        {
+        match self.compact(agent_id, token_count, Some(&history)).await {
             Ok(compacted) => {
                 info!(agent_id = %agent_id, "Compaction successful");
                 // Prompt prefix already busting — refresh frozen SKILLS section for free.
                 crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, agent_id);
                 Ok(compacted)
             }
+            Err(e) if compaction_failure_is_terminal(&e) => {
+                warn!(agent_id = %agent_id, tokens = token_count, error = %e, "Compaction failed terminally; halting");
+                Err(ExecutorError::Compaction(e))
+            }
             Err(e) => {
                 warn!(agent_id = %agent_id, error = %e, "Compaction failed, continuing anyway");
                 Ok(history)
             }
         }
+    }
+}
+
+/// True when re-running the turn can't plausibly do better. Transient causes
+/// (provider 5xx/429, a DB blip, a concurrent history write) keep the agent
+/// running on its uncompacted history; deterministic ones halt it into
+/// `Errored` rather than march every turn into the context-window wall.
+fn compaction_failure_is_terminal(err: &context::CompactionError) -> bool {
+    use context::CompactionError as E;
+    match err {
+        E::Database(_) | E::HistoryMismatch { .. } => false,
+        E::Llm(e) => matches!(
+            super::llm_retry::classify_llm_error(e),
+            super::llm_retry::LlmRetryClass::Fatal
+        ),
+        E::NoSummary | E::Refusal { .. } | E::Truncated { .. } | E::AgentMissing => true,
     }
 }
 
@@ -214,6 +217,52 @@ mod tests {
             .unwrap();
         assert_eq!(title, "SYSTEM");
         assert_eq!(label, "system");
+    }
+
+    #[test]
+    fn transient_compaction_failures_do_not_halt_the_agent() {
+        use crate::context::CompactionError as E;
+        // A DB blip or a concurrent history write says nothing about whether
+        // the next turn can proceed — halting there strands a healthy agent.
+        assert!(!compaction_failure_is_terminal(&E::Database(
+            sqlx::Error::RowNotFound
+        )));
+        assert!(!compaction_failure_is_terminal(&E::HistoryMismatch {
+            rowid_count: 3,
+            history_len: 4,
+        }));
+    }
+
+    fn http_err(status: u16) -> context::CompactionError {
+        context::CompactionError::Llm(genai::Error::HttpError {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            canonical_reason: "test".into(),
+            body: String::new(),
+        })
+    }
+
+    #[test]
+    fn llm_failures_halt_only_when_retrying_cannot_help() {
+        // A 400 repeats forever; a 429/503 clears on its own, and halting
+        // there would strand an agent on a passing provider blip.
+        assert!(compaction_failure_is_terminal(&http_err(400)));
+        assert!(!compaction_failure_is_terminal(&http_err(429)));
+        assert!(!compaction_failure_is_terminal(&http_err(503)));
+    }
+
+    #[test]
+    fn deterministic_compaction_failures_halt_the_agent() {
+        use crate::context::CompactionError as E;
+        // These repeat identically every turn; continuing just walks the
+        // agent into the context-window wall one billed call at a time.
+        assert!(compaction_failure_is_terminal(&E::NoSummary));
+        assert!(compaction_failure_is_terminal(&E::Truncated {
+            reserved: Some(1_024)
+        }));
+        assert!(compaction_failure_is_terminal(&E::AgentMissing));
+        assert!(compaction_failure_is_terminal(&E::Refusal {
+            model: "claude-fable-5".into(),
+        }));
     }
 
     #[tokio::test]

@@ -306,6 +306,346 @@ async fn prefix_compaction_maps_pre_tail_snapshot_to_summary() {
 }
 
 #[tokio::test]
+async fn force_truncate_drops_oldest_rows_until_the_history_fits() {
+    // The escape hatch behind /retry: summarization already failed, so the
+    // only way back is to drop history — visibly, and never all of it.
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "trunc", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    for i in 0..6 {
+        let m = user_msg(&format!("{} row {i}", padding(2_000)));
+        db::append_history_message(&pool, &agent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+
+    let dropped = saturn::context::force_truncate_to_budget(
+        &pool,
+        &agent.id,
+        5_000,
+        &tokio::sync::broadcast::channel(8).0,
+    )
+    .await
+    .unwrap();
+    assert!(dropped > 0, "an over-threshold history must lose rows");
+
+    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    assert!(
+        saturn::context::count_history_tokens(&after) <= 5_000,
+        "what remains must fit the threshold"
+    );
+    let head = format!("{:?}", after[0]);
+    assert!(head.contains("TRUNCATED HISTORY"), "loss must be visible");
+
+    // Idempotent: a history already under the threshold is left alone.
+    let again = saturn::context::force_truncate_to_budget(
+        &pool,
+        &agent.id,
+        5_000,
+        &tokio::sync::broadcast::channel(8).0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, 0);
+}
+
+#[tokio::test]
+async fn force_truncate_pays_for_the_marker_row_it_adds() {
+    // Stopping the moment the survivors fit, then inserting the marker, can
+    // land the history back over budget — the retried turn compacts again and
+    // re-halts, so the operator's escape hatch does nothing.
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "marker", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    let row = padding(1_000);
+    let row_cost = saturn::context::count_tokens(&row);
+    for _ in 0..6 {
+        db::append_history_message(&pool, &agent.id, &user_msg(&row), None, Some("self"))
+            .await
+            .unwrap();
+    }
+
+    // Exactly three rows' worth: the survivors land flush against it.
+    let budget = row_cost * 3;
+    saturn::context::force_truncate_to_budget(
+        &pool,
+        &agent.id,
+        budget,
+        &tokio::sync::broadcast::channel(8).0,
+    )
+    .await
+    .unwrap();
+
+    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    let total = saturn::context::count_history_tokens(&after);
+    assert!(total <= budget, "marker pushed {total} over {budget}");
+}
+
+#[tokio::test]
+async fn force_truncate_announces_the_history_it_invalidated() {
+    // Truncation reissues every rowid and seq below the marker; a client that
+    // hears nothing keeps rendering rows the DB no longer has.
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "announce", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let m = user_msg(&padding(1_000));
+        db::append_history_message(&pool, &agent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+
+    saturn::context::force_truncate_to_budget(&pool, &agent.id, 2_000, &tx)
+        .await
+        .unwrap();
+
+    let mut names = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            saturn::events::SystemEvent::CompactionStarted { .. } => names.push("started"),
+            saturn::events::SystemEvent::CompactionCompleted { .. } => names.push("completed"),
+            _ => {}
+        }
+    }
+    assert_eq!(names, vec!["started", "completed"], "one terminal event");
+}
+
+#[tokio::test]
+async fn force_truncate_drops_the_minimum_and_keeps_newer_rows_verbatim() {
+    // Dropping more than needed throws away recoverable context; this is the
+    // lossiest path in the system and must take the smallest bite that works.
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "minimal", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    for i in 0..6 {
+        let m = user_msg(&format!("{} row{i}", padding(1_000)));
+        db::append_history_message(&pool, &agent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+
+    // ~6k total; a 4.4k threshold fits only once the two oldest are gone.
+    let dropped = saturn::context::force_truncate_to_budget(
+        &pool,
+        &agent.id,
+        4_400,
+        &tokio::sync::broadcast::channel(8).0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dropped, 2, "must take the smallest bite that fits");
+
+    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    let text = format!("{after:?}");
+    assert!(
+        !text.contains("row0") && !text.contains("row1"),
+        "oldest go"
+    );
+    for kept in ["row2", "row3", "row4", "row5"] {
+        assert!(text.contains(kept), "{kept} must survive verbatim");
+    }
+}
+
+#[tokio::test]
+async fn force_truncate_refuses_a_fork_with_a_live_inherited_bound() {
+    // Inherited rows aren't this agent's to delete; without the guard the
+    // rowid index runs past the end and panics inside the retry handler.
+    let pool = test_pool().await;
+    let parent = db::create_agent(&pool, "tp", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    for i in 0..3 {
+        let m = user_msg(&format!("{} p{i}", padding(2_000)));
+        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        "tf",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &parent.id,
+        Some(rowids[2]),
+    )
+    .await
+    .unwrap();
+    db::append_history_message(
+        &pool,
+        &fork.id,
+        &user_msg(&padding(2_000)),
+        None,
+        Some("self"),
+    )
+    .await
+    .unwrap();
+
+    let dropped = saturn::context::force_truncate_to_budget(
+        &pool,
+        &fork.id,
+        1_000,
+        &tokio::sync::broadcast::channel(8).0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dropped, 0, "a fork's inherited rows are not ours to drop");
+    assert_eq!(
+        db::get_own_history_rowids(&pool, &fork.id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the fork's own history is untouched"
+    );
+}
+
+#[tokio::test]
+async fn force_truncate_converges_on_a_single_oversized_row() {
+    // One huge tool result or attachment can exceed the threshold alone.
+    // Keeping it would leave the prompt unservable and bounce the operator
+    // between halt and retry forever, so it goes too.
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "one-row", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    db::append_history_message(
+        &pool,
+        &agent.id,
+        &user_msg(&padding(20_000)),
+        None,
+        Some("self"),
+    )
+    .await
+    .unwrap();
+
+    let dropped = saturn::context::force_truncate_to_budget(
+        &pool,
+        &agent.id,
+        5_000,
+        &tokio::sync::broadcast::channel(8).0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dropped, 1);
+
+    let after = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    assert_eq!(after.len(), 1, "the marker is all that remains");
+    assert!(
+        saturn::context::count_history_tokens(&after) <= 5_000,
+        "retry must leave a servable prompt or it halts again"
+    );
+}
+
+#[tokio::test]
+async fn force_truncate_writes_nothing_when_already_under_threshold() {
+    // Reporting 0 must mean nothing was written — a "0 dropped" marker would
+    // GROW the history and churn every rowid, the opposite of the job.
+    let pool = test_pool().await;
+    let agent = db::create_agent(&pool, "small", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    db::append_history_message(&pool, &agent.id, &user_msg("tiny"), None, Some("self"))
+        .await
+        .unwrap();
+    let before = db::get_own_history_rowids(&pool, &agent.id).await.unwrap();
+
+    let dropped = saturn::context::force_truncate_to_budget(
+        &pool,
+        &agent.id,
+        5_000,
+        &tokio::sync::broadcast::channel(8).0,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        db::get_own_history_rowids(&pool, &agent.id).await.unwrap(),
+        before,
+        "reporting 0 must mean nothing was written"
+    );
+}
+
+#[tokio::test]
+async fn whole_replace_drops_the_forks_own_inherited_bound() {
+    // The summary covers the inherited rows, so the bound must go — leaving it
+    // re-prepends the parent prefix on every load, and a fork whose inherited
+    // history alone clears the threshold re-summarizes it every turn forever.
+    let pool = test_pool().await;
+    let parent = db::create_agent(
+        &pool,
+        "conv-parent",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for m in [user_msg("p1"), assistant_text("p2"), user_msg("p3")] {
+        db::append_history_message(&pool, &parent.id, &m, None, Some("self"))
+            .await
+            .unwrap();
+    }
+    let rowids = db::get_own_history_rowids(&pool, &parent.id).await.unwrap();
+
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        "conv-fork",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &parent.id,
+        Some(rowids[2]),
+    )
+    .await
+    .unwrap();
+    db::append_history_message(&pool, &fork.id, &assistant_text("f1"), None, Some("self"))
+        .await
+        .unwrap();
+    assert_eq!(
+        db::get_history_messages(&pool, &fork.id)
+            .await
+            .unwrap()
+            .len(),
+        4,
+        "fork starts with 3 inherited + 1 own"
+    );
+
+    let summary = saturn::context::format_summary_message(999, "everything so far");
+    db::replace_history_with_summary(&pool, &fork.id, &summary)
+        .await
+        .unwrap();
+
+    let after = db::get_history_messages(&pool, &fork.id).await.unwrap();
+    assert_eq!(after.len(), 1, "compacted fork keeps only its summary");
+    // Parent is untouched — the fork only ever owned its own rows.
+    assert_eq!(
+        db::get_history_messages(&pool, &parent.id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn whole_replace_remaps_fork_snapshots_to_summary() {
     let pool = test_pool().await;
     let parent = db::create_agent(

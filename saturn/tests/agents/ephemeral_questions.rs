@@ -1004,13 +1004,11 @@ async fn compaction_on_fork_does_not_touch_parent_history() {
         "compacting a fork must NOT delete the parent's rows"
     );
 
-    // Fork still sees parent's rows + its new summary row.
+    // The summary was built from the inherited rows too, so the fork drops its
+    // snapshot bound and sees only the summary. Re-inheriting them would both
+    // duplicate that content and stop the fork's prompt from ever shrinking.
     let history = db::get_history_messages(&pool, &fork.id).await.unwrap();
-    assert_eq!(
-        history.len(),
-        3,
-        "post-compaction fork view: 2 inherited parent rows + 1 summary"
-    );
+    assert_eq!(history.len(), 1, "post-compaction fork view: summary only");
 }
 
 #[tokio::test]

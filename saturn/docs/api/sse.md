@@ -44,7 +44,8 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `callback.failed` | id, reason | Responder terminated or message deleted |
 | `agent.history_updated` | agent_id, entry | New entry appended to agent's conversation history |
 | `agent.compaction_started` | agent_id, token_count | History compaction beginning |
-| `agent.compaction_completed` | agent_id, summary_len | History compaction finished |
+| `agent.compaction_completed` | agent_id, summary_len | History compaction finished (`summary_len: 0` = attempt made no change) |
+| `agent.compaction_failed` | agent_id, reason | History compaction failed; agent keeps its full history |
 | `workstream.dissolved` | workstream | All agents in workstream idle; workstream cleared |
 | `message.deleted` | id, agent_id, reason | Inbox message removed (single delete / bulk clear / future cascade) |
 | `agent.interrupted` | id, cause | Agent's turn interrupted (priority message / operator stop) |
@@ -167,7 +168,7 @@ Emitted when the dispatcher or executor transitions the agent's lifecycle status
 - `"executing"` — dispatcher picked the agent up; about to call LLM. Also re-emitted mid-turn when a `"reconnecting"` agent's stream re-establishes.
 - `"reconnecting"` — mid-turn: the LLM call failed on a retryable class (network unreachable, connection cut mid-stream, provider 5xx/429/529) and the executor is retrying with jittered backoff. Connect-phase failures retry indefinitely; failures that may have billed the request are bounded. The agent leaves this state via `"executing"` (stream restored), `"idle"` (turn ended), `"errored"` (retry budget exhausted / fatal), or `"terminated"`. Interrupts (stop, priority, terminate) still land during the backoff wait.
 - `"idle"` — turn complete (success path) OR retry endpoint cleared an errored state.
-- `"errored"` — turn halted (LLM error, missing provider key, or safety refusal); paired with an `agent.errored` event carrying the error message (see below). Persistent agents stay halted until `POST /agents/{id}/retry`; ephemeral forks are immediately terminated instead (reason `"ephemeral_llm_error"`), so on a fork this status is transient.
+- `"errored"` — turn halted (LLM error, missing provider key, safety refusal, or a compaction failure with the history already past the window); paired with an `agent.errored` event carrying the error message (see below). Persistent agents stay halted until `POST /agents/{id}/retry`; ephemeral forks are immediately terminated instead (reason `"ephemeral_llm_error"`), so on a fork this status is transient.
 - `"terminated"` — emitted by `lifecycle::terminate` immediately before `agent.terminated`. Lets clients flip the status pill without inspecting the heavier termination event.
 
 ### agent.errored
@@ -184,6 +185,7 @@ Fires alongside `agent.status_changed { status: "errored" }` when the dispatcher
 - `Llm(_)` — rate limit, 5xx, auth, malformed stream, schema reject — anything `rust-genai` surfaces as an error.
 - `MissingProviderKey` — pre-LLM BYOK gate: no key stored for the model's adapter.
 - `Refusal` — Anthropic safety classifier declined the request (HTTP 200 success with `stop_reason: "refusal"` and empty content, not a transport error); terminal only after any configured server-side fallback model also declined. `error_message` reads `LLM error: model '<id>' declined the request (safety refusal)`.
+- `Compaction` — history compaction failed in a way that repeats identically, so the turn could not be attempted and idling would just re-run it. Preceded by `agent.compaction_failed`. `error_message` reads `LLM error: history compaction failed and cannot self-recover: <reason>`. This is the one halt `POST /agents/{id}/retry` clears by force-truncating history (see `http.md`).
 
 The agent transitions to the `errored` state, its inbox message stays un-processed, and the agent is excluded from future dispatch ticks until `POST /agents/{id}/retry`. Clients use `error_message` to populate an error banner on the agent panel; the message is also persisted to `agents.error_message` and exposed via `GET /agents/{id}` for late SSE subscribers.
 
@@ -359,7 +361,17 @@ This is the **authoritative** complete message. During streaming turns, `stream_
 }
 ```
 
-If `compaction_started` fires without a corresponding `compaction_completed`, compaction failed (agent continues with full history).
+### agent.compaction_failed
+
+```json
+{
+  "type": "compaction_failed",
+  "agent_id": "uuid",
+  "reason": "model 'claude-fable-5' declined to summarize (safety refusal)"
+}
+```
+
+Every `compaction_started` is followed by exactly one terminal event — `compaction_completed` (with `summary_len: 0` when the attempt changed nothing) or `compaction_failed`. History is untouched on failure, so clients should clear any in-progress indicator without invalidating cached history. The pair is also emitted when `POST /agents/{id}/retry` force-truncates a compaction-halted agent (`history_rows_dropped > 0`): rows below the truncation marker are gone, so treat `compaction_completed` as the signal to drop cached history in both cases. A pre-turn failure with the prompt already past the model's window is also followed by `agent.errored`; mid-turn and post-turn failures are not.
 
 ### workstream.dissolved
 

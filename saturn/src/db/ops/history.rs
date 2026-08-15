@@ -322,6 +322,15 @@ pub async fn replace_history_with_summary(
     let summary_rowid = result.last_insert_rowid();
     remap_fork_snapshots(&mut tx, agent_id, |_| summary_rowid).await?;
 
+    // The summary already covers the rows this agent inherited from its own
+    // parent, so drop the snapshot bound: leaving it makes every later load
+    // re-prepend that prefix, and a fork whose inherited history alone clears
+    // the threshold would re-summarize it every turn, forever.
+    sqlx::query("UPDATE agents SET ephemeral_history_snapshot_rowid = NULL WHERE id = ?")
+        .bind(agent_id)
+        .execute(&mut *tx)
+        .await?;
+
     tx.commit().await?;
 
     Ok(())

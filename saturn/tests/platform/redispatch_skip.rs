@@ -55,6 +55,7 @@ fn executor_for(pool: sqlx::SqlitePool, endpoint: String, model: &str) -> Execut
         skills_config: config.skills.clone(),
         api_config: config.api.clone(),
         context_config: config.context.clone(),
+        max_output_tokens: None,
         uploads_dir: config.uploads.dir.clone(),
         events: tokio::sync::broadcast::channel(64).0,
         sandbox: sandbox.clone(),

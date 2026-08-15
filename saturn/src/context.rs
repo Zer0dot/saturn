@@ -287,6 +287,14 @@ CONVERSATION HISTORY TO SUMMARIZE:
 
 /// Compact history: summarize prefix, keep tail_tokens verbatim tail; forks
 /// always whole-replace (different agent_id); preloaded skips a DB read.
+///
+/// `chat_options` must be the same provider options the turn itself uses —
+/// the classifier models decline without their refusal fallback, and the
+/// output reservation counts against the context window.
+///
+/// Emits only the terminal half of the event pair: production callers go
+/// through `ExecutorContext::compact`, which owns `compaction_started`.
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_history(
     pool: &SqlitePool,
     agent_id: &str,
@@ -295,6 +303,7 @@ pub async fn compact_history(
     events: &broadcast::Sender<SystemEvent>,
     tail_tokens: usize,
     preloaded: Option<(&[ChatMessage], usize)>,
+    chat_options: &genai::chat::ChatOptions,
 ) -> Result<Vec<ChatMessage>, CompactionError> {
     // loaded_storage keeps the fresh-load alive so `history` borrows uniformly.
     let loaded_storage: Vec<ChatMessage>;
@@ -313,21 +322,20 @@ pub async fn compact_history(
             }
         };
 
-    if history.is_empty() {
-        warn!(agent_id = %agent_id, "No history to compact");
-        return Ok(Vec::new());
-    }
-
     // Forks need whole-replace: tail index can't map across inherited/own rows.
-    let (ephemeral_parent_id, _) = db::get_agent_fork_bounds(pool, agent_id)
+    let (ephemeral_parent_id, snapshot_rowid) = db::get_agent_fork_bounds(pool, agent_id)
         .await?
         .ok_or(CompactionError::AgentMissing)?;
-    let is_fork = ephemeral_parent_id.is_some();
+    // Only an unresolved snapshot forces whole-replace: the split index can't
+    // map across inherited rows. Once compaction has dropped that bound the
+    // rows are all our own, so the fork can keep a verbatim tail like anyone.
+    let is_fork = ephemeral_parent_id.is_some() && snapshot_rowid.is_some();
 
     let strategy = pick_compaction_strategy(history, tail_tokens, is_fork);
     let split = match strategy {
         CompactionStrategy::Skip => {
-            warn!(agent_id = %agent_id, "Compaction skipped: history empty");
+            warn!(agent_id = %agent_id, "Nothing to compact");
+            emit_attempt_finished(events, agent_id);
             return Ok(Vec::new());
         }
         CompactionStrategy::WholeReplace => history.len(),
@@ -400,7 +408,9 @@ pub async fn compact_history(
     );
 
     let chat_req = ChatRequest::new(messages);
-    let response = client.exec_chat(model, chat_req, None).await?;
+    let response = client
+        .exec_chat(model, chat_req, Some(chat_options))
+        .await?;
 
     debug!(
         agent_id = %agent_id,
@@ -414,9 +424,41 @@ pub async fn compact_history(
         "Compaction LLM response received"
     );
 
+    // A classifier decline is HTTP 200 with empty content — indistinguishable
+    // from an empty completion unless the stop reason is read first.
+    if crate::executor::is_refusal_stop(response.stop_reason.as_ref()) {
+        warn!(agent_id = %agent_id, model = %model, "Compaction declined by safety classifier");
+        return Err(CompactionError::Refusal {
+            model: model.to_string(),
+        });
+    }
+
+    // Committing a truncated summary would delete the rows it failed to
+    // cover — the one irreversible way compaction can lose history. Match the
+    // normalized variant: providers spell this `length`/`MAX_TOKENS`/
+    // `incomplete`, and non-Anthropic calls run at the provider's own (often
+    // small) default cap, so truncation is likeliest exactly there.
+    if response
+        .stop_reason
+        .as_ref()
+        .is_some_and(genai::chat::StopReason::is_max_tokens)
+    {
+        let reserved = chat_options.max_tokens;
+        warn!(agent_id = %agent_id, ?reserved, "Compaction summary hit max_tokens; refusing to commit");
+        return Err(CompactionError::Truncated { reserved });
+    }
+
+    // genai's Anthropic parser keeps blank text blocks, so `Some("\n")` is
+    // reachable — committing it deletes the prefix it was meant to replace.
+    if response.first_text().is_some_and(|t| t.trim().is_empty()) {
+        warn!(agent_id = %agent_id, "Compaction returned a blank summary; refusing to commit");
+        return Err(CompactionError::NoSummary);
+    }
+
     let summary_text = response.first_text().ok_or_else(|| {
         warn!(
             agent_id = %agent_id,
+            stop_reason = ?response.stop_reason,
             tool_calls_count = response.tool_calls().len(),
             "Compaction failed: LLM returned no text summary"
         );
@@ -479,6 +521,109 @@ pub async fn compact_history(
     Ok(new_history)
 }
 
+/// Ceiling on the marker row this writes, so the truncation it performs can
+/// pay for the row it adds.
+const TRUNCATION_MARKER_TOKENS: usize = 32;
+
+/// Last-resort recovery when summarization can't succeed: drop the oldest
+/// rows until the remaining history plus its marker fits in `budget`.
+/// Lossy by construction and never automatic — the summarizer is always
+/// tried first, and this only runs when an operator retries an agent that
+/// compaction already failed to rescue.
+///
+/// `budget` is what history alone may occupy, so the caller must have
+/// already subtracted the system prompt and tool schemas from the threshold.
+///
+/// Returns how many rows were dropped (0 = already fits, nothing written).
+pub async fn force_truncate_to_budget(
+    pool: &SqlitePool,
+    agent_id: &str,
+    budget: usize,
+    events: &broadcast::Sender<SystemEvent>,
+) -> Result<usize, sqlx::Error> {
+    let history = db::get_history_messages(pool, agent_id).await?;
+    let counts: Vec<usize> = history
+        .iter()
+        .map(|m| count_tokens(&message_to_text(m)))
+        .collect();
+    let total: usize = counts.iter().sum();
+    if total <= budget {
+        return Ok(0);
+    }
+    let room = budget.saturating_sub(TRUNCATION_MARKER_TOKENS);
+
+    // Drop oldest-first until the rest fits. A single row can exceed the
+    // budget on its own (one huge tool result or attachment) — keeping it
+    // would leave the prompt unservable and bounce the operator between halt
+    // and retry forever, so it goes too and the marker stands alone.
+    let mut dropped = 0usize;
+    let mut remaining = total;
+    while dropped < history.len() && remaining > room {
+        remaining -= counts[dropped];
+        dropped += 1;
+    }
+
+    // Writing a "0 dropped" marker would grow the history this exists to
+    // shrink; every other case, up to and including dropping every row.
+    if dropped == 0 {
+        return Ok(0);
+    }
+
+    let own_rowids = db::get_own_history_rowids(pool, agent_id).await?;
+    // A fork's inherited rows aren't ours to delete; its snapshot bound is
+    // dropped on compaction, so by here every row is the agent's own.
+    if own_rowids.len() != history.len() {
+        warn!(
+            agent_id = %agent_id,
+            rowid_count = own_rowids.len(),
+            history_len = history.len(),
+            "Rowid count mismatched history; refusing to truncate"
+        );
+        return Ok(0);
+    }
+    let marker = ChatMessage::assistant(format!(
+        "[TRUNCATED HISTORY - {dropped} oldest messages dropped to fit the context window]"
+    ));
+    // Dropping every row leaves no tail to anchor on; one past the last rowid
+    // clears them all and leaves the marker as the whole history.
+    let tail_start = own_rowids
+        .get(dropped)
+        .copied()
+        .unwrap_or_else(|| own_rowids[own_rowids.len() - 1] + 1);
+    db::replace_history_prefix_with_summary(pool, agent_id, &marker, tail_start).await?;
+    warn!(agent_id = %agent_id, dropped, "Force-truncated history to fit the window");
+    // Every rowid and seq below the marker is gone; without the pair a client
+    // keeps serving its cached history for rows that no longer exist.
+    crate::events::emit(
+        events,
+        SystemEvent::CompactionStarted {
+            agent_id: agent_id.to_string(),
+            token_count: total,
+        },
+    );
+    crate::events::emit(
+        events,
+        SystemEvent::CompactionCompleted {
+            agent_id: agent_id.to_string(),
+            summary_len: message_to_text(&marker).len(),
+        },
+    );
+    Ok(dropped)
+}
+
+/// Terminal event for a compaction attempt that changed nothing. `Started`
+/// and the failure event are emitted by `ExecutorContext::compact`, which is
+/// the only caller that completes the pair.
+fn emit_attempt_finished(events: &broadcast::Sender<SystemEvent>, agent_id: &str) {
+    events::emit(
+        events,
+        SystemEvent::CompactionCompleted {
+            agent_id: agent_id.to_string(),
+            summary_len: 0,
+        },
+    );
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CompactionError {
     #[error("Database error: {0}")]
@@ -487,6 +632,12 @@ pub enum CompactionError {
     Llm(#[from] genai::Error),
     #[error("LLM returned no summary")]
     NoSummary,
+    #[error("model '{model}' declined to summarize (safety refusal)")]
+    Refusal { model: String },
+    #[error("summary outgrew its output budget ({}) and was discarded unread",
+        match reserved { Some(n) => format!("{n} tokens reserved"),
+                         None => "provider default".to_string() })]
+    Truncated { reserved: Option<u32> },
     #[error("Agent not found")]
     AgentMissing,
     #[error("History changed under us: {rowid_count} rows in DB vs {history_len} in memory")]

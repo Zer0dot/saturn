@@ -85,6 +85,7 @@ const EVENT_NAMES: &[&str] = &[
     "workstream.dissolved",
     "agent.compaction_started",
     "agent.compaction_completed",
+    "agent.compaction_failed",
     "agent.interrupted",
     "agent.stopped",
     // agents.stopped_all / inboxes_cleared aren't registered: per-agent
@@ -138,12 +139,14 @@ pub fn connect_sse(ctx: SseSignals) {
     let mut dispatcher_bootstrap = ctx.dispatcher;
     let ui_open = ctx.ui;
     let mut asked_reconnect = ctx.asked_questions;
+    let mut graph_reconnect = ctx.graph;
     let on_open = Closure::<dyn FnMut()>::new(move || {
         let mut c = conn.write();
         c.sse_connected = true;
         c.reconnect_attempts = 0;
         c.reconnecting = false;
         drop(c);
+        clear_all_compacting(&mut graph_reconnect.write());
         // Dispatcher pause is in-memory-only Saturn-side and can flip during a
         // disconnect; refetch on every (re)connect instead of trusting stale SSE.
         wasm_bindgen_futures::spawn_local(async move {
@@ -322,8 +325,12 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::AgentCompactionStarted { agent_id, .. } => {
             handle_compaction_started(ctx, agent_id)
         }
-        SseEvent::AgentCompactionCompleted { agent_id, .. } => {
-            handle_compaction_completed(ctx, agent_id)
+        SseEvent::AgentCompactionCompleted {
+            agent_id,
+            summary_len,
+        } => handle_compaction_completed(ctx, agent_id, summary_len),
+        SseEvent::AgentCompactionFailed { agent_id, reason } => {
+            handle_compaction_failed(ctx, agent_id, reason)
         }
         SseEvent::AgentStreamChunk { agent_id, content } => {
             handle_stream_chunk(ctx, agent_id, content)
@@ -539,4 +546,22 @@ fn schedule_reconnect(ctx: SseSignals) {
 
 fn update_timestamp(conn: &mut Signal<ConnectionState>) {
     conn.write().last_event_at = Some(js_sys::Date::now() / 1000.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EVENT_NAMES;
+
+    #[test]
+    fn every_compaction_event_is_subscribed() {
+        // EventSource only delivers events we register by name; drop one and
+        // its handler is dead code — the compaction ring never clears.
+        for name in [
+            "agent.compaction_started",
+            "agent.compaction_completed",
+            "agent.compaction_failed",
+        ] {
+            assert!(EVENT_NAMES.contains(&name), "{name} is not subscribed");
+        }
+    }
 }

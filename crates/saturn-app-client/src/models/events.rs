@@ -115,7 +115,9 @@ pub enum SseEvent {
     AgentStatusChanged { id: String, status: String },
 
     /// Fires with `agent.status_changed{status:"errored"}` on a genai error
-    /// (rate limit/5xx/auth/schema-reject); halted until `POST /agents/{id}/retry`.
+    /// (rate limit/5xx/auth/schema-reject), a missing provider key, a safety
+    /// refusal, or an unrecoverable compaction failure; halted until
+    /// `POST /agents/{id}/retry`.
     #[serde(rename = "agent_errored")]
     AgentErrored { id: String, error_message: String },
 
@@ -136,7 +138,19 @@ pub enum SseEvent {
     AgentCompactionStarted { agent_id: String },
 
     #[serde(rename = "compaction_completed")]
-    AgentCompactionCompleted { agent_id: String },
+    AgentCompactionCompleted {
+        agent_id: String,
+        /// 0 = the attempt changed nothing; history was not rewritten.
+        #[serde(default)]
+        summary_len: usize,
+    },
+
+    #[serde(rename = "compaction_failed")]
+    AgentCompactionFailed {
+        agent_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 
     #[serde(rename = "agent_stream_chunk")]
     AgentStreamChunk { agent_id: String, content: String },
@@ -408,6 +422,23 @@ mod tests {
     }
 
     #[test]
+    fn compaction_completed_carries_the_summary_length() {
+        // 0 means nothing was rewritten; the handler leans on it to leave the
+        // reader's open history alone, so a dropped field would reset it.
+        let json = r#"{"type":"compaction_completed","agent_id":"a1","summary_len":2400}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::AgentCompactionCompleted {
+                agent_id,
+                summary_len,
+            } => {
+                assert_eq!(agent_id, "a1");
+                assert_eq!(summary_len, 2400);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
     fn web_search_updated_deserializes_server_tag() {
         let json = r#"{"type":"web_search_updated","provider":"exa","kind":"key_set","selected":"exa","set_by_user_id":"u1"}"#;
         match serde_json::from_str::<SseEvent>(json).unwrap() {
@@ -421,6 +452,21 @@ mod tests {
                 assert_eq!(kind, "key_set");
                 assert_eq!(selected.as_deref(), Some("exa"));
                 assert_eq!(set_by_user_id, "u1");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compaction_failed_deserializes_server_tag() {
+        // The tag is the runtime's snake_case variant name, not the SSE event
+        // name; the extra `reason` field must not break parsing. A typo here
+        // silently re-latches the node's compaction ring.
+        let json = r#"{"type":"compaction_failed","agent_id":"a1","reason":"refusal"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::AgentCompactionFailed { agent_id, reason } => {
+                assert_eq!(agent_id, "a1");
+                assert_eq!(reason.as_deref(), Some("refusal"), "the toast needs it");
             }
             other => panic!("wrong variant: {other:?}"),
         }

@@ -662,16 +662,25 @@ fn dispatcher_halt_message_for_refusal_halts_and_names_the_model() {
 
 #[test]
 fn dispatcher_halt_message_for_non_halting_variants_returns_none() {
-    // NoMessage/Tool/Database/Compaction all fall through to the catch-all `_`
-    // arm; locked exhaustively so splitting one into a halting branch must
-    // update this test.
+    // NoMessage/Tool/Database fall through to the catch-all `_` arm; locked
+    // exhaustively so splitting one into a halting branch must update this test.
     assert!(halt_message_for_error(&ExecutorError::NoMessage).is_none());
     assert!(halt_message_for_error(&ExecutorError::Tool("x".into())).is_none());
     assert!(halt_message_for_error(&ExecutorError::Database(sqlx::Error::RowNotFound)).is_none());
-    assert!(halt_message_for_error(&ExecutorError::Compaction(
-        saturn::context::CompactionError::NoSummary
+}
+
+#[test]
+fn dispatcher_halts_on_compaction_failure() {
+    // Idling instead would re-list the agent with its batch still unprocessed
+    // and re-run the doomed compaction every poll interval, billing each one.
+    let msg = halt_message_for_error(&ExecutorError::Compaction(
+        saturn::context::CompactionError::NoSummary,
     ))
-    .is_none());
+    .expect("compaction failure must halt, not idle");
+    assert!(
+        msg.contains("cannot self-recover"),
+        "msg must explain why the agent stopped: {msg}"
+    );
 }
 
 #[tokio::test]

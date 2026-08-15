@@ -45,6 +45,8 @@ impl GraphState {
             node.status = AgentStatus::Idle;
             node.error_message = None;
             node.interrupted = false;
+            // No compaction event will ever arrive for the terminated turn.
+            node.compacting = false;
         }
     }
 
@@ -260,6 +262,9 @@ mod tests {
         let mut n = node("a", AgentStatus::Terminated);
         n.error_message = Some("boom".to_string());
         n.interrupted = true;
+        // A ring left lit by the terminated turn: no compaction event for it
+        // will ever arrive, so restore is the last chance to clear it.
+        n.compacting = true;
         g.nodes.insert(n.id.clone(), n);
 
         g.restore_node("a");
@@ -268,6 +273,7 @@ mod tests {
         assert_eq!(restored.status, AgentStatus::Idle);
         assert_eq!(restored.error_message, None);
         assert!(!restored.interrupted);
+        assert!(!restored.compacting);
     }
 
     #[test]

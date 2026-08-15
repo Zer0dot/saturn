@@ -478,7 +478,7 @@ Rejects a config/env App (`409 no_manifest_app`) — those are operator-managed 
 | POST | /agents/{id}/stop | Halt current turn + fail pending obligations |
 | POST | /agents/stop-all | Canvas-wide STOP ALL |
 | POST | /agents/clear-all | Canvas-wide drain: fail all pending callbacks + clear inboxes |
-| POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick |
+| POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick (force-truncates history after a compaction halt) |
 | POST | /agents/{id}/continue | Fork an ephemeral ask into a new persistent agent |
 | POST | /dispatcher/pause | Freeze the dispatcher (all per-tick steps) |
 | POST | /dispatcher/resume | Unfreeze the dispatcher |
@@ -707,9 +707,12 @@ Ephemeral forks are rejected with 409 (`not_retryable`): a fork's LLM error term
 **Response:**
 ```json
 {
-  "retried": true
+  "retried": true,
+  "history_rows_dropped": 0
 }
 ```
+
+When the halt came from a compaction failure, retrying as-is would re-run the same doomed summarization. The handler therefore force-truncates first: oldest history rows are dropped until the remainder fits the agent's compact threshold, replaced by a `[TRUNCATED HISTORY - N oldest messages dropped…]` marker. `history_rows_dropped` reports how many went — `0` whenever the history already fits, which is the normal case for every other halt cause. This is lossy by design and never automatic: summarization is always attempted first, and truncation only runs on an explicit operator retry.
 
 **Status:** 200, 404 (`not_found`), 409 (`not_errored` | `not_retryable`), 500
 

@@ -21,9 +21,13 @@ use tokio::sync::broadcast;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
+/// Marks a halt that only history truncation can clear. `/retry` matches on
+/// it to decide whether truncating is warranted, so the two must move together.
+pub const COMPACTION_HALT_MESSAGE: &str = "history compaction failed and cannot self-recover";
+
 /// Returns `Some(user-visible message)` when the error should halt the agent
-/// into `Errored` (Llm, MissingProviderKey, and Refusal variants); `None` =
-/// mark idle.
+/// into `Errored` (Llm, MissingProviderKey, Refusal, and Compaction variants);
+/// `None` = mark idle.
 pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<String> {
     match err {
         crate::executor::ExecutorError::Llm(llm_err) => Some(llm_err.to_string()),
@@ -32,6 +36,11 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
             adapter
         )),
         err @ crate::executor::ExecutorError::Refusal { .. } => Some(err.to_string()),
+        // Raised only for failures that repeat identically; idling would
+        // re-list the agent and re-run the doomed compaction every poll.
+        crate::executor::ExecutorError::Compaction(e) => {
+            Some(format!("{COMPACTION_HALT_MESSAGE}: {e}"))
+        }
         _ => None,
     }
 }
@@ -250,7 +259,7 @@ fn build_turn_context(
         agent.reasoning_effort.as_deref(),
         &tiers_snapshot.reasoning_effort,
     );
-    let agent_context_config = {
+    let (agent_context_config, agent_max_output_tokens) = {
         let overrides = turn
             .model_context
             .read()
@@ -259,7 +268,21 @@ fn build_turn_context(
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        resolve_agent_context_config(&agent_model, &overrides, &discovered, &turn.config.context)
+        // Discovery first (authoritative, may know a newer model), then the
+        // registry so the reservation doesn't depend on a network fetch.
+        let cap = crate::model_discovery::find_discovered_for_model(&discovered, &agent_model)
+            .and_then(|m| m.max_output_tokens)
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| crate::config::builtin_max_output_tokens(&agent_model));
+        (
+            resolve_agent_context_config(
+                &agent_model,
+                &overrides,
+                &discovered,
+                &turn.config.context,
+            ),
+            cap,
+        )
     };
     ExecutorContext {
         pool: turn.pool.clone(),
@@ -272,6 +295,7 @@ fn build_turn_context(
         mcp_config: turn.config.mcp.clone(),
         api_config: turn.config.api.clone(),
         context_config: agent_context_config,
+        max_output_tokens: agent_max_output_tokens,
         uploads_dir: canonicalize_uploads_dir(&turn.config.uploads.dir),
         events: turn.events.clone(),
         sandbox: agent_sandbox,
@@ -973,6 +997,93 @@ mod tests {
         assert_eq!(ctx.context_config.max_tokens, 131_072);
         assert_eq!(ctx.context_config.compact_threshold, 100_000);
         assert_eq!(ctx.context_config.compact_tail_tokens, 20_000);
+    }
+
+    /// The output reservation is only ever as good as this wiring: hardcode
+    /// `max_output_tokens: None` here and every turn silently reverts to the
+    /// adapter's 64K/128K default, with no other test noticing.
+    #[tokio::test]
+    async fn turn_context_carries_the_discovered_output_cap() {
+        let pool = memory_pool().await;
+        let agent = crate::db::create_agent(
+            &pool,
+            "capped",
+            None,
+            None,
+            None,
+            None,
+            Some("claude-opus-4-8"),
+            None,
+            false,
+        )
+        .await
+        .expect("create agent");
+
+        let config = Arc::new(Config::default());
+        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new())
+            .await
+            .expect("tiers");
+        let model_context = Arc::new(std::sync::RwLock::new(
+            crate::config::ModelContextOverrides::new(),
+        ));
+        let deps = test_turn_deps(pool, config.clone(), model_context);
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+
+        // Undiscovered: the static registry cap still has to reach the turn.
+        let ctx = build_turn_context(&deps, &agent, tiers.clone(), sandbox.clone(), None, None);
+        assert_eq!(ctx.max_output_tokens, Some(128_000));
+
+        deps.discovered_models
+            .write()
+            .unwrap()
+            .push(crate::model_discovery::DiscoveredModel {
+                id: "claude-opus-4-8".to_string(),
+                display_name: "Claude Opus".to_string(),
+                provider: crate::provider_keys::ProviderName::Anthropic,
+                max_input_tokens: Some(1_000_000),
+                max_output_tokens: Some(64_000),
+            });
+
+        // Discovery wins: it can correct a registry row the provider moved.
+        let ctx = build_turn_context(&deps, &agent, tiers, sandbox, None, None);
+        assert_eq!(ctx.max_output_tokens, Some(64_000));
+    }
+
+    #[tokio::test]
+    async fn turn_context_has_no_cap_for_a_model_outside_the_registry() {
+        let pool = memory_pool().await;
+        let agent = crate::db::create_agent(
+            &pool,
+            "uncapped",
+            None,
+            None,
+            None,
+            None,
+            Some("ollama::llama-9"),
+            None,
+            false,
+        )
+        .await
+        .expect("create agent");
+
+        let config = Arc::new(Config::default());
+        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new())
+            .await
+            .expect("tiers");
+        let model_context = Arc::new(std::sync::RwLock::new(
+            crate::config::ModelContextOverrides::new(),
+        ));
+        let deps = test_turn_deps(pool, config, model_context);
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+
+        let ctx = build_turn_context(&deps, &agent, tiers, sandbox, None, None);
+        assert_eq!(ctx.max_output_tokens, None);
     }
 
     #[test]

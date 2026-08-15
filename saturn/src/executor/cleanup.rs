@@ -82,24 +82,7 @@ impl ExecutorContext {
             context::get_history_with_token_count(&self.pool, &agent.id).await?;
         if token_count >= self.context_config.compact_threshold {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");
-            events::emit(
-                &self.events,
-                SystemEvent::CompactionStarted {
-                    agent_id: agent.id.clone(),
-                    token_count,
-                },
-            );
-            match context::compact_history(
-                &self.pool,
-                &agent.id,
-                self.model.as_str(),
-                &self.client,
-                &self.events,
-                self.context_config.compact_tail_tokens,
-                Some((&history, token_count)),
-            )
-            .await
-            {
+            match self.compact(&agent.id, token_count, Some(&history)).await {
                 Ok(_) => {
                     info!(agent_id = %agent.id, "Post-turn compaction successful");
                     // Prefix rewritten — refresh the frozen SKILLS section next turn.

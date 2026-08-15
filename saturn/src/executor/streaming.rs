@@ -17,8 +17,8 @@ use super::message_builder::{
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
-    partial_turn_to_save, record_tool_outcome, redact_tool_args, stream_chat_options,
-    strip_replayed_reasoning, with_tail_cache_breakpoint,
+    partial_turn_to_save, record_tool_outcome, redact_tool_args, strip_replayed_reasoning,
+    with_tail_cache_breakpoint, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -264,24 +264,7 @@ impl ExecutorContext {
                     threshold = self.context_config.compact_threshold,
                     "Mid-turn compaction guard tripped; compacting in-line"
                 );
-                events::emit(
-                    &self.events,
-                    SystemEvent::CompactionStarted {
-                        agent_id: agent.id.clone(),
-                        token_count: prompt_tokens,
-                    },
-                );
-                match context::compact_history(
-                    &self.pool,
-                    &agent.id,
-                    self.model.as_str(),
-                    &self.client,
-                    &self.events,
-                    self.context_config.compact_tail_tokens,
-                    None,
-                )
-                .await
-                {
+                match self.compact(&agent.id, prompt_tokens, None).await {
                     Ok(compacted) => {
                         // Replace `messages` with [system_prompt, ...compacted];
                         // system prompt is always at index 0 (build_message_history).
@@ -345,16 +328,7 @@ impl ExecutorContext {
                 strip_replayed_reasoning(messages.clone(), dispatch_provider),
             )))
             .with_tools(tools_def.clone());
-            // Some Moonshot models (kimi-k2.7-code) reject an explicit
-            // thinking-disable; gate the disable body on the model's capability.
-            let supports_disable =
-                crate::config::model_supports_thinking_disable(self.model.as_str());
-            let options = stream_chat_options(
-                &self.reasoning_effort,
-                dispatch_provider,
-                supports_disable,
-                self.model.as_str(),
-            );
+            let options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
 
             // Reconnect-retry state, per tool round: connect-phase transport
             // failures retry unbounded; server-class and billed (post-content)

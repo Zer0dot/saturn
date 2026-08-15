@@ -45,6 +45,25 @@ impl Config {
     }
 }
 
+/// Registry's max output tokens for a resolved model, `None` if unknown.
+/// Static fallback for the `max_tokens` reservation when discovery hasn't
+/// landed; matches on `genai_name` or the bare `id`.
+pub fn builtin_max_output_tokens(genai_name: &str) -> Option<u32> {
+    // Rows carry either spelling (`claude-opus-4-8`, `gemini::gemini-3.7-flash`)
+    // and operator pins add their own, so match the full name before the bare
+    // one — same order the discovery lookup uses.
+    let bare = genai_name.rsplit("::").next().unwrap_or(genai_name);
+    BUILTIN_MODELS
+        .iter()
+        .find(|m| m.genai_name == genai_name || m.id == genai_name)
+        .or_else(|| {
+            BUILTIN_MODELS
+                .iter()
+                .find(|m| m.genai_name == bare || m.id == bare)
+        })
+        .and_then(|m| m.max_output_tokens)
+}
+
 /// Whether a resolved model honors thinking-disable; looks up `genai_name` in
 /// `BUILTIN_MODELS`, defaults `true` if unknown. Only used on Moonshot's off-path.
 pub fn model_supports_thinking_disable(genai_name: &str) -> bool {
@@ -99,6 +118,12 @@ pub struct BuiltinModel {
     /// Whether the provider honors thinking-disable; only used on Moonshot's
     /// `reasoning_effort=off` path.
     pub supports_thinking_disable: bool,
+    /// Provider's own max output tokens. Caps the `max_tokens` reservation
+    /// without waiting on discovery, which is async, Anthropic-only, and can
+    /// fail. Every current row sits above both reservation ceilings, so it
+    /// binds only if a future row drops under one or a ceiling rises.
+    /// `None` where we don't send a reservation anyway (non-Anthropic).
+    pub max_output_tokens: Option<u32>,
     /// Whether the provider accepts image/audio content parts; `false`
     /// degrades them to a path reference instead of a hard 400.
     pub supports_images: bool,
@@ -116,6 +141,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: Some(64_000),
         supports_images: true,
     },
     BuiltinModel {
@@ -127,6 +153,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: Some(128_000),
         supports_images: true,
     },
     // 4-8 before 4-7 so a powerful-tier heal lands on the newer opus.
@@ -139,6 +166,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: true,
         supports_thinking_disable: true,
+        max_output_tokens: Some(128_000),
         supports_images: true,
     },
     BuiltinModel {
@@ -150,6 +178,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: Some(128_000),
         supports_images: true,
     },
     // `.ai` (international) Moonshot endpoint, not `.cn` (needs Chinese phone).
@@ -162,6 +191,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: true,
     },
     // K3 always thinks — Moonshot rejects an explicit thinking-disable.
@@ -174,6 +204,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: true,
         supports_thinking_disable: false,
+        max_output_tokens: None,
         supports_images: true,
     },
     // Moonshot rejects thinking-disable here too.
@@ -186,6 +217,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: false,
+        max_output_tokens: None,
         supports_images: true,
     },
     // Namespaced unlike the bare Anthropic rows: genai's own docs disagree on
@@ -199,6 +231,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: false,
     },
     BuiltinModel {
@@ -210,6 +243,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: false,
     },
     // Namespaced: a bare name reaches Gemini only on a `gemini` prefix, so
@@ -223,6 +257,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: true,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: true,
     },
     BuiltinModel {
@@ -234,6 +269,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: true,
     },
     BuiltinModel {
@@ -245,6 +281,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: true,
     },
     BuiltinModel {
@@ -256,6 +293,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: true,
     },
     BuiltinModel {
@@ -267,6 +305,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         supports_thinking_disable: true,
+        max_output_tokens: None,
         supports_images: true,
     },
 ];
@@ -643,6 +682,37 @@ mod tests {
                 !BUILTIN_MODELS[i + 1..].iter().any(|b| b.id == a.id),
                 "duplicate built-in id `{}`",
                 a.id
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_cap_tests {
+    use super::*;
+
+    #[test]
+    fn cap_lookup_accepts_every_spelling_of_a_model() {
+        // Bare id, genai name, and the namespaced form an operator pin or a
+        // `[models.*]` key resolves to must all reach the same row.
+        assert_eq!(builtin_max_output_tokens("claude-opus-4-8"), Some(128_000));
+        assert_eq!(
+            builtin_max_output_tokens("anthropic::claude-opus-4-8"),
+            Some(128_000)
+        );
+        assert_eq!(builtin_max_output_tokens("openai::gpt-nonexistent"), None);
+    }
+
+    #[test]
+    fn every_anthropic_row_carries_a_cap_and_no_other_row_does() {
+        // A missing Anthropic cap silently un-bounds that model's reservation;
+        // a cap on any other row is dead weight — nothing reserves for them.
+        for m in BUILTIN_MODELS {
+            assert_eq!(
+                m.max_output_tokens.is_some(),
+                m.genai_name.starts_with("claude-"),
+                "{} cap presence",
+                m.id
             );
         }
     }

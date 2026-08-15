@@ -21,15 +21,15 @@ pub use model_context::{
     MIN_CONTEXT_TOKENS, RETAIN_PERCENT_RANGE,
 };
 pub use models::{
-    build_models_overrides, model_supports_images, model_supports_thinking_disable,
-    overlay_custom_models, validate_model_config, BuiltinModel, ModelOverride, ModelOverridesMap,
-    BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
+    build_models_overrides, builtin_max_output_tokens, model_supports_images,
+    model_supports_thinking_disable, overlay_custom_models, validate_model_config, BuiltinModel,
+    ModelOverride, ModelOverridesMap, BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
 };
 pub use sections::*;
 pub use tiers::{
-    anthropic_needs_adaptive_shim, anthropic_wants_refusal_fallback, build_resolved_tiers,
-    is_valid_reasoning_effort, parse_reasoning_effort, reasoning_effort_is_off, ResolvedTiers,
-    ANTHROPIC_FALLBACK_BETA,
+    anthropic_legacy_thinking_budget, anthropic_needs_adaptive_shim,
+    anthropic_wants_refusal_fallback, build_resolved_tiers, is_valid_reasoning_effort,
+    parse_reasoning_effort, reasoning_effort_is_off, ResolvedTiers, ANTHROPIC_FALLBACK_BETA,
 };
 
 use serde::Deserialize;

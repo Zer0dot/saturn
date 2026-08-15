@@ -143,6 +143,49 @@ pub fn anthropic_wants_refusal_fallback(model: &str) -> bool {
 /// per-request, only alongside the param itself.
 pub const ANTHROPIC_FALLBACK_BETA: &str = "server-side-fallback-2026-06-01";
 
+/// `claude-opus-<major>-<minor>` at 4.7 or newer, matching genai's own
+/// version parse so a future 4.9 isn't misread as a pre-effort model.
+fn is_opus_4_7_or_higher(model: &str) -> bool {
+    let Some(rest) = model.split("claude-opus-").nth(1) else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match (major.parse::<u32>(), minor.parse::<u32>()) {
+        (Ok(major), Ok(minor)) => (major, minor) >= (4, 7),
+        _ => false,
+    }
+}
+
+/// `thinking.budget_tokens` genai derives for this (model, effort) pair, or 0
+/// when it emits none. Anthropic requires `max_tokens` to exceed the budget,
+/// so a reservation at or under this value is rejected outright.
+///
+/// Mirrors genai's own gate: only models predating `output_config.effort` get
+/// a legacy budget. Keep in sync when bumping genai or adding an Anthropic
+/// model — a stale entry here silently drops the output reservation.
+pub fn anthropic_legacy_thinking_budget(model: &str, effort: &str) -> u32 {
+    use genai::adapter::AdapterKind;
+    if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
+        return 0;
+    }
+    const SUPPORTS_EFFORT: &[&str] = &["claude-opus-4-5", "claude-opus-4-6", "claude-sonnet-4-6"];
+    let supports_effort = SUPPORTS_EFFORT.iter().any(|m| model.contains(m))
+        || anthropic_needs_adaptive_shim(model)
+        || is_opus_4_7_or_higher(model);
+    if supports_effort {
+        return 0;
+    }
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => 1_024,
+        "medium" => 8_000,
+        "high" | "xhigh" | "max" => 24_000,
+        _ => 0,
+    }
+}
+
 /// True when the stored effort explicitly means no thinking (`off`/`none`) vs
 /// `""` = never set. Matters for providers that think by default (Moonshot):
 /// explicit off sends their disable dialect; unset is a no-op.
@@ -186,6 +229,66 @@ mod tests {
         assert!(!anthropic_wants_refusal_fallback("claude-opus-4-8"));
         assert!(!anthropic_wants_refusal_fallback("claude-opus-4-5"));
         assert!(!anthropic_wants_refusal_fallback("kimi-k3"));
+    }
+
+    #[test]
+    fn legacy_thinking_budget_tracks_genais_effort_support_set() {
+        // Effort-capable models emit no legacy budget at any effort. Getting
+        // this wrong drops the output reservation and restores the adapter's
+        // 64K/128K default — the overflow this whole path exists to prevent.
+        for m in [
+            "claude-opus-4-5",
+            "claude-opus-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-sonnet-4-6",
+            "claude-sonnet-5",
+            "claude-opus-5",
+            "claude-fable-5",
+        ] {
+            assert_eq!(
+                anthropic_legacy_thinking_budget(m, "high"),
+                0,
+                "{m} supports output_config.effort"
+            );
+        }
+
+        // Version-parsed, so a model newer than this list still reads as
+        // effort-capable rather than silently losing its reservation.
+        assert_eq!(
+            anthropic_legacy_thinking_budget("claude-opus-4-9", "high"),
+            0
+        );
+        assert_eq!(
+            anthropic_legacy_thinking_budget("claude-opus-5-2", "high"),
+            0
+        );
+        // 4.6 and older predate effort.
+        assert_eq!(
+            anthropic_legacy_thinking_budget("claude-opus-4-1", "high"),
+            24_000
+        );
+
+        // Pre-effort models scale their budget with the effort keyword.
+        assert_eq!(
+            anthropic_legacy_thinking_budget("claude-haiku-4-5", "high"),
+            24_000
+        );
+        assert_eq!(
+            anthropic_legacy_thinking_budget("claude-haiku-4-5", "medium"),
+            8_000
+        );
+        assert_eq!(
+            anthropic_legacy_thinking_budget("claude-haiku-4-5", "low"),
+            1_024
+        );
+        // No effort means no thinking body at all.
+        assert_eq!(
+            anthropic_legacy_thinking_budget("claude-haiku-4-5", "off"),
+            0
+        );
+        // Non-Anthropic never reaches this path.
+        assert_eq!(anthropic_legacy_thinking_budget("kimi-k3", "high"), 0);
     }
 
     #[test]
