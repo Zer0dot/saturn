@@ -435,6 +435,26 @@ pub(super) fn handle_agent_errored(ctx: SseSignals, id: String, error_message: S
     }
 }
 
+/// Provider failures the executor retries never reach `agent.errored`, so
+/// without a toast a retried 503 shows only as a blip through `reconnecting`.
+pub(super) fn handle_provider_error(ctx: SseSignals, id: String, detail: String, retrying: bool) {
+    let SseSignals {
+        graph, mut toasts, ..
+    } = ctx;
+    let title = graph
+        .read()
+        .nodes
+        .get(&id)
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| "Agent".to_string());
+    let msg = if retrying {
+        format!("{title}: provider error — {detail}. Retrying.")
+    } else {
+        format!("{title}: provider error — {detail}. Turn ended.")
+    };
+    toasts.write().push(ToastKind::Error, msg);
+}
+
 pub(super) fn handle_compaction_started(ctx: SseSignals, agent_id: String) {
     let SseSignals { mut graph, .. } = ctx;
     let mut g = graph.write();

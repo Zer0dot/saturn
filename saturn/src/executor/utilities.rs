@@ -25,6 +25,27 @@ pub(super) fn is_refusal_stop(reason: Option<&genai::chat::StopReason>) -> bool 
     reason.is_some_and(|r| r.raw() == "refusal")
 }
 
+/// True when the provider stopped generating at its output-token ceiling.
+pub(super) fn is_truncated_stop(reason: Option<&genai::chat::StopReason>) -> bool {
+    matches!(reason, Some(genai::chat::StopReason::MaxTokens(_)))
+}
+
+/// Appended as a `system` history row after a turn the provider cut short, so
+/// the next turn can continue instead of treating the fragment as finished.
+pub(super) const TRUNCATED_TURN_NOTICE: &str =
+    "[Your previous reply hit the model's output-token limit and was cut off \
+     mid-answer. Continue from where it stopped; keep replies shorter.]";
+
+/// The notice as a history row. `System` role keeps it out of the model's own
+/// voice, so it can never be harvested as a fork's answer.
+pub(super) fn truncation_notice() -> ChatMessage {
+    ChatMessage {
+        role: genai::chat::ChatRole::System,
+        content: MessageContent::from_text(TRUNCATED_TURN_NOTICE),
+        options: None,
+    }
+}
+
 /// ChatOptions for streaming (captures content/tool calls/reasoning at
 /// StreamEnd). `effort`: off/low/medium/high/xhigh/max; Moonshot thinking-by-default
 /// models need explicit `thinking:{type:disabled}` for "off" (other providers
@@ -237,7 +258,7 @@ pub(super) fn record_tool_outcome(counter: &mut HashMap<u64, u32>, fp: u64, fail
     }
 }
 
-fn emit_history_entry(
+pub(super) fn emit_history_entry(
     events: &broadcast::Sender<SystemEvent>,
     agent_id: &str,
     message: &ChatMessage,
@@ -293,6 +314,13 @@ impl ExecutorContext {
     /// Persist a history entry and emit the matching `AgentHistoryUpdated`
     /// SSE event. The pair must travel together — a DB row without the SSE
     /// emit leaves the visualizer stale until the next reload.
+    /// `system`-labeled so it reaches the next prompt without being mistaken
+    /// for the agent's own words — a fork must not answer with this notice.
+    pub(super) async fn append_truncation_notice(&self, agent_id: &str) -> Result<(), sqlx::Error> {
+        self.history_append_and_emit(agent_id, &truncation_notice(), None, "system")
+            .await
+    }
+
     pub(super) async fn history_append_and_emit(
         &self,
         agent_id: &str,
@@ -1041,6 +1069,57 @@ mod tests {
             "content_filter".into()
         ))));
         assert!(!is_refusal_stop(None));
+    }
+
+    /// The classifier is inert unless the answer path acts on it, and the
+    /// notice must land after the reply so the fragment stays in history.
+    #[test]
+    fn the_answer_path_appends_the_notice_on_a_truncated_stop() {
+        let src = include_str!("streaming.rs");
+        let persist = src
+            .find("end = TurnEnd::Answered;")
+            .expect("answer path must persist the reply");
+        let guard = src[persist..]
+            .find("is_truncated_stop(stop_reason.as_ref())")
+            .expect("answer path must check for a truncated stop");
+        let notice = src[persist..]
+            .find("append_truncation_notice")
+            .expect("a truncated answer must append the notice");
+        assert!(
+            guard < notice,
+            "the notice must be gated on the truncated-stop check"
+        );
+    }
+
+    #[test]
+    fn truncation_notice_is_a_system_row_not_the_models_voice() {
+        let notice = truncation_notice();
+        assert_eq!(notice.role, genai::chat::ChatRole::System);
+        let text: String = notice
+            .content
+            .parts()
+            .iter()
+            .filter_map(|p| p.as_text())
+            .collect();
+        assert!(text.contains("cut off"), "notice must say what happened");
+    }
+
+    #[test]
+    fn truncated_stop_matches_only_the_token_ceiling() {
+        use genai::chat::StopReason;
+        for raw in ["max_tokens", "MAX_TOKENS", "length"] {
+            assert!(
+                is_truncated_stop(Some(&StopReason::from(raw.to_string()))),
+                "`{raw}` is a provider spelling of the output ceiling"
+            );
+        }
+        assert!(!is_truncated_stop(Some(&StopReason::Completed(
+            "end_turn".into()
+        ))));
+        assert!(!is_truncated_stop(Some(&StopReason::ToolCall(
+            "tool_use".into()
+        ))));
+        assert!(!is_truncated_stop(None));
     }
 
     fn user_text(msg: &ChatMessage) -> String {

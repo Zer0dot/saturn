@@ -17,6 +17,42 @@ use super::ExecutorError;
 /// Retry budget for `Server`-class failures; the next one becomes fatal.
 pub const MAX_SERVER_ATTEMPTS: u32 = 5;
 
+/// Records a provider failure as a `system` history row so the user sees why
+/// a reply stopped. Retries are otherwise invisible: the partial output has
+/// already been flushed to the live preview before the attempt is discarded.
+pub async fn note_api_error(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    agent_id: &str,
+    detail: &str,
+    retrying: bool,
+) {
+    let text = if retrying {
+        format!("[Provider error: {detail}. Retrying — the partial reply was discarded.]")
+    } else {
+        format!("[Provider error: {detail}. The turn could not be completed.]")
+    };
+    let row = genai::chat::ChatMessage {
+        role: genai::chat::ChatRole::System,
+        content: genai::chat::MessageContent::from_text(text),
+        options: None,
+    };
+    match db::append_history_message(pool, agent_id, &row, None, Some("system")).await {
+        Ok(appended) => {
+            super::utilities::emit_history_entry(events_tx, agent_id, &row, "system", &appended)
+        }
+        Err(e) => warn!(agent_id, error = %e, "failed to persist provider-error notice"),
+    }
+    events::emit(
+        events_tx,
+        SystemEvent::AgentProviderError {
+            id: agent_id.to_string(),
+            detail: detail.to_string(),
+            retrying,
+        },
+    );
+}
+
 /// Retry budget for transport failures where the request may have been
 /// billed (anything past TCP connect — input tokens count on receipt): a
 /// deterministic mid-body/first-byte killer must not burn tokens forever.
@@ -223,12 +259,20 @@ pub async fn llm_failure_backoff(
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
 ) -> Result<Option<InterruptCause>, ExecutorError> {
+    // Every provider failure is user-visible, retried or not — a silent retry
+    // reads as the model stopping mid-sentence.
+    macro_rules! give_up {
+        () => {{
+            note_api_error(pool, events_tx, agent_id, &err.to_string(), false).await;
+            return Err(ExecutorError::Llm(err));
+        }};
+    }
     match classify_llm_error(&err) {
-        LlmRetryClass::Fatal => return Err(ExecutorError::Llm(err)),
+        LlmRetryClass::Fatal => give_up!(),
         LlmRetryClass::Server => {
             state.server_attempts += 1;
             if state.server_attempts > MAX_SERVER_ATTEMPTS {
-                return Err(ExecutorError::Llm(err));
+                give_up!();
             }
         }
         LlmRetryClass::Transport => {
@@ -237,11 +281,12 @@ pub async fn llm_failure_backoff(
             if saw_progress || !is_connect_failure(&err) {
                 state.billed_transport_attempts += 1;
                 if state.billed_transport_attempts > MAX_BILLED_TRANSPORT_ATTEMPTS {
-                    return Err(ExecutorError::Llm(err));
+                    give_up!();
                 }
             }
         }
     }
+    note_api_error(pool, events_tx, agent_id, &err.to_string(), true).await;
     warn!(
         agent_id,
         attempt = state.attempt,
@@ -281,6 +326,50 @@ mod tests {
     use genai::adapter::AdapterKind;
     use genai::ModelIden;
     use serde_json::json;
+
+    /// A silent retry reads as the model stopping mid-sentence, so no exit
+    /// from the classifier may skip the notice.
+    #[test]
+    fn every_failure_path_tells_the_user() {
+        let src = include_str!("llm_retry.rs");
+        let body = src
+            .find("pub async fn llm_failure_backoff")
+            .map(|i| &src[i..])
+            .expect("backoff entry point must exist");
+        let end = body.find("\n}\n").unwrap_or(body.len());
+        let body = &body[..end];
+        // Every `return Err` in the classifier must be the notifying macro.
+        assert!(
+            !body.contains("return Err(ExecutorError::Llm(err));")
+                || body.matches("give_up!").count() >= 3,
+            "a bare give-up path would drop the user notice"
+        );
+        assert!(
+            body.contains("note_api_error(pool, events_tx, agent_id, &err.to_string(), true)"),
+            "the retrying path must notify too"
+        );
+    }
+
+    #[tokio::test]
+    async fn notice_lands_as_a_system_row_the_fork_cannot_answer_with() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let (tx, _rx) = broadcast::channel::<SystemEvent>(8);
+
+        note_api_error(&pool, &tx, &agent.id, "503 UNAVAILABLE", true).await;
+
+        let rows = db::get_history_entries(&pool, &agent.id, 10, 0, db::HistoryOrder::Asc)
+            .await
+            .unwrap();
+        let last = rows.last().expect("notice row must persist");
+        assert_eq!(last["from"], "system", "must not read as the agent's voice");
+        let text = last.to_string();
+        assert!(text.contains("503 UNAVAILABLE"), "provider detail: {text}");
+        assert!(text.contains("Retrying"), "retry framing: {text}");
+    }
 
     fn iden() -> ModelIden {
         ModelIden::new(AdapterKind::Anthropic, "claude-test")

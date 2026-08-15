@@ -119,6 +119,15 @@ pub enum SseEvent {
     #[serde(rename = "agent_errored")]
     AgentErrored { id: String, error_message: String },
 
+    /// Provider call failed. `retrying` = the executor is re-issuing it, so
+    /// the agent is not halted; otherwise the turn ended on this error.
+    #[serde(rename = "agent_provider_error")]
+    AgentProviderError {
+        id: String,
+        detail: String,
+        retrying: bool,
+    },
+
     #[serde(rename = "workstream_dissolved")]
     WorkstreamDissolved { workstream: String },
 
@@ -363,6 +372,23 @@ pub enum SseEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_provider_error_deserializes_server_tag() {
+        let json = r#"{"type":"agent_provider_error","id":"a1","detail":"503 UNAVAILABLE","retrying":true}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::AgentProviderError {
+                id,
+                detail,
+                retrying,
+            } => {
+                assert_eq!(id, "a1");
+                assert_eq!(detail, "503 UNAVAILABLE");
+                assert!(retrying, "a retried failure must not read as terminal");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
 
     #[test]
     fn settings_tier_models_updated_deserializes_server_tag() {

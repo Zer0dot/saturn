@@ -34,6 +34,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.restored` | id, title, role, avatar_path | Terminated persistent agent brought back to idle via `POST /agents/{id}/restore` |
 | `agent.status_changed` | id, status | Agent transitions: idle/executing/reconnecting/errored/terminated |
 | `agent.errored` | id, error_message | LLM call failed; agent halted into errored state |
+| `agent.provider_error` | id, detail, retrying | A provider call failed. `retrying: true` means the executor is re-issuing it and the agent is **not** halted — it fires per failed attempt, so a flaky provider emits several before either succeeding or ending the turn. `retrying: false` means this error ended the turn (paired with `agent.errored` when the turn halts the agent). Surface it directly: a retried failure otherwise shows only as a brief flip through `reconnecting`. The same text is also appended as a `"system"` history row. |
 | `agent.workstream_entered` | id, workstream | Agent joins workstream |
 | `agent.workstream_exited` | id, workstream | Agent leaves workstream (tool or auto-dissolve) |
 | `message.sent` | id, sender, to, msg_type, payload, created_at, workstream, attachments | Message created (any source) |

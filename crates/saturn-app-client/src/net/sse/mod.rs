@@ -80,6 +80,7 @@ const EVENT_NAMES: &[&str] = &[
     "user.callback_failed",
     "agent.status_changed",
     "agent.errored",
+    "agent.provider_error",
     "agent.history_updated",
     "workstream.dissolved",
     "agent.compaction_started",
@@ -310,6 +311,11 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::AgentErrored { id, error_message } => {
             handle_agent_errored(ctx, id, error_message)
         }
+        SseEvent::AgentProviderError {
+            id,
+            detail,
+            retrying,
+        } => handle_provider_error(ctx, id, detail, retrying),
         SseEvent::WorkstreamDissolved { workstream } => {
             handle_workstream_dissolved(ctx, workstream)
         }

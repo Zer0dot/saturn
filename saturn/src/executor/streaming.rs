@@ -16,9 +16,9 @@ use super::message_builder::{
 };
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
-    ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, partial_turn_to_save,
-    record_tool_outcome, redact_tool_args, stream_chat_options, strip_replayed_reasoning,
-    with_tail_cache_breakpoint,
+    ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
+    partial_turn_to_save, record_tool_outcome, redact_tool_args, stream_chat_options,
+    strip_replayed_reasoning, with_tail_cache_breakpoint,
 };
 use super::{ExecutorContext, ExecutorError};
 
@@ -567,13 +567,30 @@ impl ExecutorContext {
                                 &mut reasoning_buffer,
                             );
                             retry.server_attempts += 1;
+                            let detail = "stream ended without a completion event";
                             if retry.server_attempts > super::llm_retry::MAX_SERVER_ATTEMPTS {
                                 warn!(
                                     agent_id = %agent.id,
                                     "Stream ended without End event; retry budget spent"
                                 );
+                                super::llm_retry::note_api_error(
+                                    &self.pool,
+                                    &self.events,
+                                    &agent.id,
+                                    detail,
+                                    false,
+                                )
+                                .await;
                                 break 'attempt None;
                             }
+                            super::llm_retry::note_api_error(
+                                &self.pool,
+                                &self.events,
+                                &agent.id,
+                                detail,
+                                true,
+                            )
+                            .await;
                             warn!(
                                 agent_id = %agent.id,
                                 attempt = retry.attempt,
@@ -661,6 +678,14 @@ impl ExecutorContext {
                         .await?;
                     // The one exit that leaves the model's own words last.
                     end = TurnEnd::Answered;
+                    if is_truncated_stop(stop_reason.as_ref()) {
+                        warn!(
+                            agent_id = %agent.id,
+                            model = %self.model,
+                            "LLM output hit the token ceiling; turn was truncated"
+                        );
+                        self.append_truncation_notice(&agent.id).await?;
+                    }
                 } else {
                     // Fully-empty completion: nothing to persist, but the
                     // message still gets consumed — leave a diagnosable trace.

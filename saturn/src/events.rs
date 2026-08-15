@@ -143,6 +143,13 @@ pub enum SystemEvent {
         id: String,
         error_message: String,
     },
+    /// Provider call failed. `retrying` distinguishes a transient failure the
+    /// executor is re-issuing from one that ended the turn.
+    AgentProviderError {
+        id: String,
+        detail: String,
+        retrying: bool,
+    },
     AgentStopped {
         id: String,
         was_executing: bool,
@@ -446,6 +453,7 @@ impl SystemEvent {
             Self::WorkstreamDissolved { .. } => "workstream.dissolved",
             Self::AgentInterrupted { .. } => "agent.interrupted",
             Self::AgentErrored { .. } => "agent.errored",
+            Self::AgentProviderError { .. } => "agent.provider_error",
             Self::AgentStopped { .. } => "agent.stopped",
             Self::AgentsStoppedAll { .. } => "agents.stopped_all",
             Self::AgentsInboxesCleared { .. } => "agents.inboxes_cleared",
@@ -548,6 +556,26 @@ pub fn build_trigger_prefix(kind: &str, integration_id: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Locks the provider-error wire shape; the client keys its toast on it.
+    #[test]
+    fn agent_provider_error_wire_shape() {
+        let event = SystemEvent::AgentProviderError {
+            id: "a1".to_string(),
+            detail: "503 UNAVAILABLE".to_string(),
+            retrying: true,
+        };
+        assert_eq!(event.event_name(), "agent.provider_error");
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            json!({
+                "type": "agent_provider_error",
+                "id": "a1",
+                "detail": "503 UNAVAILABLE",
+                "retrying": true
+            })
+        );
+    }
 
     /// Locks the dispatcher-cap settings event wire shape.
     #[test]

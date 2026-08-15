@@ -354,7 +354,21 @@ async fn fatal_error_returns_immediately_without_status_change() {
         AgentStatus::Executing,
         "fatal path must not touch status"
     );
-    assert!(rx.try_recv().is_err(), "fatal path must not emit SSE");
+    // The user still hears about it, in history and as a UI error — but with
+    // no reconnect status churn.
+    let (mut saw_row, mut saw_toast) = (false, false);
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            SystemEvent::AgentHistoryUpdated { .. } => saw_row = true,
+            SystemEvent::AgentProviderError { retrying, .. } => {
+                assert!(!retrying, "a fatal error is not being retried");
+                saw_toast = true;
+            }
+            other => panic!("fatal path must not emit {other:?}"),
+        }
+    }
+    assert!(saw_row, "fatal path must leave a history trace");
+    assert!(saw_toast, "fatal path must raise a UI error");
 }
 
 #[tokio::test]

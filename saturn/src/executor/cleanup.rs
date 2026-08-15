@@ -335,6 +335,29 @@ mod tests {
         );
     }
 
+    /// A truncated turn ends on the notice row, not the model's fragment —
+    /// delivering half an answer as if complete is worse than delivering none.
+    #[tokio::test]
+    async fn a_truncated_turn_yields_no_answer() {
+        use crate::executor::utilities::TRUNCATED_TURN_NOTICE;
+
+        let pool = mem_pool().await;
+        let id = agent(&pool).await;
+        append(&pool, &id, &ChatMessage::assistant("half an ans"), "self").await;
+        let notice = ChatMessage {
+            role: ChatRole::System,
+            content: MessageContent::from_text(TRUNCATED_TURN_NOTICE),
+            options: None,
+        };
+        append(&pool, &id, &notice, "system").await;
+
+        let answer = last_assistant_text(&pool, &id).await.unwrap();
+        assert!(
+            answer.is_none(),
+            "a cut-off fragment must not settle the ask as a real answer"
+        );
+    }
+
     #[tokio::test]
     async fn a_turn_ending_on_a_tool_row_yields_no_answer() {
         let pool = mem_pool().await;
