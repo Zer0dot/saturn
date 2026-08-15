@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 
 use crate::models::{
@@ -117,10 +120,14 @@ fn GithubModeToggle(
                     ToastKind::Error,
                     format!("Couldn't switch GitHub auth: {e}"),
                 );
-                mode_view.set(None);
+                if let Ok(mut m) = mode_view.try_write() {
+                    *m = None;
+                }
             }
             refresh_github(github_auth, github_pat, false).await;
-            switching.set(false);
+            if let Ok(mut s) = switching.try_write() {
+                *s = false;
+            }
         });
     };
 
@@ -182,13 +189,23 @@ fn GithubPatView(pat: GithubPatState) -> Element {
         wasm_bindgen_futures::spawn_local(async move {
             match api::put_github_pat(value).await {
                 Ok(()) => {
-                    token.set(String::new());
-                    editing.set(false);
+                    if let Ok(mut t) = token.try_write() {
+                        *t = String::new();
+                    }
+                    if let Ok(mut e) = editing.try_write() {
+                        *e = false;
+                    }
                     refresh_github(github_auth, github_pat, false).await;
                 }
-                Err(e) => save_error.set(Some(e)),
+                Err(e) => {
+                    if let Ok(mut s) = save_error.try_write() {
+                        *s = Some(e);
+                    }
+                }
             }
-            working.set(false);
+            if let Ok(mut w) = working.try_write() {
+                *w = false;
+            }
         });
     };
 
@@ -217,7 +234,9 @@ fn GithubPatView(pat: GithubPatState) -> Element {
                         .push(ToastKind::Error, format!("Couldn't remove the token: {e}"));
                 }
             }
-            working.set(false);
+            if let Ok(mut w) = working.try_write() {
+                *w = false;
+            }
         });
     };
 
@@ -436,7 +455,9 @@ fn GithubKeyErrorView() -> Element {
                         .push(ToastKind::Error, format!("Re-provision failed: {e}"));
                 }
             }
-            working.set(false);
+            if let Ok(mut w) = working.try_write() {
+                *w = false;
+            }
         });
     };
 
@@ -493,7 +514,9 @@ fn ForgetAppButton(label: String, confirm_msg: String) -> Element {
                         .push(ToastKind::Error, format!("Couldn't forget the App: {e}"));
                 }
             }
-            working.set(false);
+            if let Ok(mut w) = working.try_write() {
+                *w = false;
+            }
         });
     };
 
@@ -634,7 +657,9 @@ fn GithubPickerView(candidates: Vec<GithubCandidate>) -> Element {
                                             );
                                         }
                                     }
-                                    working.set(false);
+                                    if let Ok(mut w) = working.try_write() {
+                                        *w = false;
+                                    }
                                 });
                             }
                         },
@@ -696,7 +721,9 @@ fn GithubConnectedView(
                         .push(ToastKind::Error, format!("Uninstall failed: {e}"));
                 }
             }
-            disconnecting.set(false);
+            if let Ok(mut d) = disconnecting.try_write() {
+                *d = false;
+            }
         });
     };
 
@@ -798,8 +825,37 @@ fn GithubConnectedView(
     }
 }
 
-/// Repo-pool editor: checkboxes over App-installed repos, saved as the canvas
-/// pool. Selecting all or none restores the "all installed repos" default.
+/// Whether the canvas pool is every installed repo or an explicit subset. The
+/// wire has no third state: an empty pool *is* "all", so the UI never lets the
+/// user save an empty selection.
+#[derive(Clone, Copy, PartialEq)]
+enum PoolMode {
+    All,
+    Selected,
+}
+
+/// All repos flagged `in_pool` means the server holds an empty (unrestricted)
+/// pool; anything narrower is an explicit selection.
+fn seed_pool_mode(in_pool: usize, total: usize) -> PoolMode {
+    if total > 0 && in_pool < total {
+        PoolMode::Selected
+    } else {
+        PoolMode::All
+    }
+}
+
+/// The ids to PUT for a pool edit, or `None` when the edit isn't saveable yet.
+/// An empty selection is never sent: the server would read it as "all repos"
+/// and bounce the UI back to every box ticked.
+fn pool_put_ids(mode: PoolMode, checked: &std::collections::HashSet<i64>) -> Option<Vec<i64>> {
+    match mode {
+        PoolMode::All => Some(Vec::new()),
+        PoolMode::Selected if checked.is_empty() => None,
+        PoolMode::Selected => Some(checked.iter().copied().collect()),
+    }
+}
+
+/// Repo-pool editor: All-vs-Selected over the App-installed repos.
 #[component]
 fn GithubRepoPool() -> Element {
     use std::collections::HashSet;
@@ -808,11 +864,13 @@ fn GithubRepoPool() -> Element {
     let repos = use_resource(|| async move { api::fetch_github_repositories().await });
     // Local checked set, seeded once from the fetched `in_pool` flags.
     let mut checked = use_signal(HashSet::<i64>::new);
+    let mut mode = use_signal(|| PoolMode::All);
     let mut seeded = use_signal(|| false);
     let mut saving = use_signal(|| false);
     // Latest desired selection while a PUT is in flight; the running saver
     // drains it after each request so rapid toggles coalesce to one tail PUT.
-    let mut pending = use_signal(|| None::<Vec<i64>>);
+    // Not a signal: the drain must still land if Settings closes mid-flight.
+    let pending: Rc<RefCell<Option<Vec<i64>>>> = use_hook(|| Rc::new(RefCell::new(None)));
 
     // Reading `repos` here establishes the reactive dependency; drop the read
     // guard before touching other signals.
@@ -825,28 +883,59 @@ fn GithubRepoPool() -> Element {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .map(|list| {
-                list.repositories
+                let init = list
+                    .repositories
                     .iter()
                     .filter(|r| r.in_pool)
                     .map(|r| r.id)
-                    .collect::<HashSet<i64>>()
+                    .collect::<HashSet<i64>>();
+                let seeded_mode = seed_pool_mode(init.len(), list.repositories.len());
+                (init, seeded_mode)
             });
-        if let Some(init) = snapshot {
+        if let Some((init, seeded_mode)) = snapshot {
             checked.set(init);
+            mode.set(seeded_mode);
             seeded.set(true);
         }
     });
 
     let snapshot = repos.read().clone();
     let checked_now = checked.read().clone();
-    let total = snapshot
-        .as_ref()
-        .and_then(|r| r.as_ref().ok())
-        .map(|l| l.repositories.len())
-        .unwrap_or(0);
-    // Mirrors server normalization: all- or none-selected = unrestricted.
-    let restricted = !checked_now.is_empty() && checked_now.len() < total;
+    let mode_now = mode();
     let is_saving = saving();
+
+    // One drain for every edit path; rapid changes coalesce into a tail PUT.
+    // Auto-save serializes via `pending`; single-threaded WASM never
+    // interleaves check/take across `.await`.
+    let save_pool = {
+        let pending = pending.clone();
+        move |ids: Vec<i64>| {
+            if saving() {
+                *pending.borrow_mut() = Some(ids);
+                return;
+            }
+            saving.set(true);
+            let pending = pending.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut next = ids;
+                loop {
+                    if let Err(e) = api::put_github_pool(next).await {
+                        toasts.write().push(
+                            ToastKind::Error,
+                            format!("Couldn't update repository access: {e}"),
+                        );
+                    }
+                    match pending.borrow_mut().take() {
+                        Some(n) => next = n,
+                        None => break,
+                    }
+                }
+                if let Ok(mut s) = saving.try_write() {
+                    *s = false;
+                }
+            });
+        }
+    };
     rsx! {
         div {
             class: "mt-2 pt-2 border-t border-gray-800 flex flex-col gap-1.5",
@@ -868,12 +957,50 @@ fn GithubRepoPool() -> Element {
                     p { class: "text-[11px] text-rose-400/80", "Could not load repositories: {e}" }
                 },
                 Some(Ok(list)) => rsx! {
+                    div {
+                        class: "flex flex-col gap-0.5",
+                        label {
+                            class: "flex items-center gap-1.5 text-xs text-gray-300 cursor-pointer",
+                            input {
+                                r#type: "radio",
+                                name: "github-pool-mode",
+                                checked: mode_now == PoolMode::All,
+                                onchange: {
+                                    let mut save_pool = save_pool.clone();
+                                    let all_ids: Vec<i64> = list.repositories.iter().map(|r| r.id).collect();
+                                    move |_| {
+                                        mode.set(PoolMode::All);
+                                        checked.set(all_ids.iter().copied().collect());
+                                        save_pool(Vec::new());
+                                    }
+                                },
+                            }
+                            "All installed repositories"
+                        }
+                        label {
+                            class: "flex items-center gap-1.5 text-xs text-gray-300 cursor-pointer",
+                            input {
+                                r#type: "radio",
+                                name: "github-pool-mode",
+                                checked: mode_now == PoolMode::Selected,
+                                // Start empty: carrying every box over would PUT
+                                // "all", which the server stores as unrestricted.
+                                onchange: move |_| {
+                                    mode.set(PoolMode::Selected);
+                                    checked.write().clear();
+                                },
+                            }
+                            "Only selected"
+                        }
+                    }
                     p {
                         class: "text-[10px] text-gray-600",
-                        if restricted {
-                            "Agents can act on the checked repositories only."
-                        } else {
-                            "All installed repositories are in scope. Check a subset to restrict."
+                        match mode_now {
+                            PoolMode::All => "Every installed repository is in scope.",
+                            PoolMode::Selected if checked_now.is_empty() => {
+                                "Pick at least one repository — nothing saved yet."
+                            }
+                            PoolMode::Selected => "Agents can act on the checked repositories only.",
                         }
                     }
                     div {
@@ -885,10 +1012,10 @@ fn GithubRepoPool() -> Element {
                                 input {
                                     r#type: "checkbox",
                                     checked: checked_now.contains(&r.id),
-                                    // Auto-save serializes via `pending`; single-threaded
-                                    // WASM never interleaves check/take across `.await`.
+                                    disabled: mode_now == PoolMode::All,
                                     onchange: {
                                         let id = r.id;
+                                        let mut save_pool = save_pool.clone();
                                         move |_| {
                                             {
                                                 let mut c = checked.write();
@@ -896,33 +1023,10 @@ fn GithubRepoPool() -> Element {
                                                     c.insert(id);
                                                 }
                                             }
-                                            let ids: Vec<i64> =
-                                                checked.read().iter().copied().collect();
-                                            if saving() {
-                                                pending.set(Some(ids));
-                                                return;
+                                            let next = pool_put_ids(mode(), &checked.read());
+                                            if let Some(ids) = next {
+                                                save_pool(ids);
                                             }
-                                            saving.set(true);
-                                            wasm_bindgen_futures::spawn_local(async move {
-                                                let mut next = ids;
-                                                loop {
-                                                    if let Err(e) =
-                                                        api::put_github_pool(next).await
-                                                    {
-                                                        toasts.write().push(
-                                                            ToastKind::Error,
-                                                            format!(
-                                                                "Couldn't update repository access: {e}"
-                                                            ),
-                                                        );
-                                                    }
-                                                    match pending.write().take() {
-                                                        Some(n) => next = n,
-                                                        None => break,
-                                                    }
-                                                }
-                                                saving.set(false);
-                                            });
                                         }
                                     },
                                 }
@@ -950,5 +1054,41 @@ fn GithubLogo(size: i32) -> Element {
                 d: "M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z",
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_repo_in_pool_seeds_all_mode() {
+        assert!(seed_pool_mode(3, 3) == PoolMode::All);
+        // No installation yet — nothing to restrict.
+        assert!(seed_pool_mode(0, 0) == PoolMode::All);
+    }
+
+    #[test]
+    fn a_subset_seeds_selected_mode() {
+        assert!(seed_pool_mode(1, 3) == PoolMode::Selected);
+    }
+
+    #[test]
+    fn all_mode_saves_the_empty_unrestricted_pool() {
+        assert_eq!(pool_put_ids(PoolMode::All, &HashSet::new()), Some(vec![]));
+    }
+
+    // The snap-back: an empty PUT is stored as "all repos", so the user's
+    // cleared selection came back fully ticked.
+    #[test]
+    fn selected_mode_never_saves_an_empty_pool() {
+        assert_eq!(pool_put_ids(PoolMode::Selected, &HashSet::new()), None);
+    }
+
+    #[test]
+    fn selected_mode_saves_the_checked_ids() {
+        let checked: HashSet<i64> = [7].into_iter().collect();
+        assert_eq!(pool_put_ids(PoolMode::Selected, &checked), Some(vec![7]));
     }
 }

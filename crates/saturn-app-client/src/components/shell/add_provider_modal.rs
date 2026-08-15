@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::components::shell::ModalBackdrop;
+use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::{ToastKind, ToastState};
 use crate::net::api;
 
@@ -17,6 +18,8 @@ const WIRE_PROTOCOLS: &[(&str, &str)] = &[
 pub fn AddProviderModal(
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
+    // Section-owned: the list still refreshes if this modal closes mid-create.
+    mut reload: Signal<u32>,
     #[props(default)] prefill_name: String,
     #[props(default)] prefill_url: String,
 ) -> Element {
@@ -36,6 +39,7 @@ pub fn AddProviderModal(
 
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let mounted = use_mounted();
 
     let test_ready = !base_url.read().trim().is_empty() && !api_key.read().trim().is_empty();
     let save_ready = !display_name.read().trim().is_empty()
@@ -91,12 +95,19 @@ pub fn AddProviderModal(
         let models = chosen.read().clone();
         saving.set(true);
         error.set(None);
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let provider_id = match api::create_custom_provider(&name, &base, &proto, &key).await {
                 Ok(id) => id,
                 Err(e) => {
-                    if let Ok(mut em) = error.try_write() {
-                        *em = Some(friendly_error(&e));
+                    let friendly = friendly_error(&e);
+                    match error.try_write() {
+                        Ok(mut em) => *em = Some(friendly),
+                        // Form is gone — a failed create must not be silent.
+                        Err(_) => toasts.write().push(
+                            ToastKind::Error,
+                            format!("Add provider “{name}”: {friendly}"),
+                        ),
                     }
                     if let Ok(mut s) = saving.try_write() {
                         *s = false;
@@ -125,7 +136,10 @@ pub fn AddProviderModal(
                     ),
                 );
             }
-            on_saved.call(());
+            if let Ok(mut r) = reload.try_write() {
+                *r += 1;
+            }
+            call_if_mounted(&mounted, on_saved, ());
         });
     };
 

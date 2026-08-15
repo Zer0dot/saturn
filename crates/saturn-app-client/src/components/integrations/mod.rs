@@ -7,6 +7,7 @@ pub mod watcher_form;
 use dioxus::prelude::*;
 
 use crate::components::shell::ModalBackdrop;
+use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::{IntegrationsState, ToastKind, ToastState};
 use crate::net::api;
 
@@ -26,6 +27,7 @@ pub fn DetailModal(
 ) -> Element {
     let mut integrations = use_context::<Signal<IntegrationsState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
+    let mounted = use_mounted();
 
     let title_remove = title.clone();
     let on_remove = move |_| {
@@ -44,6 +46,7 @@ pub fn DetailModal(
         let id = integration_id.clone();
         let close = on_close;
         let removed_toast = removed_toast.clone();
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::delete_integration(&aid, &id).await {
                 Ok(()) => {
@@ -52,7 +55,7 @@ pub fn DetailModal(
                     s.invalidate_agent(&aid);
                     drop(s);
                     toasts.write().push(ToastKind::Success, removed_toast);
-                    close.call(());
+                    call_if_mounted(&mounted, close, ());
                 }
                 Err(e) => {
                     toasts

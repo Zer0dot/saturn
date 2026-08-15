@@ -336,7 +336,9 @@ pub fn HistoryView(agent_id: String) -> Element {
                     match api::fetch_history(&id, bs, current_offset).await {
                         Ok(batch) => {
                             if (batch.len() as u32) < bs {
-                                all_loaded.set(true);
+                                if let Ok(mut a) = all_loaded.try_write() {
+                                    *a = true;
+                                }
                             }
                             // Scan the older batch for file markers too
                             {
@@ -350,10 +352,15 @@ pub fn HistoryView(agent_id: String) -> Element {
                             let new_count = batch.len() as u32;
                             // Merge the older page (first) with held entries through the seq-aware dedup: an append landing between page fetches shifts the DESC offset, so the page's newest rows can repeat the oldest held ones. Plain concat would double-render them.
                             let mut combined = batch;
-                            merge_history_entries(&mut combined, entries.read().clone());
-                            entries.set(combined);
-                            // offset is the REST pagination cursor (rows fetched), independent of client-side dedup.
-                            offset.set(current_offset + new_count);
+                            if let Ok(mut held) = entries.try_write() {
+                                merge_history_entries(&mut combined, held.clone());
+                                *held = combined;
+                                // offset is the REST pagination cursor (rows fetched), independent of client-side dedup.
+                                // Only advance it with the merge, or a skipped page leaves a permanent gap.
+                                if let Ok(mut o) = offset.try_write() {
+                                    *o = current_offset + new_count;
+                                }
+                            }
 
                             // Restore scroll position after prepend
                             gloo_timers::future::TimeoutFuture::new(30).await;
@@ -372,7 +379,9 @@ pub fn HistoryView(agent_id: String) -> Element {
                             );
                         }
                     }
-                    loading.set(false);
+                    if let Ok(mut l) = loading.try_write() {
+                        *l = false;
+                    }
                 });
             }
         }

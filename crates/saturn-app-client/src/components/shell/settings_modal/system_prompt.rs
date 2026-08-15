@@ -1,24 +1,44 @@
 use dioxus::prelude::*;
 
 use crate::components::shell::LabeledTextarea;
+use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::{call_if_mounted, use_mounted};
+use crate::models::ToastState;
 use crate::net::api;
 
 #[component]
 pub fn SystemPromptSection(on_close: EventHandler) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    // Settings can close mid-request: .set() on a dropped signal panics.
     let mut prompt_text = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut loaded = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+    let mounted = use_mounted();
 
     use_effect(move || {
         if !loaded() {
             wasm_bindgen_futures::spawn_local(async move {
                 match api::fetch_system_prompt().await {
-                    Ok(Some(val)) => prompt_text.set(val),
-                    Ok(None) => prompt_text.set(String::new()),
-                    Err(e) => error_msg.set(Some(e)),
+                    Ok(Some(val)) => {
+                        if let Ok(mut t) = prompt_text.try_write() {
+                            *t = val;
+                        }
+                    }
+                    Ok(None) => {
+                        if let Ok(mut t) = prompt_text.try_write() {
+                            t.clear();
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut em) = error_msg.try_write() {
+                            *em = Some(e);
+                        }
+                    }
                 }
-                loaded.set(true);
+                if let Ok(mut l) = loaded.try_write() {
+                    *l = true;
+                }
             });
         }
     });
@@ -27,15 +47,24 @@ pub fn SystemPromptSection(on_close: EventHandler) -> Element {
         let text = prompt_text.read().clone();
         saving.set(true);
         error_msg.set(None);
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_system_prompt(&text).await {
                 Ok(()) => {
-                    saving.set(false);
-                    on_close.call(());
+                    if let Ok(mut s) = saving.try_write() {
+                        *s = false;
+                    }
+                    call_if_mounted(&mounted, on_close, ());
                 }
                 Err(e) => {
-                    error_msg.set(Some(e));
-                    saving.set(false);
+                    match error_msg.try_write() {
+                        Ok(mut em) => *em = Some(e),
+                        // Form is gone — a failed save must not be silent.
+                        Err(_) => report_api_error(&mut toasts, "Save system prompt", e),
+                    }
+                    if let Ok(mut s) = saving.try_write() {
+                        *s = false;
+                    }
                 }
             }
         });

@@ -15,7 +15,7 @@ use crate::components::integrations::schedule_form::ScheduleDetailModal;
 use crate::components::integrations::watcher_form::WatcherDetailModal;
 use crate::helpers::color::user_color;
 use crate::helpers::format::relative_time;
-use crate::helpers::hooks::use_tick;
+use crate::helpers::hooks::{call_if_mounted, use_mounted, use_tick};
 use crate::helpers::schedule::human_readable_schedule;
 use crate::helpers::watcher::human_readable_watcher;
 use crate::models::{
@@ -351,6 +351,7 @@ fn IntegrationRow(
 
     // Inline test-result pill state for HTTP rows.
     let mut test_status = use_signal(|| Option::<TestPill>::None);
+    let mounted = use_mounted();
 
     let provenance = resolve_provenance(&summary, &this_agent_id, &users.read(), &graph.read());
 
@@ -377,11 +378,12 @@ fn IntegrationRow(
     let open_edit = use_callback(move |_: ()| {
         let aid = aid_edit.clone();
         let id = id_edit.clone();
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::fetch_integration_detail(&aid, &id).await {
                 Ok(detail) => {
                     integrations.write().put_detail(detail.clone());
-                    on_edit_click.call(detail);
+                    call_if_mounted(&mounted, on_edit_click, detail);
                 }
                 Err(e) => {
                     toasts
@@ -439,17 +441,23 @@ fn IntegrationRow(
             match api::test_http_integration(&aid, &id, None).await {
                 Ok(resp) => {
                     if resp.ok {
-                        test_status.set(Some(TestPill::Ok(resp.status.unwrap_or(0))));
+                        if let Ok(mut s) = test_status.try_write() {
+                            *s = Some(TestPill::Ok(resp.status.unwrap_or(0)));
+                        }
                     } else {
                         let msg = resp
                             .error
                             .or_else(|| resp.status.map(|s| format!("HTTP {s}")))
                             .unwrap_or_else(|| "failed".to_string());
-                        test_status.set(Some(TestPill::Err(msg)));
+                        if let Ok(mut s) = test_status.try_write() {
+                            *s = Some(TestPill::Err(msg));
+                        }
                     }
                 }
                 Err(e) => {
-                    test_status.set(Some(TestPill::Err(e)));
+                    if let Ok(mut s) = test_status.try_write() {
+                        *s = Some(TestPill::Err(e));
+                    }
                 }
             }
         });

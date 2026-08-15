@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dioxus::prelude::*;
@@ -31,6 +31,32 @@ pub fn has_pending_save(latest: u32, persisted: u32) -> bool {
 /// collapses multiple in-flight debounce timers to a single save POST.
 pub fn claim_unmount_flush(flushed: &std::cell::Cell<bool>) -> bool {
     !flushed.replace(true)
+}
+
+/// Reads false once the component that created it has unmounted.
+#[derive(Clone)]
+pub struct Mounted(Rc<Cell<bool>>);
+
+impl Mounted {
+    pub fn get(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// One [`Mounted`] per component instance, stable across renders.
+pub fn use_mounted() -> Mounted {
+    let flag = use_hook(|| Rc::new(Cell::new(true)));
+    let on_unmount = flag.clone();
+    use_drop(move || on_unmount.set(false));
+    Mounted(flag)
+}
+
+/// Calls `cb` only while `mounted`'s component is mounted. Teardown is
+/// depth-first, so this covers any handler owned by an ancestor (a prop).
+pub fn call_if_mounted<A: 'static>(mounted: &Mounted, cb: EventHandler<A>, arg: A) {
+    if mounted.get() {
+        cb.call(arg);
+    }
 }
 
 /// Flushes a debounced autosave on `visibilitychange → hidden` / `pagehide`
@@ -84,6 +110,76 @@ pub fn use_flush_on_hide(flush: impl FnMut() + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dioxus::dioxus_core::NoOpMutations;
+
+    thread_local! {
+        static STASH: RefCell<Option<(Mounted, EventHandler<()>)>> = const { RefCell::new(None) };
+        static HITS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    static SHOW: GlobalSignal<bool> = Signal::global(|| true);
+    static BUMP: GlobalSignal<u32> = Signal::global(|| 0);
+
+    #[component]
+    fn Child(on_saved: EventHandler<()>) -> Element {
+        let mounted = use_mounted();
+        let _ = BUMP();
+        STASH.with(|s| *s.borrow_mut() = Some((mounted, on_saved)));
+        rsx! { div {} }
+    }
+
+    // Handler is built here, so it dies with this scope — not with `Child`.
+    #[component]
+    fn Owner() -> Element {
+        rsx! {
+            Child { on_saved: move |_| HITS.with(|h| h.set(h.get() + 1)) }
+        }
+    }
+
+    #[component]
+    fn Root() -> Element {
+        rsx! {
+            if SHOW() {
+                Owner {}
+            }
+        }
+    }
+
+    fn stashed_call() {
+        STASH.with(|s| {
+            let borrowed = s.borrow();
+            let (mounted, cb) = borrowed.as_ref().expect("child rendered");
+            call_if_mounted(mounted, *cb, ());
+        });
+    }
+
+    // A per-render flag would leave later renders' handles stuck true.
+    #[test]
+    fn re_rendered_handle_still_flips_on_unmount() {
+        let mut dom = VirtualDom::new(Root);
+        dom.rebuild_in_place();
+        dom.in_runtime(|| *BUMP.write() += 1);
+        dom.render_immediate(&mut NoOpMutations);
+
+        dom.in_runtime(|| *SHOW.write() = false);
+        dom.render_immediate(&mut NoOpMutations);
+        stashed_call();
+        assert_eq!(HITS.with(|h| h.get()), 0);
+    }
+
+    #[test]
+    fn guarded_call_survives_owner_unmount() {
+        let mut dom = VirtualDom::new(Root);
+        dom.rebuild_in_place();
+        stashed_call();
+        assert_eq!(HITS.with(|h| h.get()), 1);
+
+        dom.in_runtime(|| *SHOW.write() = false);
+        dom.render_immediate(&mut NoOpMutations);
+        // Unguarded, this panics: the handler's generational box is gone.
+        stashed_call();
+        assert_eq!(HITS.with(|h| h.get()), 1);
+    }
 
     #[test]
     fn no_edits_nothing_to_flush() {

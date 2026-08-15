@@ -4,7 +4,7 @@ use crate::components::shell::ModalBackdrop;
 use crate::helpers::color::message_color;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{relative_time, truncate_text};
-use crate::helpers::hooks::use_tick;
+use crate::helpers::hooks::{call_if_mounted, use_mounted, use_tick};
 use crate::models::{
     CurrentUserState, InboxMessage, MessageType, ToastKind, ToastState, UsersState,
 };
@@ -102,6 +102,7 @@ fn ClearInboxModal(
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut clearing = use_signal(|| false);
+    let mounted = use_mounted();
 
     rsx! {
         ModalBackdrop {
@@ -158,6 +159,7 @@ fn ClearInboxModal(
                             if clearing() { return; }
                             clearing.set(true);
                             let id = agent_id.clone();
+                            let mounted = mounted.clone();
                             wasm_bindgen_futures::spawn_local(async move {
                                 let result = api::clear_inbox(&id).await;
                                 // try_write: modal may have unmounted via an agent switch
@@ -187,11 +189,11 @@ fn ClearInboxModal(
                                             ));
                                         }
                                         toasts.write().push(ToastKind::Info, parts.join(" — "));
-                                        on_close.call(());
+                                        call_if_mounted(&mounted, on_close, ());
                                     }
                                     Err(e) => {
                                         report_api_error(&mut toasts, "Clear inbox", e);
-                                        on_close.call(());
+                                        call_if_mounted(&mounted, on_close, ());
                                     }
                                 }
                             });
@@ -298,7 +300,9 @@ fn MessageRow(msg: InboxMessage, agent_id: String, tick: u64) -> Element {
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Err(e) = api::delete_message(&agent, &id).await {
                                         // Reset for retry; success drops row via SSE.
-                                        deleting.set(false);
+                                        if let Ok(mut d) = deleting.try_write() {
+                                            *d = false;
+                                        }
                                         report_api_error(&mut toasts, "Delete message", e);
                                     }
                                 });

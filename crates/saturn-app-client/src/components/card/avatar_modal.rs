@@ -17,6 +17,7 @@ use crate::helpers::avatar_crop::{
 use crate::helpers::dom::{add_listener, ListenerHandle};
 use crate::helpers::errors::report_api_error;
 use crate::helpers::files::upload_url;
+use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::{AvatarModalState, GraphState, ToastState};
 use crate::net::api;
 
@@ -69,6 +70,7 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
     // (mouse_x, mouse_y, offset_x, offset_y) at drag start.
     let mut drag = use_signal(|| None::<(f64, f64, f64, f64)>);
     let mut saving = use_signal(|| false);
+    let mounted = use_mounted();
 
     // Seed from the agent's stored avatar; the modal mounts fresh per open.
     let load_id = agent_id.clone();
@@ -234,6 +236,7 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
     let save_agent_id = agent_id.clone();
     let save_img_id = img_id.clone();
     let save_canvas_id = canvas_id.clone();
+    let mounted_remove = mounted.clone();
     let on_save = move |_| {
         if *saving.peek() {
             return;
@@ -252,6 +255,7 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
         let id = save_agent_id.clone();
         let img_id = save_img_id.clone();
         let canvas_id = save_canvas_id.clone();
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = bake_and_save(&id, &img_id, &canvas_id, src, (cx, cy, side), z).await;
             match result {
@@ -260,7 +264,7 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
                     if let Some(node) = graph.write().nodes.get_mut(&id) {
                         node.avatar_path = Some(cropped_path);
                     }
-                    on_close.call(());
+                    call_if_mounted(&mounted, on_close, ());
                 }
                 Err(e) => {
                     report_api_error(&mut toasts, "Avatar save failed", e);
@@ -279,13 +283,14 @@ pub fn AvatarModal(agent_id: String, on_close: EventHandler<()>) -> Element {
         }
         saving.set(true);
         let id = remove_agent_id.clone();
+        let mounted = mounted_remove.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::update_agent_avatar(&id, None, None, None).await {
                 Ok(_) => {
                     if let Some(node) = graph.write().nodes.get_mut(&id) {
                         node.avatar_path = None;
                     }
-                    on_close.call(());
+                    call_if_mounted(&mounted, on_close, ());
                 }
                 Err(e) => {
                     report_api_error(&mut toasts, "Avatar remove failed", e);

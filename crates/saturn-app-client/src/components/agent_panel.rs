@@ -475,7 +475,9 @@ fn ErroredBanner(agent_id: String, error_message: Option<String>) -> Element {
                     let id = aid.clone();
                     wasm_bindgen_futures::spawn_local(async move {
                         if let Err(e) = api::retry_agent(&id).await {
-                            retrying.set(false);
+                            if let Ok(mut r) = retrying.try_write() {
+                                *r = false;
+                            }
                             report_api_error(&mut toasts, "Retry agent", e);
                         }
                     });

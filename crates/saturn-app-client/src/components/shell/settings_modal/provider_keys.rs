@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 use crate::components::shell::AddProviderModal;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::truncate_text;
+use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
 use crate::helpers::provider_models::{label_for, PROVIDERS};
 use crate::models::{
@@ -16,6 +17,14 @@ use crate::models::{
 use crate::net::api;
 
 use super::model_context::ModelRowEditor;
+
+/// Triggers the section's custom-provider refetch. Owned by the section, so a
+/// row that unmounted mid-request still refreshes the list behind it.
+fn bump(reload: &mut Signal<u32>) {
+    if let Ok(mut r) = reload.try_write() {
+        *r += 1;
+    }
+}
 
 /// Providers & Models: one unified section listing every *configured* provider —
 /// built-ins with a saved key (or just added, awaiting a key) plus every custom
@@ -38,7 +47,7 @@ pub fn ProvidersAndModelsSection() -> Element {
     // Custom providers: lazy-fetched, refetched on mutation.
     let mut custom = use_signal(Vec::<CustomProvider>::new);
     let mut custom_loaded = use_signal(|| false);
-    let mut reload = use_signal(|| 0u32);
+    let reload = use_signal(|| 0u32);
     use_effect(move || {
         let _ = reload();
         wasm_bindgen_futures::spawn_local(async move {
@@ -184,7 +193,7 @@ pub fn ProvidersAndModelsSection() -> Element {
                         overrides: overrides.clone(),
                         global: global.clone(),
                         discovered: discovered.clone(),
-                        on_changed: move |_| { reload += 1; },
+                        reload,
                     }
                 }
             }
@@ -214,11 +223,9 @@ pub fn ProvidersAndModelsSection() -> Element {
                 AddProviderModal {
                     prefill_name: name,
                     prefill_url: url,
+                    reload,
                     on_close: move |_| add_prefill.set(None),
-                    on_saved: move |_| {
-                        add_prefill.set(None);
-                        reload += 1;
-                    },
+                    on_saved: move |_| add_prefill.set(None),
                 }
             }
         }
@@ -251,8 +258,6 @@ fn ProviderRow(
     discovered: HashMap<String, DiscoveredContextDefaults>,
     on_removed: EventHandler<&'static str>,
 ) -> Element {
-    let mut provider_keys = use_context::<Signal<ProviderKeysState>>();
-    let mut pending_builtins = use_context::<Signal<PendingBuiltinKeysState>>();
     let mut open = use_signal(|| false);
     // Reveals the key-entry input for a keyed provider (zero-downtime rotation).
     let mut show_update = use_signal(|| false);
@@ -305,16 +310,7 @@ fn ProviderRow(
                 div {
                     class: "flex flex-col gap-1.5 px-2 pb-2 pt-0.5",
                     if !has_key {
-                        // Save flips the row to keyed at once (no wait on SSE) and
-                        // prunes the now-stale pending entry.
-                        ProviderKeyInput {
-                            provider_id,
-                            provider_label,
-                            on_saved: move |_| {
-                                provider_keys.write().summary.set(provider_id, true);
-                                pending_builtins.write().remove(provider_id);
-                            },
-                        }
+                        ProviderKeyInput { provider_id, provider_label }
                     } else {
                         if rows.is_empty() {
                             p { class: "text-[10px] text-mute", "No usable models from this provider yet." }
@@ -366,7 +362,7 @@ fn CustomProviderRow(
     overrides: HashMap<String, ModelContextOverride>,
     global: GlobalContextConfig,
     discovered: HashMap<String, DiscoveredContextDefaults>,
-    on_changed: EventHandler<()>,
+    mut reload: Signal<u32>,
 ) -> Element {
     let mut open = use_signal(|| false);
     let mut removing = use_signal(|| false);
@@ -404,7 +400,7 @@ fn CustomProviderRow(
                     toasts
                         .write()
                         .push(ToastKind::Info, format!("Removed “{pname}”"));
-                    on_changed.call(());
+                    bump(&mut reload);
                 }
                 Err(e) => report_api_error(&mut toasts, "Remove custom provider", e),
             }
@@ -465,14 +461,14 @@ fn CustomProviderRow(
                                         key: "{m.id}",
                                         model_pk: m.id.clone(),
                                         label: m.display_label.clone(),
-                                        on_changed,
+                                        reload,
                                     }
                                 }
                             }
                         }
                         AddCustomModelRow {
                             provider_id: provider.id.clone(),
-                            on_changed,
+                            reload,
                         }
                     }
                     if !rows.is_empty() {
@@ -519,7 +515,7 @@ fn CustomProviderRow(
 }
 
 #[component]
-fn CustomModelChip(model_pk: String, label: String, on_changed: EventHandler<()>) -> Element {
+fn CustomModelChip(model_pk: String, label: String, mut reload: Signal<u32>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut removing = use_signal(|| false);
 
@@ -531,7 +527,7 @@ fn CustomModelChip(model_pk: String, label: String, on_changed: EventHandler<()>
         let model_pk = model_pk.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::delete_custom_model(&model_pk).await {
-                Ok(()) => on_changed.call(()),
+                Ok(()) => bump(&mut reload),
                 Err(e) => report_api_error(&mut toasts, "Remove custom model", e),
             }
             if let Ok(mut r) = removing.try_write() {
@@ -562,6 +558,7 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
     let mut key_input = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+    let mounted = use_mounted();
     let prop_provider = provider;
     let mut provider = use_signal(|| prop_provider.clone());
     // Component reuse: resync the stashed copy on prop change, or a rotation
@@ -582,6 +579,7 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
         saving.set(true);
         error_msg.set(None);
         let p = provider.peek().clone();
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::update_custom_provider_key(
                 &p.id,
@@ -600,11 +598,17 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
                         ToastKind::Success,
                         format!("“{}” key updated", p.display_name),
                     );
-                    on_saved.call(());
+                    call_if_mounted(&mounted, on_saved, ());
                 }
                 Err(e) => {
-                    if let Ok(mut em) = error_msg.try_write() {
-                        *em = Some(friendly_byok_error(&e));
+                    let friendly = friendly_byok_error(&e);
+                    match error_msg.try_write() {
+                        Ok(mut em) => *em = Some(friendly),
+                        // Form is gone — a failed save must not be silent.
+                        Err(_) => toasts.write().push(
+                            ToastKind::Error,
+                            format!("“{}” key: {friendly}", p.display_name),
+                        ),
                     }
                 }
             }
@@ -613,6 +617,7 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
             }
         });
     };
+    let mut do_save_click = do_save.clone();
 
     rsx! {
         div {
@@ -638,7 +643,7 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
                     class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
                     class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
                     disabled: saving(),
-                    onclick: move |_| do_save(),
+                    onclick: move |_| do_save_click(),
                     if saving() { "Saving…" } else { "Save" }
                 }
             }
@@ -652,7 +657,7 @@ fn CustomKeyUpdateRow(provider: CustomProvider, on_saved: EventHandler<()>) -> E
 /// Inline "add model by id" for an expanded custom provider — attaches a model
 /// without the delete-and-recreate round trip. Label defaults to the id.
 #[component]
-fn AddCustomModelRow(provider_id: String, on_changed: EventHandler<()>) -> Element {
+fn AddCustomModelRow(provider_id: String, mut reload: Signal<u32>) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut model_id = use_signal(String::new);
     let mut adding = use_signal(|| false);
@@ -675,7 +680,7 @@ fn AddCustomModelRow(provider_id: String, on_changed: EventHandler<()>) -> Eleme
                     if let Ok(mut m) = model_id.try_write() {
                         *m = String::new();
                     }
-                    on_changed.call(());
+                    bump(&mut reload);
                 }
                 Err(e) => report_api_error(&mut toasts, "Add custom model", &e),
             }
@@ -814,6 +819,7 @@ fn KeyRemoveRow(
 ) -> Element {
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut removing = use_signal(|| false);
+    let mounted = use_mounted();
 
     let on_remove = move |_| {
         if removing() {
@@ -829,13 +835,14 @@ fn KeyRemoveRow(
             return;
         }
         removing.set(true);
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::delete_provider_key(provider_id).await {
                 Ok(()) => {
                     toasts
                         .write()
                         .push(ToastKind::Info, format!("{provider_label} key removed"));
-                    on_removed.call(provider_id);
+                    call_if_mounted(&mounted, on_removed, provider_id);
                 }
                 Err(e) => report_api_error(&mut toasts, "Remove provider key", e),
             }
@@ -861,11 +868,13 @@ fn ProviderKeyInput(
     provider_label: &'static str,
     #[props(default)] on_saved: Option<EventHandler<()>>,
 ) -> Element {
-    let provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let mut provider_keys = use_context::<Signal<ProviderKeysState>>();
+    let mut pending_builtins = use_context::<Signal<PendingBuiltinKeysState>>();
     let mut toasts = use_context::<Signal<ToastState>>();
     let mut key_input = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+    let mounted = use_mounted();
 
     let mut do_save = move || {
         if saving() {
@@ -883,6 +892,7 @@ fn ProviderKeyInput(
         error_msg.set(None);
         // Local signals die if the modal unmounts mid-save; use try_write(),
         // not .set(), to avoid a panic. `toasts` is context, .write() is safe.
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             match api::set_provider_key(provider_id, &value).await {
                 Ok(()) => {
@@ -894,15 +904,28 @@ fn ProviderKeyInput(
                         ToastKind::Success,
                         format!("{} key {verb}", label_for(provider_id)),
                     );
+                    // Context signals: flip the row to keyed and prune the stale
+                    // pending entry even if this input is already gone. Skip when
+                    // already keyed (rotation) — a write dirties the whole app.
+                    if !was_set {
+                        provider_keys.write().summary.set(provider_id, true);
+                        pending_builtins.write().remove(provider_id);
+                    }
                     if let Some(cb) = on_saved {
-                        cb.call(());
+                        call_if_mounted(&mounted, cb, ());
                     }
                 }
                 Err(e) => {
                     // error_msg is user-facing; log the raw wire error to console.
                     web_sys::console::warn_1(&format!("set_provider_key failed: {e}").into());
-                    if let Ok(mut em) = error_msg.try_write() {
-                        *em = Some(friendly_byok_error(&e));
+                    let friendly = friendly_byok_error(&e);
+                    match error_msg.try_write() {
+                        Ok(mut em) => *em = Some(friendly),
+                        // Form is gone — a failed save must not be silent.
+                        Err(_) => toasts.write().push(
+                            ToastKind::Error,
+                            format!("{} key: {friendly}", label_for(provider_id)),
+                        ),
                     }
                 }
             }
@@ -911,6 +934,7 @@ fn ProviderKeyInput(
             }
         });
     };
+    let mut do_save_click = do_save.clone();
 
     rsx! {
         div {
@@ -936,7 +960,7 @@ fn ProviderKeyInput(
                     class: "text-xs px-3 py-1.5 rounded font-medium disabled:opacity-50 flex-shrink-0",
                     class: if saving() { "text-mute/60 border border-gray-700 bg-transparent" } else { "text-bg bg-gold hover:bg-amber" },
                     disabled: saving(),
-                    onclick: move |_| do_save(),
+                    onclick: move |_| do_save_click(),
                     if saving() { "Saving…" } else { "Save" }
                 }
             }
@@ -958,5 +982,47 @@ fn friendly_byok_error(err: &str) -> String {
         "Session expired — refresh the page and sign in again.".into()
     } else {
         "Couldn't save — try again.".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dioxus::dioxus_core::NoOpMutations;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static STASH: RefCell<Option<Signal<u32>>> = const { RefCell::new(None) };
+    }
+
+    static SHOW_ROW: GlobalSignal<bool> = Signal::global(|| true);
+
+    #[component]
+    fn Row(reload: Signal<u32>) -> Element {
+        STASH.with(|s| *s.borrow_mut() = Some(reload));
+        rsx! { div {} }
+    }
+
+    #[component]
+    fn Section() -> Element {
+        let reload = use_signal(|| 0u32);
+        rsx! {
+            if SHOW_ROW() {
+                Row { reload }
+            }
+        }
+    }
+
+    // A row that unmounts mid-request must still refresh the list behind it.
+    #[test]
+    fn bump_reaches_the_section_after_the_row_unmounts() {
+        let mut dom = VirtualDom::new(Section);
+        dom.rebuild_in_place();
+        let mut reload = STASH.with(|s| s.borrow().expect("row rendered"));
+
+        dom.in_runtime(|| *SHOW_ROW.write() = false);
+        dom.render_immediate(&mut NoOpMutations);
+        dom.in_runtime(|| bump(&mut reload));
+        assert_eq!(dom.in_runtime(|| *reload.peek()), 1);
     }
 }

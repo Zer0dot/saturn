@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use dioxus::prelude::*;
 
 use crate::components::shell::{LabeledInput, LabeledTextarea, ModalBackdrop};
+use crate::helpers::errors::report_api_error;
+use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::models::{
     HttpAuthKind, HttpIntegrationConfig, Integration, IntegrationConfig, IntegrationsState,
     ToastKind, ToastState,
@@ -71,6 +73,7 @@ pub fn HttpFormModal(
 
     let mut saving = use_signal(|| false);
     let mut form_err = use_signal(|| Option::<String>::None);
+    let mounted = use_mounted();
 
     let aid_save = agent_id.clone();
     let save = move |_| {
@@ -115,6 +118,7 @@ pub fn HttpFormModal(
         let existing_id = existing_id.clone();
 
         saving.set(true);
+        let mounted = mounted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = if let Some(int_id) = existing_id.as_deref() {
                 // Edit: PUT with name + config_patch (no credential update).
@@ -165,13 +169,19 @@ pub fn HttpFormModal(
                             "Integration created"
                         },
                     );
-                    on_close.call(());
+                    call_if_mounted(&mounted, on_close, ());
                 }
                 Err(e) => {
-                    form_err.set(Some(e));
+                    match form_err.try_write() {
+                        Ok(mut err) => *err = Some(e),
+                        // Form is gone — a failed save must not be silent.
+                        Err(_) => report_api_error(&mut toasts, "Save integration", e),
+                    }
                 }
             }
-            saving.set(false);
+            if let Ok(mut s) = saving.try_write() {
+                *s = false;
+            }
         });
     };
 

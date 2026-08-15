@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 
+use crate::helpers::hooks::{use_mounted, Mounted};
 use crate::models::{
     DraftsState, GraphState, ModelsState, NodePositions, TierModelsState, ToastState, UiState,
 };
@@ -78,11 +79,7 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     // Checked after every `.await` — save can re-key local-N→UUID, unmounting
     // this view; without the guard, a stale timer panics (ValueDroppedError).
-    let mounted: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(true)));
-    {
-        let mounted = mounted.clone();
-        use_drop(move || mounted.set(false));
-    }
+    let mounted = use_mounted();
 
     // Set at most once so only one in-flight unmount timer POSTs the pending edit.
     let flushed_on_unmount: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(false)));
@@ -143,7 +140,9 @@ pub fn ConfigView(agent_id: String) -> Element {
                         node.model = resp.model;
                         node.reasoning_effort = resp.reasoning_effort;
                     }
-                    prompt_loaded.set(true);
+                    if let Ok(mut p) = prompt_loaded.try_write() {
+                        *p = true;
+                    }
                 }
                 Err(e) => {
                     crate::helpers::errors::report_api_error(&mut toasts, "Load agent config", e);
@@ -570,7 +569,7 @@ async fn perform_save(
     mut save_status: Signal<&'static str>,
     mut error_msg: Signal<Option<String>>,
     current_config_agent: Signal<String>,
-    mounted: Rc<Cell<bool>>,
+    mounted: Mounted,
 ) {
     let id = current_config_agent.read().clone();
     // Don't flash "Saving..." for an empty-title no-op (an unsaved local draft).
