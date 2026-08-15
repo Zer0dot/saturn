@@ -369,6 +369,36 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
     }
 }
 
+#[tokio::test]
+async fn get_models_marks_custom_deepseek_rows_image_blind() {
+    // Custom providers are OpenAI-wire, so a DeepSeek model lands as
+    // `openai::deepseek-chat` — the row must still report supports_images false.
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let pid = create_provider(&app, &cookie, "Gateway", "sk-a").await;
+    for model_id in ["deepseek-chat", "glm-5.1"] {
+        let resp = post(
+            app.clone(),
+            &format!("{PROVIDERS}/{pid}/models"),
+            &cookie,
+            serde_json::json!({ "model_id": model_id, "display_label": model_id }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let body = crate::common::body_json(get(app, "/api/v1/models", &cookie).await).await;
+    let models = body["models"].as_array().unwrap();
+    let row = |genai: &str| {
+        models
+            .iter()
+            .find(|m| m["genai_name"] == genai)
+            .unwrap_or_else(|| panic!("{genai} present"))
+            .clone()
+    };
+    assert_eq!(row("openai::deepseek-chat")["supports_images"], false);
+    assert_eq!(row("openai::glm-5.1")["supports_images"], true);
+}
+
 #[test]
 fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
     // Pins: gate must honor `resolved_key`, not just `api_key_env` (avoids false-halt).

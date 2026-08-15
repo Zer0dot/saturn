@@ -21,8 +21,9 @@ use crate::components::shell::question_answer::{
 use crate::helpers::dom::{add_listener, revoke_object_urls, ListenerHandle};
 use crate::helpers::markdown::render_markdown;
 use crate::models::{
-    AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, PendingQuestion,
-    PendingSendsState, ToastKind, ToastState, UiState, UploadStatus,
+    AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
+    PendingQuestion, PendingSendsState, TierModelsState, ToastKind, ToastState, UiState,
+    UploadStatus,
 };
 use crate::net::{api, ws};
 
@@ -77,11 +78,14 @@ pub fn MessageInput(agent_id: String) -> Element {
     let mut force_open = use_signal(|| false);
     // Blocks double-submit across the takeover's answer/dismiss/defer controls.
     let mut sending_answer = use_signal(|| false);
+    // One media-capability model fetch per agent; see `needs_model_probe`.
+    let mut model_probed = use_signal(|| false);
     if *aid.read() != agent_id {
         aid.set(agent_id.clone());
         force_open.set(false);
         sending_answer.set(false);
         naming.set(false);
+        model_probed.set(false);
     }
 
     let handles: Rc<RefCell<Vec<ListenerHandle>>> = use_hook(|| Rc::new(RefCell::new(Vec::new())));
@@ -260,6 +264,52 @@ pub fn MessageInput(agent_id: String) -> Element {
     };
     let mut ask_user = use_context::<Signal<AskUserState>>();
     let current_user = use_context::<Signal<CurrentUserState>>();
+
+    // Text-only models (DeepSeek) reject image/audio parts; Saturn degrades
+    // them to a file-path reference, so say so before the user hits send.
+    let models_registry = use_context::<Signal<ModelsState>>();
+    let tier_models = use_context::<Signal<TierModelsState>>();
+    {
+        let probe_id = agent_id.clone();
+        use_effect(move || {
+            let files = drafts
+                .read()
+                .chat
+                .get(&probe_id)
+                .map(|c| c.files.clone())
+                .unwrap_or_default();
+            let known = {
+                let g = graph.read();
+                g.nodes.get(&probe_id).is_none_or(|n| n.model.is_some())
+            };
+            if !attachments::needs_model_probe(&files, &probe_id, known, model_probed()) {
+                return;
+            }
+            model_probed.set(true);
+            let id = probe_id.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(resp) = api::fetch_agent(&id).await {
+                    if let Some(node) = graph.write().nodes.get_mut(&id) {
+                        node.model = resp.model;
+                    }
+                }
+            });
+        });
+    }
+
+    let media_warning = {
+        let agent_model = graph
+            .read()
+            .nodes
+            .get(&agent_id)
+            .and_then(|n| n.model.clone());
+        attachments::media_warning(
+            &files_snapshot,
+            agent_model.as_deref(),
+            &tier_models.read(),
+            &models_registry.read(),
+        )
+    };
 
     // Must subscribe (not peek) focus_composer to catch whichever render sets
     // it, then clear it; rAF defers focus until the new textarea mounts.
@@ -575,6 +625,14 @@ pub fn MessageInput(agent_id: String) -> Element {
             id: "{container_id}",
             class: "p-2 border-t border-gray-700 transition-colors",
             class: if is_dragging() { "bg-gold/10 border-gold/60" } else { "" },
+
+            if let Some(ref warning) = media_warning {
+                div {
+                    class: "mb-2 flex gap-2 px-2 py-1 bg-amber-900/20 border border-amber-700/40 rounded",
+                    span { class: "text-amber-400 text-[10px]", "⚠" }
+                    p { class: "text-[10px] text-amber-200/80 leading-relaxed", "{warning}" }
+                }
+            }
 
             if !files_snapshot.is_empty() {
                 div {

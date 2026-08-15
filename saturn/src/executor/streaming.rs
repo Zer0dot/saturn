@@ -837,7 +837,7 @@ impl ExecutorContext {
             // to DB (history reload) but no SSE — internal plumbing only.
             let binary_msg = if !pending_binary_parts.is_empty() {
                 // History keeps the stripped placeholder; outgoing degrades
-                // incompatible binaries (e.g. PDF on Kimi) to a bash-extraction ref.
+                // binaries the model can't ingest to a path reference.
                 let (msg_stripped, outgoing) = split_binary_message(
                     pending_binary_parts,
                     self.model.as_str(),

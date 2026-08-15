@@ -580,13 +580,13 @@ pub(super) fn split_binary_message(
     (history, outgoing)
 }
 
-/// Replace document-type binary parts with a bash-extraction text reference
-/// for models that can't ingest them; images/audio and Anthropic/Gemini
-/// targets pass everything through untouched.
+/// Replace binary parts a model can't ingest with a text reference carrying
+/// the file's path; Anthropic/Gemini targets pass everything through untouched.
 ///
 /// genai's OpenAI-compatible adapters (OpenAI, Kimi, Groq, xAI, etc.) reject
 /// non-image/audio `Binary` parts with a 400 (only Anthropic/Gemini inline
-/// natively); degrade to text elsewhere, never via `read_upload` (loops).
+/// natively); text-only models (DeepSeek) reject images/audio too. Degrade to
+/// text in both cases, never via `read_upload` (loops).
 ///
 /// `source_paths` positionally gives each `Binary`'s on-disk path (image/
 /// audio included in the count). A caller-known path (e.g. a `read_file`
@@ -599,12 +599,15 @@ pub(super) fn degrade_unsupported_binaries(
     source_paths: &[String],
 ) -> Vec<ContentPart> {
     use genai::adapter::AdapterKind;
-    // Unknown/custom models fall through to degradation: a reference is always
-    // safer than a hard 400 when we can't prove the target accepts file parts.
-    if matches!(
-        AdapterKind::from_model(model),
-        Ok(AdapterKind::Anthropic) | Ok(AdapterKind::Gemini)
-    ) {
+    let media_ok = crate::config::model_supports_images(model);
+    // Only Anthropic/Gemini inline documents natively; everywhere else they
+    // degrade. A text-only model never short-circuits — its media degrades too.
+    if media_ok
+        && matches!(
+            AdapterKind::from_model(model),
+            Ok(AdapterKind::Anthropic) | Ok(AdapterKind::Gemini)
+        )
+    {
         return parts;
     }
     // `bin_idx` advances on every Binary part (not just degraded ones) so it
@@ -616,7 +619,7 @@ pub(super) fn degrade_unsupported_binaries(
             ContentPart::Binary(binary) => {
                 let source = source_paths.get(bin_idx).map(String::as_str);
                 bin_idx += 1;
-                if binary.is_image() || binary.is_audio() {
+                if media_ok && (binary.is_image() || binary.is_audio()) {
                     ContentPart::Binary(binary)
                 } else {
                     ContentPart::Text(unsupported_binary_reference(&binary, uploads_dir, source))
@@ -627,10 +630,10 @@ pub(super) fn degrade_unsupported_binaries(
         .collect()
 }
 
-/// Build the document-binary text stand-in: name, content type, absolute
-/// path (reachable from the agent's workspace cwd), and a type-matched
-/// extraction hint. Prefers `source_path`, then `uploads_dir`, then the
-/// bare name.
+/// Build the binary text stand-in: name, content type, absolute path
+/// (reachable from the agent's workspace cwd), and a type-matched hint —
+/// shell extraction for documents, delegation for unviewable media. Prefers
+/// `source_path`, then `uploads_dir`, then the bare name.
 fn unsupported_binary_reference(
     binary: &genai::chat::Binary,
     uploads_dir: &str,
@@ -645,18 +648,28 @@ fn unsupported_binary_reference(
         .or_else(|| std::fs::canonicalize(std::path::Path::new(uploads_dir).join(&name)).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.clone());
-    let how = if binary.content_type.eq_ignore_ascii_case("application/pdf") {
+    let how = if binary.is_image() || binary.is_audio() {
+        let (sense, helper) = if binary.is_image() {
+            ("see images", "vision-capable")
+        } else {
+            ("hear audio", "audio-capable")
+        };
         format!(
-            "extract its text in bash, e.g. `pdftotext {} -`",
+            "this model can't {sense}; pass the path to a {helper} agent or ask \
+             the user to describe it"
+        )
+    } else if binary.content_type.eq_ignore_ascii_case("application/pdf") {
+        format!(
+            "extract its text in bash, e.g. `pdftotext {} -`; this model can't \
+             read file parts directly",
             shell_single_quote(&path)
         )
     } else {
-        "read it from that path with your shell tools".to_string()
+        "read it from that path with your shell tools; this model can't read \
+         file parts directly"
+            .to_string()
     };
-    format!(
-        "[File: {name} ({}) at {path} — {how}; this model can't read file parts directly]",
-        binary.content_type
-    )
+    format!("[File: {name} ({}) at {path} — {how}]", binary.content_type)
 }
 
 /// POSIX single-quote for a shell-command hint. A `'` becomes `'\''`
@@ -1532,6 +1545,87 @@ mod tests {
         assert!(t.contains("data.bin"));
         assert!(!t.contains("pdftotext"), "no pdftotext for non-PDF: {t}");
         assert!(t.contains("shell tools"), "generic shell hint: {t}");
+    }
+
+    #[test]
+    fn text_only_model_degrades_image_to_a_path_reference() {
+        // DeepSeek 400s on the `image_url` part an image Binary serializes to
+        // ("unknown variant `image_url`, expected `text`") — degrade instead.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), b"PNG").unwrap();
+        let abs = std::fs::canonicalize(dir.path().join("shot.png")).unwrap();
+        let parts = vec![binary_part("image/png", "shot.png")];
+        let out = degrade_unsupported_binaries(
+            parts,
+            "deepseek::deepseek-v4-flash",
+            &dir.path().to_string_lossy(),
+            &[],
+        );
+        let t = match &out[0] {
+            ContentPart::Text(t) => t,
+            other => panic!("expected text reference, got {other:?}"),
+        };
+        assert!(t.contains("shot.png"));
+        assert!(t.contains("image/png"));
+        assert!(t.contains(&*abs.to_string_lossy()), "carries the path: {t}");
+        assert!(t.contains("can't see images"), "explains why: {t}");
+        assert!(t.contains("vision-capable"), "offers delegation: {t}");
+        assert!(!t.contains("shell tools"), "no bogus shell hint: {t}");
+    }
+
+    #[test]
+    fn text_only_model_degrades_audio_too() {
+        let parts = vec![binary_part("audio/wav", "clip.wav")];
+        let out =
+            degrade_unsupported_binaries(parts, "deepseek::deepseek-v4-pro", "/no/such/dir", &[]);
+        let t = match &out[0] {
+            ContentPart::Text(t) => t,
+            other => panic!("expected text reference, got {other:?}"),
+        };
+        assert!(t.contains("can't hear audio"), "audio-specific copy: {t}");
+        assert!(t.contains("audio-capable"), "audio delegation: {t}");
+    }
+
+    #[test]
+    fn text_only_model_keeps_source_paths_aligned_when_both_degrade() {
+        // With media degrading too, every binary consumes a source-path slot;
+        // a misaligned `bin_idx` would hand the PDF the image's path.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), b"PNG").unwrap();
+        std::fs::write(dir.path().join("doc.pdf"), b"%PDF").unwrap();
+        let img = std::fs::canonicalize(dir.path().join("shot.png")).unwrap();
+        let pdf = std::fs::canonicalize(dir.path().join("doc.pdf")).unwrap();
+        let parts = vec![
+            binary_part("image/png", "shot.png"),
+            binary_part("application/pdf", "doc.pdf"),
+        ];
+        let out = degrade_unsupported_binaries(
+            parts,
+            "deepseek::deepseek-v4-flash",
+            "",
+            &[
+                img.to_string_lossy().into_owned(),
+                pdf.to_string_lossy().into_owned(),
+            ],
+        );
+        let texts: Vec<&String> = out
+            .iter()
+            .map(|p| match p {
+                ContentPart::Text(t) => t,
+                other => panic!("expected every binary degraded, got {other:?}"),
+            })
+            .collect();
+        assert!(texts[0].contains(&*img.to_string_lossy()));
+        assert!(texts[1].contains(&*pdf.to_string_lossy()));
+        assert!(!texts[1].contains(&*img.to_string_lossy()));
+    }
+
+    #[test]
+    fn vision_capable_openai_adapter_still_passes_images_through() {
+        // Only text-only models degrade media; Kimi keeps the image part.
+        let parts = vec![binary_part("image/png", "shot.png")];
+        let out = degrade_unsupported_binaries(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
+        assert!(is_binary(&out[0]), "image passes through on a vision model");
     }
 
     #[test]

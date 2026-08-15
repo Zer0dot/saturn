@@ -26,6 +26,10 @@ pub struct ModelEntry {
     pub provider_id: Option<String>,
     /// Server-computed snapshot: `true` iff `provider`'s BYOK slot is set.
     pub dispatchable: bool,
+    /// `false` when the model rejects image/audio parts (Saturn degrades them
+    /// to a path reference). Older Saturn omits it — absent means capable.
+    #[serde(default = "default_true")]
+    pub supports_images: bool,
     /// Context window from provider discovery; absent on older Saturn or
     /// models without discovered metadata.
     #[serde(default)]
@@ -33,6 +37,10 @@ pub struct ModelEntry {
     /// Max output tokens from provider discovery; same absence semantics.
     #[serde(default)]
     pub max_output_tokens: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -126,13 +134,27 @@ impl ModelsState {
         groups
     }
 
+    /// Registry row for a stored model value. Matches `genai_name` too: an
+    /// agent spawned by another agent stores the tier's resolved genai name,
+    /// not the picker id.
+    fn entry_for(&self, id: &str) -> Option<&ModelEntry> {
+        self.models
+            .iter()
+            .find(|m| m.id == id || m.genai_name == id)
+    }
+
+    /// Whether `id` accepts image attachments. Unknown ids (operator alias,
+    /// registry still loading) are assumed capable — never warn on a guess.
+    pub fn supports_images(&self, id: &str) -> bool {
+        self.entry_for(id)
+            .map(|m| m.supports_images)
+            .unwrap_or(true)
+    }
+
     /// Display label for `id` across the full registry (dispatchable or not),
     /// so a tier pointing at a now-keyless model still shows its name.
     pub fn label_for(&self, id: &str) -> Option<String> {
-        self.models
-            .iter()
-            .find(|m| m.id == id)
-            .map(|m| m.label.clone())
+        self.entry_for(id).map(|m| m.label.clone())
     }
 }
 
@@ -156,6 +178,7 @@ mod tests {
             group: provider.into(),
             provider_id: None,
             dispatchable,
+            supports_images: true,
             max_input_tokens: None,
             max_output_tokens: None,
         }
@@ -170,6 +193,7 @@ mod tests {
             group: "Anthropic".into(),
             provider_id: None,
             dispatchable,
+            supports_images: true,
             max_input_tokens: None,
             max_output_tokens: None,
         }
@@ -538,6 +562,37 @@ mod tests {
         // Old-shape payloads (no discovery metadata) must keep deserializing.
         assert_eq!(resp.models[0].max_input_tokens, None);
         assert_eq!(resp.models[0].max_output_tokens, None);
+        // A Saturn too old to report the flag must not read as image-blind.
+        assert!(resp.models[0].supports_images);
+    }
+
+    #[test]
+    fn supports_images_reads_the_entry_and_defaults_capable() {
+        let json = r#"{
+            "models": [
+                {
+                    "id": "deepseek-v4-flash",
+                    "genai_name": "deepseek::deepseek-v4-flash",
+                    "provider": "deepseek",
+                    "label": "DeepSeek V4 Flash",
+                    "dispatchable": true,
+                    "supports_images": false
+                }
+            ]
+        }"#;
+        let state = ModelsState {
+            models: serde_json::from_str::<ModelsResponse>(json).unwrap().models,
+            loaded: true,
+        };
+        assert!(!state.supports_images("deepseek-v4-flash"));
+        // Agent-spawned agents store the tier's resolved genai name.
+        assert!(!state.supports_images("deepseek::deepseek-v4-flash"));
+        assert_eq!(
+            state.label_for("deepseek::deepseek-v4-flash").as_deref(),
+            Some("DeepSeek V4 Flash")
+        );
+        // Unknown id (operator alias, or registry not loaded) assumes capable.
+        assert!(state.supports_images("claude-opus-4-8"));
     }
 
     #[test]

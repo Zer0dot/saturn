@@ -40,6 +40,9 @@ struct ModelEntry {
     /// Featured in the picker's "Recommended" section.
     recommended: bool,
     dispatchable: bool,
+    /// False when the model rejects image/audio parts; attachments degrade to
+    /// a path reference instead.
+    supports_images: bool,
     /// Context window from provider discovery; absent when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_input_tokens: Option<usize>,
@@ -84,6 +87,7 @@ fn builtin_and_discovered_entries(
                 tier_hint: m.tier_hint.map(String::from),
                 recommended: m.recommended,
                 dispatchable: keys.get(m.provider).is_some(),
+                supports_images: m.supports_images,
                 max_input_tokens: meta.and_then(|d| d.max_input_tokens),
                 max_output_tokens: meta.and_then(|d| d.max_output_tokens),
             }
@@ -109,6 +113,8 @@ fn builtin_and_discovered_entries(
             tier_hint: None,
             recommended: false,
             dispatchable: anthropic_dispatchable,
+            // Discovery is Anthropic-only, and every Claude model takes images.
+            supports_images: true,
             max_input_tokens: d.max_input_tokens,
             max_output_tokens: d.max_output_tokens,
         });
@@ -133,6 +139,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
     match db::list_custom_models_for_discovery(&state.pool).await {
         Ok(rows) => {
             for row in rows {
+                let supports_images = crate::config::model_supports_images(&row.genai_name);
                 models.push(ModelEntry {
                     id: row.genai_name.clone(),
                     genai_name: row.genai_name,
@@ -144,6 +151,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     tier_hint: row.tier_hint,
                     recommended: false,
                     dispatchable: row.has_key,
+                    supports_images,
                     max_input_tokens: None,
                     max_output_tokens: None,
                 });

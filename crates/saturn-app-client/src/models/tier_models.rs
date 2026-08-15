@@ -59,3 +59,50 @@ pub struct TierModelsState {
     /// Same gate, for `set_default_reasoning_effort`.
     pub default_reasoning_effort_pending: u32,
 }
+
+impl TierModelsState {
+    /// Model id an agent dispatches with: its own override, else the default
+    /// tier's alias. Empty while the tier fetch is still in flight.
+    pub fn effective_model(&self, agent_model: Option<&str>) -> String {
+        match agent_model {
+            Some(m) if !m.is_empty() => m.to_string(),
+            _ => match self.default_tier {
+                TierName::Cheap => self.tiers.cheap.clone(),
+                TierName::Normal => self.tiers.normal.clone(),
+                TierName::Powerful => self.tiers.powerful.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> TierModelsState {
+        TierModelsState {
+            tiers: TierModels {
+                cheap: "deepseek-v4-flash".into(),
+                normal: "claude-sonnet-4-6".into(),
+                powerful: "claude-opus-4-8".into(),
+            },
+            default_tier: TierName::Cheap,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn effective_model_prefers_the_agent_override() {
+        assert_eq!(
+            state().effective_model(Some("claude-opus-4-8")),
+            "claude-opus-4-8"
+        );
+    }
+
+    #[test]
+    fn effective_model_falls_back_to_the_default_tier_alias() {
+        assert_eq!(state().effective_model(None), "deepseek-v4-flash");
+        // An empty override is the same "inherit" signal the picker writes.
+        assert_eq!(state().effective_model(Some("")), "deepseek-v4-flash");
+    }
+}

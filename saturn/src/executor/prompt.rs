@@ -74,7 +74,7 @@ impl ExecutorContext {
             let item = &batch[idx];
             let message = &item.message;
             // History stores filename placeholders; outgoing keeps binaries only
-            // for capable adapters, else degrades docs to a bash-extraction ref.
+            // for capable models, else degrades them to a path reference.
             // No positional labels: text-class attachments yield no Binary part,
             // so a per-attachment list misaligns — `binary.name` (the same
             // upload basename) labels each placeholder instead.

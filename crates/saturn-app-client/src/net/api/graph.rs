@@ -26,6 +26,9 @@ pub struct GraphNodeData {
     pub error_message: Option<String>,
     #[serde(default)]
     pub avatar_path: Option<String>,
+    /// Per-agent model override; absent means the default tier applies.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl From<GraphNodeData> for AgentNode {
@@ -47,7 +50,7 @@ impl From<GraphNodeData> for AgentNode {
             parent_id: data.parent_id,
             ephemeral_parent_id: data.ephemeral_parent_id,
             prompt_addendum: None,
-            model: None,
+            model: data.model,
             reasoning_effort: None,
             inbox_count: 0,
             compacting: false,
@@ -147,6 +150,27 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn node_carries_the_model_override_into_state() {
+        // The composer's image-capability warning reads this field; an older
+        // Saturn omits it, which must read as "inherits the default tier".
+        let with_model: GraphNodeData = serde_json::from_str(
+            r#"{"id":"a","title":"A","role":null,"status":"idle","workstream":null,
+                "parent_id":null,"model":"deepseek::deepseek-v4-flash"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentNode::from(with_model).model.as_deref(),
+            Some("deepseek::deepseek-v4-flash")
+        );
+        let legacy: GraphNodeData = serde_json::from_str(
+            r#"{"id":"a","title":"A","role":null,"status":"idle","workstream":null,
+                "parent_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(AgentNode::from(legacy).model, None);
     }
 
     #[test]

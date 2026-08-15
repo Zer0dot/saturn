@@ -189,6 +189,19 @@ async fn get_models_lists_deepseek_built_ins() {
 }
 
 #[tokio::test]
+async fn get_models_reports_supports_images_per_model() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    let body: serde_json::Value =
+        crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
+    let models = body["models"].as_array().unwrap();
+
+    assert_eq!(entry(models, "deepseek-v4-flash")["supports_images"], false);
+    assert_eq!(entry(models, "deepseek-v4-pro")["supports_images"], false);
+    assert_eq!(entry(models, "claude-opus-4-8")["supports_images"], true);
+    assert_eq!(entry(models, "kimi-k3")["supports_images"], true);
+}
+
+#[tokio::test]
 async fn get_models_marks_deepseek_dispatchable_when_deepseek_key_set() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let _ = post(
@@ -266,6 +279,7 @@ async fn get_models_response_shape_is_stable() {
         );
         assert!(entry["label"].is_string() && !entry["label"].as_str().unwrap().is_empty());
         assert!(entry["dispatchable"].is_boolean());
+        assert!(entry["supports_images"].is_boolean());
         let provider = entry["provider"].as_str().expect("provider must be string");
         assert!(
             known_providers.contains(provider),

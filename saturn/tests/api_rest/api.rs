@@ -784,6 +784,43 @@ async fn graph_empty() {
 }
 
 #[tokio::test]
+async fn graph_carries_the_per_agent_model_override() {
+    // The composer reads the node's model to warn before sending an image to a
+    // model that can't see one; `null` means the agent runs the default tier.
+    let (app, pool, cookie) = test_app_authed().await;
+    saturn::db::create_agent(
+        &pool,
+        "Pinned",
+        None,
+        None,
+        None,
+        None,
+        Some("deepseek::deepseek-v4-flash"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let inherits = create_test_agent(&pool, "Inherits", None).await;
+
+    let resp = app
+        .oneshot(get_req("/api/v1/graph", &cookie))
+        .await
+        .unwrap();
+    let body = body_json(resp).await;
+    let nodes = body["nodes"].as_array().unwrap();
+    let node = |title: &str| {
+        nodes
+            .iter()
+            .find(|n| n["title"] == title)
+            .unwrap_or_else(|| panic!("{title} present"))
+    };
+    assert_eq!(node("Pinned")["model"], "deepseek::deepseek-v4-flash");
+    assert_eq!(node("Inherits")["model"], serde_json::Value::Null);
+    assert_eq!(node("Inherits")["id"], inherits.id);
+}
+
+#[tokio::test]
 async fn graph_with_agents() {
     let (app, pool, cookie) = test_app_authed().await;
     let a1 = create_test_agent(&pool, "Node A", None).await;

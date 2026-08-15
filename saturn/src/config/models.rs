@@ -99,6 +99,9 @@ pub struct BuiltinModel {
     /// Whether the provider honors thinking-disable; only used on Moonshot's
     /// `reasoning_effort=off` path.
     pub supports_thinking_disable: bool,
+    /// Whether the provider accepts image/audio content parts; `false`
+    /// degrades them to a path reference instead of a hard 400.
+    pub supports_images: bool,
 }
 
 /// Compiled-in registry; order is API-stable (`GET /models`) and doubles as
@@ -113,6 +116,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         supports_thinking_disable: true,
+        supports_images: true,
     },
     BuiltinModel {
         id: "claude-sonnet-4-6",
@@ -123,6 +127,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: true,
+        supports_images: true,
     },
     // 4-8 before 4-7 so a powerful-tier heal lands on the newer opus.
     BuiltinModel {
@@ -134,6 +139,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: true,
         supports_thinking_disable: true,
+        supports_images: true,
     },
     BuiltinModel {
         id: "claude-opus-4-7",
@@ -144,6 +150,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: false,
         supports_thinking_disable: true,
+        supports_images: true,
     },
     // `.ai` (international) Moonshot endpoint, not `.cn` (needs Chinese phone).
     BuiltinModel {
@@ -155,6 +162,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: true,
+        supports_images: true,
     },
     // K3 always thinks — Moonshot rejects an explicit thinking-disable.
     BuiltinModel {
@@ -166,6 +174,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: true,
         supports_thinking_disable: false,
+        supports_images: true,
     },
     // Moonshot rejects thinking-disable here too.
     BuiltinModel {
@@ -177,6 +186,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("normal"),
         recommended: false,
         supports_thinking_disable: false,
+        supports_images: true,
     },
     // Namespaced unlike the bare Anthropic rows: genai's own docs disagree on
     // whether the `deepseek-` prefix is contractual, so pin the adapter.
@@ -189,6 +199,7 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("cheap"),
         recommended: false,
         supports_thinking_disable: true,
+        supports_images: false,
     },
     BuiltinModel {
         id: "deepseek-v4-pro",
@@ -199,8 +210,41 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
         tier_hint: Some("powerful"),
         recommended: false,
         supports_thinking_disable: true,
+        supports_images: false,
     },
 ];
+
+/// Whether a resolved model accepts image/audio content parts. Built-ins carry
+/// the flag; unknown models fall back to family detection — only DeepSeek's
+/// text line rejects non-`text` parts.
+pub fn model_supports_images(genai_name: &str) -> bool {
+    if let Some(m) = BUILTIN_MODELS.iter().find(|m| m.genai_name == genai_name) {
+        return m.supports_images;
+    }
+    // api.deepseek.com serves no vision model, so the adapter alone settles it.
+    if matches!(
+        genai::adapter::AdapterKind::from_model(genai_name),
+        Ok(genai::adapter::AdapterKind::DeepSeek)
+    ) {
+        return false;
+    }
+    // Wire namespace and gateway slug both bury the family
+    // (`openai::deepseek/deepseek-chat`), so match on the leaf name.
+    let leaf = genai_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(genai_name)
+        .rsplit('/')
+        .next()
+        .unwrap_or(genai_name)
+        .to_ascii_lowercase();
+    // `vl`/`vl2`/`ocr` are DeepSeek's vision lines, reachable only off
+    // DeepSeek's own API; match whole segments so `-vllm` isn't read as vision.
+    let vision_line = leaf
+        .split(['-', '_', '.'])
+        .any(|seg| matches!(seg, "vl" | "vl2" | "ocr"));
+    !leaf.starts_with("deepseek") || vision_line
+}
 
 /// Built-in rows as `ModelConfig` for `merged_models()` overlay; only
 /// namespaced entries needing endpoint/BYOK override materialize here.
@@ -449,6 +493,47 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.resolve_model("claude-opus-4-7"), "claude-opus-4-7");
         assert_eq!(cfg.resolve_model("claude-opus-4-8"), "claude-opus-4-8");
+    }
+
+    #[test]
+    fn deepseek_models_reject_images() {
+        // DeepSeek's API 400s on any non-`text` content part.
+        assert!(!model_supports_images("deepseek::deepseek-v4-flash"));
+        assert!(!model_supports_images("deepseek::deepseek-v4-pro"));
+        // Unknown DeepSeek-adapter models inherit the provider-wide limit.
+        assert!(!model_supports_images("deepseek::deepseek-v5"));
+        // Custom providers are OpenAI-wire, so DeepSeek arrives namespaced as
+        // `openai::` — the leaf name is the only surviving family signal.
+        assert!(!model_supports_images("openai::deepseek-chat"));
+        assert!(!model_supports_images("deepseek-chat"));
+        // Gateways prefix a vendor slug and vary the case.
+        assert!(!model_supports_images("openai::deepseek/deepseek-chat"));
+        assert!(!model_supports_images("openai::DeepSeek-V3"));
+        assert!(!model_supports_images(
+            "fireworks::accounts/fireworks/models/deepseek-v3"
+        ));
+    }
+
+    #[test]
+    fn deepseek_vision_lines_keep_their_images() {
+        // The carve-out is for self-hosted/gateway endpoints; DeepSeek's own
+        // API serves no vision model, so its adapter stays image-blind.
+        assert!(!model_supports_images("deepseek::deepseek-vl2"));
+        assert!(!model_supports_images("deepseek-vl2"));
+        assert!(model_supports_images("openai::deepseek-vl2"));
+        assert!(model_supports_images("openai::deepseek-vl-7b-chat"));
+        assert!(model_supports_images("openai::deepseek-ocr"));
+        // A serving-stack suffix is not a vision line — `vllm` isn't `vl`.
+        assert!(!model_supports_images("openai::deepseek-v3-vllm"));
+        assert!(!model_supports_images("openai::deepseek-r1-vllm-0528"));
+    }
+
+    #[test]
+    fn non_deepseek_models_keep_images() {
+        assert!(model_supports_images("claude-opus-4-8"));
+        assert!(model_supports_images("openai::kimi-k3"));
+        // Unknown/custom models keep images so a custom vision endpoint works.
+        assert!(model_supports_images("openai::some-custom-model"));
     }
 
     #[test]

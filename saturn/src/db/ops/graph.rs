@@ -16,6 +16,8 @@ pub struct GraphNode {
     pub ephemeral_parent_id: Option<String>,
     /// Cropped avatar upload path; serve via GET /files/{basename}.
     pub avatar_path: Option<String>,
+    /// Per-agent model override; `None` means the agent runs the default tier.
+    pub model: Option<String>,
 }
 
 /// Graph edge for visualization (message flow between agents/users/system).
@@ -74,6 +76,7 @@ pub async fn get_graph_data(
             parent_id: agent.parent_id,
             ephemeral_parent_id: agent.ephemeral_parent_id,
             avatar_path: agent.avatar_path,
+            model: agent.model,
         }
     })
     .collect();

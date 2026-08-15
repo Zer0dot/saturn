@@ -301,11 +301,7 @@ pub fn ConfigView(agent_id: String) -> Element {
     }
 
     // Default tier's alias, for a "Default (haiku)" label instead of raw "tier".
-    let default_alias = match tier_state.default_tier {
-        crate::models::TierName::Cheap => tier_state.tiers.cheap.clone(),
-        crate::models::TierName::Normal => tier_state.tiers.normal.clone(),
-        crate::models::TierName::Powerful => tier_state.tiers.powerful.clone(),
-    };
+    let default_alias = tier_state.effective_model(None);
     let default_label = if tier_state.loaded && !default_alias.is_empty() {
         format!("Default ({default_alias})")
     } else {

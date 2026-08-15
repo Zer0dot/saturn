@@ -1110,7 +1110,8 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
       "workstream": "string | null",
       "parent_id": "string | null",
       "ephemeral_parent_id": "string | null",
-      "avatar_path": "string | null"
+      "avatar_path": "string | null",
+      "model": "string | null"
     }
   ],
   "edges": [
@@ -1132,6 +1133,7 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
   - `"user:<user_id>"` for user senders
   - `"system"` for system-generated messages
 - `avatar_path`: cropped avatar upload path (`null` = no picture). Build the image URL from its basename via `GET /files/{filename}`.
+- `model`: per-agent model override (`null` = the agent runs the default tier). Absent on older Saturn.
 - `unprocessed_count`: messages on this edge still in the recipient's inbox (`processed = 0`). Lets the visualizer keep an edge rendered past its fade TTL when there's queued work on it.
 - `pending_callback_count`: agent-to-agent callbacks from `from` → `to` with `status = 'pending'`. Always `0` for user / system edges (users don't owe callbacks to agents). User-facing callbacks (`ask_user`, `to_agent IS NULL`) are excluded — the visualizer tracks those separately as questions, not graph edges.
 
@@ -1742,6 +1744,7 @@ Discovery is Anthropic-only; other providers keep the static registry.
       "tier_hint": "powerful",
       "recommended": true,
       "dispatchable": true,
+      "supports_images": true,
       "max_input_tokens": 200000,
       "max_output_tokens": 64000
     },
@@ -1755,7 +1758,8 @@ Discovery is Anthropic-only; other providers keep the static registry.
       "source": "custom",
       "tier_hint": null,
       "recommended": false,
-      "dispatchable": true
+      "dispatchable": true,
+      "supports_images": true
     }
   ]
 }
@@ -1771,6 +1775,7 @@ Discovery is Anthropic-only; other providers keep the static registry.
 - `tier_hint` — display grouping hint (`cheap` | `normal` | `powerful`) or `null`. Display-only; not the `[tiers]` system.
 - `recommended` — featured in the picker's "Recommended" section.
 - `dispatchable` — `true` iff the entry's `provider` BYOK slot is populated. Server-computed snapshot at request time; cross-referenced against `GET /provider-keys`.
+- `supports_images` — `false` when the model rejects image/audio content parts (DeepSeek: its API accepts only `text` parts). Attachments still send; the runtime degrades them to a `[File: name (type) at <path> — …]` text reference. Always present here; older Saturn omits it, so clients must default it to `true`.
 - `max_input_tokens` / `max_output_tokens` — context window and output cap from Anthropic discovery; **absent** when unknown (custom models, non-discovered built-ins, older Saturn). Clients must treat missing fields as unknown.
 
 Order matches the compile-time registry (grouped by family, newest mainline first — the same order tier-heal prefers), then discovered-only Anthropic models, then custom-provider models. Visualizer regroups for display.

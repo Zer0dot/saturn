@@ -466,6 +466,7 @@ One element of the `models` array returned by `GET /models` (full endpoint seman
   "tier_hint": "string | null",
   "recommended": "bool",
   "dispatchable": "bool",
+  "supports_images": "bool",
   "max_input_tokens": "u64 | absent",
   "max_output_tokens": "u64 | absent"
 }
@@ -473,6 +474,7 @@ One element of the `models` array returned by `GET /models` (full endpoint seman
 
 - `id`: what agent/tier/context-override endpoints accept as a model value.
 - `source`: `builtin` (compile-time registry), `discovered` (Anthropic Models API discovery), or `custom` (DB-registered custom-provider model).
+- `supports_images`: `false` when the model rejects image/audio content parts; the runtime degrades attachments to a text path reference. Older Saturn omits it — serde-default to `true`.
 - `max_input_tokens` / `max_output_tokens`: context metadata from Anthropic discovery; **absent** (not `null`) when unknown. Older Saturn versions omit these fields entirely — clients must serde-default them.
 
 ## GithubConnectionStatus
