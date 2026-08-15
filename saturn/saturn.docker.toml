@@ -57,7 +57,7 @@ dir = "uploads"
 
 [context]
 max_tokens = 200000
-compact_threshold = 160000
+compact_threshold = 136000
 # Tokens of most-recent history kept verbatim across compaction. Set to 0 to
 # disable tail-preservation (falls back to whole-history summarization).
 compact_tail_tokens = 30000

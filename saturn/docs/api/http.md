@@ -1960,9 +1960,9 @@ Per-field resolution at dispatch: **user override > discovered metadata > global
   "overrides": {
     "openai::kimi-k2.6": { "max_tokens": 131072, "retain_percent": 20 }
   },
-  "global": { "max_tokens": 200000, "compact_threshold": 160000, "compact_tail_tokens": 30000 },
+  "global": { "max_tokens": 200000, "compact_threshold": 136000, "compact_tail_tokens": 30000 },
   "discovered": {
-    "claude-opus-4-8": { "max_tokens": 200000, "compact_threshold": 160000 }
+    "claude-opus-4-8": { "max_tokens": 200000, "compact_threshold": 136000 }
   }
 }
 ```

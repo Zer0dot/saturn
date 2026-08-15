@@ -917,10 +917,11 @@ fn default_max_tokens() -> usize {
 }
 
 fn default_compact_threshold() -> usize {
-    // 160K leaves 40K margin under the 200K default max (~5 tool calls ×
-    // 30K-char responses). Must match `saturn.docker.toml`; bumping past
-    // ~170K re-opens the death-loop the mid-turn guard prevents.
-    160_000
+    // The 64K margin under the 200K default max IS the turn's output
+    // reservation, and also absorbs one tool round (~5 calls × 30K chars).
+    // Must match `saturn.toml`/`saturn.docker.toml`; bumping past ~170K
+    // re-opens the death-loop the mid-turn guard prevents.
+    136_000
 }
 
 fn default_compact_tail_tokens() -> usize {

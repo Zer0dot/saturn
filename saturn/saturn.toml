@@ -71,9 +71,11 @@ enabled = false
 # the executor's mid-turn guard catches inflated tool-result rounds too.
 # Token counting uses tiktoken (cl100k_base).
 # Keep `max_tokens - compact_threshold` ≥ one round of tool-call growth
-# (≈ N_typical_calls × MAX_TOOL_RESPONSE_CHARS / 4). Default headroom is 40K.
+# (≈ N_typical_calls × MAX_TOOL_RESPONSE_CHARS / 4). That gap is also the
+# turn's `max_tokens` reservation on Anthropic, so the 64K default headroom
+# is what caps how long a single reply can be.
 max_tokens = 200000        # Model's context window limit
-compact_threshold = 160000 # Compact when prompt size hits this
+compact_threshold = 136000 # Compact when prompt size hits this
 # Tokens of most-recent history kept verbatim across compaction so the agent
 # doesn't lose its active train of thought. Must leave room under
 # `compact_threshold` for the summary + system_prompt + tools_def.

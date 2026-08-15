@@ -665,3 +665,34 @@ fn output_budget_clamps_to_window_headroom() {
         1_024
     );
 }
+
+#[tokio::test]
+async fn defaults_reserve_the_full_turn_output_ceiling() {
+    // The reservation is exactly the gap the threshold leaves, so a threshold
+    // set too close to the window silently shortens every reply. Shipped
+    // defaults must fund a whole TURN_MAX_OUTPUT_TOKENS.
+    let pool = test_pool().await;
+    let cfg = saturn::config::Config::default().context.clone();
+    let mut ctx = executor_for(pool, "claude-opus-4-8", cfg);
+    ctx.max_output_tokens = Some(128_000);
+
+    let reserved = ctx
+        .chat_options(saturn::executor::TURN_MAX_OUTPUT_TOKENS)
+        .max_tokens
+        .expect("anthropic reserves");
+    assert_eq!(reserved, saturn::executor::TURN_MAX_OUTPUT_TOKENS);
+}
+
+#[test]
+fn discovered_windows_fund_the_output_ceiling_without_gutting_history() {
+    use saturn::config::discovered_threshold;
+    let ceiling = saturn::executor::TURN_MAX_OUTPUT_TOKENS as usize;
+    // Big windows keep the 80% rule; 200K-class windows widen to fund 64K.
+    assert_eq!(discovered_threshold(1_000_000), 800_000);
+    assert_eq!(discovered_threshold(200_000), 200_000 - ceiling);
+    for max in [64_000, 100_000, 200_000, 400_000, 1_000_000] {
+        let t = discovered_threshold(max);
+        assert!(t < max, "threshold must stay under the window for {max}");
+        assert!(t >= max / 2, "never trade away half the window for {max}");
+    }
+}

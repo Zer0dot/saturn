@@ -37,11 +37,22 @@ impl ModelContextOverride {
 /// Resolved genai model string → override; whole map lives under one settings key.
 pub type ModelContextOverrides = HashMap<String, ModelContextOverride>;
 
-/// Default compact threshold seeded from a discovered context window: 80%
-/// of the effective max. Shared with the settings API's placeholder payload.
+/// Default compact threshold seeded from a discovered context window: 80% of
+/// the effective max, widened where that gap wouldn't fund a full-length
+/// reply — the gap *is* the turn's output reservation. Shared with the
+/// settings API's placeholder payload.
 pub fn discovered_threshold(max_tokens: usize) -> usize {
     // u128 math: max may be operator-overridden near usize::MAX.
-    (max_tokens as u128 * 4 / 5) as usize
+    let four_fifths = (max_tokens as u128 * 4 / 5) as usize;
+    let widened = max_tokens.saturating_sub(crate::executor::TURN_MAX_OUTPUT_TOKENS as usize);
+    // Only widen where the ceiling costs under half the window (so: above
+    // 128K); a smaller window can't fund a full-length reply without gutting
+    // the history it is supposed to hold.
+    if widened > max_tokens / 2 {
+        four_fifths.min(widened)
+    } else {
+        four_fifths
+    }
 }
 
 /// Per-field overlay onto the global config: user override > discovered

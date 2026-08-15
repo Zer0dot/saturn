@@ -45,7 +45,7 @@ async fn get_model_context_empty_returns_no_overrides_and_globals() {
     assert_eq!(body["overrides"], serde_json::json!({}));
     // Global [context] compile defaults ride along for UI placeholders.
     assert_eq!(body["global"]["max_tokens"], 200_000);
-    assert_eq!(body["global"]["compact_threshold"], 160_000);
+    assert_eq!(body["global"]["compact_threshold"], 136_000);
     assert_eq!(body["global"]["compact_tail_tokens"], 30_000);
 }
 
