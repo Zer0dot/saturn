@@ -12,7 +12,14 @@ ROLE="${ROLE:-tenant}"
 IMPORT_RESTART_CODE=75
 
 # Reap PID-1 orphans (spawned MCP servers) so restarts don't duplicate them.
-reap_orphans() { pkill -TERM -P 1 2>/dev/null || true; }
+# The namespace supervisor is spared: killing it on an import-restart would
+# drop every agent back to the unprivileged runuser path.
+reap_orphans() {
+  for p in $(pgrep -P 1 2>/dev/null); do
+    [ "$p" = "${ANCHOR_PID:-}" ] && continue
+    kill -TERM "$p" 2>/dev/null || true
+  done
+}
 
 case "$ROLE" in
   edge)
@@ -47,13 +54,42 @@ case "$ROLE" in
     mkdir -p /data/uploads /data/workspace
     chown agent:agent /data/uploads /data/workspace
     chmod 0755         /data/uploads /data/workspace
+    # Created here, not by the runtime: the namespace anchor binds it and starts
+    # before the runtime would have made it.
+    mkdir -p /data/skills
 
     # /data is a Fly volume, empty until boot — can't seed at build time.
     if [ ! -f /data/workspace/.gitconfig ]; then
       echo "[entrypoint] seeding /data/workspace/.gitconfig"
-      sudo -u agent git config --global credential.https://github.com.helper '!gh auth git-credential'
-      sudo -u agent git config --global credential.https://gist.github.com.helper '!gh auth git-credential'
-      sudo -u agent git config --global init.defaultBranch main
+      runuser -u agent -- git config --global credential.https://github.com.helper '!gh auth git-credential'
+      runuser -u agent -- git config --global credential.https://gist.github.com.helper '!gh auth git-credential'
+      runuser -u agent -- git config --global init.defaultBranch main
+    fi
+
+    # Agents join this namespace to install packages as root. Backgrounded: the
+    # first-boot base copy takes ~a minute, and the runtime re-reads the anchor
+    # per command, so it starts on the runuser path and switches once ready.
+    # On by default: with no sudoers grant, this is the only route to root for
+    # package installs. Set SATURN_AGENT_NS=0 to run without it.
+    if [ "${SATURN_AGENT_NS:-1}" = "1" ]; then
+      echo "[entrypoint] starting agent namespace anchor"
+      # Restarts a crashed anchor a few times; a clean exit means it declined
+      # (no userns, no disk) and retrying would just repeat that verdict.
+      anchor_supervisor() {
+        tries=0
+        while [ "$tries" -lt 3 ]; do
+          /usr/local/bin/agent-ns.py && return 0
+          tries=$((tries + 1))
+          echo "[entrypoint] agent namespace anchor died; restart ${tries}/3"
+          sleep 5
+        done
+        echo "[entrypoint] agent namespace unavailable; agents stay unprivileged"
+      }
+      anchor_supervisor &
+      ANCHOR_PID=$!
+      # Disowned so the supervisor's `wait -n` never sees it: an anchor exit
+      # must degrade agents to the runuser path, not tear the container down.
+      disown "$ANCHOR_PID" 2>/dev/null || true
     fi
 
     start_stack() {

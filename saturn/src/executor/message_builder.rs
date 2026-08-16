@@ -242,9 +242,9 @@ TOOLS:
 - list_http_integrations, update_http_integration, delete_http_integration — manage HTTP integrations you created or are attached to (auth_kind is immutable; delete supports also_delete_credential_if_unreferenced)
 
 SYSTEM PACKAGES:
-Pre-installed in the container: `node` 20 LTS + `npm`, `python3` + `pip` + `venv`, `git`, `gh` CLI, `jq`, `curl`, `wget`, `build-essential`, `sudo`. Use these directly.
+Pre-installed in the container: `node` 20 LTS + `npm`, `python3` + `pip` + `venv`, `git`, `gh` CLI, `jq`, `curl`, `wget`, `build-essential`. Use these directly.
 
-For anything else: you have passwordless sudo. Install with `sudo apt-get update && sudo apt-get install -y <pkg>` — the base image is Ubuntu 24.04, so anything in its repos is available (Playwright system libs, database clients, extra language runtimes, etc.). Don't ask the user before installing; just install it.
+For anything else: install it yourself with `apt-get update && apt-get install -y <pkg>` — the base image is Ubuntu 24.04, so anything in its repos is available. Don't ask the user before installing; just install it. If apt says you're not root, try `sudo`; if that fails, installs are off here — say so.
 
 {addressing}
 
@@ -1432,15 +1432,31 @@ mod tests {
     }
 
     #[test]
-    fn workspace_prompt_mentions_sudo() {
+    fn workspace_prompt_tells_agents_to_install_packages_themselves() {
         let a = stub_agent();
         let ws = Path::new("/workspace/agents/a1");
         let sd = Path::new("/workspace/shared");
         let prompt = build_system_prompt(&a, Some(ws), Some(sd), None, TEST_UPLOADS_DIR);
 
         assert!(
-            prompt.contains("sudo apt-get"),
-            "workspace prompt must mention sudo for system-package installs"
+            prompt.contains("apt-get install"),
+            "workspace prompt must point agents at apt for system packages"
+        );
+        // Namespaced agents are already root; naming sudo unconditionally sent
+        // them down a path that does not exist on every platform.
+        assert!(
+            !prompt.contains("you have passwordless sudo"),
+            "prompt must not promise sudo as the only install route"
+        );
+        // The tenant image ships no sudoers grant, so sudo is a fallback for
+        // the dev image only -- never presented as the primary route.
+        assert!(
+            !prompt.contains("`sudo`. Use these"),
+            "sudo must not be listed among the pre-installed tools"
+        );
+        assert!(
+            prompt.contains("try `sudo`"),
+            "the dev image has no anchor, so sudo must stay named as a fallback"
         );
     }
 

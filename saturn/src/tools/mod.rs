@@ -3,6 +3,7 @@
 //! (`execute_tool` router, name validation, per-path file locks).
 
 mod agent_fs;
+pub mod agent_ns;
 mod ask_agent;
 mod ask_user;
 mod attach_integration;

@@ -171,12 +171,14 @@ pub(super) async fn run_watcher_poll(
         .collect();
 
     let started = Instant::now();
+    let agent_ns = crate::tools::agent_ns::from_bash_config(&config.tools.bash);
     let result = run_oneshot(OneshotOpts {
         command: &cfg.poll_command,
         timeout: Duration::from_secs(cfg.timeout_seconds.max(1) as u64),
         working_dir: workspace_dir.as_deref(),
         sandbox,
         run_as_user: config.tools.bash.user.as_deref(),
+        agent_ns: agent_ns.as_ref(),
         extra_env: &extra_env,
         stdin: None,
     })
@@ -442,12 +444,14 @@ async fn run_http_poll(
         ("WATCHER_NAME", watcher.title.as_str()),
         ("WATCHER_ID", watcher.id.as_str()),
     ];
+    let agent_ns = crate::tools::agent_ns::from_bash_config(&config.tools.bash);
     let pp = run_oneshot(OneshotOpts {
         command: &hp.post_process,
         timeout,
         working_dir: workspace_dir,
         sandbox,
         run_as_user: config.tools.bash.user.as_deref(),
+        agent_ns: agent_ns.as_ref(),
         extra_env: &extra_env,
         stdin: Some(resp_body.as_bytes()),
     })

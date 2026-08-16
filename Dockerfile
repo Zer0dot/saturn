@@ -92,19 +92,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
 
 # -----------------------------------------------------------------------------
 # Stage 2: tenant — Ubuntu 24.04 runtime, edge-free (the public ghcr image).
-# Mirrors the Saturn runtime image's security model (unprivileged `agent` user,
-# scoped sudoers, gh + node + python toolchains) plus Caddy for the tenant-role
-# reverse proxy + static serving.
+# Unprivileged `agent` user with no sudoers grant (the dev image at
+# saturn/Dockerfile still has one), gh + node + python toolchains, plus Caddy
+# for the tenant-role reverse proxy + static serving.
 # -----------------------------------------------------------------------------
 FROM ubuntu:24.04 AS tenant
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Baseline toolchain — agents install anything else they need at runtime via
-# the scoped sudoers (PKG_INSTALL) allowlist below.
+# Baseline toolchain — agents install anything else they need at runtime as
+# root inside their own user namespace (see docker/agent-ns.py).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      sudo \
       ca-certificates \
+      procps \
       curl \
       wget \
       gnupg \
@@ -161,7 +161,8 @@ COPY saturn/saturn.docker.toml /app/saturn.toml
 # Caddyfile + entrypoint.
 COPY docker/Caddyfile     /app/Caddyfile
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+COPY docker/agent-ns.py   /usr/local/bin/agent-ns.py
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/agent-ns.py
 
 # Unprivileged `agent` user. Home is on the volume (/data/workspace) so
 # agent worktrees + npm caches persist across restarts. The dir itself is
@@ -169,13 +170,11 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # the image bakes here, so seeding at build time is pointless).
 RUN useradd --home-dir /data/workspace --shell /bin/bash agent
 
-# Scoped sudoers — agent can sudo apt-get / dpkg / npm / pip / pip3 only,
-# with !setenv blocking LD_PRELOAD / PYTHONPATH passthrough. Same defense
-# against `sudo cat /proc/1/environ` env-var exfiltration as the Saturn
-# runtime image. Absolute paths defeat PATH-hijack attacks where the agent
-# drops a fake `apt-get` in its workspace.
-RUN printf 'Cmnd_Alias PKG_INSTALL = /usr/bin/apt-get, /usr/bin/dpkg, /usr/bin/npm, /usr/bin/pip, /usr/bin/pip3\nDefaults!PKG_INSTALL !setenv\nagent ALL=(root) NOPASSWD: PKG_INSTALL\n' > /etc/sudoers.d/agent \
-    && chmod 0440 /etc/sudoers.d/agent
+# No sudoers grant for the agent. Package installs go through the boot-time
+# user namespace, where the agent is uid 0 over its own overlay root; an
+# `apt-get`/`dpkg` grant here would hand out real root instead, since both
+# take config that runs arbitrary commands (APT::Update::Pre-Invoke, and
+# dpkg maintainer scripts).
 
 # Note: the agent's gitconfig (credential helper for transparent `gh auth
 # git-credential` over HTTPS, default branch = main) is NOT written here — the

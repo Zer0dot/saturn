@@ -167,6 +167,17 @@ pub struct BashConfig {
     /// perms, not the in-process sandbox, enforce protected paths.
     #[serde(default)]
     pub user: Option<String>,
+
+    /// File holding the pid of the guest's agent-namespace anchor. When it names
+    /// a live anchor, commands join that namespace instead of dropping via
+    /// `runuser`. `user` is still read, for the home directory to enter with.
+    #[serde(default)]
+    pub namespace_pid_file: Option<String>,
+
+    /// Overlay root chrooted into after joining the namespace. Required for
+    /// `namespace_pid_file` to take effect.
+    #[serde(default)]
+    pub namespace_root: Option<String>,
 }
 
 /// Configuration for the read_file tool.
@@ -1032,6 +1043,8 @@ impl Default for BashConfig {
             max_timeout_ms: default_bash_max_timeout(),
             working_dir: None,
             user: None,
+            namespace_pid_file: None,
+            namespace_root: None,
         }
     }
 }

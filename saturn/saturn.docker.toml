@@ -46,6 +46,11 @@ provider = "exa"
 user = "agent"
 # Where agents do their work. Writable by the agent user.
 working_dir = "/workspace"
+# Agent namespace: when the guest boot publishes a live anchor here, commands
+# join it and run as root inside an overlay root instead of dropping to `user`.
+# Absent or stale anchor falls back to `user`, which is strictly more limited.
+namespace_pid_file = "/run/saturn-agent-ns.pid"
+namespace_root = "/data/agentroot/merged"
 
 [uploads]
 enabled = true

@@ -22,3 +22,6 @@ selfhost/package/.build/
 
 # `saturnctl up` default state dir (DB, cookie, logs) — cwd-relative
 .saturn-harness/
+
+# Python bytecode from docker/tests
+__pycache__/

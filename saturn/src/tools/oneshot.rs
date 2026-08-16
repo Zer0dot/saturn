@@ -1,7 +1,7 @@
 //! `run_oneshot` — sandboxed command execution; the single enforcement point
 //! for the agent-process boundary (`bash::exec` + watcher poll loop).
 //!
-//! Owns: sandbox-exec/Landlock, `runuser` privilege drop, secret scrub (else
+//! Owns: sandbox-exec/Landlock, namespace join or `runuser` drop, secret scrub (else
 //! `printenv SATURN_CREDENTIALS__KEY` leaks), process-group kill (`kill_on_drop`
 //! alone orphans grandchildren). Not owned: path validation, output decoding/wrapping.
 
@@ -28,6 +28,9 @@ pub struct OneshotOpts<'a> {
     pub sandbox: &'a SandboxPolicy,
     /// If set, wrap in `runuser -u <user>` so the child drops to that UID.
     pub run_as_user: Option<&'a str>,
+    /// If set, join the agent's persistent user namespace instead — the agent is
+    /// uid 0 in there, so `run_as_user` is redundant and ignored.
+    pub agent_ns: Option<&'a super::agent_ns::AgentNs>,
     /// Env vars added *after* the safe-env scrub — intentional caller injects.
     pub extra_env: &'a [(&'a str, &'a str)],
     /// Bytes piped to stdin then closed (EOF); `None` inherits stdin, avoiding argv leak.
@@ -87,9 +90,45 @@ impl Drop for GroupKill {
     }
 }
 
+/// Namespace join, else uid drop, else a bare shell. Split out so the choice is
+/// assertable without spawning.
+#[cfg(not(target_os = "macos"))]
+fn build_command(opts: &OneshotOpts<'_>) -> Command {
+    let mut cmd = select_command(opts);
+    // The namespace path carries cwd inside the chroot (`env --chdir`); a parent
+    // chdir would resolve against the host root and be discarded by chroot.
+    if let (Some(dir), None) = (opts.working_dir, opts.agent_ns) {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
+#[cfg(not(target_os = "macos"))]
+fn select_command(opts: &OneshotOpts<'_>) -> Command {
+    if let Some(ns) = opts.agent_ns {
+        let argv = ns.argv(opts.command, opts.working_dir);
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..]);
+        c
+    } else if let Some(user) = opts.run_as_user {
+        let mut c = Command::new("runuser");
+        c.arg("-u")
+            .arg(user)
+            .arg("--")
+            .arg("bash")
+            .arg("-c")
+            .arg(opts.command);
+        c
+    } else {
+        let mut c = Command::new("bash");
+        c.arg("-c").arg(opts.command);
+        c
+    }
+}
+
 /// Spawn a shell command with the full sandbox stack and collect its output.
 pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, OneshotError> {
-    // Three flavors: sandbox-exec (macOS+sandbox), runuser, or bare bash -c.
+    // Namespace join, uid drop, or a bare shell; macOS adds sandbox-exec.
     #[cfg(target_os = "macos")]
     let mut cmd = if opts.sandbox.enabled {
         let dir_str = opts.working_dir.and_then(|p| p.to_str());
@@ -117,21 +156,9 @@ pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, Oneshot
     };
 
     #[cfg(not(target_os = "macos"))]
-    let mut cmd = if let Some(user) = opts.run_as_user {
-        let mut c = Command::new("runuser");
-        c.arg("-u")
-            .arg(user)
-            .arg("--")
-            .arg("bash")
-            .arg("-c")
-            .arg(opts.command);
-        c
-    } else {
-        let mut c = Command::new("bash");
-        c.arg("-c").arg(opts.command);
-        c
-    };
+    let mut cmd = build_command(&opts);
 
+    #[cfg(target_os = "macos")]
     if let Some(dir) = opts.working_dir {
         cmd.current_dir(dir);
     }
@@ -257,6 +284,75 @@ mod tests {
         assert!(!path.trim().is_empty(), "PATH was empty");
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn opts_for<'a>(
+        sandbox: &'a SandboxPolicy,
+        user: Option<&'a str>,
+        ns: Option<&'a crate::tools::agent_ns::AgentNs>,
+        working_dir: Option<&'a std::path::Path>,
+    ) -> OneshotOpts<'a> {
+        OneshotOpts {
+            command: "echo hi",
+            timeout: Duration::from_secs(5),
+            working_dir,
+            sandbox,
+            run_as_user: user,
+            agent_ns: ns,
+            stdin: None,
+            extra_env: &[],
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn namespace_wins_over_uid_drop() {
+        let policy = disabled_policy();
+        let ns =
+            crate::tools::agent_ns::AgentNs::for_test(42, "/data/agentroot/merged", Some("/home"));
+        // Both configured: the namespace must win, or agents silently lose root
+        // while the runuser path quietly claims to be sandboxing them.
+        let cmd = build_command(&opts_for(&policy, Some("agent"), Some(&ns), None));
+        assert_eq!(cmd.as_std().get_program(), "nsenter");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(args.iter().any(|a| *a == "--user=/proc/42/ns/user"));
+        assert!(!args.iter().any(|a| *a == "runuser"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn without_an_anchor_the_command_drops_to_runuser_never_bare_root() {
+        let policy = disabled_policy();
+        let ns = crate::tools::agent_ns::AgentNs::load(
+            std::path::Path::new("/nonexistent/anchor.pid"),
+            std::path::Path::new("/data/agentroot/merged"),
+            None,
+        );
+        assert!(ns.is_none(), "a missing pid file must yield no namespace");
+        let cmd = build_command(&opts_for(&policy, Some("agent"), None, None));
+        assert_eq!(cmd.as_std().get_program(), "runuser");
+
+        // Without a configured user either, a bare shell is the only option.
+        let cmd = build_command(&opts_for(&policy, None, None, None));
+        assert_eq!(cmd.as_std().get_program(), "bash");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn namespace_path_does_not_set_a_parent_cwd() {
+        let policy = disabled_policy();
+        let ns = crate::tools::agent_ns::AgentNs::for_test(42, "/data/agentroot/merged", None);
+        let dir = std::path::Path::new("/data/workspace/a1");
+        // A parent chdir resolves against the host root and chroot discards it;
+        // the cwd has to ride inside the argv instead.
+        let opts = opts_for(&policy, None, Some(&ns), Some(dir));
+        let cmd = build_command(&opts);
+        assert!(cmd.as_std().get_current_dir().is_none());
+        assert!(cmd
+            .as_std()
+            .get_args()
+            .any(|a| a == "--chdir=/data/workspace/a1"));
+    }
+
     #[tokio::test]
     async fn run_oneshot_round_trips_stdout_and_exit_code() {
         let policy = disabled_policy();
@@ -266,6 +362,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             stdin: None,
             extra_env: &[],
         })
@@ -285,6 +382,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             stdin: None,
             extra_env: &[("ONESHOT_TEST_VAR", "wired-in")],
         })
@@ -305,6 +403,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             extra_env: &[],
             stdin: Some(body),
         })
@@ -324,6 +423,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             stdin: None,
             extra_env: &[],
         })
@@ -354,6 +454,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             stdin: None,
             extra_env: &[],
         })
@@ -392,6 +493,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             stdin: None,
             extra_env: &[],
         })
@@ -416,6 +518,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             stdin: None,
             extra_env: &[],
         })
@@ -444,6 +547,7 @@ mod tests {
             working_dir: None,
             sandbox: &policy,
             run_as_user: None,
+            agent_ns: None,
             stdin: None,
             extra_env: &[],
         })

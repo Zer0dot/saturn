@@ -106,12 +106,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
     extra_env.extend(workspace_env(ctx.workspace_dir, ctx.shared_dir));
 
+    let agent_ns = super::agent_ns::from_bash_config(&ctx.config.bash);
     let result = run_oneshot(OneshotOpts {
         command,
         timeout: Duration::from_millis(timeout_ms),
         working_dir: working_dir.as_deref(),
         sandbox: ctx.sandbox,
         run_as_user: ctx.config.bash.user.as_deref(),
+        agent_ns: agent_ns.as_ref(),
         extra_env: &extra_env,
         stdin: None,
     })
@@ -249,6 +251,7 @@ mod tests {
             working_dir: None,
             sandbox: &sandbox,
             run_as_user: None,
+            agent_ns: None,
             extra_env: &env,
             stdin: None,
         })
