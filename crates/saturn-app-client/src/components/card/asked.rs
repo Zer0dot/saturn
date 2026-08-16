@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
+use crate::components::shell::question_answer::QuestionText;
 use crate::helpers::errors::report_api_error;
 use crate::helpers::format::{friendly_callback_reason, relative_time, truncate_text};
 use crate::helpers::markdown::render_markdown;
@@ -281,9 +282,9 @@ fn AskedQuestionCard(
 
             // Empty-input guard avoids a zero-height padding block.
             if !question.question.is_empty() {
-                div {
+                QuestionText {
+                    text: question.question.clone(),
                     class: "px-3 py-2 text-sm text-gray-200 break-words",
-                    {render_markdown(&question.question)}
                 }
             }
 

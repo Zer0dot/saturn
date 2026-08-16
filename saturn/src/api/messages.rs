@@ -90,10 +90,12 @@ fn frame_ask_user_answer(
     let Some(q) = question else {
         return answer.to_string();
     };
-    let mut out = format!("Question: {}\n", q);
+    // Blank lines between every part: the question body is markdown, and a
+    // label glued to its first line hides headings, lists and fences.
+    let mut out = format!("Question:\n\n{}\n\n", q.trim());
     if let Some(opts) = options {
         if !opts.is_empty() {
-            out.push_str(&format!("Options: {}\n", opts.join(", ")));
+            out.push_str(&format!("Options: {}\n\n", opts.join(", ")));
         }
     }
     // Credential answers are redacted; hint is `CredentialPurpose::agent_history_hint`.
@@ -101,7 +103,7 @@ fn frame_ask_user_answer(
         Some(p) => p.agent_history_hint().to_string(),
         None => answer.to_string(),
     };
-    out.push_str(&format!("\nAnswer: {}", displayed_answer));
+    out.push_str(&format!("Answer: {}", displayed_answer));
     out
 }
 
@@ -139,9 +141,9 @@ fn frame_batched_answer(subs: &[crate::db::SubQuestion], answer_payload: &str) -
                     .and_then(|e| e.get("answer").and_then(|v| v.as_str()))
             })
             .unwrap_or("(no answer)");
-        out.push_str(&format!("Question: {}\n", sub.question));
+        out.push_str(&format!("Question:\n\n{}\n\n", sub.question.trim()));
         if !sub.options.is_empty() {
-            out.push_str(&format!("Options: {}\n", sub.options.join(", ")));
+            out.push_str(&format!("Options: {}\n\n", sub.options.join(", ")));
         }
         out.push_str(&format!("Answer: {}\n", ans));
     }
@@ -772,13 +774,13 @@ mod tests {
         ])
         .to_string();
         let out = frame_batched_answer(&subs(), &payload);
-        assert!(out.contains("Question: Which database?"));
+        assert!(out.contains("Which database?"));
         assert!(out.contains("Options: postgres, sqlite"));
         assert!(out.contains("Answer: postgres"));
-        assert!(out.contains("Question: Deploy now?"));
+        assert!(out.contains("Deploy now?"));
         assert!(out.contains("Answer: yes"));
         // A free-form sub-question shows no Options line.
-        let deploy_block = out.split("Question: Deploy now?").nth(1).unwrap();
+        let deploy_block = out.split("Deploy now?").nth(1).unwrap();
         assert!(!deploy_block.contains("Options:"));
     }
 
@@ -791,9 +793,9 @@ mod tests {
         ])
         .to_string();
         let out = frame_batched_answer(&subs(), &payload);
-        let db_block = out.split("Question: Which database?").nth(1).unwrap();
+        let db_block = out.split("Which database?").nth(1).unwrap();
         assert!(
-            db_block.starts_with("\nOptions: postgres, sqlite\nAnswer: sqlite"),
+            db_block.starts_with("\n\nOptions: postgres, sqlite\n\nAnswer: sqlite"),
             "Q1 must pair with sqlite regardless of payload order, got: {out}"
         );
     }
@@ -856,15 +858,47 @@ mod tests {
         .to_string();
         // sub_questions present (non-empty) → batched path, ignoring scalar args.
         let out = frame_ask_user_answer(None, None, Some(&s), &payload, None);
-        assert!(out.contains("Question: Which database?"));
-        assert!(out.contains("Question: Deploy now?"));
+        assert!(out.contains("Which database?"));
+        assert!(out.contains("Deploy now?"));
     }
 
     #[test]
     fn frame_ask_user_answer_empty_sub_questions_uses_scalar_path() {
         // An empty sub_questions slice must not hijack the single-question path.
         let out = frame_ask_user_answer(Some("Q?"), None, Some(&[]), "A", None);
-        assert_eq!(out, "Question: Q?\n\nAnswer: A");
+        assert_eq!(out, "Question:\n\nQ?\n\nAnswer: A");
+    }
+
+    // The client renders this text as markdown, so a label glued to the
+    // question's first line would swallow its heading/list/fence.
+    #[test]
+    fn frame_ask_user_answer_starts_the_question_body_on_its_own_line() {
+        let out = frame_ask_user_answer(
+            Some("### Styling\n\nWhich one?"),
+            Some(&["JSON".into(), "YAML".into()]),
+            None,
+            "YAML",
+            None,
+        );
+        assert_eq!(
+            out,
+            "Question:\n\n### Styling\n\nWhich one?\n\nOptions: JSON, YAML\n\nAnswer: YAML"
+        );
+    }
+
+    #[test]
+    fn frame_batched_answer_separates_entries_with_a_blank_line() {
+        let payload = serde_json::json!([
+            { "question": "Which database?", "answer": "postgres" },
+            { "question": "Deploy now?", "answer": "yes" },
+        ])
+        .to_string();
+        let out = frame_batched_answer(&subs(), &payload);
+        assert_eq!(
+            out,
+            "Question:\n\nWhich database?\n\nOptions: postgres, sqlite\n\nAnswer: postgres\n\n\
+             Question:\n\nDeploy now?\n\nAnswer: yes\n"
+        );
     }
 
     #[test]

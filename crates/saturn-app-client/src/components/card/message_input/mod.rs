@@ -16,10 +16,9 @@ use markers::{pending_attachment_meta, resolve_markers, strip_marker};
 
 use crate::components::shell::question_answer::{
     can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
-    QuestionAnswerControls, DECLINE_ANSWER,
+    QuestionAnswerControls, QuestionText, DECLINE_ANSWER,
 };
 use crate::helpers::dom::{add_listener, revoke_object_urls, ListenerHandle};
-use crate::helpers::markdown::render_markdown;
 use crate::models::{
     AgentStatus, AskUserState, CurrentUserState, DraftsState, GraphState, ModelsState,
     PendingQuestion, PendingSendsState, TierModelsState, ToastKind, ToastState, UiState,
@@ -555,9 +554,9 @@ pub fn MessageInput(agent_id: String) -> Element {
                         sending: sending_answer,
                     }
                 } else {
-                    div {
+                    QuestionText {
+                        text: q_question.clone(),
                         class: "text-gray-200 text-xs mb-2 break-words",
-                        {render_markdown(&q_question)}
                     }
                     QuestionAnswerControls {
                         agent_id: q_agent,

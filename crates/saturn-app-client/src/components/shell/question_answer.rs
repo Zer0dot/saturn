@@ -9,6 +9,8 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::helpers::dom::{add_listener, ListenerHandle};
+use crate::helpers::format::truncate_text;
+use crate::helpers::markdown::{markdown_to_plain, render_markdown};
 use crate::models::{AskUserState, PendingSendsState, SubQuestion, ToastState};
 
 /// The answer the Dismiss button submits. Sent verbatim even for a batched ask;
@@ -84,6 +86,22 @@ pub(crate) fn nav_prev(current: usize) -> usize {
 pub(crate) fn nav_next(len: usize, current: usize) -> usize {
     let last = len.saturating_sub(1);
     (current + 1).min(last)
+}
+
+/// The agent's question text, markdown-rendered. Every surface that shows a
+/// question body routes it here, so they render and space it identically.
+#[component]
+pub(crate) fn QuestionText(text: String, class: String) -> Element {
+    rsx! {
+        // Trailing paragraph margin dropped: the wrapper owns the gap below.
+        div { class: "{class} [&>*:last-child]:mb-0", {render_markdown(&text)} }
+    }
+}
+
+/// Progress-chip label: markdown flattened first, so a chip never shows raw
+/// `**`/backtick syntax and the truncation budget counts visible characters.
+pub(crate) fn chip_label(question: &str) -> String {
+    truncate_text(&markdown_to_plain(question), 16)
 }
 
 /// Offset cream ring marking the current chip / keyboard-highlighted option —
@@ -1162,7 +1180,7 @@ pub(crate) fn BatchedQuestionForm(
                                 "{idx + 1}"
                             }
                         }
-                        span { "{crate::helpers::format::truncate_text(&sub.question, 16)}" }
+                        span { "{chip_label(&sub.question)}" }
                     }
                 }
             }
@@ -1174,9 +1192,9 @@ pub(crate) fn BatchedQuestionForm(
                     style: "letter-spacing: 0.12em;",
                     "QUESTION {cur + 1} OF {n}"
                 }
-                div {
+                QuestionText {
+                    text: cur_sub.question.clone(),
                     class: "text-gray-200 text-xs break-words font-medium",
-                    "{cur_sub.question}"
                 }
                 if !cur_sub.options.is_empty() {
                     div {
@@ -1287,6 +1305,101 @@ mod tests {
 
     fn answers(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn render_question_text(text: &str) -> String {
+        let text = text.to_string();
+        let mut dom = VirtualDom::new_with_props(
+            QuestionText,
+            QuestionTextProps {
+                text,
+                class: "text-xs".into(),
+            },
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    /// SSR the batch stepper the way an ask surface mounts it: the contexts it
+    /// reads come from `App`, so the test root has to provide them.
+    /// Never settle the tree past `rebuild_in_place` — flushing effects would
+    /// run the keydown `use_effect`, and `web_sys` panics off wasm.
+    fn render_batch(subs: &[(&str, &[&str])]) -> String {
+        #[component]
+        fn Root(subs: Vec<SubQuestion>) -> Element {
+            use_context_provider(|| Signal::new(AskUserState::default()));
+            use_context_provider(|| Signal::new(PendingSendsState::default()));
+            use_context_provider(|| Signal::new(ToastState::default()));
+            let sending = use_signal(|| false);
+            rsx! {
+                BatchedQuestionForm {
+                    agent_id: "agent-1".to_string(),
+                    callback_id: "cb-1".to_string(),
+                    sub_questions: subs.clone(),
+                    sending,
+                }
+            }
+        }
+
+        let subs = subs
+            .iter()
+            .map(|(q, opts)| SubQuestion {
+                question: (*q).to_string(),
+                options: opts.iter().map(|o| (*o).to_string()).collect(),
+            })
+            .collect();
+        let mut dom = VirtualDom::new_with_props(Root, RootProps { subs });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    // The batch stepper is the surface that showed raw markdown: its body must
+    // render elements and its chips must show flattened text.
+    #[test]
+    fn batch_stepper_renders_the_question_as_markdown() {
+        let html = render_batch(&[("Deploy **now** or `later`?", &[]), ("Region?", &[])]);
+        assert!(html.contains("<strong"), "{html}");
+        assert!(html.contains("<code"), "{html}");
+        assert!(!html.contains("**"), "{html}");
+        assert!(!html.contains('`'), "{html}");
+    }
+
+    #[test]
+    fn batch_chips_show_flattened_question_text() {
+        let html = render_batch(&[("**Which region** should we use?", &[]), ("Now?", &[])]);
+        assert!(html.contains("Which region sho..."), "{html}");
+    }
+
+    // Question bodies arrive as markdown; the ask surfaces must render it as
+    // elements, not print the source syntax.
+    #[test]
+    fn question_text_renders_markdown_elements() {
+        let html = render_question_text("Deploy **now** or `later`?");
+        assert!(html.contains("<strong"), "{html}");
+        assert!(html.contains("<code"), "{html}");
+        assert!(!html.contains("**"), "{html}");
+    }
+
+    #[test]
+    fn question_text_keeps_the_callers_classes() {
+        let html = render_question_text("plain");
+        assert!(html.contains("text-xs"), "{html}");
+        // The surrounding chrome owns the gap below the question body.
+        assert!(html.contains("last-child]:mb-0"), "{html}");
+    }
+
+    #[test]
+    fn chip_label_strips_markdown_before_truncating() {
+        // 16 visible chars of budget, spent on text rather than `**` markers.
+        assert_eq!(
+            chip_label("**Which region** should we use?"),
+            "Which region sho..."
+        );
+    }
+
+    #[test]
+    fn chip_label_leaves_short_plain_questions_alone() {
+        assert_eq!(chip_label("Region?"), "Region?");
     }
 
     #[test]

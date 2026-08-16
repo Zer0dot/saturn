@@ -1148,7 +1148,7 @@ async fn ask_user_response_is_framed_with_question_and_options() {
     let msg = body_json(resp).await;
     let payload = msg["payload"].as_str().unwrap();
     assert!(
-        payload.contains("Question: Which database?"),
+        payload.contains("Question:\n\nWhich database?"),
         "stored payload must include the original question, got: {payload}"
     );
     assert!(
@@ -1224,7 +1224,7 @@ async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
     assert_eq!(msg["msg_type"], "callback_response");
     let payload = msg["payload"].as_str().unwrap();
     assert!(
-        payload.contains("Question: Which database?") && payload.contains("Answer: postgres"),
+        payload.contains("Question:\n\nWhich database?") && payload.contains("Answer: postgres"),
         "combined response must pair Q1 to its answer, got: {payload}"
     );
     assert!(
@@ -1232,7 +1232,7 @@ async fn batched_ask_user_response_pairs_each_question_to_its_answer() {
         "per-question options must survive into the combined response, got: {payload}"
     );
     assert!(
-        payload.contains("Question: Deploy now?") && payload.contains("Answer: Yes, ship it"),
+        payload.contains("Question:\n\nDeploy now?") && payload.contains("Answer: Yes, ship it"),
         "combined response must pair Q2 to its answer, got: {payload}"
     );
 

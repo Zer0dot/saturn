@@ -15,6 +15,8 @@ pub enum MdNode {
     BlockQuote(Vec<MdNode>),
     List(bool, Vec<Vec<MdNode>>),
     ThematicBreak,
+    /// Raw HTML source, shown as preformatted text rather than parsed markup.
+    HtmlBlock(String),
     /// GFM table: per-column alignments, one header row, body rows × cells × inlines.
     Table {
         alignments: Vec<Alignment>,
@@ -71,12 +73,19 @@ enum Frame {
 
 struct TreeBuilder {
     stack: Vec<Frame>,
+    /// Inside an HTML comment that opened in an earlier event.
+    in_comment: bool,
+    /// Source swallowed by the open comment; re-emitted if it never closes,
+    /// so a stray `<!--` can't blank the rest of a question or a live stream.
+    open_comment: String,
 }
 
 impl TreeBuilder {
     fn new() -> Self {
         Self {
             stack: vec![Frame::Blocks(Vec::new())],
+            in_comment: false,
+            open_comment: String::new(),
         }
     }
 
@@ -102,7 +111,9 @@ impl TreeBuilder {
             }
             Event::HardBreak => self.push_inline(MdInline::HardBreak),
             Event::Rule => self.push_block(MdNode::ThematicBreak),
-            // Ignore HTML, math, footnotes, task list markers
+            Event::Html(h) => self.push_block_html(&h),
+            Event::InlineHtml(h) => self.push_inline_html(&h),
+            // Ignore math, footnotes, task list markers
             _ => {}
         }
     }
@@ -126,7 +137,7 @@ impl TreeBuilder {
             Tag::TableHead => Frame::TableHead(Vec::new()),
             Tag::TableRow => Frame::TableRow(Vec::new()),
             Tag::TableCell => Frame::TableCell(Vec::new()),
-            // Unhandled tags (image, etc.) — push a generic block container
+            // Unhandled tags (image, html block) — push a generic block container
             _ => Frame::Blocks(Vec::new()),
         };
         self.stack.push(frame);
@@ -253,6 +264,81 @@ impl TreeBuilder {
         }
     }
 
+    /// Inline HTML shows as its own source text, never markup: dropping it
+    /// would eat `<placeholder>`-shaped words out of agent-authored questions.
+    fn push_inline_html(&mut self, raw: &str) {
+        let text = self.strip_comments(raw);
+        if text.trim().is_empty() {
+            return;
+        }
+        if is_break_tag(text.trim()) {
+            self.push_inline(MdInline::HardBreak);
+        } else {
+            self.push_inline(MdInline::Text(text));
+        }
+    }
+
+    /// Block HTML shows as preformatted source. pulldown-cmark emits one event
+    /// per line, so consecutive lines merge into a single node.
+    fn push_block_html(&mut self, raw: &str) {
+        let text = self.strip_comments(raw);
+        self.emit_block_html(&text);
+    }
+
+    fn emit_block_html(&mut self, raw: &str) {
+        let text = raw.trim_end_matches('\n');
+        if text.trim().is_empty() {
+            return;
+        }
+        let target = match self.stack.last_mut() {
+            Some(Frame::Blocks(ref mut v)) | Some(Frame::BlockQuote(ref mut v)) => v,
+            Some(Frame::Item(ref mut v, _)) => v,
+            _ => return,
+        };
+        match target.last_mut() {
+            Some(MdNode::HtmlBlock(existing)) => {
+                existing.push('\n');
+                existing.push_str(text);
+            }
+            _ => target.push(MdNode::HtmlBlock(text.to_string())),
+        }
+    }
+
+    /// Comments never render. They can span several events, so the open state
+    /// carries across calls.
+    fn strip_comments(&mut self, raw: &str) -> String {
+        let mut out = String::new();
+        let mut rest = raw;
+        loop {
+            if self.in_comment {
+                match rest.find("-->") {
+                    Some(end) => {
+                        self.in_comment = false;
+                        self.open_comment.clear();
+                        rest = &rest[end + 3..];
+                    }
+                    None => {
+                        self.open_comment.push_str(rest);
+                        return out;
+                    }
+                }
+            } else {
+                match rest.find("<!--") {
+                    Some(start) => {
+                        out.push_str(&rest[..start]);
+                        self.in_comment = true;
+                        self.open_comment.push_str("<!--");
+                        rest = &rest[start + 4..];
+                    }
+                    None => {
+                        out.push_str(rest);
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
     fn push_block(&mut self, node: MdNode) {
         match self.stack.last_mut() {
             Some(Frame::Blocks(ref mut v)) | Some(Frame::BlockQuote(ref mut v)) => v.push(node),
@@ -263,6 +349,11 @@ impl TreeBuilder {
     }
 
     fn finish(mut self) -> Vec<MdNode> {
+        if self.in_comment {
+            let swallowed = std::mem::take(&mut self.open_comment);
+            self.in_comment = false;
+            self.emit_block_html(&swallowed);
+        }
         match self.stack.pop() {
             Some(Frame::Blocks(nodes)) => nodes,
             _ => Vec::new(),
@@ -335,6 +426,88 @@ pub fn render_markdown(input: &str) -> Element {
     render_blocks(&nodes)
 }
 
+/// Flatten markdown to plain text for chrome that can't host elements
+/// (chips, titles): markers dropped, link text kept, whitespace collapsed.
+pub fn markdown_to_plain(input: &str) -> String {
+    let nodes = parse_markdown_cached(input);
+    let mut out = String::new();
+    for node in nodes.iter() {
+        push_block_plain(node, &mut out);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn push_block_plain(node: &MdNode, out: &mut String) {
+    match node {
+        MdNode::Paragraph(inlines) | MdNode::Heading(_, inlines) => {
+            push_inlines_plain(inlines, out);
+            out.push(' ');
+        }
+        MdNode::CodeBlock(_, code) | MdNode::HtmlBlock(code) => {
+            out.push_str(code);
+            out.push(' ');
+        }
+        MdNode::BlockQuote(blocks) => {
+            for block in blocks {
+                push_block_plain(block, out);
+            }
+        }
+        MdNode::List(_, items) => {
+            for item in items {
+                for block in item {
+                    push_block_plain(block, out);
+                }
+            }
+        }
+        MdNode::ThematicBreak => {}
+        MdNode::Table { header, rows, .. } => {
+            for cell in header.iter().chain(rows.iter().flatten()) {
+                push_inlines_plain(cell, out);
+                out.push(' ');
+            }
+        }
+    }
+}
+
+fn push_inlines_plain(inlines: &[MdInline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            MdInline::Text(t) => out.push_str(t),
+            MdInline::Code(c) => out.push_str(c),
+            MdInline::Strong(children)
+            | MdInline::Emphasis(children)
+            | MdInline::Link(_, children) => push_inlines_plain(children, out),
+            MdInline::SoftBreak | MdInline::HardBreak => out.push(' '),
+        }
+    }
+}
+
+/// Schemes a rendered link may carry. Scheme-less (relative, fragment) URLs
+/// are safe; anything else — `javascript:`, `data:`, `vbscript:` — is not.
+const SAFE_URL_SCHEMES: [&str; 4] = ["http", "https", "mailto", "tel"];
+
+/// Whether a markdown link target is safe to put in an `href`. Default-deny:
+/// a scheme that isn't allowlisted — including one padded with the whitespace
+/// browsers ignore, like `java\nscript:` — never matches.
+fn is_safe_href(url: &str) -> bool {
+    let url = url.trim();
+    let Some(colon) = url.find(':') else {
+        return true;
+    };
+    // A `:` after the path/query/fragment start isn't a scheme separator.
+    if url[..colon].contains(['/', '?', '#']) {
+        return true;
+    }
+    let scheme = url[..colon].to_ascii_lowercase();
+    SAFE_URL_SCHEMES.contains(&scheme.as_str())
+}
+
+/// `<br>` in any spelling — the only line-break mechanism inside a table cell.
+fn is_break_tag(tag: &str) -> bool {
+    let squeezed: String = tag.chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(squeezed.to_ascii_lowercase().as_str(), "<br>" | "<br/>")
+}
+
 fn render_blocks(nodes: &[MdNode]) -> Element {
     rsx! {
         for (i, node) in nodes.iter().enumerate() {
@@ -348,6 +521,11 @@ fn render_block(node: &MdNode, key: usize) -> Element {
         MdNode::Paragraph(inlines) => rsx! {
             p { key: "{key}", class: "mb-2 leading-relaxed",
                 {render_inlines(inlines)}
+            }
+        },
+        MdNode::HtmlBlock(source) => rsx! {
+            div { key: "{key}", class: "mb-2 leading-relaxed whitespace-pre-wrap break-words",
+                "{source}"
             }
         },
         MdNode::Heading(level, inlines) => {
@@ -497,6 +675,13 @@ fn render_inline(inline: &MdInline, key: usize) -> Element {
             }
         },
         MdInline::Link(url, children) => {
+            // Markdown here is model- and agent-authored: an unsafe scheme
+            // renders as inert text so no click can execute in our origin.
+            if !is_safe_href(url) {
+                return rsx! {
+                    span { key: "{key}", {render_inlines(children)} }
+                };
+            }
             let href = url.clone();
             rsx! {
                 a {
@@ -511,6 +696,237 @@ fn render_inline(inline: &MdInline, key: usize) -> Element {
         }
         MdInline::SoftBreak => rsx! { " " },
         MdInline::HardBreak => rsx! { br { key: "{key}" } },
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[component]
+    fn Md(text: String) -> Element {
+        render_markdown(&text)
+    }
+
+    fn render(text: &str) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            Md,
+            MdProps {
+                text: text.to_string(),
+            },
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn safe_links_render_as_anchors() {
+        let html = render("[docs](https://example.com/x)");
+        assert!(html.contains("href=\"https://example.com/x\""), "{html}");
+    }
+
+    // pulldown-cmark entity-decodes destinations before we see them, so the
+    // sanitizer must run on the decoded form.
+    #[test]
+    fn entity_encoded_scheme_is_still_rejected() {
+        let html = render("[click me](&#106;avascript:alert&lpar;1&rpar;)");
+        assert!(!html.contains("<a"), "{html}");
+        assert!(!html.contains("javascript:"), "{html}");
+    }
+
+    // Escaped, so the source shows and no markup reaches the DOM.
+    #[test]
+    fn html_shaped_text_survives_as_escaped_text() {
+        let html = render("Delete <all-branches> or <stale-only>?");
+        assert!(html.contains("&#60;all-branches&#62;"), "{html}");
+        assert!(html.contains("&#60;stale-only&#62;"), "{html}");
+        assert!(!html.contains("<all-branches>"), "{html}");
+    }
+
+    #[test]
+    fn block_level_html_survives_as_escaped_text() {
+        let html = render("<div>pick one</div>");
+        assert!(html.contains("&#60;div&#62;pick one"), "{html}");
+        assert!(!html.contains("<div>"), "{html}");
+    }
+
+    // One preformatted node for the whole block, not a paragraph per line.
+    #[test]
+    fn multi_line_html_block_renders_as_one_node() {
+        let html = render("<div>\n  <span>one</span>\n</div>");
+        assert_eq!(html.matches("whitespace-pre-wrap").count(), 1, "{html}");
+        assert!(html.contains("&#60;span&#62;one"), "{html}");
+    }
+
+    #[test]
+    fn br_becomes_a_line_break() {
+        for source in ["one<br>two", "one<br/>two", "one<br />two", "one<BR >two"] {
+            let html = render(source);
+            assert!(html.contains("<br"), "{source}: {html}");
+            assert!(!html.contains("&#60;br"), "{source}: {html}");
+        }
+    }
+
+    // An unclosed comment swallows the rest of the document in CommonMark; the
+    // text still has to reach the reader, mid-stream included.
+    #[test]
+    fn an_unterminated_comment_keeps_its_text() {
+        let html = render("<!-- start\n\nvisible after");
+        assert!(html.contains("&#60;!-- start"), "{html}");
+        assert!(html.contains("visible after"), "{html}");
+    }
+
+    // A closed comment leaves nothing behind for the next one to carry.
+    #[test]
+    fn a_closed_comment_does_not_prefix_a_later_unterminated_one() {
+        let html = render("<!-- one -->\n\ntext\n\n<!-- two");
+        assert!(!html.contains("one"), "{html}");
+        assert!(html.contains("&#60;!-- two"), "{html}");
+        assert_eq!(html.matches("&#60;!--").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn comments_never_render() {
+        let inline = render("Deploy <!-- internal note --> now?");
+        assert!(!inline.contains("internal note"), "{inline}");
+        assert!(inline.contains("Deploy"), "{inline}");
+        assert!(inline.contains("now?"), "{inline}");
+
+        let multi_line = render("<!-- line one\nline two -->\n\nvisible");
+        assert!(!multi_line.contains("line one"), "{multi_line}");
+        assert!(!multi_line.contains("line two"), "{multi_line}");
+        assert!(multi_line.contains("visible"), "{multi_line}");
+    }
+
+    // Alt text belongs to the image, so it must not leak out as a sibling block.
+    #[test]
+    fn image_alt_text_stays_out_of_the_document() {
+        let html = render("- text ![altbody <x> b](u) more");
+        assert!(!html.contains("altbody"), "{html}");
+        assert!(!html.contains("&#60;x&#62;"), "{html}");
+        assert!(html.contains("text"), "{html}");
+        assert!(html.contains("more"), "{html}");
+    }
+
+    #[test]
+    fn unsafe_links_render_as_inert_text() {
+        let html = render("[click me](javascript:alert(1))");
+        assert!(!html.contains("<a"), "{html}");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(html.contains("click me"), "{html}");
+    }
+}
+
+#[cfg(test)]
+mod href_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_targets_stay_linked() {
+        for url in [
+            "https://example.com/x?y=1#z",
+            "http://example.com",
+            "mailto:a@b.c",
+            "tel:+15551234",
+            "/relative/path",
+            "#anchor",
+            "docs/page.md",
+            "./a:b/c",
+        ] {
+            assert!(is_safe_href(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn script_bearing_schemes_are_rejected() {
+        for url in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_safe_href(url), "{url}");
+        }
+    }
+
+    // Browsers ignore whitespace/control chars inside a scheme, so `java\nscript:`
+    // navigates; default-deny rejects it without normalizing first.
+    #[test]
+    fn whitespace_smuggled_schemes_are_rejected() {
+        assert!(!is_safe_href("java\nscript:alert(1)"));
+        assert!(!is_safe_href("  javascript\t:alert(1)"));
+        assert!(!is_safe_href("java\u{0}script:alert(1)"));
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::*;
+
+    #[test]
+    fn inline_markers_are_dropped_and_text_kept() {
+        assert_eq!(
+            markdown_to_plain("**Deploy** the `edge` app to *Fly*?"),
+            "Deploy the edge app to Fly?"
+        );
+    }
+
+    #[test]
+    fn link_keeps_its_label_not_its_url() {
+        assert_eq!(
+            markdown_to_plain("See [the runbook](https://example.com/runbook)"),
+            "See the runbook"
+        );
+    }
+
+    // Chips label block-HTML questions from the same source text.
+    #[test]
+    fn html_block_source_reaches_plain_text() {
+        assert_eq!(
+            markdown_to_plain("<section>\npick one\n</section>"),
+            "<section> pick one </section>"
+        );
+    }
+
+    #[test]
+    fn html_shaped_words_are_kept() {
+        assert_eq!(
+            markdown_to_plain("Delete <all-branches> or <stale-only>?"),
+            "Delete <all-branches> or <stale-only>?"
+        );
+    }
+
+    #[test]
+    fn blocks_and_list_items_join_on_one_line() {
+        assert_eq!(
+            markdown_to_plain("## Pick one\n\n- alpha\n- beta\n"),
+            "Pick one alpha beta"
+        );
+    }
+
+    #[test]
+    fn code_blocks_and_quotes_keep_their_text() {
+        assert_eq!(
+            markdown_to_plain("> quoted ask\n\n```sh\ncargo test\n```"),
+            "quoted ask cargo test"
+        );
+    }
+
+    #[test]
+    fn table_cells_and_rules_flatten() {
+        assert_eq!(
+            markdown_to_plain("| a | b |\n| - | - |\n| 1 | 2 |\n\n---\n"),
+            "a b 1 2"
+        );
+    }
+
+    #[test]
+    fn breaks_and_runs_of_whitespace_collapse() {
+        assert_eq!(
+            markdown_to_plain("one\ntwo   three  \nfour"),
+            "one two three four"
+        );
     }
 }
 

@@ -7,10 +7,9 @@ use wasm_bindgen::JsCast;
 
 use super::question_answer::{
     can_answer_question, is_credential_purpose, submit_user_answer, BatchedQuestionForm,
-    QuestionAnswerControls, DECLINE_ANSWER,
+    QuestionAnswerControls, QuestionText, DECLINE_ANSWER,
 };
 use crate::helpers::dom::{add_listener, ListenerHandle};
-use crate::helpers::markdown::render_markdown;
 use crate::models::{
     AskUserState, CurrentUserState, PendingSendsState, ToastState, UiState, UsersState,
 };
@@ -306,9 +305,9 @@ fn QuestionCard(
 
             // Single-question body; batches use the grouped form below instead.
             if !is_batch {
-                div {
+                QuestionText {
+                    text: question.clone(),
                     class: "text-gray-200 text-xs mb-3 break-words",
-                    {render_markdown(&question)}
                 }
             }
 

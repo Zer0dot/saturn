@@ -53,6 +53,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 js-sys = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }
 
+[dev-dependencies]
+dioxus-ssr = "0.7.9"
+
 [features]
 default = ["web"]
 web = ["dioxus/web"]

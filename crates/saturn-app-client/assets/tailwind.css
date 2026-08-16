@@ -2524,6 +2524,11 @@
       display: flex;
     }
   }
+  .\[\&\>\*\:last-child\]\:mb-0 {
+    &>*:last-child {
+      margin-bottom: calc(var(--spacing) * 0);
+    }
+  }
 }
 .rounded {
   border-radius: 2px;
