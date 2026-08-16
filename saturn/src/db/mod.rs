@@ -26,7 +26,7 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<SqlitePool, sqlx::Er
 /// Highest migration id this binary applies; canvas-import rejects DBs with
 /// a higher `schema_migrations` max (migrations are forward-only). Keep in
 /// sync with the list in [`run_migrations`].
-pub const LATEST_MIGRATION_ID: i64 = 20;
+pub const LATEST_MIGRATION_ID: i64 = 21;
 
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Tracked so re-runs skip applied ALTERs (SQLite lacks IF-NOT-EXISTS).
@@ -85,6 +85,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             20,
             include_str!("../../migrations/020_agent_host_grant.sql"),
         ),
+        (21, include_str!("../../migrations/021_codex_oauth.sql")),
     ];
 
     for (id, schema) in migrations {
@@ -121,9 +122,10 @@ mod tests {
             .connect_with(SqliteConnectOptions::new().filename(":memory:"))
             .await
             .unwrap();
-        // Minimal stubs for the tables later data migrations (016, 018) touch.
+        // Minimal stubs for the tables later data migrations touch.
         sqlx::raw_sql(
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE agents (id TEXT PRIMARY KEY, model TEXT, skill_scout_model TEXT);
              CREATE TABLE skills (id TEXT PRIMARY KEY, model TEXT);
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -163,6 +165,7 @@ mod tests {
             .unwrap();
         sqlx::raw_sql(
             "CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE agents (id TEXT PRIMARY KEY);
              CREATE TABLE messages (
                  id TEXT PRIMARY KEY, to_agent TEXT NOT NULL, msg_type TEXT NOT NULL,
@@ -324,6 +327,7 @@ mod tests {
                  FOREIGN KEY (agent_id) REFERENCES agents(id)
              );
              CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE custom_providers (id TEXT PRIMARY KEY);
              CREATE TABLE messages (id TEXT PRIMARY KEY, msg_type TEXT NOT NULL);
              INSERT INTO agents (id) VALUES ('a1');",
         )

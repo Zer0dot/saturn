@@ -78,6 +78,10 @@ struct Cli {
     /// 8). Grows an existing image in place; shrinking is refused.
     #[arg(long = "size", global = true, value_name = "GIB")]
     data_size_gib: Option<u64>,
+    /// Don't forward the ChatGPT sign-in callback port, freeing host :1455 for
+    /// the `codex` CLI (overrides SATURN_CODEX_OAUTH; on by default).
+    #[arg(long = "no-codex-oauth", global = true)]
+    no_codex_oauth: bool,
     /// Print the installed image's version (recorded at pull, refreshed by
     /// `update`).
     #[arg(short = 'V', long, global = true)]
@@ -134,6 +138,7 @@ fn main() -> Result<()> {
         cli.tool_rounds,
         cli.max_concurrent,
         cli.data_size_gib,
+        cli.no_codex_oauth,
     )?;
 
     // After cfg resolution: the record lives beside the rootfs the cfg locates.

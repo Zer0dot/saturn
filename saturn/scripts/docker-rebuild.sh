@@ -81,11 +81,26 @@ if docker ps -a --format '{{.Names}}' | grep -q "^${CONTAINER}$"; then
   docker rm -f "$CONTAINER" >/dev/null
 fi
 
+# OpenAI's Codex client registration pins the redirect to localhost:1455, so
+# the host port must reach the guest listener. Publishing a busy port would
+# fail the whole run, so drop the feature instead — same call the selfhost
+# launcher makes. Set CODEX_OAUTH=0 to opt out.
+CODEX_ARGS=()
+if [[ "${CODEX_OAUTH:-1}" == "1" ]]; then
+  if (exec 3<>/dev/tcp/127.0.0.1/1455) 2>/dev/null; then
+    exec 3<&- 3>&-
+    echo "==> port 1455 is in use (a running \`codex login\`?) — ChatGPT sign-in off"
+  else
+    CODEX_ARGS=(-p "127.0.0.1:1455:1455" -e SATURN_SELFHOST__CODEX_OAUTH=true)
+  fi
+fi
+
 echo "==> Starting container $CONTAINER"
 # No --restart: entrypoint.sh's ROLE=runtime supervisor relaunches saturn
 # in-place on the canvas-import exit (75); a genuine crash exits visibly.
 docker run -d \
   -p "${PORT}:3000" \
+  "${CODEX_ARGS[@]}" \
   -v "${DATA_VOLUME}:/app/data" \
   -v "${UPLOADS_VOLUME}:/app/uploads" \
   -v "${WORKSPACE_VOLUME}:/workspace" \

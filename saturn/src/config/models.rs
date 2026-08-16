@@ -27,6 +27,18 @@ impl Config {
         alias.to_string()
     }
 
+    /// Whether `<adapter>::<model>` is already minted by a built-in or
+    /// operator entry. A custom row minting the same name loses the override
+    /// slot to it and then dispatches on that entry's key — the wrong account
+    /// pays, and the user's own endpoint is never called.
+    pub fn genai_name_is_reserved(&self, genai_name: &str) -> bool {
+        BUILTIN_MODELS.iter().any(|m| m.genai_name == genai_name)
+            || self
+                .merged_models()
+                .values()
+                .any(|mc| format!("{}::{}", mc.adapter, mc.model_name) == genai_name)
+    }
+
     /// True if `value` is a known built-in id/genai_name, operator `[models.*]`
     /// entry, or namespaced genai name — catches typos before dispatch.
     pub fn is_valid_model_value(&self, value: &str) -> bool {
@@ -84,6 +96,10 @@ pub struct ModelOverride {
     /// Decrypted key for a DB-backed custom-provider model; in-memory only,
     /// takes precedence over every other auth branch.
     pub resolved_key: Option<String>,
+    /// The model is registered but withheld this boot (its OAuth sign-in is
+    /// off). Present-and-denied rather than absent: absence would fall through
+    /// to the adapter's BYOK slot and bill the user's own account.
+    pub deny: bool,
 }
 
 impl std::fmt::Debug for ModelOverride {
@@ -392,24 +408,43 @@ pub fn build_models_overrides(models: &HashMap<String, ModelConfig>) -> ModelOve
                     api_key_env: mc.api_key_env.clone(),
                     byok_provider: mc.byok_provider,
                     resolved_key: None,
+                    deny: false,
                 },
             )
         })
         .collect()
 }
 
-/// Overlay DB-backed custom-model overrides onto `base`. Built-in/operator
-/// entries win on `genai_name` collision — a custom provider can't shadow e.g. `kimi-k3`.
+/// Overlay DB-backed custom-model overrides onto `base`. A built-in or
+/// operator entry that names a key source wins on `genai_name` collision — a
+/// custom provider can't shadow e.g. `kimi-k3`.
 pub fn overlay_custom_models(base: &mut ModelOverridesMap, custom: Vec<(String, ModelOverride)>) {
     for (genai_name, ovr) in custom {
-        base.entry(genai_name).or_insert(ovr);
+        match base.get(&genai_name) {
+            // An incumbent naming no key source at all would dispatch on the
+            // adapter's BYOK slot — the wrong account pays for a model only
+            // the custom row can authenticate.
+            Some(held)
+                if held.resolved_key.is_none()
+                    && held.api_key_env.is_none()
+                    && held.byok_provider.is_none() =>
+            {
+                tracing::warn!(model = %genai_name, "keyless model entry replaced by the custom provider that owns the credential");
+                base.insert(genai_name, ovr);
+            }
+            Some(_) => {}
+            None => {
+                base.insert(genai_name, ovr);
+            }
+        }
     }
 }
 
 /// Shared detail fragment for "unknown model value" API errors — single
 /// copy so wording can't drift across surfaces.
 pub const UNKNOWN_MODEL_VALUE_DETAIL: &str =
-    "does not match any known alias or namespaced genai model name";
+    "is not a built-in model, an operator-configured one, or a model of a \
+     registered custom provider";
 
 #[cfg(test)]
 mod tests {
@@ -531,6 +566,79 @@ mod tests {
         assert!(map["openai::glm-5.1"].resolved_key.is_some());
     }
 
+    /// A keyless incumbent resolves to the adapter's BYOK slot, so leaving it
+    /// in place bills the user's own key for the custom provider's model.
+    #[test]
+    fn a_keyless_entry_loses_to_the_custom_row_that_owns_the_credential() {
+        let mut map = ModelOverridesMap::new();
+        map.insert(
+            "openai_resp::gpt-5.5".to_string(),
+            ModelOverride {
+                endpoint: Some("https://somewhere.example/".to_string()),
+                ..Default::default()
+            },
+        );
+        let custom = vec![(
+            "openai_resp::gpt-5.5".to_string(),
+            ModelOverride {
+                resolved_key: Some("subscription-token".to_string()),
+                endpoint: Some("https://chatgpt.com/backend-api/codex/".to_string()),
+                ..Default::default()
+            },
+        )];
+
+        overlay_custom_models(&mut map, custom);
+
+        let entry = &map["openai_resp::gpt-5.5"];
+        assert_eq!(entry.resolved_key.as_deref(), Some("subscription-token"));
+        assert_eq!(
+            entry.endpoint.as_deref(),
+            Some("https://chatgpt.com/backend-api/codex/")
+        );
+    }
+
+    /// An operator entry naming a key source is deliberate config; a custom
+    /// row must not hijack it just because it carries a decrypted key.
+    #[test]
+    fn an_operator_entry_with_a_key_source_survives_the_collision() {
+        let mut map = ModelOverridesMap::new();
+        for (name, held) in [
+            (
+                "openai::by-env",
+                ModelOverride {
+                    api_key_env: Some("OPERATOR_KEY".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai::by-slot",
+                ModelOverride {
+                    byok_provider: Some(ProviderName::Moonshot),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            map.insert(name.to_string(), held);
+        }
+        let custom: Vec<(String, ModelOverride)> = ["openai::by-env", "openai::by-slot"]
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    ModelOverride {
+                        resolved_key: Some("custom-key".to_string()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+
+        overlay_custom_models(&mut map, custom);
+
+        assert!(map["openai::by-env"].resolved_key.is_none());
+        assert!(map["openai::by-slot"].resolved_key.is_none());
+    }
+
     #[test]
     fn is_valid_model_value_accepts_every_builtin_id() {
         let cfg = Config::default();
@@ -556,11 +664,18 @@ mod tests {
         }
     }
 
+    /// `<adapter>::<model>` is the only reachable pin form for BYOK providers
+    /// with no built-in registry rows (OpenAI, Groq, Gemini, …), and it is
+    /// documented as such — it must stay valid on its own.
     #[test]
-    fn is_valid_model_value_accepts_namespaced_genai_name() {
+    fn is_valid_model_value_accepts_a_bare_namespaced_name() {
         let cfg = Config::default();
         assert!(cfg.is_valid_model_value("openai::gpt-4o"));
-        assert!(cfg.is_valid_model_value("anthropic::claude-opus-4-7"));
+        assert!(cfg.is_valid_model_value("groq::llama-3.3-70b"));
+        assert!(
+            cfg.is_valid_model_value("openai::kimi-k3"),
+            "a built-in namespaced genai_name stays pinnable"
+        );
     }
 
     #[test]

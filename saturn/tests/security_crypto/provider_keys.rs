@@ -485,6 +485,7 @@ fn build_overrides(
                     api_key_env: env.map(str::to_string),
                     byok_provider: None,
                     resolved_key: None,
+                    deny: false,
                 },
             )
         })
@@ -808,6 +809,7 @@ fn pre_llm_gate_passes_when_custom_api_key_env_routes_through_mapped_adapter() {
             api_key_env: Some("MOONSHOT_API_KEY".to_string()),
             byok_provider: None,
             resolved_key: None,
+            deny: false,
         },
     );
     let keys = empty_keys();
@@ -830,6 +832,7 @@ fn pre_llm_gate_still_halts_for_mapped_adapter_without_custom_env_override() {
             api_key_env: None,
             byok_provider: None,
             resolved_key: None,
+            deny: false,
         },
     );
     let keys = empty_keys();
@@ -961,6 +964,7 @@ fn kimi_alias_overrides() -> HashMap<String, saturn::config::ModelOverride> {
             api_key_env: None,
             byok_provider: Some(ProviderName::Moonshot),
             resolved_key: None,
+            deny: false,
         },
     );
     overrides

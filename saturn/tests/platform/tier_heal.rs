@@ -211,10 +211,18 @@ async fn deleting_last_key_leaves_tiers_alone() {
 async fn builtin_collision_custom_model_is_not_a_candidate() {
     let (app, _pool, cookie) = crate::common::test_app_authed().await;
     let id = create_custom_provider(&app, &cookie, "Kimi Mirror").await;
-    // genai_name openai::kimi-k2.6 collides with the built-in — the override
-    // map keeps the built-in (Moonshot BYOK slot, keyless), so despite the
-    // provider row's key this model cannot dispatch and must not be healed to.
-    add_custom_model(&app, &cookie, &id, "kimi-k2.6", None).await;
+    // genai_name openai::kimi-k2.6 collides with the built-in, which keeps the
+    // override slot — the row would spend the Moonshot BYOK key and never
+    // reach this provider, so registering it is refused outright.
+    let resp = post_json(
+        app.clone(),
+        &format!("{CUSTOM_PROVIDERS}/{id}/models"),
+        &cookie,
+        serde_json::json!({ "model_id": "kimi-k2.6", "display_label": "kimi-k2.6" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
     assert_eq!(
         tiers(&app, &cookie).await,
         (

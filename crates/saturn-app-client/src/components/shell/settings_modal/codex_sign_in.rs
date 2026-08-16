@@ -1,0 +1,150 @@
+//! ChatGPT (Codex) sign-in wiring — self-host only. No UI of its own: the
+//! add-provider catalog offers the sign-in, and once connected the managed
+//! provider row in the list carries Disconnect like any other provider.
+
+use dioxus::prelude::*;
+
+use crate::helpers::errors::report_api_error;
+use crate::models::{CodexStatus, ToastKind, ToastState};
+use crate::net::api;
+
+/// How often the pending-login poll re-checks; the callback lands out-of-band
+/// on another port, so there is no response to await.
+const POLL_MS: u32 = 2000;
+/// Give up polling well before the runtime drops the pending login (10 min).
+const POLL_LIMIT: u32 = 240;
+
+/// Sign-in status, refetched on every `reload` tick. `None` means the runtime
+/// does not expose the routes at all — the hosted build, where the catalog
+/// must not offer a per-user subscription login.
+pub fn use_codex_status(reload: Signal<u32>) -> Signal<Option<CodexStatus>> {
+    let mut status = use_signal(|| None::<CodexStatus>);
+    use_effect(move || {
+        let _ = reload();
+        wasm_bindgen_futures::spawn_local(async move {
+            // An error (or a missing route) reads as "not available"; the
+            // catalog simply omits the entry.
+            if let Ok(s) = api::fetch_codex_status().await {
+                if let Ok(mut w) = status.try_write() {
+                    *w = s;
+                }
+            }
+        });
+    });
+    status
+}
+
+/// Open the consent tab, then poll until the out-of-band callback lands.
+///
+/// Every post-`.await` touch of a signal goes through `try_write`: closing
+/// Settings mid-flight drops the scope while these futures are still
+/// scheduled, and a hard write would panic.
+pub fn start_sign_in(
+    status: Signal<Option<CodexStatus>>,
+    mut waiting: Signal<bool>,
+    reload: Signal<u32>,
+    mut toasts: Signal<ToastState>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        match api::start_codex_login().await {
+            Ok(url) => {
+                if open_consent_tab(&url, &mut toasts) {
+                    let _ = waiting.try_write().map(|mut w| *w = true);
+                    if let PollOutcome::TimedOut =
+                        poll_until_connected(status, waiting, reload).await
+                    {
+                        toasts.write().push(
+                            ToastKind::Error,
+                            "ChatGPT sign-in timed out. Try again.".to_string(),
+                        );
+                    }
+                }
+            }
+            Err(e) => report_api_error(&mut toasts, "Start ChatGPT sign-in", &e),
+        }
+    });
+}
+
+pub fn disconnect(mut reload: Signal<u32>, mut toasts: Signal<ToastState>) {
+    wasm_bindgen_futures::spawn_local(async move {
+        match api::logout_codex().await {
+            Ok(()) => {
+                let _ = reload.try_write().map(|mut r| *r += 1);
+            }
+            Err(e) => report_api_error(&mut toasts, "Disconnect ChatGPT", &e),
+        }
+    });
+}
+
+/// Popups are blocked unless the click is still the current user gesture, so
+/// this must run before any `.await`. Falls back to a copyable toast.
+fn open_consent_tab(url: &str, toasts: &mut Signal<ToastState>) -> bool {
+    let opened = web_sys::window().and_then(|w| w.open_with_url_and_target(url, "_blank").ok());
+    if opened.flatten().is_none() {
+        toasts.write().push(
+            ToastKind::Error,
+            format!("Popup blocked — open this to finish signing in: {url}"),
+        );
+        return false;
+    }
+    true
+}
+
+async fn poll_until_connected(
+    mut status: Signal<Option<CodexStatus>>,
+    mut waiting: Signal<bool>,
+    mut reload: Signal<u32>,
+) -> PollOutcome {
+    for _ in 0..POLL_LIMIT {
+        gloo_timers::future::TimeoutFuture::new(POLL_MS).await;
+        if waiting.try_read().map(|w| !*w).unwrap_or(true) {
+            return PollOutcome::Abandoned;
+        }
+        if let Ok(Some(s)) = api::fetch_codex_status().await {
+            if login_landed(&s) {
+                if status.try_write().map(|mut w| *w = Some(s)).is_err() {
+                    return PollOutcome::Abandoned;
+                }
+                let _ = waiting.try_write().map(|mut w| *w = false);
+                let _ = reload.try_write().map(|mut r| *r += 1);
+                return PollOutcome::Connected;
+            }
+        }
+    }
+    let _ = waiting.try_write().map(|mut w| *w = false);
+    PollOutcome::TimedOut
+}
+
+/// Whether the credential the user is waiting on has landed. A re-login
+/// starts out already connected, so the expired flag clearing — not
+/// `connected` — is what says the new one arrived.
+fn login_landed(s: &CodexStatus) -> bool {
+    s.connected && !s.needs_relogin
+}
+
+/// Why the poll stopped; only `TimedOut` owes the user an explanation.
+enum PollOutcome {
+    Connected,
+    TimedOut,
+    Abandoned,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(connected: bool, needs_relogin: bool) -> CodexStatus {
+        CodexStatus {
+            connected,
+            needs_relogin,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_re_login_is_not_done_until_the_expired_flag_clears() {
+        assert!(login_landed(&status(true, false)));
+        assert!(!login_landed(&status(true, true)));
+        assert!(!login_landed(&status(false, false)));
+    }
+}

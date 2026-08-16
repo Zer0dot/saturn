@@ -151,13 +151,23 @@ pub async fn get_tier_settings(
     pool: &SqlitePool,
     config: &crate::config::Config,
     discovered: &crate::model_discovery::DiscoveredModels,
+    custom: &crate::config::ModelOverridesMap,
 ) -> Result<crate::config::ResolvedTiers, sqlx::Error> {
+    // A withheld model is absent from `custom` but still registered; keeping
+    // its alias means a transient sign-in outage doesn't silently rewrite the
+    // tier the user chose.
+    let registered: std::collections::HashSet<String> = super::all_custom_model_names(pool)
+        .await?
+        .into_iter()
+        .collect();
     let cheap = resolve_or_fallback(
         pool,
         TIER_KEY_CHEAP,
         &config.tiers.cheap,
         config,
         discovered,
+        custom,
+        &registered,
     )
     .await?;
     let normal = resolve_or_fallback(
@@ -166,6 +176,8 @@ pub async fn get_tier_settings(
         &config.tiers.normal,
         config,
         discovered,
+        custom,
+        &registered,
     )
     .await?;
     let powerful = resolve_or_fallback(
@@ -174,6 +186,8 @@ pub async fn get_tier_settings(
         &config.tiers.powerful,
         config,
         discovered,
+        custom,
+        &registered,
     )
     .await?;
     let default_tier = match get_setting(pool, TIER_KEY_DEFAULT).await? {
@@ -224,11 +238,15 @@ async fn resolve_or_fallback(
     config_default: &str,
     config: &crate::config::Config,
     discovered: &crate::model_discovery::DiscoveredModels,
+    custom: &crate::config::ModelOverridesMap,
+    registered: &std::collections::HashSet<String>,
 ) -> Result<String, sqlx::Error> {
     let stored = get_setting(pool, key).await?;
     let alias = match stored {
         Some(value)
             if config.is_valid_model_value(&value)
+                || custom.contains_key(&value)
+                || registered.contains(&value)
                 || crate::model_discovery::find_discovered(discovered, &value).is_some() =>
         {
             value

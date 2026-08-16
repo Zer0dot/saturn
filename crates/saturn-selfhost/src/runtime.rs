@@ -129,10 +129,11 @@ pub struct VmSpec {
     pub rootfs: PathBuf,
     pub cpus: u32,
     pub mem_mib: u32,
-    /// `(host, guest)` TCP forward — guest `:8080` (Caddy) reachable on the host.
+    /// `(host, guest)` TCP forwards — guest `:8080` (Caddy) reachable on the
+    /// host, plus the Codex OAuth callback port when it could be reserved.
     /// Realized by the net backend (passt `-t` / gvproxy's expose API), because
     /// `krun_set_port_map` returns `-ENOTSUP` once a net device is added.
-    pub port_map: (u16, u16),
+    pub port_maps: Vec<(u16, u16)>,
     /// Host-side userspace network backend. A real net device gives the guest its
     /// own netns (so `127.0.0.1` stays guest-internal — no TSI host-loopback
     /// leak); the backend libkrun attaches to differs per platform.
@@ -327,7 +328,7 @@ mod tests {
                 rootfs: PathBuf::new(),
                 cpus: 1,
                 mem_mib: 1,
-                port_map: (1, 1),
+                port_maps: vec![(1, 1)],
                 net: NetSpec::Passt(PasstSpec {
                     bin: PathBuf::from("passt"),
                     sock: PathBuf::from("/run/passt.sock"),

@@ -122,7 +122,7 @@ async fn build_app(
     let pool = test_pool().await;
     let (events_tx, _) = broadcast::channel::<SystemEvent>(1024);
     let cfg = Arc::new(cfg);
-    let tiers = saturn::db::get_tier_settings(&pool, &cfg, &Vec::new())
+    let tiers = saturn::db::get_tier_settings(&pool, &cfg, &Vec::new(), &Default::default())
         .await
         .expect("get_tier_settings must succeed on a fresh test DB");
     let dispatcher_cap = saturn::db::get_dispatcher_cap(&pool, &cfg)
@@ -157,6 +157,7 @@ async fn build_app(
         discovered_models: Arc::new(std::sync::RwLock::new(Vec::new())),
         github_reconcile: saturn::github_reconcile::ReconcileCache::new(),
         github_pat_reconcile: saturn::github_reconcile::PatReconcileCache::new(),
+        codex_login: saturn::api::auth_codex::CodexLoginState::default(),
     };
     (router(state.clone()), pool, events_tx, watcher, state)
 }

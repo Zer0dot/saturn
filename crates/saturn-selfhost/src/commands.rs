@@ -20,6 +20,10 @@ use crate::secrets::Secrets;
 /// Guest port Caddy listens on inside the tenant image.
 const GUEST_PORT: u16 = 8080;
 
+/// Codex OAuth callback port. Fixed by OpenAI's client registration, so the
+/// forward is host:1455 -> guest:1455 or the sign-in cannot work at all.
+const CODEX_CALLBACK_PORT: u16 = 1455;
+
 /// Assemble the full boot spec from config + secrets + the unpacked rootfs.
 ///
 /// The env list and entrypoint are the load-bearing contract with the tenant
@@ -36,7 +40,43 @@ const GUEST_PORT: u16 = 8080;
 /// guest kernel cmdline, so the secrets are staged into a `0600` file on
 /// [`VmSpec::boot_env`] and sourced by the init preamble instead.
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
-    build_vm_spec_for(cfg, secrets, rootfs, std::env::consts::OS)
+    let mut cfg = cfg.clone();
+    // Short-circuit: don't probe the port when the feature is already off.
+    cfg.codex_oauth = cfg.codex_oauth
+        && codex_survives_port_check(true, crate::health::port_in_use(CODEX_CALLBACK_PORT));
+    build_vm_spec_for(&cfg, secrets, rootfs, std::env::consts::OS)
+}
+
+/// The forward is set up once, at boot, and passt exits if it can't bind: an
+/// occupied port would take the whole VM down over an optional feature. Drop
+/// the feature instead and say why.
+fn codex_survives_port_check(enabled: bool, port_busy: bool) -> bool {
+    if enabled && port_busy {
+        eprintln!(
+            "warning: port {CODEX_CALLBACK_PORT} is in use (a running `codex login`?) — \
+             ChatGPT sign-in is off for this boot. Free it and restart to enable it."
+        );
+        return false;
+    }
+    enabled
+}
+
+/// The app forward, plus the Codex callback when the sign-in is enabled.
+/// Same port on both sides: OpenAI redirects the browser to `localhost:1455`,
+/// and the guest listener has to be what answers there.
+fn codex_port_maps(cfg: &Config) -> Vec<(u16, u16)> {
+    let mut maps = vec![(cfg.port, GUEST_PORT)];
+    if codex_enabled(cfg) {
+        maps.push((CODEX_CALLBACK_PORT, CODEX_CALLBACK_PORT));
+    }
+    maps
+}
+
+/// Whether the guest may advertise the sign-in. Serving the app on 1455 takes
+/// the callback port, and a duplicate host forward would refuse to start — so
+/// the feature goes off rather than shipping a callback that hits Caddy.
+fn codex_enabled(cfg: &Config) -> bool {
+    cfg.codex_oauth && cfg.port != CODEX_CALLBACK_PORT
 }
 
 /// OS-explicit core of [`build_vm_spec`], so tests pin both platforms' specs
@@ -95,6 +135,11 @@ pub(crate) fn build_vm_spec_for(
     if let Some(n) = cfg.max_concurrent {
         env.push(("SATURN_DISPATCHER__MAX_CONCURRENT".into(), n.to_string()));
     }
+    // Self-host-only surface; without the paired port forward the callback
+    // never lands, so the two are set together or not at all.
+    if codex_enabled(cfg) {
+        env.push(("SATURN_SELFHOST__CODEX_OAUTH".into(), "true".into()));
+    }
 
     let disks = vec![Disk {
         id: "data".into(),
@@ -115,7 +160,7 @@ pub(crate) fn build_vm_spec_for(
         rootfs: rootfs.to_path_buf(),
         cpus: cfg.cpus,
         mem_mib: cfg.mem_mib,
-        port_map: (cfg.port, GUEST_PORT),
+        port_maps: codex_port_maps(cfg),
         net,
         entrypoint,
         mounts,
@@ -889,6 +934,7 @@ mod tests {
             tool_rounds: None,
             max_concurrent: None,
             data_size_gib: None,
+            codex_oauth: true,
         }
     }
 
@@ -1034,7 +1080,97 @@ mod tests {
     #[test]
     fn spec_maps_host_port_to_guest_8080() {
         let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-        assert_eq!(spec.port_map, (9000, 8080));
+        assert_eq!(spec.port_maps[0], (9000, 8080));
+    }
+
+    #[test]
+    fn codex_sign_in_adds_the_registered_callback_forward_and_env() {
+        let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert_eq!(spec.port_maps, vec![(9000, 8080), (1455, 1455)]);
+        assert!(spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "SATURN_SELFHOST__CODEX_OAUTH" && v == "true"));
+    }
+
+    /// Duplicate host ports make passt/gvproxy refuse to start, so the app
+    /// port wins — and the flag must go with the forward, or the guest offers
+    /// a sign-in whose callback lands on Caddy instead of the listener.
+    #[test]
+    fn serving_the_app_on_the_callback_port_disables_the_sign_in() {
+        let cfg = Config {
+            port: 1455,
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert_eq!(spec.port_maps, vec![(1455, 8080)]);
+        assert!(!spec
+            .env
+            .iter()
+            .any(|(k, _)| k == "SATURN_SELFHOST__CODEX_OAUTH"));
+    }
+
+    /// The forward and the runtime flag ship together: a guest that advertises
+    /// the sign-in with no forward would hang the browser on the callback.
+    #[test]
+    fn codex_sign_in_off_drops_both_the_forward_and_the_env() {
+        let cfg = Config {
+            codex_oauth: false,
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert_eq!(spec.port_maps, vec![(9000, 8080)]);
+        assert!(!spec
+            .env
+            .iter()
+            .any(|(k, _)| k == "SATURN_SELFHOST__CODEX_OAUTH"));
+    }
+
+    /// passt exits if it can't bind the forward, which would take the whole
+    /// VM down — so a busy 1455 drops the feature rather than the boot.
+    #[test]
+    fn a_busy_callback_port_drops_the_sign_in() {
+        assert!(!codex_survives_port_check(true, true));
+        assert!(codex_survives_port_check(true, false));
+        assert!(!codex_survives_port_check(false, false));
+        // The feature being off must not depend on the port being free.
+        assert!(!codex_survives_port_check(false, true));
+    }
+
+    /// Pins the wiring, not just the predicate: `build_vm_spec` is the only
+    /// caller that consults the real port. Forwarding a busy one takes passt
+    /// — and the whole VM — down at boot; never forwarding a free one ships
+    /// the feature dead. Both halves in one test: they contend for 1455.
+    #[test]
+    fn build_vm_spec_forwards_1455_only_while_it_is_free() {
+        let cfg = Config {
+            codex_oauth: true,
+            ..test_cfg()
+        };
+        let forwards = |spec: &VmSpec| {
+            spec.port_maps
+                .contains(&(CODEX_CALLBACK_PORT, CODEX_CALLBACK_PORT))
+                && spec
+                    .env
+                    .iter()
+                    .any(|(k, v)| k == "SATURN_SELFHOST__CODEX_OAUTH" && v == "true")
+        };
+
+        let held = std::net::TcpListener::bind(("127.0.0.1", CODEX_CALLBACK_PORT)).ok();
+        assert!(
+            !forwards(&build_vm_spec(&cfg, &fixed_secrets(), Path::new("/rootfs"))),
+            "a held callback port must not be forwarded"
+        );
+
+        // Skip the positive half if the bind failed — something outside the
+        // test holds 1455, so releasing it is not ours to do.
+        if held.is_some() {
+            drop(held);
+            assert!(
+                forwards(&build_vm_spec(&cfg, &fixed_secrets(), Path::new("/rootfs"))),
+                "a free callback port must be forwarded, or the feature ships dead"
+            );
+        }
     }
 
     #[test]

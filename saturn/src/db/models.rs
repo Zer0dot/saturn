@@ -902,6 +902,21 @@ pub struct CustomProvider {
     pub base_url: String,
     pub wire_protocol: String,
     pub created_at: i64,
+    /// Owner tag when an OAuth flow provisioned the row; `None` = user-owned.
+    /// Managed rows reject edits through the custom-provider API.
+    pub managed_by: Option<String>,
+}
+
+/// Non-secret view of the stored Codex OAuth credential. The refresh token
+/// stays encrypted in the DB; the access token lives on the managed
+/// `custom_providers` row that dispatch reads.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct CodexAuth {
+    pub account_id: Option<String>,
+    pub plan: Option<String>,
+    pub expires_at: i64,
+    pub refresh_failed: bool,
+    pub updated_at: i64,
 }
 
 /// A model exposed by a custom provider. `model_id` is the wire id sent to the

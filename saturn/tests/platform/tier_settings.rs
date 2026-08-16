@@ -374,7 +374,7 @@ async fn get_tier_settings_falls_back_for_missing_keys() {
         .unwrap();
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
         .await
         .unwrap();
     assert_eq!(tiers.cheap_alias, "claude-haiku-4-5");
@@ -397,7 +397,7 @@ async fn get_tier_settings_falls_back_for_unresolvable_alias() {
     .unwrap();
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -415,7 +415,7 @@ async fn get_tier_settings_falls_back_for_invalid_default_tier() {
         .unwrap();
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -445,7 +445,7 @@ async fn default_tier_routing_selects_correct_resolved_model() {
     .await;
 
     let config = saturn::config::Config::default();
-    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new())
+    let tiers = saturn::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
         .await
         .unwrap();
     assert_eq!(tiers.default_tier, "powerful");

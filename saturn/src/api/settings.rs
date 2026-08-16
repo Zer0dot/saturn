@@ -494,7 +494,9 @@ async fn post_model_context(
     CurrentUser(user): CurrentUser,
     Json(body): Json<PostModelContextRequest>,
 ) -> Response {
-    if !state.is_valid_model_value(&body.model) {
+    // Looser than a pin: a context override is inert metadata keyed by model
+    // string, never itself a dispatch, so it may be set ahead of the model.
+    if !state.is_valid_model_value(&body.model) && !body.model.contains("::") {
         return error_response(
             StatusCode::BAD_REQUEST,
             "unknown_model",
@@ -651,7 +653,12 @@ async fn reload_and_swap_tiers(state: &AppState) -> Result<(), sqlx::Error> {
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let new_tiers = db::get_tier_settings(&state.pool, &state.config, &discovered).await?;
+    let custom = state
+        .models_overrides
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let new_tiers = db::get_tier_settings(&state.pool, &state.config, &discovered, &custom).await?;
     let mut guard = state.tiers.write().expect("tiers RwLock poisoned");
     *guard = new_tiers;
     Ok(())

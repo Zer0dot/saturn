@@ -17,6 +17,8 @@ pub enum CatalogAction {
     },
     /// Blank custom-endpoint create flow.
     Custom,
+    /// A subscription sign-in — no key to paste; picking it starts OAuth.
+    OAuth,
 }
 
 impl CatalogAction {
@@ -32,6 +34,7 @@ impl CatalogAction {
             }
             CatalogAction::Preset { .. } => "preset",
             CatalogAction::Custom => "custom",
+            CatalogAction::OAuth => "sign-in",
         }
     }
 }
@@ -63,7 +66,11 @@ const PRESETS: &[(&str, &str)] = &[
 /// contains built-in ids that already have a key or a pending add;
 /// `custom_names` holds existing custom-provider display names, which mark
 /// name-matching presets as already added (case-insensitive).
-pub fn catalog(configured: &[&str], custom_names: &[&str]) -> Vec<CatalogEntry> {
+pub fn catalog(
+    configured: &[&str],
+    custom_names: &[&str],
+    oauth: &[(&'static str, bool)],
+) -> Vec<CatalogEntry> {
     let mut out = Vec::with_capacity(PROVIDERS.len() + PRESETS.len() + 1);
     for p in PROVIDERS {
         out.push(CatalogEntry {
@@ -82,6 +89,14 @@ pub fn catalog(configured: &[&str], custom_names: &[&str]) -> Vec<CatalogEntry> 
             configured: custom_names.iter().any(|c| c.eq_ignore_ascii_case(name)),
         });
     }
+    // Subscription sign-ins, when the runtime exposes them at all.
+    for (label, connected) in oauth {
+        out.push(CatalogEntry {
+            label,
+            action: CatalogAction::OAuth,
+            configured: *connected,
+        });
+    }
     out.push(CatalogEntry {
         label: "Custom endpoint",
         action: CatalogAction::Custom,
@@ -95,9 +110,10 @@ pub fn search_catalog(
     query: &str,
     configured: &[&str],
     custom_names: &[&str],
+    oauth: &[(&'static str, bool)],
 ) -> Vec<CatalogEntry> {
     let q = query.trim().to_lowercase();
-    catalog(configured, custom_names)
+    catalog(configured, custom_names, oauth)
         .into_iter()
         .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q))
         .collect()
@@ -109,7 +125,7 @@ mod tests {
 
     #[test]
     fn catalog_has_builtins_presets_and_custom() {
-        let c = catalog(&[], &[]);
+        let c = catalog(&[], &[], &[]);
         let builtins = c
             .iter()
             .filter(|e| matches!(e.action, CatalogAction::Builtin { .. }))
@@ -129,7 +145,7 @@ mod tests {
 
     #[test]
     fn presets_carry_a_label_and_editable_base_url() {
-        for e in catalog(&[], &[]) {
+        for e in catalog(&[], &[], &[]) {
             if let CatalogAction::Preset { name, base_url } = e.action {
                 assert!(!name.is_empty());
                 assert!(base_url.ends_with("/v1/"));
@@ -139,7 +155,7 @@ mod tests {
 
     #[test]
     fn builtin_entries_map_to_a_real_provider() {
-        for e in catalog(&[], &[]) {
+        for e in catalog(&[], &[], &[]) {
             if let CatalogAction::Builtin { id } = e.action {
                 assert!(PROVIDERS.iter().any(|p| p.id == id));
             }
@@ -148,7 +164,7 @@ mod tests {
 
     #[test]
     fn opencode_presets_use_parallel_zen_urls() {
-        let c = catalog(&[], &[]);
+        let c = catalog(&[], &[], &[]);
         let go = c.iter().find(|e| e.label == "OpenCode Go").unwrap();
         let zen = c.iter().find(|e| e.label == "OpenCode Zen").unwrap();
         assert_eq!(
@@ -169,21 +185,42 @@ mod tests {
 
     #[test]
     fn presets_include_openrouter_and_ollama() {
-        let c = catalog(&[], &[]);
+        let c = catalog(&[], &[], &[]);
         assert!(c.iter().any(|e| e.label == "OpenRouter"));
         assert!(c.iter().any(|e| e.label == "Ollama (local)"));
     }
 
+    /// The hosted build 404s the sign-in routes, so it must not advertise a
+    /// per-user subscription login at all.
+    #[test]
+    fn oauth_entries_appear_only_when_offered() {
+        assert!(!catalog(&[], &[], &[])
+            .iter()
+            .any(|e| e.action == CatalogAction::OAuth));
+        let c = catalog(&[], &[], &[("Codex", false)]);
+        let codex = c.iter().find(|e| e.label == "Codex").unwrap();
+        assert_eq!(codex.action, CatalogAction::OAuth);
+        assert!(!codex.configured, "not signed in — pickable");
+    }
+
+    /// Already signed in: the row greys out with "Added" like any configured
+    /// provider, since it is now in the list instead.
+    #[test]
+    fn a_connected_oauth_entry_reads_as_configured() {
+        let c = catalog(&[], &[], &[("Codex", true)]);
+        assert!(c.iter().find(|e| e.label == "Codex").unwrap().configured);
+    }
+
     #[test]
     fn search_matches_builtin_names() {
-        let hits = search_catalog("anthropic", &[], &[]);
+        let hits = search_catalog("anthropic", &[], &[], &[]);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].action, CatalogAction::Builtin { id: "anthropic" });
     }
 
     #[test]
     fn search_matches_preset_labels() {
-        let hits = search_catalog("opencode", &[], &[]);
+        let hits = search_catalog("opencode", &[], &[], &[]);
         assert_eq!(hits.len(), 2);
         assert!(hits
             .iter()
@@ -192,25 +229,25 @@ mod tests {
 
     #[test]
     fn search_is_case_insensitive() {
-        assert_eq!(search_catalog("GROQ", &[], &[]).len(), 1);
+        assert_eq!(search_catalog("GROQ", &[], &[], &[]).len(), 1);
     }
 
     #[test]
     fn empty_query_returns_full_catalog() {
         assert_eq!(
-            search_catalog("  ", &[], &[]).len(),
-            catalog(&[], &[]).len()
+            search_catalog("  ", &[], &[], &[]).len(),
+            catalog(&[], &[], &[]).len()
         );
     }
 
     #[test]
     fn no_match_returns_empty() {
-        assert!(search_catalog("nonexistent-provider", &[], &[]).is_empty());
+        assert!(search_catalog("nonexistent-provider", &[], &[], &[]).is_empty());
     }
 
     #[test]
     fn configured_builtins_are_marked() {
-        let c = catalog(&["anthropic", "openai"], &[]);
+        let c = catalog(&["anthropic", "openai"], &[], &[]);
         let anthropic = c
             .iter()
             .find(|e| e.action == CatalogAction::Builtin { id: "anthropic" })
@@ -225,7 +262,7 @@ mod tests {
 
     #[test]
     fn preset_matching_a_custom_name_is_marked_added() {
-        let c = catalog(&[], &["opencode go"]);
+        let c = catalog(&[], &["opencode go"], &[]);
         let go = c.iter().find(|e| e.label == "OpenCode Go").unwrap();
         let zen = c.iter().find(|e| e.label == "OpenCode Zen").unwrap();
         assert!(go.configured);
@@ -234,7 +271,7 @@ mod tests {
 
     #[test]
     fn custom_endpoint_never_marked_configured() {
-        let c = catalog(&["anthropic"], &["Custom endpoint", "OpenRouter"]);
+        let c = catalog(&["anthropic"], &["Custom endpoint", "OpenRouter"], &[]);
         let custom = c
             .iter()
             .find(|e| e.action == CatalogAction::Custom)
@@ -245,7 +282,7 @@ mod tests {
     #[test]
     fn search_can_match_builtin_and_preset_together() {
         // "o" hits several built-ins and every preset in one merged result.
-        let hits = search_catalog("o", &[], &[]);
+        let hits = search_catalog("o", &[], &[], &[]);
         assert!(hits
             .iter()
             .any(|e| matches!(e.action, CatalogAction::Builtin { .. })));
@@ -270,7 +307,7 @@ mod tests {
 
     #[test]
     fn non_https_preset_tags_as_local_dev() {
-        let c = catalog(&[], &[]);
+        let c = catalog(&[], &[], &[]);
         let ollama = c.iter().find(|e| e.label == "Ollama (local)").unwrap();
         assert_eq!(ollama.action.tag(), "local dev");
         // Hosted https presets keep the plain preset tag.

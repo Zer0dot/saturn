@@ -565,6 +565,17 @@ pub struct LimitsConfig {
     pub max_persistent_agents: usize,
 }
 
+/// Self-host-only surfaces. The launcher sets these; the hosted tenant image
+/// leaves them off, so a shared deployment never exposes a per-user
+/// subscription login.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SelfhostConfig {
+    /// Gates the Codex (ChatGPT subscription) OAuth routes entirely — off
+    /// means the endpoints do not exist, which is how the client detects it.
+    #[serde(default)]
+    pub codex_oauth: bool,
+}
+
 /// Per-agent workspace isolation configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkspaceConfig {

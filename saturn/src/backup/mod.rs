@@ -216,6 +216,24 @@ async fn scrub_plaintext_secrets(snapshot: &Path) -> Result<(), BackupError> {
         sqlx::query("DELETE FROM github_app").execute(&conn).await?;
         // Encrypted PAT = the token owner's account access — drop likewise.
         sqlx::query("DELETE FROM github_pat").execute(&conn).await?;
+        // Codex OAuth: the refresh token is the ChatGPT account, and the
+        // access token rides the managed provider row's key. Both are tied to
+        // this instance's credential key — drop the pair, re-login is a click.
+        // Unpin first: a surviving `<wire>::<model>` pin whose row is gone
+        // resolves to the adapter's BYOK slot and bills the restorer's own key.
+        sqlx::query("DELETE FROM codex_auth").execute(&conn).await?;
+        let orphaned: Vec<String> = sqlx::query_scalar(
+            "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
+             JOIN custom_providers p ON m.provider_id = p.id WHERE p.managed_by IS NOT NULL",
+        )
+        .fetch_all(&conn)
+        .await?;
+        let mut unpin = conn.acquire().await?;
+        crate::db::unpin_models(&mut unpin, &orphaned).await?;
+        drop(unpin);
+        sqlx::query("DELETE FROM custom_providers WHERE managed_by IS NOT NULL")
+            .execute(&conn)
+            .await?;
         // Webhook tokens are URL-as-capability secrets: null the column AND
         // strip it from config.url, or the token leaks via config; row survives.
         sqlx::query("UPDATE integrations SET webhook_token = NULL WHERE webhook_token IS NOT NULL")
@@ -451,15 +469,56 @@ mod tests {
         crate::db::save_github_pat(&pool, b"enc-pat-blob", "octocat", Some(7), None)
             .await
             .unwrap();
-        let agent =
+        // Codex OAuth pair (managed provider row + refresh token) and one
+        // user-registered provider, which must survive the scrub.
+        let key = crate::credentials::CredentialKey::from_secret(&"k".repeat(32));
+        crate::db::save_managed_provider_login(
+            &pool,
+            &key,
+            "codex",
+            "Codex",
+            "https://chatgpt.com/backend-api/codex/",
+            "openai_resp",
+            "access-token",
+            Some(&["gpt-5.5".to_string()]),
+            true,
+            crate::db::CodexRefresh {
+                token: "refresh-token",
+                account_id: Some("acct-1"),
+                plan: Some("plus"),
+                expires_at: 0,
+                expect_generation: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::db::insert_custom_provider(
+            &pool,
+            &key,
+            "mine",
+            "https://api.example.com/v1/",
+            "openai",
+            Some("sk-test"),
+        )
+        .await
+        .unwrap();
+        let worker =
             crate::db::create_agent(&pool, "Worker", None, None, None, None, None, None, false)
                 .await
                 .unwrap();
+        // Pinned to the managed model: the scrub drops that row, so the pin
+        // must go with it or the restored canvas dispatches it on a BYOK key.
+        sqlx::query("UPDATE agents SET model = ? WHERE id = ?")
+            .bind("openai_resp::gpt-5.5")
+            .bind(&worker.id)
+            .execute(&pool)
+            .await
+            .unwrap();
         // Private-host approval: valid on the author's LAN, meaningless — and
         // unapproved — anywhere the bundle is imported.
         crate::db::add_agent_host_grant(
             &pool,
-            &agent.id,
+            &worker.id,
             "nas.internal",
             &["10.1.2.3".to_string()],
         )
@@ -516,6 +575,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pat, 0, "github_pat must be scrubbed");
+        let codex: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM codex_auth")
+            .fetch_one(&snap)
+            .await
+            .unwrap();
+        assert_eq!(codex, 0, "codex refresh token must be scrubbed");
+        let managed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM custom_providers WHERE managed_by IS NOT NULL",
+        )
+        .fetch_one(&snap)
+        .await
+        .unwrap();
+        assert_eq!(managed, 0, "codex access token rides this row — scrub it");
+        let user_owned: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM custom_providers WHERE managed_by IS NULL")
+                .fetch_one(&snap)
+                .await
+                .unwrap();
+        assert_eq!(user_owned, 1, "user-registered providers must survive");
+        let still_pinned: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE model = 'openai_resp::gpt-5.5'")
+                .fetch_one(&snap)
+                .await
+                .unwrap();
+        assert_eq!(still_pinned, 0, "the scrubbed model must not stay pinned");
         let host_grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_host_grant")
             .fetch_one(&snap)
             .await

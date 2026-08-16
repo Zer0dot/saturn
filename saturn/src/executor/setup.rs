@@ -17,8 +17,9 @@ pub(super) struct BatchItem {
 }
 
 /// Pure BYOK-gate check (no DB/client), for standalone tests.
-/// `Some(MissingProviderKey)` only if the adapter is BYOK-mapped and its
-/// key slot is empty; `None` for env/API-key-routed or non-BYOK adapters.
+/// `Some(MissingProviderKey)` when the model cannot be keyed — an empty BYOK
+/// slot, or a custom-provider name whose row is gone and which is denied the
+/// adapter's key; `None` for env/API-key-routed or non-BYOK adapters.
 pub fn check_provider_key_required(
     model: &str,
     provider_keys: &Arc<std::sync::RwLock<crate::provider_keys::ProviderKeys>>,
@@ -38,8 +39,8 @@ pub fn check_provider_key_required(
 }
 
 impl ExecutorContext {
-    /// Pre-LLM BYOK gate: `Some(MissingProviderKey)` if the resolved adapter
-    /// has no key in `ProviderKeys` (unless it's not BYOK-routed, e.g. Ollama).
+    /// Pre-LLM BYOK gate: `Some(MissingProviderKey)` when the model resolves
+    /// to no usable key (unless it's not BYOK-routed, e.g. Ollama).
     /// Pure check — the `Llm` error handler does the halt-and-emit after this.
     pub(super) fn check_provider_key_or_error(&self, agent: &Agent) -> Option<ExecutorError> {
         let overrides_guard = self

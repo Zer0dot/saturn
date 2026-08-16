@@ -53,6 +53,10 @@ pub struct Config {
     /// SATURN_DATA_SIZE_GIB). Grow-only; `None` = keep the current size
     /// (8 GiB default on first boot).
     pub data_size_gib: Option<u64>,
+    /// Expose ChatGPT (Codex) sign-in: forwards the callback port OpenAI's
+    /// client registration pins and turns the runtime routes on. Cleared at
+    /// boot when that port is already taken, since the forward would fail.
+    pub codex_oauth: bool,
 }
 
 impl Config {
@@ -133,6 +137,9 @@ impl Config {
                     anyhow::anyhow!("SATURN_DATA_SIZE_GIB={raw:?} is not a valid value: {e}")
                 })?),
             },
+            // On unless explicitly disabled; the boot-time port probe is the
+            // other gate.
+            codex_oauth: !matches!(get("SATURN_CODEX_OAUTH").as_deref(), Some("0" | "false")),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -153,7 +160,12 @@ impl Config {
         tool_rounds: Option<u32>,
         max_concurrent: Option<u32>,
         data_size_gib: Option<u64>,
+        no_codex_oauth: bool,
     ) -> Result<()> {
+        // Flag-only opt-out: absent means "leave the env/default alone".
+        if no_codex_oauth {
+            self.codex_oauth = false;
+        }
         if let Some(p) = port {
             self.port = p;
         }
@@ -475,6 +487,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(c.cap, Some(20));
@@ -501,6 +514,7 @@ mod tests {
             Some(500),
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(c.tool_rounds, Some(500));
@@ -520,7 +534,8 @@ mod tests {
                 None,
                 Some(0),
                 None,
-                None
+                None,
+                false
             )
             .is_err());
     }
@@ -548,6 +563,7 @@ mod tests {
             None,
             Some(25),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(c.max_concurrent, Some(25));
@@ -571,7 +587,8 @@ mod tests {
                 None,
                 None,
                 Some(0),
-                None
+                None,
+                false
             )
             .is_err());
     }
@@ -599,9 +616,60 @@ mod tests {
             None,
             None,
             Some(64),
+            false,
         )
         .unwrap();
         assert_eq!(c.data_size_gib, Some(64));
+    }
+
+    /// The flag frees host :1455 for the `codex` CLI; absent must not force it
+    /// back on over an env opt-out.
+    #[test]
+    fn no_codex_oauth_flag_overrides_the_default_and_absence_preserves_env() {
+        let mut c = cfg(&[]).unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(!c.codex_oauth);
+
+        let mut off = cfg(&[("SATURN_CODEX_OAUTH", "0")]).unwrap();
+        off.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!off.codex_oauth, "no flag must not re-enable it");
+    }
+
+    /// On by default; only the two explicit falsey spellings disable it, so a
+    /// typo can't silently drop the sign-in.
+    #[test]
+    fn codex_oauth_is_opt_out_via_two_spellings() {
+        assert!(cfg(&[]).unwrap().codex_oauth);
+        assert!(!cfg(&[("SATURN_CODEX_OAUTH", "0")]).unwrap().codex_oauth);
+        assert!(!cfg(&[("SATURN_CODEX_OAUTH", "false")]).unwrap().codex_oauth);
+        assert!(cfg(&[("SATURN_CODEX_OAUTH", "1")]).unwrap().codex_oauth);
+        assert!(cfg(&[("SATURN_CODEX_OAUTH", "yes")]).unwrap().codex_oauth);
     }
 
     #[test]
@@ -618,7 +686,8 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(0)
+                Some(0),
+                false
             )
             .is_err());
     }
@@ -744,6 +813,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(c.port, 7000, "flag must override env");
@@ -764,7 +834,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                false
             )
             .is_err());
     }
@@ -802,6 +873,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(c.mounts.len(), 1);
@@ -815,8 +887,20 @@ mod tests {
     fn no_flag_mounts_keeps_env_mounts() {
         let env_host = scratch();
         let mut c = cfg(&[("SATURN_MOUNTS", env_host.to_str().unwrap())]).unwrap();
-        c.apply_overrides(None, None, None, None, None, vec![], None, None, None, None)
-            .unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(c.mounts.len(), 1);
         assert_eq!(c.mounts[0].host, env_host);
     }

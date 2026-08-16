@@ -12,6 +12,10 @@ pub struct CustomProvider {
     pub has_key: bool,
     #[allow(dead_code)]
     pub created_at: i64,
+    /// Set when an OAuth sign-in owns the row. Its own section manages it and
+    /// the provider routes 409 on edits, so the generic list skips it.
+    #[serde(default)]
+    pub managed_by: Option<String>,
     #[serde(default)]
     pub models: Vec<CustomModel>,
 }
@@ -49,4 +53,17 @@ pub struct TestResult {
 pub struct ListProvidersResponse {
     #[serde(default)]
     pub providers: Vec<CustomProvider>,
+}
+
+/// Mirrors `GET /auth/codex/status`. Absent route (404) = the runtime is not
+/// self-hosted, so the sign-in never renders.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct CodexStatus {
+    pub connected: bool,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub needs_relogin: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
 }

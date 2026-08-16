@@ -22,6 +22,10 @@ const TIERS: [(&str, &str); 3] = [
 /// `set_by_user_id: "system"` — a heal is a system action even when a user's
 /// mutation triggered it, and the client keys its notice toast on that.
 pub async fn heal_broken_tiers(state: &AppState) {
+    // Reload no matter what heal decides: a mutation may have deleted a tier
+    // setting outright (its model's provider was removed), which leaves the
+    // live snapshot pointing at a model the DB no longer names.
+    reload_tiers(state).await;
     let raw = match candidate_rows(state).await {
         Ok(c) => c,
         Err(e) => {
@@ -29,6 +33,23 @@ pub async fn heal_broken_tiers(state: &AppState) {
             return;
         }
     };
+
+    // Veto re-pointing away from a model that is absent from the map for a
+    // reason that will pass: an undecryptable key. Everything that cannot come
+    // back on its own must still heal, or its tier strands every default-tier
+    // agent with no recovery — a keyless row, a reserved name the built-in
+    // permanently outranks, and a managed model whose sign-in is off.
+    let withheld: std::collections::HashSet<String> =
+        match db::keyed_custom_model_names(&state.pool, state.config.selfhost.codex_oauth).await {
+            Ok(names) => names
+                .into_iter()
+                .filter(|n| !state.config.genai_name_is_reserved(n))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "tier heal: failed to list keyed models");
+                return;
+            }
+        };
 
     // Tiers snapshotted after the DB fetch so the broken judgment and the
     // candidate filter run against one consistent lock acquisition.
@@ -52,6 +73,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
             .filter(|&i| {
                 check_provider_key_required(&resolved[i], &state.provider_keys, &overrides)
                     .is_some()
+                    && !withheld.contains(&resolved[i])
             })
             .collect();
         // Candidacy must pass the exact dispatch gate — a keyed custom row can
@@ -89,21 +111,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
         return;
     }
 
-    // Snapshot: get_tier_settings awaits, so the guard can't be held across it.
-    let discovered = state
-        .discovered_models
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    match db::get_tier_settings(&state.pool, &state.config, &discovered).await {
-        Ok(new_tiers) => {
-            *state.tiers.write().expect("tiers RwLock poisoned") = new_tiers;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "tier heal: failed to reload tiers");
-            return;
-        }
-    }
+    reload_tiers(state).await;
 
     for (tier, model) in changed {
         tracing::info!(tier, model = %model, "tier heal: re-pointed tier at a dispatchable model");
@@ -115,6 +123,26 @@ pub async fn heal_broken_tiers(state: &AppState) {
                 set_by_user_id: "system".to_string(),
             },
         );
+    }
+}
+
+/// Re-read the tier settings into the shared snapshot dispatch resolves
+/// against. A DB write alone does not reach it.
+async fn reload_tiers(state: &AppState) {
+    // Snapshot: get_tier_settings awaits, so the guard can't be held across it.
+    let discovered = state
+        .discovered_models
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let custom = state
+        .models_overrides
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    match db::get_tier_settings(&state.pool, &state.config, &discovered, &custom).await {
+        Ok(new_tiers) => *state.tiers.write().expect("tiers RwLock poisoned") = new_tiers,
+        Err(e) => tracing::warn!(error = %e, "tier heal: failed to reload tiers"),
     }
 }
 
@@ -135,8 +163,12 @@ async fn candidate_rows(state: &AppState) -> Result<Vec<(String, Option<String>)
             }
         }
     }
-    for m in db::list_custom_models_for_discovery(&state.pool).await? {
-        if m.has_key {
+    for m in
+        db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth).await?
+    {
+        // A reserved name loses the override slot to the built-in, so healing
+        // onto it would spend that entry's key, not this provider's.
+        if m.has_key && !state.config.genai_name_is_reserved(&m.genai_name) {
             out.push((m.genai_name, m.tier_hint));
         }
     }

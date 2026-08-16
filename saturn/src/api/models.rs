@@ -134,9 +134,14 @@ async fn get_models(State(state): State<AppState>) -> Response {
         builtin_and_discovered_entries(&keys, &discovered)
     };
 
-    match db::list_custom_models_for_discovery(&state.pool).await {
+    match db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth).await
+    {
         Ok(rows) => {
             for row in rows {
+                // A row registered before the name guard can hold a reserved
+                // name; the built-in keeps the override slot, so picking it
+                // would spend that entry's key instead of this provider's.
+                let reserved = state.config.genai_name_is_reserved(&row.genai_name);
                 let supports_images = crate::config::model_supports_images(&row.genai_name);
                 models.push(ModelEntry {
                     id: row.genai_name.clone(),
@@ -148,7 +153,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
                     source: "custom",
                     tier_hint: row.tier_hint,
                     recommended: false,
-                    dispatchable: row.has_key,
+                    dispatchable: row.has_key && !reserved,
                     supports_images,
                     max_input_tokens: None,
                     max_output_tokens: None,

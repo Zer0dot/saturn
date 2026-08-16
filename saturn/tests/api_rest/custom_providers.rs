@@ -325,7 +325,7 @@ async fn list_custom_model_overrides_carries_normalized_endpoint_and_decrypted_k
         .await
         .unwrap();
 
-    let overrides = saturn::db::list_custom_model_overrides(&pool, &ck)
+    let overrides = saturn::db::list_custom_model_overrides(&pool, &ck, true)
         .await
         .unwrap();
     let (_, ovr) = overrides
@@ -355,6 +355,7 @@ fn resolve_byok_auth_uses_custom_resolved_key_over_adapter_slot() {
             api_key_env: None,
             byok_provider: None,
             resolved_key: Some("sk-custom-wins".to_string()),
+            deny: false,
         },
     );
     let mut store = ProviderKeys::empty();
@@ -410,6 +411,7 @@ fn pre_llm_gate_passes_for_custom_provider_resolved_key() {
             api_key_env: None,
             byok_provider: None,
             resolved_key: Some("sk-go".to_string()),
+            deny: false,
         },
     );
     // OpenAI BYOK slot intentionally EMPTY — the gate must still pass.

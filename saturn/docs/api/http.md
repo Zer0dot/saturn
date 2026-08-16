@@ -507,7 +507,7 @@ Create a new agent via the API. Agents created this way have no parent and defau
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional, default 0 (immortal)
   "system_prompt": "string",       // optional, per-agent system prompt addendum (stored raw)
-  "model": "string",               // optional, model id OR namespaced genai string
+  "model": "string",               // optional, model id OR a namespaced name that exists
   "reasoning_effort": "string"     // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
 }
 ```
@@ -520,7 +520,7 @@ via REST they stay literal.
 The `model` field accepts the same value space as `POST /settings/tier-models`:
 - A built-in id from `GET /models` — a provider-recognized model name (`claude-opus-4-8`, `kimi-k3`). There are no client-side floating aliases; Anthropic's undated ids float to the newest snapshot provider-side.
 - An operator-defined `[models.*]` alias from `saturn.toml`.
-- A raw namespaced genai string (e.g. `openai::gpt-4o`).
+- A namespaced genai string for a model that exists — a built-in `genai_name` (`openai::kimi-k3`) or a registered custom provider's `<wire_protocol>::<model_id>`. A namespaced name with nothing behind it is rejected: it carries no endpoint or key, so it would dispatch on the adapter's BYOK slot.
 
 Stored verbatim; the dispatcher resolves the value on each turn so operator
 `[models.*]` edits flow through to existing agents without re-creating them.
@@ -553,7 +553,7 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
-  "model": "string",               // optional, model id OR namespaced genai string
+  "model": "string",               // optional, model id OR a namespaced name that exists
   "reasoning_effort": "string",    // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
   "avatar_path": "string | null",         // optional, tri-state (see below)
   "avatar_source_path": "string | null",  // optional, tri-state
@@ -1286,7 +1286,7 @@ Download a canvas backup.
 
 **Status:** 200, 401, 500 (`export_failed`)
 
-**Behavior — secrets:** The snapshot is scrubbed of the *structural* plaintext secrets: the `github_connection` row is dropped (re-connect via the GitHub OAuth flow after import) and webhook tokens are removed from **both** the `integrations.webhook_token` column and `integrations.config` (the token-bearing `$.url` key is dropped entirely; the integration row survives — `context_prefix` etc. — but is dead until re-minted). *Encrypted* secrets (`credentials` incl. BYOK provider keys, `custom_providers`) ride along unchanged — they only decrypt on the instance whose `SATURN_CREDENTIALS__KEY` produced them, so they're inert on any other instance and restore working on the same one.
+**Behavior — secrets:** The snapshot is scrubbed of the *structural* plaintext secrets: the `github_connection` row is dropped (re-connect via the GitHub OAuth flow after import) and webhook tokens are removed from **both** the `integrations.webhook_token` column and `integrations.config` (the token-bearing `$.url` key is dropped entirely; the integration row survives — `context_prefix` etc. — but is dead until re-minted). The Codex sign-in is dropped too — `codex_auth` and its managed `custom_providers` row — and anything pinned to that row's models is unpinned in the snapshot, so a restore can't dispatch a model whose credential is gone. Other *encrypted* secrets (`credentials` incl. BYOK provider keys, user-registered `custom_providers`) ride along unchanged — they only decrypt on the instance whose `SATURN_CREDENTIALS__KEY` produced them, so they're inert on any other instance and restore working on the same one.
 
 **Residual risk:** the scrub cannot reach secrets a user/agent hand-authored into free-form integration config — e.g. a literal `Authorization: Bearer …` value typed directly into an HTTP- or watcher-integration `headers` map instead of using the credential system. Those are indistinguishable from non-secret config and are included in the export. Put secrets in `credentials` (encrypted at rest), not inline in headers, if the export will be shared.
 
@@ -1808,7 +1808,7 @@ Names the BYOK slot whose mutation triggered the change. Visualizer re-fetches `
 
 Per-tier model values (cheap/normal/powerful) and the default-tier selector live in the `settings` table. Reads/writes go through `AppState.tiers: Arc<RwLock<ResolvedTiers>>` so settings mutations are visible to the dispatcher on the very next agent turn — no restart needed.
 
-Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haiku-4-5"`, or a raw namespaced `"openai::gpt-4o"`). The runtime resolves values to genai model strings via the merged-built-ins-plus-`[models.*]` map.
+Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haiku-4-5"`, or a namespaced `"openai::kimi-k3"`). The runtime resolves values to genai model strings via the merged-built-ins-plus-`[models.*]` map.
 
 **Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed at a dispatchable one — built-in models whose BYOK slot is set first (registry order = preference order), then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Each re-pointed tier persists to `settings` and emits `settings.tier_models_updated`. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
 
@@ -1832,7 +1832,7 @@ Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haik
 
 **Body:** `{cheap?: string, normal?: string, powerful?: string}` — sparse; only sent keys get upserted.
 
-Each provided value must be a built-in id (e.g. `claude-opus-4-8`, `kimi-k3`), an operator `[models.*]` entry, OR a namespaced genai model name (`adapter::model`). Typos fail at this boundary.
+Each provided value must be a built-in id (e.g. `claude-opus-4-8`, `kimi-k3`), an operator `[models.*]` entry, OR a namespaced name that exists — a built-in `genai_name` or a registered custom provider's `<wire_protocol>::<model_id>`. A namespaced name with nothing behind it is rejected. Typos fail at this boundary.
 
 **Status:** 204 (success), 400 (`unknown_model` — value doesn't resolve; `empty_body` — no fields), 401 (no session).
 
@@ -1942,7 +1942,7 @@ Per-model overrides for the global `[context]` config (`max_tokens` / `compact_t
 
 A corrupt stored blob degrades to *no overrides* for reads and startup (WARN log), but POST/DELETE return 500 instead of rebuilding the map from empty (which would silently discard every stored override). Recovery is manual: fix or delete the `model_context_overrides` row in the `settings` table.
 
-Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value (built-in id, namespaced genai name) and resolve it to the canonical key first, so a bare id and its namespaced form share one override — set via `"kimi-k2.6"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way.
+Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value and resolve it to the canonical key first, so a bare id and its namespaced form share one override — set via `"kimi-k2.6"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way. Unlike a pin, a namespaced key needs nothing behind it: an override is inert metadata and never itself dispatches, so it can be set ahead of the model.
 
 Per-field resolution at dispatch: **user override > discovered metadata > global `[context]`**. For a model with Anthropic-discovered metadata and no override, the effective `max_tokens` is the discovered context window and the effective `compact_threshold` defaults to 80% of the effective max; without discovery, unset fields fall back to the global values. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies (the tail is never discovery-seeded). If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction. Model ids resolve to their genai strings before resolution, so agents pinned to a bare built-in id pick up discovered metadata automatically.
 
@@ -2048,9 +2048,48 @@ Visualizer should subscribe to refresh the settings panel inline without re-poll
 
 Every key mutation also runs the tier self-heal (see [Tier-model settings](#tier-model-settings)) — expect follow-up `settings.tier_models_updated` events when tiers pointed at models the mutation made un-dispatchable (or newly dispatchable alternatives exist).
 
+## ChatGPT (Codex) sign-in
+
+**Self-host only.** These routes exist only when the launcher sets
+`SATURN_SELFHOST__CODEX_OAUTH`; everywhere else they 404, which is how the
+client feature-detects them. They let a user dispatch on their ChatGPT
+subscription instead of an API key.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | /auth/codex/start | Begin PKCE sign-in; returns the consent URL to open |
+| GET | /auth/codex/status | Connection state, plan, and the models it offers |
+| POST | /auth/codex/logout | Disconnect and remove the credential |
+
+The browser lands on `http://localhost:1455/auth/callback` — a port OpenAI's
+client registration pins, served by a temporary listener the runtime binds for
+the duration of the sign-in, not by this API. On success the access token
+becomes the key of a **managed** custom-provider row (see below) and its models
+become dispatchable; a background loop refreshes the token before it lapses.
+
+`POST /auth/codex/start` → `{"authorize_url": "https://auth.openai.com/..."}`.
+409 `callback_port_unavailable` (port 1455 is taken — a running `codex login`),
+409 `callback_unreachable` (the API is bound to loopback, so the callback can
+never reach it).
+
+`GET /auth/codex/status` → `{connected, account_id?, plan?, needs_relogin, models[]}`.
+`needs_relogin` goes true when a refresh is rejected: dispatch keeps failing
+until the user signs in again.
+
+`POST /auth/codex/logout` → 204. Removes the credential and its provider row,
+unpins any agent or tier that named one of its models, and stops agents that
+are mid-turn on them.
+
 ## Custom providers
 
-End-user-defined OpenAI-compatible LLM providers — each provider owns zero or more custom models, which surface in `GET /models` with `source: "custom"` (see [ModelEntry](models.md#modelentry)). `base_url` must use `https://` and passes through the SSRF guard (blocks private/loopback/link-local/6PN ranges); API keys are encrypted at rest with `SATURN_CREDENTIALS__KEY`, never echoed back, never logged. Every create/update/delete on a provider or model rebuilds the model-overrides map (built-in and operator-configured entries always win name collisions), emits `models.updated`, and runs the tier self-heal (see [Tier-model settings](#tier-model-settings)).
+End-user-defined OpenAI-compatible LLM providers — each provider owns zero or more custom models, which surface in `GET /models` with `source: "custom"` (see [ModelEntry](models.md#modelentry)).
+
+A provider may carry `managed_by` (e.g. `"codex"`), meaning an OAuth sign-in
+owns the row: its key is rotated by that flow's refresh loop, so `PUT`,
+`POST /{id}/models` and `DELETE /custom-models/{id}` answer 409
+`provider_managed` — change it through that sign-in instead. `DELETE
+/custom-providers/{id}` is refused the same way while the sign-in is enabled,
+and permitted when it is not (otherwise the row would need DB surgery). `base_url` must use `https://` and passes through the SSRF guard (blocks private/loopback/link-local/6PN ranges); API keys are encrypted at rest with `SATURN_CREDENTIALS__KEY`, never echoed back, never logged. Every create/update/delete on a provider or model rebuilds the model-overrides map (a built-in or operator-configured entry that names a key source wins a name collision, so registering one of their names is refused outright), emits `models.updated`, and runs the tier self-heal (see [Tier-model settings](#tier-model-settings)).
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -2075,6 +2114,7 @@ End-user-defined OpenAI-compatible LLM providers — each provider owns zero or 
       "wire_protocol": "openai",
       "has_key": true,
       "created_at": 0,
+      "managed_by": "codex",          // omitted unless an OAuth sign-in owns the row
       "models": [
         {
           "id": "string",
@@ -2126,13 +2166,13 @@ End-user-defined OpenAI-compatible LLM providers — each provider owns zero or 
 
 `api_key` is optional — omit it for a metadata-only edit (display name / base_url / wire_protocol) that leaves the stored key untouched; when present, it replaces the stored key.
 
-**Status:** 204 (success), 400 (same validation codes as POST), 401 (no session), 404 (`not_found`, no such provider).
+**Status:** 204 (success), 400 (same validation codes as POST), 401 (no session), 404 (`not_found`, no such provider), 409 (`provider_managed`, an OAuth sign-in owns this row; `genai_name_taken`, the new wire protocol would collide with another provider's model; `genai_name_reserved`, it would collide with a built-in or operator-configured model).
 
 ### DELETE /custom-providers/{id}
 
 Deletes the provider and, via FK cascade, its registered custom models.
 
-**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such provider).
+**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such provider), 409 (`provider_managed`, an OAuth sign-in owns this row and is enabled).
 
 ### POST /custom-providers/test
 
@@ -2168,11 +2208,11 @@ Connection test used by the add-provider flow: calls `GET {base_url}models` with
 
 **Response:** `{ "id": "string" }`
 
-**Status:** 201 (created), 400 (`invalid_model_id`/`invalid_display_label` on empty field after trim, `invalid_model_id` when it contains `::`), 401 (no session), 404 (`not_found`, no such provider), 409 (`duplicate_model`, that `model_id` is already registered for this provider).
+**Status:** 201 (created), 400 (`invalid_model_id`/`invalid_display_label` on empty field after trim, `invalid_model_id` when it contains `::`), 401 (no session), 404 (`not_found`, no such provider), 409 (`duplicate_model`, that `model_id` is already registered for this provider; `provider_managed`, an OAuth sign-in owns this row; `genai_name_taken`, another provider registers this model under the same wire protocol; `genai_name_reserved`, a built-in or operator-configured model already uses that name).
 
 ### DELETE /custom-models/{id}
 
-**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such model).
+**Status:** 204 (success), 401 (no session), 404 (`not_found`, no such model), 409 (`provider_managed`, an OAuth sign-in owns its provider).
 
 ## Web search settings
 

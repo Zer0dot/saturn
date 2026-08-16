@@ -36,6 +36,10 @@ pub async fn insert_custom_provider(
 
 /// Update a custom provider; key rewritten only when `api_key` is `Some` so
 /// metadata-only edits don't resend the secret. Returns true if updated.
+///
+/// A changed `wire_protocol` renames every `<wire>::<model>` this provider
+/// offers, so the old names are unpinned first — they would otherwise name a
+/// model with no override entry.
 pub async fn update_custom_provider(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
@@ -45,6 +49,19 @@ pub async fn update_custom_provider(
     wire_protocol: &str,
     api_key: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let renamed: Option<String> =
+        sqlx::query_scalar("SELECT wire_protocol FROM custom_providers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .filter(|old: &String| old != wire_protocol);
+    if renamed.is_some() {
+        let stale = provider_model_names(&mut conn, id).await?;
+        unpin_models(&mut conn, &stale).await?;
+    }
+    drop(conn);
+
     let result = if let Some(k) = api_key {
         let blob = encrypt(credential_key, k);
         sqlx::query(
@@ -71,22 +88,14 @@ pub async fn update_custom_provider(
     Ok(result.rows_affected() > 0)
 }
 
-/// Delete a custom provider. Its models cascade (FK `ON DELETE CASCADE`).
-pub async fn delete_custom_provider(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM custom_providers WHERE id = ?")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
-}
-
 /// Fetch one custom provider (non-secret columns).
 pub async fn get_custom_provider(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<Option<CustomProvider>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, display_name, base_url, wire_protocol, created_at FROM custom_providers WHERE id = ?",
+        "SELECT id, display_name, base_url, wire_protocol, created_at, managed_by \
+         FROM custom_providers WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -97,16 +106,16 @@ pub async fn get_custom_provider(
 pub async fn list_custom_providers_with_key_status(
     pool: &SqlitePool,
 ) -> Result<Vec<(CustomProvider, bool)>, sqlx::Error> {
-    let rows: Vec<(String, String, String, String, i64, bool)> = sqlx::query_as(
-        "SELECT id, display_name, base_url, wire_protocol, created_at, (encrypted_key IS NOT NULL) \
-         FROM custom_providers ORDER BY created_at",
+    let rows: Vec<(String, String, String, String, i64, Option<String>, bool)> = sqlx::query_as(
+        "SELECT id, display_name, base_url, wire_protocol, created_at, managed_by, \
+         (encrypted_key IS NOT NULL) FROM custom_providers ORDER BY created_at",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(id, display_name, base_url, wire_protocol, created_at, has_key)| {
+            |(id, display_name, base_url, wire_protocol, created_at, managed_by, has_key)| {
                 (
                     CustomProvider {
                         id,
@@ -114,6 +123,7 @@ pub async fn list_custom_providers_with_key_status(
                         base_url,
                         wire_protocol,
                         created_at,
+                        managed_by,
                     },
                     has_key,
                 )
@@ -147,12 +157,26 @@ pub async fn insert_custom_model(
     Ok(id)
 }
 
-/// Delete one custom model. Returns true if a row was removed.
+/// Delete one custom model, unpinning anything that named it. Returns true if
+/// a row was removed.
 pub async fn delete_custom_model(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    // IMMEDIATE: reads then writes — see save_managed_provider_login.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
+         JOIN custom_providers p ON m.provider_id = p.id WHERE m.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(name) = name {
+        unpin_models(&mut tx, &[name]).await?;
+    }
     let result = sqlx::query("DELETE FROM custom_models WHERE id = ?")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -172,20 +196,45 @@ pub async fn list_custom_models(
 
 /// Loads `(genai_name, ModelOverride)` pairs for the override map;
 /// `genai_name` = `<wire_protocol>::<model_id>` pins the genai adapter. Bad
-/// rows (no key/undecryptable) skip with a WARN — never fall through to BYOK.
+/// rows (no key/undecryptable) skip with a WARN.
+///
+/// `include_managed = false` withholds OAuth-owned rows: with their sign-in
+/// disabled nothing refreshes the token, so it dies within the hour and every
+/// turn 401s. They are emitted `deny`-flagged rather than omitted — an absent
+/// name falls through to the adapter's BYOK slot and bills the wrong account.
 pub async fn list_custom_model_overrides(
     pool: &SqlitePool,
     credential_key: &CredentialKey,
+    include_managed: bool,
 ) -> Result<Vec<(String, crate::config::ModelOverride)>, sqlx::Error> {
-    let rows: Vec<(String, String, Option<Vec<u8>>, String)> = sqlx::query_as(
-        "SELECT p.wire_protocol, p.base_url, p.encrypted_key, m.model_id \
-         FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id",
+    // Deterministic order so a `<wire>::<model>` claimed by two providers
+    // resolves to the same one every rebuild — `overlay_custom_models` keeps
+    // the first, and a flip-flopping winner silently changes which account
+    // pays. Matches `list_custom_models_for_discovery`, so UI and dispatch
+    // name the same provider.
+    // Managed rows are fetched even when withheld: they are emitted as an
+    // explicit deny below, never omitted. An absent name resolves to the
+    // adapter's BYOK slot, which is the misbilling this whole feature avoids.
+    let rows: Vec<(String, String, Option<Vec<u8>>, String, Option<String>)> = sqlx::query_as(
+        "SELECT p.wire_protocol, p.base_url, p.encrypted_key, m.model_id, p.managed_by \
+         FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
+         ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
     )
     .fetch_all(pool)
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (wire_protocol, base_url, encrypted_key, model_id) in rows {
+    for (wire_protocol, base_url, encrypted_key, model_id, managed_by) in rows {
+        if managed_by.is_some() && !include_managed {
+            out.push((
+                format!("{}::{}", wire_protocol, model_id),
+                crate::config::ModelOverride {
+                    deny: true,
+                    ..Default::default()
+                },
+            ));
+            continue;
+        }
         let Some(blob) = encrypted_key else {
             warn!(model_id = %model_id, "list_custom_model_overrides: provider has no key — skipping model");
             continue;
@@ -204,6 +253,7 @@ pub async fn list_custom_model_overrides(
                 api_key_env: None,
                 byok_provider: None,
                 resolved_key: Some(resolved_key),
+                deny: false,
             },
         ));
     }
@@ -226,16 +276,25 @@ pub struct CustomModelDiscovery {
 /// Custom models for `GET /models`, ordered by provider then model creation.
 /// rowid tiebreakers keep order deterministic — `created_at` is
 /// second-precision, and tier heal's fallback pick is order-sensitive.
+///
+/// `include_managed` must match what `list_custom_model_overrides` was given,
+/// or the catalog advertises a model dispatch withholds.
 pub async fn list_custom_models_for_discovery(
     pool: &SqlitePool,
+    include_managed: bool,
 ) -> Result<Vec<CustomModelDiscovery>, sqlx::Error> {
-    let rows: Vec<(String, String, bool, String, String, String, Option<String>)> = sqlx::query_as(
+    let filter = if include_managed {
+        ""
+    } else {
+        "WHERE p.managed_by IS NULL "
+    };
+    let sql = format!(
         "SELECT p.id, p.display_name, (p.encrypted_key IS NOT NULL), p.wire_protocol, m.model_id, m.display_label, m.tier_hint \
-         FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
-         ORDER BY p.created_at, p.rowid, m.created_at, m.rowid",
-    )
-    .fetch_all(pool)
-    .await?;
+         FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id {filter}\
+         ORDER BY p.created_at, p.rowid, m.created_at, m.rowid"
+    );
+    let rows: Vec<(String, String, bool, String, String, String, Option<String>)> =
+        sqlx::query_as(&sql).fetch_all(pool).await?;
     Ok(rows
         .into_iter()
         .map(
@@ -251,4 +310,483 @@ pub async fn list_custom_models_for_discovery(
             },
         )
         .collect())
+}
+
+/// Provider a model belongs to; `None` when the model id is unknown.
+pub async fn get_custom_model_provider_id(
+    pool: &SqlitePool,
+    model_row_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT provider_id FROM custom_models WHERE id = ?")
+        .bind(model_row_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Owner tag of a provider row; `None` for user-registered providers.
+pub async fn get_custom_provider_managed_by(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT managed_by FROM custom_providers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.flatten())
+}
+
+/// Upsert the single provider row owned by `managed_by` together with the
+/// paired `codex_auth` refresh credential, in one transaction. Returns the
+/// provider id.
+///
+/// `models = Some(list)` replaces the catalog wholesale, so a slug the account
+/// lost stops dispatching instead of lingering as a 400 at turn time; `None`
+/// leaves it untouched — a token refresh must not rewrite the catalog from a
+/// failed fetch. `create_if_missing = false` makes the call update-only,
+/// returning `None` if the row is gone. Identity fields keep their stored
+/// value when `None`: refresh responses routinely omit the id_token.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_managed_provider_login(
+    pool: &SqlitePool,
+    credential_key: &CredentialKey,
+    managed_by: &str,
+    display_name: &str,
+    base_url: &str,
+    wire_protocol: &str,
+    api_key: &str,
+    models: Option<&[String]>,
+    create_if_missing: bool,
+    refresh: CodexRefresh<'_>,
+) -> Result<Option<String>, sqlx::Error> {
+    let encrypted = encrypt(credential_key, api_key);
+    let encrypted_refresh = encrypt(credential_key, refresh.token);
+    // IMMEDIATE, not deferred: this reads the generation and then writes it.
+    // A deferred tx upgrading its snapshot after a foreign commit fails with
+    // SQLITE_BUSY_SNAPSHOT, which busy_timeout never retries — and a login
+    // cannot be retried either, its auth code is already spent.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT id FROM custom_providers WHERE managed_by = ?")
+            .bind(managed_by)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    // Only a fresh sign-in may create the row. A refresh that finds it gone
+    // must not resurrect it — a `logout` landed mid-flight — and takes the
+    // orphaned credential with it, or the loop keeps spending a dead token.
+    // Gated on the caller's intent, never on `models`: a refresh carries a
+    // catalog too whenever the fetch succeeded.
+    if existing.is_none() && !create_if_missing {
+        sqlx::query("DELETE FROM codex_auth")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+
+    // A logout-plus-re-login can land while a refresh is still in flight. The
+    // in-flight one carries the old account's tokens, so it must abandon its
+    // write rather than overwrite the account the user is now signed in as.
+    if let Some(expected) = refresh.expect_generation {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT generation FROM codex_auth WHERE id = 1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current.as_deref() != Some(expected) {
+            tracing::warn!("codex refresh superseded by a newer sign-in; discarding it");
+            return Ok(None);
+        }
+    }
+
+    let id = match existing {
+        Some(id) => {
+            sqlx::query(
+                "UPDATE custom_providers SET display_name = ?, base_url = ?, wire_protocol = ?, \
+                 encrypted_key = ? WHERE id = ?",
+            )
+            .bind(display_name)
+            .bind(base_url)
+            .bind(wire_protocol)
+            .bind(&encrypted)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
+        None => {
+            let id = new_id();
+            sqlx::query(
+                "INSERT INTO custom_providers (id, display_name, base_url, wire_protocol, \
+                 encrypted_key, created_at, managed_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(display_name)
+            .bind(base_url)
+            .bind(wire_protocol)
+            .bind(&encrypted)
+            .bind(now())
+            .bind(managed_by)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
+    };
+
+    if let Some(models) = models {
+        // A slug another provider already mints must not be seeded: the
+        // override map keeps one winner by row order, so the loser's traffic
+        // would dispatch on the winner's credential. First registration wins;
+        // the user renames theirs to get this one.
+        let mut models = models.to_vec();
+        let taken: Vec<String> = sqlx::query_scalar(
+            "SELECT m.model_id FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
+             WHERE p.id != ? AND p.wire_protocol = ?",
+        )
+        .bind(&id)
+        .bind(wire_protocol)
+        .fetch_all(&mut *tx)
+        .await?;
+        let before = models.len();
+        models.retain(|m| !taken.contains(m));
+        if models.len() < before {
+            tracing::warn!(
+                "skipping {} model(s) another provider already registers under {wire_protocol}",
+                before - models.len()
+            );
+        }
+        let models = &models[..];
+
+        // A slug the account lost is about to vanish from the catalog; unpin
+        // it, or an agent keeps naming a model with no override entry.
+        let previous = provider_model_names(&mut tx, &id).await?;
+        let kept: std::collections::HashSet<String> = models
+            .iter()
+            .map(|m| format!("{wire_protocol}::{m}"))
+            .collect();
+        let dropped: Vec<String> = previous.into_iter().filter(|n| !kept.contains(n)).collect();
+        unpin_models(&mut tx, &dropped).await?;
+
+        sqlx::query("DELETE FROM custom_models WHERE provider_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        for model_id in models {
+            sqlx::query(
+                "INSERT INTO custom_models (id, provider_id, model_id, display_label, tier_hint, created_at) \
+                 VALUES (?, ?, ?, ?, NULL, ?)",
+            )
+            .bind(new_id())
+            .bind(&id)
+            .bind(model_id)
+            .bind(model_id)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    // COALESCE, not overwrite: a refresh response carries no id_token, and a
+    // NULL there would blank the plan the UI shows.
+    sqlx::query(
+        "INSERT INTO codex_auth (id, encrypted_refresh, account_id, plan, expires_at, refresh_failed, generation, updated_at) \
+         VALUES (1, ?, ?, ?, ?, 0, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET encrypted_refresh = excluded.encrypted_refresh, \
+           account_id = COALESCE(excluded.account_id, codex_auth.account_id), \
+           plan = COALESCE(excluded.plan, codex_auth.plan), \
+           expires_at = excluded.expires_at, refresh_failed = 0, \
+           generation = excluded.generation, updated_at = excluded.updated_at",
+    )
+    .bind(encrypted_refresh)
+    .bind(refresh.account_id)
+    .bind(refresh.plan)
+    .bind(refresh.expires_at)
+    .bind(new_id())
+    .bind(now())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
+/// The refresh half of a Codex login, saved atomically with the provider row.
+pub struct CodexRefresh<'a> {
+    pub token: &'a str,
+    pub account_id: Option<&'a str>,
+    pub plan: Option<&'a str>,
+    /// Unix seconds the paired access token expires.
+    pub expires_at: i64,
+    /// Generation this credential was derived from; the write is abandoned if
+    /// the stored one has moved on. `None` for a login, which always wins.
+    pub expect_generation: Option<&'a str>,
+}
+
+/// Remove the provider row owned by `managed_by` (models cascade), unpinning
+/// its slugs first — every other removal primitive does the same, and a
+/// surviving pin dispatches to the adapter's own endpoint on a BYOK key.
+pub async fn delete_managed_provider(
+    pool: &SqlitePool,
+    managed_by: &str,
+) -> Result<bool, sqlx::Error> {
+    // IMMEDIATE: reads then writes — see save_managed_provider_login.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM custom_providers WHERE managed_by = ?")
+            .bind(managed_by)
+            .fetch_all(&mut *tx)
+            .await?;
+    for id in &ids {
+        unpin_provider_models(&mut tx, id).await?;
+    }
+    let result = sqlx::query("DELETE FROM custom_providers WHERE managed_by = ?")
+        .bind(managed_by)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Clear every pin to a provider's models before its row goes away.
+///
+/// A pinned `<wire>::<model>` whose override entry disappears does not stop
+/// dispatching — it resolves to the adapter's own BYOK slot and silently
+/// bills the user's own key at the adapter's endpoint. Agents fall back to
+/// the default tier (NULL); a tier setting pinned to one is dropped, so it
+/// re-resolves from config.
+pub async fn unpin_models(
+    conn: &mut sqlx::SqliteConnection,
+    genai_names: &[String],
+) -> Result<(), sqlx::Error> {
+    for name in genai_names {
+        sqlx::query("UPDATE agents SET model = NULL WHERE model = ?")
+            .bind(name)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE agents SET skill_scout_model = NULL WHERE skill_scout_model = ?")
+            .bind(name)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE skills SET model = NULL WHERE model = ?")
+            .bind(name)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "DELETE FROM settings WHERE key IN ('tier_cheap', 'tier_normal', 'tier_powerful') \
+             AND value = ?",
+        )
+        .bind(name)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Pins that now name nothing dispatchable. Only `<ns>::<model>` qualifies:
+/// a bare unknown id passes through to genai verbatim and always has, so
+/// clearing it would break working pins — and a discovered-model list that
+/// degraded to empty this boot must not take good Anthropic pins with it.
+pub fn stale_namespaced_pins(pins: Vec<String>, is_valid: impl Fn(&str) -> bool) -> Vec<String> {
+    pins.into_iter()
+        .filter(|m| m.contains("::") && !is_valid(m))
+        .collect()
+}
+
+/// Whether `<wire_protocol>::<model_id>` is already claimed by a provider
+/// other than `provider_id`. Two providers minting one genai name makes the
+/// override map's winner an ordering accident — and one of them may be an
+/// OAuth-managed row, so the loser's dispatch bills the wrong account.
+pub async fn genai_name_taken_elsewhere(
+    pool: &SqlitePool,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM custom_models m JOIN custom_providers p ON m.provider_id = p.id \
+         WHERE m.model_id = ? AND p.id != ? AND p.wire_protocol = \
+           (SELECT wire_protocol FROM custom_providers WHERE id = ?)",
+    )
+    .bind(model_id)
+    .bind(provider_id)
+    .bind(provider_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Whether re-minting `provider_id`'s models under `wire_protocol` would
+/// collide with another provider's genai name.
+///
+/// Only a *change* can collide. An unchanged protocol mints nothing new, so a
+/// metadata-only edit must pass even where a pre-guard collision already
+/// exists — otherwise that row can never be edited again, not even to rotate
+/// its key.
+pub async fn wire_protocol_change_collides(
+    pool: &SqlitePool,
+    provider_id: &str,
+    wire_protocol: &str,
+) -> Result<bool, sqlx::Error> {
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT wire_protocol FROM custom_providers WHERE id = ?")
+            .bind(provider_id)
+            .fetch_optional(pool)
+            .await?;
+    if current.as_deref() == Some(wire_protocol) {
+        return Ok(false);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM custom_models mine \
+         JOIN custom_models other ON other.model_id = mine.model_id \
+         JOIN custom_providers op ON other.provider_id = op.id \
+         WHERE mine.provider_id = ? AND op.id != ? AND op.wire_protocol = ?",
+    )
+    .bind(provider_id)
+    .bind(provider_id)
+    .bind(wire_protocol)
+    .fetch_one(pool)
+    .await?;
+    Ok(count > 0)
+}
+
+/// `<wire_protocol>::<model_id>` for every registered custom model.
+///
+/// Existence, not usability: `list_custom_model_overrides` drops rows whose
+/// key won't decrypt, so a rotated `SATURN_CREDENTIALS__KEY` would make the
+/// override map look empty. Callers deciding whether a pin still names
+/// something real must ask the DB, or one bad boot unpins every custom model.
+pub async fn all_custom_model_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
+         JOIN custom_providers p ON m.provider_id = p.id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Same, restricted to models whose provider holds a stored credential.
+///
+/// Such a model being absent from the override map is usually transient — a
+/// `SATURN_CREDENTIALS__KEY` that no longer decrypts — never a model the user
+/// removed, so callers keep pins pointed at it. A keyless row is genuinely
+/// broken and is deliberately excluded.
+///
+/// `include_managed` must be false while that sign-in is disabled: those
+/// models cannot come back this boot, and treating them as transient strands
+/// every agent whose tier resolves to one.
+pub async fn keyed_custom_model_names(
+    pool: &SqlitePool,
+    include_managed: bool,
+) -> Result<Vec<String>, sqlx::Error> {
+    let sql = if include_managed {
+        "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
+         JOIN custom_providers p ON m.provider_id = p.id WHERE p.encrypted_key IS NOT NULL"
+    } else {
+        "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
+         JOIN custom_providers p ON m.provider_id = p.id \
+         WHERE p.encrypted_key IS NOT NULL AND p.managed_by IS NULL"
+    };
+    sqlx::query_scalar(sql).fetch_all(pool).await
+}
+
+/// Every distinct non-null model pin across agents (both slots).
+pub async fn distinct_agent_model_pins(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT model FROM agents WHERE model IS NOT NULL \
+         UNION SELECT skill_scout_model FROM agents WHERE skill_scout_model IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Ids of executing agents pinned to a model of the `managed_by` provider.
+/// Their in-flight turn re-resolves auth per tool round, so removing the
+/// provider under them would finish the turn on the adapter's fallback key.
+pub async fn agents_executing_on_models(
+    pool: &SqlitePool,
+    managed_by: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.id FROM agents a WHERE a.status = 'executing' AND a.model IN (\
+           SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
+           JOIN custom_providers p ON m.provider_id = p.id WHERE p.managed_by = ?)",
+    )
+    .bind(managed_by)
+    .fetch_all(pool)
+    .await
+}
+
+/// `<wire_protocol>::<model_id>` for every model a provider currently offers.
+pub async fn provider_model_names(
+    conn: &mut sqlx::SqliteConnection,
+    provider_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT p.wire_protocol || '::' || m.model_id FROM custom_models m \
+         JOIN custom_providers p ON m.provider_id = p.id WHERE p.id = ?",
+    )
+    .bind(provider_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// Unpin everything a provider currently offers, ahead of removing it.
+async fn unpin_provider_models(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    provider_id: &str,
+) -> Result<(), sqlx::Error> {
+    let names = provider_model_names(&mut *tx, provider_id).await?;
+    unpin_models(&mut *tx, &names).await
+}
+
+/// Delete one provider by id, taking the Codex credential with it when the
+/// row is managed. One transaction: a surviving credential half would keep
+/// being refreshed against a row that no longer exists.
+pub async fn delete_provider_with_credential(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
+    // IMMEDIATE: reads then writes — see save_managed_provider_login.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let managed: Option<Option<String>> =
+        sqlx::query_scalar("SELECT managed_by FROM custom_providers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if managed.flatten().is_some() {
+        sqlx::query("DELETE FROM codex_auth")
+            .execute(&mut *tx)
+            .await?;
+    }
+    unpin_provider_models(&mut tx, id).await?;
+    let result = sqlx::query("DELETE FROM custom_providers WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Drop both halves of a Codex login in one transaction — the provider row
+/// (models cascade) and the stored refresh credential. A half-applied logout
+/// would leave a never-refreshed provider dispatching.
+pub async fn delete_codex_login(pool: &SqlitePool, managed_by: &str) -> Result<(), sqlx::Error> {
+    // IMMEDIATE: reads then writes — see save_managed_provider_login.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM custom_providers WHERE managed_by = ?")
+            .bind(managed_by)
+            .fetch_all(&mut *tx)
+            .await?;
+    for id in &ids {
+        unpin_provider_models(&mut tx, id).await?;
+    }
+    sqlx::query("DELETE FROM custom_providers WHERE managed_by = ?")
+        .bind(managed_by)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM codex_auth")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }

@@ -1,5 +1,6 @@
 mod agents;
 pub mod auth;
+pub mod auth_codex;
 mod auth_github;
 mod backup;
 mod callbacks;
@@ -92,13 +93,29 @@ pub struct AppState {
     pub github_reconcile: crate::github_reconcile::ReconcileCache,
     /// 60s-cached PAT validity probe, invalidated the same way.
     pub github_pat_reconcile: crate::github_reconcile::PatReconcileCache,
+    /// In-flight Codex sign-in; the callback listener answers on its own port
+    /// and reads the pending PKCE verifier from here.
+    pub codex_login: auth_codex::CodexLoginState,
 }
 
 impl AppState {
     /// Registry validation (`Config::is_valid_model_value`) extended with
-    /// runtime-discovered Anthropic ids, so new releases dispatch without a rebuild.
+    /// runtime-discovered Anthropic ids, so new releases dispatch without a
+    /// rebuild, and with the custom-provider models that exist right now.
+    ///
+    /// The live override map is what makes a `<ns>::<model>` pinnable: without
+    /// an entry the name has no endpoint or key of its own and would dispatch
+    /// on the adapter's BYOK slot.
     pub fn is_valid_model_value(&self, value: &str) -> bool {
         if self.config.is_valid_model_value(value) {
+            return true;
+        }
+        if self
+            .models_overrides
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(value)
+        {
             return true;
         }
         let guard = self
@@ -309,6 +326,12 @@ pub fn router(state: AppState) -> Router {
         .merge(dispatcher::routes())
         .merge(auth::authed_routes())
         .merge(auth_github::authed_routes())
+        // Absent unless self-hosted: the client reads the 404 as "unavailable".
+        .merge(if state.config.selfhost.codex_oauth {
+            auth_codex::routes()
+        } else {
+            Router::new()
+        })
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,

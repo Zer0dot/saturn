@@ -967,7 +967,7 @@ mod tests {
         .expect("create agent");
 
         let config = Arc::new(Config::default());
-        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new())
+        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
             .await
             .expect("tiers");
         let model_context = Arc::new(std::sync::RwLock::new(
@@ -1020,7 +1020,7 @@ mod tests {
         .expect("create agent");
 
         let config = Arc::new(Config::default());
-        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new())
+        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
             .await
             .expect("tiers");
         let model_context = Arc::new(std::sync::RwLock::new(
@@ -1070,7 +1070,7 @@ mod tests {
         .expect("create agent");
 
         let config = Arc::new(Config::default());
-        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new())
+        let tiers = crate::db::get_tier_settings(&pool, &config, &Vec::new(), &Default::default())
             .await
             .expect("tiers");
         let model_context = Arc::new(std::sync::RwLock::new(

@@ -83,7 +83,50 @@ struct ProviderResponse {
     wire_protocol: String,
     has_key: bool,
     created_at: i64,
+    /// Set when an OAuth flow owns the row; its mutation routes 409.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_by: Option<String>,
     models: Vec<db::CustomModel>,
+}
+
+/// What a caller may do to an OAuth-owned provider row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManagedAccess {
+    /// Edits are always refused: the refresh loop rewrites the row's key and
+    /// catalog, so a user change is silently clobbered on the next tick.
+    Edit,
+    /// Deleting is normally the sign-in's own logout, but with that flow
+    /// disabled its route is gone and the row would need DB surgery.
+    Delete,
+}
+
+#[allow(clippy::result_large_err)]
+async fn reject_if_managed(
+    state: &AppState,
+    id: &str,
+    access: ManagedAccess,
+) -> Result<(), Response> {
+    let owner = match db::get_custom_provider_managed_by(&state.pool, id).await {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(db_error(e)),
+    };
+    if access == ManagedAccess::Delete && !owner_is_enabled(state, &owner) {
+        return Ok(());
+    }
+    Err(error_response(
+        StatusCode::CONFLICT,
+        "provider_managed",
+        &format!("this provider is managed by the {owner} sign-in — change it there"),
+    ))
+}
+
+/// Whether the flow that owns a managed row is live in this build.
+fn owner_is_enabled(state: &AppState, owner: &str) -> bool {
+    match owner {
+        super::auth_codex::MANAGED_BY => state.config.selfhost.codex_oauth,
+        _ => false,
+    }
 }
 
 /// 400 if `value` is blank after trim; error code/message derive from `field`.
@@ -124,11 +167,16 @@ fn validate_base_url(raw: &str) -> Result<(), Response> {
 }
 
 /// Rebuilds the model-override map and swaps it under the write lock;
-/// built-in/operator entries win collisions — no hijacking `kimi-k3` or an operator entry.
-async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
+/// keyed built-in/operator entries win collisions — no hijacking `kimi-k3`.
+pub(super) async fn rebuild_and_swap(state: &AppState) -> Result<(), sqlx::Error> {
     let merged = state.config.merged_models();
     let mut map = crate::config::build_models_overrides(&merged);
-    let custom = db::list_custom_model_overrides(&state.pool, &state.credential_key).await?;
+    let custom = db::list_custom_model_overrides(
+        &state.pool,
+        &state.credential_key,
+        state.config.selfhost.codex_oauth,
+    )
+    .await?;
     crate::config::overlay_custom_models(&mut map, custom);
     let mut guard = state
         .models_overrides
@@ -182,6 +230,7 @@ async fn list_providers(State(state): State<AppState>) -> Response {
             wire_protocol: p.wire_protocol,
             has_key,
             created_at: p.created_at,
+            managed_by: p.managed_by,
             models,
         });
     }
@@ -233,14 +282,57 @@ async fn update_provider(
     Path(id): Path<String>,
     Json(body): Json<UpdateProviderRequest>,
 ) -> Response {
+    if let Err(resp) = reject_if_managed(&state, &id, ManagedAccess::Edit).await {
+        return resp;
+    }
     if let Err(resp) = require_non_empty("display_name", &body.display_name) {
         return resp;
+    }
+    // Renaming the wire protocol re-mints every genai name this provider
+    // offers; landing on another provider's makes the override winner an
+    // ordering accident, and against a managed row that misbills.
+    match db::wire_protocol_change_collides(&state.pool, &id, &body.wire_protocol).await {
+        Ok(true) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "genai_name_taken",
+                "another provider already registers one of these models under that wire protocol",
+            )
+        }
+        Ok(false) => {}
+        Err(e) => return db_error(e),
     }
     if let Err(resp) = validate_wire_protocol(&body.wire_protocol) {
         return resp;
     }
     if let Err(resp) = validate_base_url(body.base_url.trim()) {
         return resp;
+    }
+    // Same hazard against the built-in/operator entries, which win the
+    // override slot: the re-minted name would spend their key, not this row's.
+    // Only on an actual rename — a row already holding a reserved name must
+    // stay editable, or its key can never be rotated.
+    let renaming = db::get_custom_provider(&state.pool, &id)
+        .await
+        .map(|p| p.is_some_and(|p| p.wire_protocol != body.wire_protocol));
+    match renaming {
+        Ok(true) => match db::list_custom_models(&state.pool, &id).await {
+            Ok(models) => {
+                for m in &models {
+                    let renamed = format!("{}::{}", body.wire_protocol, m.model_id);
+                    if state.config.genai_name_is_reserved(&renamed) {
+                        return error_response(
+                            StatusCode::CONFLICT,
+                            "genai_name_reserved",
+                            "a built-in or operator-configured model already uses one of these names",
+                        );
+                    }
+                }
+            }
+            Err(e) => return db_error(e),
+        },
+        Ok(false) => {}
+        Err(e) => return db_error(e),
     }
     let api_key = body
         .api_key
@@ -278,7 +370,13 @@ async fn delete_provider(
     CurrentUser(_user): CurrentUser,
     Path(id): Path<String>,
 ) -> Response {
-    let removed = match db::delete_custom_provider(&state.pool, &id).await {
+    if let Err(resp) = reject_if_managed(&state, &id, ManagedAccess::Delete).await {
+        return resp;
+    }
+    // Deleting a managed row here is only reachable with its sign-in disabled;
+    // take the credential with it, in one transaction, or the refresh half is
+    // orphaned and keeps being spent.
+    let removed = match db::delete_provider_with_credential(&state.pool, &id).await {
         Ok(b) => b,
         Err(e) => return db_error(e),
     };
@@ -299,6 +397,9 @@ async fn add_model(
     Path(provider_id): Path<String>,
     Json(body): Json<AddModelRequest>,
 ) -> Response {
+    if let Err(resp) = reject_if_managed(&state, &provider_id, ManagedAccess::Edit).await {
+        return resp;
+    }
     let model_id = body.model_id.trim();
     if let Err(resp) = require_non_empty("model_id", model_id) {
         return resp;
@@ -315,9 +416,33 @@ async fn add_model(
         return resp;
     }
     // 404 (not FK error) when the provider doesn't exist.
-    match db::get_custom_provider(&state.pool, &provider_id).await {
-        Ok(Some(_)) => {}
+    let provider = match db::get_custom_provider(&state.pool, &provider_id).await {
+        Ok(Some(p)) => p,
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "no such provider"),
+        Err(e) => return db_error(e),
+    };
+    // A built-in or operator entry keeps the override slot, so this row would
+    // never dispatch — it would silently spend that entry's key instead.
+    let genai_name = format!("{}::{}", provider.wire_protocol, model_id);
+    if state.config.genai_name_is_reserved(&genai_name) {
+        return error_response(
+            StatusCode::CONFLICT,
+            "genai_name_reserved",
+            "a built-in or operator-configured model already uses that name",
+        );
+    }
+    // Two providers minting one `<wire>::<model>` leaves the override map's
+    // winner to row order — and if one is OAuth-managed, the loser's traffic
+    // bills the wrong account.
+    match db::genai_name_taken_elsewhere(&state.pool, &provider_id, model_id).await {
+        Ok(true) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "genai_name_taken",
+                "another provider already registers this model under the same wire protocol",
+            )
+        }
+        Ok(false) => {}
         Err(e) => return db_error(e),
     }
     let id = match db::insert_custom_model(
@@ -356,6 +481,15 @@ async fn remove_model(
     CurrentUser(_user): CurrentUser,
     Path(id): Path<String>,
 ) -> Response {
+    match db::get_custom_model_provider_id(&state.pool, &id).await {
+        Ok(Some(provider_id)) => {
+            if let Err(resp) = reject_if_managed(&state, &provider_id, ManagedAccess::Edit).await {
+                return resp;
+            }
+        }
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "no such model"),
+        Err(e) => return db_error(e),
+    }
     let removed = match db::delete_custom_model(&state.pool, &id).await {
         Ok(b) => b,
         Err(e) => return db_error(e),

@@ -317,7 +317,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        saturn::db::get_tier_settings(&pool, &config, &discovered).await?
+        // The override map is built further down, but a tier pinned to a
+        // custom model must validate here or it silently reverts at boot.
+        let mut custom = saturn::config::ModelOverridesMap::default();
+        saturn::config::overlay_custom_models(
+            &mut custom,
+            saturn::db::list_custom_model_overrides(
+                &pool,
+                &credential_key,
+                config.selfhost.codex_oauth,
+            )
+            .await?,
+        );
+        saturn::db::get_tier_settings(&pool, &config, &discovered, &custom).await?
     };
     tracing::info!(
         "Tiers: cheap={} (={}), normal={} (={}), powerful={} (={}), default={} (={})",
@@ -458,8 +470,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut overrides_map = saturn::config::build_models_overrides(&merged_models);
     // Built-in/operator entries win a genai-name collision — a custom model
     // can't shadow a built-in (e.g. `kimi-k3`).
-    let custom_models = saturn::db::list_custom_model_overrides(&pool, &credential_key).await?;
+    let custom_models = saturn::db::list_custom_model_overrides(
+        &pool,
+        &credential_key,
+        config.selfhost.codex_oauth,
+    )
+    .await?;
     saturn::config::overlay_custom_models(&mut overrides_map, custom_models);
+
     let models_overrides = std::sync::Arc::new(std::sync::RwLock::new(overrides_map));
 
     // Resolver swaps in BYOK-captured keys or custom-model env reads per
@@ -603,10 +621,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         discovered_models,
         github_reconcile: saturn::github_reconcile::ReconcileCache::new(),
         github_pat_reconcile: saturn::github_reconcile::PatReconcileCache::new(),
+        codex_login: saturn::api::auth_codex::CodexLoginState::default(),
     };
     // Keys/models may have shifted while down — re-point any tier stuck on a
     // model that can no longer dispatch before serving.
     api::heal_broken_tiers(&state).await;
+    if config.selfhost.codex_oauth {
+        let refresh_state = state.clone();
+        tokio::spawn(async move {
+            saturn::api::auth_codex::run_refresh_loop(refresh_state).await;
+        });
+    }
     api::serve(state, &config.api.host, config.api.port).await;
 
     Ok(())

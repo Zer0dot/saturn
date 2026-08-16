@@ -60,6 +60,11 @@ pub fn resolve_byok_auth(
     adapter_kind: AdapterKind,
 ) -> Option<AuthData> {
     if let Some(ovr) = overrides.get(model_name) {
+        // Withheld: fail loudly rather than fall through to the BYOK slot,
+        // which would spend the user's own key for a subscription model.
+        if ovr.deny {
+            return Some(AuthData::None);
+        }
         // DB-backed custom-provider model: uses its own decrypted key.
         if let Some(key) = &ovr.resolved_key {
             return Some(AuthData::from_single(key.clone()));
@@ -173,6 +178,29 @@ mod tests {
             Some(ProviderName::Moonshot),
             "kimi-style entry must resolve to its byok_provider, not the OpenAI adapter"
         );
+    }
+
+    /// A live custom model resolves to its own endpoint key, not a BYOK slot.
+    #[test]
+    fn a_backed_custom_model_still_gets_its_own_key() {
+        let mut overrides = ModelOverridesMap::default();
+        overrides.insert(
+            "openai_resp::gpt-5.5".to_string(),
+            ModelOverride {
+                resolved_key: Some("at-fresh".to_string()),
+                ..Default::default()
+            },
+        );
+        let keys = Arc::new(RwLock::new(ProviderKeys::empty()));
+
+        let auth = resolve_byok_auth(
+            &overrides,
+            &keys,
+            "openai_resp::gpt-5.5",
+            AdapterKind::OpenAIResp,
+        );
+
+        assert!(matches!(auth, Some(AuthData::Key(k)) if k == "at-fresh"));
     }
 
     #[test]

@@ -85,6 +85,9 @@ pub struct Config {
     /// Canvas-wide resource caps (e.g. max persistent agents); operator-tunable.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Self-host-only surfaces; the launcher turns these on.
+    #[serde(default)]
+    pub selfhost: SelfhostConfig,
     /// Procedural skills config: storage, metadata caps, file types, skill-scout.
     #[serde(default)]
     pub skills: SkillsConfig,

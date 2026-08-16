@@ -9,6 +9,7 @@
 
 mod agents;
 mod callbacks;
+mod codex_auth;
 mod credentials;
 mod custom_providers;
 mod file_reads;
@@ -30,6 +31,7 @@ mod workstreams;
 
 pub use agents::*;
 pub use callbacks::*;
+pub use codex_auth::*;
 pub use credentials::*;
 pub use custom_providers::*;
 pub use file_reads::*;

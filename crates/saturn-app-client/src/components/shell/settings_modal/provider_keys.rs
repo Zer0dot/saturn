@@ -65,6 +65,11 @@ pub fn ProvidersAndModelsSection() -> Element {
         });
     });
 
+    // Absent on the hosted build, where the routes 404 — the catalog then
+    // offers no subscription sign-in at all.
+    let codex = super::codex_sign_in::use_codex_status(reload);
+    let codex_waiting = use_signal(|| false);
+
     let summary = provider_keys.read().summary.clone();
     let grouped = models_registry.read().model_context_rows_by_provider();
     let (overrides, global, discovered) = {
@@ -208,6 +213,11 @@ pub fn ProvidersAndModelsSection() -> Element {
                         .iter()
                         .map(|c| c.display_name.clone())
                         .collect::<Vec<_>>(),
+                    oauth: codex
+                        .read()
+                        .as_ref()
+                        .map(|s| vec![("Codex", s.connected)])
+                        .unwrap_or_default(),
                     on_close: move |_| show_catalog.set(false),
                     on_pick_builtin: move |id: &'static str| {
                         show_catalog.set(false);
@@ -216,6 +226,10 @@ pub fn ProvidersAndModelsSection() -> Element {
                     on_pick_custom: move |(name, url): (String, String)| {
                         show_catalog.set(false);
                         add_prefill.set(Some((name, url)));
+                    },
+                    on_pick_oauth: move |_| {
+                        show_catalog.set(false);
+                        super::codex_sign_in::start_sign_in(codex, codex_waiting, reload, toasts);
                     },
                 }
             }
@@ -368,6 +382,7 @@ fn CustomProviderRow(
     let mut removing = use_signal(|| false);
     let mut show_update = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
+    let managed = provider.managed_by.is_some();
     let expanded = open() || force_open;
     let chevron = if expanded { "\u{25be}" } else { "\u{25b8}" };
     let chevron_class = if force_open {
@@ -436,7 +451,10 @@ fn CustomProviderRow(
                         "needs key"
                     }
                 }
-                span { class: "text-[10px] text-mute flex-shrink-0", "custom" }
+                span {
+                    class: "text-[10px] text-mute flex-shrink-0",
+                    if managed { "subscription" } else { "custom" }
+                }
             }
             if expanded {
                 div {
@@ -487,24 +505,38 @@ fn CustomProviderRow(
                         }
                     }
                     if !force_open {
-                        if show_update() {
-                            CustomKeyUpdateRow {
-                                provider: provider.clone(),
-                                on_saved: move |_| show_update.set(false),
+                        // An OAuth-owned row has no key to paste and no models
+                        // to curate; the sign-in owns both, so Disconnect is
+                        // the only action — the others answer 409 anyway.
+                        if managed {
+                            div {
+                                class: "flex justify-end border-t border-gray-800 pt-1.5",
+                                button {
+                                    class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40",
+                                    onclick: move |_| super::codex_sign_in::disconnect(reload, toasts),
+                                    "Disconnect"
+                                }
                             }
-                        }
-                        div {
-                            class: "flex justify-end gap-1 border-t border-gray-800 pt-1.5",
-                            button {
-                                class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800/60",
-                                onclick: move |_| show_update.toggle(),
-                                if show_update() { "Cancel update" } else { "Update key" }
+                        } else {
+                            if show_update() {
+                                CustomKeyUpdateRow {
+                                    provider: provider.clone(),
+                                    on_saved: move |_| show_update.set(false),
+                                }
                             }
-                            button {
-                                class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40 disabled:opacity-50",
-                                disabled: removing(),
-                                onclick: on_remove,
-                                if removing() { "Removing…" } else { "Remove provider" }
+                            div {
+                                class: "flex justify-end gap-1 border-t border-gray-800 pt-1.5",
+                                button {
+                                    class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800/60",
+                                    onclick: move |_| show_update.toggle(),
+                                    if show_update() { "Cancel update" } else { "Update key" }
+                                }
+                                button {
+                                    class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40 disabled:opacity-50",
+                                    disabled: removing(),
+                                    onclick: on_remove,
+                                    if removing() { "Removing…" } else { "Remove provider" }
+                                }
                             }
                         }
                     }
@@ -724,15 +756,17 @@ fn AddCustomModelRow(provider_id: String, mut reload: Signal<u32>) -> Element {
 fn ProviderCatalogDialog(
     configured: Vec<&'static str>,
     custom_names: Vec<String>,
+    oauth: Vec<(&'static str, bool)>,
     on_close: EventHandler<()>,
     on_pick_builtin: EventHandler<&'static str>,
     on_pick_custom: EventHandler<(String, String)>,
+    on_pick_oauth: EventHandler<()>,
 ) -> Element {
     use crate::components::shell::ModalBackdrop;
 
     let mut query = use_signal(String::new);
     let custom_refs: Vec<&str> = custom_names.iter().map(String::as_str).collect();
-    let entries = search_catalog(&query.read(), &configured, &custom_refs);
+    let entries = search_catalog(&query.read(), &configured, &custom_refs, &oauth);
 
     rsx! {
         ModalBackdrop {
@@ -793,6 +827,7 @@ fn ProviderCatalogDialog(
                                             on_pick_custom.call((name.to_string(), base_url.to_string()))
                                         }
                                         CatalogAction::Custom => on_pick_custom.call((String::new(), String::new())),
+                                        CatalogAction::OAuth => on_pick_oauth.call(()),
                                     }
                                 },
                                 span { class: "text-xs text-cream truncate", "{entry.label}" }

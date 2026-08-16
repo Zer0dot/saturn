@@ -13,6 +13,43 @@ use tracing::{debug, info, warn};
 /// Below this size, compaction is skipped; next threshold trip handles it.
 const MIN_PRETAIL_TOKENS: usize = 4_000;
 
+/// Whether the summarizer must stream. The ChatGPT subscription backend —
+/// the only thing Saturn points the Responses wire protocol at — rejects
+/// `stream: false` outright, so a buffered summarizer breaks compaction for
+/// every agent on it. Streaming any other Responses provider is harmless:
+/// agent turns already stream, so one that cannot is unusable regardless.
+pub fn requires_streaming(model: &str) -> bool {
+    model.starts_with("openai_resp::")
+}
+
+/// Run the summarizer as a stream and return its text.
+/// `chat_options` is the caller's, with capture bolted on — it carries the
+/// output reservation, and dropping it would let the summary truncate at the
+/// provider's own default cap. The stop reason rides back out so the refusal
+/// and truncation checks apply to a streamed summary too.
+async fn stream_summary(
+    client: &Client,
+    model: &str,
+    chat_req: ChatRequest,
+    chat_options: &genai::chat::ChatOptions,
+) -> Result<(Option<String>, Option<genai::chat::StopReason>), genai::Error> {
+    use genai::chat::ChatStreamEvent;
+    use tokio_stream::StreamExt as _;
+
+    let options = chat_options.clone().with_capture_content(true);
+    let mut response = client
+        .exec_chat_stream(model, chat_req, Some(&options))
+        .await?;
+    let (mut text, mut stop) = (None, None);
+    while let Some(event) = response.stream.next().await {
+        if let ChatStreamEvent::End(end) = event? {
+            text = end.captured_first_text().map(str::to_string);
+            stop = end.captured_stop_reason;
+        }
+    }
+    Ok((text, stop))
+}
+
 // cl100k_base encoding; counts are approximate but consistent for thresholds.
 static TOKENIZER: std::sync::LazyLock<tiktoken_rs::CoreBPE> = std::sync::LazyLock::new(|| {
     tiktoken_rs::cl100k_base().expect("Failed to load cl100k_base tokenizer")
@@ -408,25 +445,31 @@ pub async fn compact_history(
     );
 
     let chat_req = ChatRequest::new(messages);
-    let response = client
-        .exec_chat(model, chat_req, Some(chat_options))
-        .await?;
+    // Both transports feed the same guards below — the checks are about what
+    // the model returned, not how it was delivered.
+    let (summary, stop_reason) = if requires_streaming(model) {
+        stream_summary(client, model, chat_req, chat_options).await?
+    } else {
+        let response = client
+            .exec_chat(model, chat_req, Some(chat_options))
+            .await?;
+        debug!(agent_id = %agent_id, response = ?response, "Raw compaction response");
+        (
+            response.first_text().map(str::to_string),
+            response.stop_reason,
+        )
+    };
 
     debug!(
         agent_id = %agent_id,
-        response = ?response,
-        "Raw compaction response"
-    );
-    debug!(
-        agent_id = %agent_id,
-        has_text = response.first_text().is_some(),
-        tool_calls_count = response.tool_calls().len(),
+        has_text = summary.is_some(),
+        ?stop_reason,
         "Compaction LLM response received"
     );
 
     // A classifier decline is HTTP 200 with empty content — indistinguishable
     // from an empty completion unless the stop reason is read first.
-    if crate::executor::is_refusal_stop(response.stop_reason.as_ref()) {
+    if crate::executor::is_refusal_stop(stop_reason.as_ref()) {
         warn!(agent_id = %agent_id, model = %model, "Compaction declined by safety classifier");
         return Err(CompactionError::Refusal {
             model: model.to_string(),
@@ -438,8 +481,7 @@ pub async fn compact_history(
     // normalized variant: providers spell this `length`/`MAX_TOKENS`/
     // `incomplete`, and non-Anthropic calls run at the provider's own (often
     // small) default cap, so truncation is likeliest exactly there.
-    if response
-        .stop_reason
+    if stop_reason
         .as_ref()
         .is_some_and(genai::chat::StopReason::is_max_tokens)
     {
@@ -450,20 +492,21 @@ pub async fn compact_history(
 
     // genai's Anthropic parser keeps blank text blocks, so `Some("\n")` is
     // reachable — committing it deletes the prefix it was meant to replace.
-    if response.first_text().is_some_and(|t| t.trim().is_empty()) {
-        warn!(agent_id = %agent_id, "Compaction returned a blank summary; refusing to commit");
-        return Err(CompactionError::NoSummary);
-    }
-
-    let summary_text = response.first_text().ok_or_else(|| {
-        warn!(
-            agent_id = %agent_id,
-            stop_reason = ?response.stop_reason,
-            tool_calls_count = response.tool_calls().len(),
-            "Compaction failed: LLM returned no text summary"
-        );
-        CompactionError::NoSummary
-    })?;
+    let summary_text = match summary {
+        Some(t) if !t.trim().is_empty() => t,
+        Some(_) => {
+            warn!(agent_id = %agent_id, "Compaction returned a blank summary; refusing to commit");
+            return Err(CompactionError::NoSummary);
+        }
+        None => {
+            warn!(
+                agent_id = %agent_id,
+                ?stop_reason,
+                "Compaction failed: LLM returned no text summary"
+            );
+            return Err(CompactionError::NoSummary);
+        }
+    };
 
     info!(
         agent_id = %agent_id,
@@ -471,7 +514,7 @@ pub async fn compact_history(
         "Compaction complete"
     );
 
-    let summary_message = format_summary_message(pretail_tokens, summary_text);
+    let summary_message = format_summary_message(pretail_tokens, &summary_text);
 
     let new_history: Vec<ChatMessage> = match strategy {
         CompactionStrategy::Skip => unreachable!("Skip returned above"),
