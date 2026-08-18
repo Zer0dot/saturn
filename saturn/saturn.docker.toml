@@ -83,7 +83,7 @@ max_in_system_prompt = 30
 section_refresh_turns = 50          # frozen SKILLS section rebuild cadence (0 = every turn)
 max_skill_size_bytes = 1048576
 allowed_file_extensions = ["md", "txt", "json", "yaml", "yml"]
-sync_timeout_secs = 900             # backstop for a blocking use_skill (long skills should use background:true)
+sync_timeout_secs = 3600            # wedged-fork backstop, floored at bash max_timeout_ms + 60s (long skills: background:true)
 sync_poll_interval_ms = 500         # blocking use_skill completion poll cadence
 
 [skills.scout]

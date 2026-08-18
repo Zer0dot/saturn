@@ -101,7 +101,7 @@ search_default_limit = 10     # Default limit for search_agents results
 
 [tools.bash]
 default_timeout_ms = 30000    # Default bash command timeout
-max_timeout_ms = 120000       # Maximum allowed bash timeout
+max_timeout_ms = 900000       # Maximum allowed bash timeout
 # working_dir = "/some/path" # Default working directory (optional)
 
 [tools.read_file]

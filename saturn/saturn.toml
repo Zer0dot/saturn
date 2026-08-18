@@ -104,7 +104,7 @@ max_in_system_prompt = 30           # Level 1 metadata-injection cap
 section_refresh_turns = 50          # turns before the frozen SKILLS section rebuilds (0 = rebuild every turn); keeps the cached prompt prefix stable when skills are authored mid-conversation
 max_skill_size_bytes = 1048576      # 1 MiB per skill directory
 allowed_file_extensions = ["md", "txt", "json", "yaml", "yml"]
-sync_timeout_secs = 900             # backstop for a blocking (synchronous) use_skill: wedged forks are stopped after this; long skills should use background:true
+sync_timeout_secs = 3600            # wedged-fork backstop, floored at bash max_timeout_ms + 60s; long skills should use background:true
 sync_poll_interval_ms = 500         # how often a blocking use_skill polls its fork for completion
 
 [skills.scout]

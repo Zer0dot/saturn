@@ -38,7 +38,7 @@ pub fn tool() -> Tool {
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "Timeout in milliseconds (default: 30000, max: 120000)"
+                    "description": "Timeout in milliseconds (default: 30000, max: 900000)"
                 },
                 "working_dir": {
                     "type": "string",
@@ -54,11 +54,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'command'".into());
     };
 
-    let timeout_ms = args
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(ctx.config.bash.default_timeout_ms)
-        .min(ctx.config.bash.max_timeout_ms);
+    let timeout_ms = match validate_timeout(
+        args,
+        ctx.config.bash.default_timeout_ms,
+        ctx.config.bash.max_timeout_ms,
+    ) {
+        Ok(t) => t,
+        Err(e) => return ToolResult::Error(e),
+    };
 
     // Working dir order: explicit arg > per-agent workspace > global config;
     // a relative explicit arg resolves like file-tool paths (workspace-first).
@@ -170,6 +173,28 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
+/// Absent/null → default. Invalid or over-max errors the call — silently
+/// defaulting or clamping reads as "my timeout was ignored" to the agent.
+fn validate_timeout(args: &Value, default_ms: u64, max_ms: u64) -> Result<u64, String> {
+    let requested = match args.get("timeout_ms") {
+        None | Some(Value::Null) => return Ok(default_ms.min(max_ms)),
+        Some(v) => match v.as_u64() {
+            Some(ms) if ms > 0 => ms,
+            _ => {
+                return Err(format!(
+                    "Invalid timeout_ms {v}: must be a positive integer of milliseconds"
+                ))
+            }
+        },
+    };
+    if requested > max_ms {
+        return Err(format!(
+            "timeout_ms {requested} exceeds the maximum {max_ms}; retry with a lower value"
+        ));
+    }
+    Ok(requested)
+}
+
 /// Explicit arg (relative → workspace-first, like file tools) > per-agent
 /// workspace > global config. None = spawn in the server process cwd.
 fn effective_working_dir(
@@ -202,10 +227,81 @@ fn workspace_env<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_working_dir, workspace_env};
+    use super::{effective_working_dir, validate_timeout, workspace_env};
+    use serde_json::json;
     use std::path::{Path, PathBuf};
 
     const WS: &str = "/workspace/agents/a1";
+
+    #[test]
+    fn long_timeouts_survive_up_to_the_default_max() {
+        let cfg = crate::config::BashConfig::default();
+        let args = json!({"timeout_ms": 900_000});
+        assert_eq!(
+            validate_timeout(&args, cfg.default_timeout_ms, cfg.max_timeout_ms),
+            Ok(900_000)
+        );
+    }
+
+    #[test]
+    fn over_max_request_errors_instead_of_clamping() {
+        let err = validate_timeout(&json!({"timeout_ms": 900_000}), 30_000, 120_000)
+            .expect_err("over-max timeout_ms must error");
+        assert_eq!(
+            err,
+            "timeout_ms 900000 exceeds the maximum 120000; retry with a lower value"
+        );
+        // Exactly max is allowed.
+        assert_eq!(
+            validate_timeout(&json!({"timeout_ms": 120_000}), 30_000, 120_000),
+            Ok(120_000)
+        );
+    }
+
+    #[test]
+    fn invalid_timeout_ms_is_rejected_not_silently_defaulted() {
+        for bad in [json!(-1), json!(300000.5), json!("300000"), json!(0)] {
+            let rendered = bad.to_string();
+            let err = validate_timeout(&json!({"timeout_ms": bad}), 30_000, 120_000)
+                .expect_err("non-positive-integer timeout_ms must error");
+            assert!(err.contains("Invalid timeout_ms"), "got: {err}");
+            assert!(err.contains(&rendered), "must echo offender, got: {err}");
+        }
+        assert_eq!(
+            validate_timeout(&json!({"timeout_ms": 5000}), 30_000, 120_000),
+            Ok(5000)
+        );
+    }
+
+    #[test]
+    fn schema_timeout_description_tracks_config_defaults() {
+        let cfg = crate::config::BashConfig::default();
+        let tool = super::tool();
+        let schema = tool.schema.expect("bash tool has a schema");
+        let desc = schema["properties"]["timeout_ms"]["description"]
+            .as_str()
+            .expect("timeout_ms has a description");
+        // Full fragment, not decimal prefixes: "default: 3000" must not pass.
+        let fragment = format!(
+            "(default: {}, max: {})",
+            cfg.default_timeout_ms, cfg.max_timeout_ms
+        );
+        assert!(desc.contains(&fragment), "{desc}");
+    }
+
+    #[test]
+    fn omitted_or_null_timeout_uses_default() {
+        assert_eq!(
+            validate_timeout(&json!({"command": "ls"}), 30_000, 120_000),
+            Ok(30_000)
+        );
+        assert_eq!(
+            validate_timeout(&json!({"timeout_ms": null}), 30_000, 120_000),
+            Ok(30_000)
+        );
+        // Misconfigured default > max still respects the cap.
+        assert_eq!(validate_timeout(&json!({}), 200_000, 120_000), Ok(120_000));
+    }
 
     #[test]
     fn explicit_absolute_working_dir_passes_through() {

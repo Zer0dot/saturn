@@ -264,7 +264,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             // Park until the fork's callback resolves: frees a dispatch slot,
             // suppresses redundant inbox delivery. Interrupt/stop drops the
             // guard to cancel waiting; the fork still auto-terminates itself.
-            let timeout = Duration::from_secs(ctx.skills.sync_timeout_secs);
+            let backstop_secs = effective_sync_backstop_secs(
+                ctx.skills.sync_timeout_secs,
+                ctx.config.bash.max_timeout_ms,
+            );
+            let timeout = Duration::from_secs(backstop_secs);
             let poll = Duration::from_millis(ctx.skills.sync_poll_interval_ms);
             info!(
                 agent_id = %ctx.agent_id,
@@ -272,7 +276,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 callback_id = %callback.id,
                 skill = %name,
                 %mode,
-                timeout_secs = ctx.skills.sync_timeout_secs,
+                timeout_secs = backstop_secs,
                 "use_skill: parking caller until skill fork returns"
             );
             let _guard =
@@ -318,7 +322,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                         agent_id = %ctx.agent_id,
                         fork_id = %fork.id,
                         skill = %name,
-                        timeout_secs = ctx.skills.sync_timeout_secs,
+                        timeout_secs = backstop_secs,
                         "use_skill: skill timed out; terminating fork"
                     );
                     if let Err(e) = crate::lifecycle::terminate(
@@ -335,7 +339,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                     }
                     ToolResult::Error(format!(
                         "Skill '{}' timed out after {}s and was stopped.",
-                        name, ctx.skills.sync_timeout_secs
+                        name, backstop_secs
                     ))
                 }
                 skills::sync_wait::SkillBlockOutcome::Vanished => ToolResult::Error(format!(
@@ -367,9 +371,27 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
+/// The parked-caller backstop must outlive a max-length bash call inside the
+/// fork regardless of operator config; floor = bash max + one minute of slack.
+fn effective_sync_backstop_secs(sync_timeout_secs: u64, bash_max_timeout_ms: u64) -> u64 {
+    sync_timeout_secs.max(bash_max_timeout_ms / 1000 + 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_backstop_floors_at_bash_max_plus_slack() {
+        assert_eq!(effective_sync_backstop_secs(10, 900_000), 960);
+        assert_eq!(effective_sync_backstop_secs(3600, 900_000), 3600);
+        let cfg = crate::config::SkillsConfig::default();
+        let bash = crate::config::BashConfig::default();
+        assert!(
+            effective_sync_backstop_secs(cfg.sync_timeout_secs, bash.max_timeout_ms) * 1000
+                > bash.max_timeout_ms
+        );
+    }
 
     #[test]
     fn description_surfaces_all_three_modes() {

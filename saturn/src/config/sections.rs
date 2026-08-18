@@ -781,7 +781,7 @@ fn default_bash_timeout() -> u64 {
 }
 
 fn default_bash_max_timeout() -> u64 {
-    120_000 // 2 minutes
+    900_000 // 15 minutes
 }
 
 fn default_read_file_max_lines() -> usize {
@@ -877,9 +877,9 @@ fn default_skills_allowed_extensions() -> Vec<String> {
 }
 
 fn default_skills_sync_timeout_secs() -> u64 {
-    // 15 minutes — a backstop for a wedged fork, not a tight policy. Well past
-    // bash's 600s ceiling; genuinely long skills should use `background:true`.
-    900
+    // Backstop for a wedged fork, not a tight policy; a fork may run several
+    // max-length bash calls. use_skill floors this at bash max + slack.
+    3600
 }
 
 fn default_skills_sync_poll_interval_ms() -> u64 {
