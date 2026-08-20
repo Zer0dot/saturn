@@ -172,7 +172,7 @@ fn read_include(alias: &str, base: Option<&std::path::Path>, rel: &str) -> Resul
 
 pub fn tool() -> Tool {
     Tool::new("spawn_agent")
-        .with_description("Create a new child agent. Use this aggressively for parallel work. Most moderate-to-complex tasks should be split across multiple agents. Use request_callback=true if you need the child to report back.")
+        .with_description("Create a new child agent. Use this aggressively for parallel work. Most moderate-to-complex tasks should be split across multiple agents. Always provide a `system_prompt` (role + standing constraints): it's re-applied every turn and survives history compaction, unlike `message`. Use request_callback=true if you need the child to report back.")
         .with_schema(json!({
             "type": "object",
             "properties": {

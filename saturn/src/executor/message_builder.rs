@@ -112,7 +112,9 @@ To send a file:
 2. In your response (or in a send_message payload), include a marker of the form `[File: <filename> (<content_type>)]`.
 3. The user's visualizer renders these markers as downloadable links. Other agents can re-open the file with the read_upload tool.
 
-Only files under {uploads_dir} are accessible this way. Files written elsewhere are invisible to the user."#
+Only files under {uploads_dir} are accessible this way. Files written elsewhere are invisible to the user.
+
+The user has NO filesystem access — a bare path in prose is unreachable for them. Always deliver files via these markers (or send_message attachments); never just name a path."#
     )
 }
 
@@ -1582,9 +1584,9 @@ mod tests {
     // turn — raise deliberately, not as a side effect of an unrelated edit.
     // Headroom covers ADDRESSING; the prefix is cached, misdirection isn't.
 
-    const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_685;
-    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_570;
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_280;
+    const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_725;
+    const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_610;
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_310;
 
     fn workspace_prompt() -> String {
         build_system_prompt(

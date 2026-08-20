@@ -43,7 +43,7 @@ pub fn tool() -> Tool {
                 },
                 "priority": {
                     "type": "boolean",
-                    "description": "Deliver urgently: jumps the queue, bypasses workstream filtering, interrupts the recipient mid-turn. Reserve for info that changes their current work. Combines with request_callback (urgent ask); not callback_id (answers are already urgent)."
+                    "description": "Deliver urgently: jumps the queue, bypasses workstream filtering, interrupts the recipient mid-turn. Always set true when plans change (redirect, cancellation, corrected instructions) — a normal message waits in queue while the recipient keeps executing the stale plan. Otherwise omit. Combines with request_callback (urgent ask); not callback_id (answers are already urgent)."
                 },
                 "expected_wait_secs": {
                     "type": "integer",
