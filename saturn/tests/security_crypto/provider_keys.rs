@@ -662,6 +662,22 @@ fn dispatcher_halt_message_for_refusal_halts_and_names_the_model() {
 }
 
 #[test]
+fn dispatcher_halt_message_for_stream_truncated_halts() {
+    // Idling would consume the message as if the turn succeeded — the one
+    // budget exhaustion that ended quietly while every other one halted.
+    let err = ExecutorError::StreamTruncated { attempts: 6 };
+    let msg = halt_message_for_error(&err).expect("StreamTruncated must halt into Errored");
+    assert!(
+        msg.contains("6 attempts"),
+        "msg must carry the attempt count: {msg}"
+    );
+    assert!(
+        msg.contains("completion event"),
+        "msg must say what happened: {msg}"
+    );
+}
+
+#[test]
 fn dispatcher_halt_message_for_non_halting_variants_returns_none() {
     // NoMessage/Tool/Database fall through to the catch-all `_` arm; locked
     // exhaustively so splitting one into a halting branch must update this test.

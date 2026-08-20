@@ -17,9 +17,9 @@ use super::ExecutorError;
 /// Retry budget for `Server`-class failures; the next one becomes fatal.
 pub const MAX_SERVER_ATTEMPTS: u32 = 5;
 
-/// Records a provider failure as a `system` history row so the user sees why
-/// a reply stopped. Retries are otherwise invisible: the partial output has
-/// already been flushed to the live preview before the attempt is discarded.
+/// Records a provider failure as a `system` history row + SSE so the user
+/// sees why a reply stopped or paused. Callers gate `retrying: true` to one
+/// notice per reconnecting episode; give-up notices are unconditional.
 pub async fn note_api_error(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -174,6 +174,8 @@ pub struct RetryState {
     /// Transport failures where the request may have been billed (streamed
     /// content, or any failure past the TCP connect) — bounded.
     pub billed_transport_attempts: u32,
+    /// Episode marker: gates the status flip and the one user notice per
+    /// reconnecting episode; the caller resets it on real stream progress.
     pub entered_reconnecting: bool,
 }
 
@@ -259,8 +261,8 @@ pub async fn llm_failure_backoff(
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
 ) -> Result<Option<InterruptCause>, ExecutorError> {
-    // Every provider failure is user-visible, retried or not — a silent retry
-    // reads as the model stopping mid-sentence.
+    // Every give-up is user-visible; retries notify once per reconnecting
+    // episode — a silent halt reads as the model stopping mid-sentence.
     macro_rules! give_up {
         () => {{
             note_api_error(pool, events_tx, agent_id, &err.to_string(), false).await;
@@ -286,17 +288,19 @@ pub async fn llm_failure_backoff(
             }
         }
     }
-    note_api_error(pool, events_tx, agent_id, &err.to_string(), true).await;
+    // First failure of the episode only — a retry loop must not append a
+    // duplicate notice row + toast per attempt. Repeats are log-only.
+    if !state.entered_reconnecting {
+        note_api_error(pool, events_tx, agent_id, &err.to_string(), true).await;
+        enter_reconnecting(pool, events_tx, agent_id).await;
+        state.entered_reconnecting = true;
+    }
     warn!(
         agent_id,
         attempt = state.attempt,
         error = %err,
         "LLM call failed; retrying after backoff"
     );
-    if !state.entered_reconnecting {
-        enter_reconnecting(pool, events_tx, agent_id).await;
-        state.entered_reconnecting = true;
-    }
     Ok(backoff_wait(state, interrupt_rx).await)
 }
 
@@ -327,10 +331,11 @@ mod tests {
     use genai::ModelIden;
     use serde_json::json;
 
-    /// A silent retry reads as the model stopping mid-sentence, so no exit
-    /// from the classifier may skip the notice.
+    /// Every give-up must post the terminal notice, and each episode's first
+    /// retry the retrying one — a silent halt reads as the model stopping
+    /// mid-sentence.
     #[test]
-    fn every_failure_path_tells_the_user() {
+    fn every_give_up_path_tells_the_user() {
         let src = include_str!("llm_retry.rs");
         let body = src
             .find("pub async fn llm_failure_backoff")
@@ -338,15 +343,31 @@ mod tests {
             .expect("backoff entry point must exist");
         let end = body.find("\n}\n").unwrap_or(body.len());
         let body = &body[..end];
-        // Every `return Err` in the classifier must be the notifying macro.
-        assert!(
-            !body.contains("return Err(ExecutorError::Llm(err));")
-                || body.matches("give_up!").count() >= 3,
+        // The macro's own body must be the ONLY bare `return Err` — the
+        // un-semicoloned needle catches statement AND match-arm tail forms.
+        assert_eq!(
+            body.matches("return Err(ExecutorError::Llm(err))").count(),
+            1,
             "a bare give-up path would drop the user notice"
         );
         assert!(
-            body.contains("note_api_error(pool, events_tx, agent_id, &err.to_string(), true)"),
-            "the retrying path must notify too"
+            body.matches("give_up!()").count() >= 3,
+            "all three classes must give up through the notifying macro"
+        );
+        // Containment, not mere order: the notice must precede the flag-set,
+        // which is the gate block's last statement — below it is ungated.
+        let gate = body
+            .find("if !state.entered_reconnecting")
+            .expect("episode gate must exist");
+        let flag_set = body
+            .find("state.entered_reconnecting = true;")
+            .expect("episode flag-set must exist");
+        let notice = body
+            .find("note_api_error(pool, events_tx, agent_id, &err.to_string(), true)")
+            .expect("the episode-opening retry must notify");
+        assert!(
+            gate < notice && notice < flag_set,
+            "the retrying notice must sit inside the episode gate"
         );
     }
 
@@ -369,6 +390,134 @@ mod tests {
         let text = last.to_string();
         assert!(text.contains("503 UNAVAILABLE"), "provider detail: {text}");
         assert!(text.contains("Retrying"), "retry framing: {text}");
+    }
+
+    /// A 500-loop must not append one notice row + SSE per attempt — one
+    /// per reconnecting episode, re-armed only by real stream progress.
+    /// A latched interrupt makes backoff_wait return without sleeping; the
+    /// notice posts before the wait, so the dedup path is fully exercised.
+    #[tokio::test]
+    async fn retry_loop_posts_one_notice_per_reconnecting_episode() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        // Executing agent so the enter/exit CAS transitions are real.
+        db::transition_agent_status(
+            &pool,
+            &agent.id,
+            db::AgentStatus::Idle,
+            db::AgentStatus::Executing,
+        )
+        .await
+        .unwrap();
+        let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
+        let (_keep, mut irx) =
+            watch::channel::<Option<InterruptCause>>(Some(InterruptCause::OperatorStop));
+        let mut state = RetryState::default();
+
+        for _ in 0..3 {
+            let out = llm_failure_backoff(
+                &pool,
+                &tx,
+                &agent.id,
+                http_error(503),
+                false,
+                &mut state,
+                &mut irx,
+            )
+            .await
+            .unwrap();
+            assert!(out.is_some(), "latched interrupt must skip the sleep");
+        }
+        // Stream progress ends the episode — the real exit path, then the
+        // flag reset mirroring streaming.rs's progress gate.
+        exit_reconnecting(&pool, &tx, &agent.id).await;
+        state.entered_reconnecting = false;
+        llm_failure_backoff(
+            &pool,
+            &tx,
+            &agent.id,
+            http_error(503),
+            false,
+            &mut state,
+            &mut irx,
+        )
+        .await
+        .unwrap();
+
+        let rows = db::get_history_entries(&pool, &agent.id, 50, 0, db::HistoryOrder::Asc)
+            .await
+            .unwrap();
+        let notices = rows
+            .iter()
+            .filter(|r| r.to_string().contains("Provider error"))
+            .count();
+        assert_eq!(notices, 2, "one notice per episode, not per attempt");
+
+        let (mut sse_notices, mut reconnecting_flips) = (0, 0);
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                SystemEvent::AgentProviderError { .. } => sse_notices += 1,
+                SystemEvent::AgentStatusChanged { ref status, .. } if status == "reconnecting" => {
+                    reconnecting_flips += 1
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(sse_notices, 2, "toast events must collapse identically");
+        assert_eq!(reconnecting_flips, 2, "one status flip per episode");
+    }
+
+    /// Collapsing retry notices must not swallow the terminal one.
+    #[tokio::test]
+    async fn give_up_notice_posts_even_after_a_collapsed_episode() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
+            .await
+            .unwrap();
+        let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
+        let (_keep, mut irx) =
+            watch::channel::<Option<InterruptCause>>(Some(InterruptCause::OperatorStop));
+        let mut state = RetryState::default();
+
+        let mut last = Ok(None);
+        for _ in 0..=MAX_SERVER_ATTEMPTS {
+            last = llm_failure_backoff(
+                &pool,
+                &tx,
+                &agent.id,
+                http_error(500),
+                false,
+                &mut state,
+                &mut irx,
+            )
+            .await;
+        }
+        assert!(last.is_err(), "budget exhaustion must end the turn");
+
+        let texts: Vec<String> =
+            db::get_history_entries(&pool, &agent.id, 50, 0, db::HistoryOrder::Asc)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.to_string())
+                .collect();
+        assert_eq!(
+            texts.iter().filter(|t| t.contains("Retrying")).count(),
+            1,
+            "the collapsed episode notices exactly once"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|t| t.contains("could not be completed"))
+                .count(),
+            1,
+            "the give-up notice must still land"
+        );
     }
 
     fn iden() -> ModelIden {

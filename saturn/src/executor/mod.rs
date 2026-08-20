@@ -273,6 +273,9 @@ pub enum ExecutorError {
     /// terminal — any configured server-side fallback declined too.
     #[error("model '{model}' declined the request (safety refusal)")]
     Refusal { model: String },
+    /// No-End stream past the retry budget; halts like any exhausted budget.
+    #[error("stream ended without a completion event after {attempts} attempts")]
+    StreamTruncated { attempts: u32 },
 }
 
 impl ExecutorContext {

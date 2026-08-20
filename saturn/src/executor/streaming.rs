@@ -534,7 +534,7 @@ impl ExecutorContext {
                             // Clean FIN without an End event — same physical
                             // killer as a mid-event cut, just at an SSE event
                             // boundary. Bounded retry (server budget); past
-                            // budget, fall back to ending the turn as before.
+                            // budget, halt like any other exhausted budget.
                             self.flush_and_end_stream(
                                 &agent.id,
                                 &mut chunk_buffer,
@@ -555,22 +555,21 @@ impl ExecutorContext {
                                     false,
                                 )
                                 .await;
-                                break 'attempt None;
+                                return Err(ExecutorError::StreamTruncated {
+                                    attempts: retry.server_attempts,
+                                });
                             }
-                            super::llm_retry::note_api_error(
-                                &self.pool,
-                                &self.events,
-                                &agent.id,
-                                detail,
-                                true,
-                            )
-                            .await;
-                            warn!(
-                                agent_id = %agent.id,
-                                attempt = retry.attempt,
-                                "Stream ended without End event; retrying after backoff"
-                            );
+                            // Notice once per reconnecting episode; repeats
+                            // would spam a duplicate row + toast per retry.
                             if !retry.entered_reconnecting {
+                                super::llm_retry::note_api_error(
+                                    &self.pool,
+                                    &self.events,
+                                    &agent.id,
+                                    detail,
+                                    true,
+                                )
+                                .await;
                                 super::llm_retry::enter_reconnecting(
                                     &self.pool,
                                     &self.events,
@@ -579,6 +578,11 @@ impl ExecutorContext {
                                 .await;
                                 retry.entered_reconnecting = true;
                             }
+                            warn!(
+                                agent_id = %agent.id,
+                                attempt = retry.attempt,
+                                "Stream ended without End event; retrying after backoff"
+                            );
                             match super::llm_retry::backoff_wait(&mut retry, interrupt_rx).await {
                                 None => continue 'attempt,
                                 Some(cause) => {
@@ -602,8 +606,10 @@ impl ExecutorContext {
             let stream_end = match stream_end {
                 Some(end) => end,
                 None => {
+                    // Interrupt-only breaks reach here (they returned above).
+                    // A failure path must return Err, never break None — this
+                    // arm ends the turn as SUCCESS, consuming the message.
                     warn!(agent_id = %agent.id, "Stream ended without StreamEnd event");
-                    // Nothing was appended this round — no answer to harvest.
                     break;
                 }
             };
@@ -1028,6 +1034,36 @@ mod tests {
         assert!(
             src.contains("retry.server_attempts += 1"),
             "the no-End arm must spend the server retry budget"
+        );
+        // Past budget the turn must HALT — a `break` here ends the turn as
+        // successful, silently consuming the message.
+        assert!(
+            src.contains("ExecutorError::StreamTruncated"),
+            "no-End budget exhaustion must halt the turn, not end it"
+        );
+    }
+
+    /// Source-grep pin: the no-End arm's retrying notice sits inside the
+    /// `entered_reconnecting` gate — one notice per episode, not per retry.
+    #[test]
+    fn stream_eof_notice_collapses_per_episode() {
+        let src = code_src();
+        let arm = src
+            .find("stream ended without a completion event")
+            .expect("no-End arm must exist");
+        let gate = src[arm..]
+            .find("if !retry.entered_reconnecting")
+            .map(|i| &src[arm + i..])
+            .expect("episode gate must exist in the no-End arm");
+        let notice = gate
+            .find("llm_retry::note_api_error(")
+            .expect("gated retrying notice must exist");
+        let enter = gate
+            .find("llm_retry::enter_reconnecting(")
+            .expect("enter_reconnecting must exist");
+        assert!(
+            notice < enter,
+            "the retrying notice must sit inside the episode gate"
         );
     }
 

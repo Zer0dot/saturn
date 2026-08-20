@@ -26,8 +26,8 @@ use tracing::{debug, info, warn};
 pub const COMPACTION_HALT_MESSAGE: &str = "history compaction failed and cannot self-recover";
 
 /// Returns `Some(user-visible message)` when the error should halt the agent
-/// into `Errored` (Llm, MissingProviderKey, Refusal, and Compaction variants);
-/// `None` = mark idle.
+/// into `Errored` (Llm, MissingProviderKey, Refusal, StreamTruncated, and
+/// Compaction variants); `None` = mark idle.
 pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<String> {
     match err {
         crate::executor::ExecutorError::Llm(llm_err) => Some(llm_err.to_string()),
@@ -35,7 +35,8 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
             "no provider key set for '{}' — visit /settings/provider-keys",
             adapter
         )),
-        err @ crate::executor::ExecutorError::Refusal { .. } => Some(err.to_string()),
+        err @ crate::executor::ExecutorError::Refusal { .. }
+        | err @ crate::executor::ExecutorError::StreamTruncated { .. } => Some(err.to_string()),
         // Raised only for failures that repeat identically; idling would
         // re-list the agent and re-run the doomed compaction every poll.
         crate::executor::ExecutorError::Compaction(e) => {
