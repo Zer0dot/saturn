@@ -337,15 +337,33 @@ pub(crate) struct KeyOutcome {
     pub act: bool,
 }
 
+/// Whether a keydown originated in a text field, judged on the event TARGET:
+/// focus can move mid-dispatch when a committing textarea unmounts, so the
+/// active element (the fallback for element-less events) must never win.
+pub(crate) fn editable_key_origin(target_tag: Option<&str>, focus_tag: Option<&str>) -> bool {
+    target_tag
+        .or(focus_tag)
+        .is_some_and(|t| t.eq_ignore_ascii_case("input") || t.eq_ignore_ascii_case("textarea"))
+}
+
 /// Window-listener decision: the stepper prevents every key it owns, and acts
-/// on all but auto-repeat.
+/// on all but auto-repeat. A claimed key (default already prevented by an
+/// earlier handler) is dead here: re-renders run between listeners, so the
+/// press that committed an answer must not replay against the next question.
 pub(crate) fn stepper_key_outcome(
     key: &str,
     editable: bool,
     is_option_question: bool,
     enter_targets_slot: bool,
     is_repeat: bool,
+    claimed: bool,
 ) -> KeyOutcome {
+    if claimed {
+        return KeyOutcome {
+            prevent: false,
+            act: false,
+        };
+    }
     let owns = stepper_owns_key(key, editable, is_option_question, enter_targets_slot);
     KeyOutcome {
         prevent: owns,
@@ -972,10 +990,12 @@ pub(crate) fn BatchedQuestionForm(
                 };
                 let key = kev.key();
                 let focus = active_element();
-                let editable = focus.as_ref().is_some_and(|el| {
-                    let tag = el.tag_name().to_ascii_lowercase();
-                    tag == "input" || tag == "textarea"
-                });
+                let target_tag = kev
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .map(|el| el.tag_name());
+                let focus_tag = focus.as_ref().map(|el| el.tag_name());
+                let editable = editable_key_origin(target_tag.as_deref(), focus_tag.as_deref());
                 let Ok(c) = current.try_read().map(|c| *c) else {
                     return;
                 };
@@ -1001,6 +1021,7 @@ pub(crate) fn BatchedQuestionForm(
                     is_option,
                     enter_targets_slot,
                     kev.repeat(),
+                    kev.default_prevented(),
                 );
                 if !outcome.prevent {
                     return;
@@ -1803,7 +1824,7 @@ mod tests {
     fn auto_repeat_is_prevented_but_never_acts() {
         // The ordering that keeps a held Enter from walking the batch: focus
         // sits on an option button, so failing to prevent re-clicks it natively.
-        let held = stepper_key_outcome("Enter", false, true, true, true);
+        let held = stepper_key_outcome("Enter", false, true, true, true, false);
         assert_eq!(
             held,
             KeyOutcome {
@@ -1811,7 +1832,7 @@ mod tests {
                 act: false
             }
         );
-        let tapped = stepper_key_outcome("Enter", false, true, true, false);
+        let tapped = stepper_key_outcome("Enter", false, true, true, false, false);
         assert_eq!(
             tapped,
             KeyOutcome {
@@ -1820,7 +1841,7 @@ mod tests {
             }
         );
         // A key the stepper doesn't own is left entirely to the page.
-        let foreign = stepper_key_outcome("a", false, true, true, false);
+        let foreign = stepper_key_outcome("a", false, true, true, false, false);
         assert_eq!(
             foreign,
             KeyOutcome {
@@ -1828,6 +1849,44 @@ mod tests {
                 act: false
             }
         );
+    }
+
+    #[test]
+    fn a_claimed_keydown_never_acts_again() {
+        // Pins the replay bug: the Enter that committed an "Other" answer must
+        // not re-enter via the window listener and auto-pick the next default.
+        let replayed = stepper_key_outcome("Enter", false, true, true, false, true);
+        assert_eq!(
+            replayed,
+            KeyOutcome {
+                prevent: false,
+                act: false
+            }
+        );
+        // Claimed arrows are equally dead — no half-owned keys.
+        let arrow = stepper_key_outcome("ArrowDown", false, true, true, false, true);
+        assert_eq!(
+            arrow,
+            KeyOutcome {
+                prevent: false,
+                act: false
+            }
+        );
+    }
+
+    #[test]
+    fn editable_is_judged_on_the_event_target_not_focus() {
+        // Mid-dispatch the committing textarea unmounts and focus moves to a
+        // slot button; the key still originated in the textarea.
+        assert!(editable_key_origin(Some("TEXTAREA"), Some("BUTTON")));
+        assert!(editable_key_origin(Some("INPUT"), None));
+        // Focus in a field never editable-taints a key pressed elsewhere.
+        assert!(!editable_key_origin(Some("BUTTON"), Some("TEXTAREA")));
+        assert!(!editable_key_origin(Some("BODY"), Some("TEXTAREA")));
+        // Element-less events (synthetic) fall back to the focused element.
+        assert!(editable_key_origin(None, Some("textarea")));
+        assert!(!editable_key_origin(None, Some("div")));
+        assert!(!editable_key_origin(None, None));
     }
 
     #[test]

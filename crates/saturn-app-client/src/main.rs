@@ -207,19 +207,29 @@ fn App() -> Element {
         let window = web_sys::window().unwrap();
         let target: &web_sys::EventTarget = window.unchecked_ref();
         let handle = helpers::dom::add_listener(target, "keydown", move |evt| {
-            if let Some(active) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.active_element())
-            {
-                let tag = active.tag_name().to_ascii_lowercase();
-                if tag == "input" || tag == "textarea" {
-                    return;
-                }
-            }
             let kb: web_sys::KeyboardEvent = match evt.dyn_into() {
                 Ok(k) => k,
                 Err(_) => return,
             };
+            // A claimed key (default prevented) is dead: a mid-dispatch
+            // re-render can replay the press that committed an answer.
+            if kb.default_prevented() {
+                return;
+            }
+            let target_tag = kb
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .map(|el| el.tag_name());
+            let focus_tag = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.active_element())
+                .map(|el| el.tag_name());
+            if components::shell::question_answer::editable_key_origin(
+                target_tag.as_deref(),
+                focus_tag.as_deref(),
+            ) {
+                return;
+            }
             let key = kb.key();
             let ctrl = kb.ctrl_key() || kb.meta_key();
             let binding = KeyBinding::new(key, ctrl, kb.shift_key(), kb.alt_key());
