@@ -38,6 +38,7 @@ pub async fn update_agent(
     system_prompt: Option<&str>,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
+    skill_scout_model: Option<&str>,
 ) -> Result<AgentResponse, String> {
     let mut body = serde_json::json!({});
     if let Some(t) = title {
@@ -50,6 +51,8 @@ pub async fn update_agent(
     body["model"] = serde_json::json!(model);
     // Same null-means-inherit semantics as model.
     body["reasoning_effort"] = serde_json::json!(reasoning_effort);
+    // Tier keyword or model id; null = canvas scout default.
+    body["skill_scout_model"] = serde_json::json!(skill_scout_model);
     api_call(
         put(&format!("{BASE_URL}/agents/{id}")),
         Some(&body),
@@ -99,6 +102,8 @@ pub struct AgentResponse {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub skill_scout_model: Option<String>,
     #[allow(dead_code)]
     #[serde(default)]
     pub avatar_path: Option<String>,

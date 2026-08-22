@@ -31,6 +31,7 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
         ephemeral_history_snapshot_rowid: r.ephemeral_history_snapshot_rowid,
         error_message: r.error_message,
         is_skill_scout: r.is_skill_scout != 0,
+        skill_scout_model: r.skill_scout_model,
         avatar_path: r.avatar_path,
         avatar_source_path: r.avatar_source_path,
         avatar_transform: r
@@ -40,9 +41,9 @@ pub(super) fn row_to_agent(r: AgentRow) -> Agent {
     }
 }
 
-pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout, avatar_path, avatar_source_path, avatar_transform";
+pub(super) const AGENT_COLUMNS: &str = "id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, spawn_callback_id, ephemeral_parent_id, ephemeral_history_snapshot_rowid, error_message, is_skill_scout, skill_scout_model, avatar_path, avatar_source_path, avatar_transform";
 
-pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout, a.avatar_path, a.avatar_source_path, a.avatar_transform";
+pub(super) const AGENT_COLUMNS_A: &str = "a.id, a.title, a.role, a.workstream, a.status, a.last_activity, a.parent_id, a.idle_timeout_secs, a.system_prompt, a.model, a.reasoning_effort, a.created_at, a.auto_terminate_after_callback, a.spawn_callback_id, a.ephemeral_parent_id, a.ephemeral_history_snapshot_rowid, a.error_message, a.is_skill_scout, a.skill_scout_model, a.avatar_path, a.avatar_source_path, a.avatar_transform";
 
 /// Max length for agent titles + user display names (single-line render cap).
 pub const MAX_AGENT_TITLE_LEN: usize = 64;
@@ -194,6 +195,7 @@ pub async fn create_agent(
         ephemeral_history_snapshot_rowid: None,
         error_message: None,
         is_skill_scout: false,
+        skill_scout_model: None,
         avatar_path: None,
         avatar_source_path: None,
         avatar_transform: None,
@@ -288,6 +290,7 @@ pub async fn create_ephemeral_agent(
         ephemeral_history_snapshot_rowid,
         error_message: None,
         is_skill_scout: false,
+        skill_scout_model: None,
         avatar_path: None,
         avatar_source_path: None,
         avatar_transform: None,
@@ -484,6 +487,7 @@ pub async fn materialize_persistent_fork(
         ephemeral_history_snapshot_rowid: None,
         error_message: None,
         is_skill_scout: false,
+        skill_scout_model: None,
         avatar_path: None,
         avatar_source_path: None,
         avatar_transform: None,
@@ -932,6 +936,7 @@ pub struct UpdateAgentFields {
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub skill_scout_model: Option<Option<String>>,
     pub avatar_path: Option<Option<String>>,
     pub avatar_source_path: Option<Option<String>>,
     pub avatar_transform: Option<Option<AvatarTransform>>,
@@ -960,6 +965,9 @@ pub async fn update_agent(
     }
     if fields.reasoning_effort.is_some() {
         sets.push("reasoning_effort = ?");
+    }
+    if fields.skill_scout_model.is_some() {
+        sets.push("skill_scout_model = ?");
     }
     if fields.avatar_path.is_some() {
         sets.push("avatar_path = ?");
@@ -994,6 +1002,9 @@ pub async fn update_agent(
     }
     if let Some(e) = &fields.reasoning_effort {
         query = query.bind(e);
+    }
+    if let Some(inner) = &fields.skill_scout_model {
+        query = query.bind(inner.clone());
     }
     if let Some(inner) = &fields.avatar_path {
         query = query.bind(inner.clone());

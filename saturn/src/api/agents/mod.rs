@@ -1,5 +1,6 @@
 mod as_user;
 mod crud;
+mod skills;
 mod validate;
 
 use super::AppState;
@@ -11,6 +12,7 @@ use crud::{
     restore_agent_handler, retry_agent_handler, stop_agent_handler, stop_all_handler,
     terminate_agent, update_agent_handler,
 };
+use skills::{attach_agent_skill, detach_agent_skill, list_agent_skills};
 
 #[derive(serde::Deserialize)]
 pub struct ListAgentsQuery {
@@ -32,4 +34,9 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/agents/{id}/ask", post(ask_agent_as_user))
         .route("/agents/{id}/continue", post(continue_conversation_handler))
         .route("/agents/{id}/use_skill", post(use_skill_as_user))
+        .route("/agents/{id}/skills", get(list_agent_skills))
+        .route(
+            "/agents/{id}/skills/{name}",
+            post(attach_agent_skill).delete(detach_agent_skill),
+        )
 }

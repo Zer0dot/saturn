@@ -555,6 +555,7 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "system_prompt": "string",       // optional
   "model": "string",               // optional, model id OR a namespaced name that exists
   "reasoning_effort": "string",    // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
+  "skill_scout_model": "string | null",   // optional, tri-state: tier keyword OR model id (null = canvas default)
   "avatar_path": "string | null",         // optional, tri-state (see below)
   "avatar_source_path": "string | null",  // optional, tri-state
   "avatar_transform": {}                  // optional AvatarTransform | null, tri-state
@@ -575,6 +576,12 @@ endpoint for the full model resolution contract. Typos are rejected with
 `reasoning_effort` is validated against `off`/`low`/`medium`/`high`
 (400 `invalid_reasoning_effort` otherwise); `null`/omitted leaves it inheriting
 the global `/settings/reasoning-effort` default.
+
+`skill_scout_model` overrides the model this agent's skill-scout forks run on.
+Unlike `model`, tier keywords (`cheap`/`normal`/`powerful`) are valid here —
+the scout resolver maps them at fork time — as is any concrete model value;
+anything else rejects with 400 `unknown_model`. Tri-state: omitted = unchanged,
+`null` = cleared back to `config.skills.scout.default_model`.
 
 **Response:** `Agent`
 
@@ -1309,11 +1316,13 @@ Replace all canvas state with an uploaded backup, then restart.
 
 ## Skills
 
-Procedural skills are global on the canvas (every agent can use every skill) and **format-compatible with Anthropic's Claude Skills** — a directory with a `SKILL.md` (YAML frontmatter + markdown body) plus optional supporting files. The filesystem under `config.skills.dir` is the source of truth; this surface is the index + management API for a hosted deployment with no direct filesystem access. A Saturn-only `_saturn.yaml` sidecar carries provenance without polluting the SKILL.md frontmatter, so export round-trips back to a clean Claude Skills package.
+Procedural skills are global artifacts on the canvas (any agent can invoke any skill by name) and **format-compatible with Anthropic's Claude Skills** — a directory with a `SKILL.md` (YAML frontmatter + markdown body) plus optional supporting files. The filesystem under `config.skills.dir` is the source of truth; this surface is the index + management API for a hosted deployment with no direct filesystem access. A Saturn-only `_saturn.yaml` sidecar carries provenance without polluting the SKILL.md frontmatter, so export round-trips back to a clean Claude Skills package.
 
-When `config.skills.enabled = false`, every endpoint here returns `503 skills_disabled`.
+**Prompt visibility is per-agent**: each agent has an *attachment set* (its **loadout**) and only attached skills render in its system-prompt SKILLS section. Attachment never gates invocation — `use_skill` works on any skill. Rows carry `attached_by` (`scout` / `self` / `user`); `user` rows are removable only via the REST detach below. Prompt-section updates land at the agent's **next compaction** (attachment changes never bust the prompt cache); the agent is informed immediately via a system history row.
 
-Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools and author them with `create_skill` / `update_skill` / `delete_skill` (all tool-side, not REST). The REST surface is the operator's management channel (create/import/edit/delete) plus the **user-invocation** endpoint below; operator writes bypass the agent-side ownership ACL.
+When `config.skills.enabled = false`, every endpoint here returns `503 skills_disabled` (the read-only `GET /agents/{id}/skills` stays available).
+
+Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools, author them with `create_skill` / `update_skill` / `delete_skill`, and curate their loadout with `attach_skill` / `detach_skill` (all tool-side, not REST). The REST surface is the operator's management channel (create/import/edit/delete + loadout management) plus the **user-invocation** endpoint below; operator writes bypass the agent-side ownership ACL.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -1328,6 +1337,9 @@ Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools
 | POST | /skills/{name}/files | Add/overwrite a supporting file (multipart) |
 | DELETE | /skills/{name}/files/{path} | Remove a supporting file |
 | POST | /agents/{id}/use_skill | **User** invokes a skill, hosted on agent `{id}` |
+| GET | /agents/{id}/skills | The agent's loadout (attached skills + usage metadata) |
+| POST | /agents/{id}/skills/{name} | Attach a skill to the agent's loadout (`attached_by: user`) |
+| DELETE | /agents/{id}/skills/{name} | Detach a skill from the agent's loadout (any `attached_by`) |
 
 **Validation** (shared by all write paths): skill name must match `^[a-z][a-z0-9-]{0,63}$` (kebab-case ≤64); the frontmatter `name` must equal the directory/skill name (enforced, normalized on import with a warning); `description` ≤1024 chars and free of `<`/`>`; combined `description + when_to_use` ≤1536; supporting files restricted to `config.skills.allowed_file_extensions` (default `md,txt,json,yaml,yml` — executables rejected); total skill directory ≤ `config.skills.max_skill_size_bytes` (default 1 MiB). Supporting-file paths are rejected for `..`, absolute roots, or null bytes, and re-checked against the skill root after canonicalization.
 
@@ -1345,9 +1357,13 @@ Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools
   "effort": "low",
   "created_by_agent_id": null,
   "created_at": 1714000000,
-  "updated_at": 1714000000
+  "updated_at": 1714000000,
+  "last_used_at": null
 }
 ```
+
+`last_used_at` is the canvas-wide last-invocation timestamp (any agent, any
+mode, including REST user invocation); `null` = never used.
 
 `created_by_agent_id` is `null` for operator-imported skills (REST `POST /skills` / `POST /skills/import`); it carries the authoring agent's id when a skill is created by an agent via `create_skill`. It survives the owner's termination (audit trail) — and once the owner is terminated (or absent), any agent may edit/delete the skill via `update_skill`/`delete_skill`.
 
@@ -1438,7 +1454,42 @@ A **user** invokes a skill, hosted on agent `{id}`. This is the legitimate chann
 
 **Status:** 201, 400 (`invalid_mode` / `host_terminated` / `host_is_ephemeral_fork`), 403 (`user_invocation_disabled` — skill has `user-invocable: false`), 404 (`host_not_found` / `skill_not_found`), 401, 503 (`skills_disabled`), 500 (`fork_create_failed` / `setup_failed`).
 
-**Behavior:** Forks the host with `asker = {kind: "user", id: current_user.id}`, seeds the rendered skill procedure as a `from_label='system'` row, pins a user-asker spawn callback, and queues a trigger as a `CallbackRequest`. Emits `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`. The fork answers with its ordinary turn output (no tool call); the result is persisted on the callback's `response_payload` and emitted as `user.callback_fulfilled` (or `user.callback_failed` if the fork dies first). Honors `user_invocable` but NOT `disable_model_invocation`. On setup failure the fork is rolled back via `lifecycle::terminate`.
+**Behavior:** Forks the host with `asker = {kind: "user", id: current_user.id}`, seeds the rendered skill procedure as a `from_label='system'` row, pins a user-asker spawn callback, and queues a trigger as a `CallbackRequest`. Emits `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`. The fork answers with its ordinary turn output (no tool call); the result is persisted on the callback's `response_payload` and emitted as `user.callback_fulfilled` (or `user.callback_failed` if the fork dies first). Honors `user_invocable` but NOT `disable_model_invocation`. On setup failure the fork is rolled back via `lifecycle::terminate`. Bumps the host's per-attachment usage (if the skill is attached to it) and the skill's canvas-wide `last_used_at`.
+
+### GET /agents/{id}/skills
+
+The agent's loadout: attached skills with per-attachment metadata.
+
+**Response:**
+```json
+{
+  "skills": [
+    {
+      "name": "release-notes",
+      "description": "Generate release notes from a diff.",
+      "…": "(all skill summary fields)",
+      "attached_at": 1714000000,
+      "attached_by": "scout",
+      "attachment_last_used_at": null,
+      "use_count": 0
+    }
+  ]
+}
+```
+
+`attachment_last_used_at`/`use_count` are **this agent's** invocations; the flattened `last_used_at` field is canvas-wide. **Status:** 200, 404, 401, 500. (Available even when `config.skills.enabled = false` — read-only.)
+
+### POST /agents/{id}/skills/{name}
+
+Attach a skill to the agent's loadout as `attached_by: "user"`. User-made attachments are not detachable by the agent or its scout — only by the DELETE below. Appends a system-notice history row to the agent (SSE `agent.history_updated`) and emits `skill.attached`; the SKILLS prompt section reflects it at the agent's next compaction, `use_skill` immediately.
+
+**Response:** `201 {"status": "attached", "skill": name}` or `200 {"status": "already_attached", …}` (existing row untouched, its `attached_by` and usage counters preserved). **Status:** 201, 200, 404 (`agent/not_found` / `not_found` skill), 409 (`agent_terminated`), 400 (`agent_is_ephemeral_fork`), 401, 503, 500.
+
+### DELETE /agents/{id}/skills/{name}
+
+Detach a skill from the agent's loadout, regardless of `attached_by` (this is the only channel that removes `user` rows). The skill itself is untouched — still cataloged and invocable. Appends a system-notice history row and emits `skill.detached` (`detached_by: "user"`).
+
+**Response:** `200 {"status": "detached", "skill": name}`. **Status:** 200, 404 (`not_attached`), 401, 503, 500.
 
 ---
 

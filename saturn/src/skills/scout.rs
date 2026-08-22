@@ -1,9 +1,10 @@
 //! Skill scout — a Hermes-style ephemeral fork that reviews a parent's
-//! recent work and may author a skill on its behalf.
+//! recent work and curates its skill loadout (attach/detach/update, plus at
+//! most one create) on its behalf.
 //!
 //! `ScoutTracker`/`note_activity`/`tick` track an in-memory activity-gated
 //! fire counter (resets on restart). `spawn_scout_fork` creates the fork +
-//! a scout marker unlocking `create_skill`, attributed to the PARENT.
+//! a scout marker unlocking the curation tools, attributed to the PARENT.
 
 use crate::db::{self, Agent, MessageSender, MessageType, SqlitePool};
 use crate::events::{self, SystemEvent};
@@ -85,10 +86,46 @@ pub fn tick(tracker: &ScoutTracker, agent_id: &str, interval: u32) -> bool {
     }
 }
 
+/// Compact "3d ago" / "5h ago" phrasing for the scout's usage table.
+fn age_phrase(now: i64, ts: i64) -> String {
+    let secs = now.saturating_sub(ts).max(0);
+    match secs {
+        s if s >= 86_400 => format!("{}d ago", s / 86_400),
+        s if s >= 3_600 => format!("{}h ago", s / 3_600),
+        s if s >= 60 => format!("{}m ago", s / 60),
+        _ => "just now".to_string(),
+    }
+}
+
 /// The scout's brief — a `from_label='system'` seed row (distinct from
-/// ask_agent/schedule guidance), listing existing skills so the scout dedups
-/// before attempting (create_skill's similarity guard is the backstop).
-fn build_scout_brief(parent_title: &str, existing: &[(String, String)]) -> String {
+/// ask_agent/schedule guidance). Carries the parent's loadout with usage data
+/// (curation inputs) plus the full catalog so the scout dedups before creating
+/// (create_skill's similarity guard is the backstop).
+fn build_scout_brief(
+    parent_title: &str,
+    attached: &[crate::db::AttachedSkill],
+    existing: &[(String, String)],
+    now: i64,
+) -> String {
+    let mut attached_block = String::new();
+    if attached.is_empty() {
+        attached_block.push_str("(none attached)");
+    } else {
+        for a in attached {
+            let used = match a.attachment_last_used_at {
+                Some(ts) => format!("last used {}, {} use(s)", age_phrase(now, ts), a.use_count),
+                None => "never used".to_string(),
+            };
+            attached_block.push_str(&format!(
+                "- {} — {} [attached by {} {}; {}]\n",
+                a.skill.name,
+                a.skill.description,
+                a.attached_by.as_str(),
+                age_phrase(now, a.attached_at),
+                used,
+            ));
+        }
+    }
     let mut skills_block = String::new();
     if existing.is_empty() {
         skills_block.push_str("(none yet)");
@@ -100,18 +137,25 @@ fn build_scout_brief(parent_title: &str, existing: &[(String, String)]) -> Strin
     format!(
         "[SKILL SCOUT for {parent}]\n\
          You are an ephemeral skill scout — a one-turn reviewer of this agent's recent work, \
-         inherited above. Look for a non-trivial, repeatable procedure the agent carried out that \
-         an existing skill does NOT already cover.\n\
-         - If you find one, capture it by calling `create_skill` with a complete SKILL.md \
-         (frontmatter + a generically-written body so ANY agent can reuse it — not tied to this \
-         conversation's specifics). Create AT MOST ONE skill.\n\
-         - Do NOT pass `force`. If `create_skill` warns that a similar skill already exists, accept \
-         that and create nothing.\n\
-         - If nothing qualifies, create nothing — that's the common, correct outcome.\n\
+         inherited above. You curate the agent's skill loadout (the skills pinned into its \
+         system prompt) on its behalf:\n\
+         - ATTACH catalog skills clearly relevant to the agent's recurring work (`attach_skill`).\n\
+         - DETACH attached skills that were never used and don't fit its work (`detach_skill`) — \
+         the skill stays in the catalog; used, recent, or user-attached ones are refused.\n\
+         - UPDATE a skill this agent owns when its recent work revealed a correction \
+         (`update_skill`).\n\
+         - CREATE a new skill only for a non-trivial, repeatable procedure the agent carried out \
+         that NO existing skill covers (`create_skill`, complete SKILL.md, generically written so \
+         ANY agent can reuse it). Create AT MOST ONE skill; prefer attaching or updating an \
+         existing one over creating a near-duplicate. Do NOT pass `force` — if `create_skill` \
+         warns of a similar skill, accept that and create nothing.\n\
+         - If nothing qualifies, change nothing — that's the common, correct outcome.\n\
          {ephemeral}\n\n\
-         Existing skills (do not duplicate these):\n{skills}",
+         Currently attached to this agent:\n{attached}\n\n\
+         Full canvas catalog (do not duplicate these):\n{skills}",
         parent = parent_title,
         ephemeral = crate::fork_guidance::SCOUT_BRIEF_EPHEMERAL_LINE,
+        attached = attached_block,
         skills = skills_block,
     )
 }
@@ -198,10 +242,19 @@ async fn setup_scout_fork(
         .into_iter()
         .map(|s| (s.name, s.description))
         .collect();
+    let attached = db::list_attached_skills(pool, &parent.id)
+        .await
+        .map_err(|e| format!("list_attached_skills failed: {}", e))?;
 
+    let now = chrono::Utc::now().timestamp();
     let marker = ChatMessage {
         role: ChatRole::System,
-        content: MessageContent::from_text(build_scout_brief(&parent.title, &existing)),
+        content: MessageContent::from_text(build_scout_brief(
+            &parent.title,
+            &attached,
+            &existing,
+            now,
+        )),
         options: None,
     };
     db::append_history_message(pool, &fork.id, &marker, None, Some("system"))
@@ -229,8 +282,9 @@ async fn setup_scout_fork(
         .await
         .map_err(|e| format!("set_agent_spawn_callback_id failed: {}", e))?;
 
-    let trigger = "Review the inherited history per your skill-scout brief above. Author at most \
-                   one skill if warranted, then close with one line on what you did."
+    let trigger = "Review the inherited history per your skill-scout brief above. Curate the \
+                   loadout (attach/detach/update; create at most one new skill), then close with \
+                   one line summarizing what you did."
         .to_string();
     let sender = MessageSender::System;
     let msg = db::create_message(
@@ -375,22 +429,80 @@ mod tests {
         assert!(!tick(&t, "a", 0));
     }
 
+    fn stub_attached(name: &str, by: crate::db::AttachedBy) -> crate::db::AttachedSkill {
+        crate::db::AttachedSkill {
+            skill: crate::db::Skill {
+                name: name.into(),
+                description: "Does a thing.".into(),
+                when_to_use: None,
+                argument_hint: None,
+                allowed_tools_json: None,
+                source_dir: name.into(),
+                disable_model_invocation: false,
+                user_invocable: true,
+                model: None,
+                effort: None,
+                created_by_agent_id: None,
+                created_at: 0,
+                updated_at: 0,
+                last_used_at: None,
+            },
+            attached_at: 0,
+            attached_by: by,
+            attachment_last_used_at: None,
+            use_count: 0,
+        }
+    }
+
     #[test]
-    fn brief_lists_existing_skills_and_dedup_instruction() {
+    fn brief_lists_existing_skills_and_curation_instructions() {
         let brief = build_scout_brief(
             "researcher",
+            &[],
             &[("release-notes".into(), "Generate notes.".into())],
+            0,
         );
         assert!(brief.contains("SKILL SCOUT for researcher"));
         assert!(brief.contains("release-notes — Generate notes."));
         assert!(brief.contains("do not duplicate"));
         assert!(brief.contains("create_skill"));
         assert!(brief.contains("AT MOST ONE"));
+        // Curation verbs must all be named.
+        assert!(brief.contains("attach_skill"));
+        assert!(brief.contains("detach_skill"));
+        assert!(brief.contains("update_skill"));
+        assert!(brief.contains("(none attached)"));
+    }
+
+    /// The attached table is the scout's detach-decision input: it must carry
+    /// per-attachment provenance, age, and usage.
+    #[test]
+    fn brief_attached_table_carries_usage_data() {
+        let day = 86_400;
+        let mut used = stub_attached("release-notes", crate::db::AttachedBy::Scout);
+        used.attached_at = 0;
+        used.attachment_last_used_at = Some(2 * day);
+        used.use_count = 3;
+        let idle = stub_attached("stale-skill", crate::db::AttachedBy::User);
+        let brief = build_scout_brief("researcher", &[used, idle], &[], 5 * day);
+        assert!(brief.contains("release-notes — Does a thing."));
+        assert!(brief.contains("attached by scout 5d ago"));
+        assert!(brief.contains("last used 3d ago, 3 use(s)"));
+        assert!(brief.contains("attached by user"));
+        assert!(brief.contains("never used"));
     }
 
     #[test]
     fn brief_handles_no_existing_skills() {
-        let brief = build_scout_brief("solo", &[]);
+        let brief = build_scout_brief("solo", &[], &[], 0);
         assert!(brief.contains("(none yet)"));
+    }
+
+    #[test]
+    fn age_phrase_buckets() {
+        assert_eq!(age_phrase(100, 90), "just now");
+        assert_eq!(age_phrase(4_000, 100), "1h ago");
+        assert_eq!(age_phrase(200_000, 0), "2d ago");
+        assert_eq!(age_phrase(500, 300), "3m ago");
     }
 }

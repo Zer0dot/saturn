@@ -42,6 +42,8 @@ pub struct AgentNode {
     pub model: Option<String>,
     /// Per-agent reasoning effort override; `None` = inherit global default.
     pub reasoning_effort: Option<String>,
+    /// Skill-scout fork model (tier keyword or model id); `None` = canvas default.
+    pub skill_scout_model: Option<String>,
 
     pub inbox_count: u32,
     pub compacting: bool,
@@ -74,6 +76,7 @@ impl AgentNode {
             prompt_addendum: None,
             model: None,
             reasoning_effort: None,
+            skill_scout_model: None,
             inbox_count: 0,
             compacting: false,
             interrupted: false,

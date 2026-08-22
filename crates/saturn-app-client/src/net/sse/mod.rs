@@ -59,6 +59,7 @@ pub struct SseSignals {
     pub ws_socket: Signal<Option<web_sys::WebSocket>>,
     pub drafts: Signal<DraftsState>,
     pub host_grants_rev: Signal<HostGrantsRevision>,
+    pub skill_loadout_rev: Signal<SkillLoadoutRevision>,
 }
 
 const EVENT_NAMES: &[&str] = &[
@@ -117,6 +118,8 @@ const EVENT_NAMES: &[&str] = &[
     "host_grant.granted",
     "host_grant.revoked",
     "web_search.updated",
+    "skill.attached",
+    "skill.detached",
 ];
 
 /// Connect to the SSE event stream and dispatch events to state signals.
@@ -497,8 +500,19 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         }
         SseEvent::ModelContextUpdated { .. } => handle_model_context_updated(ctx),
         SseEvent::WebSearchUpdated { .. } => handle_web_search_updated(ctx),
+        SseEvent::SkillAttached { .. } | SseEvent::SkillDetached { .. } => bump_skill_loadout(ctx),
     }
 }
+/// Loadouts live behind a `use_resource` in the LOADOUT tab; bumping the
+/// revision is the whole refresh mechanism (mirrors host grants).
+fn bump_skill_loadout(ctx: SseSignals) {
+    let mut rev = ctx.skill_loadout_rev;
+    let updated = rev.try_write().map(|mut r| {
+        r.0 = r.0.wrapping_add(1);
+    });
+    let _ = updated;
+}
+
 /// Grants live behind a `use_resource` in Settings, not a context signal —
 /// bumping the revision is the whole refresh mechanism.
 fn bump_host_grants(ctx: SseSignals) {

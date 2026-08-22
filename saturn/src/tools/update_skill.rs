@@ -60,8 +60,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'name' (the skill to update).".into());
     };
 
-    let existing = match skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id).await {
-        OwnerGate::Allowed(s) => s,
+    // A scout edits on its parent's behalf; ownership resolves as the parent.
+    let actor = super::create_skill::resolve_author(
+        ctx.is_skill_scout,
+        ctx.agent_id,
+        ctx.ephemeral_parent_id,
+    );
+    let existing = match skills::load::load_owner_gated(ctx.pool, name, actor).await {
+        OwnerGate::Allowed(s) => *s,
         OwnerGate::NotFound => {
             return ToolResult::Error(format!(
                 "No skill named '{}'. Use `browse_skills` to see what's available.",
@@ -195,11 +201,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     events::emit(
         ctx.events,
         SystemEvent::SkillUpdated {
-            agent_id: Some(ctx.agent_id.to_string()),
+            agent_id: Some(actor.to_string()),
             skill_name: name.to_string(),
         },
     );
-    info!(agent_id = %ctx.agent_id, skill = %name, "update_skill: revised");
+    info!(agent_id = %ctx.agent_id, actor = %actor, skill = %name, "update_skill: revised");
 
     ToolResult::Success(json!({ "status": "updated", "name": name }))
 }

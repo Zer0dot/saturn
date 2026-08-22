@@ -47,6 +47,8 @@ pub fn skill_row_from_parts(
         created_by_agent_id: sidecar.created_by_agent_id.clone(),
         created_at,
         updated_at,
+        // Not written by upsert; the DB row's value survives reindex.
+        last_used_at: None,
     }
 }
 

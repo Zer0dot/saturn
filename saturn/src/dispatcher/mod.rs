@@ -855,6 +855,7 @@ mod tests {
                 ephemeral_history_snapshot_rowid: None,
                 error_message: None,
                 is_skill_scout: false,
+                skill_scout_model: None,
                 avatar_path: None,
                 avatar_source_path: None,
                 avatar_transform: None,

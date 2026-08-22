@@ -358,6 +358,27 @@ pub enum SseEvent {
         host: String,
     },
 
+    /// A skill entered/left an agent's loadout (prompt-visibility set);
+    /// refetch `GET /agents/{id}/skills`. `attached_by`: scout|self|user.
+    #[serde(rename = "skill_attached")]
+    SkillAttached {
+        #[serde(default)]
+        agent_id: String,
+        #[serde(default)]
+        skill_name: String,
+        #[serde(default)]
+        attached_by: String,
+    },
+    #[serde(rename = "skill_detached")]
+    SkillDetached {
+        #[serde(default)]
+        agent_id: String,
+        #[serde(default)]
+        skill_name: String,
+        #[serde(default)]
+        detached_by: String,
+    },
+
     /// Per-model context override set or removed via
     /// `/settings/model-context`; refetch the GET.
     #[serde(rename = "settings_model_context_updated")]

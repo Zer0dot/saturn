@@ -49,7 +49,7 @@ pub enum OwnerGate {
     LookupDb(sqlx::Error),
     OwnershipDb(sqlx::Error),
     Denied,
-    Allowed(Skill),
+    Allowed(Box<Skill>),
 }
 
 /// Fetch the skill and apply the edit/delete ACL ([`ownership::can_edit`]).
@@ -61,7 +61,7 @@ pub async fn load_owner_gated(pool: &db::SqlitePool, name: &str, caller_id: &str
         Err(e) => return OwnerGate::LookupDb(e),
     };
     match ownership::can_edit(pool, &existing, caller_id).await {
-        Ok(true) => OwnerGate::Allowed(existing),
+        Ok(true) => OwnerGate::Allowed(Box::new(existing)),
         Ok(false) => OwnerGate::Denied,
         Err(e) => OwnerGate::OwnershipDb(e),
     }

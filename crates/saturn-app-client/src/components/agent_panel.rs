@@ -8,9 +8,9 @@ use crate::components::card::asked::{AskedComposer, AskedQuestionsView};
 use crate::components::card::config::ConfigView;
 use crate::components::card::header::CardHeader;
 use crate::components::card::history::HistoryView;
-use crate::components::card::integrations::IntegrationsView;
 use crate::components::card::message_input::MessageInput;
 use crate::components::card::message_list::MessageList;
+use crate::components::card::skills::LoadoutView;
 use crate::helpers::errors::report_api_error;
 use crate::models::{
     AgentPanelWidth, AgentStatus, GraphState, InboxMessage, InboxStreamState, PresenceState,
@@ -24,7 +24,7 @@ enum Tab {
     History,
     Inbox,
     Asked,
-    Integrations,
+    Loadout,
 }
 
 /// Drawer offset: flush open, parked off-screen closed. Uses an inline CSS
@@ -113,7 +113,8 @@ pub fn AgentPanel(agent_id: String) -> Element {
         Some("chat") => Tab::History,
         Some("inbox") => Tab::Inbox,
         Some("asked") => Tab::Asked,
-        Some("integrations") => Tab::Integrations,
+        // "integrations" = pre-rename persisted slug.
+        Some("loadout") | Some("integrations") => Tab::Loadout,
         _ => {
             // New drafts default to Chat; composer stays greyed until named.
             ui.write().card_mut(&agent_id).tab = Some("chat".to_string());
@@ -132,7 +133,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
             Some("chat") => Tab::History,
             Some("inbox") => Tab::Inbox,
             Some("asked") => Tab::Asked,
-            Some("integrations") => Tab::Integrations,
+            Some("loadout") | Some("integrations") => Tab::Loadout,
             _ => return,
         };
         if active_tab() != target_tab {
@@ -252,7 +253,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     let history_active = current_tab == Tab::History;
     let inbox_active = current_tab == Tab::Inbox;
     let asked_active = current_tab == Tab::Asked;
-    let integrations_active = current_tab == Tab::Integrations;
+    let loadout_active = current_tab == Tab::Loadout;
     let restore_body = show_restore_body(history_active, is_terminated);
     // Composer shows only on non-terminated Chat or on Asked tab.
     let show_composer = (history_active && !is_terminated) || asked_active;
@@ -381,7 +382,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                         (Tab::History, "chat", "CHAT", false),
                         (Tab::Inbox, "inbox", "INBOX", is_local),
                         (Tab::Asked, "asked", "ASKED", is_local),
-                        (Tab::Integrations, "integrations", "INTEGRATIONS", is_local),
+                        (Tab::Loadout, "loadout", "LOADOUT", is_local),
                     ]
                     {
                         button {
@@ -421,8 +422,8 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     if asked_active {
                         AskedQuestionsView { agent_id: agent_id.clone() }
                     }
-                    if integrations_active {
-                        IntegrationsView { agent_id: agent_id.clone() }
+                    if loadout_active {
+                        LoadoutView { agent_id: agent_id.clone() }
                     }
                 }
 

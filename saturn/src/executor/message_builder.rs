@@ -3,38 +3,48 @@
 //! Builds system prompts, user messages (with attachment resolution),
 //! assistant messages (with tool calls + reasoning), and tool result messages.
 
-use crate::db::{Agent, Message, MessageSender, MessageType, Skill};
+use crate::db::{Agent, AttachedSkill, Message, MessageSender, MessageType};
 use crate::github_app::GithubAuth;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
 use tracing::{debug, warn};
 
-/// Builds the SKILLS section: capped list of skill name + description, plus
-/// an overflow count and an authoring nudge. Owner info is omitted to keep
-/// the per-turn build to a single `list_skills` query (no N+1 lookups).
-pub(super) fn build_skills_section(skills: &[Skill], cap: usize) -> Option<String> {
-    if skills.is_empty() {
-        return None;
-    }
+/// Builds the SKILLS section from the agent's *attached* skills. Always
+/// renders (canvas-catalog pointer + authoring nudge even at zero attached);
+/// entries carry when_to_use + argument_hint since the curated list is small.
+pub(super) fn build_skills_section(attached: &[AttachedSkill]) -> String {
     let mut s = String::from(
         "## SKILLS\n\n\
-         This canvas has shared, agent-authored procedural skills. Invoke one with `use_skill` — \
-         by default it runs in an ephemeral fork that doesn't pollute your history; only the final \
-         result returns to you. `read_skill` shows a skill's full procedure; `browse_skills` \
-         searches the full list.\n\n\
-         Available skills:\n",
+         Skills are reusable, agent-authored procedures shared canvas-wide. Invoke one with \
+         `use_skill` — by default it runs in an ephemeral fork that doesn't pollute your history; \
+         only the final result returns to you. `read_skill` shows a skill's full procedure.\n\n",
     );
-    for skill in skills.iter().take(cap) {
-        s.push_str(&format!("- `{}` — {}\n", skill.name, skill.description));
-    }
-    if skills.len() > cap {
-        s.push_str(&format!(
-            "- …and {} more (use `browse_skills` to search them).\n",
-            skills.len() - cap
-        ));
+    if attached.is_empty() {
+        s.push_str("You have no skills attached yet.\n");
+    } else {
+        s.push_str(
+            "Attached to you (pinned into this prompt; attach/detach changes appear after your \
+             next compaction):\n",
+        );
+        for a in attached {
+            s.push_str(&format!("- `{}` — {}\n", a.skill.name, a.skill.description));
+            if let Some(w) = a.skill.when_to_use.as_deref() {
+                s.push_str(&format!("  When to use: {}\n", w));
+            }
+            if let Some(h) = a.skill.argument_hint.as_deref() {
+                s.push_str(&format!("  Arguments: {}\n", h));
+            }
+        }
     }
     s.push_str(
-        "\nThis list can be a few turns stale; if you're about to do something routine and don't \
-         see a fitting skill here, run `browse_skills` first — it's always current.\n",
+        "\nThe canvas catalog is bigger than this list and always current — `browse_skills` \
+         searches it, and any skill is invocable by name without attaching. `attach_skill` pins a \
+         skill you'll reuse into this list; `detach_skill` removes one.\n",
+    );
+    s.push_str(
+        "\nA skill scout — an automatic background reviewer — periodically reads your recent \
+         work and curates this list for you: attaching relevant skills, detaching unused ones, \
+         and occasionally authoring a new one. Its changes arrive as `[Skill scout]` notices in \
+         your history; you can refine or reverse them with the tools above.\n",
     );
     s.push_str(
         "\n**Author skills opportunistically.** If you'll do a non-trivial task again, capture the \
@@ -43,7 +53,7 @@ pub(super) fn build_skills_section(skills: &[Skill], cap: usize) -> Option<Strin
          with `update_skill`. To propose a change to a skill you don't own, send its owner a \
          regular message (see `browse_skills` for owners).",
     );
-    Some(s)
+    s
 }
 
 /// NORMS bullet list shared by both legacy and workspace prompts. Single
@@ -956,6 +966,7 @@ mod tests {
             ephemeral_history_snapshot_rowid: None,
             error_message: None,
             is_skill_scout: false,
+            skill_scout_model: None,
             avatar_path: None,
             avatar_source_path: None,
             avatar_transform: None,
@@ -992,6 +1003,7 @@ mod tests {
             ephemeral_history_snapshot_rowid: Some(42),
             error_message: None,
             is_skill_scout: false,
+            skill_scout_model: None,
             avatar_path: None,
             avatar_source_path: None,
             avatar_transform: None,
@@ -1586,7 +1598,8 @@ mod tests {
 
     const SYSTEM_PROMPT_LEGACY_CEILING: usize = 2_725;
     const SYSTEM_PROMPT_WORKSPACE_CEILING: usize = 3_610;
-    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_310;
+    // Raised for attach_skill/detach_skill (loadout curation tools).
+    const TOOL_DESCRIPTIONS_DEFAULT_CEILING: usize = 4_460;
 
     fn workspace_prompt() -> String {
         build_system_prompt(
@@ -1649,51 +1662,69 @@ mod tests {
         );
     }
 
-    fn stub_skill(name: &str, desc: &str) -> Skill {
-        Skill {
-            name: name.into(),
-            description: desc.into(),
-            when_to_use: None,
-            argument_hint: None,
-            allowed_tools_json: None,
-            source_dir: name.into(),
-            disable_model_invocation: false,
-            user_invocable: true,
-            model: None,
-            effort: None,
-            created_by_agent_id: None,
-            created_at: 0,
-            updated_at: 0,
+    fn stub_attached(name: &str, desc: &str) -> AttachedSkill {
+        AttachedSkill {
+            skill: crate::db::Skill {
+                name: name.into(),
+                description: desc.into(),
+                when_to_use: None,
+                argument_hint: None,
+                allowed_tools_json: None,
+                source_dir: name.into(),
+                disable_model_invocation: false,
+                user_invocable: true,
+                model: None,
+                effort: None,
+                created_by_agent_id: None,
+                created_at: 0,
+                updated_at: 0,
+                last_used_at: None,
+            },
+            attached_at: 0,
+            attached_by: crate::db::AttachedBy::SelfAttached,
+            attachment_last_used_at: None,
+            use_count: 0,
         }
     }
 
+    /// Zero attachments must still disclose the canvas catalog + authoring
+    /// path — an agent with an empty loadout can otherwise never learn
+    /// skills exist.
     #[test]
-    fn skills_section_none_when_empty() {
-        assert!(build_skills_section(&[], 30).is_none());
+    fn skills_section_at_zero_attached_still_points_at_catalog() {
+        let section = build_skills_section(&[]);
+        assert!(section.contains("## SKILLS"));
+        assert!(section.contains("no skills attached"));
+        assert!(section.contains("browse_skills"));
+        assert!(section.contains("attach_skill"));
+        assert!(section.contains("create_skill"));
+        assert!(
+            section.contains("skill scout"),
+            "scout disclosed at zero attached too"
+        );
+        assert!(!section.contains("- `"), "no entries at zero attached");
     }
 
     #[test]
-    fn skills_section_lists_names_and_descriptions() {
-        let skills = vec![stub_skill("release-notes", "Generate release notes.")];
-        let section = build_skills_section(&skills, 30).unwrap();
-        assert!(section.contains("## SKILLS"));
+    fn skills_section_lists_attached_with_when_and_args() {
+        let mut a = stub_attached("release-notes", "Generate release notes.");
+        a.skill.when_to_use = Some("After merging a release branch.".into());
+        a.skill.argument_hint = Some("[diff]".into());
+        let section = build_skills_section(&[a, stub_attached("tidy", "Tidy up.")]);
         assert!(section.contains("`release-notes` — Generate release notes."));
+        assert!(section.contains("When to use: After merging a release branch."));
+        assert!(section.contains("Arguments: [diff]"));
+        assert!(section.contains("`tidy` — Tidy up."));
         assert!(section.contains("use_skill"));
+        assert!(section.contains("detach_skill"));
         // Authoring nudge: create_skill at the second repetition of a task.
         assert!(section.contains("create_skill"));
         assert!(section.contains("second"));
-    }
-
-    #[test]
-    fn skills_section_caps_and_summarizes_overflow() {
-        let skills: Vec<Skill> = (0..5)
-            .map(|i| stub_skill(&format!("skill-{i}"), "d"))
-            .collect();
-        let section = build_skills_section(&skills, 2).unwrap();
-        assert!(section.contains("skill-0"));
-        assert!(section.contains("skill-1"));
-        assert!(!section.contains("`skill-2`"));
-        assert!(section.contains("and 3 more"));
+        // Attach/detach visibility is compact-gated; the prompt must say so.
+        assert!(section.contains("compaction"));
+        // Agents must know the scout system exists (user may ask about it).
+        assert!(section.contains("skill scout"));
+        assert!(section.contains("[Skill scout]"));
     }
 
     fn binary_part(content_type: &str, name: &str) -> ContentPart {

@@ -13,9 +13,10 @@ pub fn tool() -> Tool {
     Tool::new("browse_skills")
         .with_description(
             "List or search the procedural skills available on this canvas. Optional `query` \
-             fuzzy-matches name + description. Returns each skill's name, description, owner, and \
-             whether it's agent-invocable. Invoke a match with `use_skill`; inspect its full \
-             procedure first with `read_skill`.",
+             fuzzy-matches name + description. Returns each skill's name, description, owner, \
+             whether it's agent-invocable, and whether it's `attached` to your loadout. Invoke a \
+             match with `use_skill`; inspect its full procedure first with `read_skill`; pin it \
+             into your prompt with `attach_skill`.",
         )
         .with_schema(json!({
             "type": "object",
@@ -42,6 +43,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::Error(format!("DB error listing skills: {}", e)),
     };
 
+    // Caller's loadout (fork reads through its parent) for the `attached` flag.
+    let loadout_owner = ctx.ephemeral_parent_id.unwrap_or(ctx.agent_id);
+    let attached_names: std::collections::HashSet<String> =
+        match db::list_attached_skills(ctx.pool, loadout_owner).await {
+            Ok(rows) => rows.into_iter().map(|a| a.skill.name).collect(),
+            Err(e) => return ToolResult::Error(format!("DB error listing attachments: {}", e)),
+        };
+
     let matched: Vec<&Skill> = skills
         .iter()
         .filter(|s| match &query {
@@ -65,6 +74,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             "when_to_use": s.when_to_use,
             "argument_hint": s.argument_hint,
             "agent_invocable": !s.disable_model_invocation,
+            "attached": attached_names.contains(&s.name),
+            "last_used_at": s.last_used_at,
             "owner": resolve_owner(ctx, s.created_by_agent_id.as_deref()).await,
         }));
     }

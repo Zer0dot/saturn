@@ -176,6 +176,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 fork_id: None,
             },
         );
+        let now = chrono::Utc::now().timestamp();
+        if let Err(e) = db::bump_skill_usage(ctx.pool, ctx.agent_id, name, now).await {
+            warn!(skill = %name, error = %e, "skill usage bump failed");
+        }
         let tools_note = if allowed.is_empty() {
             String::new()
         } else {

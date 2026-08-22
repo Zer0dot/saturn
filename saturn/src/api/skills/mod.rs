@@ -63,6 +63,7 @@ struct SkillSummary {
     created_by_agent_id: Option<String>,
     created_at: i64,
     updated_at: i64,
+    last_used_at: Option<i64>,
 }
 
 impl From<&Skill> for SkillSummary {
@@ -79,6 +80,7 @@ impl From<&Skill> for SkillSummary {
             created_by_agent_id: s.created_by_agent_id.clone(),
             created_at: s.created_at,
             updated_at: s.updated_at,
+            last_used_at: s.last_used_at,
         }
     }
 }

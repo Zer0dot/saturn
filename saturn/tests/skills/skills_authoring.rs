@@ -50,6 +50,7 @@ fn skill_with_owner(name: &str, owner: Option<&str>) -> Skill {
         created_by_agent_id: owner.map(String::from),
         created_at: 0,
         updated_at: 0,
+        last_used_at: None,
     }
 }
 

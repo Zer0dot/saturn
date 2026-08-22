@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 const SKILL_COLUMNS: &str =
     "name, description, when_to_use, argument_hint, allowed_tools_json, source_dir, \
      disable_model_invocation, user_invocable, model, effort, created_by_agent_id, \
-     created_at, updated_at";
+     created_at, updated_at, last_used_at";
 
 /// Upsert a skill row. Filesystem is the source of truth; this is a fast
 /// list/browse index, kept in sync by API handlers and startup reindex.
@@ -72,10 +72,112 @@ pub async fn list_skill_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Er
 }
 
 /// Hard-delete a skill row. Caller must move/delete the on-disk dir first,
-/// to preserve the "in DB implies exists on disk" invariant.
+/// to preserve the "in DB implies exists on disk" invariant. Attachments
+/// cascade with the row.
 pub async fn delete_skill(pool: &SqlitePool, name: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM skills WHERE name = ?")
         .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Attach a skill to an agent's prompt-visibility set. Returns `false` when
+/// already attached (existing row untouched, including its usage counters).
+pub async fn attach_skill(
+    pool: &SqlitePool,
+    agent_id: &str,
+    skill_name: &str,
+    attached_by: AttachedBy,
+    now: i64,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, use_count) \
+         VALUES (?, ?, ?, ?, 0) \
+         ON CONFLICT(agent_id, skill_name) DO NOTHING",
+    )
+    .bind(agent_id)
+    .bind(skill_name)
+    .bind(now)
+    .bind(attached_by.as_str())
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Remove an attachment. Returns `false` when it didn't exist.
+pub async fn detach_skill(
+    pool: &SqlitePool,
+    agent_id: &str,
+    skill_name: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query("DELETE FROM agent_skills WHERE agent_id = ? AND skill_name = ?")
+        .bind(agent_id)
+        .bind(skill_name)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// One attachment's metadata (detach-guard inputs). `Ok(None)` when unattached.
+pub async fn get_skill_attachment(
+    pool: &SqlitePool,
+    agent_id: &str,
+    skill_name: &str,
+) -> Result<Option<SkillAttachmentMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT attached_at, attached_by, last_used_at, use_count \
+         FROM agent_skills WHERE agent_id = ? AND skill_name = ?",
+    )
+    .bind(agent_id)
+    .bind(skill_name)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The agent's attached skills joined with their metadata, alphabetical.
+pub async fn list_attached_skills(
+    pool: &SqlitePool,
+    agent_id: &str,
+) -> Result<Vec<AttachedSkill>, sqlx::Error> {
+    let query = format!(
+        "SELECT {cols}, a.attached_at, a.attached_by, \
+                a.last_used_at AS attachment_last_used_at, a.use_count \
+         FROM agent_skills a JOIN skills s ON s.name = a.skill_name \
+         WHERE a.agent_id = ? ORDER BY s.name ASC",
+        cols = SKILL_COLUMNS
+            .split(", ")
+            .map(|c| format!("s.{}", c))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let rows: Vec<AttachedSkillRow> = sqlx::query_as(&query)
+        .bind(agent_id)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Record an invocation: bumps the caller's attachment row (if attached) and
+/// the skill's canvas-wide `last_used_at` (always).
+pub async fn bump_skill_usage(
+    pool: &SqlitePool,
+    agent_id: &str,
+    skill_name: &str,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE agent_skills SET last_used_at = ?, use_count = use_count + 1 \
+         WHERE agent_id = ? AND skill_name = ?",
+    )
+    .bind(now)
+    .bind(agent_id)
+    .bind(skill_name)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE skills SET last_used_at = ? WHERE name = ?")
+        .bind(now)
+        .bind(skill_name)
         .execute(pool)
         .await?;
     Ok(())

@@ -32,7 +32,7 @@ pub const SKILL_SEED_EPHEMERAL_LINE: &str = "You are an ephemeral fork executing
 
 /// One-turn sentence inside the skill-scout brief; stripped like
 /// `SKILL_SEED_EPHEMERAL_LINE`.
-pub const SCOUT_BRIEF_EPHEMERAL_LINE: &str = "When done (whether or not you created a skill), close with one line on what you did. You terminate after that.";
+pub const SCOUT_BRIEF_EPHEMERAL_LINE: &str = "When done (even if you changed nothing), close with one line summarizing what you did — that line is delivered to the agent as its record of this review. You terminate after that.";
 
 /// Stable openings of the fork notices. Promotion matches these rather than
 /// the full text, so a row an older binary wrote still drops after a reword;

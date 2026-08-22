@@ -9,15 +9,16 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::registry::{builtin_tool_names, ephemeral_tool_denied};
 use super::{
-    ask_agent, ask_user, attach_integration, bash, browse_skills, create_http_integration,
-    create_inbound_webhook, create_mcp_integration, create_schedule, create_skill, create_watcher,
-    delete_http_integration, delete_schedule, delete_skill, delete_watcher, edit_file,
-    get_timezone, http_integration, install_common_integration, list_common_integrations,
-    list_http_integrations, list_pending_callbacks, list_schedules, list_watchers, read_file,
-    read_skill, read_upload, request_github_repo, request_private_host, search_agents,
-    search_integrations, send_message, spawn_agent, uninstall_common_integration,
-    update_http_integration, update_schedule, update_skill, update_watcher, use_skill, web_search,
-    workstream, write_file, ToolContext, ToolResult,
+    ask_agent, ask_user, attach_integration, attach_skill, bash, browse_skills,
+    create_http_integration, create_inbound_webhook, create_mcp_integration, create_schedule,
+    create_skill, create_watcher, delete_http_integration, delete_schedule, delete_skill,
+    delete_watcher, detach_skill, edit_file, get_timezone, http_integration,
+    install_common_integration, list_common_integrations, list_http_integrations,
+    list_pending_callbacks, list_schedules, list_watchers, read_file, read_skill, read_upload,
+    request_github_repo, request_private_host, search_agents, search_integrations, send_message,
+    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
+    update_skill, update_watcher, use_skill, web_search, workstream, write_file, ToolContext,
+    ToolResult,
 };
 
 type FileLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
@@ -163,6 +164,8 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: &Value) -> To
         "create_skill" => create_skill::exec(ctx, args).await,
         "update_skill" => update_skill::exec(ctx, args).await,
         "delete_skill" => delete_skill::exec(ctx, args).await,
+        "attach_skill" => attach_skill::exec(ctx, args).await,
+        "detach_skill" => detach_skill::exec(ctx, args).await,
         _ => {
             // MCP dispatch: `mcp_{integration}_{tool}` was injected per-turn;
             // namespace map holds (integration_id, original_name).

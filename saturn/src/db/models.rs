@@ -94,6 +94,9 @@ pub struct Agent {
     pub error_message: Option<String>,
     // True = ephemeral skill-scout fork; grants narrow create_skill carve-out
     pub is_skill_scout: bool,
+    // Scout-fork model override (tier keyword or model id); NULL = canvas default
+    #[serde(default)]
+    pub skill_scout_model: Option<String>,
     // Cropped avatar upload path (POST /files); NULL = no picture
     #[serde(default)]
     pub avatar_path: Option<String>,
@@ -646,6 +649,7 @@ pub struct AgentRow {
     pub ephemeral_history_snapshot_rowid: Option<i64>,
     pub error_message: Option<String>,
     pub is_skill_scout: i64, // INTEGER 0/1, converted to bool
+    pub skill_scout_model: Option<String>,
     pub avatar_path: Option<String>,
     pub avatar_source_path: Option<String>,
     pub avatar_transform: Option<String>, // JSON AvatarTransform
@@ -806,6 +810,8 @@ pub struct Skill {
     pub created_by_agent_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Canvas-wide last invocation (any agent, any mode); None = never used.
+    pub last_used_at: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -823,6 +829,7 @@ pub struct SkillRow {
     pub created_by_agent_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub last_used_at: Option<i64>,
 }
 
 impl From<SkillRow> for Skill {
@@ -841,6 +848,81 @@ impl From<SkillRow> for Skill {
             created_by_agent_id: r.created_by_agent_id,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            last_used_at: r.last_used_at,
+        }
+    }
+}
+
+/// Who created a skill attachment; scouts and REST users can only detach
+/// within their own rules (`user` rows are user-removable only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachedBy {
+    Scout,
+    #[serde(rename = "self")]
+    SelfAttached,
+    User,
+}
+
+impl AttachedBy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Scout => "scout",
+            Self::SelfAttached => "self",
+            Self::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "scout" => Some(Self::Scout),
+            "self" => Some(Self::SelfAttached),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+}
+
+/// One attachment row's metadata, as read by detach guards.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SkillAttachmentMeta {
+    pub attached_at: i64,
+    pub attached_by: String,
+    pub last_used_at: Option<i64>,
+    pub use_count: i64,
+}
+
+/// A skill joined with one agent's attachment row (prompt-visibility set).
+#[derive(Debug, Clone, Serialize)]
+pub struct AttachedSkill {
+    #[serde(flatten)]
+    pub skill: Skill,
+    pub attached_at: i64,
+    pub attached_by: AttachedBy,
+    /// Per-attachment usage (this agent's invocations only).
+    pub attachment_last_used_at: Option<i64>,
+    pub use_count: i64,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct AttachedSkillRow {
+    #[sqlx(flatten)]
+    pub skill: SkillRow,
+    pub attached_at: i64,
+    pub attached_by: String,
+    pub attachment_last_used_at: Option<i64>,
+    pub use_count: i64,
+}
+
+impl From<AttachedSkillRow> for AttachedSkill {
+    fn from(r: AttachedSkillRow) -> Self {
+        Self {
+            skill: r.skill.into(),
+            attached_at: r.attached_at,
+            // Unknown values can't exist (CHECK constraint); default defensively.
+            attached_by: AttachedBy::parse(&r.attached_by).unwrap_or(AttachedBy::SelfAttached),
+            attachment_last_used_at: r.attachment_last_used_at,
+            use_count: r.use_count,
         }
     }
 }

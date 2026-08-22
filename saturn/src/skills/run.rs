@@ -205,6 +205,13 @@ pub async fn spawn_skill_fork(
         },
     );
 
+    // Usage signal (both fork paths — agent tool + REST): host attachment row
+    // (if any) + canvas-wide last_used_at. Best-effort.
+    let now = chrono::Utc::now().timestamp();
+    if let Err(e) = db::bump_skill_usage(pool, p.parent_agent_id, p.skill_name, now).await {
+        tracing::warn!(skill = %p.skill_name, error = %e, "skill usage bump failed");
+    }
+
     Ok((fork, callback))
 }
 

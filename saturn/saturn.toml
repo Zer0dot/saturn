@@ -100,8 +100,6 @@ max_persistent_agents = 50
 # on the REST surface and (phase 2+) drops the agent-tool surface.
 enabled = true
 dir = "data/skills"                 # server-internal storage root
-max_in_system_prompt = 30           # Level 1 metadata-injection cap
-section_refresh_turns = 50          # turns before the frozen SKILLS section rebuilds (0 = rebuild every turn); keeps the cached prompt prefix stable when skills are authored mid-conversation
 max_skill_size_bytes = 1048576      # 1 MiB per skill directory
 allowed_file_extensions = ["md", "txt", "json", "yaml", "yml"]
 sync_timeout_secs = 3600            # wedged-fork backstop, floored at bash max_timeout_ms + 60s; long skills should use background:true
@@ -115,6 +113,7 @@ sync_poll_interval_ms = 500         # how often a blocking use_skill polls its f
 enabled = true
 default_model = "cheap"
 interval_turns = 10
+detach_min_age_secs = 3600          # scout can't detach attachments younger than this (anti-thrash)
 
 [workspace]
 enabled = true

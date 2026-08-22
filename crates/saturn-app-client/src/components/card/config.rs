@@ -139,6 +139,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                         node.prompt_addendum = resp.system_prompt;
                         node.model = resp.model;
                         node.reasoning_effort = resp.reasoning_effort;
+                        node.skill_scout_model = resp.skill_scout_model;
                     }
                     if let Ok(mut p) = prompt_loaded.try_write() {
                         *p = true;
@@ -240,11 +241,12 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (addendum, model, reasoning_effort) = match node {
+    let (addendum, model, reasoning_effort, scout_model) = match node {
         Some(n) => (
             n.prompt_addendum.clone().unwrap_or_default(),
             n.model.clone().unwrap_or_default(),
             n.reasoning_effort.clone().unwrap_or_default(),
+            n.skill_scout_model.clone().unwrap_or_default(),
         ),
         None => return rsx! {},
     };
@@ -310,9 +312,18 @@ pub fn ConfigView(agent_id: String) -> Element {
     drop(tier_state);
     drop(registry);
 
+    // Scout picker accepts tier keywords (resolved at fork time) or any
+    // registry id; a stored unknown value surfaces disabled, like the model picker.
+    let scout_stored_known = scout_model.is_empty()
+        || matches!(scout_model.as_str(), "cheap" | "normal" | "powerful")
+        || grouped_entries
+            .iter()
+            .any(|(_, v)| v.iter().any(|(id, _, _)| id == &scout_model));
+
     let agent_for_addendum = agent_id.clone();
     let agent_for_model = agent_id.clone();
     let agent_for_effort = agent_id.clone();
+    let agent_for_scout = agent_id.clone();
 
     let status = save_status();
 
@@ -453,6 +464,63 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
             }
 
+            // Tier keywords are valid values here (unlike the agent model):
+            // the scout resolver maps them to concrete models at fork time.
+            div {
+                class: "flex flex-col gap-1.5",
+                label {
+                    class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
+                    "Skill scout model"
+                }
+                p {
+                    class: "text-xs text-gray-500",
+                    "Model for this agent's skill-scout reviews (loadout curation)"
+                }
+                select {
+                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
+                            text-sm text-gray-200 \
+                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                    value: "{scout_model}",
+                    onchange: move |evt| {
+                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_scout) {
+                            let val = evt.value();
+                            node.skill_scout_model = if val.is_empty() { None } else { Some(val) };
+                        }
+                        let next = save_request().1 + 1;
+                        save_request.set((SaveMode::Debounced, next));
+                        save_status.set("");
+                    },
+                    option { value: "", selected: scout_model.is_empty(), "Default (canvas scout model)" }
+                    optgroup {
+                        label: "Tiers",
+                        option { value: "cheap", selected: scout_model == "cheap", "Cheap tier" }
+                        option { value: "normal", selected: scout_model == "normal", "Normal tier" }
+                        option { value: "powerful", selected: scout_model == "powerful", "Powerful tier" }
+                    }
+                    if !scout_stored_known {
+                        option {
+                            value: "{scout_model}",
+                            selected: true,
+                            disabled: true,
+                            "{scout_model} (unknown)"
+                        }
+                    }
+                    for (group_label, entries) in grouped_entries.iter() {
+                        optgroup {
+                            label: "{group_label}",
+                            for (value, label, is_disabled) in entries.iter() {
+                                option {
+                                    value: "{value}",
+                                    selected: value == &scout_model,
+                                    disabled: *is_disabled,
+                                    "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(ref err) = error_msg() {
                 p {
                     class: "text-xs text-red-400",
@@ -497,7 +565,7 @@ pub fn ConfigView(agent_id: String) -> Element {
 /// safe post-unmount. `Ok(Some(new_id))` on create, `Ok(None)` no-op/update.
 pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<String>, String> {
     let SaveSignals { graph, mut ui, .. } = sig;
-    let (title, addendum, model, reasoning_effort) = {
+    let (title, addendum, model, reasoning_effort, scout_model) = {
         let g = graph.read();
         match g.nodes.get(&id) {
             Some(n) => (
@@ -505,6 +573,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
                 n.prompt_addendum.clone(),
                 n.model.clone(),
                 n.reasoning_effort.clone(),
+                n.skill_scout_model.clone(),
             ),
             None => return Ok(None),
         }
@@ -531,6 +600,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
             addendum.as_deref(),
             model.as_deref(),
             reasoning_effort.as_deref(),
+            scout_model.as_deref(),
         )
         .await
     };

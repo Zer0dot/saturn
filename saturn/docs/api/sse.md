@@ -81,7 +81,9 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `skill.updated` | agent_id, skill_name | Skill body/frontmatter updated via `PUT /skills/{name}` (`agent_id` null) or the `update_skill` tool (`agent_id` set). |
 | `skill.deleted` | agent_id, skill_name | Skill soft-deleted (directory archived, index row dropped) via `DELETE /skills/{name}` (`agent_id` null) or the `delete_skill` tool (`agent_id` set). |
 | `skill.invoked` | caller_id, skill_name, ephemeral, fork_id | A skill was invoked. `caller_id` is the agent id (agent tool) or `"user:<id>"` (REST user invocation). `ephemeral=true` + a `fork_id` for fork modes (isolated/contextual); `ephemeral=false` + null `fork_id` for inline. |
-| `skill_scout.ran` | agent_id | A skill scout was dispatched for `agent_id` (a persistent agent) — an ephemeral fork that reviews recent work and may author a skill. Correlate with `skill.created` carrying the same `agent_id` to read the scout's hit rate (a scout that authors nothing emits only this event). |
+| `skill_scout.ran` | agent_id | A skill scout was dispatched for `agent_id` (a persistent agent) — an ephemeral fork that curates the agent's skill loadout (attach/detach/update, at most one create). Correlate with `skill.created`/`skill.attached`/`skill.detached` carrying the same `agent_id` to read the scout's activity (a scout that changes nothing emits only this event). |
+| `skill.attached` | agent_id, skill_name, attached_by | A skill entered `agent_id`'s loadout (prompt-visibility set). `attached_by` is `scout` / `self` / `user`. The agent's SKILLS prompt section reflects it at its next compaction. |
+| `skill.detached` | agent_id, skill_name, detached_by | A skill left `agent_id`'s loadout. `detached_by` is `scout` / `self` / `user`. The skill itself still exists (this is not `skill.deleted`). |
 | `provider_key.updated` | provider, kind, set_by_user_id | BYOK provider API key set (`kind="set"`) or removed (`kind="removed"`) via `POST/DELETE /provider-keys`. Value NEVER in payload. |
 | `host_grant.granted` | agent_id, host | The user approved a `request_private_host` callback, giving that agent reach to a non-public host. Carries the host only — the approved addresses stay out of a payload that fans out to every subscriber. |
 | `host_grant.revoked` | agent_id, host | Reach to a private host withdrawn via `DELETE /agents/{id}/host-grants`. Takes effect on the agent's next request; there is no cache to invalidate. |
@@ -797,7 +799,20 @@ Emitted when a skill is invoked. `caller_id` is the calling agent's id (agent-si
 }
 ```
 
-Emitted when a **skill scout** is dispatched for a persistent agent — an ephemeral fork that reviews the agent's recent work and may author a skill on its behalf. The scout is accompanied by the usual fork-spawn events (`agent.spawned` + `callback.created` + `message.sent`). If it authors a skill, a `skill.created` with the **same `agent_id`** follows (the skill is attributed to the parent, not the fork); a scout that finds nothing skill-shaped emits only `skill_scout.ran`. Correlating the two gives the scout's fire rate and hit rate.
+Emitted when a **skill scout** is dispatched for a persistent agent — an ephemeral fork that curates the agent's skill loadout on its behalf: attaching relevant catalog skills, detaching never-used ones, updating skills the agent owns, and authoring at most one new skill. The scout is accompanied by the usual fork-spawn events (`agent.spawned` + `callback.created` + `message.sent`). Its actions emit `skill.created` / `skill.updated` / `skill.attached` / `skill.detached` with the **same `agent_id`** (everything is attributed to the parent, not the fork); a scout that changes nothing emits only `skill_scout.ran`. The scout's closing one-line summary lands in the parent's history as a `[Skill scout]` system row.
+
+### skill.attached / skill.detached
+
+```json
+{
+  "type": "skill_attached",
+  "agent_id": "agent-abc",
+  "skill_name": "release-notes",
+  "attached_by": "scout"
+}
+```
+
+A skill entered/left `agent_id`'s **loadout** — the per-agent attachment set that controls which skills render in its system-prompt SKILLS section (invocation is never gated by attachment). `attached_by` / `detached_by` is `scout` (the agent's skill scout), `self` (the agent's own `attach_skill`/`detach_skill` call, also `create_skill`'s auto-attach), or `user` (the REST endpoints). The prompt section reflects the change at the agent's next compaction; refetch `GET /agents/{id}/skills` for the live loadout. `skill.detached` is not `skill.deleted` — the skill still exists in the catalog. A skill deletion cascades its attachment rows without per-agent `skill.detached` events.
 
 ## Event Lifecycles
 

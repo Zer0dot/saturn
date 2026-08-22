@@ -189,6 +189,7 @@ async fn disable_model_invocation_skill_is_indexed_but_flagged() {
         created_by_agent_id: None,
         created_at: now,
         updated_at: now,
+        last_used_at: None,
     };
     db::upsert_skill(&pool, &skill).await.unwrap();
     let got = db::get_skill(&pool, "user-only").await.unwrap().unwrap();
@@ -219,6 +220,7 @@ async fn browse_filter_matches_name_and_description() {
             created_by_agent_id: None,
             created_at: now,
             updated_at: now,
+            last_used_at: None,
         };
         db::upsert_skill(&pool, &s).await.unwrap();
     }

@@ -4,14 +4,15 @@
 use genai::chat::Tool;
 
 use super::{
-    ask_agent, ask_user, attach_integration, bash, browse_skills, create_http_integration,
-    create_inbound_webhook, create_mcp_integration, create_schedule, create_skill, create_watcher,
-    delete_http_integration, delete_schedule, delete_skill, delete_watcher, edit_file,
-    get_timezone, install_common_integration, list_common_integrations, list_http_integrations,
-    list_pending_callbacks, list_schedules, list_watchers, read_file, read_skill, read_upload,
-    request_github_repo, request_private_host, search_agents, search_integrations, send_message,
-    spawn_agent, uninstall_common_integration, update_http_integration, update_schedule,
-    update_skill, update_watcher, use_skill, web_search, workstream, write_file,
+    ask_agent, ask_user, attach_integration, attach_skill, bash, browse_skills,
+    create_http_integration, create_inbound_webhook, create_mcp_integration, create_schedule,
+    create_skill, create_watcher, delete_http_integration, delete_schedule, delete_skill,
+    delete_watcher, detach_skill, edit_file, get_timezone, install_common_integration,
+    list_common_integrations, list_http_integrations, list_pending_callbacks, list_schedules,
+    list_watchers, read_file, read_skill, read_upload, request_github_repo, request_private_host,
+    search_agents, search_integrations, send_message, spawn_agent, uninstall_common_integration,
+    update_http_integration, update_schedule, update_skill, update_watcher, use_skill, web_search,
+    workstream, write_file,
 };
 
 /// Get all tool definitions for the LLM.
@@ -60,6 +61,8 @@ pub fn get_tool_definitions() -> Vec<Tool> {
         create_skill::tool(),
         update_skill::tool(),
         delete_skill::tool(),
+        attach_skill::tool(),
+        detach_skill::tool(),
     ]
 }
 
@@ -109,6 +112,8 @@ pub fn builtin_tool_names() -> &'static [&'static str] {
         "create_skill",
         "update_skill",
         "delete_skill",
+        "attach_skill",
+        "detach_skill",
     ]
 }
 
@@ -152,17 +157,23 @@ pub fn is_ephemeral_disabled(name: &str) -> bool {
             | "create_skill"
             | "update_skill"
             | "delete_skill"
+            | "attach_skill"
+            | "detach_skill"
     )
 }
 
 /// Whether `name` is denied given ephemeral status. Forks are denied gated
-/// tools except a skill-scout fork may `create_skill`; update/delete_skill
-/// stay denied even for scouts. Persistent agents are never denied here.
+/// tools except a skill-scout fork's curation set (create/update/attach/
+/// detach — never delete). Persistent agents are never denied here.
 pub fn ephemeral_tool_denied(name: &str, is_ephemeral: bool, is_skill_scout: bool) -> bool {
     if !is_ephemeral || !is_ephemeral_disabled(name) {
         return false;
     }
-    !(is_skill_scout && name == "create_skill")
+    !(is_skill_scout
+        && matches!(
+            name,
+            "create_skill" | "update_skill" | "attach_skill" | "detach_skill"
+        ))
 }
 
 #[cfg(test)]
@@ -206,6 +217,8 @@ mod tests {
             "create_skill",
             "update_skill",
             "delete_skill",
+            "attach_skill",
+            "detach_skill",
         ] {
             assert!(
                 is_ephemeral_disabled(name),
@@ -236,15 +249,24 @@ mod tests {
     }
 
     #[test]
-    fn skill_scout_carve_out_is_create_only() {
+    fn skill_scout_carve_out_is_curation_only() {
         use super::ephemeral_tool_denied;
+        // Curation set: create/update/attach/detach — never delete or use.
         assert!(!ephemeral_tool_denied("create_skill", true, true));
-        assert!(ephemeral_tool_denied("update_skill", true, true));
+        assert!(!ephemeral_tool_denied("update_skill", true, true));
+        assert!(!ephemeral_tool_denied("attach_skill", true, true));
+        assert!(!ephemeral_tool_denied("detach_skill", true, true));
         assert!(ephemeral_tool_denied("delete_skill", true, true));
+        assert!(ephemeral_tool_denied("use_skill", true, true));
         assert!(ephemeral_tool_denied("write_file", true, true));
+        // Non-scout forks get no carve-out at all.
         assert!(ephemeral_tool_denied("create_skill", true, false));
+        assert!(ephemeral_tool_denied("update_skill", true, false));
+        assert!(ephemeral_tool_denied("attach_skill", true, false));
+        assert!(ephemeral_tool_denied("detach_skill", true, false));
         // Persistent agents are never denied, regardless of scout flag.
         assert!(!ephemeral_tool_denied("create_skill", false, false));
+        assert!(!ephemeral_tool_denied("attach_skill", false, false));
         assert!(!ephemeral_tool_denied("write_file", false, false));
         assert!(!ephemeral_tool_denied("read_file", true, true));
         assert!(!ephemeral_tool_denied("read_file", true, false));

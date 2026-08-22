@@ -36,7 +36,8 @@ impl ExecutorContext {
             self.workspace_config.mounts_note.as_deref(),
             agent.system_prompt.as_deref(),
         );
-        // Skills section frozen per agent (fork = parent key) for prompt-cache stability.
+        // Skills section frozen per agent (fork = parent key) for prompt-cache
+        // stability; attachments are read through the parent id for forks.
         if self.skills_config.enabled {
             use crate::skills::prompt_cache;
             let key = agent
@@ -44,17 +45,10 @@ impl ExecutorContext {
                 .as_deref()
                 .unwrap_or(&agent.id)
                 .to_string();
-            if prompt_cache::needs_build(
-                &self.skills_prompt_cache,
-                &key,
-                self.skills_config.section_refresh_turns,
-            ) {
+            if prompt_cache::needs_build(&self.skills_prompt_cache, &key) {
                 // Store only on success; a DB error retries next turn, not freeze-empty.
-                if let Ok(skills) = db::list_skills(&self.pool).await {
-                    let section = message_builder::build_skills_section(
-                        &skills,
-                        self.skills_config.max_in_system_prompt,
-                    );
+                if let Ok(attached) = db::list_attached_skills(&self.pool, &key).await {
+                    let section = message_builder::build_skills_section(&attached);
                     prompt_cache::store(&self.skills_prompt_cache, &key, section);
                 }
             }

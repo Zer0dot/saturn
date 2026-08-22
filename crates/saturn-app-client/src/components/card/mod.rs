@@ -7,3 +7,4 @@ pub mod history;
 pub mod integrations;
 pub mod message_input;
 pub mod message_list;
+pub mod skills;

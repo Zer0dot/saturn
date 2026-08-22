@@ -38,6 +38,8 @@ pub(super) struct UpdateAgentRequest {
     model: Option<String>,
     reasoning_effort: Option<String>,
     #[serde(default, deserialize_with = "deserialize_some")]
+    skill_scout_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     avatar_path: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     avatar_source_path: Option<Option<String>>,
@@ -183,6 +185,15 @@ pub(super) async fn update_agent_handler(
         }
     }
 
+    // Unlike agents.model, tier keywords are valid here — the scout resolver
+    // handles them (`resolve_scout_model_value`). `null` clears to default.
+    if let Some(Some(m)) = body.skill_scout_model.as_ref() {
+        let is_tier = matches!(m.as_str(), "cheap" | "normal" | "powerful");
+        if !is_tier && !state.is_valid_model_value(m) {
+            return unknown_model_error(m);
+        }
+    }
+
     let fields = db::UpdateAgentFields {
         title: body.title,
         role: body.role,
@@ -190,6 +201,7 @@ pub(super) async fn update_agent_handler(
         system_prompt: body.system_prompt,
         model: body.model,
         reasoning_effort: body.reasoning_effort,
+        skill_scout_model: body.skill_scout_model,
         avatar_path: body.avatar_path,
         avatar_source_path: body.avatar_source_path,
         avatar_transform: body.avatar_transform,

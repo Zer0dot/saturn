@@ -508,15 +508,6 @@ pub struct SkillsConfig {
     /// to `{dir}/_archived/`.
     #[serde(default = "default_skills_dir")]
     pub dir: String,
-    /// Cap on skills surfaced in the Level 1 system-prompt injection.
-    #[serde(default = "default_skills_max_in_system_prompt")]
-    pub max_in_system_prompt: usize,
-    /// Turns before the frozen Level-1 SKILLS section rebuilds from the live
-    /// skill set. Frozen between refreshes (and across compaction) so a new
-    /// skill doesn't bust every agent's cached prompt prefix — `browse_skills`
-    /// covers the gap. `0` disables the freeze (rebuild every turn).
-    #[serde(default = "default_skills_section_refresh_turns")]
-    pub section_refresh_turns: u32,
     /// Total per-skill directory size cap. Safeguard against an
     /// agent or import accidentally creating a giant skill.
     #[serde(default = "default_skills_max_size_bytes")]
@@ -557,6 +548,10 @@ pub struct SkillsScoutConfig {
     /// = cheaper but stale; lower values = more responsive but more LLM cost.
     #[serde(default = "default_scout_interval_turns")]
     pub interval_turns: u32,
+    /// Minimum attachment age before a scout may detach it (anti-thrash);
+    /// user-made attachments are never scout-detachable regardless of age.
+    #[serde(default = "default_scout_detach_min_age_secs")]
+    pub detach_min_age_secs: u64,
 }
 
 /// Canvas-wide resource caps (currently just `max_persistent_agents`) —
@@ -852,14 +847,6 @@ fn default_skills_dir() -> String {
     "data/skills".into()
 }
 
-fn default_skills_max_in_system_prompt() -> usize {
-    30
-}
-
-fn default_skills_section_refresh_turns() -> u32 {
-    50
-}
-
 fn default_skills_max_size_bytes() -> u64 {
     // 1 MiB per skill dir — safeguard against accidental giant
     // skills (e.g. pasting a long file into the body).
@@ -896,6 +883,12 @@ fn default_scout_model() -> String {
 
 fn default_scout_interval_turns() -> u32 {
     10
+}
+
+fn default_scout_detach_min_age_secs() -> u64 {
+    // Anti-thrash residency: a scout can't detach an attachment younger than
+    // this, so the run that attached it (or its successor) can't flip it back.
+    3600
 }
 
 fn default_max_persistent_agents() -> usize {
@@ -1083,8 +1076,6 @@ impl Default for SkillsConfig {
         Self {
             enabled: default_skills_enabled(),
             dir: default_skills_dir(),
-            max_in_system_prompt: default_skills_max_in_system_prompt(),
-            section_refresh_turns: default_skills_section_refresh_turns(),
             max_skill_size_bytes: default_skills_max_size_bytes(),
             allowed_file_extensions: default_skills_allowed_extensions(),
             sync_timeout_secs: default_skills_sync_timeout_secs(),
@@ -1100,6 +1091,7 @@ impl Default for SkillsScoutConfig {
             enabled: default_scout_enabled(),
             default_model: default_scout_model(),
             interval_turns: default_scout_interval_turns(),
+            detach_min_age_secs: default_scout_detach_min_age_secs(),
         }
     }
 }

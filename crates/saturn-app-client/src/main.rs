@@ -98,6 +98,8 @@ fn App() -> Element {
         Signal::new(DraftsState::from_texts(stored.chat, stored.ask))
     });
     let host_grants_rev = use_context_provider(|| Signal::new(HostGrantsRevision::default()));
+    let skill_loadout_rev =
+        use_context_provider(|| Signal::new(models::SkillLoadoutRevision::default()));
     let tutorial = use_context_provider(|| Signal::new(TutorialState::load()));
     let keymap = use_context_provider(|| Signal::new(Keymap::load()));
     let ws_socket: Signal<Option<web_sys::WebSocket>> =
@@ -508,6 +510,7 @@ fn App() -> Element {
             ws_socket,
             drafts,
             host_grants_rev,
+            skill_loadout_rev,
         });
 
         // Sibling task to the graph fetch (not nested in its Ok arm), so it still

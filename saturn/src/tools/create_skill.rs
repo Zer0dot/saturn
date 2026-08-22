@@ -10,7 +10,7 @@ use crate::db::{self, Skill};
 use crate::events::{self, SystemEvent};
 use crate::skills::load::SupportingFileError;
 use crate::skills::{self, similarity};
-use genai::chat::{ChatMessage, ChatRole, MessageContent, Tool};
+use genai::chat::Tool;
 use serde_json::{json, Value};
 use std::path::Path;
 use tracing::info;
@@ -242,25 +242,26 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         },
     );
 
-    // Scout-authored: best-effort notify to parent's history; failure
-    // doesn't unwind the skill.
-    if ctx.is_skill_scout {
-        if let Some(parent) = ctx.ephemeral_parent_id {
-            let note = format!(
-                "Your skill scout created a new skill: `{}` — {}. Refine or remove it with \
-                 update_skill / delete_skill.",
-                name, description
-            );
-            let msg = ChatMessage {
-                role: ChatRole::System,
-                content: MessageContent::from_text(note),
-                options: None,
-            };
-            if let Err(e) =
-                db::append_history_message(ctx.pool, parent, &msg, None, Some("system")).await
-            {
-                tracing::warn!(parent = %parent, skill = %name, error = %e, "scout skill-created parent notice failed");
-            }
+    // Auto-attach to the author (parent, for scouts): a freshly-authored
+    // skill belongs in its creator's loadout. Best-effort — the skill stands
+    // without the attachment.
+    let attached_by = if ctx.is_skill_scout {
+        crate::db::AttachedBy::Scout
+    } else {
+        crate::db::AttachedBy::SelfAttached
+    };
+    match db::attach_skill(ctx.pool, author, name, attached_by, now).await {
+        Ok(true) => events::emit(
+            ctx.events,
+            SystemEvent::SkillAttached {
+                agent_id: author.to_string(),
+                skill_name: name.to_string(),
+                attached_by: attached_by.as_str().to_string(),
+            },
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(author = %author, skill = %name, error = %e, "create_skill: auto-attach failed")
         }
     }
     info!(agent_id = %ctx.agent_id, author = %author, skill = %name, "create_skill: authored");
@@ -268,8 +269,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     ToolResult::Success(json!({
         "status": "created",
         "name": name,
-        "note": "Skill authored and indexed. Other agents see it in their SKILLS section and can \
-                 invoke it with `use_skill`."
+        "note": "Skill authored, indexed, and attached to your loadout (it shows in your SKILLS \
+                 section after your next compaction). Other agents can find it with \
+                 `browse_skills` and invoke it with `use_skill`."
     }))
 }
 

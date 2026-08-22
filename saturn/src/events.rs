@@ -137,6 +137,18 @@ pub enum SystemEvent {
     SkillScoutRan {
         agent_id: String,
     },
+    /// A skill entered/left an agent's prompt-visibility set. `attached_by`
+    /// is `scout`/`self`/`user`; detach carries who removed it the same way.
+    SkillAttached {
+        agent_id: String,
+        skill_name: String,
+        attached_by: String,
+    },
+    SkillDetached {
+        agent_id: String,
+        skill_name: String,
+        detached_by: String,
+    },
     WorkstreamDissolved {
         workstream: String,
     },
@@ -456,6 +468,8 @@ impl SystemEvent {
             Self::SkillDeleted { .. } => "skill.deleted",
             Self::SkillInvoked { .. } => "skill.invoked",
             Self::SkillScoutRan { .. } => "skill_scout.ran",
+            Self::SkillAttached { .. } => "skill.attached",
+            Self::SkillDetached { .. } => "skill.detached",
             Self::WorkstreamDissolved { .. } => "workstream.dissolved",
             Self::AgentInterrupted { .. } => "agent.interrupted",
             Self::AgentErrored { .. } => "agent.errored",
