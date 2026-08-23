@@ -6,7 +6,7 @@
 
 use dioxus::prelude::*;
 
-use crate::components::agent_panel::default_panel_width;
+use crate::components::agent_panel::{effective_panel_width, viewport_width};
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
 use crate::models::{AgentPanelWidth, AgentStatus, Camera, GraphState, NodePositions, UiState};
@@ -60,7 +60,7 @@ pub fn Thumbnail() -> Element {
     drop(g);
 
     // Slides left by drawer width while showing; `right` transition matches it.
-    let panel_w = panel_width.read().0.unwrap_or_else(default_panel_width);
+    let panel_w = effective_panel_width(panel_width.read().0, viewport_width());
     let right_px = THUMB_MARGIN + minimap_right_offset(drawer_shown, panel_w);
 
     // Viewport in world coords; canvas size from DOM (resize-safe), else 1000x700.

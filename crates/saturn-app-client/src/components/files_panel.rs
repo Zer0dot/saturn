@@ -181,16 +181,14 @@ fn FileRow(file: FileRef) -> Element {
         let Some((nx, ny)) = positions.read().xy(&jump_agent_id) else {
             return;
         };
-        let vw = web_sys::window()
-            .and_then(|w| w.inner_width().ok())
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1200.0);
+        let vw = crate::components::agent_panel::viewport_width();
         let vh = web_sys::window()
             .and_then(|w| w.inner_height().ok())
             .and_then(|v| v.as_f64())
             .unwrap_or(700.0);
-        // Center camera once panel opens; vw/3 matches drawer default.
-        let panel_w = panel_width.read().0.unwrap_or(vw / 3.0);
+        // Center camera once panel opens; effective = viewport-clamped width.
+        let panel_w =
+            crate::components::agent_panel::effective_panel_width(panel_width.read().0, vw);
         let target = {
             let mut ui_w = ui.write();
             // Never zoom out below 1× for the jump.

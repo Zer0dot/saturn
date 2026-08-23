@@ -45,14 +45,43 @@ fn drawer_shown(panel_open: bool, is_agent: bool) -> bool {
     panel_open && is_agent
 }
 
-/// Default drawer width (1/3 viewport) until the user resizes, which sets
-/// `AgentPanelWidth`.
-pub(crate) fn default_panel_width() -> f64 {
+/// Live viewport width; single fallback so every width computation agrees.
+pub(crate) fn viewport_width() -> f64 {
     web_sys::window()
         .and_then(|w| w.inner_width().ok())
         .and_then(|v| v.as_f64())
         .unwrap_or(1200.0)
-        / 3.0
+}
+
+/// Default drawer width (1/3 viewport) until the user resizes, which sets
+/// `AgentPanelWidth`.
+pub(crate) fn default_panel_width() -> f64 {
+    viewport_width() / 3.0
+}
+
+const PANEL_MIN_W: f64 = 300.0;
+const PANEL_MAX_VW_FRAC: f64 = 0.8;
+
+/// Rendered width: stored preference (default 1/3 viewport) clamped to 80% of
+/// the viewport. Mirrors the CSS `min(..px, ..vw)` so camera/minimap math
+/// matches what's on screen when the OS window is narrower than the preference.
+pub(crate) fn effective_panel_width(stored: Option<f64>, viewport_w: f64) -> f64 {
+    stored
+        .unwrap_or(viewport_w / 3.0)
+        .min(viewport_w * PANEL_MAX_VW_FRAC)
+}
+
+/// Drag clamp. The ceiling floors at `PANEL_MIN_W`: on viewports narrower than
+/// 375px, 0.8*vw < 300 would invert `clamp` bounds and panic.
+pub(crate) fn drag_panel_width(start_w: f64, dx: f64, viewport_w: f64) -> f64 {
+    let max_w = (viewport_w * PANEL_MAX_VW_FRAC).max(PANEL_MIN_W);
+    (start_w + dx).clamp(PANEL_MIN_W, max_w)
+}
+
+/// Floors a persisted width at the minimum; `None` on non-finite junk so the
+/// viewport-relative default applies instead.
+pub(crate) fn sanitize_stored_panel_width(w: f64) -> Option<f64> {
+    w.is_finite().then(|| w.max(PANEL_MIN_W))
 }
 
 /// Always-mounted, right-pinned overlay; slides via CSS `transform` so the
@@ -74,6 +103,7 @@ pub fn RightDrawer() -> Element {
         .is_some_and(|id| graph.read().nodes.contains_key(id));
 
     let w = panel_width.read().0.unwrap_or_else(default_panel_width);
+    let max_vw = PANEL_MAX_VW_FRAC * 100.0;
     let shown = drawer_shown(open, is_agent);
     let tx = drawer_translate_x(shown);
     let pointer_events = if shown { "auto" } else { "none" };
@@ -82,7 +112,9 @@ pub fn RightDrawer() -> Element {
         div {
             // z-20: above canvas overlay (z-10, minimap), below modals/spotlight (z-50+).
             class: "absolute top-0 right-0 bottom-0 z-20 flex",
-            style: "width: {w}px; transform: translateX({tx}); \
+            // min(..vw) keeps the resize grip on-screen when the OS window
+            // shrinks below the stored width (right-pinned drawer).
+            style: "width: min({w}px, {max_vw}vw); transform: translateX({tx}); \
                     transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1); \
                     pointer-events: {pointer_events};",
             if let Some(id) = selected {
@@ -295,12 +327,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     }
                     let mouse_evt: web_sys::MouseEvent = evt.unchecked_into();
                     let dx = resize_start_x() - mouse_evt.client_x() as f64;
-                    let max_w = web_sys::window()
-                        .and_then(|w| w.inner_width().ok())
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(1600.0)
-                        * 0.8;
-                    let new_w = (resize_start_w() + dx).clamp(300.0, max_w);
+                    let new_w = drag_panel_width(resize_start_w(), dx, viewport_width());
                     // own signal so the 60Hz drag doesn't re-render UI subscribers.
                     panel_width.set(AgentPanelWidth(Some(new_w)));
                 },
@@ -312,6 +339,11 @@ pub fn AgentPanel(agent_id: String) -> Element {
                 move |_| {
                     if resizing() {
                         resizing.set(false);
+                        let w = panel_width.read().0;
+                        // Persist on drag-end only — never at the 60Hz drag rate.
+                        if let Some(w) = w {
+                            crate::helpers::storage::set_json(crate::settings::PANEL_WIDTH_KEY, &w);
+                        }
                     }
                 },
             ));
@@ -325,6 +357,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
     }
 
     let w = panel_width.read().0.unwrap_or(default_w);
+    let max_vw = PANEL_MAX_VW_FRAC * 100.0;
     let resize_class = if resizing() { "select-none" } else { "" };
     let font_scale = ui.read().agent_panel_font_scale;
 
@@ -334,7 +367,7 @@ pub fn AgentPanel(agent_id: String) -> Element {
             // gold token). 1px margin (not left) keeps the corner brackets
             // (`inset:-1px`) from clipping under the body's `overflow:hidden`.
             class: "relative flex-shrink-0 flex flex-row {resize_class}",
-            style: "width: {w}px; margin: 1px 1px 1px 0; background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
+            style: "width: min({w}px, {max_vw}vw); margin: 1px 1px 1px 0; background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
 
             // Corner brackets — gold L-shapes anchoring the active panel.
             span { class: "brk tl" }
@@ -348,7 +381,10 @@ pub fn AgentPanel(agent_id: String) -> Element {
                     evt.stop_propagation();
                     resizing.set(true);
                     resize_start_x.set(evt.page_coordinates().x);
-                    resize_start_w.set(panel_width.read().0.unwrap_or(default_w));
+                    let stored = panel_width.read().0;
+                    // Seed from the rendered (clamped) width: the raw stored
+                    // value after a window shrink would make the drag inert.
+                    resize_start_w.set(effective_panel_width(stored, viewport_width()));
                 },
             }
 
@@ -591,9 +627,45 @@ fn TerminatedRestoreBody(agent_id: String) -> Element {
 #[cfg(test)]
 mod tests {
     use super::{
-        config_tab_enabled, drawer_shown, drawer_translate_x, retry_drops_history,
-        show_restore_body,
+        config_tab_enabled, drag_panel_width, drawer_shown, drawer_translate_x,
+        effective_panel_width, retry_drops_history, sanitize_stored_panel_width, show_restore_body,
     };
+
+    #[test]
+    fn effective_width_clamps_to_viewport_but_keeps_preference_math() {
+        // Display clamps to 80% viewport. Shrinking alone leaves the stored
+        // preference intact; a drag-end while narrow persists the clamped width.
+        assert_eq!(effective_panel_width(Some(1200.0), 1000.0), 800.0);
+        assert_eq!(effective_panel_width(Some(400.0), 1000.0), 400.0);
+        // No stored width: 1/3-viewport default.
+        assert_eq!(effective_panel_width(None, 900.0), 300.0);
+    }
+
+    #[test]
+    fn drag_seed_is_the_clamped_width_not_raw_preference() {
+        // A raw-stored seed would leave the first post-shrink gesture inert.
+        let start = effective_panel_width(Some(2000.0), 1000.0);
+        assert_eq!(start, 800.0);
+        assert_eq!(drag_panel_width(start, -10.0, 1000.0), 790.0);
+    }
+
+    #[test]
+    fn drag_width_survives_viewports_narrower_than_the_floor() {
+        // 0.8*320 = 256 < 300 min: bounds must not invert (f64::clamp panics).
+        assert_eq!(drag_panel_width(500.0, 100.0, 320.0), 300.0);
+        assert_eq!(drag_panel_width(400.0, 200.0, 1000.0), 600.0);
+        assert_eq!(drag_panel_width(400.0, 9999.0, 1000.0), 800.0);
+        assert_eq!(drag_panel_width(400.0, -9999.0, 1000.0), 300.0);
+    }
+
+    #[test]
+    fn stored_width_floors_at_min_and_rejects_junk() {
+        // Sub-minimum floors; non-finite falls back to the viewport default.
+        assert_eq!(sanitize_stored_panel_width(120.0), Some(300.0));
+        assert_eq!(sanitize_stored_panel_width(640.0), Some(640.0));
+        assert_eq!(sanitize_stored_panel_width(f64::NAN), None);
+        assert_eq!(sanitize_stored_panel_width(f64::INFINITY), None);
+    }
 
     #[test]
     fn only_the_compaction_halt_warns_that_retry_drops_history() {

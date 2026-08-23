@@ -62,7 +62,12 @@ fn App() -> Element {
     let mut ui = use_context_provider(|| Signal::new(UiState::default()));
     let mut box_select = use_context_provider(|| Signal::new(BoxSelectState::default()));
     // Split out so 60Hz drag writes don't re-render every UiState subscriber.
-    let _panel_width = use_context_provider(|| Signal::new(AgentPanelWidth::default()));
+    // Seeded from localStorage: resized width survives reloads.
+    let _panel_width = use_context_provider(|| {
+        let stored = helpers::storage::get_json::<f64>(settings::PANEL_WIDTH_KEY)
+            .and_then(components::agent_panel::sanitize_stored_panel_width);
+        Signal::new(AgentPanelWidth(stored))
+    });
     let mut sim = use_context_provider(|| Signal::new(SimState::default()));
     let conn = use_context_provider(|| Signal::new(ConnectionState::default()));
     let dispatcher = use_context_provider(|| Signal::new(DispatcherState::default()));

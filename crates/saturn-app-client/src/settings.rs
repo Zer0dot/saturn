@@ -6,6 +6,9 @@ pub const DEV_SETTINGS_KEY: &str = "saturn_dev_settings";
 pub const SIM_SETTINGS_KEY: &str = "saturn_settings_sim";
 pub const UI_SETTINGS_KEY: &str = "saturn_settings_ui";
 pub const KEYMAP_SETTINGS_KEY: &str = "saturn_settings_keymap";
+/// Bare f64 (px), not part of `UiSettings`: written on resize drag-end, so it
+/// must not ride the UiState save effect (60Hz drag writes would hit storage).
+pub const PANEL_WIDTH_KEY: &str = "saturn_settings_panel_width";
 pub const DRAFTS_KEY: &str = "saturn_drafts_v1";
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]

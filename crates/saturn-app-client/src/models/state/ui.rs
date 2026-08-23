@@ -13,9 +13,9 @@ pub struct PointerState {
 
 /// Right chat drawer width, split out of `UiState` like `PointerState`: a
 /// resize drag writes it every frame, which would otherwise re-render every
-/// `UiState` subscriber. Read by the drawer wrapper, agent panel, and Files
-/// panel (jump-camera math). `None` until first resize — callers fall back
-/// to a viewport-relative default.
+/// `UiState` subscriber. Read by the drawer wrapper, agent panel, Files panel
+/// (jump-camera math), and minimap inset. `None` until first resize (persisted
+/// resizes reload as `Some`) — callers fall back to a viewport-relative default.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct AgentPanelWidth(pub Option<f64>);
 
