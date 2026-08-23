@@ -171,6 +171,7 @@ pub async fn spawn_skill_fork(
             title: fork.title.clone(),
             role: fork.role.clone(),
             ephemeral_parent_id: fork.ephemeral_parent_id.clone(),
+            avatar_path: None,
         },
     );
     events::emit(

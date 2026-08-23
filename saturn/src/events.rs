@@ -23,6 +23,9 @@ pub enum SystemEvent {
         parent_id: Option<String>,
         title: String,
         role: Option<String>,
+        /// Set when the spawn already carries an avatar (duplicate); rides
+        /// along so clients need no `/graph` round-trip (mirrors AgentRestored).
+        avatar_path: Option<String>,
     },
     AgentTerminated {
         id: String,

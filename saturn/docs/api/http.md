@@ -480,6 +480,7 @@ Rejects a config/env App (`409 no_manifest_app`) — those are operator-managed 
 | POST | /agents/clear-all | Canvas-wide drain: fail all pending callbacks + clear inboxes |
 | POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick (force-truncates history after a compaction halt) |
 | POST | /agents/{id}/continue | Fork an ephemeral ask into a new persistent agent |
+| POST | /agents/{id}/duplicate | Clone a live persistent agent (config, history, attachments) |
 | POST | /dispatcher/pause | Freeze the dispatcher (all per-tick steps) |
 | POST | /dispatcher/resume | Unfreeze the dispatcher |
 | GET | /dispatcher/status | Current pause state + paused_since |
@@ -838,9 +839,32 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 
 **Status:** 201, 400 (`not_a_fork` — `{id}` is a persistent agent, not an ask; `invalid_title`), 401 (`unauthorized`), 404 (`not_found`), 409 (`name_collision` — an explicit title is taken, or no free auto-name could be derived), 429 (`agent_cap_reached`), 500
 
-**Behavior:** Copies the fork's effective history **verbatim** into the new agent's own `agent_history` rows — including the fork's creation guidance marker, kept as provenance (copied rows get `message_id = NULL`) — then appends a final `system` **continuation notice** that supersedes the marker's now-false "you will terminate" framing (so the model knows it's a full agent now). Inherits the fork's `role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`. Sets `parent_id` to the source agent for lineage (the visualizer draws a spawn edge source→new). Counts against the persistent-agent cap. The source agent is untouched. Emits `agent.spawned` (with `ephemeral_parent_id: null`).
+**Behavior:** Copies the fork's effective history into the new agent's own `agent_history` rows (copied rows get `message_id = NULL`). The fork's creation guidance marker is **dropped** — its "you will terminate" framing is now false; skill/scout seed rows are kept with only their one-turn sentence cut. A final `system` **continuation notice** is appended instead (so the model knows it's a full agent now). Inherits the fork's `role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, and the source's avatar. Sets `parent_id` to the source agent for lineage (the visualizer draws a spawn edge source→new). Counts against the persistent-agent cap. The source agent is untouched. Emits `agent.spawned` (with `ephemeral_parent_id: null`), followed by `agent.workstream_entered` when the inherited config includes a workstream.
 
 **Workspace:** A fresh **empty** workspace, same as a normal spawn / restore — inherited history may reference the source's files, which the new agent won't have (file state is not copied).
+
+---
+
+### POST /agents/{id}/duplicate
+
+Clones a **live persistent** agent into a brand-new persistent agent: same config (`role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, `idle_timeout_secs`, `skill_scout_model`, avatar), its settled history copied (a trailing unanswered prompt is trimmed — the message behind it isn't copied), and its **tool** attachments (`http` + `mcp` integrations, skill loadout) cloned so the copy keeps the source's toolset. Trigger-kind attachments (`schedule`, `webhook`, `watcher`) are **not** copied — triggers fire every attached agent, so inheriting them would silently double autonomous fires. Semantically "fork + continue" without the ask: no question, no fork guidance row — just the conversation plus a final `system` **duplicate notice** telling the copy it's a persistent fork of the source.
+
+**Request:**
+```json
+{
+  "title": "Sky researcher (copy)"
+}
+```
+
+- `title` (optional): name for the new agent. Omit → auto-derived from the source's title as `"<title> (copy)"`, uniquified with a `(copy N)` suffix.
+
+**Response:** `201 Created` with the new `Agent` (same shape as `GET /agents/{id}`).
+
+**Status:** 201, 400 (`duplicate_source_terminated` — restore first; `duplicate_source_is_ephemeral_fork` — use `/continue`; `invalid_title`), 401 (`unauthorized`), 404 (`duplicate_source_not_found`), 409 (`name_collision`), 429 (`agent_cap_reached`), 500
+
+**Behavior:** Copied history rows get `message_id = NULL`; the source's inbox, pending callbacks, and error state are **not** copied. Sets `parent_id` to the source for lineage (spawn edge source→new). Counts against the persistent-agent cap. The source agent is untouched. Emits `agent.spawned` (`ephemeral_parent_id: null`, `avatar_path` carrying the copied avatar), followed by `agent.workstream_entered` when the copied config includes a workstream.
+
+**Workspace:** A fresh **empty** workspace — file state is not copied, and the duplicate notice says so.
 
 ---
 

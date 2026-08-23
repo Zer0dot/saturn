@@ -32,6 +32,9 @@ pub enum SseEvent {
         role: Option<String>,
         #[serde(default)]
         ephemeral_parent_id: Option<String>,
+        /// Non-null only when the spawn carries an avatar (duplicate).
+        #[serde(default)]
+        avatar_path: Option<String>,
     },
 
     #[serde(rename = "agent_terminated")]

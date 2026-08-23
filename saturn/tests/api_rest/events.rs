@@ -303,6 +303,7 @@ async fn sse_multiple_clients() {
             title: "Test Agent".to_string(),
             role: None,
             ephemeral_parent_id: None,
+            avatar_path: None,
         },
     );
 
@@ -347,6 +348,7 @@ async fn sse_stream_delivers_events() {
             title: agent.title.clone(),
             role: agent.role.clone(),
             ephemeral_parent_id: None,
+            avatar_path: None,
         },
     );
 

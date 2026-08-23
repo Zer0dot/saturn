@@ -1629,6 +1629,7 @@ async fn agent_spawned_event_carries_ephemeral_parent_id_for_forks() {
         title: "target".into(),
         role: None,
         ephemeral_parent_id: Some("target-id".into()),
+        avatar_path: None,
     };
     let json = serde_json::to_value(&ev).unwrap();
     assert_eq!(json["type"], "agent_spawned");
@@ -1643,6 +1644,7 @@ async fn agent_spawned_event_carries_ephemeral_parent_id_for_forks() {
         title: "regular".into(),
         role: None,
         ephemeral_parent_id: None,
+        avatar_path: None,
     };
     let json = serde_json::to_value(&persistent).unwrap();
     assert!(json["ephemeral_parent_id"].is_null());

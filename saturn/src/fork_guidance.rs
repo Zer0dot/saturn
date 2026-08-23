@@ -60,6 +60,16 @@ pub fn continuation_notice(source_title: Option<&str>) -> String {
     )
 }
 
+/// Final `from_label='system'` row appended when a persistent agent is
+/// duplicated; the only row distinguishing the copy from its source.
+/// Duplication requires a live source, so the title is always known.
+pub fn duplicate_notice(source_title: &str) -> String {
+    format!(
+        "You are a persistent fork of '{source_title}', created by duplication. The history \
+         above was copied at that moment; you now diverge. Your workspace starts empty."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +110,16 @@ mod tests {
                 "notice must keep the prefix promotion matches on: {prefix}"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_notice_names_the_source_and_fits_the_pill() {
+        let notice = duplicate_notice("Cartographer");
+        assert!(notice.starts_with("You are a persistent fork of 'Cartographer'"));
+        // Client system-pill preview truncates at 240 chars; even a max-length
+        // (64-char) title must leave the notice fully visible.
+        let worst = duplicate_notice(&"x".repeat(crate::db::MAX_AGENT_TITLE_LEN));
+        assert!(worst.chars().count() <= 240, "notice too long: {worst}");
     }
 
     #[test]

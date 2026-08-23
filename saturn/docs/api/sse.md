@@ -29,7 +29,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 
 | Event | Key Fields | Trigger |
 |-------|------------|---------|
-| `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. |
+| `agent.spawned` | id, parent_id, title, role, ephemeral_parent_id, avatar_path | Agent created (root init or spawn_agent tool). `ephemeral_parent_id` is set on ephemeral forks created via `ask_agent` / `POST /agents/{id}/ask` — visualizer renders these as orbital satellites of that target. `avatar_path` is non-null only when the spawn carries an avatar (duplicate/continue). |
 | `agent.terminated` | id, reason | Agent terminated (auto-expiry or API terminate) |
 | `agent.restored` | id, title, role, avatar_path | Terminated persistent agent brought back to idle via `POST /agents/{id}/restore` |
 | `agent.status_changed` | id, status | Agent transitions: idle/executing/reconnecting/errored/terminated |
@@ -106,9 +106,12 @@ The JSON payload always includes a `type` field (snake_case version of the event
   "parent_id": "uuid | null",
   "title": "Root",
   "role": "root | null",
-  "ephemeral_parent_id": "uuid | null"
+  "ephemeral_parent_id": "uuid | null",
+  "avatar_path": "/files/… | null"
 }
 ```
+
+`avatar_path` is non-null only when the new agent already has an avatar at spawn time — today that's `POST /agents/{id}/duplicate` and `POST /agents/{id}/continue`, which copy the source's. It rides the event so clients can render the node without a `/graph` round-trip (same rationale as `agent.restored`).
 
 `ephemeral_parent_id` is set when the spawn is an ephemeral fork created via `ask_agent` (agent tool) or `POST /agents/{id}/ask` (user). Its value is the persistent target agent whose history the fork inherited. The visualizer reads this inline (no `/graph` round-trip needed) and renders the fork as an orbital satellite of that target.
 

@@ -12,6 +12,7 @@ pub(super) fn handle_agent_spawned(
     title: String,
     role: Option<String>,
     ephemeral_parent_id: Option<String>,
+    avatar_path: Option<String>,
 ) {
     let SseSignals {
         mut graph,
@@ -41,6 +42,9 @@ pub(super) fn handle_agent_spawned(
     if let Some(local_id) = local_match {
         if let Some(mut existing) = g.nodes.remove(&local_id) {
             existing.id = id.clone();
+            if avatar_path.is_some() {
+                existing.avatar_path = avatar_path;
+            }
             g.nodes.insert(id.clone(), existing);
         }
         drop(g);
@@ -65,13 +69,16 @@ pub(super) fn handle_agent_spawned(
         ui.write().rekey_node(&local_id, &id);
         drafts.write().rekey_node(&local_id, &id);
     } else {
-        let node = AgentNode::new(
+        let mut node = AgentNode::new(
             id.clone(),
             title,
             role,
             parent_id.clone(),
             ephemeral_parent_id,
         );
+        // Own avatar (duplicate spawns): without it, avatar_for falls back to
+        // the parent's image with the "inherited" tint until a /graph refetch.
+        node.avatar_path = avatar_path;
 
         // Ephemerals get no spawn edge (parent_id mirrors the target's parent,
         // not the asker); anchor placement at the target so orbit lands the fork right.

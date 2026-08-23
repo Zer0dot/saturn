@@ -377,6 +377,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 title: agent.title.clone(),
                 role: agent.role.clone(),
                 ephemeral_parent_id: None,
+                avatar_path: None,
             },
         );
         tracing::info!("Created agent: {}", agent.id);

@@ -8,9 +8,9 @@ use axum::routing::{get, post};
 
 use as_user::{ask_agent_as_user, use_skill_as_user};
 use crud::{
-    clear_all_handler, continue_conversation_handler, create_agent_handler, get_agent, list_agents,
-    restore_agent_handler, retry_agent_handler, stop_agent_handler, stop_all_handler,
-    terminate_agent, update_agent_handler,
+    clear_all_handler, continue_conversation_handler, create_agent_handler,
+    duplicate_agent_handler, get_agent, list_agents, restore_agent_handler, retry_agent_handler,
+    stop_agent_handler, stop_all_handler, terminate_agent, update_agent_handler,
 };
 use skills::{attach_agent_skill, detach_agent_skill, list_agent_skills};
 
@@ -33,6 +33,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/agents/{id}/retry", post(retry_agent_handler))
         .route("/agents/{id}/ask", post(ask_agent_as_user))
         .route("/agents/{id}/continue", post(continue_conversation_handler))
+        .route("/agents/{id}/duplicate", post(duplicate_agent_handler))
         .route("/agents/{id}/use_skill", post(use_skill_as_user))
         .route("/agents/{id}/skills", get(list_agent_skills))
         .route(

@@ -379,8 +379,8 @@ pub async fn materialize_persistent_fork(
 
     // parent_id = the source agent (lineage), NOT the dead fork.
     sqlx::query(
-        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback)
-         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, 0)",
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, avatar_path, avatar_source_path, avatar_transform)
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&new_agent_id)
     .bind(new_title)
@@ -392,6 +392,13 @@ pub async fn materialize_persistent_fork(
     .bind(&cfg.model)
     .bind(&cfg.reasoning_effort)
     .bind(ts)
+    .bind(&cfg.avatar_path)
+    .bind(&cfg.avatar_source_path)
+    .bind(
+        cfg.avatar_transform
+            .as_ref()
+            .map(|t| serde_json::to_string(t).unwrap_or_default()),
+    )
     .execute(&mut *tx)
     .await?;
 
@@ -488,9 +495,161 @@ pub async fn materialize_persistent_fork(
         error_message: None,
         is_skill_scout: false,
         skill_scout_model: None,
-        avatar_path: None,
-        avatar_source_path: None,
-        avatar_transform: None,
+        avatar_path: cfg.avatar_path.clone(),
+        avatar_source_path: cfg.avatar_source_path.clone(),
+        avatar_transform: cfg.avatar_transform,
+    })
+}
+
+/// Duplicate a live persistent agent: config + avatar copied, full settled
+/// history copied into `message_id = NULL` rows (trailing non-self dangling
+/// prompt trimmed — its message isn't copied) plus a duplicate notice, and
+/// integration/skill attachments cloned so the copy keeps its toolset.
+/// Caller pre-checks live-persistent shape + name availability.
+pub async fn duplicate_persistent_agent(
+    pool: &SqlitePool,
+    source: &Agent,
+    new_title: &str,
+) -> Result<Agent, sqlx::Error> {
+    let new_agent_id = new_id();
+    let ts = now();
+
+    let mut tx = pool.begin().await?;
+
+    // parent_id = the source (lineage). Config binds from the caller's fetched
+    // struct — the row written, the 201 body, and the SSE payload must agree
+    // even when the source is concurrently updated mid-request.
+    sqlx::query(
+        "INSERT INTO agents (id, title, role, workstream, status, last_activity, parent_id, idle_timeout_secs, system_prompt, model, reasoning_effort, created_at, auto_terminate_after_callback, skill_scout_model, avatar_path, avatar_source_path, avatar_transform)
+         VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+    )
+    .bind(&new_agent_id)
+    .bind(new_title)
+    .bind(&source.role)
+    .bind(&source.workstream)
+    .bind(ts)
+    .bind(&source.id)
+    .bind(source.idle_timeout_secs)
+    .bind(&source.system_prompt)
+    .bind(&source.model)
+    .bind(&source.reasoning_effort)
+    .bind(ts)
+    .bind(&source.skill_scout_model)
+    .bind(&source.avatar_path)
+    .bind(&source.avatar_source_path)
+    .bind(
+        source
+            .avatar_transform
+            .as_ref()
+            .map(|t| serde_json::to_string(t).unwrap_or_default()),
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let mut rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT message_json, from_label, created_at FROM agent_history
+         WHERE agent_id = ? ORDER BY rowid ASC",
+    )
+    .bind(&source.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Same rule as the fork read path: a trailing non-self prompt belongs to
+    // an in-flight message the copy never receives.
+    while let Some((_, label, _)) = rows.last() {
+        match label.as_deref() {
+            Some("self") | Some("system") => break,
+            _ => {
+                rows.pop();
+            }
+        }
+    }
+
+    let notice = ChatMessage {
+        role: ChatRole::System,
+        content: MessageContent::from_text(crate::fork_guidance::duplicate_notice(&source.title)),
+        options: None,
+    };
+    let notice_json = serde_json::to_string(&notice).map_err(|e| {
+        sqlx::Error::Protocol(format!("duplicate notice serialization failed: {e}"))
+    })?;
+
+    for (json, from_label, created_at) in rows.into_iter().chain(std::iter::once((
+        notice_json,
+        Some("system".to_string()),
+        ts,
+    ))) {
+        sqlx::query(
+            "INSERT INTO agent_history (id, agent_id, message_json, message_id, from_label, created_at)
+             VALUES (?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(&new_agent_id)
+        .bind(&json)
+        .bind(&from_label)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // Persistent agents resolve integrations/skills by their own id (no
+    // ephemeral-parent lookup), so attachments must be real copied rows.
+    // Tool kinds only: triggers (schedule/webhook/watcher) fire every attached
+    // agent, so copying them would double autonomous fires and spend.
+    let integration_ids: Vec<(String,)> = sqlx::query_as(
+        "SELECT ai.integration_id FROM agent_integrations ai
+         JOIN integrations i ON i.id = ai.integration_id
+         WHERE ai.agent_id = ? AND i.kind IN ('http', 'mcp')",
+    )
+    .bind(&source.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (integration_id,) in integration_ids {
+        sqlx::query(
+            "INSERT INTO agent_integrations (id, agent_id, integration_id, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(&new_agent_id)
+        .bind(&integration_id)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO agent_skills (agent_id, skill_name, attached_at, attached_by, last_used_at, use_count)
+         SELECT ?, skill_name, attached_at, attached_by, last_used_at, use_count
+         FROM agent_skills WHERE agent_id = ?",
+    )
+    .bind(&new_agent_id)
+    .bind(&source.id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(Agent {
+        id: new_agent_id,
+        title: new_title.to_string(),
+        role: source.role.clone(),
+        workstream: source.workstream.clone(),
+        status: AgentStatus::Idle,
+        last_activity: ts,
+        parent_id: Some(source.id.clone()),
+        idle_timeout_secs: source.idle_timeout_secs,
+        system_prompt: source.system_prompt.clone(),
+        model: source.model.clone(),
+        reasoning_effort: source.reasoning_effort.clone(),
+        created_at: ts,
+        auto_terminate_after_callback: false,
+        spawn_callback_id: None,
+        ephemeral_parent_id: None,
+        ephemeral_history_snapshot_rowid: None,
+        error_message: None,
+        is_skill_scout: false,
+        skill_scout_model: source.skill_scout_model.clone(),
+        avatar_path: source.avatar_path.clone(),
+        avatar_source_path: source.avatar_source_path.clone(),
+        avatar_transform: source.avatar_transform,
     })
 }
 

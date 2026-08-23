@@ -352,6 +352,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             title: agent.title.clone(),
             role: agent.role.clone(),
             ephemeral_parent_id: None,
+            avatar_path: None,
         },
     );
 

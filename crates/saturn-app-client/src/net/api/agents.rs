@@ -83,6 +83,40 @@ pub async fn continue_conversation(
     .await
 }
 
+/// Clone a live persistent agent (config, history + duplicate notice, and
+/// integration/skill attachments); omitted `title` auto-derives
+/// `"<source> (copy)"`. Verbose so cap/collision errors reach the caller.
+pub async fn duplicate_agent(agent_id: &str, title: Option<&str>) -> Result<AgentResponse, String> {
+    let mut body = serde_json::json!({});
+    if let Some(t) = title {
+        body["title"] = serde_json::json!(t);
+    }
+    api_call(
+        post(&format!("{BASE_URL}/agents/{agent_id}/duplicate")),
+        Some(&body),
+        "duplicate_agent",
+        true,
+    )
+    .await
+}
+
+/// User-facing message for a duplicate failure; mirrors `restore_error_message`.
+pub fn duplicate_error_message(e: &str) -> String {
+    if e.contains("name_collision") {
+        "Can't duplicate — no free name. Rename the agent and retry.".to_string()
+    } else if e.contains("agent_cap_reached") {
+        "Agent cap reached — terminate an agent to make room.".to_string()
+    } else if e.contains("duplicate_source_terminated") {
+        "Can't duplicate a terminated agent — restore it first.".to_string()
+    } else if e.contains("duplicate_source_is_ephemeral_fork") {
+        "Forks can't be duplicated — use Continue Conversation instead.".to_string()
+    } else if e.contains("duplicate_source_not_found") {
+        "Agent no longer exists.".to_string()
+    } else {
+        format!("Duplicate failed: {e}")
+    }
+}
+
 /// Crop state over the original avatar image: `x`/`y` = crop-square top-left
 /// in source-image pixels; `zoom` >= 1 over the minimum "cover" zoom.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -273,4 +307,30 @@ pub async fn clear_all() -> Result<ClearAllResponse, String> {
         false,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_errors_map_every_server_code_to_friendly_text() {
+        // Verbose errors embed the response body, so codes appear as substrings.
+        for (code, expect) in [
+            ("name_collision", "no free name"),
+            ("agent_cap_reached", "Agent cap reached"),
+            ("duplicate_source_terminated", "restore it first"),
+            (
+                "duplicate_source_is_ephemeral_fork",
+                "Continue Conversation",
+            ),
+            ("duplicate_source_not_found", "no longer exists"),
+        ] {
+            let msg = duplicate_error_message(&format!("400: {{\"code\":\"{code}\"}}"));
+            assert!(msg.contains(expect), "{code} -> {msg}");
+            assert!(!msg.contains("{"), "no raw JSON in the toast: {msg}");
+        }
+        // Unknown errors keep the raw detail for debugging.
+        assert!(duplicate_error_message("boom").contains("boom"));
+    }
 }

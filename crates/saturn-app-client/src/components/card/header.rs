@@ -57,6 +57,9 @@ pub fn CardHeader(
 
     let mut confirming_delete = use_signal(|| false);
     let mut stopping = use_signal(|| false);
+    // Id-keyed set, not bool: instance reuse must neither show agent A's
+    // spinner on agent B nor re-arm any agent whose POST is still in flight.
+    let mut duplicating = use_signal(std::collections::HashSet::<String>::new);
     let restoring = use_signal(|| false);
     let mut toasts = use_context::<Signal<ToastState>>();
 
@@ -72,6 +75,8 @@ pub fn CardHeader(
         current_header_agent.set(agent_id.clone());
         editing_name.set(false);
         did_consume_focus.set(false);
+        // A DELETE? armed on the previous agent must not offer YES on this one.
+        confirming_delete.set(false);
     }
     // One-shot focus request: `peek` (not `read`) avoids subscribing to
     // UiState churn; the flag is set in the same write that mounts us.
@@ -89,6 +94,7 @@ pub fn CardHeader(
     let is_terminated = matches!(status, AgentStatus::Terminated);
     // Hide Stop on errored (Retry recovers) or ephemeral (would fail its spawn callback).
     let stop_visible = !is_terminated && !is_ephemeral && !matches!(status, AgentStatus::Errored);
+    let dup_busy = duplicate_busy(&duplicating.read(), &agent_id);
 
     let delete_id = agent_id.clone();
     let restore_id = agent_id.clone();
@@ -113,6 +119,7 @@ pub fn CardHeader(
     let avatar_modal_agent_id = agent_id.clone();
     let stop_id = agent_id.clone();
     let ask_id = agent_id.clone();
+    let dup_id = agent_id.clone();
     let name_field_id = agent_id.clone();
     let name_enter_id = agent_id.clone();
     let name_blur_id = agent_id.clone();
@@ -252,7 +259,8 @@ pub fn CardHeader(
             div {
                 class: "flex items-center justify-end gap-2",
                 div {
-                    class: "flex items-center gap-1.5 shrink-0",
+                    // Wraps instead of clipping at larger panel font scales.
+                    class: "flex flex-wrap items-center justify-end gap-1.5 min-w-0",
                     // Ephemeral forks are answer-only; POST /agents/{id}/ask rejects them.
                     if !is_terminated && !is_ephemeral {
                         button {
@@ -265,6 +273,53 @@ pub fn CardHeader(
                                 u.agent_panel_open = true;
                             },
                             "ASK"
+                        }
+                    }
+
+                    // Non-destructive clone; no confirm. New node arrives via
+                    // agent.spawned SSE — no optimistic insert.
+                    if duplicate_visible(is_local, is_terminated, is_ephemeral) {
+                        button {
+                            class: "font-mono text-[10px] font-bold px-2 py-1 border border-gray-700 text-mute hover:text-gold hover:border-gold/50 transition-colors disabled:opacity-60 disabled:cursor-not-allowed",
+                            style: "letter-spacing: 0.18em; border-radius: 2px;",
+                            disabled: dup_busy,
+                            title: if dup_busy { "Duplicating…" } else { "Clone this agent — config, conversation, and attachments; fresh workspace" },
+                            onclick: move |_| {
+                                let id = dup_id.clone();
+                                if duplicate_busy(&duplicating.read(), &id) { return; }
+                                duplicating.write().insert(id.clone());
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    let result = api::duplicate_agent(&id, None).await;
+                                    // try_write: unmount drops signal; toasts stay safe.
+                                    if let Ok(mut d) = duplicating.try_write() {
+                                        d.remove(&id);
+                                    }
+                                    match result {
+                                        Ok(agent) => {
+                                            {
+                                                let mut u = ui.write();
+                                                // Don't yank focus if the user moved on mid-flight.
+                                                if u.selected_node.as_deref() == Some(id.as_str()) {
+                                                    u.selected_node = Some(agent.id);
+                                                    u.agent_panel_open = true;
+                                                }
+                                            }
+                                            toasts.write().push(ToastKind::Success, "Agent duplicated".to_string());
+                                        }
+                                        Err(e) => {
+                                            toasts.write().push(
+                                                ToastKind::Error,
+                                                api::duplicate_error_message(&e),
+                                            );
+                                        }
+                                    }
+                                });
+                            },
+                            if dup_busy {
+                                span { class: "inline-block animate-spin", "⟳" }
+                            } else {
+                                "DUPLICATE"
+                            }
                         }
                     }
 
@@ -475,6 +530,18 @@ fn is_local_draft(agent_id: &str) -> bool {
     agent_id.starts_with("local-")
 }
 
+/// Drafts have no server row; terminated agents get RESTORE; ephemeral forks
+/// already have CONTINUE (and `/duplicate` rejects them).
+fn duplicate_visible(is_local: bool, is_terminated: bool, is_ephemeral: bool) -> bool {
+    !is_local && !is_terminated && !is_ephemeral
+}
+
+/// In-flight is keyed by agent id: a reused header instance must not show
+/// another agent's spinner, nor re-arm any agent mid-flight.
+fn duplicate_busy(in_flight: &std::collections::HashSet<String>, agent_id: &str) -> bool {
+    in_flight.contains(agent_id)
+}
+
 /// rAF-deferred focus+select of an `<input>` by id (render precedes paint;
 /// wait a frame). `preventScroll` avoids a scroll-shift + snap-back while
 /// the drawer is mid-slide.
@@ -514,5 +581,30 @@ mod tests {
         // A real UUID → DELETE hits POST /agents/{id}/terminate.
         assert!(!is_local_draft("abc-123-uuid"));
         assert!(!is_local_draft(""));
+    }
+
+    #[test]
+    fn duplicate_only_offered_on_live_persistent_agents() {
+        assert!(duplicate_visible(false, false, false));
+        // Draft (no server row), terminated (RESTORE instead), fork (CONTINUE).
+        assert!(!duplicate_visible(true, false, false));
+        assert!(!duplicate_visible(false, true, false));
+        assert!(!duplicate_visible(false, false, true));
+    }
+
+    #[test]
+    fn duplicate_in_flight_is_scoped_per_agent() {
+        // A stays disabled across switch-away-and-back (no double POST), B is
+        // free while A flies, and duplicating B never re-arms in-flight A.
+        let mut in_flight = std::collections::HashSet::new();
+        in_flight.insert("agent-a".to_string());
+        assert!(duplicate_busy(&in_flight, "agent-a"));
+        assert!(!duplicate_busy(&in_flight, "agent-b"));
+        in_flight.insert("agent-b".to_string());
+        assert!(duplicate_busy(&in_flight, "agent-a"));
+        in_flight.remove("agent-b");
+        assert!(duplicate_busy(&in_flight, "agent-a"));
+        in_flight.remove("agent-a");
+        assert!(!duplicate_busy(&in_flight, "agent-a"));
     }
 }

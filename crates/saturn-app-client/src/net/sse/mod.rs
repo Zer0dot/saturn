@@ -244,7 +244,16 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             title,
             role,
             ephemeral_parent_id,
-        } => handle_agent_spawned(ctx, id, parent_id, title, role, ephemeral_parent_id),
+            avatar_path,
+        } => handle_agent_spawned(
+            ctx,
+            id,
+            parent_id,
+            title,
+            role,
+            ephemeral_parent_id,
+            avatar_path,
+        ),
         SseEvent::AgentTerminated { id, .. } => handle_agent_terminated(ctx, id),
         SseEvent::AgentRestored {
             id,

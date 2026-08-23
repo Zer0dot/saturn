@@ -130,6 +130,7 @@ pub(super) async fn create_agent_handler(
             title: agent.title.clone(),
             role: agent.role.clone(),
             ephemeral_parent_id: None,
+            avatar_path: None,
         },
     );
 
@@ -677,6 +678,39 @@ fn continued_title(base: &str, suffix: &str) -> String {
     format!("{}{}", b.trim_end(), suffix)
 }
 
+/// Auto-derive `"<base> (<noun>)"` / `"<base> (<noun> N)"`, uniquified against
+/// existing agent names. `Err` is a ready HTTP response (409 or DB 500).
+async fn derive_suffixed_title(
+    pool: &sqlx::SqlitePool,
+    base: &str,
+    noun: &str,
+) -> Result<String, Response> {
+    for n in 1..=99u32 {
+        let suffix = if n == 1 {
+            format!(" ({noun})")
+        } else {
+            format!(" ({noun} {n})")
+        };
+        let candidate = continued_title(base, &suffix);
+        // Auto-derived names still need validation (suffix trim can empty it out).
+        if db::validate_agent_title(&candidate).is_err() {
+            continue;
+        }
+        // Retry on taken; bail on DB error — don't mask a 500 as 409.
+        match db::is_agent_name_available(pool, &candidate).await {
+            Ok(true) => return Ok(candidate),
+            Ok(false) => continue,
+            Err(e) => return Err(db_error(e)),
+        }
+    }
+    // All 99 suffixes taken — surface a clean conflict.
+    Err(error_response(
+        StatusCode::CONFLICT,
+        "name_collision",
+        "Could not derive a free name; pass an explicit title",
+    ))
+}
+
 /// `POST /agents/{fork_id}/continue` — materializes an ephemeral ask as a new
 /// persistent agent inheriting its full conversation (works on terminated
 /// forks too). Guards: 404 missing; 400 not-a-fork; 409 collision; 429 cap.
@@ -711,41 +745,10 @@ pub(super) async fn continue_conversation_handler(
             }
             t
         }
-        None => {
-            let mut chosen: Option<String> = None;
-            for n in 1..=99u32 {
-                let suffix = if n == 1 {
-                    " (continued)".to_string()
-                } else {
-                    format!(" (continued {n})")
-                };
-                let candidate = continued_title(&fork.title, &suffix);
-                // Auto-derived names still need validation (suffix trim can empty it out).
-                if db::validate_agent_title(&candidate).is_err() {
-                    continue;
-                }
-                // Retry on taken; bail on DB error — don't mask a 500 as 409.
-                match db::is_agent_name_available(&state.pool, &candidate).await {
-                    Ok(true) => {
-                        chosen = Some(candidate);
-                        break;
-                    }
-                    Ok(false) => continue,
-                    Err(e) => return db_error(e),
-                }
-            }
-            match chosen {
-                Some(t) => t,
-                // All 99 suffixes taken — surface a clean conflict.
-                None => {
-                    return error_response(
-                        StatusCode::CONFLICT,
-                        "name_collision",
-                        "Could not derive a free name; pass an explicit title",
-                    )
-                }
-            }
-        }
+        None => match derive_suffixed_title(&state.pool, &fork.title, "continued").await {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        },
     };
 
     // A continuation is a fresh persistent agent; counts against the cap.
@@ -795,8 +798,130 @@ pub(super) async fn continue_conversation_handler(
             title: agent.title.clone(),
             role: agent.role.clone(),
             ephemeral_parent_id: None,
+            avatar_path: agent.avatar_path.clone(),
         },
     );
+    // AgentSpawned carries no workstream; without this, clients cluster the
+    // continued agent wrong until the next /graph fetch.
+    if let Some(ws) = agent.workstream.clone() {
+        events::emit(
+            &state.events,
+            SystemEvent::AgentWorkstreamEntered {
+                id: agent.id.clone(),
+                workstream: ws,
+            },
+        );
+    }
+
+    (StatusCode::CREATED, Json(agent)).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct DuplicateAgentRequest {
+    /// Optional explicit name; omitted → `"<title> (copy)"`, uniquified.
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// `POST /agents/{id}/duplicate` — clones a live persistent agent: config,
+/// avatar, full history plus a duplicate notice, and integration/skill
+/// attachments. Guards: 404 missing; 400 terminated/fork; 409 collision; 429 cap.
+pub(super) async fn duplicate_agent_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DuplicateAgentRequest>,
+) -> Response {
+    let source = match crate::api::require_live_persistent_agent(
+        &state.pool,
+        &id,
+        "duplicate_source",
+        "Agent not found",
+        "Cannot duplicate a terminated agent — restore it first",
+        "Cannot duplicate an ephemeral fork — continue it into a persistent agent instead",
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let title = match body.title {
+        Some(t) => {
+            if let Err(msg) = db::validate_agent_title(&t) {
+                return error_response(StatusCode::BAD_REQUEST, "invalid_title", &msg);
+            }
+            if let Err(msg) = db::check_agent_name_available(&state.pool, &t).await {
+                return error_response(StatusCode::CONFLICT, "name_collision", &msg);
+            }
+            t
+        }
+        None => match derive_suffixed_title(&state.pool, &source.title, "copy").await {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        },
+    };
+
+    // A duplicate is a fresh persistent agent; counts against the cap.
+    if state.config.limits.enabled {
+        match db::check_persistent_agent_cap(&state.pool, state.config.limits.max_persistent_agents)
+            .await
+        {
+            Ok(()) => {}
+            Err(db::AgentCapError::Database(e)) => return db_error(e),
+            Err(e @ db::AgentCapError::Reached { .. }) => {
+                return error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "agent_cap_reached",
+                    &e.to_string(),
+                );
+            }
+        }
+    }
+
+    let agent = match db::duplicate_persistent_agent(&state.pool, &source, &title).await {
+        Ok(a) => a,
+        Err(e) => return db_error(e),
+    };
+
+    // Fresh empty workspace: copied history may reference files it lacks.
+    if state.config.workspace.enabled {
+        let agent_dir = std::path::PathBuf::from(&state.config.workspace.root)
+            .join("agents")
+            .join(&agent.id);
+        if let Err(e) = crate::workspace::ensure_agent_owned_dir(
+            &agent_dir,
+            state.config.tools.bash.user.as_deref(),
+        ) {
+            tracing::warn!(
+                "Failed to create workspace for duplicated agent {}: {}",
+                agent.id,
+                e
+            );
+        }
+    }
+
+    events::emit(
+        &state.events,
+        SystemEvent::AgentSpawned {
+            id: agent.id.clone(),
+            parent_id: agent.parent_id.clone(),
+            title: agent.title.clone(),
+            role: agent.role.clone(),
+            ephemeral_parent_id: None,
+            avatar_path: agent.avatar_path.clone(),
+        },
+    );
+    // AgentSpawned carries no workstream; without this, clients cluster the
+    // copy wrong until the next /graph fetch.
+    if let Some(ws) = agent.workstream.clone() {
+        events::emit(
+            &state.events,
+            SystemEvent::AgentWorkstreamEntered {
+                id: agent.id.clone(),
+                workstream: ws,
+            },
+        );
+    }
 
     (StatusCode::CREATED, Json(agent)).into_response()
 }

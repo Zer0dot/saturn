@@ -845,3 +845,92 @@ async fn continue_emits_agent_spawned() {
     assert!(ephemeral_parent_id.is_none());
     assert_eq!(parent_id.as_deref(), Some(source_id.as_str()));
 }
+
+#[tokio::test]
+async fn continue_inherits_the_source_avatar() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let (source_id, fork_id) = seed_source_and_fork(&pool).await;
+    db::update_agent(
+        &pool,
+        &source_id,
+        &db::UpdateAgentFields {
+            title: None,
+            role: None,
+            idle_timeout_secs: None,
+            system_prompt: None,
+            model: None,
+            reasoning_effort: None,
+            skill_scout_model: None,
+            avatar_path: Some(Some("/files/ava.png".into())),
+            avatar_source_path: None,
+            avatar_transform: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(continue_req(&fork_id, &cookie, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: serde_json::Value = {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    // Persisted, not just echoed in the 201 body.
+    let row = db::get_agent(&pool, body["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.avatar_path.as_deref(), Some("/files/ava.png"));
+}
+
+#[tokio::test]
+async fn continue_emits_workstream_entered_when_inherited() {
+    let (app, pool, events) = crate::common::test_app_with_events().await;
+    let cookie = crate::common::make_test_cookie(&app, "test_user")
+        .await
+        .unwrap();
+    let source = crate::common::create_test_agent(&pool, "Cartographer", None).await;
+    db::set_agent_workstream(&pool, &source.id, Some("atlas"))
+        .await
+        .unwrap();
+    let snapshot = db::get_latest_history_rowid(&pool, &source.id)
+        .await
+        .unwrap();
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        &source.title,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("atlas"),
+        &source.id,
+        snapshot,
+    )
+    .await
+    .unwrap();
+
+    let mut rx = events.subscribe();
+    let resp = app
+        .clone()
+        .oneshot(continue_req(&fork.id, &cookie, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // AgentSpawned carries no workstream, so membership must be announced.
+    let mut entered = None;
+    while let Ok(evt) = rx.try_recv() {
+        if let SystemEvent::AgentWorkstreamEntered { id, workstream } = evt {
+            entered = Some((id, workstream));
+        }
+    }
+    let (id, ws) = entered.expect("expected AgentWorkstreamEntered");
+    assert_ne!(id, fork.id);
+    assert_eq!(ws, "atlas");
+}
