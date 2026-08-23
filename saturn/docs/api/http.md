@@ -1172,7 +1172,7 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
 **Response:** Array of ChatMessage JSON objects stored in the agent's history. Each entry has:
 ```json
 {
-  "role": "system | user | assistant | tool",
+  "role": "System | User | Assistant | Tool",
   "content": "string | ContentPart[]",
   "created_at": 0,
   "seq": 0,

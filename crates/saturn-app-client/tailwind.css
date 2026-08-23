@@ -1,4 +1,6 @@
 @import "tailwindcss";
+/* Compiled output must not feed the class scan — it self-compounds. */
+@source not "./assets/tailwind.css";
 
 /*
  * Saturn theme overrides. Phase 1 (token pass) of the Saturn redesign —

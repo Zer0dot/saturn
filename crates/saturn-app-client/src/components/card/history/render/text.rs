@@ -522,3 +522,68 @@ pub(in crate::components::card::history) fn extract_tool_result_text(content: &V
         .unwrap_or("")
         .to_string()
 }
+
+/// True when a tool result carries the runtime's `{"error": …}` failure
+/// shape — the only failure signal a history entry has.
+pub(in crate::components::card::history) fn tool_result_is_error(content: &Value) -> bool {
+    serde_json::from_str::<Value>(&extract_tool_result_text(content))
+        .ok()
+        // `"error": null` (HTTP-integration passthrough) is not a failure.
+        .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()))
+}
+
+/// The `error` string from a failed tool result, for previews that shouldn't
+/// show the raw JSON wrapper. `None` when not an error, not a string, or blank.
+pub(in crate::components::card::history) fn tool_result_error_message(
+    content: &Value,
+) -> Option<String> {
+    serde_json::from_str::<Value>(&extract_tool_result_text(content))
+        .ok()?
+        .get("error")?
+        .as_str()
+        // Empty message → raw-preview fallback, not an invisible red span.
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tool_result_error_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn resp(content: &str) -> Value {
+        json!([{"ToolResponse": {"call_id": "toolu_1", "content": content}}])
+    }
+
+    #[test]
+    fn tool_result_error_shape_detected() {
+        assert!(tool_result_is_error(&resp(
+            r#"{"error":"Agent 'X' is terminated"}"#
+        )));
+        assert!(!tool_result_is_error(&resp(r#"{"status":"queued"}"#)));
+        assert!(!tool_result_is_error(&resp(
+            r#"{"data":"ok","error":null}"#
+        )));
+        assert!(!tool_result_is_error(&resp("plain text result")));
+        assert!(!tool_result_is_error(&json!([])));
+    }
+
+    #[test]
+    fn error_message_extracted_without_json_wrapper() {
+        assert_eq!(
+            tool_result_error_message(&resp(r#"{"error":"Agent 'X' is terminated"}"#)).as_deref(),
+            Some("Agent 'X' is terminated")
+        );
+        assert_eq!(
+            tool_result_error_message(&resp(r#"{"status":"queued"}"#)),
+            None
+        );
+        // Non-string / empty error values fall back to the raw preview path.
+        assert_eq!(
+            tool_result_error_message(&resp(r#"{"error":{"code":500}}"#)),
+            None
+        );
+        assert_eq!(tool_result_error_message(&resp(r#"{"error":""}"#)), None);
+        assert_eq!(tool_result_error_message(&resp(r#"{"error":"   "}"#)), None);
+    }
+}

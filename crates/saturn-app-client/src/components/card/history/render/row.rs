@@ -39,9 +39,10 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         tick,
                     }
                 },
-                DisplayItem::ToolUse { tool_name, call_entry, result_entry, .. } => rsx! {
+                DisplayItem::ToolUse { tool_name, comm, call_entry, result_entry, .. } => rsx! {
                     ToolUseRow {
                         tool_name: tool_name.clone(),
+                        comm_label: comm.as_ref().map(|m| m.label.clone()),
                         call_content: call_entry.as_ref().map(|e| e.content.clone()),
                         result_content: result_entry.as_ref().map(|e| e.content.clone()),
                         expanded: is_expanded,
@@ -51,9 +52,10 @@ pub(in crate::components::card::history) fn HistoryItemRow(
                         },
                     }
                 },
-                DisplayItem::ToolUseBatch { tool_name, items, .. } => rsx! {
+                DisplayItem::ToolUseBatch { tool_name, comm_label, items, .. } => rsx! {
                     ToolUseBatchRow {
                         tool_name: tool_name.clone(),
+                        batch_label: comm_label.clone(),
                         items: items.clone(),
                         batch_expanded: is_expanded,
                         child_expanded: expanded_keys.clone(),

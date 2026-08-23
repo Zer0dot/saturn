@@ -169,9 +169,9 @@ pub(in crate::components::card::history) fn SystemDivider(entry: HistoryEntry) -
     }
 }
 
-/// Collapsed agent-to-agent chip. Uses conditional rendering (like
-/// ToolUseRow) — expand is a discrete click, not a rapid re-render cascade,
-/// so the always-render pattern isn't needed here.
+/// Agent-to-agent incoming line ("Received a message from X…"), chat voice
+/// matching the sent-comm rows; click expands the body. Conditional
+/// rendering is safe — expand is a discrete click, not a re-render cascade.
 #[component]
 pub(in crate::components::card::history) fn AgentMessageChip(
     entry: HistoryEntry,
@@ -181,30 +181,28 @@ pub(in crate::components::card::history) fn AgentMessageChip(
     on_toggle: EventHandler<()>,
 ) -> Element {
     let _ = tick; // prop change forces re-render so relative_time recomputes
-    let preview = extract_text_preview(&entry.content, 40);
     let time_str = relative_time(entry.created_at);
-    let arrow = if expanded { "\u{25BC}" } else { "\u{25B6}" }; // ▼ or ▶
     rsx! {
         div {
             class: "flex justify-start",
             div {
-                class: "max-w-[85%] px-3 py-1.5 rounded-lg bg-gray-800/30 border border-gray-600/30 text-xs cursor-pointer hover:bg-gray-800/50 transition-colors",
+                class: "max-w-[90%] px-1.5 py-1 rounded text-[12px] cursor-pointer hover:bg-white/5 transition-colors",
                 onclick: move |_| {
                     if click_during_text_selection() { return; }
                     on_toggle.call(());
                 },
                 div {
                     class: "flex items-center gap-2",
-                    span { class: "text-mute", "{arrow}" }
-                    span { class: "font-semibold text-sky", "{agent_name}" }
-                    if !expanded {
-                        span { class: "text-gray-500 truncate", "{preview}" }
+                    span {
+                        class: "inline-block w-1.5 h-1.5 bg-mute flex-shrink-0",
+                        style: "border-radius: 50%;",
                     }
+                    span { class: "text-gray-300", "Received a message from {agent_name}\u{2026}" }
                     span { class: "text-gray-600 text-[10px] ml-auto flex-shrink-0", "{time_str}" }
                 }
                 if expanded {
                     div {
-                        class: "mt-2 text-gray-300 break-words",
+                        class: "mt-1 border-t border-gray-700/40 pt-2 text-gray-300 text-xs break-words",
                         {render_content(&entry.content, "User")}
                     }
                 }
