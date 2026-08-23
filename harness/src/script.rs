@@ -26,6 +26,37 @@ fn empty_object() -> String {
     "{}".to_string()
 }
 
+/// What the mock does for one request: answer, or fail like a provider.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Reply(Reply),
+    /// Non-2xx response, for driving retry/backoff/`reconnecting`/`errored`.
+    Error {
+        status: u16,
+        body: String,
+    },
+}
+
+impl Outcome {
+    /// The reply, or `None` when this turn was scripted to fail.
+    pub fn reply(&self) -> Option<&Reply> {
+        match self {
+            Outcome::Reply(r) => Some(r),
+            Outcome::Error { .. } => None,
+        }
+    }
+}
+
+/// Default error body. Saturn classifies on status alone, so this is for the
+/// human reading the record, not for the client.
+fn default_error_body(status: u16) -> String {
+    serde_json::json!({
+        "error": { "message": format!("scripted {status}"), "type": "scripted_error" }
+    })
+    .to_string()
+}
+
 /// A reply must actually say something, and its arguments must be JSON —
 /// both only ever surface as a confusing runtime turn otherwise.
 fn validate_reply(r: &Reply, what: &str) -> Result<()> {
@@ -38,6 +69,42 @@ fn validate_reply(r: &Reply, what: &str) -> Result<()> {
             .with_context(|| format!("{what}: tool_calls.{} arguments are not JSON", tc.name))?;
     }
     Ok(())
+}
+
+/// Build one outcome from a turn's raw fields. `status` and reply content are
+/// mutually exclusive — a turn that set both would silently discard one.
+fn build_outcome(
+    status: Option<u16>,
+    body: Option<String>,
+    text: Option<String>,
+    tool_calls: Vec<ToolCall>,
+    what: &str,
+) -> Result<Outcome> {
+    let has_reply = text.is_some() || !tool_calls.is_empty();
+    match status {
+        Some(s) => {
+            if has_reply {
+                bail!("{what}: `status` cannot be combined with `text`/`tool_calls`");
+            }
+            // 4xx/5xx only: a 2xx isn't a failure at all (it would ship the
+            // error body as a reply), and hyper rewrites 1xx to 500.
+            if !(400..=599).contains(&s) {
+                bail!("{what}: status {s} must be 4xx or 5xx to fail a request");
+            }
+            Ok(Outcome::Error {
+                status: s,
+                body: body.unwrap_or_else(|| default_error_body(s)),
+            })
+        }
+        None => {
+            if body.is_some() {
+                bail!("{what}: `body` only applies alongside `status`");
+            }
+            let reply = Reply { text, tool_calls };
+            validate_reply(&reply, what)?;
+            Ok(Outcome::Reply(reply))
+        }
+    }
 }
 
 // Spelled out, not `#[serde(flatten)]`: serde drops `deny_unknown_fields`
@@ -53,6 +120,9 @@ struct RawTurn {
     text: Option<String>,
     #[serde(default)]
     tool_calls: Vec<ToolCall>,
+    /// Fail the request with this HTTP status instead of answering.
+    status: Option<u16>,
+    body: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -61,14 +131,26 @@ struct RawScript {
     #[serde(default)]
     turn: Vec<RawTurn>,
     #[serde(default)]
-    default: Option<Reply>,
+    default: Option<RawDefault>,
+}
+
+/// `[default]` takes the same shape as a turn, minus the guards — so an
+/// exhausted script can fail every later request, not just answer.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawDefault {
+    text: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
+    status: Option<u16>,
+    body: Option<String>,
 }
 
 struct CompiledTurn {
     user: Option<Regex>,
     system: Option<Regex>,
     repeat: bool,
-    reply: Reply,
+    outcome: Outcome,
     consumed: bool,
 }
 
@@ -81,7 +163,7 @@ struct CompiledTurn {
 /// deterministic under concurrency.
 pub struct Script {
     turns: Vec<CompiledTurn>,
-    default: Reply,
+    default: Outcome,
 }
 
 impl Script {
@@ -90,11 +172,8 @@ impl Script {
         let mut turns = Vec::with_capacity(raw.turn.len());
         for (i, t) in raw.turn.into_iter().enumerate() {
             let n = i + 1;
-            let reply = Reply {
-                text: t.text,
-                tool_calls: t.tool_calls,
-            };
-            validate_reply(&reply, &format!("turn {n}"))?;
+            let outcome =
+                build_outcome(t.status, t.body, t.text, t.tool_calls, &format!("turn {n}"))?;
             let compile = |p: Option<String>, which: &str| -> Result<Option<Regex>> {
                 p.map(|p| {
                     // Prompts are multi-line, so `^`/`$` anchor per line. `.`
@@ -110,21 +189,18 @@ impl Script {
                 user: compile(t.match_user, "match_user")?,
                 system: compile(t.match_system, "match_system")?,
                 repeat: t.repeat,
-                reply,
+                outcome,
                 consumed: false,
             });
         }
         let default = match raw.default {
             // `[default]` answers as often as the script falls through, so it
             // gets the same shape checks a turn does.
-            Some(d) => {
-                validate_reply(&d, "[default]")?;
-                d
-            }
-            None => Reply {
+            Some(d) => build_outcome(d.status, d.body, d.text, d.tool_calls, "[default]")?,
+            None => Outcome::Reply(Reply {
                 text: Some("Done.".to_string()),
                 tool_calls: Vec::new(),
-            },
+            }),
         };
         Ok(Self { turns, default })
     }
@@ -143,8 +219,8 @@ impl Script {
         self.turns.is_empty()
     }
 
-    /// Pick (and consume) the next matching reply, falling back to `default`.
-    pub fn next_reply(&mut self, system: &str, last_user: &str) -> Reply {
+    /// Pick (and consume) the next matching outcome, falling back to `default`.
+    pub fn next_outcome(&mut self, system: &str, last_user: &str) -> Outcome {
         for turn in self.turns.iter_mut() {
             if turn.consumed {
                 continue;
@@ -158,7 +234,7 @@ impl Script {
             if !turn.repeat {
                 turn.consumed = true;
             }
-            return turn.reply.clone();
+            return turn.outcome.clone();
         }
         self.default.clone()
     }
@@ -174,6 +250,19 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Script {
+        /// Reply-only shim: most cases assert on the answer, and unwrapping
+        /// the enum at every call site would bury what they're testing.
+        fn next_reply(&mut self, system: &str, last_user: &str) -> Reply {
+            match self.next_outcome(system, last_user) {
+                Outcome::Reply(r) => r,
+                Outcome::Error { status, .. } => {
+                    panic!("expected a reply, got scripted status {status}")
+                }
+            }
+        }
+    }
 
     #[test]
     fn unguarded_turns_are_consumed_in_order_then_fall_through_to_default() {
@@ -353,6 +442,100 @@ mod tests {
     #[test]
     fn whitespace_only_text_does_not_count_as_a_reply() {
         assert!(Script::parse("[[turn]]\ntext = \"   \"").is_err());
+    }
+
+    #[test]
+    fn a_status_turn_fails_the_request_with_a_provider_shaped_body() {
+        let mut s = Script::parse("[[turn]]\nstatus = 429").unwrap();
+        match s.next_outcome("", "") {
+            Outcome::Error { status, body } => {
+                assert_eq!(status, 429);
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["error"]["type"], "scripted_error");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_custom_error_body_is_passed_through_verbatim() {
+        let mut s = Script::parse(
+            "[[turn]]\nstatus = 400\nbody = '{\"error\":{\"message\":\"wrong_api_format\"}}'",
+        )
+        .unwrap();
+        let Outcome::Error { body, .. } = s.next_outcome("", "") else {
+            panic!("expected an error");
+        };
+        assert!(body.contains("wrong_api_format"));
+    }
+
+    #[test]
+    fn status_and_reply_content_cannot_be_combined() {
+        let err = err_of(Script::parse("[[turn]]\nstatus = 500\ntext = \"hi\""));
+        assert!(err.contains("cannot be combined"), "got {err}");
+    }
+
+    #[test]
+    fn a_body_without_a_status_is_rejected_rather_than_ignored() {
+        let err = err_of(Script::parse("[[turn]]\ntext = \"hi\"\nbody = \"stray\""));
+        assert!(err.contains("only applies alongside"), "got {err}");
+    }
+
+    #[test]
+    fn a_nonsense_status_fails_at_load() {
+        assert!(Script::parse("[[turn]]\nstatus = 42").is_err());
+        assert!(Script::parse("[[turn]]\nstatus = 999").is_err());
+    }
+
+    /// Only 4xx/5xx fail a request. A 2xx would be an empty *success* that
+    /// skips the reply-shape check, and hyper rewrites 1xx to 500 on the wire.
+    #[test]
+    fn a_status_that_would_not_fail_the_request_is_rejected() {
+        for ok in [100, 200, 204, 302, 304, 399] {
+            assert!(
+                Script::parse(&format!("[[turn]]\nstatus = {ok}")).is_err(),
+                "status {ok} must be rejected"
+            );
+        }
+        for fail in [400, 429, 500, 503, 529, 599] {
+            assert!(
+                Script::parse(&format!("[[turn]]\nstatus = {fail}")).is_ok(),
+                "status {fail} must be accepted"
+            );
+        }
+    }
+
+    /// An exhausted script that fails everything is how you drive the
+    /// runtime's halt path without scripting each turn.
+    #[test]
+    fn the_default_can_fail_too() {
+        let mut s = Script::parse("[default]\nstatus = 529").unwrap();
+        assert!(matches!(
+            s.next_outcome("", ""),
+            Outcome::Error { status: 529, .. }
+        ));
+    }
+
+    #[test]
+    fn guards_and_repeat_apply_to_error_turns_the_same_way() {
+        let mut s = Script::parse(
+            r#"
+            [[turn]]
+            match_user = "flaky"
+            status = 429
+            repeat = true
+            [default]
+            text = "fine"
+            "#,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert!(matches!(
+                s.next_outcome("", "flaky call"),
+                Outcome::Error { status: 429, .. }
+            ));
+        }
+        assert_eq!(s.next_reply("", "anything else").text.unwrap(), "fine");
     }
 
     /// The turn pool is canvas-wide, so an unguarded turn is claimed by

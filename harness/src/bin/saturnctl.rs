@@ -10,6 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use saturn_harness::watch::{Goal, Stop};
 use saturn_harness::{render, DEFAULT_SCRIPT};
 
 /// `println!` panics once a downstream `head`/`grep -q` closes the pipe, and
@@ -38,6 +39,8 @@ LIFECYCLE
 CANVAS
     spawn <title> [--role <r>] [--model <m>] [--prompt <p>]
     say <agent> <text> [--priority] [--no-wait] [--timeout <secs>] [--settle <n>]
+    watch [--until quiet] [--timeout <s>] [-n <k>] [--filter <re>] [--width <c>]
+                              Tail the SSE stream, one line per event.
     state                     Agents, pending callbacks, integrations.
     history <agent> [-n <k>] [--width <c>]
     logs [-n <k>]             Tail the runtime log.
@@ -162,11 +165,30 @@ impl Args {
             } else if tok == "-n" {
                 let v = it.next().context("-n needs a value")?;
                 a.flags.insert("-n".into(), Some(v.clone()));
+            } else if let Some(v) = tok.strip_prefix("-n=") {
+                // `--flag=value` works, so this spelling must too rather than
+                // landing in positionals where nothing reads it.
+                a.flags.insert("-n".into(), Some(v.to_string()));
             } else {
                 a.positional.push(tok.clone());
             }
         }
         Ok(Some(a))
+    }
+
+    /// A mistyped flag is silently inert otherwise, so `watch --untl quiet`
+    /// would assert nothing and still exit 0.
+    fn reject_unknown_flags(&self, known: &[&str]) -> Result<()> {
+        for f in self.flags.keys() {
+            if !known.contains(&f.as_str()) {
+                bail!(
+                    "unknown flag {f} for `{}`; known: {}",
+                    self.cmd,
+                    known.join(" ")
+                );
+            }
+        }
+        Ok(())
     }
 
     fn has(&self, f: &str) -> bool {
@@ -384,7 +406,7 @@ impl Api {
 /// `None` off Linux, where the check degrades to a bare liveness probe.
 fn pid_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // comm can contain spaces and parens; fields are counted after the last ')'.
+    // comm can hold spaces and parens; count fields after the last ')'.
     let tail = &stat[stat.rfind(')')? + 1..];
     tail.split_whitespace().nth(19)?.parse().ok()
 }
@@ -876,6 +898,143 @@ async fn cmd_say(a: &Args, api: &Api) -> Result<()> {
     Ok(())
 }
 
+/// Tail `/events`. Stops on `-n`, on `--until quiet`, or at `--timeout`;
+/// the timeout is the backstop, so an idle canvas can't hang the caller.
+async fn cmd_watch(a: &Args, api: &Api) -> Result<()> {
+    use futures_util::StreamExt;
+
+    a.reject_unknown_flags(&["--until", "--timeout", "-n", "--filter", "--width", "--dir"])?;
+    if let Some(stray) = a.positional.first() {
+        bail!("`watch` takes no positional arguments; got {stray:?}");
+    }
+    // Bounded: a huge value overflows the deadline arithmetic and panics.
+    let secs: u64 = a.num("--timeout", 30u64)?;
+    if secs == 0 || secs > 86_400 {
+        bail!("--timeout must be between 1 and 86400 seconds, got {secs}");
+    }
+    let timeout = Duration::from_secs(secs);
+    // `Option`, not a sentinel: `-n <usize::MAX>` would read as "no goal".
+    let max: Option<usize> = match a.get("-n") {
+        None => None,
+        Some(v) => {
+            let n: usize = v
+                .parse()
+                .map_err(|_| anyhow!("-n must be a number, got {v:?}"))?;
+            if n == 0 {
+                bail!("-n 0 would watch nothing; omit it to tail until quiet or timeout");
+            }
+            Some(n)
+        }
+    };
+    let width: usize = a.num("--width", 120usize)?;
+    let filter = match a.get("--filter") {
+        Some(p) => Some(regex::Regex::new(p).with_context(|| format!("bad --filter {p:?}"))?),
+        None => None,
+    };
+    let until_quiet = match a.get("--until") {
+        None => false,
+        Some("quiet") => true,
+        // Silently ignoring an unknown value reads as "it watched nothing".
+        Some(other) => bail!("--until {other:?} is not supported; the only value is `quiet`"),
+    };
+
+    let resp = api
+        .http
+        .get(format!("{}/api/v1/events", api.base))
+        .header("Cookie", &api.cookie)
+        .send()
+        .await
+        .context("GET /events")?
+        .error_for_status()
+        .context("SSE stream rejected")?;
+
+    let deadline = Instant::now() + timeout;
+    let mut parser = saturn_harness::sse::Parser::default();
+    let mut body = resp.bytes_stream();
+    let mut shown = 0usize;
+    // Counted separately from `shown`: `--filter` must not stop `--until
+    // quiet` from ever arming, or a non-matching filter burns the timeout.
+    let mut received = 0usize;
+
+    // Quiescence is polled on the side: the stream itself never says "done",
+    // and waiting on silence alone would stop early mid-dispatch.
+    let quiet = async {
+        if until_quiet {
+            api.wait_quiet(timeout, 3).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(quiet);
+
+    let stop = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(stop) = saturn_harness::watch::next_stop(shown, max, remaining.is_zero()) {
+            break stop;
+        }
+        tokio::select! {
+            // Only after activity: an already-quiet canvas is the normal
+            // state when the tail starts, and exiting there watches nothing.
+            // A polling failure is NOT quiet — a runtime that died mid-watch
+            // would otherwise end the tail as if the work had finished.
+            settled = &mut quiet, if received > 0 => break match settled {
+                Ok(true) => Stop::Quiet,
+                Ok(false) => Stop::Timeout,
+                Err(e) => Stop::Failed(e),
+            },
+            chunk = tokio::time::timeout(remaining, body.next()) => {
+                let chunk = match chunk {
+                    Ok(Some(c)) => c.context("reading the SSE stream")?,
+                    // The runtime ends the stream on a lagging subscriber to
+                    // force a resync, so EOF means events were missed.
+                    Ok(None) => break Stop::StreamEnded { received },
+                    Err(_) => break Stop::Timeout,
+                };
+                let mut lost = false;
+                for frame in parser.push(&chunk)? {
+                    received += 1;
+                    // Parsed before filtering: the runtime emits a literal
+                    // `data: error` frame when an event fails to serialize,
+                    // and a filter must not hide a genuinely lost event.
+                    let parsed = serde_json::from_str::<Value>(&frame.data);
+                    if parsed.is_ok() && filter.as_ref().is_some_and(|r| !r.is_match(&frame.name)) {
+                        continue;
+                    }
+                    match parsed {
+                        Ok(data) => outln!("{}", render::event_line(&frame.name, &data, width)),
+                        Err(_) => {
+                            outln!(
+                                "{:28}  <unparseable> {}",
+                                frame.name,
+                                render::clip(&frame.data, width)
+                            );
+                            lost = true;
+                            break;
+                        }
+                    }
+                    shown += 1;
+                    if max.is_some_and(|m| shown >= m) {
+                        break;
+                    }
+                }
+                if lost {
+                    break Stop::Unparseable;
+                }
+            }
+        }
+    };
+
+    saturn_harness::watch::verdict(
+        stop,
+        &Goal {
+            until_quiet,
+            max,
+            shown,
+            timeout_secs: timeout.as_secs(),
+        },
+    )
+}
+
 async fn cmd_state(api: &Api) -> Result<()> {
     outln!("{}", render::agents(&api.agents().await?));
 
@@ -947,41 +1106,7 @@ async fn cmd_requests(a: &Args, h: &Harness) -> Result<()> {
         outln!("{}", serde_json::to_string_pretty(&shown)?);
         return Ok(());
     }
-    if shown.is_empty() {
-        outln!("(the mock LLM has not been called)");
-        return Ok(());
-    }
-    for r in shown {
-        let reply = r.get("reply").unwrap_or(&Value::Null);
-        let answer = match reply.get("text").and_then(Value::as_str) {
-            Some(t) => render::clip(t, 50),
-            None => reply
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .map(|c| {
-                    c.iter()
-                        .filter_map(|t| t.get("name").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .map(|n| format!("→{n}"))
-                .unwrap_or_default(),
-        };
-        outln!(
-            "{:>3}  msgs={:<3} tools={:<3}  ask={:<50}  say={}",
-            r.get("n").and_then(Value::as_u64).unwrap_or(0),
-            r.get("message_count").and_then(Value::as_u64).unwrap_or(0),
-            r.get("tools")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0),
-            render::clip(
-                render::strip_envelope(r.get("last_user").and_then(Value::as_str).unwrap_or("")),
-                50,
-            ),
-            answer,
-        );
-    }
+    outln!("{}", render::request_summary(shown));
     Ok(())
 }
 
@@ -1067,6 +1192,7 @@ async fn main() -> Result<()> {
         "spawn" => cmd_spawn(&args, &api).await,
         "say" => cmd_say(&args, &api).await,
         "state" => cmd_state(&api).await,
+        "watch" => cmd_watch(&args, &api).await,
         "history" => cmd_history(&args, &api).await,
         "logs" => cmd_logs(&args, &h),
         "requests" => cmd_requests(&args, &h).await,

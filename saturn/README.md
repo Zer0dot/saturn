@@ -12,45 +12,47 @@ cargo run -- "Summarize the files in this directory"
 # Run in server-only mode (interact via HTTP API)
 cargo run
 
-# Select a model
-cargo run -- -m haiku "Calculate 2+2"
-cargo run -- -m opus "Design a system architecture"
+# Pick the tier the root agent runs on
+cargo run -- --default-model powerful "Design a system architecture"
 ```
 
 ## CLI Usage
 
 ```
-Usage: saturn [-q|--quiet] [-m model] [-p port] [message]
+Usage: saturn [-q|--quiet] [--default-model tier] [-p port] [--max-concurrent n] [message]
 
 Options:
-  -q, --quiet          Show only INFO level logs (hide DEBUG)
-  -m, --model <model>  Select model (default: sonnet)
-  -p, --port <port>    HTTP API port (default: 3000)
+  -q, --quiet              Show only INFO level logs (hide DEBUG)
+  --default-model <tier>   Default model tier: cheap, normal, powerful
+  -p, --port <port>        HTTP API port (default: 3000)
+  --max-concurrent <n>     Dispatcher concurrency cap for this run (>=1);
+                           overrides the saved setting, not persisted
 ```
 
 ### Model Selection
 
-Built-in aliases:
+The CLI selects a **tier**, not a model. Tiers map to concrete model ids in the
+`[tiers]` section of `saturn.toml`:
 
-| Alias   | Model              | Provider              |
-|---------|--------------------|-----------------------|
-| haiku   | claude-haiku-4-5   | Anthropic             |
-| sonnet  | claude-sonnet-4-6  | Anthropic             |
-| opus    | claude-opus-4-7    | Anthropic             |
-| kimi    | kimi-k2.6          | Moonshot AI (BYOK)    |
-
-The `kimi` alias points at `https://api.moonshot.ai/v1/`; provide your
-Moonshot key via the BYOK settings UI (`POST /api/v1/provider-keys
-{provider: "moonshot", value: "sk-..."}`) — no `saturn.toml` edit needed.
-
-You can also pass genai model names directly:
-
-```bash
-cargo run -- -m openai::gpt-4o "hello"
-cargo run -- -m ollama::llama3 "hello"
+```toml
+[tiers]
+cheap = "claude-haiku-4-5"      # defaults
+normal = "kimi-k2.6"
+powerful = "claude-opus-4-8"
 ```
 
-Or use custom aliases defined in `saturn.toml` (see [Custom Model Providers](#custom-model-providers)).
+A tier value is any id in the built-in registry (`config/models.rs`), any
+`[models.*]` alias you define, or a namespaced genai name like
+`openai::gpt-4o`. There are no floating aliases — `agents.model` and the tier
+values must be concrete ids, so an agent pinned today keeps the model it was
+pinned to.
+
+Per-agent overrides go through the API (`model` on `POST`/`PUT /agents`) or the
+settings UI, not the CLI.
+
+Built-in Kimi models point at `https://api.moonshot.ai/v1/`; provide your
+Moonshot key via the BYOK settings UI (`POST /api/v1/provider-keys
+{provider: "moonshot", value: "sk-..."}`) — no `saturn.toml` edit needed.
 
 ## Configuration
 
@@ -93,7 +95,7 @@ max_connections = 10          # Connection pool size
 [dispatcher]
 poll_interval_ms = 500        # How often to check for ready agents
 max_concurrent = 5            # Max agents executing in parallel
-default_model = "normal"      # Default tier ("cheap" | "normal" | "powerful") or raw model ID
+default_model = "normal"      # Default tier: "cheap" | "normal" | "powerful" (nothing else)
 idle_timeout_secs = 60        # Auto-terminate idle agents after this
 
 [tools]
@@ -158,11 +160,11 @@ endpoint = "..."      # Custom API endpoint URL (optional)
 api_key_env = "..."   # Env var holding the API key (optional)
 ```
 
-Once defined, use the alias with `-m`:
+Once defined, point a tier at the alias (or set it per agent via the API):
 
-```bash
-cargo run -- -m kimi "Explain quantum computing"
-cargo run -- -m local "Summarize this file"
+```toml
+[tiers]
+normal = "local"
 ```
 
 #### Example: Kimi (Moonshot AI)
@@ -175,9 +177,9 @@ curl -X POST http://127.0.0.1:3000/api/v1/provider-keys \
   -H 'content-type: application/json' \
   --cookie '__Host-saturn_session=...' \
   -d '{"provider": "moonshot", "value": "sk-your-moonshot-key"}'
-
-cargo run -- -m kimi "Hello from Kimi!"
 ```
+
+Kimi ids are already the `normal` tier default, so nothing else is needed.
 
 To override the built-in (pin a newer model version, point at a private
 Moonshot deployment, or fall back to operator-env auth), add a
@@ -205,8 +207,9 @@ model_name = "llama3:70b"
 
 ```bash
 ollama serve  # start Ollama in another terminal
-cargo run -- -m local "Hello from Llama!"
 ```
+
+Then point a tier at `local` as above.
 
 #### Example: Groq
 

@@ -82,7 +82,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("                                 overrides the saved setting, not persisted");
         eprintln!();
         eprintln!("Tier mappings are configured in [tiers] section of saturn.toml.");
-        eprintln!("Default: cheap=haiku, normal=sonnet, powerful=opus.");
+        // Read from the defaults rather than restated, or it drifts silently.
+        let t = saturn::config::TiersConfig::default();
+        eprintln!(
+            "Default: cheap={}, normal={}, powerful={}.",
+            t.cheap, t.normal, t.powerful
+        );
         eprintln!();
         eprintln!("If message is provided, creates an agent and sends the message.");
         eprintln!("If no message, starts in server-only mode (send messages via API).");

@@ -26,6 +26,15 @@ pub fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// Canonical hyphenated UUID, the only id shape the runtime emits.
+fn looks_like_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes().iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -45,13 +54,19 @@ pub fn strip_envelope(text: &str) -> &str {
     if !lines.next().is_some_and(|l| l.starts_with("From: ")) {
         return text;
     }
-    let Some(type_pos) = text.find("\nType: ") else {
-        return text;
+    // Anchored to the third line: searching anywhere would let a body that
+    // happens to contain "Type: " swallow everything above it.
+    let after_from = match text.match_indices('\n').nth(1) {
+        Some((i, _)) => i,
+        None => return text,
     };
+    if !text[after_from + 1..].starts_with("Type: ") {
+        return text;
+    }
     // An empty body yields "", not the header: the caller renders that as
     // `(empty)`, whereas falling back would print the whole envelope.
-    match text[type_pos..].find("\n\n") {
-        Some(sep) => &text[type_pos + sep + 2..],
+    match text[after_from..].find("\n\n") {
+        Some(sep) => &text[after_from + sep + 2..],
         None => text,
     }
 }
@@ -72,7 +87,7 @@ fn sender_label(from: &str) -> String {
     }
 }
 
-/// One line per agent: `<id8>  <status>  <title>  [role=] [ws=] [model=] [err=]`.
+/// One line per agent: `<id8> <status> <title>` plus any of role/ws/model/err.
 pub fn agents(list: &[Value]) -> String {
     if list.is_empty() {
         return "(no agents)".to_string();
@@ -219,6 +234,119 @@ pub fn history(entries: &[Value], width: usize) -> String {
         }
     }
     out.join("\n")
+}
+
+/// One line per recorded mock-LLM call. `outcome` is externally tagged, so a
+/// scripted failure renders as `!<status>` rather than an empty answer.
+pub fn request_summary(records: &[Value]) -> String {
+    if records.is_empty() {
+        return "(the mock LLM has not been called)".to_string();
+    }
+    let mut out = Vec::with_capacity(records.len());
+    for r in records {
+        let outcome = r.get("outcome").unwrap_or(&Value::Null);
+        let said = if let Some(err) = outcome.get("error") {
+            format!("!{}", err.get("status").unwrap_or(&Value::Null))
+        } else if let Some(reply) = outcome.get("reply") {
+            // A turn may carry text *and* tool calls; showing only the text
+            // would hide the calls, which are the interesting half.
+            let names: Vec<&str> = reply
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(|t| str_at(t, "name")).collect())
+                .unwrap_or_default();
+            let text = str_at(reply, "text").map(|t| clip(t, 50));
+            match (text, names.is_empty()) {
+                (Some(t), true) => t,
+                (Some(t), false) => format!("{t} →{}", names.join(",")),
+                (None, false) => format!("→{}", names.join(",")),
+                (None, true) => String::new(),
+            }
+        } else {
+            "(no outcome recorded)".to_string()
+        };
+        out.push(format!(
+            "{:>3}  msgs={:<3} tools={:<3}  ask={:<50}  say={}",
+            r.get("n").and_then(Value::as_u64).unwrap_or(0),
+            r.get("message_count").and_then(Value::as_u64).unwrap_or(0),
+            r.get("tools")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0),
+            clip(strip_envelope(str_at(r, "last_user").unwrap_or("")), 50),
+            said,
+        ));
+    }
+    out.join("\n")
+}
+
+/// One line per SSE event: the name, then whichever of these fields the
+/// payload carries. Generic rather than per-event — every name here is a real
+/// field in `events.rs`, and every event must match at least one; both pinned.
+fn event_line_fields() -> &'static [&'static str] {
+    &[
+        "id",
+        "agent_id",
+        "title",
+        "status",
+        "to",
+        "msg_type",
+        "urgency",
+        "kind",
+        "skill_name",
+        "workstream",
+        "reason",
+        "provider",
+        "question",
+        "target_id",
+        "callback_id",
+        "fork_id",
+        "from",
+        "caller_id",
+        "asker_id",
+        "attached_by",
+        "tier",
+        "value",
+        "host",
+        "response",
+        "by_user_id",
+        "set_by_user_id",
+        "stopped",
+        "agents_cleared",
+        "paused_since",
+        "retrying",
+        "cause",
+        "error_message",
+        "detail",
+    ]
+}
+
+pub fn event_line(name: &str, data: &Value, width: usize) -> String {
+    let mut parts = Vec::new();
+    for f in event_line_fields() {
+        let Some(v) = data.get(*f) else { continue };
+        if v.is_null() {
+            continue;
+        }
+        let shown = match v.as_str() {
+            // Keyed on the value, not the field name: `to` carries a UUID
+            // too, and a full one eats most of the line.
+            Some(s) if looks_like_uuid(s) => short_id(s),
+            Some(s) => clip(s, 40),
+            None => clip(&v.to_string(), 40),
+        };
+        parts.push(format!("{f}={shown}"));
+    }
+    // `sender` is a typed object, not a flat string, on every message event.
+    if let Some(sender) = data.get("sender") {
+        let kind = str_at(sender, "kind").unwrap_or("?");
+        match str_at(sender, "id") {
+            Some(id) => parts.push(format!("from={kind}:{}", short_id(id))),
+            None => parts.push(format!("from={kind}")),
+        }
+    }
+    let line = format!("{name:28}  {}", parts.join(" "));
+    clip(line.trim_end(), width)
 }
 
 /// Label a tool call or response as `name#call_id`. With no name field the
@@ -395,6 +523,17 @@ mod tests {
         assert!(history(&entries, 200).contains("[INFO] parsing"));
     }
 
+    /// `Type:` must be the third line. Searching for it anywhere lets a body
+    /// that merely mentions it swallow every line above the match.
+    #[test]
+    fn a_body_mentioning_type_is_not_treated_as_a_header() {
+        let entries = vec![json!({
+            "role": "User",
+            "content": "[t]\nFrom: harness\nkeep this line\nType: bogus\n\ntail",
+        })];
+        assert!(history(&entries, 200).contains("keep this line"));
+    }
+
     #[test]
     fn an_envelope_with_an_empty_body_does_not_dump_its_header() {
         let entries = vec![json!({
@@ -420,6 +559,191 @@ mod tests {
             let out = history(&entries, 80);
             assert_eq!(out, format!("user [{want}] hello"), "from={from}");
         }
+    }
+
+    /// `outcome` is externally tagged, so the answer sits one level deeper
+    /// than it looks — reading `outcome.text` renders every call blank.
+    #[test]
+    fn request_summary_reads_text_through_the_outcome_tag() {
+        let rows = vec![json!({
+            "n": 1, "message_count": 2, "tools": ["bash"],
+            "last_user": "[t]\nFrom: harness (human user)\nType: Standard\n\nhello",
+            "outcome": { "reply": { "text": "Acknowledged.", "tool_calls": [] } },
+        })];
+        let out = request_summary(&rows);
+        assert!(out.contains("say=Acknowledged."), "got {out}");
+        assert!(out.contains("ask=hello"), "envelope stripped: {out}");
+    }
+
+    #[test]
+    fn request_summary_names_tool_calls_and_flags_failures() {
+        let rows = vec![
+            json!({
+                "n": 1,
+                "outcome": { "reply": { "tool_calls": [{ "name": "bash" }, { "name": "read_file" }] } },
+            }),
+            json!({ "n": 2, "outcome": { "error": { "status": 429, "body": "{}" } } }),
+        ];
+        let lines: Vec<String> = request_summary(&rows).lines().map(str::to_string).collect();
+        assert!(lines[0].contains("say=→bash,read_file"), "got {}", lines[0]);
+        assert!(lines[1].contains("say=!429"), "got {}", lines[1]);
+    }
+
+    #[test]
+    fn event_line_names_the_event_and_its_identifying_fields() {
+        let uuid = "9f1c2d3e-624c-4d67-9c1b-aaaabbbbcccc";
+        let out = event_line(
+            "agent.status_changed",
+            &json!({ "id": uuid, "status": "executing" }),
+            200,
+        );
+        assert!(out.starts_with("agent.status_changed"), "got {out}");
+        assert!(out.contains("id=9f1c2d3e") && out.contains("status=executing"));
+        // The full UUID is noise on a one-line tail.
+        assert!(!out.contains(uuid));
+    }
+
+    /// `sender` is a typed object on every message event, so a flat field
+    /// scan alone would drop the one thing that says who sent it.
+    #[test]
+    fn event_line_flattens_the_typed_sender() {
+        let out = event_line(
+            "message.sent",
+            &json!({ "sender": { "kind": "user", "id": "abcdefgh-1111" }, "msg_type": "standard" }),
+            200,
+        );
+        assert!(out.contains("from=user:abcdefgh"), "got {out}");
+        let system = event_line(
+            "message.sent",
+            &json!({ "sender": { "kind": "system" } }),
+            200,
+        );
+        assert!(system.contains("from=system"), "got {system}");
+    }
+
+    /// `(variant, fields)` for every struct variant of `SystemEvent`, read
+    /// from the enum body only — scanning the whole file lets a field name
+    /// from a test literal masquerade as a real event field.
+    fn event_variants() -> Vec<(String, Vec<String>)> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../saturn/src/events.rs");
+        let src =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let body = src
+            .split_once("pub enum SystemEvent {")
+            .expect("SystemEvent enum")
+            .1
+            .split_once("\nimpl SystemEvent")
+            .expect("end of enum")
+            .0;
+
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for line in body.lines() {
+            let indent = line.len() - line.trim_start().len();
+            let t = line.trim_end();
+            if indent == 4 && t.ends_with('{') {
+                let name = t.trim().trim_end_matches(" {").to_string();
+                out.push((name, Vec::new()));
+            } else if indent == 8 {
+                if let Some((f, _)) = t.trim().split_once(':') {
+                    if let Some(last) = out.last_mut() {
+                        last.1.push(f.to_string());
+                    }
+                }
+            }
+        }
+        assert!(out.len() > 40, "parsed only {} variants", out.len());
+        out
+    }
+
+    /// Every allow-list field must be a real event field, matched as a whole
+    /// declaration — a substring check would pass `name` off `skill_name`.
+    #[test]
+    fn every_allow_list_field_is_declared_by_some_event() {
+        let declared: std::collections::HashSet<String> = event_variants()
+            .into_iter()
+            .flat_map(|(_, fields)| fields)
+            .collect();
+        for f in ["name", "type", "erro", "seq"] {
+            assert!(!declared.contains(f), "`{f}` is not an event field");
+        }
+        for f in event_line_fields() {
+            assert!(
+                declared.contains(*f),
+                "`{f}` is in the allow-list but no event declares it"
+            );
+        }
+    }
+
+    /// An event rendering as a bare name is unreadable — `watch` would show
+    /// that a setting changed without ever showing the new value.
+    #[test]
+    fn every_event_renders_at_least_one_field() {
+        let allow: std::collections::HashSet<&str> = event_line_fields().iter().copied().collect();
+        // Payload-only variants carry nothing worth putting on a tail line.
+        const NO_IDENTIFYING_FIELDS: &[&str] = &["StreamChunk", "ReasoningChunk"];
+
+        let bare: Vec<String> = event_variants()
+            .into_iter()
+            .filter(|(name, fields)| {
+                !NO_IDENTIFYING_FIELDS.contains(&name.as_str())
+                    && !fields.is_empty()
+                    && !fields.iter().any(|f| allow.contains(f.as_str()))
+            })
+            .map(|(name, _)| name)
+            .collect();
+        assert!(bare.is_empty(), "these render as a bare name: {bare:?}");
+    }
+
+    #[test]
+    fn event_line_shows_the_recipient_and_the_failure_text() {
+        let uuid = "6baaea34-5572-429f-829c-96684d79c18d";
+        let sent = event_line("message.sent", &json!({ "to": uuid }), 200);
+        // Shortened by value shape, not field name — `to` holds a UUID too.
+        assert!(sent.contains("to=6baaea34"), "got {sent}");
+        assert!(!sent.contains(uuid), "full UUID eats the line: {sent}");
+
+        let errored = event_line("agent.errored", &json!({ "error_message": "boom" }), 200);
+        assert!(errored.contains("error_message=boom"), "got {errored}");
+    }
+
+    #[test]
+    fn event_line_leaves_non_uuid_values_intact() {
+        let out = event_line(
+            "x",
+            &json!({ "title": "abcdefghijkl", "status": "idle" }),
+            200,
+        );
+        assert!(out.contains("title=abcdefghijkl"), "got {out}");
+        assert!(out.contains("status=idle"), "got {out}");
+    }
+
+    #[test]
+    fn event_line_skips_absent_and_null_fields() {
+        let out = event_line("x", &json!({ "id": "a", "status": null }), 200);
+        assert!(!out.contains("status="), "got {out}");
+    }
+
+    #[test]
+    fn request_summary_shows_text_and_tool_calls_together() {
+        let rows = vec![json!({
+            "n": 1,
+            "outcome": { "reply": { "text": "checking", "tool_calls": [{ "name": "bash" }] } },
+        })];
+        let out = request_summary(&rows);
+        assert!(out.contains("say=checking →bash"), "got {out}");
+    }
+
+    /// An unreadable record must say so — a blank answer is indistinguishable
+    /// from a reply the mock genuinely made.
+    #[test]
+    fn request_summary_flags_a_record_it_cannot_read() {
+        let out = request_summary(&[json!({ "n": 1 })]);
+        assert!(out.contains("say=(no outcome recorded)"), "got {out}");
+    }
+
+    #[test]
+    fn request_summary_reports_emptiness() {
+        assert_eq!(request_summary(&[]), "(the mock LLM has not been called)");
     }
 
     #[test]

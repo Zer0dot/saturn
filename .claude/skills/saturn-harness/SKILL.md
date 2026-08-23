@@ -6,17 +6,15 @@ argument-hint: "[what you want to verify]"
 
 # Saturn dev harness
 
-`harness/` is a third cargo root holding two binaries:
+`harness/` holds `mockllm` (an OpenAI-compatible provider that answers from a
+TOML script) and `saturnctl` (boots the real runtime against it). It reaches
+what `cargo test` can't: `main.rs` startup, the dispatcher loop, real HTTP/SSE,
+the MCP supervisor, scheduler ticks.
 
-- **`mockllm`** — an OpenAI-compatible provider that answers from a TOML script
-- **`saturnctl`** — boots the real Saturn runtime against it and drives the canvas
+Running it is allowed. Prefer it over the user's dev stack
+(`:3000`/`:3100`/`:8080`/`:9000`) — random ports, temp DB, no collision.
 
-This exists because `cargo test` can't reach `main.rs` startup, the dispatcher
-loop, real HTTP/SSE, the MCP supervisor, or scheduler ticks. The harness can.
-
-Running it is explicitly allowed. Prefer it over the user's dev stack
-(`:3000`/`:3100`/`:8080`/`:9000`) — the harness uses random ports and a temp DB
-and never collides with it.
+Full reference: `harness/README.md`.
 
 ## Quick start
 
@@ -24,16 +22,16 @@ and never collides with it.
 cargo build --manifest-path harness/Cargo.toml   # once
 H=./harness/target/debug/saturnctl
 
-$H up --fresh                 # builds saturn if needed, boots both, logs in
+$H up --fresh                 # builds saturn if stale, boots both, logs in
 $H spawn Scout --role researcher
 $H say Scout "hello"          # posts, then blocks until the canvas is quiet
 $H history Scout
 $H down --purge
 ```
 
-`up` takes ~30s cold (it builds the runtime), then each scenario is ~1s.
-State lives in `<repo-root>/.saturn-harness`; every verb finds it from any
-subdirectory. `--no-build` skips the cargo build when the binary is current.
+State lives in `<repo-root>/.saturn-harness`, found from any subdirectory.
+`--no-build` skips the runtime build; `SATURN_BIN` / `SATURN_HARNESS_DIR`
+override the binary and state dir.
 
 ## Commands
 
@@ -43,18 +41,23 @@ subdirectory. `--no-build` skips the cargo build when the binary is current.
 | `down [--purge]` · `status` | stop / inspect |
 | `spawn <title> [--role r] [--model m] [--prompt p]` | create an agent |
 | `say <agent> <text> [--priority] [--no-wait] [--timeout s] [--settle n]` | post, wait for quiet |
+| `watch [--until quiet] [--timeout s] [-n k] [--filter re] [--width c]` | tail the SSE stream |
 | `state` · `history <agent> [-n k] [--width c]` · `logs [-n k]` | read the canvas |
 | `requests [-n k] [--full]` | what the mock LLM was asked |
 | `api <METHOD> <path> [json]` | raw authenticated call — the escape hatch |
 
-`<agent>` takes a full id, an exact title, or an unambiguous id prefix.
-`SATURN_BIN` skips the build/repo lookup; `SATURN_HARNESS_DIR` moves the state dir.
-Every read verb is safe to pipe into `head`/`grep -q`.
+`<agent>` takes a full id, an exact title, or an unambiguous id prefix. Read
+verbs are safe to pipe into `head`/`grep -q`.
+
+**`say` and `watch` exit non-zero when they didn't reach their goal** — an
+errored agent, an unmet `-n`, a `--until quiet` timeout, a stream the runtime
+closed, a failed quiescence poll. Junk flags are rejected, not ignored. So
+`saturnctl watch … && assert` is safe; don't paper over it with `|| true`.
 
 ## Scripting agent behavior
 
-Turns match in file order; the first unconsumed turn whose guards pass wins,
-and an exhausted script falls through to `[default]`.
+First unconsumed turn whose guards pass wins; an exhausted script falls
+through to `[default]`.
 
 ```toml
 [[turn]]
@@ -68,13 +71,18 @@ match_system = "^Your role: researcher$"  # regex over the system prompt
 repeat = true                             # never consumed
 text = "The answer is 42."
 
+[[turn]]
+status = 429                              # 4xx/5xx only; fails like a provider
+
 [default]
 text = "Done."
 ```
 
-Scripting tool calls is the point: you don't need an LLM to *choose* the path
-you changed. Any tool, integration, schedule, or callback path can be driven
-directly. See `harness/scripts/` for worked examples.
+Scripting tool calls is the point — you don't need an LLM to *choose* the path
+you changed. Worked examples in `harness/scripts/`.
+
+`status` is the only way to reach retry/backoff/`reconnecting`/`errored`. The
+runtime retries `408`/`429`/`5xx`; anything else is fatal on the first hit.
 
 **Four things that will bite you:**
 
@@ -92,36 +100,31 @@ directly. See `harness/scripts/` for worked examples.
 ## Reading the prompt Saturn actually built
 
 `saturnctl requests --full` prints each request's **verbatim body** — system
-prompt, tool schemas, full history, `reasoning_effort`, `extra_body`. This is
-the fastest way to work on compaction, system-prompt addenda, tier/model
-resolution, per-model context overrides, or thinking params: the question stops
-being an inference about the code and becomes a grep.
-
-`requests` without `--full` is a one-line-per-call summary.
+prompt, tool schemas, full history, `reasoning_effort`, `extra_body`. For
+compaction, system-prompt addenda, tier/model resolution, per-model context
+overrides or thinking params, this turns an inference about the code into a
+grep. Without `--full` it's a one-line-per-call summary.
 
 ## What it cannot do (don't waste time trying)
 
-- **No UI verification.** Nothing renders or asserts the visualizer.
-- **No SSE assertions.** There is no `watch` verb; `api GET /events` would hang.
-- **No provider failures.** The mock always succeeds, so retry/backoff/
-  `reconnecting`/`errored` paths are undrivable.
-- **No mid-stream interrupts.** The SSE body is returned whole.
-- **No saved scenarios.** Every run is manual; nothing is regression-locked in
-  CI. The `harness` CI job runs the harness's *own* tests, not your scenario.
+- **No UI verification.** `watch` shows the events the visualizer consumes,
+  but nothing renders or asserts the UI itself.
+- **No mid-stream interrupts.** The SSE body is returned whole, so a failure
+  is always *before* the stream opens, never partway through one.
+- **No saved scenarios.** Every run is manual; the `harness` CI job runs the
+  harness's *own* tests, not your scenario.
 
 If a task needs one of these, say so rather than approximating it.
 
 ## Changing the harness
 
-Its own gate, from `harness/`:
+Gate from `harness/`:
 `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
-CI runs this as a third job alongside `workspace` and `runtime`.
 
-`harness/tests/genai_contract.rs` pins the wire format with a **real
-`genai::Client`**. Never replace it with assertions about the bytes the mock
-emits — that is exactly what let a bundled tool-call delta look correct while
-genai silently kept only the first call. If you touch `openai.rs`, verify the
-test still fails when the fix is reverted.
+Two invariants worth keeping:
 
-The harness must never depend on the `saturn` crate — it talks HTTP only, so it
-stays droppable from either open-source split.
+- `tests/genai_contract.rs` pins the wire format with a **real `genai::Client`**,
+  matched structurally. Assertions about the mock's own bytes are what let a
+  bundled tool-call delta look correct while genai kept only the first call.
+- The harness must never depend on the `saturn` crate — HTTP only, so it stays
+  droppable from either open-source split.

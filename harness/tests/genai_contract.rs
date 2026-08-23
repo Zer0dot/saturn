@@ -11,6 +11,40 @@ use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use saturn_harness::mock::{router, MockState};
 use saturn_harness::script::Script;
 
+/// The contract is only worth anything if it tests the client that ships,
+/// and nothing else makes the two pins move together.
+#[test]
+fn the_genai_pin_matches_the_runtime() {
+    let pin_in = |path: &str| -> Option<String> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        let src = std::fs::read_to_string(&p).ok()?;
+        Some(
+            src.lines()
+                .find(|l| l.trim_start().starts_with("genai "))
+                .unwrap_or_else(|| panic!("no genai dependency in {}", p.display()))
+                .split('"')
+                .nth(1)
+                .expect("genai pin is not a quoted version")
+                .to_string(),
+        )
+    };
+    let ours = pin_in("Cargo.toml").expect("our own Cargo.toml");
+    // Absent when the crate is split out from the monorepo; there is nothing
+    // to compare against then, and failing would be noise.
+    if let Some(runtime) = pin_in("../saturn/Cargo.toml") {
+        assert_eq!(
+            ours, runtime,
+            "harness genai pin must match the runtime's, or this file tests a client nobody ships"
+        );
+    }
+    // Equal requirements aren't equal builds: the roots have separate
+    // lockfiles, so a caret range could resolve two different genai versions.
+    assert!(
+        ours.starts_with('='),
+        "genai must be exact-pinned, got {ours:?}"
+    );
+}
+
 async fn client_for(script: &str) -> genai::Client {
     let state = Arc::new(MockState::new(Script::parse(script).unwrap(), None).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,6 +122,83 @@ async fn genai_reads_streamed_text() {
         }
     }
     assert_eq!(text, "hello from the mock");
+}
+
+/// Digit-free, so a status can only be observed structurally: matching on
+/// the rendered message would be satisfied by the mock's own echoed body.
+const NO_DIGITS: &str = r#"{"error":{"message":"scripted failure"}}"#;
+
+/// Structural, mirroring `saturn/src/executor/llm_retry.rs`: the status is
+/// recovered from `webc::Error::ResponseFailedStatus`, not from a string.
+fn oneshot_status(err: &genai::Error) -> Option<u16> {
+    match err {
+        genai::Error::WebModelCall { webc_error, .. }
+        | genai::Error::WebAdapterCall { webc_error, .. } => match webc_error {
+            genai::webc::Error::ResponseFailedStatus { status, .. } => Some(status.as_u16()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Saturn downcasts a boxed `genai::Error` out of the stream item to reach
+/// `HttpError`. Flatten that box and every scripted status silently
+/// reclassifies, so the shape — not the text — is what must be pinned.
+fn stream_status(err: &genai::Error) -> Option<u16> {
+    match err {
+        genai::Error::HttpError { status, .. } => Some(status.as_u16()),
+        genai::Error::WebStream { error, .. } => match error.downcast_ref::<genai::Error>() {
+            Some(inner) => stream_status(inner),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn genai_surfaces_a_scripted_status_on_the_streaming_path() {
+    for want in [400u16, 429, 503] {
+        let script = format!("[[turn]]\nstatus = {want}\nbody = '{NO_DIGITS}'\nrepeat = true");
+        let client = client_for(&script).await;
+        let req = ChatRequest::new(vec![ChatMessage::user("go")]);
+        let opts = ChatOptions::default().with_capture_tool_calls(true);
+
+        // The failure may surface at connect or as the first stream item.
+        let err = match client
+            .exec_chat_stream("gpt-4o-mini", req, Some(&opts))
+            .await
+        {
+            Err(e) => e,
+            Ok(started) => {
+                let mut stream = started.stream;
+                let mut found = None;
+                while let Some(event) = stream.next().await {
+                    if let Err(e) = event {
+                        found = Some(e);
+                        break;
+                    }
+                }
+                found.unwrap_or_else(|| panic!("status {want} never surfaced as an error"))
+            }
+        };
+        assert_eq!(
+            stream_status(&err),
+            Some(want),
+            "status not recoverable from the error shape: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn genai_surfaces_a_scripted_status_on_the_one_shot_path() {
+    let script = format!("[[turn]]\nstatus = 429\nbody = '{NO_DIGITS}'\nrepeat = true");
+    let client = client_for(&script).await;
+    let req = ChatRequest::new(vec![ChatMessage::user("go")]);
+    let err = client
+        .exec_chat("gpt-4o-mini", req, None)
+        .await
+        .expect_err("a scripted 429 must not read as success");
+    assert_eq!(oneshot_status(&err), Some(429), "got {err:?}");
 }
 
 #[tokio::test]

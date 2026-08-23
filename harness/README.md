@@ -24,7 +24,7 @@ saturnctl down --purge
 ```
 
 ```
-user [user:49d5233c-624c-4d67…] hello there
+user [harness] hello there
 asst [self] Acknowledged.
 ```
 
@@ -83,21 +83,61 @@ Unknown keys, bad regexes, non-JSON tool `arguments`, and replies with no
 content are rejected at load — for `[[turn]]` and `[default]` alike — so a
 typo is a startup error, never a silently wrong run.
 
+### Failing like a provider
+
+A turn can fail instead of answering, which is the only way to reach the
+runtime's retry, backoff, `reconnecting`, and `errored` paths:
+
+```toml
+[[turn]]
+status = 429                 # 4xx or 5xx
+[[turn]]
+status = 429
+[default]
+text = "Recovered after retries."
+```
+
+```
+$ saturnctl say Flaky "survive this"
+badab007  idle          Flaky
+$ saturnctl requests
+  1  msgs=2   tools=45   ask=survive this                                        say=!429
+  2  msgs=2   tools=45   ask=survive this                                        say=!429
+  3  msgs=2   tools=45   ask=survive this                                        say=Recovered after retries.
+```
+
+`body` sets the response body; omitted, it's `{"error":{…}}` for whoever reads
+the record — Saturn classifies on the status alone, so the body doesn't change
+behaviour. Only 4xx/5xx are accepted: a 2xx would be an empty *success* that
+skips the reply-shape check, and 1xx gets rewritten to 500 on the wire.
+`status` can't be combined with `text`/`tool_calls`. `[default] status = …`
+fails everything, driving an agent all the way to `errored` — `say` then
+reports it and exits non-zero.
+
+Which statuses *retry* is the runtime's call, not the mock's: `408`, `429` and
+`5xx` back off and retry, everything else is fatal on the first hit. Script a
+`401` and you get `errored` immediately, with no `reconnecting` in between.
+
+Not reachable this way: a stream that opens and *then* fails mid-body. The
+mock returns each response whole, so every scripted failure happens before the
+stream starts.
+
 ## Inspecting what the runtime actually asked
 
 `mockllm` records every request. `saturnctl requests` summarises them:
 
 ```
-  1  msgs=2   tools=43   ask=please research the answer   say=→spawn_agent
-  2  msgs=4   tools=43   ask=please research the answer   say=Helper reported back: 42.
-  3  msgs=2   tools=43   ask=Find the answer.             say=The answer is 42.
+  1  msgs=2   tools=45   ask=please research the answer                          say=→spawn_agent
+  2  msgs=4   tools=45   ask=please research the answer                          say=Helper reported back: 42.
+  3  msgs=2   tools=45   ask=Find the answer.                                    say=The answer is 42.
 ```
 
 `--full` swaps the summary for each request's **verbatim body** — system
 prompt, tool schemas, full history, `reasoning_effort`, `extra_body` — which
 is the point: prompt-assembly bugs become a grep rather than an inference.
 `requests.jsonl` in the state dir holds every record, so a crashed run is
-still inspectable; the in-memory listing keeps the most recent 200.
+still inspectable; the in-memory listing keeps the most recent 200, and at
+most 32 MiB of them.
 
 ## Commands
 
@@ -108,11 +148,15 @@ still inspectable; the in-memory listing keeps the most recent 200.
 | `status` | Ports, pids, liveness |
 | `spawn <title> [--role r] [--model m] [--prompt p]` | Create an agent |
 | `say <agent> <text> [--priority] [--no-wait] [--timeout s] [--settle n]` | Post, then wait for quiet |
+| `watch [--until quiet] [--timeout s] [-n k] [--filter re] [--width c]` | Tail the SSE stream |
 | `state` | Agents, pending callbacks, integrations |
 | `history <agent> [-n k] [--width c]` | Compact transcript |
 | `logs [-n k]` | Tail `saturn.log` |
 | `requests [-n k] [--full]` | What the mock LLM was asked |
 | `api <METHOD> <path> [json]` | Raw authenticated call — the escape hatch |
+
+A bare `api` path is taken as relative to `/api/v1/`; pass a leading `/` to
+address the server root (`/health`).
 
 `<agent>` takes a full id, an unambiguous id prefix, or an exact title. Every
 read verb is safe to pipe into `head` or `grep -q`.
@@ -123,6 +167,52 @@ agent errored — errored agents count as settled (the runtime never
 redispatches them, so waiting would hang every later `say`) but they are
 reported, not swallowed. Quiescence means *no work in flight now*; a schedule
 due later leaves the canvas quiet.
+
+`watch` tails `GET /events` — the visualizer's entire input — one line per
+event. Run it in the background, then drive the canvas:
+
+```
+agent.spawned                 id=73bb6d4f title=Lead
+message.sent                  id=18bde86e to=73bb6d4f msg_type=standard urgency=normal from=user:353449c7
+agent.status_changed          id=73bb6d4f status=executing
+agent.history_updated         agent_id=73bb6d4f
+agent.stream_end              agent_id=73bb6d4f
+agent.history_updated         agent_id=73bb6d4f
+agent.spawned                 id=6b3c2e26 title=Helper
+message.sent                  id=c2bd757f to=6b3c2e26 msg_type=standard urgency=normal from=agent:73bb6d4f
+agent.history_updated         agent_id=73bb6d4f
+agent.stream_chunk            agent_id=73bb6d4f
+agent.stream_end              agent_id=73bb6d4f
+agent.history_updated         agent_id=73bb6d4f
+message.processed             id=18bde86e agent_id=73bb6d4f
+agent.status_changed          id=73bb6d4f status=idle
+agent.status_changed          id=6b3c2e26 status=executing
+agent.history_updated         agent_id=6b3c2e26
+agent.stream_chunk            agent_id=6b3c2e26
+agent.stream_end              agent_id=6b3c2e26
+agent.history_updated         agent_id=6b3c2e26
+message.processed             id=c2bd757f agent_id=6b3c2e26
+agent.status_changed          id=6b3c2e26 status=idle
+```
+
+That's the whole stream, unfiltered — `--filter` narrows it.
+
+`--until quiet` stops once the canvas settles, but only after at least one
+event — an idle canvas is the normal state when the tail starts, so exiting
+there would watch nothing. `--timeout` (default 30s) is always the backstop.
+
+A stop that didn't reach its goal is an error, so an assertion over the lines
+can't pass on a partial tail:
+
+| stop | exit |
+|---|---|
+| canvas went quiet (`--until quiet`) | 0 |
+| `-n` reached | 0 |
+| deadline, with no `--until quiet` and no `-n` | 0 — that's the whole request |
+| deadline, with `--until quiet` or an unmet `-n` | non-zero |
+| runtime closed the stream (it does this to force a resync when a subscriber lags) | non-zero |
+| quiescence polling itself failed | non-zero |
+| the runtime sent an event it couldn't serialize | non-zero |
 
 ## How it works
 

@@ -389,6 +389,79 @@ async fn a_large_body_run_is_bounded_by_bytes_not_just_count() {
     assert!(kept >= 1, "the newest record always survives");
 }
 
+/// Scripted failures are what make retry/backoff/`reconnecting`/`errored`
+/// reachable; the status has to survive to the wire on both paths.
+#[tokio::test]
+async fn a_scripted_status_fails_the_request_streaming_or_not() {
+    for stream in [false, true] {
+        let (base, _) = serve("[[turn]]\nstatus = 429\nrepeat = true").await;
+        let mut body = user("go");
+        body["stream"] = json!(stream);
+        let resp = chat(&base, body).await;
+
+        assert_eq!(resp.status(), 429, "stream={stream}");
+        // An error never opens a stream, even when one was requested.
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(ctype.starts_with("application/json"), "got {ctype}");
+        let v: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(v["error"]["type"], "scripted_error");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_request_is_still_recorded() {
+    let (base, _) = serve("[[turn]]\nstatus = 500").await;
+    chat(&base, user("boom")).await;
+    let rows: Value = reqwest::get(format!("{base}/__requests"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "a failure must not vanish from the record");
+    assert_eq!(rows[0]["last_user"], "boom");
+    assert_eq!(rows[0]["outcome"]["error"]["status"], 500);
+}
+
+/// The success arm's shape is what `render::request_summary` reads. Renaming
+/// a field here blanks every `saturnctl requests` line, and the renderer's
+/// own tests use hand-written fixtures that would not notice.
+#[tokio::test]
+async fn a_successful_record_keeps_the_shape_the_renderer_reads() {
+    let (base, _) = serve(
+        r#"
+        [[turn]]
+        text = "answered"
+        [[turn.tool_calls]]
+        name = "bash"
+        arguments = '{}'
+        "#,
+    )
+    .await;
+    chat(&base, user("go")).await;
+
+    let rows: Value = reqwest::get(format!("{base}/__requests"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply = &rows[0]["outcome"]["reply"];
+    assert_eq!(reply["text"], "answered");
+    assert_eq!(reply["tool_calls"][0]["name"], "bash");
+
+    // The renderer must actually read this record, not a fixture shaped like it.
+    let summary = saturn_harness::render::request_summary(rows.as_array().unwrap());
+    assert!(summary.contains("say=answered →bash"), "got {summary}");
+}
+
 #[tokio::test]
 async fn call_ids_are_unique_across_turns() {
     let (base, _) = serve(
@@ -455,6 +528,32 @@ async fn models_endpoint_lists_the_mock_so_discovery_probes_do_not_fail() {
         .await
         .unwrap();
     assert_eq!(body["data"][0]["id"], "mock");
+}
+
+/// "The runtime sent something unreadable" is the case the recorder matters
+/// most for; returning 400 without recording leaves `requests` empty.
+#[tokio::test]
+async fn a_rejected_request_is_still_recorded() {
+    let (base, _) = serve("").await;
+    // Valid JSON, wrong shape — what a genai bump would actually produce.
+    chat(
+        &base,
+        json!({ "model": "mock", "messages": "not-an-array" }),
+    )
+    .await;
+
+    let rows: Value = reqwest::get(format!("{base}/__requests"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "a rejected request must not vanish");
+    assert!(rows[0]["rejected"].is_string(), "got {:?}", rows[0]);
+    assert!(rows[0]["request_raw"]
+        .as_str()
+        .is_some_and(|s| s.contains("not-an-array")));
 }
 
 #[tokio::test]

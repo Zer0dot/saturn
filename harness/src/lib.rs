@@ -6,6 +6,8 @@ pub mod mock;
 pub mod openai;
 pub mod render;
 pub mod script;
+pub mod sse;
+pub mod watch;
 
 /// The script `saturnctl up` writes when given no `--script`. Lives here, not
 /// in the binary, so a test can hold the compiled-in copy against the file.

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::openai::{self, ChatRequest};
-use crate::script::Script;
+use crate::script::{Outcome, Script};
 
 /// A poisoned lock means some other request panicked mid-record; the data is
 /// still coherent, and killing the mock for the rest of the run is worse.
@@ -89,7 +89,11 @@ impl MockState {
                 // concurrent agents and corrupt the JSONL.
                 line.push('\n');
                 use std::io::Write;
-                let _ = f.write_all(line.as_bytes());
+                if let Err(e) = f.write_all(line.as_bytes()) {
+                    // Silence here would look like "the request never happened".
+                    eprintln!("mockllm: recording to disk failed: {e}");
+                    r.file = None;
+                }
             }
         }
         r.retained_bytes += bytes;
@@ -223,30 +227,34 @@ async fn chat_completions(
     State(state): State<std::sync::Arc<MockState>>,
     body: String,
 ) -> Response {
+    // A rejected request is recorded too: "the runtime sent something the
+    // mock couldn't read" is exactly what the recorder exists to show, and
+    // returning first would leave `saturnctl requests` empty.
+    let reject = |state: &MockState, why: String| -> Response {
+        state.record(json!({
+            "model": Value::Null,
+            "rejected": why,
+            "request_raw": body,
+        }));
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": format!("bad request: {why}") } })),
+        )
+            .into_response()
+    };
+
     let raw: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": { "message": format!("bad request: {e}") } })),
-            )
-                .into_response()
-        }
+        Err(e) => return reject(&state, e.to_string()),
     };
     let req: ChatRequest = match serde_json::from_value(raw.clone()) {
         Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": { "message": format!("bad request: {e}") } })),
-            )
-                .into_response()
-        }
+        Err(e) => return reject(&state, e.to_string()),
     };
 
     let system = req.system_text();
     let last_user = req.last_user_text();
-    let reply = lock(&state.script).next_reply(&system, &last_user);
+    let outcome = lock(&state.script).next_outcome(&system, &last_user);
 
     // `request` is the verbatim body: tool schemas, thinking params and
     // `extra_body` are exactly the prompt-assembly bugs this recording exists
@@ -258,11 +266,21 @@ async fn chat_completions(
         "system": summarize(&system),
         "last_user": summarize(&last_user),
         "request": raw,
-        "reply": reply,
+        "outcome": outcome,
     }));
     // Unique per request: reused ids would only ever exercise Saturn's
     // duplicate-call_id path.
     let id = format!("mock-{n}");
+
+    let reply = match outcome {
+        Outcome::Reply(r) => r,
+        // Errors answer the same way whether or not the caller asked to
+        // stream — a provider that rejects a request never opens a stream.
+        Outcome::Error { status, body } => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return (code, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+        }
+    };
 
     if !req.stream {
         return Json(openai::completion(&req.model, &id, &reply)).into_response();

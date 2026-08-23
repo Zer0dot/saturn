@@ -26,14 +26,19 @@ serde_json = "1"
 toml = "0.8"
 regex = "1"
 # Loopback-only: no TLS backend needed, which keeps the build light.
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# `stream` is for tailing the runtime's SSE endpoint.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 anyhow = "1"
 
 [dev-dependencies]
 tempfile = "3"
 # Pinned to the runtime's version: the mock's whole job is to satisfy this
 # exact client, and a bump has already silently broken parallel tool calls.
-genai = "=0.7.0-beta.14"
+genai = "=0.7.0-beta.18"
 futures = "0.3"
 
 [[bin]]
