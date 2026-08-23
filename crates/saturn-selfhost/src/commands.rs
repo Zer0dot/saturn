@@ -867,6 +867,11 @@ fn rotate_prev_log(path: &Path) {
 /// Re-pull the image to the latest published bytes (rootfs swapped, `/data`
 /// volume untouched — it's a host dir, not part of the rootfs).
 pub fn update(cfg: &Config) -> Result<()> {
+    // The re-pull deletes the rootfs the running guest is served from over
+    // virtiofs — updating under a live VM would yank its root filesystem.
+    if host_runtime(cfg).is_running() {
+        anyhow::bail!("saturn is running — run `saturn down` first, then `saturn update`");
+    }
     println!("pulling {}…", cfg.image);
     let pulled =
         crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir, &cfg.image_version_file());
@@ -1967,6 +1972,18 @@ mod tests {
         assert!(s.starts_with("warning:"), "{s}");
         assert!(s.contains("dns broke"));
         assert!(s.contains("install.sh"));
+    }
+
+    #[test]
+    fn update_bails_while_the_vm_is_running() {
+        let dir = tmp_scratch();
+        let mut cfg = test_cfg();
+        cfg.run_dir = dir.clone();
+        // This test's own pid is provably alive; 0 start-time skips the
+        // recycled-pid check.
+        std::fs::write(dir.join("vm.pid"), format!("{} 0", std::process::id())).unwrap();
+        let err = update(&cfg).unwrap_err();
+        assert!(err.to_string().contains("saturn down"), "{err}");
     }
 
     #[test]
