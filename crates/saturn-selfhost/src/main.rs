@@ -20,6 +20,7 @@ mod preflight;
 mod proc;
 mod runtime;
 mod secrets;
+mod selfupdate;
 mod userns;
 
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use config::Config;
 #[command(
     name = "saturn-selfhost",
     about = "Run Saturn locally in a microVM",
-    // -V/--version reports the *image*, not this binary — so clap's built-in
+    // -V/--version includes the pulled image's version, so clap's built-in
     // (which can only print a static string) is replaced by the flags below.
     disable_version_flag = true
 )]
@@ -82,8 +83,8 @@ struct Cli {
     /// the `codex` CLI (overrides SATURN_CODEX_OAUTH; on by default).
     #[arg(long = "no-codex-oauth", global = true)]
     no_codex_oauth: bool,
-    /// Print the installed image's version (recorded at pull, refreshed by
-    /// `update`).
+    /// Print the launcher's own version and the installed image's version
+    /// (recorded at pull, refreshed by `update`).
     #[arg(short = 'V', long, global = true)]
     version: bool,
     /// Print this launcher binary's own version.
@@ -111,7 +112,7 @@ enum Command {
         #[arg(short = 'f', long)]
         follow: bool,
     },
-    /// Re-pull the image to the latest published bytes.
+    /// Re-pull the image and self-update this launcher to the latest release.
     Update,
     /// Stop + delete persistent state and secrets (clean slate).
     Nuke,
@@ -143,7 +144,7 @@ fn main() -> Result<()> {
 
     // After cfg resolution: the record lives beside the rootfs the cfg locates.
     if cli.version {
-        println!("{}", commands::image_version_report(&cfg));
+        println!("{}", commands::full_version_report(&cfg));
         return Ok(());
     }
 

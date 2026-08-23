@@ -38,6 +38,10 @@ serde_json = "1"
 futures-util = "0.3.32"
 # Byte-accurate pull progress bar; auto-hides off a TTY. Verified on crates.io (indicatif 0.18.4).
 indicatif = "0.18"
+# Launcher self-update release downloads, rustls only. Verified on crates.io (reqwest 0.12).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+# SHA256SUMS verification for downloaded assets. Verified on crates.io (sha2 0.10).
+sha2 = "0.10"
 # Open the URL in the user's browser after boot; handles WSL via is-wsl. Verified on crates.io (open 5.3.5).
 open = "5"
 # Process liveness/signalling for the VM pidfile lifecycle. Verified on crates.io (libc 0.2.186).

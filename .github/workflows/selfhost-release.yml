@@ -269,9 +269,12 @@ jobs:
           chmod +x saturn-x86_64.AppImage
           SATURN_NO_OPEN=1 timeout 600 ./saturn-x86_64.AppImage up --port 18080
           curl -fsS http://localhost:18080/health
-          ./saturn-x86_64.AppImage status
-          # Only when the labeled release image was pulled: -V must surface the
-          # baked image version, --launcher-version this build's own.
+          # Wiring asserts, any event (PR runs have no version input): status
+          # and -V must both name this binary's own launcher version.
+          ver=$(./saturn-x86_64.AppImage --launcher-version | sed 's/^saturn-selfhost //')
+          ./saturn-x86_64.AppImage status | grep -Fx "launcher : ${ver}"
+          ./saturn-x86_64.AppImage -V | grep -Fx "saturn-selfhost ${ver}"
+          # Release-only equality against the dispatched version input.
           if [ -n "${RELEASE_IMAGE}" ]; then
             ./saturn-x86_64.AppImage -V | grep -Fx "saturn image ${RELEASE_VERSION}"
             ./saturn-x86_64.AppImage --launcher-version | grep -Fx "saturn-selfhost ${RELEASE_VERSION}"
@@ -285,12 +288,23 @@ jobs:
           tar -xzf saturn-x86_64.tar.gz
           SATURN_NO_OPEN=1 timeout 300 ./saturn/AppRun up --port 18080
           curl -fsS http://localhost:18080/health
-          # Same version asserts as the AppImage leg — this artifact ships too.
+          # Same asserts as the AppImage leg — this artifact ships too.
+          ver=$(./saturn/AppRun --launcher-version | sed 's/^saturn-selfhost //')
+          ./saturn/AppRun status | grep -Fx "launcher : ${ver}"
+          ./saturn/AppRun -V | grep -Fx "saturn-selfhost ${ver}"
           if [ -n "${RELEASE_IMAGE}" ]; then
             ./saturn/AppRun -V | grep -Fx "saturn image ${RELEASE_VERSION}"
             ./saturn/AppRun --launcher-version | grep -Fx "saturn-selfhost ${RELEASE_VERSION}"
           fi
           ./saturn/AppRun down
+          # Live self-update path, after down: update re-extracts the rootfs
+          # the running guest is served from. This build outversions the
+          # latest published release, so the flow must land on "is current".
+          # Capture-then-grep so update's own exit code isn't pipe-masked.
+          if [ -n "${RELEASE_IMAGE}" ]; then
+            out=$(./saturn/AppRun update)
+            echo "${out}" | grep -F "launcher ${RELEASE_VERSION} is current"
+          fi
       - name: Guest console log
         if: always()
         run: cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/saturn-selfhost/vm.log" || true

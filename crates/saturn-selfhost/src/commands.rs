@@ -588,6 +588,8 @@ pub fn up(cfg: &Config) -> Result<()> {
         );
     }
 
+    warn_on_version_skew(cfg);
+
     // First run creates the /data ext4 image; later runs reuse it (persistent)
     // and `--size` can grow it in place before boot.
     crate::disk::ensure_ext4(&cfg.data_image(), cfg.data_size_gib)?;
@@ -741,7 +743,14 @@ pub fn status(cfg: &Config) -> Result<()> {
     );
     println!("image    : {}", cfg.image);
     println!("version  : {}", status_version(cfg));
+    println!("{}", launcher_line());
+    warn_on_version_skew(cfg);
     Ok(())
+}
+
+/// The status line the release smoke greps verbatim (`launcher : <ver>`).
+fn launcher_line() -> String {
+    format!("launcher : {}", env!("SATURN_VERSION"))
 }
 
 /// Version line for `status`: the version recorded at pull time, else the image
@@ -757,7 +766,7 @@ fn recorded_image_version(cfg: &Config) -> Option<String> {
     (!v.is_empty()).then(|| v.to_string())
 }
 
-/// The `-V` report: the installed image's version, recorded at pull/update.
+/// The image line of the `-V` report: recorded at pull, refreshed by update.
 pub fn image_version_report(cfg: &Config) -> String {
     match recorded_image_version(cfg) {
         Some(v) => format!("saturn image {v}"),
@@ -859,10 +868,100 @@ fn rotate_prev_log(path: &Path) {
 /// volume untouched — it's a host dir, not part of the rootfs).
 pub fn update(cfg: &Config) -> Result<()> {
     println!("pulling {}…", cfg.image);
-    let version =
-        crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir, &cfg.image_version_file())?;
-    println!("updated → {} (image {version})", cfg.image_dir.display());
-    Ok(())
+    let pulled =
+        crate::image::pull_and_unpack(&cfg.image, &cfg.image_dir, &cfg.image_version_file());
+    if let Ok(version) = &pulled {
+        println!("updated → {} (image {version})", cfg.image_dir.display());
+    }
+    let (line, is_warning, out) = update_flow(pulled, || {
+        crate::selfupdate::self_update(env!("SATURN_VERSION"))
+    });
+    if is_warning {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+    out
+}
+
+/// `update`'s decision core: the self-update runs regardless of the pull
+/// result (launcher repair must not depend on the registry), and the pull
+/// error is what the command returns.
+fn update_flow(
+    pulled: Result<String>,
+    self_update: impl FnOnce() -> Result<crate::selfupdate::Outcome>,
+) -> (String, bool, Result<()>) {
+    let result = self_update();
+    let is_warning = result.is_err();
+    (selfupdate_summary(&result), is_warning, pulled.map(|_| ()))
+}
+
+/// One printable line per outcome; an Err is loud but never fails `update`.
+fn selfupdate_summary(result: &Result<crate::selfupdate::Outcome>) -> String {
+    use crate::selfupdate::Outcome;
+    match result {
+        Ok(Outcome::Updated { from, to }) => {
+            format!("launcher updated {from} → {to} (takes effect on the next saturn command)")
+        }
+        Ok(Outcome::UpToDate { version }) => format!("launcher {version} is current"),
+        Ok(Outcome::Brew) => "launcher is Homebrew-managed — run `brew upgrade saturn`".into(),
+        Ok(Outcome::ExtractAndRun) => format!(
+            "running from an extracted AppImage — self-update can't verify the install \
+             target; reinstall: curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
+            crate::selfupdate::REPO
+        ),
+        Ok(Outcome::Unmanaged) => {
+            "launcher is not a release install — skipping launcher self-update".into()
+        }
+        Ok(Outcome::UnsupportedPlatform) => {
+            "no launcher release asset for this platform — skipping self-update".into()
+        }
+        Err(e) => format!(
+            "warning: launcher self-update failed: {e:#} — retry `saturn update` later, or \
+             reinstall: curl -fsSL https://raw.githubusercontent.com/{}/main/install.sh | bash",
+            crate::selfupdate::REPO
+        ),
+    }
+}
+
+/// The `-V` report: the launcher's own version plus the image line.
+pub fn full_version_report(cfg: &Config) -> String {
+    format!(
+        "saturn-selfhost {}\n{}",
+        env!("SATURN_VERSION"),
+        image_version_report(cfg)
+    )
+}
+
+/// Some(warning) when this launcher provably predates the pulled image.
+pub fn version_skew_warning(launcher: &str, image: &str) -> Option<String> {
+    let l = crate::selfupdate::parse_version(launcher)?;
+    let i = crate::selfupdate::parse_version(image)?;
+    (l < i).then(|| {
+        format!(
+            "warning: launcher {launcher} is older than image {image} — run \
+             `saturn update` to update both"
+        )
+    })
+}
+
+/// Dev builds are exempt: their crate version lags releases by design.
+fn skew_line(is_release: bool, launcher: &str, image: Option<&str>) -> Option<String> {
+    if !is_release {
+        return None;
+    }
+    version_skew_warning(launcher, image?)
+}
+
+fn warn_on_version_skew(cfg: &Config) {
+    let image = recorded_image_version(cfg);
+    if let Some(w) = skew_line(
+        crate::selfupdate::is_release_install(),
+        env!("SATURN_VERSION"),
+        image.as_deref(),
+    ) {
+        eprintln!("{w}");
+    }
 }
 
 /// A `data_dir` we must never `remove_dir_all`: a relative path (resolves against
@@ -1841,6 +1940,93 @@ mod tests {
         // A blank record reads as absent, not as an empty version.
         std::fs::write(cfg.image_version_file(), "  \n").unwrap();
         assert_eq!(status_version(&cfg), "latest");
+    }
+
+    #[test]
+    fn selfupdate_summary_covers_every_outcome_and_stays_nonfatal() {
+        use crate::selfupdate::Outcome;
+        let s = selfupdate_summary(&Ok(Outcome::Updated {
+            from: "0.2.15".into(),
+            to: "0.2.18".into(),
+        }));
+        assert_eq!(
+            s,
+            "launcher updated 0.2.15 → 0.2.18 (takes effect on the next saturn command)"
+        );
+        let s = selfupdate_summary(&Ok(Outcome::UpToDate {
+            version: "0.2.18".into(),
+        }));
+        assert_eq!(s, "launcher 0.2.18 is current");
+        assert!(selfupdate_summary(&Ok(Outcome::Brew)).contains("brew upgrade saturn"));
+        let s = selfupdate_summary(&Ok(Outcome::ExtractAndRun));
+        assert!(s.contains("extracted AppImage"));
+        assert!(s.contains("install.sh"), "remedy must match the Err arm's");
+        assert!(selfupdate_summary(&Ok(Outcome::Unmanaged)).contains("not a release install"));
+        assert!(selfupdate_summary(&Ok(Outcome::UnsupportedPlatform)).contains("no launcher"));
+        let s = selfupdate_summary(&Err(anyhow::anyhow!("dns broke")));
+        assert!(s.starts_with("warning:"), "{s}");
+        assert!(s.contains("dns broke"));
+        assert!(s.contains("install.sh"));
+    }
+
+    #[test]
+    fn update_flow_runs_selfupdate_despite_pull_failure_and_propagates_it() {
+        use std::cell::Cell;
+        let ran = Cell::new(false);
+        let (line, warn, out) = update_flow(Err(anyhow::anyhow!("registry down")), || {
+            ran.set(true);
+            Ok(crate::selfupdate::Outcome::UpToDate {
+                version: "0.2.18".into(),
+            })
+        });
+        assert!(ran.get(), "self-update must run even when the pull failed");
+        assert!(!warn);
+        assert_eq!(line, "launcher 0.2.18 is current");
+        assert!(out.is_err(), "the pull error must still fail the command");
+    }
+
+    #[test]
+    fn update_flow_warns_on_selfupdate_failure_without_failing() {
+        let (line, warn, out) = update_flow(Ok("0.2.18".into()), || Err(anyhow::anyhow!("boom")));
+        assert!(warn);
+        assert!(line.starts_with("warning:"));
+        assert!(out.is_ok(), "a self-update failure must not fail `update`");
+    }
+
+    #[test]
+    fn launcher_line_matches_the_smoke_grep_shape() {
+        let line = launcher_line();
+        assert!(line.starts_with("launcher : "), "{line}");
+        assert_eq!(line, format!("launcher : {}", env!("SATURN_VERSION")));
+    }
+
+    #[test]
+    fn skew_line_gates_on_release_install() {
+        assert!(skew_line(true, "0.2.15", Some("0.2.18")).is_some());
+        assert!(skew_line(false, "0.2.15", Some("0.2.18")).is_none());
+        assert!(skew_line(true, "0.2.15", None).is_none());
+    }
+
+    #[test]
+    fn full_version_report_carries_launcher_and_image_lines() {
+        let dir = tmp_scratch();
+        let mut cfg = test_cfg();
+        cfg.image_dir = dir.join("rootfs");
+        let report = full_version_report(&cfg);
+        let mut lines = report.lines();
+        assert!(lines.next().unwrap().starts_with("saturn-selfhost "));
+        assert!(lines.next().unwrap().starts_with("saturn image "));
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn version_skew_warns_only_when_launcher_is_older() {
+        assert!(version_skew_warning("0.2.15", "0.2.18").is_some());
+        assert!(version_skew_warning("0.2.18", "0.2.18").is_none());
+        assert!(version_skew_warning("0.3.0", "0.2.18").is_none());
+        // Unparseable versions (dev builds, unrecorded images) never warn.
+        assert!(version_skew_warning("dev", "0.2.18").is_none());
+        assert!(version_skew_warning("0.2.15", "unknown").is_none());
     }
 
     #[test]

@@ -3786,6 +3786,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -4128,7 +4129,9 @@ dependencies = [
  "oci-client",
  "oci-spec",
  "open",
+ "reqwest 0.12.28",
  "serde_json",
+ "sha2 0.10.9",
  "tar",
  "tokio",
 ]
