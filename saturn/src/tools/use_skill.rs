@@ -43,7 +43,7 @@ pub fn tool() -> Tool {
                 },
                 "inputs": {
                     "type": "object",
-                    "description": "Inputs object. Each key `k` substitutes the skill's `$k` placeholder; the whole object substitutes `$ARGUMENTS`. REQUIRED when the skill takes arguments (it declares an argument_hint or its body references `$` placeholders) — invoking such a skill with no inputs is rejected. Optional (and can be omitted) for skills that take no arguments. Check the skill's argument_hint via `read_skill`/`browse_skills`."
+                    "description": "Inputs object. Each key `k` substitutes the skill's `$k` placeholder; the whole object substitutes `$ARGUMENTS`. REQUIRED when the skill takes arguments (it declares an argument_hint or its body references `$` placeholders) — invoking such a skill with no inputs is rejected, as are inputs whose keys match none of the body's placeholders (they would all be dropped). Optional (and can be omitted) for skills that take no arguments. Check the skill's argument_hint via `read_skill`/`browse_skills`."
                 },
                 "mode": {
                     "type": "string",
@@ -59,8 +59,9 @@ pub fn tool() -> Tool {
         }))
 }
 
-/// Rejects empty `inputs` when the skill takes args (hint or `$`-placeholders);
-/// argless skills always pass. Returns the error, or `None` to proceed.
+/// Rejects empty `inputs` when the skill takes args (hint or `$`-placeholders),
+/// and non-empty inputs whose keys match none of the body's placeholders (the
+/// render would silently drop them all). Argless skills always pass.
 fn require_inputs_conflict(
     skill_name: &str,
     argument_hint: Option<&str>,
@@ -71,9 +72,13 @@ fn require_inputs_conflict(
         return None;
     }
     if invoke::inputs_are_empty(inputs) {
-        return Some(invoke::missing_inputs_error(skill_name, argument_hint));
+        return Some(invoke::missing_inputs_error(
+            skill_name,
+            argument_hint,
+            body,
+        ));
     }
-    None
+    invoke::unmatched_inputs_error(skill_name, body, inputs)
 }
 
 /// `background: true` only applies to fork modes — `inline` has no fork to
@@ -156,9 +161,14 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         ));
     }
 
-    if let Some(err) =
-        require_inputs_conflict(name, skill.argument_hint.as_deref(), &parsed.body, &inputs)
-    {
+    // Hint from the parsed file, not the DB row — same source as the body,
+    // so an out-of-band SKILL.md edit can't make gate and render disagree.
+    if let Some(err) = require_inputs_conflict(
+        name,
+        parsed.frontmatter.argument_hint.as_deref(),
+        &parsed.body,
+        &inputs,
+    ) {
         return ToolResult::Error(err);
     }
 
@@ -472,6 +482,33 @@ mod tests {
         // A bare-string $ARGUMENTS payload satisfies the gate.
         assert!(
             require_inputs_conflict("summarize", None, "Read $ARGUMENTS", &json!("the diff"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn require_inputs_gate_rejects_zero_match_keys() {
+        // Pins exec's second gate: non-empty inputs matching no placeholder.
+        let body = "Write $title with $content";
+        let err = require_inputs_conflict(
+            "write_memory",
+            None,
+            body,
+            &json!({"target_file": "f", "instruction": "i"}),
+        )
+        .expect("zero-match inputs must be rejected");
+        assert!(err.contains("$title, $content"));
+        // One matching key is enough; extras are fine.
+        assert!(require_inputs_conflict(
+            "write_memory",
+            None,
+            body,
+            &json!({"title": "t", "x": 1})
+        )
+        .is_none());
+        // $ARGUMENTS bodies accept arbitrary keys.
+        assert!(
+            require_inputs_conflict("s", None, "Read $ARGUMENTS", &json!({"whatever": 1}))
                 .is_none()
         );
     }

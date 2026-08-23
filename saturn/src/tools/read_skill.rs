@@ -68,7 +68,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "name": skill.name,
         "description": skill.description,
         "when_to_use": skill.when_to_use,
-        "argument_hint": skill.argument_hint,
+        // From the parsed file, matching the input gate + body — the DB row
+        // can lag an out-of-band SKILL.md edit and teach the wrong contract.
+        "argument_hint": parsed.frontmatter.argument_hint,
         "agent_invocable": !skill.disable_model_invocation,
         "effort": skill.effort,
         "body": parsed.body,

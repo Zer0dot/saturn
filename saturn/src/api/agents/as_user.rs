@@ -296,6 +296,20 @@ pub(super) async fn use_skill_as_user(
             )
         }
     };
+    // Hint from the parsed file, not the DB row — same source as the body,
+    // so an out-of-band SKILL.md edit can't make gate and render disagree.
+    let hint = parsed.frontmatter.argument_hint.as_deref();
+    if crate::skills::invoke::skill_takes_args(hint, &parsed.body)
+        && crate::skills::invoke::inputs_are_empty(&body.inputs)
+    {
+        let msg = crate::skills::invoke::missing_inputs_error(&body.name, hint, &parsed.body);
+        return error_response(StatusCode::BAD_REQUEST, "missing_inputs", &msg);
+    }
+    if let Some(msg) =
+        crate::skills::invoke::unmatched_inputs_error(&body.name, &parsed.body, &body.inputs)
+    {
+        return error_response(StatusCode::BAD_REQUEST, "unmatched_inputs", &msg);
+    }
     let rendered = crate::skills::invoke::render_body(&parsed.body, &body.inputs);
     let allowed = crate::skills::invoke::allowed_tools(&parsed.frontmatter);
 

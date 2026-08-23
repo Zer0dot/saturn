@@ -1440,19 +1440,19 @@ A **user** invokes a skill, hosted on agent `{id}`. This is the legitimate chann
 {
   "name": "reviewer",
   "inputs": { "diff": "…" },
-  "mode": "isolated"
+  "mode": "contextual"
 }
 ```
 - `name` (required): the skill to run.
-- `inputs` (optional object): substituted into the skill body — each key `k` fills `$k`, the whole object fills `$ARGUMENTS`.
-- `mode` (optional, default `"isolated"`): `isolated` = clean fork (no inherited history); `contextual` = fork inheriting the host agent's history. `inline` is **rejected** (`400 invalid_mode`) — it only makes sense inside an agent's own turn.
+- `inputs`: substituted into the skill body — each key `k` fills `$k`, the whole object fills `$ARGUMENTS`. Required when the skill takes arguments (declares an `argument_hint` or its body references `$` slots): omitted, `null`, `{}`, `[]`, or blank-string inputs are rejected (`400 missing_inputs`). If the body names `$k` slots and **none** of the supplied keys match (and the body has no `$ARGUMENTS`), the call is rejected (`400 unmatched_inputs`) — the render would silently drop every input; a non-blank bare string is accepted but only fills `$ARGUMENTS`, so it hits the same rejection against a named-slot body. Partial matches and extra keys are fine. Optional for argless skills (ignored if sent).
+- `mode` (optional, default `"contextual"`): `contextual` = fork inheriting the host agent's history; `isolated` = clean fork (no inherited history). `inline` is **rejected** (`400 invalid_mode`) — it only makes sense inside an agent's own turn.
 
 **Response:**
 ```json
 { "fork_id": "uuid", "callback_id": "uuid" }
 ```
 
-**Status:** 201, 400 (`invalid_mode` / `host_terminated` / `host_is_ephemeral_fork`), 403 (`user_invocation_disabled` — skill has `user-invocable: false`), 404 (`host_not_found` / `skill_not_found`), 401, 503 (`skills_disabled`), 500 (`fork_create_failed` / `setup_failed`).
+**Status:** 201, 400 (`invalid_mode` / `missing_inputs` / `unmatched_inputs` / `host_terminated` / `host_is_ephemeral_fork`), 403 (`user_invocation_disabled` — skill has `user-invocable: false`), 404 (`host_not_found` / `skill_not_found`), 401, 503 (`skills_disabled`), 500 (`read_failed` / `parse_failed` / `fork_create_failed` / `setup_failed`).
 
 **Behavior:** Forks the host with `asker = {kind: "user", id: current_user.id}`, seeds the rendered skill procedure as a `from_label='system'` row, pins a user-asker spawn callback, and queues a trigger as a `CallbackRequest`. Emits `agent.spawned`, `callback.created`, `message.sent`, `skill.invoked`. The fork answers with its ordinary turn output (no tool call); the result is persisted on the callback's `response_payload` and emitted as `user.callback_fulfilled` (or `user.callback_failed` if the fork dies first). Honors `user_invocable` but NOT `disable_model_invocation`. On setup failure the fork is rolled back via `lifecycle::terminate`. Bumps the host's per-attachment usage (if the skill is attached to it) and the skill's canvas-wide `last_used_at`.
 
@@ -1483,7 +1483,7 @@ The agent's loadout: attached skills with per-attachment metadata.
 
 Attach a skill to the agent's loadout as `attached_by: "user"`. User-made attachments are not detachable by the agent or its scout — only by the DELETE below. Appends a system-notice history row to the agent (SSE `agent.history_updated`) and emits `skill.attached`; the SKILLS prompt section reflects it at the agent's next compaction, `use_skill` immediately.
 
-**Response:** `201 {"status": "attached", "skill": name}` or `200 {"status": "already_attached", …}` (existing row untouched, its `attached_by` and usage counters preserved). **Status:** 201, 200, 404 (`agent/not_found` / `not_found` skill), 409 (`agent_terminated`), 400 (`agent_is_ephemeral_fork`), 401, 503, 500.
+**Response:** `201 {"status": "attached", "skill": name}` or `200 {"status": "already_attached", …}` (existing row untouched, its `attached_by` and usage counters preserved). **Status:** 201, 200, 404 (`agent_not_found` / `not_found` skill), 400 (`agent_terminated` / `agent_is_ephemeral_fork`), 401, 503, 500.
 
 ### DELETE /agents/{id}/skills/{name}
 

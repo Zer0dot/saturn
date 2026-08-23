@@ -28,6 +28,150 @@ fn self_msg(text: &str) -> ChatMessage {
     }
 }
 
+#[tokio::test]
+async fn exec_wires_missing_and_zero_match_input_gates() {
+    // Pins that `use_skill::exec` calls the input gates — the helper unit
+    // tests alone can't catch a dropped call site in exec.
+    use saturn::config::Config;
+    use saturn::credentials::CredentialKey;
+    use saturn::mcp::{McpSpawnConfig, McpSupervisor};
+    use saturn::skills::sync_wait;
+    use saturn::tools::{execute_tool, ToolContext, ToolResult};
+    use saturn::watcher::WatcherRuntime;
+    use std::collections::HashMap;
+    use tokio::sync::broadcast;
+
+    let pool = test_pool().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fm = saturn::skills::models::Frontmatter {
+        name: Some("write-memory".into()),
+        description: Some("d".into()),
+        ..Default::default()
+    };
+    let sidecar = saturn::skills::models::SaturnSidecar::default();
+    saturn::skills::storage::write_skill(
+        tmp.path(),
+        "write-memory",
+        &fm,
+        "Write $title with $content",
+        &sidecar,
+        false,
+    )
+    .unwrap();
+    let row = saturn::skills::index::skill_row_from_parts(
+        "write-memory",
+        &fm,
+        &sidecar,
+        "write-memory",
+        1,
+    );
+    db::upsert_skill(&pool, &row).await.unwrap();
+
+    let (tx, _rx) = broadcast::channel(64);
+    let mut config = Config::default();
+    config.skills.enabled = true;
+    config.skills.dir = tmp.path().display().to_string();
+    let resolved_tiers = config.resolve_tiers().unwrap();
+    let sandbox = saturn::tools::sandbox::SandboxPolicy::default();
+    let protected_paths = saturn::tools::protected::ProtectedPaths::default();
+    let credential_key = CredentialKey::from_secret("test-credential-key-at-least-32-bytes!");
+    let mcp = McpSupervisor::new(pool.clone(), McpSpawnConfig::default());
+    let watcher_runtime = WatcherRuntime::new();
+    let interrupt_map = saturn::InterruptMap::default();
+    let sync_parked = sync_wait::new_parked();
+    let injected_integrations = Vec::new();
+    let mcp_namespace_map: HashMap<String, (String, String)> = HashMap::new();
+    let ctx = ToolContext {
+        pool: &pool,
+        agent_id: "agent-1",
+        config: &config.tools,
+        workspace: &config.workspace,
+        limits: &config.limits,
+        skills: &config.skills,
+        mcp_config: &config.mcp,
+        api: &config.api,
+        events: &tx,
+        sandbox: &sandbox,
+        protected_paths: &protected_paths,
+        uploads_dir: "data/uploads",
+        injected_integrations: &injected_integrations,
+        resolved_tiers: &resolved_tiers,
+        workspace_dir: None,
+        shared_dir: None,
+        github: None,
+        github_config: &config.github,
+        credential_key: &credential_key,
+        mcp: &mcp,
+        mcp_namespace_map: &mcp_namespace_map,
+        ephemeral_parent_id: None,
+        is_skill_scout: false,
+        interrupt_map: &interrupt_map,
+        sync_parked: &sync_parked,
+        watcher_runtime: &watcher_runtime,
+    };
+
+    let args = serde_json::json!({
+        "name": "write-memory",
+        "inputs": {"target_file": "f", "instruction": "i"}
+    });
+    match execute_tool(&ctx, "use_skill", &args).await {
+        ToolResult::Error(e) => {
+            assert!(e.contains("$title, $content"), "must list slots: {e}");
+            assert!(e.contains("target_file"), "must list supplied keys: {e}");
+        }
+        _ => panic!("zero-match inputs must be rejected by exec"),
+    }
+    match execute_tool(
+        &ctx,
+        "use_skill",
+        &serde_json::json!({"name": "write-memory"}),
+    )
+    .await
+    {
+        ToolResult::Error(e) => assert!(e.contains("requires inputs"), "got: {e}"),
+        _ => panic!("missing inputs must be rejected by exec"),
+    }
+
+    // Desynced index: DB row claims a hint, SKILL.md is argless. The gate
+    // must follow the file — no "requires inputs" from the stale row.
+    let fm_disk = saturn::skills::models::Frontmatter {
+        name: Some("desync".into()),
+        description: Some("d".into()),
+        ..Default::default()
+    };
+    saturn::skills::storage::write_skill(
+        tmp.path(),
+        "desync",
+        &fm_disk,
+        "Just tidy up.",
+        &sidecar,
+        false,
+    )
+    .unwrap();
+    let mut fm_db = fm_disk.clone();
+    fm_db.argument_hint = Some("[stale-hint]".into());
+    let row = saturn::skills::index::skill_row_from_parts("desync", &fm_db, &sidecar, "desync", 1);
+    db::upsert_skill(&pool, &row).await.unwrap();
+    // Fork spawn may succeed or fail later; only the gate's verdict matters.
+    if let ToolResult::Error(e) =
+        execute_tool(&ctx, "use_skill", &serde_json::json!({"name": "desync"})).await
+    {
+        assert!(!e.contains("requires inputs"), "stale DB hint gated: {e}");
+    }
+
+    // read_skill must teach the same contract the gate enforces: the file's
+    // hint (absent), not the stale DB row's.
+    match execute_tool(&ctx, "read_skill", &serde_json::json!({"name": "desync"})).await {
+        ToolResult::Success(v) => assert!(
+            v["argument_hint"].is_null(),
+            "read_skill must surface the file hint, got: {}",
+            v["argument_hint"]
+        ),
+        ToolResult::Error(e) => panic!("read_skill failed: {e}"),
+        _ => panic!("read_skill returned an unexpected variant"),
+    }
+}
+
 #[test]
 fn skill_tools_are_registered() {
     let names = tools::builtin_tool_names();

@@ -780,6 +780,213 @@ async fn user_invocation_rejects_inline_mode() {
 }
 
 #[tokio::test]
+async fn user_invocation_rejects_zero_match_inputs() {
+    // Keys matching no body placeholder would all be dropped by the render —
+    // the fork would run with no inputs. Partial match / $ARGUMENTS pass.
+    let tmp = TempDir::new().unwrap();
+    let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+
+    create_skill_json(
+        &app,
+        &cookie,
+        serde_json::json!({
+            "name":"write-memory","description":"d","body":"Write $title with $content"
+        }),
+    )
+    .await;
+    create_skill_json(
+        &app,
+        &cookie,
+        serde_json::json!({
+            "name":"blob","description":"d","body":"Read $ARGUMENTS"
+        }),
+    )
+    .await;
+    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({
+                "name": "write-memory",
+                "inputs": {"target_file": "f", "instruction": "i"}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["code"], "unmatched_inputs");
+    let msg = body["error"].as_str().unwrap();
+    assert!(
+        msg.contains("$title, $content"),
+        "must list body placeholders"
+    );
+    assert!(msg.contains("target_file"), "must list supplied keys");
+
+    // One matching key (plus extras) passes.
+    let resp = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({
+                "name": "write-memory",
+                "inputs": {"title": "t", "extra": "x"}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // $ARGUMENTS bodies accept arbitrary keys.
+    let resp = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "blob", "inputs": {"whatever": 1}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Omitted inputs on an args-taking skill → 400 missing_inputs (REST
+    // mirrors the agent tool; a fork must never run with literal `$slots`).
+    let resp = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "write-memory"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "missing_inputs");
+
+    // A blank string carries no payload — it must not slip past the gate
+    // and render an empty $ARGUMENTS (or blank slots).
+    let resp = app
+        .clone()
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "write-memory", "inputs": ""}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "missing_inputs");
+
+    // A bare value only fills $ARGUMENTS, which this body lacks → 400.
+    let resp = app
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "write-memory", "inputs": "payload"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "unmatched_inputs");
+}
+
+#[tokio::test]
+async fn user_invocation_input_gate_follows_disk_not_db_row() {
+    // Desynced index: DB row claims a hint, SKILL.md on disk is argless.
+    // The gate must follow the file (same source as the rendered body).
+    let tmp = TempDir::new().unwrap();
+    let cfg = config_with_skills_dir(tmp.path());
+    let skills_dir = cfg.skills.dir.clone();
+    let (app, pool) = test_app_with_config(cfg).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+
+    let fm_disk = skills::models::Frontmatter {
+        name: Some("desync".into()),
+        description: Some("d".into()),
+        ..Default::default()
+    };
+    skills::storage::write_skill(
+        std::path::Path::new(&skills_dir),
+        "desync",
+        &fm_disk,
+        "Just tidy up.",
+        &skills::models::SaturnSidecar::default(),
+        false,
+    )
+    .unwrap();
+    let mut fm_db = fm_disk.clone();
+    fm_db.argument_hint = Some("[stale-hint]".into());
+    let row = skills::index::skill_row_from_parts(
+        "desync",
+        &fm_db,
+        &skills::models::SaturnSidecar::default(),
+        "desync",
+        1,
+    );
+    db::upsert_skill(&pool, &row).await.unwrap();
+
+    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+    let resp = app
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "desync"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "stale DB hint must not force inputs the file-derived render ignores"
+    );
+}
+
+#[tokio::test]
+async fn user_invocation_argless_skill_ignores_inputs() {
+    // An argless skill stays invocable with or without (ignored) inputs.
+    let tmp = TempDir::new().unwrap();
+    let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+
+    create_skill_json(
+        &app,
+        &cookie,
+        serde_json::json!({"name":"tidy","description":"d","body":"Just tidy up."}),
+    )
+    .await;
+    let host = db::create_agent(&pool, "host", None, None, None, None, None, None, false)
+        .await
+        .unwrap();
+
+    let resp = app
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/use_skill", host.id),
+            &cookie,
+            &serde_json::json!({"name": "tidy", "inputs": {"stray": 1}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn user_invocation_unknown_skill_404() {
     let tmp = TempDir::new().unwrap();
     let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;

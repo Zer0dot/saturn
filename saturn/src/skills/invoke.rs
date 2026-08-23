@@ -3,10 +3,28 @@
 //!
 //! `$`-substitution only (no positional `$0`/`$1`, no structured-inputs side
 //! channel): each `inputs` key `k` substitutes `$k`; `$ARGUMENTS` expands to
-//! the whole inputs object JSON-stringified (empty string if none).
+//! the whole inputs object JSON-stringified (empty string if none). Digit-led
+//! tokens (`$5`) are dollar amounts, never slots — all scanners agree.
 
 use super::models::Frontmatter;
 use serde_json::Value;
+
+/// End of the placeholder ident whose `$` sits at `dollar`, or `None` when no
+/// slot follows (bare `$`, digit-led `$5`). The single predicate every scanner
+/// shares — substitution, detection, and the input gates must agree.
+fn placeholder_end(bytes: &[u8], dollar: usize) -> Option<usize> {
+    let start = dollar + 1;
+    let mut end = start;
+    while end < bytes.len() {
+        let c = bytes[end];
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    (end > start && !bytes[start].is_ascii_digit()).then_some(end)
+}
 
 /// Map a skill's `effort` frontmatter to a Saturn tier name. `None` means no
 /// hint (caller falls back to its own model, as in `ask_agent`'s inherit).
@@ -49,26 +67,16 @@ pub fn render_body(body: &str, inputs: &Value) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() {
-                let c = bytes[end];
-                if c.is_ascii_alphanumeric() || c == b'_' {
-                    end += 1;
-                } else {
-                    break;
-                }
-            }
-            if end > start {
-                let ident = &body[start..end];
+            if let Some(end) = placeholder_end(bytes, i) {
+                let ident = &body[i + 1..end];
                 if let Some(val) = table.get(ident) {
                     out.push_str(val);
                     i = end; // skip past the token; do NOT re-scan `val`
                     continue;
                 }
             }
-            // Unknown identifier or bare `$`: emit it literally and advance
-            // one byte so the identifier (if any) is processed as plain text.
+            // Unknown identifier, digit-led token, or bare `$`: emit `$`
+            // literally and advance one byte so the rest reads as plain text.
             out.push('$');
             i += 1;
         } else {
@@ -144,33 +152,73 @@ pub fn allowed_tools(fm: &Frontmatter) -> Vec<String> {
     super::parser::coerce_string_list(&fm.allowed_tools)
 }
 
-/// Whether a skill body references a `$`-substitution placeholder. Uses the
-/// same single-pass scan as [`render_body`] so detection and substitution
-/// agree: `$` + 1+ `[A-Za-z0-9_]` chars is a placeholder; a bare `$` is not.
+/// Whether a skill body references a `$`-substitution placeholder — same
+/// predicate as [`render_body`], so detection and substitution agree.
 pub fn body_references_placeholders(body: &str) -> bool {
+    !body_placeholders(body).is_empty()
+}
+
+/// Distinct placeholder idents in a skill body, first-seen order.
+pub fn body_placeholders(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
+    let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() {
-                let c = bytes[end];
-                if c.is_ascii_alphanumeric() || c == b'_' {
-                    end += 1;
-                } else {
-                    break;
+            if let Some(end) = placeholder_end(bytes, i) {
+                let ident = &body[i + 1..end];
+                if !out.iter().any(|p| p == ident) {
+                    out.push(ident.to_string());
                 }
-            }
-            if end > start {
-                return true;
+                i = end;
+                continue;
             }
             i += 1;
         } else {
             i += 1;
         }
     }
-    false
+    out
+}
+
+/// Reject inputs that reach no placeholder: the body names `$k` slots, none of
+/// the supplied keys match, and there is no `$ARGUMENTS` to carry the object.
+/// `None` = proceed (incl. empty/absent inputs — the missing-inputs gate's case).
+pub fn unmatched_inputs_error(skill_name: &str, body: &str, inputs: &Value) -> Option<String> {
+    let placeholders = body_placeholders(body);
+    if placeholders.is_empty() || placeholders.iter().any(|p| p == "ARGUMENTS") {
+        return None;
+    }
+    let slots = || {
+        placeholders
+            .iter()
+            .map(|p| format!("${}", p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match inputs {
+        Value::Object(map) if !map.is_empty() => {
+            if map.keys().any(|k| placeholders.iter().any(|p| p == k)) {
+                return None;
+            }
+            let keys = map.keys().cloned().collect::<Vec<_>>().join(", ");
+            Some(format!(
+                "Skill '{}' received inputs matching none of its placeholders — the procedure \
+                 would run with every input dropped. Body placeholders: {}. Supplied keys: {}. \
+                 Use matching keys (extra keys are fine).",
+                skill_name,
+                slots(),
+                keys
+            ))
+        }
+        Value::Null | Value::Object(_) => None,
+        _ => Some(format!(
+            "Skill '{}' takes named inputs ({}) — a non-object value only fills `$ARGUMENTS`, \
+             which this skill's body never references. Pass an `inputs` object with matching keys.",
+            skill_name,
+            slots()
+        )),
+    }
 }
 
 /// Whether a skill "takes arguments": a non-empty `argument_hint` OR a body
@@ -181,24 +229,39 @@ pub fn skill_takes_args(argument_hint: Option<&str>, body: &str) -> bool {
     hint_present || body_references_placeholders(body)
 }
 
-/// Whether the caller supplied no usable inputs: absent, `null`, or an empty
-/// object. (An empty object carries no substitutions, so it's equivalent to
-/// "no inputs" for the arg-required gate.)
+/// Whether the caller supplied no usable inputs: absent, `null`, `{}`, `[]`,
+/// or a blank string — none carries a substitution or a `$ARGUMENTS` payload.
 pub fn inputs_are_empty(inputs: &Value) -> bool {
     match inputs {
         Value::Null => true,
         Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::String(s) => s.trim().is_empty(),
         _ => false,
     }
 }
 
 /// Actionable error for an args-taking skill invoked with no inputs. Surfaces
-/// the `argument_hint` (when present) so the caller knows what to supply.
-pub fn missing_inputs_error(skill_name: &str, argument_hint: Option<&str>) -> String {
+/// the `argument_hint`, or the body's `$slots` when no hint exists.
+pub fn missing_inputs_error(skill_name: &str, argument_hint: Option<&str>, body: &str) -> String {
     let hint = argument_hint.map(str::trim).filter(|h| !h.is_empty());
     let hint_clause = match hint {
         Some(h) => format!(" Expected arguments: {}.", h),
-        None => String::new(),
+        None => {
+            let placeholders = body_placeholders(body);
+            if placeholders.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Body placeholders: {}.",
+                    placeholders
+                        .iter()
+                        .map(|p| format!("${}", p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
     };
     format!(
         "Skill '{}' requires inputs but none were supplied.{} Pass an `inputs` object whose \
@@ -266,8 +329,10 @@ mod tests {
             render_body("Run `echo $HOME`", &json!({"diff": "x"})),
             "Run `echo $HOME`"
         );
-        // A dollar amount / digit token survives untouched when "5" isn't a key.
+        // A dollar amount / digit token is never a slot — even a "5" key
+        // doesn't substitute it (all scanners share the digit-led exclusion).
         assert_eq!(render_body("costs $5", &Value::Null), "costs $5");
+        assert_eq!(render_body("costs $5", &json!({"5": "9"})), "costs $5");
         // A real placeholder beside an unknown one still substitutes.
         assert_eq!(
             render_body("$HOME then $diff", &json!({"diff": "D"})),
@@ -313,6 +378,12 @@ mod tests {
         assert!(!body_references_placeholders("just $ alone"));
         assert!(!body_references_placeholders("end with $"));
         assert!(!body_references_placeholders("no placeholders at all"));
+        // Digit-led = dollar amount: a `$5`-only body is argless, so the
+        // missing-inputs gate can't force inputs that render would then drop.
+        assert!(!body_references_placeholders("costs $5"));
+        assert!(!skill_takes_args(None, "costs $5"));
+        // Digit exclusion is first-byte only: `$x5` / `$f_2` are slots.
+        assert_eq!(body_placeholders("use $x5 and $f_2"), vec!["x5", "f_2"]);
     }
 
     #[test]
@@ -328,29 +399,83 @@ mod tests {
     }
 
     #[test]
+    fn body_placeholders_ordered_deduped_digit_skipped() {
+        assert_eq!(
+            body_placeholders("Write $title: $content, re-check $title"),
+            vec!["title", "content"]
+        );
+        // `$5` is a dollar amount, not a slot; bare `$` is nothing.
+        assert_eq!(
+            body_placeholders("costs $5, just $ that"),
+            Vec::<String>::new()
+        );
+        assert_eq!(body_placeholders("Read $ARGUMENTS"), vec!["ARGUMENTS"]);
+    }
+
+    #[test]
+    fn unmatched_inputs_rejected_only_on_zero_match() {
+        let body = "Write $title with $content";
+        // Zero-match object → rejected, listing both sides.
+        let err = unmatched_inputs_error(
+            "write_memory",
+            body,
+            &json!({"target_file": "f", "instruction": "i"}),
+        )
+        .expect("zero-match inputs must be rejected");
+        assert!(err.contains("write_memory"));
+        assert!(err.contains("$title, $content"));
+        assert!(err.contains("target_file"));
+        // Partial match passes; extra keys stay legal.
+        assert!(unmatched_inputs_error("s", body, &json!({"title": "t", "extra": "x"})).is_none());
+        // `$ARGUMENTS` in the body carries the whole object — any keys pass.
+        assert!(unmatched_inputs_error("s", "Read $ARGUMENTS", &json!({"anything": 1})).is_none());
+        // No placeholders → nothing to match → pass (silent-ignore stays legal).
+        assert!(unmatched_inputs_error("s", "argless body", &json!({"k": "v"})).is_none());
+        // Digit-only token is not a slot, so no zero-match rejection either.
+        assert!(unmatched_inputs_error("s", "costs $5", &json!({"k": "v"})).is_none());
+        // Empty/absent inputs are the missing-inputs gate's case, not ours.
+        assert!(unmatched_inputs_error("s", body, &Value::Null).is_none());
+        assert!(unmatched_inputs_error("s", body, &json!({})).is_none());
+        // A bare value only fills $ARGUMENTS, which this body lacks → rejected.
+        let bare = unmatched_inputs_error("s", body, &json!("payload"))
+            .expect("bare value against named-only body must be rejected");
+        assert!(bare.contains("$ARGUMENTS"));
+        // …but it is fine when the body does reference $ARGUMENTS.
+        assert!(unmatched_inputs_error("s", "Read $ARGUMENTS", &json!("payload")).is_none());
+    }
+
+    #[test]
     fn inputs_emptiness() {
         assert!(inputs_are_empty(&Value::Null));
         assert!(inputs_are_empty(&json!({})));
         assert!(!inputs_are_empty(&json!({"k": "v"})));
-        // A bare string is a usable $ARGUMENTS payload — not empty.
+        // A non-blank string is a usable $ARGUMENTS payload — not empty.
         assert!(!inputs_are_empty(&json!("hello")));
+        assert!(!inputs_are_empty(&json!([1])));
+        // Blank/empty payloads carry nothing — the fork would run on "".
+        assert!(inputs_are_empty(&json!("")));
+        assert!(inputs_are_empty(&json!("   ")));
+        assert!(inputs_are_empty(&json!([])));
     }
 
     #[test]
-    fn missing_inputs_error_surfaces_hint_when_present() {
-        let with_hint = missing_inputs_error("release-notes", Some("[diff-source]"));
+    fn missing_inputs_error_surfaces_hint_or_slots() {
+        let with_hint = missing_inputs_error("release-notes", Some("[diff-source]"), "argless");
         assert!(with_hint.contains("release-notes"));
         assert!(with_hint.contains("requires inputs"));
         // The argument_hint must be surfaced so the caller knows what to pass.
         assert!(with_hint.contains("[diff-source]"));
         assert!(with_hint.contains("Expected arguments"));
 
-        // No hint (placeholder-only skill): still actionable, no dangling clause.
-        let no_hint = missing_inputs_error("summarize", None);
+        // No hint: the body's $slots are surfaced instead.
+        let no_hint = missing_inputs_error("summarize", None, "Read $topic and $depth");
         assert!(no_hint.contains("requires inputs"));
         assert!(!no_hint.contains("Expected arguments"));
-        // Whitespace-only hint is treated as absent.
-        assert!(!missing_inputs_error("x", Some("   ")).contains("Expected arguments"));
+        assert!(no_hint.contains("$topic, $depth"));
+        // Whitespace-only hint is treated as absent; no slots → no clause.
+        let blank = missing_inputs_error("x", Some("   "), "argless");
+        assert!(!blank.contains("Expected arguments"));
+        assert!(!blank.contains("Body placeholders"));
     }
 
     #[test]
