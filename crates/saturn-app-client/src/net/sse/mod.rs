@@ -87,6 +87,7 @@ const EVENT_NAMES: &[&str] = &[
     "agent.compaction_started",
     "agent.compaction_completed",
     "agent.compaction_failed",
+    "agent.history_reverted",
     "agent.interrupted",
     "agent.stopped",
     // agents.stopped_all / inboxes_cleared aren't registered: per-agent
@@ -344,6 +345,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
         SseEvent::AgentCompactionFailed { agent_id, reason } => {
             handle_compaction_failed(ctx, agent_id, reason)
         }
+        SseEvent::AgentHistoryReverted { agent_id } => handle_history_reverted(ctx, agent_id),
         SseEvent::AgentStreamChunk { agent_id, content } => {
             handle_stream_chunk(ctx, agent_id, content)
         }
@@ -583,6 +585,7 @@ mod tests {
             "agent.compaction_started",
             "agent.compaction_completed",
             "agent.compaction_failed",
+            "agent.history_reverted",
         ] {
             assert!(EVENT_NAMES.contains(&name), "{name} is not subscribed");
         }

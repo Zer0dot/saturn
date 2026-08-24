@@ -289,7 +289,7 @@ pub fn CardHeader(
                                 if duplicate_busy(&duplicating.read(), &id) { return; }
                                 duplicating.write().insert(id.clone());
                                 wasm_bindgen_futures::spawn_local(async move {
-                                    let result = api::duplicate_agent(&id, None).await;
+                                    let result = api::duplicate_agent(&id, None, None).await;
                                     // try_write: unmount drops signal; toasts stay safe.
                                     if let Ok(mut d) = duplicating.try_write() {
                                         d.remove(&id);

@@ -288,6 +288,22 @@ async fn remap_fork_snapshots(
     Ok(())
 }
 
+/// Delete an agent's own history rows with `seq >= from_seq`; returns the
+/// count deleted. Child-fork snapshots above the cutoff are not remapped —
+/// their `rowid <= snapshot` reads just yield the surviving rows.
+pub async fn revert_history_from_seq(
+    pool: &SqlitePool,
+    agent_id: &str,
+    from_seq: i64,
+) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query("DELETE FROM agent_history WHERE agent_id = ? AND rowid >= ?")
+        .bind(agent_id)
+        .bind(from_seq)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 /// Replace all history for an agent with a single compacted summary.
 /// Fresh rowid on purpose: `seq` is never reused (clients dedup on it);
 /// live fork snapshots are remapped to the summary row.

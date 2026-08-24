@@ -113,7 +113,9 @@ pub(in crate::components::card::history) fn render_pending_text(
 /// Parses a runtime-inlined text attachment part
 /// (`--- File: name ---\nbody\n--- End file ---`) into (filename, body).
 /// Exact-frame only: the runtime emits it as a standalone Text part.
-fn parse_inline_file(text: &str) -> Option<(String, String)> {
+pub(in crate::components::card::history) fn parse_inline_file(
+    text: &str,
+) -> Option<(String, String)> {
     let t = text.trim_start_matches('\n');
     let rest = t.strip_prefix("--- File: ")?;
     let (name, body) = rest.split_once(" ---\n")?;

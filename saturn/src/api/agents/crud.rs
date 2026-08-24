@@ -824,6 +824,9 @@ pub(super) struct DuplicateAgentRequest {
     /// Optional explicit name; omitted → `"<title> (copy)"`, uniquified.
     #[serde(default)]
     title: Option<String>,
+    /// Inclusive history cutoff: copy only rows with `seq <= up_to_seq`.
+    #[serde(default)]
+    up_to_seq: Option<i64>,
 }
 
 /// `POST /agents/{id}/duplicate` — clones a live persistent agent: config,
@@ -881,10 +884,11 @@ pub(super) async fn duplicate_agent_handler(
         }
     }
 
-    let agent = match db::duplicate_persistent_agent(&state.pool, &source, &title).await {
-        Ok(a) => a,
-        Err(e) => return db_error(e),
-    };
+    let agent =
+        match db::duplicate_persistent_agent(&state.pool, &source, &title, body.up_to_seq).await {
+            Ok(a) => a,
+            Err(e) => return db_error(e),
+        };
 
     // Fresh empty workspace: copied history may reference files it lacks.
     if state.config.workspace.enabled {
@@ -927,6 +931,183 @@ pub(super) async fn duplicate_agent_handler(
     }
 
     (StatusCode::CREATED, Json(agent)).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct RevertAgentRequest {
+    /// Delete own history rows with `seq >= from_seq` (a positive row seq).
+    from_seq: i64,
+}
+
+/// Wait for an interrupted turn to finish persisting (status leaves
+/// Executing/Reconnecting). False on timeout — the turn is stuck in a
+/// long tool call the interrupt can't reach yet.
+async fn wait_for_turn_settled(
+    pool: &sqlx::SqlitePool,
+    agent_id: &str,
+) -> Result<bool, sqlx::Error> {
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        match db::get_agent(pool, agent_id).await? {
+            Some(a) if matches!(a.status, AgentStatus::Executing | AgentStatus::Reconnecting) => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// `POST /agents/{id}/revert` — rewind the conversation to just before
+/// `from_seq`: stop any in-flight turn (inbound obligations fail, same as
+/// /stop), wait for it to settle, clear the queued inbox, delete own history
+/// rows `seq >= from_seq`, and clear a lingering errored state. Emits
+/// `agent.history_reverted` so clients drop cached history and refetch.
+pub(super) async fn revert_agent_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RevertAgentRequest>,
+) -> Response {
+    if body.from_seq <= 0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_from_seq",
+            "from_seq must be a positive history seq",
+        );
+    }
+    if let Err(resp) = crate::api::require_live_persistent_agent(
+        &state.pool,
+        &id,
+        "revert_target",
+        "Agent not found",
+        "Cannot revert a terminated agent — restore it first",
+        "Cannot revert an ephemeral fork",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let stop = match crate::lifecycle::stop_agent(
+        &state.pool,
+        &state.events,
+        &state.config.workspace,
+        &state.interrupt_map,
+        &id,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(crate::lifecycle::StopError::NotFound) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "revert_target_not_found",
+                "Agent not found",
+            )
+        }
+        Err(crate::lifecycle::StopError::AlreadyTerminated) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "revert_target_terminated",
+                "Cannot revert a terminated agent — restore it first",
+            )
+        }
+        Err(crate::lifecycle::StopError::Db(e)) => return db_error(e),
+    };
+
+    // The interrupted turn persists its partial rows asynchronously, and the
+    // dispatcher re-dispatches the instant it settles while messages remain
+    // queued. Loop settle→clear-inbox→re-check until no turn is mid-flight
+    // AND no dispatch fuel remains, so nothing writes across the delete.
+    let mut needs_wait = stop.was_executing;
+    let mut inbox_cleared: u64 = 0;
+    let mut settled = false;
+    for _ in 0..3 {
+        if needs_wait {
+            match wait_for_turn_settled(&state.pool, &id).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return db_error(e),
+            }
+        }
+        match crate::api::messages::clear_inbox_inner(&state, &id).await {
+            Ok(o) => inbox_cleared += o.deleted,
+            Err(e) => return db_error(e),
+        }
+        match db::get_agent(&state.pool, &id).await {
+            Ok(Some(a)) if a.status == AgentStatus::Terminated => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "revert_target_terminated",
+                    "Agent terminated mid-revert",
+                );
+            }
+            Ok(Some(a))
+                if matches!(a.status, AgentStatus::Executing | AgentStatus::Reconnecting) =>
+            {
+                // A dispatcher tick grabbed a message between settle + clear.
+                crate::interrupt::signal(
+                    &state.interrupt_map,
+                    &id,
+                    crate::interrupt::InterruptCause::OperatorStop,
+                );
+                needs_wait = true;
+            }
+            Ok(Some(_)) => {
+                settled = true;
+                break;
+            }
+            Ok(None) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "revert_target_not_found",
+                    "Agent deleted mid-revert",
+                );
+            }
+            Err(e) => return db_error(e),
+        }
+    }
+    if !settled {
+        return error_response(
+            StatusCode::CONFLICT,
+            "revert_timeout",
+            "Agent is still finishing its turn — retry in a moment",
+        );
+    }
+
+    let deleted = match db::revert_history_from_seq(&state.pool, &id, body.from_seq).await {
+        Ok(n) => n,
+        Err(e) => return db_error(e),
+    };
+
+    // The turn that poisoned an errored agent was just deleted — make it
+    // dispatchable again.
+    match db::clear_agent_error(&state.pool, &id).await {
+        Ok(true) => {
+            events::emit(
+                &state.events,
+                SystemEvent::AgentStatusChanged {
+                    id: id.clone(),
+                    status: "idle".to_string(),
+                },
+            );
+        }
+        Ok(false) => {}
+        Err(e) => return db_error(e),
+    }
+
+    events::emit(
+        &state.events,
+        SystemEvent::HistoryReverted {
+            agent_id: id.clone(),
+            from_seq: body.from_seq,
+            deleted,
+        },
+    );
+
+    Json(serde_json::json!({
+        "deleted": deleted,
+        "inbox_cleared": inbox_cleared,
+    }))
+    .into_response()
 }
 
 pub(super) async fn terminate_agent(

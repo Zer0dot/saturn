@@ -434,6 +434,8 @@ pub fn HistoryView(agent_id: String) -> Element {
     // Agent title and status for labeling + executing indicator.
     let agent_node = graph_read.nodes.get(&agent_id);
     let agent_title = agent_node.map(|n| n.title.clone()).unwrap_or_default();
+    // Forks reject both /duplicate and /revert — hide those actions there.
+    let agent_is_fork = agent_node.is_some_and(|n| n.is_ephemeral());
     // Reconnecting is mid-turn: keep the busy indicator + stop affordance live.
     let agent_executing = agent_node.is_some_and(|n| {
         matches!(
@@ -493,6 +495,8 @@ pub fn HistoryView(agent_id: String) -> Element {
                     key: "{item_key}",
                     item: item.clone(),
                     item_key: item_key.clone(),
+                    agent_id: agent_id.clone(),
+                    agent_is_fork,
                     agent_title: agent_title.clone(),
                     expanded_keys: expanded_snapshot.clone(),
                     tick: t,
@@ -690,6 +694,7 @@ fn PendingSendBubble(
     let bubble_opacity = if queued { "opacity-60" } else { "" };
     rsx! {
         div {
+        div {
             class: "flex justify-end",
             if send.failed {
                 div {
@@ -737,6 +742,47 @@ fn PendingSendBubble(
                 }
             }
         }
+        // Reserved action-row height (h-4) keeps every pending bubble the same
+        // height as a finalized row, so replacement/removal never shifts the list.
+        div { class: "h-4" }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_bubble_tests {
+    use super::*;
+    use crate::models::PendingSendsState;
+
+    // Pins the reserved h-4 spacer under optimistic bubbles: finalized rows
+    // carry an action row of that height, so without it the swap shifts 16px.
+    // Queued branch only — the delivered footer calls js_sys::Date off-wasm.
+    #[test]
+    fn pending_bubble_reserves_action_row_height() {
+        #[component]
+        fn Root() -> Element {
+            use_context_provider(|| Signal::new(PendingSendsState::default()));
+            rsx! {
+                PendingSendBubble {
+                    send: PendingSend {
+                        id: 1,
+                        agent_id: "a".to_string(),
+                        payload: "hi".to_string(),
+                        priority: false,
+                        failed: false,
+                        queued: true,
+                        attachments: Vec::new(),
+                    },
+                    sender_name: "Me".to_string(),
+                    sender_color: "#fff".to_string(),
+                    queued: true,
+                }
+            }
+        }
+        let mut dom = VirtualDom::new(Root);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("class=\"h-4\""), "{html}");
     }
 }
 

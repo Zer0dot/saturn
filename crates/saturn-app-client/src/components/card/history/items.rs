@@ -820,6 +820,79 @@ fn iter_tool_responses(value: &Value) -> Vec<&Value> {
     iter_parts(value, "ToolResponse", "tool_response")
 }
 
+/// Edit (destructive conversation reset) needs certainty, not the styling
+/// "assume self" fallback: the row's `from` must verify against a known
+/// current-user id, and the row must carry a `seq` (the revert anchor).
+pub(super) fn bubble_can_edit(item: &DisplayItem, current_user_id: Option<&str>) -> bool {
+    let DisplayItem::UserMsg {
+        entry, is_me: true, ..
+    } = item
+    else {
+        return false;
+    };
+    if entry.seq.is_none() {
+        return false;
+    }
+    match (current_user_id, entry.from.as_deref()) {
+        (Some(my), Some(f)) => from_is_current_user(f, my),
+        _ => false,
+    }
+}
+
+/// Fork cut for a message anchor: a user message is re-sent after the fork
+/// (cut before it), an agent message is continued from (cut after it).
+pub(super) fn fork_up_to_seq(seq: i64, is_user: bool) -> i64 {
+    if is_user {
+        seq - 1
+    } else {
+        seq
+    }
+}
+
+/// Sender class feeding `fork_up_to_seq`'s cut direction.
+pub(super) fn bubble_is_user(item: &DisplayItem) -> bool {
+    matches!(item, DisplayItem::UserMsg { .. })
+}
+
+/// All text parts joined (envelope-stripped) — the copy-to-clipboard payload.
+pub(super) fn extract_full_text(content: &Value) -> String {
+    let mut out = String::new();
+    let mut push = |t: &str| {
+        let t = strip_envelope(t);
+        if t.trim().is_empty() {
+            return;
+        }
+        // trim_end only: leading whitespace can be meaningful (indented code).
+        let t = t.trim_end();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(t);
+    };
+    // Inline attachment frames render as file chips, not text — never copy
+    // or prefill their bodies.
+    let is_frame = |t: &str| super::render::parse_inline_file(t).is_some();
+    match content {
+        Value::Array(arr) => {
+            for part in arr {
+                if let Some(t) = get_text(part) {
+                    if !is_frame(t) {
+                        push(t);
+                    }
+                }
+            }
+        }
+        other => {
+            if let Some(t) = get_text(other) {
+                if !is_frame(t) {
+                    push(t);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Wrap one ToolCall/ToolResponse part as a synthetic single-part content
 /// array so existing Array-content renderers work on split parallel calls.
 fn wrap_single_part(key: &str, part: &Value) -> Value {
@@ -1417,5 +1490,129 @@ mod tests {
         ));
         // Prefix-but-not-a-segment must not false-match (google:1120 vs google:112).
         assert!(!from_is_current_user("user:google:1120:x", "google:112"));
+    }
+}
+
+#[cfg(test)]
+mod full_text_tests {
+    use super::extract_full_text;
+    use serde_json::json;
+
+    #[test]
+    fn joins_text_parts_and_strips_envelope() {
+        let content = json!([
+            { "Text": "[2026-08-23T10:00:00Z]\nFrom: user\nType: standard\n\nhello there" },
+            { "ToolCall": { "fn_name": "bash" } },
+            { "Text": "second part" },
+        ]);
+        assert_eq!(extract_full_text(&content), "hello there\n\nsecond part");
+    }
+
+    #[test]
+    fn plain_string_content_passes_through() {
+        assert_eq!(extract_full_text(&json!("just text")), "just text");
+    }
+
+    #[test]
+    fn reasoning_and_tool_parts_are_excluded() {
+        let content = json!([
+            { "ReasoningContent": "thinking..." },
+            { "Text": "answer" },
+        ]);
+        assert_eq!(extract_full_text(&content), "answer");
+    }
+
+    // Locks the blank-part guard: no leading or doubled separators.
+    #[test]
+    fn empty_and_whitespace_parts_are_skipped() {
+        let content = json!([
+            { "Text": "   " },
+            { "Text": "body" },
+            { "Text": "" },
+        ]);
+        assert_eq!(extract_full_text(&content), "body");
+    }
+
+    #[test]
+    fn leading_indentation_survives_for_code_paste() {
+        let content = json!([{ "Text": "    indented code\n" }]);
+        assert_eq!(extract_full_text(&content), "    indented code");
+    }
+
+    // The UI shows these as file chips; their bodies must never leak into
+    // copy or edit-prefill text.
+    #[test]
+    fn inline_attachment_frames_are_skipped() {
+        let frame = "\n--- File: notes.md ---\nfile body\n--- End file ---";
+        let content = json!([{ "Text": frame }, { "Text": "hello" }]);
+        assert_eq!(extract_full_text(&content), "hello");
+    }
+}
+
+#[cfg(test)]
+mod can_edit_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(from: Option<&str>, seq: Option<i64>) -> HistoryEntry {
+        HistoryEntry {
+            role: "user".to_string(),
+            content: json!("hi"),
+            created_at: 1.0,
+            seq,
+            from: from.map(String::from),
+        }
+    }
+
+    fn user_msg(from: Option<&str>, seq: Option<i64>, is_me: bool) -> DisplayItem {
+        DisplayItem::UserMsg {
+            entry: entry(from, seq),
+            sender_name: "n".to_string(),
+            sender_color: "#fff".to_string(),
+            is_me,
+        }
+    }
+
+    // Only verified own rows with a seq anchor unlock the destructive edit —
+    // never the assume-self bootstrap fallback, other users, or seq-less rows.
+    #[test]
+    fn edit_requires_verified_self_and_seq() {
+        let me = Some("u1");
+        assert!(bubble_can_edit(
+            &user_msg(Some("user:u1:Ada"), Some(3), true),
+            me
+        ));
+        assert!(!bubble_can_edit(&user_msg(None, Some(3), true), me));
+        assert!(!bubble_can_edit(
+            &user_msg(Some("user:u1:Ada"), Some(3), true),
+            None
+        ));
+        assert!(!bubble_can_edit(
+            &user_msg(Some("user:u2:Bob"), Some(3), true),
+            me
+        ));
+        assert!(!bubble_can_edit(
+            &user_msg(Some("user:u1:Ada"), Some(3), false),
+            me
+        ));
+        assert!(!bubble_can_edit(
+            &user_msg(Some("user:u1:Ada"), None, true),
+            me
+        ));
+        assert!(!bubble_can_edit(
+            &DisplayItem::AssistantMsg(entry(None, Some(3))),
+            me
+        ));
+    }
+
+    #[test]
+    fn fork_cut_is_before_user_after_agent() {
+        assert_eq!(fork_up_to_seq(5, true), 4);
+        assert_eq!(fork_up_to_seq(5, false), 5);
+        assert!(bubble_is_user(&user_msg(None, Some(1), true)));
+        assert!(!bubble_is_user(&DisplayItem::AssistantMsg(entry(
+            None,
+            Some(1)
+        ))));
     }
 }

@@ -593,3 +593,111 @@ async fn duplicate_respects_persistent_agent_cap() {
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(body_json(resp).await["code"], "agent_cap_reached");
 }
+
+/// Seq of the source's row at `idx` (insertion order).
+async fn seq_at(pool: &sqlx::SqlitePool, agent_id: &str, idx: usize) -> i64 {
+    db::get_history_entries(pool, agent_id, 1000, 0, HistoryOrder::Asc)
+        .await
+        .unwrap()[idx]
+        .get("seq")
+        .and_then(|s| s.as_i64())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn duplicate_up_to_seq_bounds_the_copied_history() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let source = seed_source(&pool).await;
+    append(
+        &pool,
+        &source.id,
+        ChatRole::User,
+        "later ask",
+        "user:u1:tester",
+    )
+    .await;
+    append(
+        &pool,
+        &source.id,
+        ChatRole::Assistant,
+        "later answer",
+        "self",
+    )
+    .await;
+
+    // Cut after the first exchange: rows 0-1 copied, the later pair not.
+    let cutoff = seq_at(&pool, &source.id, 1).await;
+    let resp = app
+        .clone()
+        .oneshot(duplicate_req(
+            &source.id,
+            &cookie,
+            json!({ "up_to_seq": cutoff }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let copy_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let blob = history_blob(&pool, &copy_id).await;
+    assert!(blob.contains("the sky is blue"), "{blob}");
+    assert!(blob.contains("noted"), "{blob}");
+    assert!(!blob.contains("later ask"), "{blob}");
+    assert!(!blob.contains("later answer"), "{blob}");
+}
+
+#[tokio::test]
+async fn duplicate_up_to_seq_on_a_dangling_prompt_still_trims() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let source = seed_source(&pool).await;
+    append(
+        &pool,
+        &source.id,
+        ChatRole::User,
+        "unanswered ask",
+        "user:u1:tester",
+    )
+    .await;
+
+    // Cutoff lands ON the dangling user prompt — the trim must still drop it.
+    let cutoff = seq_at(&pool, &source.id, 2).await;
+    let resp = app
+        .clone()
+        .oneshot(duplicate_req(
+            &source.id,
+            &cookie,
+            json!({ "up_to_seq": cutoff }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let copy_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let blob = history_blob(&pool, &copy_id).await;
+    assert!(blob.contains("noted"), "{blob}");
+    assert!(!blob.contains("unanswered ask"), "{blob}");
+}
+
+#[tokio::test]
+async fn duplicate_up_to_seq_zero_yields_config_only_clone() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let source = seed_source(&pool).await;
+
+    // Fork-from-the-first-message case: nothing precedes the anchor.
+    let resp = app
+        .clone()
+        .oneshot(duplicate_req(
+            &source.id,
+            &cookie,
+            json!({ "up_to_seq": 0 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let copy_id = body_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let blob = history_blob(&pool, &copy_id).await;
+    assert!(!blob.contains("the sky is blue"), "{blob}");
+    // Only the duplicate notice survives.
+    assert!(blob.contains("system|"), "{blob}");
+}

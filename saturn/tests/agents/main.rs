@@ -12,4 +12,5 @@ mod fork_answers;
 mod lifecycle;
 mod orphaned_forks;
 mod restore;
+mod revert;
 mod stop_agent;

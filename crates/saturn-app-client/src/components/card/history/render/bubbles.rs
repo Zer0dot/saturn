@@ -18,6 +18,7 @@ pub(in crate::components::card::history) fn StreamingPreview(
     let reasoning = reasoning.filter(|r| !r.trim().is_empty());
     rsx! {
         div {
+        div {
             class: "flex justify-start",
             div {
                 class: "max-w-[85%] px-3 py-2 rounded-2xl rounded-tl-sm bg-gray-800/50 border border-gray-700/50 text-xs",
@@ -46,6 +47,10 @@ pub(in crate::components::card::history) fn StreamingPreview(
                     }
                 }
             }
+        }
+        // Matches the finalized row's reserved action-row height so the
+        // streaming→finalized swap doesn't shift the list.
+        div { class: "h-4" }
         }
     }
 }
@@ -208,5 +213,26 @@ pub(in crate::components::card::history) fn AgentMessageChip(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Pins the reserved h-4 spacer: finalized assistant rows carry an action
+    // row of that height, so without it the streaming→finalized swap shifts.
+    #[test]
+    fn streaming_preview_reserves_action_row_height() {
+        let mut dom = VirtualDom::new_with_props(
+            StreamingPreview,
+            StreamingPreviewProps {
+                text: "hi".to_string(),
+                reasoning: None,
+            },
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("class=\"h-4\""), "{html}");
     }
 }

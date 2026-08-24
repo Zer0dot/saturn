@@ -109,11 +109,19 @@ pub async fn continue_conversation(
 
 /// Clone a live persistent agent (config, history + duplicate notice, and
 /// integration/skill attachments); omitted `title` auto-derives
-/// `"<source> (copy)"`. Verbose so cap/collision errors reach the caller.
-pub async fn duplicate_agent(agent_id: &str, title: Option<&str>) -> Result<AgentResponse, String> {
+/// `"<source> (copy)"`. `up_to_seq` bounds the copied history (inclusive) —
+/// the fork-from-message case. Verbose so cap/collision errors reach the caller.
+pub async fn duplicate_agent(
+    agent_id: &str,
+    title: Option<&str>,
+    up_to_seq: Option<i64>,
+) -> Result<AgentResponse, String> {
     let mut body = serde_json::json!({});
     if let Some(t) = title {
         body["title"] = serde_json::json!(t);
+    }
+    if let Some(s) = up_to_seq {
+        body["up_to_seq"] = serde_json::json!(s);
     }
     api_call(
         post(&format!("{BASE_URL}/agents/{agent_id}/duplicate")),
@@ -122,6 +130,35 @@ pub async fn duplicate_agent(agent_id: &str, title: Option<&str>) -> Result<Agen
         true,
     )
     .await
+}
+
+/// Rewind an agent's conversation to just before `from_seq`: stops any
+/// in-flight turn, clears the queued inbox, deletes rows `seq >= from_seq`.
+pub async fn revert_agent(agent_id: &str, from_seq: i64) -> Result<(), String> {
+    api_call_unit(
+        post(&format!("{BASE_URL}/agents/{agent_id}/revert")),
+        Some(&serde_json::json!({ "from_seq": from_seq })),
+        "revert_agent",
+        true,
+    )
+    .await
+}
+
+/// User-facing message for a revert failure.
+pub fn revert_error_message(e: &str) -> String {
+    if e.contains("revert_timeout") {
+        "Agent is still finishing its turn — try again in a moment.".to_string()
+    } else if e.contains("revert_target_terminated") {
+        "Can't reset a terminated agent — restore it first.".to_string()
+    } else if e.contains("revert_target_is_ephemeral_fork") {
+        "Forks can't be reset.".to_string()
+    } else if e.contains("revert_target_not_found") {
+        "Agent no longer exists.".to_string()
+    } else if e.contains("invalid_from_seq") {
+        "This message can't anchor a reset.".to_string()
+    } else {
+        format!("Reset failed: {e}")
+    }
 }
 
 /// User-facing message for a duplicate failure; mirrors `restore_error_message`.
@@ -379,5 +416,21 @@ mod tests {
         }
         // Unknown errors keep the raw detail for debugging.
         assert!(duplicate_error_message("boom").contains("boom"));
+    }
+
+    #[test]
+    fn revert_errors_map_every_server_code_to_friendly_text() {
+        for (code, expect) in [
+            ("revert_timeout", "try again in a moment"),
+            ("revert_target_terminated", "restore it first"),
+            ("revert_target_is_ephemeral_fork", "can't be reset"),
+            ("revert_target_not_found", "no longer exists"),
+            ("invalid_from_seq", "can't anchor"),
+        ] {
+            let msg = revert_error_message(&format!("409: {{\"code\":\"{code}\"}}"));
+            assert!(msg.contains(expect), "{code} -> {msg}");
+            assert!(!msg.contains("{"), "no raw JSON in the toast: {msg}");
+        }
+        assert!(revert_error_message("boom").contains("boom"));
     }
 }

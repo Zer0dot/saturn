@@ -155,6 +155,11 @@ pub enum SseEvent {
         reason: Option<String>,
     },
 
+    /// Rows `seq >= from_seq` were deleted server-side; cached history for
+    /// the agent is stale and must be refetched.
+    #[serde(rename = "history_reverted")]
+    AgentHistoryReverted { agent_id: String },
+
     #[serde(rename = "agent_stream_chunk")]
     AgentStreamChunk { agent_id: String, content: String },
 
@@ -441,6 +446,17 @@ mod tests {
                 assert_eq!(model.as_deref(), Some("haiku"));
                 assert_eq!(set_by_user_id, "u1");
             }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    // Renaming the serde tag would silently drop the event and leave stale
+    // history after a revert; only EVENT_NAMES membership is pinned elsewhere.
+    #[test]
+    fn history_reverted_deserializes_from_the_wire_tag() {
+        let json = r#"{"type":"history_reverted","agent_id":"a1","from_seq":4,"deleted":2}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::AgentHistoryReverted { agent_id } => assert_eq!(agent_id, "a1"),
             other => panic!("wrong variant: {other:?}"),
         }
     }

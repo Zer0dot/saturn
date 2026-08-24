@@ -501,15 +501,18 @@ pub async fn materialize_persistent_fork(
     })
 }
 
-/// Duplicate a live persistent agent: config + avatar copied, full settled
+/// Duplicate a live persistent agent: config + avatar copied, settled
 /// history copied into `message_id = NULL` rows (trailing non-self dangling
 /// prompt trimmed — its message isn't copied) plus a duplicate notice, and
 /// integration/skill attachments cloned so the copy keeps its toolset.
+/// `up_to_seq` bounds the copy to rows with `seq <= up_to_seq` (the trim
+/// still applies at the cutoff); `None` copies everything.
 /// Caller pre-checks live-persistent shape + name availability.
 pub async fn duplicate_persistent_agent(
     pool: &SqlitePool,
     source: &Agent,
     new_title: &str,
+    up_to_seq: Option<i64>,
 ) -> Result<Agent, sqlx::Error> {
     let new_agent_id = new_id();
     let ts = now();
@@ -548,9 +551,11 @@ pub async fn duplicate_persistent_agent(
 
     let mut rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
         "SELECT message_json, from_label, created_at FROM agent_history
-         WHERE agent_id = ? ORDER BY rowid ASC",
+         WHERE agent_id = ? AND (? IS NULL OR rowid <= ?) ORDER BY rowid ASC",
     )
     .bind(&source.id)
+    .bind(up_to_seq)
+    .bind(up_to_seq)
     .fetch_all(&mut *tx)
     .await?;
     // Same rule as the fork read path: a trailing non-self prompt belongs to

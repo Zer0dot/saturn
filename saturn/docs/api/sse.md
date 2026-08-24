@@ -45,6 +45,7 @@ The JSON payload always includes a `type` field (snake_case version of the event
 | `agent.history_updated` | agent_id, entry | New entry appended to agent's conversation history |
 | `agent.compaction_started` | agent_id, token_count | History compaction beginning |
 | `agent.compaction_completed` | agent_id, summary_len | History compaction finished (`summary_len: 0` = attempt made no change) |
+| `agent.history_reverted` | agent_id, from_seq, deleted | Conversation rewound: rows `seq >= from_seq` deleted — drop cached history + refetch |
 | `agent.compaction_failed` | agent_id, reason | History compaction failed; agent keeps its full history |
 | `workstream.dissolved` | workstream | All agents in workstream idle; workstream cleared |
 | `message.deleted` | id, agent_id, reason | Inbox message removed (single delete / bulk clear / future cascade) |
@@ -377,6 +378,19 @@ This is the **authoritative** complete message. During streaming turns, `stream_
 ```
 
 Every `compaction_started` is followed by exactly one terminal event — `compaction_completed` (with `summary_len: 0` when the attempt changed nothing) or `compaction_failed`. History is untouched on failure, so clients should clear any in-progress indicator without invalidating cached history. The pair is also emitted when `POST /agents/{id}/retry` force-truncates a compaction-halted agent (`history_rows_dropped > 0`): rows below the truncation marker are gone, so treat `compaction_completed` as the signal to drop cached history in both cases. A pre-turn failure with the prompt already past the model's window is also followed by `agent.errored`; mid-turn and post-turn failures are not.
+
+### agent.history_reverted
+
+```json
+{
+  "type": "history_reverted",
+  "agent_id": "uuid",
+  "from_seq": 42,
+  "deleted": 7
+}
+```
+
+Emitted by `POST /agents/{id}/revert` after own history rows with `seq >= from_seq` were deleted. Same client contract as `agent.compaction_completed`: drop cached history and refetch. Preceded by `agent.stopped` (revert always runs the stop path first) and, when the agent was errored, an `agent.status_changed` to `idle`.
 
 ### workstream.dissolved
 

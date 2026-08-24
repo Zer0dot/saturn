@@ -481,6 +481,7 @@ Rejects a config/env App (`409 no_manifest_app`) — those are operator-managed 
 | POST | /agents/{id}/retry | Clear errored state + re-dispatch on next tick (force-truncates history after a compaction halt) |
 | POST | /agents/{id}/continue | Fork an ephemeral ask into a new persistent agent |
 | POST | /agents/{id}/duplicate | Clone a live persistent agent (config, history, attachments) |
+| POST | /agents/{id}/revert | Rewind the conversation: stop, clear inbox, delete history from a seq |
 | POST | /dispatcher/pause | Freeze the dispatcher (all per-tick steps) |
 | POST | /dispatcher/resume | Unfreeze the dispatcher |
 | GET | /dispatcher/status | Current pause state + paused_since |
@@ -854,11 +855,13 @@ Clones a **live persistent** agent into a brand-new persistent agent: same confi
 **Request:**
 ```json
 {
-  "title": "Sky researcher (copy)"
+  "title": "Sky researcher (copy)",
+  "up_to_seq": 42
 }
 ```
 
 - `title` (optional): name for the new agent. Omit → auto-derived from the source's title as `"<title> (copy)"`, uniquified with a `(copy N)` suffix.
+- `up_to_seq` (optional): inclusive history cutoff — only rows with `seq <= up_to_seq` are copied ("fork from a message"). The trailing-prompt trim still applies at the cutoff. Omit → full history. A cutoff below the first row yields a config-only clone with just the duplicate notice.
 
 **Response:** `201 Created` with the new `Agent` (same shape as `GET /agents/{id}`).
 
@@ -867,6 +870,33 @@ Clones a **live persistent** agent into a brand-new persistent agent: same confi
 **Behavior:** Copied history rows get `message_id = NULL`; the source's inbox, pending callbacks, and error state are **not** copied. Sets `parent_id` to the source for lineage (spawn edge source→new). Counts against the persistent-agent cap. The source agent is untouched. Emits `agent.spawned` (`ephemeral_parent_id: null`, `avatar_path` carrying the copied avatar), followed by `agent.workstream_entered` when the copied config includes a workstream.
 
 **Workspace:** A fresh **empty** workspace — file state is not copied, and the duplicate notice says so.
+
+---
+
+### POST /agents/{id}/revert
+
+Rewinds a live persistent agent's conversation to just before a history row: any in-flight turn is stopped, the queued inbox is cleared, and own history rows with `seq >= from_seq` are deleted. The edit-message flow's destructive half — pair with a re-send of the amended message.
+
+**Request:**
+```json
+{
+  "from_seq": 42
+}
+```
+
+- `from_seq` (required): positive history `seq`; that row and everything after it are deleted.
+
+**Response:** `200 OK`
+```json
+{
+  "deleted": 7,
+  "inbox_cleared": 2
+}
+```
+
+**Status:** 200, 400 (`invalid_from_seq`; `revert_target_terminated` — restore first; `revert_target_is_ephemeral_fork`), 401 (`unauthorized`), 404 (`revert_target_not_found`), 409 (`revert_timeout` — the interrupted turn is still persisting, e.g. stuck in a long tool call; retry), 500
+
+**Behavior:** Runs the `/stop` path first (fails the agent's pending **inbound** callback obligations — even ones predating the cutoff — and signals the interrupt channel; emits `agent.stopped`), then loops settle→clear-inbox→re-check (each settle-wait up to 10s): an interrupted turn must persist its partial rows before the delete, and clearing the queued inbox before the delete removes the dispatcher's fuel — a tick that still sneaks a dispatch in between is re-interrupted and the loop repeats (max 3, then `revert_timeout`). Inbox clearing runs the per-message `message.deleted { reason: "cleared" }` cascade. Clearing is not rolled back on failure: a revert that then aborts (`revert_timeout`, mid-revert terminate) has NOT deleted history, but messages already cleared stay cleared. After the delete, a lingering `errored` state is cleared (emitting `agent.status_changed` to `idle`) so the agent is dispatchable again. Finally emits `agent.history_reverted { from_seq, deleted }` — clients drop cached history and refetch. Live child forks whose snapshot points above the cutoff simply inherit the surviving rows; snapshots are not remapped.
 
 ---
 

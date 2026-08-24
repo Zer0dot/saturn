@@ -108,6 +108,13 @@ pub enum SystemEvent {
         agent_id: String,
         summary_len: usize,
     },
+    /// History rows `seq >= from_seq` were deleted; clients drop cached
+    /// history and refetch (same contract as `agent.compaction_completed`).
+    HistoryReverted {
+        agent_id: String,
+        from_seq: i64,
+        deleted: u64,
+    },
     /// Compaction attempt failed; the agent keeps its uncompacted history.
     CompactionFailed {
         agent_id: String,
@@ -465,6 +472,7 @@ impl SystemEvent {
             Self::AgentHistoryUpdated { .. } => "agent.history_updated",
             Self::CompactionStarted { .. } => "agent.compaction_started",
             Self::CompactionCompleted { .. } => "agent.compaction_completed",
+            Self::HistoryReverted { .. } => "agent.history_reverted",
             Self::CompactionFailed { .. } => "agent.compaction_failed",
             Self::SkillCreated { .. } => "skill.created",
             Self::SkillUpdated { .. } => "skill.updated",

@@ -73,9 +73,9 @@ pub struct UiState {
     /// the next render. Set on draft placement (canvas drop); `CardHeader`
     /// consumes it once. User-placed agents only — SSE spawns don't focus.
     pub focus_name_edit: Option<String>,
-    /// Agent id whose chat composer grabs focus on the next render. Set when a
-    /// draft is named + saved (header editor → Enter); `MessageInput` consumes
-    /// it once and clears it.
+    /// Agent id whose chat composer grabs focus on the next render (draft
+    /// naming save, edit-message prefill); `MessageInput` consumes it once
+    /// and clears it.
     pub focus_composer: Option<String>,
     /// Zoom factor applied to the right agent panel (chat/config/inbox).
     /// 1.0 = default, 0.7..=1.6 is the dev-panel slider range.

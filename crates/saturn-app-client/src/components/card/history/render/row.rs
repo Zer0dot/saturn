@@ -1,8 +1,12 @@
 use dioxus::prelude::*;
 
+use super::actions::BubbleWithActions;
 use super::bubbles::{AgentMessageChip, ChatBubbleAssistant, ChatBubbleHuman, SystemDivider};
 use super::tool::{ToolUseBatchRow, ToolUseGroupRow, ToolUseRow};
-use crate::components::card::history::items::DisplayItem;
+use crate::components::card::history::items::{
+    bubble_can_edit, bubble_is_user, extract_full_text, DisplayItem,
+};
+use crate::models::CurrentUserState;
 
 /// Per-item history row, a direct `#[component]` child so Dioxus 0.7 extracts
 /// the per-iteration `key` — block-wrapped rsx falls back to positional
@@ -11,6 +15,8 @@ use crate::components::card::history::items::DisplayItem;
 pub(in crate::components::card::history) fn HistoryItemRow(
     item: DisplayItem,
     item_key: String,
+    agent_id: String,
+    agent_is_fork: bool,
     agent_title: String,
     expanded_keys: std::collections::HashSet<String>,
     tick: u64,
@@ -19,24 +25,43 @@ pub(in crate::components::card::history) fn HistoryItemRow(
     let entry_dom_id = format!("history-entry-{}", item.timestamp_id());
     let is_expanded = expanded_keys.contains(&item_key);
     let self_key = item_key.clone();
+    let current_user = use_context::<Signal<CurrentUserState>>();
+    let current_user_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     rsx! {
         div {
             id: "{entry_dom_id}",
             match &item {
                 DisplayItem::UserMsg { entry, sender_name, sender_color, is_me } => rsx! {
-                    ChatBubbleHuman {
-                        entry: entry.clone(),
-                        sender_name: sender_name.clone(),
-                        sender_color: sender_color.clone(),
-                        is_me: *is_me,
-                        tick,
+                    BubbleWithActions {
+                        agent_id: agent_id.clone(),
+                        text: extract_full_text(&entry.content),
+                        seq: if agent_is_fork { None } else { entry.seq },
+                        is_user: bubble_is_user(&item),
+                        can_edit: !agent_is_fork
+                            && bubble_can_edit(&item, current_user_id.as_deref()),
+                        align_end: *is_me,
+                        ChatBubbleHuman {
+                            entry: entry.clone(),
+                            sender_name: sender_name.clone(),
+                            sender_color: sender_color.clone(),
+                            is_me: *is_me,
+                            tick,
+                        }
                     }
                 },
                 DisplayItem::AssistantMsg(entry) => rsx! {
-                    ChatBubbleAssistant {
-                        entry: entry.clone(),
-                        agent_title: agent_title.clone(),
-                        tick,
+                    BubbleWithActions {
+                        agent_id: agent_id.clone(),
+                        text: extract_full_text(&entry.content),
+                        seq: if agent_is_fork { None } else { entry.seq },
+                        is_user: bubble_is_user(&item),
+                        can_edit: false,
+                        align_end: false,
+                        ChatBubbleAssistant {
+                            entry: entry.clone(),
+                            agent_title: agent_title.clone(),
+                            tick,
+                        }
                     }
                 },
                 DisplayItem::ToolUse { tool_name, comm, call_entry, result_entry, .. } => rsx! {

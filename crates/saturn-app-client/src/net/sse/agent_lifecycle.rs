@@ -493,6 +493,14 @@ pub(super) fn handle_compaction_completed(ctx: SseSignals, agent_id: String, sum
     }
 }
 
+/// Rows were deleted server-side — the cached view is unconditionally stale.
+pub(super) fn handle_history_reverted(ctx: SseSignals, agent_id: String) {
+    let SseSignals {
+        mut history_stream, ..
+    } = ctx;
+    history_stream.write().invalidate(&agent_id);
+}
+
 /// Clear every compaction ring. Compaction is one LLM call and only its
 /// terminal event clears the ring, so a flag that outlived a disconnect is
 /// stale — Saturn drops the stream on broadcast lag, which is how it sticks.
