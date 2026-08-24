@@ -18,6 +18,12 @@ type ModelOption = (String, String, bool);
 /// One `<optgroup>`: `(group heading, its options)`.
 type ModelGroup = (String, Vec<ModelOption>);
 
+/// Scout overrides are PUT-only server-side — a local draft's POST create
+/// would silently drop them, so those selects stay locked until re-keyed.
+fn scout_inputs_locked(is_local: bool, base_locked: bool) -> bool {
+    is_local || base_locked
+}
+
 /// Initial `save_status` for a (re-)seeded ConfigView: `"Saved"` when the
 /// agent carries a fresh `just_saved` marker (local-N → UUID re-key), else `""`.
 fn initial_save_status(agent_id: &str, just_saved: bool) -> &'static str {
@@ -140,6 +146,7 @@ pub fn ConfigView(agent_id: String) -> Element {
                         node.model = resp.model;
                         node.reasoning_effort = resp.reasoning_effort;
                         node.skill_scout_model = resp.skill_scout_model;
+                        node.skill_scout_reasoning_effort = resp.skill_scout_reasoning_effort;
                         node.config_loaded = true;
                     }
                     // Stale continuation (view switched agents mid-fetch, or
@@ -253,12 +260,13 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let graph_r = graph.read();
     let node = graph_r.nodes.get(&agent_id);
-    let (addendum, model, reasoning_effort, scout_model) = match node {
+    let (addendum, model, reasoning_effort, scout_model, scout_effort) = match node {
         Some(n) => (
             n.prompt_addendum.clone().unwrap_or_default(),
             n.model.clone().unwrap_or_default(),
             n.reasoning_effort.clone().unwrap_or_default(),
             n.skill_scout_model.clone().unwrap_or_default(),
+            n.skill_scout_reasoning_effort.clone().unwrap_or_default(),
         ),
         None => return rsx! {},
     };
@@ -336,12 +344,14 @@ pub fn ConfigView(agent_id: String) -> Element {
     let agent_for_model = agent_id.clone();
     let agent_for_effort = agent_id.clone();
     let agent_for_scout = agent_id.clone();
+    let agent_for_scout_effort = agent_id.clone();
 
     let status = save_status();
 
     // Lock inputs until the config fetch lands: pre-hydration edits would be
     // clobbered by the fetch, and their saves omit the un-hydrated fields.
     let inputs_locked = !is_local && !prompt_loaded();
+    let scout_locked = scout_inputs_locked(is_local, inputs_locked);
 
     rsx! {
         div {
@@ -389,155 +399,208 @@ pub fn ConfigView(agent_id: String) -> Element {
             }
 
             div {
-                class: "flex flex-col gap-1.5",
-                label {
-                    class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
-                    "Model"
-                }
-                p {
-                    class: "text-xs text-gray-500",
-                    "Override the tier default for this agent"
-                }
-                select {
-                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
-                            text-sm text-gray-200 disabled:opacity-50 \
-                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
-                    disabled: inputs_locked,
-                    value: "{model}",
-                    onchange: move |evt| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_model) {
-                            let val = evt.value();
-                            node.model = if val.is_empty() { None } else { Some(val) };
-                        }
-                        let next = save_request().1 + 1;
-                        save_request.set((SaveMode::Debounced, next));
-                        save_status.set("");
-                    },
-                    // "Default" sentinel: empty string → JSON null → Saturn
-                    // uses the configured default tier; label shows the alias.
-                    option {
-                        value: "",
-                        selected: model.is_empty(),
-                        "{default_label}"
+                class: "grid grid-cols-2 gap-3",
+                div {
+                    class: "flex flex-col gap-1.5",
+                    label {
+                        class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
+                        "Model"
                     }
-                    // Surface a stored value unknown to the registry (e.g. legacy
-                    // raw genai names); disabled to force replacing it.
-                    if !stored_in_registry {
+                    p {
+                        class: "text-xs text-gray-500 flex-1",
+                        "Override the tier default"
+                    }
+                    select {
+                        class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
+                                text-sm text-gray-200 disabled:opacity-50 \
+                                focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                        disabled: inputs_locked,
+                        value: "{model}",
+                        onchange: move |evt| {
+                            if let Some(node) = graph.write().nodes.get_mut(&agent_for_model) {
+                                let val = evt.value();
+                                node.model = if val.is_empty() { None } else { Some(val) };
+                            }
+                            let next = save_request().1 + 1;
+                            save_request.set((SaveMode::Debounced, next));
+                            save_status.set("");
+                        },
+                        // "Default" sentinel: empty string → JSON null → Saturn
+                        // uses the configured default tier; label shows the alias.
                         option {
-                            value: "{model}",
-                            selected: true,
-                            disabled: true,
-                            "{model} (unknown)"
+                            value: "",
+                            selected: model.is_empty(),
+                            "{default_label}"
                         }
-                    }
-                    for (group_label, entries) in grouped_entries.iter() {
-                        optgroup {
-                            label: "{group_label}",
-                            for (value, label, is_disabled) in entries.iter() {
-                                option {
-                                    value: "{value}",
-                                    selected: value == &model,
-                                    disabled: *is_disabled,
-                                    "{label}"
+                        // Surface a stored value unknown to the registry (e.g. legacy
+                        // raw genai names); disabled to force replacing it.
+                        if !stored_in_registry {
+                            option {
+                                value: "{model}",
+                                selected: true,
+                                disabled: true,
+                                "{model} (unknown)"
+                            }
+                        }
+                        for (group_label, entries) in grouped_entries.iter() {
+                            optgroup {
+                                label: "{group_label}",
+                                for (value, label, is_disabled) in entries.iter() {
+                                    option {
+                                        value: "{value}",
+                                        selected: value == &model,
+                                        disabled: *is_disabled,
+                                        "{label}"
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                // Model-agnostic: forwarded to genai as-is (no-op for
+                // non-reasoning models). Empty = inherit global default.
+                div {
+                    class: "flex flex-col gap-1.5",
+                    label {
+                        class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
+                        "Reasoning effort"
+                    }
+                    p {
+                        class: "text-xs text-gray-500 flex-1",
+                        "Override the global default"
+                    }
+                    select {
+                        class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
+                                text-sm text-gray-200 disabled:opacity-50 \
+                                focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                        disabled: inputs_locked,
+                        value: "{reasoning_effort}",
+                        onchange: move |evt| {
+                            if let Some(node) = graph.write().nodes.get_mut(&agent_for_effort) {
+                                let val = evt.value();
+                                node.reasoning_effort = if val.is_empty() { None } else { Some(val) };
+                            }
+                            let next = save_request().1 + 1;
+                            save_request.set((SaveMode::Debounced, next));
+                            save_status.set("");
+                        },
+                        option { value: "", selected: reasoning_effort.is_empty(), "Default" }
+                        option { value: "off", selected: reasoning_effort == "off", "Off" }
+                        option { value: "low", selected: reasoning_effort == "low", "Low" }
+                        option { value: "medium", selected: reasoning_effort == "medium", "Medium" }
+                        option { value: "high", selected: reasoning_effort == "high", "High" }
+                        // Anthropic-only tiers; runtime clamps to high elsewhere.
+                        option { value: "xhigh", selected: reasoning_effort == "xhigh", "XHigh" }
+                        option { value: "max", selected: reasoning_effort == "max", "Max" }
+                    }
+                }
             }
 
-            // Model-agnostic: forwarded to genai as-is (no-op for non-reasoning
-            // models). Empty = inherit global default; "off" forces it off.
             div {
-                class: "flex flex-col gap-1.5",
-                label {
-                    class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
-                    "Reasoning effort"
-                }
-                p {
-                    class: "text-xs text-gray-500",
-                    "Override the global default for this agent"
-                }
-                select {
-                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
-                            text-sm text-gray-200 disabled:opacity-50 \
-                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
-                    disabled: inputs_locked,
-                    value: "{reasoning_effort}",
-                    onchange: move |evt| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_effort) {
-                            let val = evt.value();
-                            node.reasoning_effort = if val.is_empty() { None } else { Some(val) };
-                        }
-                        let next = save_request().1 + 1;
-                        save_request.set((SaveMode::Debounced, next));
-                        save_status.set("");
-                    },
-                    option { value: "", selected: reasoning_effort.is_empty(), "Default" }
-                    option { value: "off", selected: reasoning_effort == "off", "Off" }
-                    option { value: "low", selected: reasoning_effort == "low", "Low" }
-                    option { value: "medium", selected: reasoning_effort == "medium", "Medium" }
-                    option { value: "high", selected: reasoning_effort == "high", "High" }
-                    // Anthropic-only tiers; runtime clamps to high elsewhere.
-                    option { value: "xhigh", selected: reasoning_effort == "xhigh", "XHigh" }
-                    option { value: "max", selected: reasoning_effort == "max", "Max" }
-                }
-            }
-
-            // Tier keywords are valid values here (unlike the agent model):
-            // the scout resolver maps them to concrete models at fork time.
-            div {
-                class: "flex flex-col gap-1.5",
-                label {
-                    class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
-                    "Skill scout model"
-                }
-                p {
-                    class: "text-xs text-gray-500",
-                    "Model for this agent's skill-scout reviews (loadout curation)"
-                }
-                select {
-                    class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
-                            text-sm text-gray-200 disabled:opacity-50 \
-                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
-                    disabled: inputs_locked,
-                    value: "{scout_model}",
-                    onchange: move |evt| {
-                        if let Some(node) = graph.write().nodes.get_mut(&agent_for_scout) {
-                            let val = evt.value();
-                            node.skill_scout_model = if val.is_empty() { None } else { Some(val) };
-                        }
-                        let next = save_request().1 + 1;
-                        save_request.set((SaveMode::Debounced, next));
-                        save_status.set("");
-                    },
-                    option { value: "", selected: scout_model.is_empty(), "Default (canvas scout model)" }
-                    optgroup {
-                        label: "Tiers",
-                        option { value: "cheap", selected: scout_model == "cheap", "Cheap tier" }
-                        option { value: "normal", selected: scout_model == "normal", "Normal tier" }
-                        option { value: "powerful", selected: scout_model == "powerful", "Powerful tier" }
+                class: "grid grid-cols-2 gap-3",
+                // Tier keywords are valid values here (unlike the agent model):
+                // the scout resolver maps them to concrete models at fork time.
+                div {
+                    class: "flex flex-col gap-1.5",
+                    label {
+                        class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
+                        "Skill scout model"
                     }
-                    if !scout_stored_known {
-                        option {
-                            value: "{scout_model}",
-                            selected: true,
-                            disabled: true,
-                            "{scout_model} (unknown)"
+                    p {
+                        class: "text-xs text-gray-500 flex-1",
+                        if is_local {
+                            "Available once the agent is created"
+                        } else {
+                            "Model for skill-scout reviews"
                         }
                     }
-                    for (group_label, entries) in grouped_entries.iter() {
+                    select {
+                        class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
+                                text-sm text-gray-200 disabled:opacity-50 \
+                                focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                        disabled: scout_locked,
+                        value: "{scout_model}",
+                        onchange: move |evt| {
+                            if let Some(node) = graph.write().nodes.get_mut(&agent_for_scout) {
+                                let val = evt.value();
+                                node.skill_scout_model = if val.is_empty() { None } else { Some(val) };
+                            }
+                            let next = save_request().1 + 1;
+                            save_request.set((SaveMode::Debounced, next));
+                            save_status.set("");
+                        },
+                        option { value: "", selected: scout_model.is_empty(), "Default (canvas scout model)" }
+                        // Unknown stored value first, mirroring the model picker.
+                        if !scout_stored_known {
+                            option {
+                                value: "{scout_model}",
+                                selected: true,
+                                disabled: true,
+                                "{scout_model} (unknown)"
+                            }
+                        }
                         optgroup {
-                            label: "{group_label}",
-                            for (value, label, is_disabled) in entries.iter() {
-                                option {
-                                    value: "{value}",
-                                    selected: value == &scout_model,
-                                    disabled: *is_disabled,
-                                    "{label}"
+                            label: "Tiers",
+                            option { value: "cheap", selected: scout_model == "cheap", "Cheap tier" }
+                            option { value: "normal", selected: scout_model == "normal", "Normal tier" }
+                            option { value: "powerful", selected: scout_model == "powerful", "Powerful tier" }
+                        }
+                        for (group_label, entries) in grouped_entries.iter() {
+                            optgroup {
+                                label: "{group_label}",
+                                for (value, label, is_disabled) in entries.iter() {
+                                    option {
+                                        value: "{value}",
+                                        selected: value == &scout_model,
+                                        disabled: *is_disabled,
+                                        "{label}"
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+
+                div {
+                    class: "flex flex-col gap-1.5",
+                    label {
+                        class: "text-xs font-medium text-gray-400 uppercase tracking-wider",
+                        "Scout reasoning effort"
+                    }
+                    p {
+                        class: "text-xs text-gray-500 flex-1",
+                        if is_local {
+                            "Available once the agent is created"
+                        } else {
+                            "Effort for skill-scout reviews"
+                        }
+                    }
+                    select {
+                        class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
+                                text-sm text-gray-200 disabled:opacity-50 \
+                                focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                        disabled: scout_locked,
+                        value: "{scout_effort}",
+                        onchange: move |evt| {
+                            if let Some(node) = graph.write().nodes.get_mut(&agent_for_scout_effort) {
+                                let val = evt.value();
+                                node.skill_scout_reasoning_effort =
+                                    if val.is_empty() { None } else { Some(val) };
+                            }
+                            let next = save_request().1 + 1;
+                            save_request.set((SaveMode::Debounced, next));
+                            save_status.set("");
+                        },
+                        // Empty = the scout inherits this agent's effort.
+                        option { value: "", selected: scout_effort.is_empty(), "Default (agent's)" }
+                        option { value: "off", selected: scout_effort == "off", "Off" }
+                        option { value: "low", selected: scout_effort == "low", "Low" }
+                        option { value: "medium", selected: scout_effort == "medium", "Medium" }
+                        option { value: "high", selected: scout_effort == "high", "High" }
+                        // Anthropic-only tiers; runtime clamps to high elsewhere.
+                        option { value: "xhigh", selected: scout_effort == "xhigh", "XHigh" }
+                        option { value: "max", selected: scout_effort == "max", "Max" }
                     }
                 }
             }
@@ -586,7 +649,7 @@ pub fn ConfigView(agent_id: String) -> Element {
 /// safe post-unmount. `Ok(Some(new_id))` on create, `Ok(None)` no-op/update.
 pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<String>, String> {
     let SaveSignals { graph, mut ui, .. } = sig;
-    let (title, addendum, model, reasoning_effort, scout_model, config_loaded) = {
+    let (title, addendum, model, reasoning_effort, scout_model, scout_effort, config_loaded) = {
         let g = graph.read();
         match g.nodes.get(&id) {
             Some(n) => (
@@ -595,6 +658,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
                 n.model.clone(),
                 n.reasoning_effort.clone(),
                 n.skill_scout_model.clone(),
+                n.skill_scout_reasoning_effort.clone(),
                 n.config_loaded,
             ),
             None => return Ok(None),
@@ -625,6 +689,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
             config_loaded.then_some(model.as_deref()),
             config_loaded.then_some(reasoning_effort.as_deref()),
             config_loaded.then_some(scout_model.as_deref()),
+            config_loaded.then_some(scout_effort.as_deref()),
         )
         .await
     };
@@ -755,5 +820,14 @@ mod tests {
     fn local_draft_never_seeds_saved() {
         // A still-local id was never re-keyed; a stray marker must not flash "Saved".
         assert_eq!(initial_save_status("local-3", true), "");
+    }
+
+    #[test]
+    fn scout_selects_lock_on_local_drafts() {
+        // POST create has no scout fields — an editable draft select would
+        // silently drop the choice on save.
+        assert!(scout_inputs_locked(true, false));
+        assert!(scout_inputs_locked(false, true));
+        assert!(!scout_inputs_locked(false, false));
     }
 }

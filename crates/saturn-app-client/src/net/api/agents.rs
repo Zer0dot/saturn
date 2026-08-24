@@ -31,9 +31,10 @@ pub async fn create_agent(
 }
 
 /// Update an existing agent via PUT /agents/{id}. Partial update.
-/// Tri-state `model`/`reasoning_effort`/`skill_scout_model`: outer `None`
-/// omits the field (unchanged), `Some(None)` sends null (clear to default),
-/// `Some(Some(v))` sets it.
+/// Tri-state model/effort/scout fields: outer `None` omits the field
+/// (unchanged), `Some(None)` sends null (clear to default), `Some(Some(v))`
+/// sets it.
+#[allow(clippy::too_many_arguments)]
 pub async fn update_agent(
     id: &str,
     title: Option<&str>,
@@ -41,6 +42,7 @@ pub async fn update_agent(
     model: Option<Option<&str>>,
     reasoning_effort: Option<Option<&str>>,
     skill_scout_model: Option<Option<&str>>,
+    skill_scout_reasoning_effort: Option<Option<&str>>,
 ) -> Result<AgentResponse, String> {
     let body = update_agent_body(
         title,
@@ -48,6 +50,7 @@ pub async fn update_agent(
         model,
         reasoning_effort,
         skill_scout_model,
+        skill_scout_reasoning_effort,
     );
     api_call(
         put(&format!("{BASE_URL}/agents/{id}")),
@@ -67,6 +70,7 @@ fn update_agent_body(
     model: Option<Option<&str>>,
     reasoning_effort: Option<Option<&str>>,
     skill_scout_model: Option<Option<&str>>,
+    skill_scout_reasoning_effort: Option<Option<&str>>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({});
     if let Some(t) = title {
@@ -83,6 +87,9 @@ fn update_agent_body(
     }
     if let Some(inner) = skill_scout_model {
         body["skill_scout_model"] = serde_json::json!(inner);
+    }
+    if let Some(inner) = skill_scout_reasoning_effort {
+        body["skill_scout_reasoning_effort"] = serde_json::json!(inner);
     }
     body
 }
@@ -199,6 +206,8 @@ pub struct AgentResponse {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub skill_scout_model: Option<String>,
+    #[serde(default)]
+    pub skill_scout_reasoning_effort: Option<String>,
     #[allow(dead_code)]
     #[serde(default)]
     pub avatar_path: Option<String>,
@@ -376,7 +385,14 @@ mod tests {
 
     #[test]
     fn hydrated_save_sends_null_to_clear_and_values_to_set() {
-        let body = update_agent_body(Some("t"), None, Some(None), Some(Some("high")), Some(None));
+        let body = update_agent_body(
+            Some("t"),
+            None,
+            Some(None),
+            Some(Some("high")),
+            Some(None),
+            Some(Some("low")),
+        );
         // contains_key first: indexing a missing key also yields Null, which
         // would let an omit-on-clear regression pass silently.
         let obj = body.as_object().unwrap();
@@ -385,15 +401,25 @@ mod tests {
         assert!(obj.contains_key("skill_scout_model"));
         assert!(obj["skill_scout_model"].is_null());
         assert_eq!(obj["reasoning_effort"], "high");
+        assert_eq!(obj["skill_scout_reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn scout_effort_clear_sends_null() {
+        let body = update_agent_body(None, None, None, None, None, Some(None));
+        let obj = body.as_object().unwrap();
+        assert!(obj.contains_key("skill_scout_reasoning_effort"));
+        assert!(obj["skill_scout_reasoning_effort"].is_null());
     }
 
     #[test]
     fn unhydrated_save_omits_model_fields_entirely() {
-        let body = update_agent_body(Some("renamed"), None, None, None, None);
+        let body = update_agent_body(Some("renamed"), None, None, None, None, None);
         let obj = body.as_object().unwrap();
         assert!(!obj.contains_key("model"));
         assert!(!obj.contains_key("reasoning_effort"));
         assert!(!obj.contains_key("skill_scout_model"));
+        assert!(!obj.contains_key("skill_scout_reasoning_effort"));
         assert_eq!(body["title"], "renamed");
     }
 

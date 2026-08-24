@@ -123,14 +123,21 @@ impl ExecutorContext {
                 return;
             }
         }
-        let model = self.resolve_scout_model(agent).await;
+        let (model, reasoning_effort) = crate::skills::scout::resolve_scout_overrides(
+            &self.pool,
+            agent,
+            &self.skills_config.scout.default_model,
+            &self.resolved_tiers,
+        )
+        .await;
         match crate::skills::scout::spawn_scout_fork(
             &self.pool,
             &self.events,
             &self.interrupt_map,
             &self.workspace_config,
             agent,
-            model.as_deref(),
+            Some(model.as_str()),
+            reasoning_effort.as_deref(),
             self.tools_config.callback_ping_interval_secs,
         )
         .await
@@ -140,22 +147,6 @@ impl ExecutorContext {
             }
             Err(e) => warn!(agent_id = %agent.id, error = %e, "skill scout spawn failed"),
         }
-    }
-
-    /// Scout model: per-agent override → `scout.default_model`; tiers resolve here.
-    async fn resolve_scout_model(&self, agent: &Agent) -> Option<String> {
-        let per_agent = match db::get_skill_scout_model(&self.pool, &agent.id).await {
-            Ok(m) => m,
-            Err(e) => {
-                warn!(agent_id = %agent.id, error = %e, "skill scout: model read failed, using default");
-                None
-            }
-        };
-        Some(crate::skills::scout::resolve_scout_model_value(
-            per_agent,
-            &self.skills_config.scout.default_model,
-            &self.resolved_tiers,
-        ))
     }
 
     /// Flush any buffered stream + reasoning content and emit AgentStreamEnd.

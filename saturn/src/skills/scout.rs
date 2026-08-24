@@ -58,6 +58,40 @@ pub fn resolve_scout_model_value(
     }
 }
 
+/// Effort for a scout fork: per-agent override → the parent's own effort
+/// (`None` there = global default at dispatch, like any agent).
+pub fn resolve_scout_effort(
+    per_agent_override: Option<String>,
+    parent_effort: Option<&str>,
+) -> Option<String> {
+    per_agent_override.or_else(|| parent_effort.map(str::to_string))
+}
+
+/// Fork-spawn config for `parent`'s next scout, read fresh from the DB at
+/// fire time so a mid-turn PUT (overrides or agent effort) wins over the
+/// dispatched snapshot; on read failure the snapshot is the fallback.
+pub async fn resolve_scout_overrides(
+    pool: &SqlitePool,
+    parent: &Agent,
+    default_model: &str,
+    tiers: &crate::config::ResolvedTiers,
+) -> (String, Option<String>) {
+    let (model_override, effort_override, agent_effort) = match db::get_skill_scout_overrides(
+        pool, &parent.id,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            warn!(agent_id = %parent.id, error = %e, "skill scout: overrides read failed, falling back");
+            (None, None, parent.reasoning_effort.clone())
+        }
+    };
+    let model = resolve_scout_model_value(model_override, default_model, tiers);
+    let effort = resolve_scout_effort(effort_override, agent_effort.as_deref());
+    (model, effort)
+}
+
 /// Record that `agent_id` did substantive work (≥1 tool call) this turn.
 /// Persistent agents only — fork ids are unique and would leak the map.
 pub fn note_activity(tracker: &ScoutTracker, agent_id: &str) {
@@ -161,8 +195,8 @@ fn build_scout_brief(
 }
 
 /// Create + seed + wire a skill-scout fork for `parent`; terminates the
-/// partial fork on post-creation failure to avoid an orphan. `model` is
-/// stored verbatim and resolved like any agent's model.
+/// partial fork on post-creation failure to avoid an orphan. `model` and
+/// `reasoning_effort` are stored verbatim and resolved like any agent's.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_scout_fork(
     pool: &SqlitePool,
@@ -171,6 +205,7 @@ pub async fn spawn_scout_fork(
     workspace: &crate::config::WorkspaceConfig,
     parent: &Agent,
     model: Option<&str>,
+    reasoning_effort: Option<&str>,
     callback_ping_interval: u64,
 ) -> Result<String, String> {
     let snapshot_rowid = db::get_latest_history_rowid(pool, &parent.id)
@@ -184,7 +219,7 @@ pub async fn spawn_scout_fork(
         parent.parent_id.as_deref(),
         parent.system_prompt.as_deref(),
         model,
-        parent.reasoning_effort.as_deref(),
+        reasoning_effort,
         parent.workstream.as_deref(),
         &parent.id,
         snapshot_rowid,
@@ -421,6 +456,21 @@ mod tests {
             resolve_scout_model_value(Some("openai::gpt-4o".into()), "cheap", &tiers),
             "openai::gpt-4o"
         );
+    }
+
+    #[test]
+    fn resolve_scout_effort_override_wins_else_inherits_parent() {
+        assert_eq!(
+            resolve_scout_effort(Some("low".into()), Some("high")),
+            Some("low".into())
+        );
+        // No override → the scout runs at the parent's effort (today's default).
+        assert_eq!(
+            resolve_scout_effort(None, Some("high")),
+            Some("high".into())
+        );
+        // Neither set → None on the fork row = global default at dispatch.
+        assert_eq!(resolve_scout_effort(None, None), None);
     }
 
     #[test]

@@ -220,6 +220,7 @@ async fn restore_emits_agent_restored_event() {
             model: None,
             reasoning_effort: None,
             skill_scout_model: None,
+            skill_scout_reasoning_effort: None,
             avatar_path: Some(Some("data/uploads/face.png".into())),
             avatar_source_path: None,
             avatar_transform: None,

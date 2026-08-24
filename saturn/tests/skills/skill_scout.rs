@@ -64,6 +64,7 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
         &workspace,
         &parent,
         Some("some-scout-alias"),
+        Some("low"),
         60,
     )
     .await
@@ -82,6 +83,11 @@ async fn spawn_creates_marked_fork_inheriting_history_and_brief() {
         fork.model.as_deref(),
         Some("some-scout-alias"),
         "scout model must be stored verbatim for dispatch-time resolution"
+    );
+    assert_eq!(
+        fork.reasoning_effort.as_deref(),
+        Some("low"),
+        "scout effort must land on the fork row for dispatch"
     );
 
     let hist = db::get_history_messages(&pool, &scout_id).await.unwrap();
@@ -127,6 +133,7 @@ async fn has_live_scout_clears_after_termination() {
         &workspace,
         &parent,
         None,
+        None,
         60,
     )
     .await
@@ -141,25 +148,72 @@ async fn has_live_scout_clears_after_termination() {
 }
 
 #[tokio::test]
-async fn per_agent_scout_model_override_reads_back() {
+async fn resolve_scout_overrides_reads_db_and_falls_back_to_parent_effort() {
     let pool = test_pool().await;
     let agent = crate::common::create_test_agent(&pool, "a", None).await;
-    assert_eq!(
-        db::get_skill_scout_model(&pool, &agent.id).await.unwrap(),
-        None
-    );
-    // Set the per-agent column directly (the resolution path reads it).
-    sqlx::query("UPDATE agents SET skill_scout_model = ? WHERE id = ?")
-        .bind("powerful")
+    // Only in the DB, not on the dispatched snapshot: the fallback must read
+    // fresh so a mid-turn PUT of the agent's effort reaches the scout.
+    sqlx::query("UPDATE agents SET reasoning_effort = 'high' WHERE id = ?")
         .bind(&agent.id)
         .execute(&pool)
         .await
         .unwrap();
+    let tiers = saturn::config::ResolvedTiers {
+        cheap: "cheap-model".into(),
+        normal: "normal-model".into(),
+        powerful: "powerful-model".into(),
+        default_model: "cheap-model".into(),
+        cheap_alias: "cheap-model".into(),
+        normal_alias: "normal-model".into(),
+        powerful_alias: "powerful-model".into(),
+        default_tier: "cheap".into(),
+        reasoning_effort: "medium".into(),
+    };
+
+    // No overrides: config-default model, effort inherited from the parent.
+    let (model, effort) = scout::resolve_scout_overrides(&pool, &agent, "cheap", &tiers).await;
+    assert_eq!(model, "cheap-model");
+    assert_eq!(effort.as_deref(), Some("high"));
+
+    // DB overrides win over both the config default and the parent's effort.
+    sqlx::query(
+        "UPDATE agents SET skill_scout_model = ?, skill_scout_reasoning_effort = ? WHERE id = ?",
+    )
+    .bind("powerful")
+    .bind("low")
+    .bind(&agent.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (model, effort) = scout::resolve_scout_overrides(&pool, &agent, "cheap", &tiers).await;
+    assert_eq!(model, "powerful-model");
+    assert_eq!(effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn per_agent_scout_overrides_read_back() {
+    let pool = test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "a", None).await;
     assert_eq!(
-        db::get_skill_scout_model(&pool, &agent.id)
+        db::get_skill_scout_overrides(&pool, &agent.id)
             .await
-            .unwrap()
-            .as_deref(),
-        Some("powerful")
+            .unwrap(),
+        (None, None, None)
+    );
+    // Set the per-agent columns directly (the resolution path reads them).
+    sqlx::query(
+        "UPDATE agents SET skill_scout_model = ?, skill_scout_reasoning_effort = ? WHERE id = ?",
+    )
+    .bind("powerful")
+    .bind("low")
+    .bind(&agent.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db::get_skill_scout_overrides(&pool, &agent.id)
+            .await
+            .unwrap(),
+        (Some("powerful".into()), Some("low".into()), None)
     );
 }

@@ -53,6 +53,7 @@ impl From<GraphNodeData> for AgentNode {
             model: data.model,
             reasoning_effort: None,
             skill_scout_model: None,
+            skill_scout_reasoning_effort: None,
             inbox_count: 0,
             compacting: false,
             interrupted: false,

@@ -558,14 +558,16 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "model": "string | null",        // optional, tri-state: model id OR a namespaced name that exists (null = tier default)
   "reasoning_effort": "string | null", // optional, tri-state: "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
   "skill_scout_model": "string | null",   // optional, tri-state: tier keyword OR model id (null = canvas default)
+  "skill_scout_reasoning_effort": "string | null", // optional, tri-state: same enum as reasoning_effort (null = inherit the agent's effort)
   "avatar_path": "string | null",         // optional, tri-state (see below)
   "avatar_source_path": "string | null",  // optional, tri-state
   "avatar_transform": {}                  // optional AvatarTransform | null, tri-state
 }
 ```
 
-The three `avatar_*` fields — like `model`, `reasoning_effort`, and
-`skill_scout_model` — are **tri-state**: omitted = unchanged, `null` = cleared,
+The three `avatar_*` fields — like `model`, `reasoning_effort`,
+`skill_scout_model`, and `skill_scout_reasoning_effort` — are **tri-state**:
+omitted = unchanged, `null` = cleared,
 value = set (the remaining fields keep plain omitted-or-value semantics).
 `avatar_path`/`avatar_source_path` are `POST /files` upload paths;
 `avatar_transform` is opaque client crop state — see `AvatarTransform` in
@@ -586,6 +588,10 @@ Unlike `model`, tier keywords (`cheap`/`normal`/`powerful`) are valid here —
 the scout resolver maps them at fork time — as is any concrete model value;
 anything else rejects with 400 `unknown_model`. Tri-state: omitted = unchanged,
 `null` = cleared back to `config.skills.scout.default_model`.
+
+`skill_scout_reasoning_effort` overrides the reasoning effort the scout forks
+run at, same enum + validation as `reasoning_effort`. `null` = scout inherits
+the agent's own `reasoning_effort` (and through it the global default).
 
 **Response:** `Agent`
 
@@ -850,7 +856,7 @@ The `{id}` here is the **fork's** id (an ephemeral agent). Works on a terminated
 
 ### POST /agents/{id}/duplicate
 
-Clones a **live persistent** agent into a brand-new persistent agent: same config (`role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, `idle_timeout_secs`, `skill_scout_model`, avatar), its settled history copied (a trailing unanswered prompt is trimmed — the message behind it isn't copied), and its **tool** attachments (`http` + `mcp` integrations, skill loadout) cloned so the copy keeps the source's toolset. Trigger-kind attachments (`schedule`, `webhook`, `watcher`) are **not** copied — triggers fire every attached agent, so inheriting them would silently double autonomous fires. Semantically "fork + continue" without the ask: no question, no fork guidance row — just the conversation plus a final `system` **duplicate notice** telling the copy it's a persistent fork of the source.
+Clones a **live persistent** agent into a brand-new persistent agent: same config (`role`, `workstream`, `system_prompt`, `model`, `reasoning_effort`, `idle_timeout_secs`, `skill_scout_model`, `skill_scout_reasoning_effort`, avatar), its settled history copied (a trailing unanswered prompt is trimmed — the message behind it isn't copied), and its **tool** attachments (`http` + `mcp` integrations, skill loadout) cloned so the copy keeps the source's toolset. Trigger-kind attachments (`schedule`, `webhook`, `watcher`) are **not** copied — triggers fire every attached agent, so inheriting them would silently double autonomous fires. Semantically "fork + continue" without the ask: no question, no fork guidance row — just the conversation plus a final `system` **duplicate notice** telling the copy it's a persistent fork of the source.
 
 **Request:**
 ```json

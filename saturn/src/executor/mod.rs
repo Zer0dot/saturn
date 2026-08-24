@@ -41,6 +41,7 @@ pub fn render_default_system_prompt(workspace_mode: bool, uploads_dir: &str) -> 
         error_message: None,
         is_skill_scout: false,
         skill_scout_model: None,
+        skill_scout_reasoning_effort: None,
         avatar_path: None,
         avatar_source_path: None,
         avatar_transform: None,

@@ -17,11 +17,12 @@ pub(super) fn unknown_model_error(model: &str) -> Response {
     )
 }
 
-/// 400 `invalid_reasoning_effort` rejection shared by agent create + update.
-pub(super) fn invalid_reasoning_effort_error() -> Response {
+/// 400 `invalid_reasoning_effort` rejection shared by agent create + update;
+/// `field` names the offending key (a PUT can carry both effort fields).
+pub(super) fn invalid_reasoning_effort_error(field: &str) -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
         "invalid_reasoning_effort",
-        "`reasoning_effort` must be one of: off, low, medium, high, xhigh, max.",
+        &format!("`{field}` must be one of: off, low, medium, high, xhigh, max."),
     )
 }

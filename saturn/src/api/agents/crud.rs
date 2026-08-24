@@ -42,6 +42,8 @@ pub(super) struct UpdateAgentRequest {
     #[serde(default, deserialize_with = "deserialize_some")]
     skill_scout_model: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
+    skill_scout_reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     avatar_path: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     avatar_source_path: Option<Option<String>>,
@@ -90,7 +92,7 @@ pub(super) async fn create_agent_handler(
 
     if let Some(e) = body.reasoning_effort.as_deref() {
         if !crate::config::is_valid_reasoning_effort(e) {
-            return invalid_reasoning_effort_error();
+            return invalid_reasoning_effort_error("reasoning_effort");
         }
     }
 
@@ -185,7 +187,13 @@ pub(super) async fn update_agent_handler(
 
     if let Some(Some(e)) = body.reasoning_effort.as_ref() {
         if !crate::config::is_valid_reasoning_effort(e) {
-            return invalid_reasoning_effort_error();
+            return invalid_reasoning_effort_error("reasoning_effort");
+        }
+    }
+
+    if let Some(Some(e)) = body.skill_scout_reasoning_effort.as_ref() {
+        if !crate::config::is_valid_reasoning_effort(e) {
+            return invalid_reasoning_effort_error("skill_scout_reasoning_effort");
         }
     }
 
@@ -206,6 +214,7 @@ pub(super) async fn update_agent_handler(
         model: body.model,
         reasoning_effort: body.reasoning_effort,
         skill_scout_model: body.skill_scout_model,
+        skill_scout_reasoning_effort: body.skill_scout_reasoning_effort,
         avatar_path: body.avatar_path,
         avatar_source_path: body.avatar_source_path,
         avatar_transform: body.avatar_transform,

@@ -345,7 +345,13 @@ async fn put_agent_rejects_invalid_reasoning_effort_and_preserves_existing() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(resp).await["code"], "invalid_reasoning_effort");
+    let err = body_json(resp).await;
+    assert_eq!(err["code"], "invalid_reasoning_effort");
+    // The shared error is parameterized by field — the plain-field rejection
+    // must not name the scout variant.
+    let msg = err["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("`reasoning_effort`"), "{msg}");
+    assert!(!msg.contains("skill_scout"), "{msg}");
 
     let fetched = saturn::db::get_agent(&pool, &agent.id)
         .await

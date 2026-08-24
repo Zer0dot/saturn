@@ -44,6 +44,8 @@ pub struct AgentNode {
     pub reasoning_effort: Option<String>,
     /// Skill-scout fork model (tier keyword or model id); `None` = canvas default.
     pub skill_scout_model: Option<String>,
+    /// Skill-scout fork effort; `None` = inherit this agent's effort.
+    pub skill_scout_reasoning_effort: Option<String>,
 
     pub inbox_count: u32,
     pub compacting: bool,
@@ -82,6 +84,7 @@ impl AgentNode {
             model: None,
             reasoning_effort: None,
             skill_scout_model: None,
+            skill_scout_reasoning_effort: None,
             inbox_count: 0,
             compacting: false,
             interrupted: false,

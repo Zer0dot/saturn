@@ -417,3 +417,70 @@ async fn put_agent_skill_scout_model_tiers_ids_and_clearing() {
         "omitting the field must leave it unchanged"
     );
 }
+
+#[tokio::test]
+async fn put_agent_skill_scout_reasoning_effort_set_reject_clear() {
+    let tmp = TempDir::new().unwrap();
+    let (app, pool) = test_app_with_config(config_with_skills(tmp.path())).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+    let a = seed_agent(&pool, "worker").await;
+
+    let resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", a.id),
+            &cookie,
+            &serde_json::json!({"skill_scout_reasoning_effort": "low"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["skill_scout_reasoning_effort"], "low");
+
+    // Invalid effort rejects without clobbering the stored value.
+    let resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", a.id),
+            &cookie,
+            &serde_json::json!({"skill_scout_reasoning_effort": "turbo"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // A PUT can carry both effort fields — the 400 must name the right one.
+    let err = body_json(resp).await;
+    assert_eq!(err["code"], "invalid_reasoning_effort");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("skill_scout_reasoning_effort"),
+        "rejection must name the offending field: {err}"
+    );
+    assert_eq!(
+        db::get_agent(&pool, &a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .skill_scout_reasoning_effort
+            .as_deref(),
+        Some("low")
+    );
+
+    // Explicit null clears back to inheriting the agent's effort.
+    let resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", a.id),
+            &cookie,
+            &serde_json::json!({"skill_scout_reasoning_effort": null}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_json(resp).await["skill_scout_reasoning_effort"].is_null());
+}
