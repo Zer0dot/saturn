@@ -43,17 +43,22 @@ pub fn github_error_toast(code: &str) -> (ToastKind, String) {
     }
 }
 
-/// Fit the camera to the current layout. Returns false without touching the
-/// camera when there is nothing to fit or `#canvas` has no laid-out area yet
-/// (unmounted, hidden, or unstyled) — callers may retry.
-pub fn fit_to_viewport(positions: &Signal<NodePositions>, ui: &mut Signal<UiState>) -> bool {
+/// Fit the camera to the current layout. `right_inset` is viewport width
+/// covered by the chat drawer — the fit centers in what's left. Returns false
+/// without touching the camera when there is nothing to fit or `#canvas` has
+/// no laid-out area yet (unmounted, hidden, or unstyled) — callers may retry.
+pub fn fit_to_viewport(
+    positions: &Signal<NodePositions>,
+    ui: &mut Signal<UiState>,
+    right_inset: f64,
+) -> bool {
     let Some(bounds) = layout_bounds(&positions.read().positions) else {
         return false;
     };
     let Some((vw, vh)) = canvas_viewport() else {
         return false;
     };
-    let Some(camera) = fit_camera(bounds, vw, vh) else {
+    let Some(camera) = fit_camera_inset(bounds, vw, vh, right_inset) else {
         return false;
     };
     let mut ui_w = ui.write();
@@ -99,6 +104,16 @@ fn layout_bounds(positions: &HashMap<String, Position>) -> Option<(f64, f64, f64
         max_y = max_y.max(pos.y);
     }
     Some((min_x, min_y, max_x, max_y))
+}
+
+/// Fit into the viewport width left of `right_inset` (span the drawer covers).
+pub fn fit_camera_inset(
+    bounds: (f64, f64, f64, f64),
+    vw: f64,
+    vh: f64,
+    right_inset: f64,
+) -> Option<Camera> {
+    fit_camera(bounds, vw - right_inset, vh)
 }
 
 /// Camera centering the padded `bounds` in a `vw`×`vh` viewport, zoom clamped
@@ -276,7 +291,9 @@ pub fn mock_graph() -> (GraphState, NodePositions) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_camera, github_error_toast, settled_viewport, should_auto_fit};
+    use super::{
+        fit_camera, fit_camera_inset, github_error_toast, settled_viewport, should_auto_fit,
+    };
     use crate::models::ToastKind;
 
     #[test]
@@ -296,6 +313,19 @@ mod tests {
         // Graph center (200,150) lands at viewport center.
         assert_eq!(cam.x, 1120.0 / 2.0 - 200.0 * 2.0);
         assert_eq!(cam.y, 920.0 / 2.0 - 150.0 * 2.0);
+    }
+
+    #[test]
+    fn drawer_inset_centers_fit_in_uncovered_width() {
+        // A 560px chat drawer leaves 560×920: zoom drops to 1× and the graph
+        // center lands mid-uncovered-area, not mid-window.
+        let cam = fit_camera_inset((0.0, 0.0, 400.0, 300.0), 1120.0, 920.0, 560.0).unwrap();
+        assert_eq!(cam.zoom, 1.0);
+        assert_eq!(cam.x, (1120.0 - 560.0) / 2.0 - 200.0);
+        // Zero inset must reduce to the plain full-viewport fit.
+        let full = fit_camera_inset((0.0, 0.0, 400.0, 300.0), 1120.0, 920.0, 0.0).unwrap();
+        assert_eq!(full.zoom, 2.0);
+        assert!(cam.x < full.x);
     }
 
     #[test]

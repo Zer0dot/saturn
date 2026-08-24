@@ -6,7 +6,7 @@
 
 use dioxus::prelude::*;
 
-use crate::components::agent_panel::{effective_panel_width, viewport_width};
+use crate::components::agent_panel::{drawer_inset, viewport_width};
 use crate::helpers::camera_anim::animate_camera_to;
 use crate::helpers::color::node_fill;
 use crate::models::{AgentPanelWidth, AgentStatus, Camera, GraphState, NodePositions, UiState};
@@ -15,15 +15,6 @@ const THUMB_W: f64 = 160.0;
 const THUMB_H: f64 = 120.0;
 const PADDING: f64 = 12.0;
 const THUMB_MARGIN: f64 = 16.0;
-
-/// Right-inset (px) so the open agent drawer doesn't cover the minimap.
-fn minimap_right_offset(drawer_shown: bool, panel_width: f64) -> f64 {
-    if drawer_shown {
-        panel_width
-    } else {
-        0.0
-    }
-}
 
 #[component]
 pub fn Thumbnail() -> Element {
@@ -39,13 +30,10 @@ pub fn Thumbnail() -> Element {
 
     let ui_r = ui.read();
     let cam = ui_r.camera.clone();
-    let panel_open = ui_r.agent_panel_open;
-    let selected = ui_r.selected_node.clone();
-    drop(ui_r);
-
-    // drawer_shown decided in same borrow; mirrors RightDrawer's check.
     let g = graph.read();
-    let drawer_shown = panel_open && selected.as_ref().is_some_and(|id| g.nodes.contains_key(id));
+    // Slides left by drawer width while showing; `right` transition matches it.
+    let right_px = THUMB_MARGIN + drawer_inset(&ui_r, &g, panel_width.read().0, viewport_width());
+    drop(ui_r);
     let pos_r = positions.read();
     let mut nodes: Vec<(String, f64, f64, AgentStatus)> = Vec::new();
     for n in g.nodes.values() {
@@ -58,10 +46,6 @@ pub fn Thumbnail() -> Element {
     }
     drop(pos_r);
     drop(g);
-
-    // Slides left by drawer width while showing; `right` transition matches it.
-    let panel_w = effective_panel_width(panel_width.read().0, viewport_width());
-    let right_px = THUMB_MARGIN + minimap_right_offset(drawer_shown, panel_w);
 
     // Viewport in world coords; canvas size from DOM (resize-safe), else 1000x700.
     let (canvas_w, canvas_h) = web_sys::window()
@@ -185,21 +169,6 @@ pub fn Thumbnail() -> Element {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::minimap_right_offset;
-
-    #[test]
-    fn no_offset_when_drawer_closed() {
-        assert_eq!(minimap_right_offset(false, 420.0), 0.0);
-    }
-
-    #[test]
-    fn offset_is_drawer_width_when_open() {
-        assert_eq!(minimap_right_offset(true, 420.0), 420.0);
     }
 }
 

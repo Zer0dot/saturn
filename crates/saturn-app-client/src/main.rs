@@ -63,7 +63,7 @@ fn App() -> Element {
     let mut box_select = use_context_provider(|| Signal::new(BoxSelectState::default()));
     // Split out so 60Hz drag writes don't re-render every UiState subscriber.
     // Seeded from localStorage: resized width survives reloads.
-    let _panel_width = use_context_provider(|| {
+    let panel_width = use_context_provider(|| {
         let stored = helpers::storage::get_json::<f64>(settings::PANEL_WIDTH_KEY)
             .and_then(components::agent_panel::sanitize_stored_panel_width);
         Signal::new(AgentPanelWidth(stored))
@@ -274,7 +274,15 @@ fn App() -> Element {
                     }
                 }
                 Action::FitToViewport => {
-                    fit_to_viewport(&positions, &mut ui);
+                    // Guards are statement-temporaries: dropped before the fit
+                    // writes `ui`.
+                    let inset = components::agent_panel::drawer_inset(
+                        &ui.read(),
+                        &graph.read(),
+                        panel_width.read().0,
+                        components::agent_panel::viewport_width(),
+                    );
+                    fit_to_viewport(&positions, &mut ui, inset);
                 }
                 Action::ToggleAgentLauncher => {
                     kb.prevent_default();
@@ -799,7 +807,14 @@ fn App() -> Element {
         }
         // No positions write may ever come again, so a failed fit re-arms on
         // a timer; the cap force-latches so display_ready can't stall false.
-        if fit_to_viewport(&positions, &mut ui) || attempts >= AUTO_FIT_MAX_RETRIES {
+        // Peeks (not reads): drawer state must not re-trigger this effect.
+        let inset = components::agent_panel::drawer_inset(
+            &ui.peek(),
+            &graph.peek(),
+            panel_width.peek().0,
+            components::agent_panel::viewport_width(),
+        );
+        if fit_to_viewport(&positions, &mut ui, inset) || attempts >= AUTO_FIT_MAX_RETRIES {
             auto_fit.set(Some(seeded));
             if let Ok(mut p) = positions.try_write() {
                 p.display_ready = true;

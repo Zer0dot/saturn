@@ -45,6 +45,26 @@ fn drawer_shown(panel_open: bool, is_agent: bool) -> bool {
     panel_open && is_agent
 }
 
+/// Width the drawer covers, from live state: its rendered width when shown,
+/// else 0. Fit-to-viewport subtracts it, the minimap offsets right by it
+/// (fit's 0.5× zoom floor can still overflow the uncovered strip).
+pub(crate) fn drawer_inset(
+    ui: &UiState,
+    graph: &GraphState,
+    stored: Option<f64>,
+    viewport_w: f64,
+) -> f64 {
+    let is_agent = ui
+        .selected_node
+        .as_ref()
+        .is_some_and(|id| graph.nodes.contains_key(id));
+    if drawer_shown(ui.agent_panel_open, is_agent) {
+        effective_panel_width(stored, viewport_w)
+    } else {
+        0.0
+    }
+}
+
 /// Live viewport width; single fallback so every width computation agrees.
 pub(crate) fn viewport_width() -> f64 {
     web_sys::window()
@@ -627,9 +647,48 @@ fn TerminatedRestoreBody(agent_id: String) -> Element {
 #[cfg(test)]
 mod tests {
     use super::{
-        config_tab_enabled, drag_panel_width, drawer_shown, drawer_translate_x,
+        config_tab_enabled, drag_panel_width, drawer_inset, drawer_shown, drawer_translate_x,
         effective_panel_width, retry_drops_history, sanitize_stored_panel_width, show_restore_body,
     };
+    use crate::models::{AgentNode, GraphState, UiState};
+
+    fn graph_with_agent(id: &str) -> GraphState {
+        let mut graph = GraphState::default();
+        graph.nodes.insert(
+            id.to_string(),
+            AgentNode::new(id.to_string(), "t".into(), None, None, None),
+        );
+        graph
+    }
+
+    #[test]
+    fn drawer_inset_covers_only_when_drawer_shown() {
+        let graph = graph_with_agent("a1");
+        // Open flag alone isn't enough: no selection, or a selection that left
+        // the graph, means no drawer on screen — inset must be 0.
+        let mut ui = UiState::default();
+        assert_eq!(drawer_inset(&ui, &graph, Some(400.0), 1200.0), 0.0);
+        ui.selected_node = Some("ghost".into());
+        assert_eq!(drawer_inset(&ui, &graph, Some(400.0), 1200.0), 0.0);
+        ui.selected_node = Some("a1".into());
+        assert_eq!(drawer_inset(&ui, &graph, Some(400.0), 1200.0), 400.0);
+        ui.agent_panel_open = false;
+        assert_eq!(drawer_inset(&ui, &graph, Some(400.0), 1200.0), 0.0);
+    }
+
+    #[test]
+    fn drawer_inset_clamps_like_the_rendered_panel() {
+        let graph = graph_with_agent("a1");
+        let ui = UiState {
+            selected_node: Some("a1".into()),
+            ..Default::default()
+        };
+        // Stored preference wins; unset falls back to 1/3 viewport; oversize
+        // clamps to 80% so the inset matches what's actually on screen.
+        assert_eq!(drawer_inset(&ui, &graph, Some(500.0), 1200.0), 500.0);
+        assert_eq!(drawer_inset(&ui, &graph, None, 1200.0), 400.0);
+        assert_eq!(drawer_inset(&ui, &graph, Some(2000.0), 1000.0), 800.0);
+    }
 
     #[test]
     fn effective_width_clamps_to_viewport_but_keeps_preference_math() {
