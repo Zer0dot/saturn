@@ -35,8 +35,10 @@ pub(super) struct UpdateAgentRequest {
     role: Option<String>,
     idle_timeout_secs: Option<i64>,
     system_prompt: Option<String>,
-    model: Option<String>,
-    reasoning_effort: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    reasoning_effort: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     skill_scout_model: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -174,13 +176,14 @@ pub(super) async fn update_agent_handler(
     }
 
     // Reject model typos synchronously, not as an errored next dispatch.
-    if let Some(m) = body.model.as_deref() {
+    // `null` clears to the tier default, so only a concrete value validates.
+    if let Some(Some(m)) = body.model.as_ref() {
         if !state.is_valid_model_value(m) {
             return unknown_model_error(m);
         }
     }
 
-    if let Some(e) = body.reasoning_effort.as_deref() {
+    if let Some(Some(e)) = body.reasoning_effort.as_ref() {
         if !crate::config::is_valid_reasoning_effort(e) {
             return invalid_reasoning_effort_error();
         }

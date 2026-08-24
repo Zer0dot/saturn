@@ -55,6 +55,11 @@ pub struct AgentNode {
 
     /// Cropped profile-picture upload path; serve via `GET /files/{basename}`.
     pub avatar_path: Option<String>,
+
+    /// True once model/effort/scout are hydrated (`GET /agents/{id}` or our own
+    /// create). Saves omit those fields until then, or a rename would clear
+    /// server-side overrides the graph/SSE payloads never carried.
+    pub config_loaded: bool,
 }
 
 impl AgentNode {
@@ -82,6 +87,7 @@ impl AgentNode {
             interrupted: false,
             error_message: None,
             avatar_path: None,
+            config_loaded: false,
         }
     }
 

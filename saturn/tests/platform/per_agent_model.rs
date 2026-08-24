@@ -232,6 +232,158 @@ async fn put_agent_rejects_empty_model_string() {
 }
 
 #[tokio::test]
+async fn put_agent_null_model_clears_override() {
+    // Regression: `model: null` used to collapse to "absent" and keep the old
+    // override, so the picker's Default choice silently reverted on refetch.
+    let (app, pool, cookie) = test_app_authed().await;
+    let create = post_agent(
+        &app,
+        &cookie,
+        serde_json::json!({"title": "null-clear-target", "model": "kimi-k3"}),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let agent_id = body_json(create).await["id"].as_str().unwrap().to_string();
+
+    let resp = put_agent(
+        &app,
+        &cookie,
+        &agent_id,
+        serde_json::json!({"model": serde_json::Value::Null}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_json(resp).await["model"].is_null());
+
+    let fetched = saturn::db::get_agent(&pool, &agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.model, None);
+}
+
+#[tokio::test]
+async fn put_agent_omitted_model_stays_unchanged() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let create = post_agent(
+        &app,
+        &cookie,
+        serde_json::json!({"title": "omit-keep-target", "model": "kimi-k3"}),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let agent_id = body_json(create).await["id"].as_str().unwrap().to_string();
+
+    let resp = put_agent(
+        &app,
+        &cookie,
+        &agent_id,
+        serde_json::json!({"title": "omit-keep-renamed"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let fetched = saturn::db::get_agent(&pool, &agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.model.as_deref(), Some("kimi-k3"));
+}
+
+#[tokio::test]
+async fn put_agent_null_reasoning_effort_clears_override() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "effort-clear-target", None).await;
+    let set = put_agent(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"reasoning_effort": "high"}),
+    )
+    .await;
+    assert_eq!(set.status(), StatusCode::OK);
+    let stored = saturn::db::get_agent(&pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reasoning_effort.as_deref(), Some("high"));
+
+    let resp = put_agent(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"reasoning_effort": serde_json::Value::Null}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let fetched = saturn::db::get_agent(&pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.reasoning_effort, None);
+}
+
+#[tokio::test]
+async fn put_agent_rejects_invalid_reasoning_effort_and_preserves_existing() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "effort-reject-target", None).await;
+    let set = put_agent(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"reasoning_effort": "medium"}),
+    )
+    .await;
+    assert_eq!(set.status(), StatusCode::OK);
+
+    let resp = put_agent(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"reasoning_effort": "turbo"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "invalid_reasoning_effort");
+
+    let fetched = saturn::db::get_agent(&pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.reasoning_effort.as_deref(), Some("medium"));
+}
+
+#[tokio::test]
+async fn put_agent_omitted_reasoning_effort_stays_unchanged() {
+    let (app, pool, cookie) = test_app_authed().await;
+    let agent = create_test_agent(&pool, "effort-keep-target", None).await;
+    let set = put_agent(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"reasoning_effort": "low"}),
+    )
+    .await;
+    assert_eq!(set.status(), StatusCode::OK);
+
+    let resp = put_agent(
+        &app,
+        &cookie,
+        &agent.id,
+        serde_json::json!({"title": "effort-keep-renamed"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let fetched = saturn::db::get_agent(&pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.reasoning_effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
 async fn put_agent_accepts_namespaced_genai_name() {
     let (app, pool, cookie) = test_app_authed().await;
     let agent = create_test_agent(&pool, "namespaced-put-target", None).await;

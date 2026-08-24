@@ -502,7 +502,7 @@ async fn continue_uses_the_sources_current_config_not_the_ask_snapshot() {
             role: None,
             idle_timeout_secs: None,
             system_prompt: Some("Speak like a pirate.".to_string()),
-            model: Some("haiku".to_string()),
+            model: Some(Some("haiku".to_string())),
             reasoning_effort: None,
             skill_scout_model: None,
             avatar_path: None,

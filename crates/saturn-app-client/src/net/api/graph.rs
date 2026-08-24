@@ -58,6 +58,7 @@ impl From<GraphNodeData> for AgentNode {
             interrupted: false,
             error_message: data.error_message,
             avatar_path: data.avatar_path,
+            config_loaded: false,
         }
     }
 }

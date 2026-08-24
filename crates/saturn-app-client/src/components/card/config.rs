@@ -140,12 +140,24 @@ pub fn ConfigView(agent_id: String) -> Element {
                         node.model = resp.model;
                         node.reasoning_effort = resp.reasoning_effort;
                         node.skill_scout_model = resp.skill_scout_model;
+                        node.config_loaded = true;
+                    }
+                    // Stale continuation (view switched agents mid-fetch, or
+                    // unmounted): the node write above is still valid, but
+                    // unlocking would open the pre-hydration window for the
+                    // wrong agent. try_peek: the signal may be dropped by now.
+                    if !matches!(current_config_agent.try_peek(), Ok(c) if *c == id) {
+                        return;
                     }
                     if let Ok(mut p) = prompt_loaded.try_write() {
                         *p = true;
                     }
                 }
                 Err(e) => {
+                    // Suppress the toast for an agent the view already left.
+                    if !matches!(current_config_agent.try_peek(), Ok(c) if *c == id) {
+                        return;
+                    }
                     crate::helpers::errors::report_api_error(&mut toasts, "Load agent config", e);
                 }
             }
@@ -327,6 +339,10 @@ pub fn ConfigView(agent_id: String) -> Element {
 
     let status = save_status();
 
+    // Lock inputs until the config fetch lands: pre-hydration edits would be
+    // clobbered by the fetch, and their saves omit the un-hydrated fields.
+    let inputs_locked = !is_local && !prompt_loaded();
+
     rsx! {
         div {
             class: "h-full overflow-y-auto p-4 flex flex-col gap-4",
@@ -355,8 +371,10 @@ pub fn ConfigView(agent_id: String) -> Element {
                 textarea {
                     class: "w-full flex-1 min-h-[100px] px-3 py-2 bg-gray-800 border border-gray-600 \
                             rounded-md text-sm text-gray-200 placeholder-gray-500 resize-none \
-                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                            focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 \
+                            disabled:opacity-50",
                     placeholder: "Personality, role, constraints...",
+                    disabled: inputs_locked,
                     value: "{addendum}",
                     oninput: move |evt| {
                         if let Some(node) = graph.write().nodes.get_mut(&agent_for_addendum) {
@@ -382,8 +400,9 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
                 select {
                     class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
-                            text-sm text-gray-200 \
+                            text-sm text-gray-200 disabled:opacity-50 \
                             focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                    disabled: inputs_locked,
                     value: "{model}",
                     onchange: move |evt| {
                         if let Some(node) = graph.write().nodes.get_mut(&agent_for_model) {
@@ -441,8 +460,9 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
                 select {
                     class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
-                            text-sm text-gray-200 \
+                            text-sm text-gray-200 disabled:opacity-50 \
                             focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                    disabled: inputs_locked,
                     value: "{reasoning_effort}",
                     onchange: move |evt| {
                         if let Some(node) = graph.write().nodes.get_mut(&agent_for_effort) {
@@ -478,8 +498,9 @@ pub fn ConfigView(agent_id: String) -> Element {
                 }
                 select {
                     class: "w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-md \
-                            text-sm text-gray-200 \
+                            text-sm text-gray-200 disabled:opacity-50 \
                             focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500",
+                    disabled: inputs_locked,
                     value: "{scout_model}",
                     onchange: move |evt| {
                         if let Some(node) = graph.write().nodes.get_mut(&agent_for_scout) {
@@ -565,7 +586,7 @@ pub fn ConfigView(agent_id: String) -> Element {
 /// safe post-unmount. `Ok(Some(new_id))` on create, `Ok(None)` no-op/update.
 pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<String>, String> {
     let SaveSignals { graph, mut ui, .. } = sig;
-    let (title, addendum, model, reasoning_effort, scout_model) = {
+    let (title, addendum, model, reasoning_effort, scout_model, config_loaded) = {
         let g = graph.read();
         match g.nodes.get(&id) {
             Some(n) => (
@@ -574,6 +595,7 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
                 n.model.clone(),
                 n.reasoning_effort.clone(),
                 n.skill_scout_model.clone(),
+                n.config_loaded,
             ),
             None => return Ok(None),
         }
@@ -594,13 +616,15 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
         )
         .await
     } else {
+        // Un-hydrated node (config never fetched): omit the model fields, or
+        // a rename would clear overrides /graph and SSE payloads don't carry.
         api::update_agent(
             &id,
             Some(&title),
             addendum.as_deref(),
-            model.as_deref(),
-            reasoning_effort.as_deref(),
-            scout_model.as_deref(),
+            config_loaded.then_some(model.as_deref()),
+            config_loaded.then_some(reasoning_effort.as_deref()),
+            config_loaded.then_some(scout_model.as_deref()),
         )
         .await
     };
@@ -609,6 +633,11 @@ pub(crate) async fn save_agent(sig: SaveSignals, id: String) -> Result<Option<St
         Ok(resp) => {
             if is_local {
                 replace_node_id(sig, &id, &resp.id);
+                // We just POSTed this node's full config — it is the server state.
+                let mut graph_w = graph;
+                if let Some(node) = graph_w.write().nodes.get_mut(&resp.id) {
+                    node.config_loaded = true;
+                }
                 // Stash a transient marker on the new UUID's card: replace_node_id
                 // unmounts this view; the re-seeded ConfigView reads it to flash once.
                 if let Ok(mut ui_w) = ui.try_write() {

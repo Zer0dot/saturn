@@ -31,28 +31,24 @@ pub async fn create_agent(
 }
 
 /// Update an existing agent via PUT /agents/{id}. Partial update.
-/// `model` is always sent — `Some` sets it, `null` reverts to tier default.
+/// Tri-state `model`/`reasoning_effort`/`skill_scout_model`: outer `None`
+/// omits the field (unchanged), `Some(None)` sends null (clear to default),
+/// `Some(Some(v))` sets it.
 pub async fn update_agent(
     id: &str,
     title: Option<&str>,
     system_prompt: Option<&str>,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
-    skill_scout_model: Option<&str>,
+    model: Option<Option<&str>>,
+    reasoning_effort: Option<Option<&str>>,
+    skill_scout_model: Option<Option<&str>>,
 ) -> Result<AgentResponse, String> {
-    let mut body = serde_json::json!({});
-    if let Some(t) = title {
-        body["title"] = serde_json::json!(t);
-    }
-    if let Some(sp) = system_prompt {
-        body["system_prompt"] = serde_json::json!(sp);
-    }
-    // `None` serializes to JSON null (use default tier).
-    body["model"] = serde_json::json!(model);
-    // Same null-means-inherit semantics as model.
-    body["reasoning_effort"] = serde_json::json!(reasoning_effort);
-    // Tier keyword or model id; null = canvas scout default.
-    body["skill_scout_model"] = serde_json::json!(skill_scout_model);
+    let body = update_agent_body(
+        title,
+        system_prompt,
+        model,
+        reasoning_effort,
+        skill_scout_model,
+    );
     api_call(
         put(&format!("{BASE_URL}/agents/{id}")),
         Some(&body),
@@ -61,6 +57,34 @@ pub async fn update_agent(
         true,
     )
     .await
+}
+
+/// PUT body builder: an un-hydrated save must omit the model fields entirely,
+/// or the server reads null as "clear the override".
+fn update_agent_body(
+    title: Option<&str>,
+    system_prompt: Option<&str>,
+    model: Option<Option<&str>>,
+    reasoning_effort: Option<Option<&str>>,
+    skill_scout_model: Option<Option<&str>>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({});
+    if let Some(t) = title {
+        body["title"] = serde_json::json!(t);
+    }
+    if let Some(sp) = system_prompt {
+        body["system_prompt"] = serde_json::json!(sp);
+    }
+    if let Some(inner) = model {
+        body["model"] = serde_json::json!(inner);
+    }
+    if let Some(inner) = reasoning_effort {
+        body["reasoning_effort"] = serde_json::json!(inner);
+    }
+    if let Some(inner) = skill_scout_model {
+        body["skill_scout_model"] = serde_json::json!(inner);
+    }
+    body
 }
 
 /// Fork an ephemeral ask into a persistent agent inheriting its full history;
@@ -312,6 +336,29 @@ pub async fn clear_all() -> Result<ClearAllResponse, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hydrated_save_sends_null_to_clear_and_values_to_set() {
+        let body = update_agent_body(Some("t"), None, Some(None), Some(Some("high")), Some(None));
+        // contains_key first: indexing a missing key also yields Null, which
+        // would let an omit-on-clear regression pass silently.
+        let obj = body.as_object().unwrap();
+        assert!(obj.contains_key("model"));
+        assert!(obj["model"].is_null());
+        assert!(obj.contains_key("skill_scout_model"));
+        assert!(obj["skill_scout_model"].is_null());
+        assert_eq!(obj["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn unhydrated_save_omits_model_fields_entirely() {
+        let body = update_agent_body(Some("renamed"), None, None, None, None);
+        let obj = body.as_object().unwrap();
+        assert!(!obj.contains_key("model"));
+        assert!(!obj.contains_key("reasoning_effort"));
+        assert!(!obj.contains_key("skill_scout_model"));
+        assert_eq!(body["title"], "renamed");
+    }
 
     #[test]
     fn duplicate_errors_map_every_server_code_to_friendly_text() {

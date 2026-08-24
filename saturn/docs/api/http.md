@@ -529,7 +529,7 @@ Typos are rejected synchronously on write — see the status table below.
 
 **Response:** `Agent` (201)
 
-**Status:** 201, 400 (`invalid_title`, `unknown_model`), 409 (`name_collision`), 500
+**Status:** 201, 400 (`invalid_title`, `unknown_model`, `invalid_reasoning_effort`), 409 (`name_collision`), 500
 
 **Behavior:** Creates an idle agent with `parent_id: null`. Emits `agent.spawned` SSE event. If `idle_timeout_secs` is omitted, defaults to `0` (immortal). If `model` is omitted, the agent uses the default tier model. The agent is immediately available for messages and integration attachments.
 
@@ -554,8 +554,8 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
   "role": "string",                // optional
   "idle_timeout_secs": 0,          // optional
   "system_prompt": "string",       // optional
-  "model": "string",               // optional, model id OR a namespaced name that exists
-  "reasoning_effort": "string",    // optional, "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
+  "model": "string | null",        // optional, tri-state: model id OR a namespaced name that exists (null = tier default)
+  "reasoning_effort": "string | null", // optional, tri-state: "off"|"low"|"medium"|"high"|"xhigh"|"max" (null = inherit global default)
   "skill_scout_model": "string | null",   // optional, tri-state: tier keyword OR model id (null = canvas default)
   "avatar_path": "string | null",         // optional, tri-state (see below)
   "avatar_source_path": "string | null",  // optional, tri-state
@@ -563,8 +563,9 @@ Update an agent's mutable fields. Partial update — only provided fields are ch
 }
 ```
 
-The three `avatar_*` fields are **tri-state**: omitted = unchanged, `null` =
-cleared, value = set (the other fields keep plain omitted-or-value semantics).
+The three `avatar_*` fields — like `model`, `reasoning_effort`, and
+`skill_scout_model` — are **tri-state**: omitted = unchanged, `null` = cleared,
+value = set (the remaining fields keep plain omitted-or-value semantics).
 `avatar_path`/`avatar_source_path` are `POST /files` upload paths;
 `avatar_transform` is opaque client crop state — see `AvatarTransform` in
 models.md. Beyond JSON shape (a malformed `avatar_transform` object rejects
@@ -573,10 +574,11 @@ the three — paths aren't checked against uploaded files.
 
 The `model` field accepts the same value space as `POST /agents` — see that
 endpoint for the full model resolution contract. Typos are rejected with
-400 `unknown_model` (the previous stored value is unchanged on rejection).
-`reasoning_effort` is validated against `off`/`low`/`medium`/`high`
-(400 `invalid_reasoning_effort` otherwise); `null`/omitted leaves it inheriting
-the global `/settings/reasoning-effort` default.
+400 `unknown_model` (the previous stored value is unchanged on rejection);
+`null` clears the override back to the default tier. `reasoning_effort` is
+validated against `off`/`low`/`medium`/`high`/`xhigh`/`max`
+(400 `invalid_reasoning_effort` otherwise); `null` clears it back to inheriting
+the global `/settings/reasoning-effort` default, omitted leaves it unchanged.
 
 `skill_scout_model` overrides the model this agent's skill-scout forks run on.
 Unlike `model`, tier keywords (`cheap`/`normal`/`powerful`) are valid here —
@@ -586,7 +588,7 @@ anything else rejects with 400 `unknown_model`. Tri-state: omitted = unchanged,
 
 **Response:** `Agent`
 
-**Status:** 200, 400 (`invalid_title`, `unknown_model`), 404 (`not_found`), 409 (`agent_terminated`, `name_collision`), 500
+**Status:** 200, 400 (`invalid_title`, `unknown_model`, `invalid_reasoning_effort`), 404 (`not_found`), 409 (`agent_terminated`, `name_collision`), 500
 
 **Behavior:** Rejects updates to terminated agents. The `system_prompt` field is appended to the agent's system prompt (after the global addendum) at the start of each turn. When `system_prompt` is changed to a new value, a passive `system` notice ("Your instructions were updated…") is appended to that agent's history (not its inbox) so it re-reads its prompt on its **next** real turn — this does not make the agent dispatch-ready and never burns a turn. The append emits a display-only `agent.history_updated` SSE (no `message.sent`). An unchanged or omitted `system_prompt` appends nothing.
 

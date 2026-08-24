@@ -1087,14 +1087,14 @@ pub async fn list_live_agent_ids(pool: &SqlitePool) -> Result<Vec<String>, sqlx:
 }
 
 /// Fields for partial agent update. Only `Some` fields are written.
-/// Avatar fields are double-Option: outer None = unchanged, Some(None) = clear.
+/// Double-Option fields: outer None = unchanged, Some(None) = clear to NULL.
 pub struct UpdateAgentFields {
     pub title: Option<String>,
     pub role: Option<String>,
     pub idle_timeout_secs: Option<i64>,
     pub system_prompt: Option<String>,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
+    pub model: Option<Option<String>>,
+    pub reasoning_effort: Option<Option<String>>,
     pub skill_scout_model: Option<Option<String>>,
     pub avatar_path: Option<Option<String>>,
     pub avatar_source_path: Option<Option<String>>,
@@ -1156,11 +1156,11 @@ pub async fn update_agent(
     if let Some(s) = &fields.system_prompt {
         query = query.bind(s);
     }
-    if let Some(m) = &fields.model {
-        query = query.bind(m);
+    if let Some(inner) = &fields.model {
+        query = query.bind(inner.clone());
     }
-    if let Some(e) = &fields.reasoning_effort {
-        query = query.bind(e);
+    if let Some(inner) = &fields.reasoning_effort {
+        query = query.bind(inner.clone());
     }
     if let Some(inner) = &fields.skill_scout_model {
         query = query.bind(inner.clone());
