@@ -364,10 +364,10 @@ pub fn AgentPanel(agent_id: String) -> Element {
     rsx! {
         div {
             // Border color is inlined rgba (Tailwind arbitrary-alpha unreliable on the
-            // gold token). 1px margin (not left) keeps the corner brackets
-            // (`inset:-1px`) from clipping under the body's `overflow:hidden`.
-            class: "relative flex-shrink-0 flex flex-row {resize_class}",
-            style: "width: min({w}px, {max_vw}vw); margin: 1px 1px 1px 0; background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
+            // gold token). brk-flush keeps brackets inside the border-box so the
+            // body's `overflow:hidden` never clips them (no spacer margin needed).
+            class: "brk-flush relative flex-shrink-0 flex flex-row {resize_class}",
+            style: "width: min({w}px, {max_vw}vw); background-color: rgba(20,26,36,0.72); backdrop-filter: blur(6px); border-left: 1px solid rgba(212,168,87,0.55);",
 
             // Corner brackets — gold L-shapes anchoring the active panel.
             span { class: "brk tl" }

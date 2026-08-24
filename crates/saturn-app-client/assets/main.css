@@ -193,15 +193,21 @@ html, body {
  * panel's border-box, overlapping the 1px panel border directly. Without
  * this, the panel border draws a thin gold/gray outline around the
  * bracket (the "1px inwards" gap).
- *
- * Tradeoff: panels flush against an `overflow: hidden` ancestor (e.g.,
- * agent panel at the viewport right edge) lose ~1px of the right-side
- * L stroke to clipping. Less visible than a gap on every container.
  */
 .brk.tl { top: -1px;    left: -1px;    border-right: none;  border-bottom: none; }
 .brk.tr { top: -1px;    right: -1px;   border-left: none;   border-bottom: none; }
 .brk.bl { bottom: -1px; left: -1px;    border-right: none;  border-top: none;    }
 .brk.br { bottom: -1px; right: -1px;   border-left: none;   border-top: none;    }
+/*
+ * Flush variant for a panel sitting flush inside an `overflow: hidden`
+ * ancestor with only a 1px left border (the agent panel): brackets stay
+ * within the border-box (no protrusion → no clipping, no spacer margin);
+ * left offset -1px overlaps the left border exactly.
+ */
+.brk-flush > .brk.tl { top: 0;    left: -1px; }
+.brk-flush > .brk.tr { top: 0;    right: 0;   }
+.brk-flush > .brk.bl { bottom: 0; left: -1px; }
+.brk-flush > .brk.br { bottom: 0; right: 0;   }
 
 /*
  * Hover state for Saturn-tinted list rows (NodesPanel agent list, etc.) —
