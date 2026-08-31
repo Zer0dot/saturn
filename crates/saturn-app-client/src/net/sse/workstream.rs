@@ -39,13 +39,7 @@ pub(super) fn handle_workstream_exited(ctx: SseSignals, id: String, workstream: 
         node.workstream = None;
     }
     drop(g);
-    let mut ws = workstreams.write();
-    if let Some(info) = ws.workstreams.get_mut(&workstream) {
-        info.agent_count = info.agent_count.saturating_sub(1);
-        if info.agent_count == 0 {
-            ws.workstreams.remove(&workstream);
-        }
-    }
+    workstreams.write().decrement(&workstream);
 }
 
 pub(super) fn handle_workstream_dissolved(ctx: SseSignals, workstream: String) {

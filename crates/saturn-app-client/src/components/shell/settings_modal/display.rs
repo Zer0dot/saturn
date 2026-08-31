@@ -2,8 +2,9 @@ use dioxus::prelude::*;
 
 use crate::models::UiState;
 
-/// Canvas display toggles — minimap, hotkey hints, and coordinate/zoom readout.
-/// Each binds directly to the persisted `UiState` flag it controls.
+/// Canvas display toggles — minimap, hotkey hints, and coordinate/zoom readout
+/// — plus the terminated-node linger delay. Each binds directly to the
+/// persisted `UiState` field it controls.
 #[component]
 pub fn DisplaySection() -> Element {
     let ui = use_context::<Signal<UiState>>();
@@ -44,8 +45,82 @@ pub fn DisplaySection() -> Element {
                         ui.write().show_xyzoom = v;
                     },
                 }
+                LingerRow {}
             }
         }
+    }
+}
+
+/// Seconds an expired / callback-terminated node stays greyed out before it
+/// leaves the canvas. Manual deletes always vanish immediately.
+#[component]
+fn LingerRow() -> Element {
+    let mut ui = use_context::<Signal<UiState>>();
+    let mut linger_input = use_signal(|| format!("{}", ui.peek().terminated_linger_secs));
+
+    rsx! {
+        div {
+            class: "flex items-center justify-between gap-3",
+            div {
+                class: "flex flex-col",
+                span { class: "text-xs text-cream", "Terminated node linger (s)" }
+                span {
+                    class: "text-[10px] text-gray-500",
+                    "Delay before auto-terminated agents leave the canvas"
+                }
+            }
+            input {
+                r#type: "number",
+                min: "1",
+                max: "3600",
+                step: "1",
+                class: "w-20 bg-gray-800 border border-gray-700 text-cream text-xs rounded px-2 py-1.5 font-mono focus:outline-none focus:border-gold",
+                value: "{linger_input.read()}",
+                oninput: move |evt: FormEvent| {
+                    let raw = evt.value();
+                    if let Some(v) = parse_linger_secs(&raw) {
+                        ui.write().terminated_linger_secs = v;
+                    }
+                    linger_input.set(raw);
+                },
+                // Rejected edits would otherwise leave the field lying about
+                // the live setting — snap back to the effective value.
+                onblur: move |_| {
+                    linger_input.set(format!("{}", ui.peek().terminated_linger_secs));
+                },
+            }
+        }
+    }
+}
+
+/// Accepts 1–3600 seconds (fractions allowed); else the setting is untouched.
+fn parse_linger_secs(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (1.0..=3600.0).contains(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_linger_secs;
+
+    #[test]
+    fn linger_input_accepts_in_range_seconds() {
+        assert_eq!(parse_linger_secs("30"), Some(30.0));
+        assert_eq!(parse_linger_secs(" 1 "), Some(1.0));
+        assert_eq!(parse_linger_secs("3600"), Some(3600.0));
+    }
+
+    #[test]
+    fn linger_input_rejects_out_of_range_and_garbage() {
+        // Mid-edit values must not clobber the live setting.
+        assert_eq!(parse_linger_secs(""), None);
+        assert_eq!(parse_linger_secs("0"), None);
+        assert_eq!(parse_linger_secs("-5"), None);
+        assert_eq!(parse_linger_secs("3601"), None);
+        assert_eq!(parse_linger_secs("abc"), None);
+        assert_eq!(parse_linger_secs("NaN"), None);
     }
 }
 

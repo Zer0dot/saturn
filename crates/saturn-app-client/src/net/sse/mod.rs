@@ -255,7 +255,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             ephemeral_parent_id,
             avatar_path,
         ),
-        SseEvent::AgentTerminated { id, .. } => handle_agent_terminated(ctx, id),
+        SseEvent::AgentTerminated { id, reason } => handle_agent_terminated(ctx, id, reason),
         SseEvent::AgentRestored {
             id,
             title,

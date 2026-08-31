@@ -38,7 +38,11 @@ pub enum SseEvent {
     },
 
     #[serde(rename = "agent_terminated")]
-    AgentTerminated { id: String },
+    AgentTerminated {
+        id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 
     #[serde(rename = "agent_restored")]
     AgentRestored {
@@ -577,6 +581,31 @@ mod tests {
             SseEvent::GithubAuthModeChanged { mode, by_user_id } => {
                 assert_eq!(mode, "pat");
                 assert_eq!(by_user_id, "u1");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_terminated_carries_the_reason() {
+        let json = r#"{"type":"agent_terminated","id":"a1","reason":"forced"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::AgentTerminated { id, reason } => {
+                assert_eq!(id, "a1");
+                assert_eq!(reason.as_deref(), Some("forced"));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_terminated_without_reason_still_parses() {
+        // Reason-less payloads must not drop the whole termination event.
+        let json = r#"{"type":"agent_terminated","id":"a1"}"#;
+        match serde_json::from_str::<SseEvent>(json).unwrap() {
+            SseEvent::AgentTerminated { id, reason } => {
+                assert_eq!(id, "a1");
+                assert_eq!(reason, None);
             }
             other => panic!("wrong variant: {other:?}"),
         }

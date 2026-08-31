@@ -21,8 +21,8 @@ pub struct DustSpec {
     pub delay_ms: u32,
 }
 
-/// Dust burst when an ephemeral fork terminates: canvas-space anchor, color,
-/// and baked dust trajectories.
+/// Dust burst when a node leaves the canvas: canvas-space anchor, color, and
+/// baked dust trajectories.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BurstSpawn {
     pub key: u64,
@@ -64,6 +64,20 @@ impl ParticleState {
         let k = self.key_counter;
         self.key_counter = self.key_counter.wrapping_add(1);
         k
+    }
+
+    /// Queue a node-removal dust burst at a canvas position.
+    pub fn spawn_burst(&mut self, x: f64, y: f64, color: String, now_ms: f64) {
+        let dust = generate_dust(BURST_PARTICLE_COUNT);
+        let key = self.next_key();
+        self.bursts.push(BurstSpawn {
+            key,
+            x,
+            y,
+            color,
+            spawn_at: now_ms,
+            dust,
+        });
     }
 
     /// O(1) pre-check: true if either queue's front entry is expired, so the

@@ -1,6 +1,5 @@
 use dioxus::prelude::*;
 
-use crate::helpers::color::{node_fill, workstream_color};
 use crate::models::*;
 
 use super::SseSignals;
@@ -243,23 +242,197 @@ pub(super) fn handle_agent_restored(
             let (x, y) = crate::net::api::initial_position_for(&id);
             positions
                 .write()
-                .insert(id, crate::models::Position::at(x, y));
+                .insert(id.clone(), crate::models::Position::at(x, y));
         }
     }
     sim.write().running = true;
+
+    // The restored payload carries no lineage, so a node re-added off-canvas
+    // (linger-swept or prior-session) comes back parentless with no spawn
+    // edge — refetch and re-link.
+    let parentless = graph
+        .peek()
+        .nodes
+        .get(&id)
+        .is_some_and(|n| n.parent_id.is_none());
+    if parentless {
+        wasm_bindgen_futures::spawn_local(async move {
+            let Ok(resp) = crate::net::api::fetch_agent(&id).await else {
+                return;
+            };
+            let healed = heal_restored_lineage(&mut graph.write(), &id, resp.parent_id);
+            if healed {
+                sim.write().running = true;
+            }
+        });
+    }
 }
 
-pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
+/// Re-link a restored node's lineage in both directions; the removal that
+/// took it off canvas pruned every edge touching it. Returns true when an
+/// edge was (re)created.
+fn heal_restored_lineage(g: &mut GraphState, id: &str, parent_id: Option<String>) -> bool {
+    if !g.nodes.contains_key(id) {
+        return false;
+    }
+    let mut healed = false;
+    if let Some(pid) = parent_id {
+        if let Some(node) = g.nodes.get_mut(id) {
+            node.parent_id = Some(pid.clone());
+        }
+        if g.nodes.contains_key(&pid) {
+            g.ensure_edge(pid, id.to_string()).is_spawn = true;
+            healed = true;
+        }
+    }
+    // Re-adopt still-live children (forks never carry spawn edges).
+    let children: Vec<String> = g
+        .nodes
+        .values()
+        .filter(|n| !n.is_ephemeral() && n.parent_id.as_deref() == Some(id))
+        .map(|n| n.id.clone())
+        .collect();
+    for child in children {
+        g.ensure_edge(id.to_string(), child).is_spawn = true;
+        healed = true;
+    }
+    healed
+}
+
+/// How a terminated persistent node leaves the canvas.
+#[derive(Debug, PartialEq, Eq)]
+enum TerminatedRemoval {
+    /// Manual delete (`POST /terminate` → reason "forced"): vanish now.
+    Immediate,
+    /// Automatic termination (expiry, terminate-on-callback, …): grey out,
+    /// sweep after the linger timer.
+    Delayed,
+}
+
+fn removal_policy(reason: Option<&str>) -> TerminatedRemoval {
+    match reason {
+        Some("forced") => TerminatedRemoval::Immediate,
+        _ => TerminatedRemoval::Delayed,
+    }
+}
+
+/// A linger-armed node's deadline, or `None` when disarmed (restored, missing,
+/// or never armed).
+fn armed_deadline(node: Option<&AgentNode>) -> Option<f64> {
+    node.and_then(|n| {
+        if n.status == AgentStatus::Terminated {
+            n.removal_deadline
+        } else {
+            None
+        }
+    })
+}
+
+/// Drop a removed node's graph/position/selection state; returns its
+/// workstream for count cleanup. `permanent` (ephemerals — never restorable)
+/// also drops drafts + card state; restorable persistent agents keep both so
+/// a later restore brings the composer back intact.
+fn drop_node_state(ctx: SseSignals, id: &str, permanent: bool) -> Option<String> {
     let SseSignals {
         mut graph,
         mut positions,
+        mut ui,
+        mut drafts,
+        ..
+    } = ctx;
+    let ws = graph.write().remove_node(id);
+    positions.write().positions.remove(id);
+    if permanent {
+        let files = drafts.write().remove_agent(id);
+        crate::helpers::dom::revoke_object_urls(&files);
+    }
+    let mut ui_w = ui.write();
+    if permanent {
+        ui_w.cards.remove(id);
+    }
+    if ui_w.selected_node.as_deref() == Some(id) {
+        ui_w.selected_node = None;
+    }
+    ws
+}
+
+/// Dust burst at a removed node's last position; keeps the rAF awake so the
+/// particle expiry sweep runs after it.
+fn burst_at(ctx: SseSignals, x: f64, y: f64, color: String) {
+    let SseSignals {
         mut particles,
+        mut sim,
+        ..
+    } = ctx;
+    particles
+        .write()
+        .spawn_burst(x, y, color, js_sys::Date::now());
+    sim.write().running = true;
+}
+
+/// Poll interval while a sweep is deferred (selected, re-armed, clock skew).
+const SWEEP_RETRY_MS: u32 = 5_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SweepAction {
+    /// Due and unwatched: remove now.
+    Remove,
+    /// Not removable yet — selected (the user is reading it), re-armed to a
+    /// later deadline, or the clock stepped backwards; retry shortly.
+    Defer,
+    /// Deadline disarmed (restore, node gone): stop.
+    Done,
+}
+
+/// A future deadline defers rather than stopping: treating it as done would
+/// strand the grey node forever after a backwards clock step or a re-arm.
+fn sweep_action(node: Option<&AgentNode>, selected: bool, now_ms: f64) -> SweepAction {
+    let Some(deadline) = armed_deadline(node) else {
+        return SweepAction::Done;
+    };
+    if selected || now_ms < deadline {
+        SweepAction::Defer
+    } else {
+        SweepAction::Remove
+    }
+}
+
+/// One linger-sweep attempt; performs the removal when it's due.
+fn sweep_step(ctx: SseSignals, id: &str) -> SweepAction {
+    let mut sim = ctx.sim;
+    let mut workstreams = ctx.workstreams;
+    let selected = ctx.ui.peek().selected_node.as_deref() == Some(id);
+    let action = sweep_action(
+        ctx.graph.peek().nodes.get(id),
+        selected,
+        js_sys::Date::now(),
+    );
+    match action {
+        SweepAction::Remove => {
+            crate::trace!("[status] linger sweep id={} (remove node)", id);
+            // Workstream is normally already taken at grey-out; defensive.
+            if let Some(ws_id) = drop_node_state(ctx, id, false) {
+                workstreams.write().decrement(&ws_id);
+            }
+            sim.write().running = true;
+        }
+        SweepAction::Defer => {
+            crate::trace!("[status] linger sweep id={} deferred", id);
+        }
+        SweepAction::Done => {}
+    }
+    action
+}
+
+pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Option<String>) {
+    let SseSignals {
+        mut graph,
+        positions,
         mut sim,
         mut workstreams,
         mut ui,
         mut asked_edges,
         mut streaming,
-        mut drafts,
         ..
     } = ctx;
 
@@ -271,95 +444,93 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String) {
         st.reasoning.remove(&id);
     }
 
-    // Snapshot color BEFORE mutating status (dust matches the ring just seen);
-    // missing position (spawn/terminate race) removes the node, skips only the burst.
-    let ephemeral_data: Option<(Option<(f64, f64)>, String)> = {
+    // Snapshot BEFORE removal mutates state; a missing position
+    // (spawn/terminate race) only skips the removal burst.
+    let removal = removal_policy(reason.as_deref());
+    struct NodeSnapshot {
+        is_ephemeral: bool,
+        pos: Option<(f64, f64)>,
+        color: String,
+    }
+    let node_snapshot = {
         let g = graph.read();
-        match g.nodes.get(&id) {
-            Some(node) if node.is_ephemeral() => {
-                let color = node
-                    .workstream
-                    .as_deref()
-                    .map(workstream_color)
-                    .unwrap_or_else(|| node_fill(&node.status).to_string());
-                let pos = positions.read().xy(&id);
-                Some((pos, color))
-            }
-            _ => None,
-        }
+        g.nodes.get(&id).map(|node| NodeSnapshot {
+            is_ephemeral: node.is_ephemeral(),
+            pos: positions.read().xy(&id),
+            color: crate::helpers::color::burst_color(node),
+        })
     };
 
-    if let Some((pos, color)) = ephemeral_data {
-        // Ephemeral fork: remove the node (no dead dot); orbit step's
-        // `sync_agent_ids` drops the stale id next tick.
-        crate::trace!(
-            "[status] terminate id={} path=ephemeral pos={:?} (remove node)",
-            id,
-            pos
-        );
-        graph.write().nodes.remove(&id);
-        positions.write().positions.remove(&id);
-        // Node is gone for good (no restore for ephemerals) — drop its drafts.
-        let files = drafts.write().remove_agent(&id);
-        crate::helpers::dom::revoke_object_urls(&files);
-
-        if let Some((bx, by)) = pos {
-            let dust = generate_dust(BURST_PARTICLE_COUNT);
-            let mut pw = particles.write();
-            let key = pw.next_key();
-            pw.bursts.push(BurstSpawn {
-                key,
-                x: bx,
-                y: by,
-                color,
-                spawn_at: js_sys::Date::now(),
-                dust,
-            });
-            let burst_count = pw.bursts.len();
-            drop(pw);
+    match node_snapshot {
+        Some(NodeSnapshot {
+            is_ephemeral: true,
+            pos,
+            color,
+        }) => {
+            // Ephemeral fork: remove the node (no dead dot); orbit step's
+            // `sync_agent_ids` drops the stale id next tick. Node is gone for
+            // good (no restore for ephemerals) — drop its drafts too. No
+            // workstream decrement: forks never carry the membership count.
             crate::trace!(
-                "[status] burst spawned id={} key={} at=({:.1},{:.1}) bursts_queue={}",
+                "[status] terminate id={} path=ephemeral pos={:?} (remove node)",
                 id,
-                key,
-                bx,
-                by,
-                burst_count
+                pos
             );
-
-            // Keep the rAF awake so the expiry sweep runs after the burst.
-            sim.write().running = true;
-        } else {
-            crate::trace_warn!(
-                "[status] burst SKIPPED id={} — no position recorded (fork removed without poof)",
-                id
-            );
+            let _ = drop_node_state(ctx, &id, true);
+            if let Some((bx, by)) = pos {
+                burst_at(ctx, bx, by, color);
+            } else {
+                crate::trace_warn!(
+                    "[status] burst SKIPPED id={} — no position recorded (fork removed without poof)",
+                    id
+                );
+            }
         }
-    } else {
-        // Persistent agent: stays on canvas rendered as terminated.
-        let ws_to_cleanup = {
-            let mut g = graph.write();
-            let prev_status = g.nodes.get(&id).map(|n| n.status.label()).unwrap_or("?");
-            let node_present = g.nodes.contains_key(&id);
-            crate::trace!(
-                "[status] terminate id={} path=persistent prev={} node_present={} -> Terminated",
-                id,
-                prev_status,
-                node_present
-            );
-            g.nodes.get_mut(&id).and_then(|node| {
-                let ws = node.workstream.take();
-                node.status = AgentStatus::Terminated;
-                ws
-            })
-        };
-        if let Some(ws_id) = ws_to_cleanup {
-            let mut ws = workstreams.write();
-            if let Some(info) = ws.workstreams.get_mut(&ws_id) {
-                info.agent_count = info.agent_count.saturating_sub(1);
-                if info.agent_count == 0 {
-                    ws.workstreams.remove(&ws_id);
+        Some(NodeSnapshot {
+            is_ephemeral: false,
+            pos,
+            color,
+        }) => {
+            // Persistent agent: manual deletes vanish now; automatic
+            // terminations grey out, then a linger timer sweeps them off.
+            match removal {
+                TerminatedRemoval::Immediate => {
+                    crate::trace!("[status] terminate id={} path=manual (remove node)", id);
+                    if let Some(ws_id) = drop_node_state(ctx, &id, false) {
+                        workstreams.write().decrement(&ws_id);
+                    }
+                    if let Some((bx, by)) = pos {
+                        burst_at(ctx, bx, by, color);
+                    } else {
+                        sim.write().running = true;
+                    }
+                }
+                TerminatedRemoval::Delayed => {
+                    let linger_ms =
+                        (ui.peek().terminated_linger_secs * 1000.0).clamp(0.0, u32::MAX as f64);
+                    let deadline = js_sys::Date::now() + linger_ms;
+                    // Bind before the `if let` — its body writes another signal.
+                    let ws = graph.write().mark_terminated(&id, deadline);
+                    if let Some(ws_id) = ws {
+                        workstreams.write().decrement(&ws_id);
+                    }
+                    crate::trace!(
+                        "[status] terminate id={} path=persistent -> Terminated, sweep in {}ms",
+                        id,
+                        linger_ms
+                    );
+                    let id_c = id.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        gloo_timers::future::TimeoutFuture::new(linger_ms as u32).await;
+                        while sweep_step(ctx, &id_c) == SweepAction::Defer {
+                            gloo_timers::future::TimeoutFuture::new(SWEEP_RETRY_MS).await;
+                        }
+                    });
                 }
             }
+        }
+        None => {
+            crate::trace!("[status] terminate id={} node_present=false", id);
         }
     }
 
@@ -684,6 +855,181 @@ mod tests {
         assert!(has_remote_peer(Some("me"), ["me", "other"].into_iter()));
         // Pre-Welcome (no own id yet) any cursor counts as a peer.
         assert!(has_remote_peer(None, ["other"].into_iter()));
+    }
+
+    #[test]
+    fn manual_delete_removes_immediately_everything_else_lingers() {
+        // "forced" is the only manual path (POST /terminate); every automatic
+        // reason — expiry, terminate-on-callback, future ones — greys out first.
+        assert_eq!(removal_policy(Some("forced")), TerminatedRemoval::Immediate);
+        assert_eq!(removal_policy(Some("expired")), TerminatedRemoval::Delayed);
+        assert_eq!(
+            removal_policy(Some("ephemeral_completed")),
+            TerminatedRemoval::Delayed
+        );
+        assert_eq!(
+            removal_policy(Some("some_future_reason")),
+            TerminatedRemoval::Delayed
+        );
+        assert_eq!(removal_policy(None), TerminatedRemoval::Delayed);
+    }
+
+    #[test]
+    fn sweep_removes_only_past_the_deadline() {
+        let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.status = AgentStatus::Terminated;
+        node.removal_deadline = Some(1_000.0);
+        assert_eq!(
+            sweep_action(Some(&node), false, 1_000.0),
+            SweepAction::Remove
+        );
+        assert_eq!(
+            sweep_action(Some(&node), false, 5_000.0),
+            SweepAction::Remove
+        );
+    }
+
+    #[test]
+    fn future_deadline_defers_instead_of_stopping() {
+        // Re-arm and backwards clock steps both land here; stopping would
+        // strand the grey node forever (nothing refetches /graph mid-session).
+        let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.status = AgentStatus::Terminated;
+        node.removal_deadline = Some(2_000.0);
+        assert_eq!(
+            sweep_action(Some(&node), false, 1_000.0),
+            SweepAction::Defer
+        );
+    }
+
+    #[test]
+    fn restored_node_stops_the_sweep() {
+        // Restore flips status + clears the deadline — a stale timer must end.
+        let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.status = AgentStatus::Idle;
+        node.removal_deadline = None;
+        assert_eq!(
+            sweep_action(Some(&node), false, f64::MAX),
+            SweepAction::Done
+        );
+        // A bare status flip can leave a stale deadline — status alone disarms.
+        node.removal_deadline = Some(1.0);
+        assert_eq!(
+            sweep_action(Some(&node), false, f64::MAX),
+            SweepAction::Done
+        );
+    }
+
+    #[test]
+    fn sweep_tolerates_an_already_removed_node() {
+        assert_eq!(sweep_action(None, false, f64::MAX), SweepAction::Done);
+    }
+
+    #[test]
+    fn due_sweep_defers_while_the_node_is_selected() {
+        // The user re-selected the greyed node to read it — don't yank it
+        // mid-read; retry until deselected.
+        let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.status = AgentStatus::Terminated;
+        node.removal_deadline = Some(1_000.0);
+        assert_eq!(sweep_action(Some(&node), true, 2_000.0), SweepAction::Defer);
+        assert_eq!(
+            sweep_action(Some(&node), false, 2_000.0),
+            SweepAction::Remove
+        );
+    }
+
+    #[test]
+    fn disarmed_sweep_finishes_even_while_selected() {
+        // Restore during a deferred sweep must end the retry loop, not park it.
+        let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.status = AgentStatus::Idle;
+        assert_eq!(sweep_action(Some(&node), true, f64::MAX), SweepAction::Done);
+        assert_eq!(sweep_action(None, true, f64::MAX), SweepAction::Done);
+    }
+
+    #[test]
+    fn terminated_without_deadline_is_never_swept() {
+        // A grey node from a pre-linger session (or a dropped event) stays put.
+        let mut node = AgentNode::new("a".into(), "A".into(), None, None, None);
+        node.status = AgentStatus::Terminated;
+        assert_eq!(
+            sweep_action(Some(&node), false, f64::MAX),
+            SweepAction::Done
+        );
+    }
+
+    #[test]
+    fn lineage_heal_relinks_parent_and_spawn_edge() {
+        let mut g = GraphState::default();
+        g.nodes.insert(
+            "p".into(),
+            AgentNode::new("p".into(), "P".into(), None, None, None),
+        );
+        g.nodes.insert(
+            "a".into(),
+            AgentNode::new("a".into(), "A".into(), None, None, None),
+        );
+
+        assert!(heal_restored_lineage(&mut g, "a", Some("p".into())));
+        assert_eq!(g.nodes["a"].parent_id.as_deref(), Some("p"));
+        assert!(g.edges[&("p".to_string(), "a".to_string())].is_spawn);
+    }
+
+    #[test]
+    fn lineage_heal_without_canvas_parent_sets_only_parent_id() {
+        // Parent itself may be terminated/swept — record lineage, no edge.
+        let mut g = GraphState::default();
+        g.nodes.insert(
+            "a".into(),
+            AgentNode::new("a".into(), "A".into(), None, None, None),
+        );
+        assert!(!heal_restored_lineage(&mut g, "a", Some("gone".into())));
+        assert_eq!(g.nodes["a"].parent_id.as_deref(), Some("gone"));
+        assert!(g.edges.is_empty());
+    }
+
+    #[test]
+    fn lineage_heal_noops_on_roots_and_missing_nodes() {
+        let mut g = GraphState::default();
+        g.nodes.insert(
+            "a".into(),
+            AgentNode::new("a".into(), "A".into(), None, None, None),
+        );
+        assert!(!heal_restored_lineage(&mut g, "a", None));
+        // Node deleted again before the fetch returned.
+        assert!(!heal_restored_lineage(&mut g, "ghost", Some("a".into())));
+        assert!(g.edges.is_empty());
+    }
+
+    #[test]
+    fn lineage_heal_readopts_live_children() {
+        // Removing a parent pruned its downward edges too; restore must
+        // re-adopt still-live children, not only re-link upward.
+        let mut g = GraphState::default();
+        g.nodes.insert(
+            "p".into(),
+            AgentNode::new("p".into(), "P".into(), None, None, None),
+        );
+        g.nodes.insert(
+            "c".into(),
+            AgentNode::new("c".into(), "C".into(), None, Some("p".into()), None),
+        );
+        g.nodes.insert(
+            "f".into(),
+            AgentNode::new(
+                "f".into(),
+                "F".into(),
+                None,
+                Some("p".into()),
+                Some("t".into()),
+            ),
+        );
+
+        assert!(heal_restored_lineage(&mut g, "p", None));
+        assert!(g.edges[&("p".to_string(), "c".to_string())].is_spawn);
+        // Forks orbit — they never get spawn edges.
+        assert!(!g.edges.contains_key(&("p".to_string(), "f".to_string())));
     }
 
     #[test]

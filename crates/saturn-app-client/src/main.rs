@@ -148,6 +148,9 @@ fn App() -> Element {
             if let Some(v) = stored.show_minimap {
                 ui_w.show_minimap = v;
             }
+            if let Some(v) = stored.terminated_linger_secs {
+                ui_w.terminated_linger_secs = v.clamp(1.0, 3600.0);
+            }
         } else if let Some(stored) = legacy {
             let mut ui_w = ui.write();
             if let Some(scale) = stored.font_scale {
@@ -189,6 +192,7 @@ fn App() -> Element {
             show_hotkey_hints: Some(ui_r.show_hotkey_hints),
             show_xyzoom: Some(ui_r.show_xyzoom),
             show_minimap: Some(ui_r.show_minimap),
+            terminated_linger_secs: Some(ui_r.terminated_linger_secs),
         };
         drop(ui_r);
         helpers::storage::set_json(UI_SETTINGS_KEY, &settings);

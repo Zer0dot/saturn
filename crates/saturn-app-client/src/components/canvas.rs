@@ -290,8 +290,8 @@ pub fn Canvas() -> Element {
                     let RestoreDraft { id, title, role } = draft;
                     let mut node = AgentNode::new(id.clone(), title, role, None, None);
                     node.status = AgentStatus::Idle;
-                    // Persistent terminate keeps the node on canvas — carry its
-                    // avatar over so this insert doesn't wipe it.
+                    // A greyed node may still be on canvas — carry its avatar
+                    // over; off-canvas nodes get it from the restored payload.
                     let mut g = graph.write();
                     node.avatar_path = g.nodes.get(&id).and_then(|n| n.avatar_path.clone());
                     g.nodes.insert(id.clone(), node);
@@ -315,7 +315,7 @@ pub fn Canvas() -> Element {
                     wasm_bindgen_futures::spawn_local(async move {
                         if let Err(e) = crate::net::api::restore_agent(&id).await {
                             // Roll back — the agent stays terminated server-side.
-                            graph_c.write().nodes.remove(&id);
+                            graph_c.write().remove_node(&id);
                             positions_c.write().positions.remove(&id);
                             {
                                 let mut ui_w = ui_c.write();

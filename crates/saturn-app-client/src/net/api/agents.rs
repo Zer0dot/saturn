@@ -197,6 +197,9 @@ pub struct AvatarTransform {
 #[derive(Debug, Deserialize)]
 pub struct AgentResponse {
     pub id: String,
+    /// Spawn lineage; used to re-link a restored off-canvas node's spawn edge.
+    #[serde(default)]
+    pub parent_id: Option<String>,
     #[allow(dead_code)]
     pub status: String,
     pub system_prompt: Option<String>,

@@ -55,6 +55,8 @@ pub struct UiSettings {
     pub show_xyzoom: Option<bool>,
     #[serde(default)]
     pub show_minimap: Option<bool>,
+    #[serde(default)]
+    pub terminated_linger_secs: Option<f64>,
 }
 
 #[cfg(test)]
@@ -91,5 +93,20 @@ mod tests {
         let parsed: UiSettings = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.show_xyzoom, Some(true));
         assert_eq!(parsed.show_minimap, Some(true));
+    }
+
+    #[test]
+    fn ui_settings_without_linger_field_loads_as_none() {
+        // Blobs predating the linger setting must deserialize; None = default.
+        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true}"#;
+        let parsed: UiSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.terminated_linger_secs, None);
+    }
+
+    #[test]
+    fn ui_settings_round_trips_linger_secs() {
+        let json = r#"{"font_scale":1.0,"sidebar_open":true,"agent_panel_open":true,"terminated_linger_secs":45.0}"#;
+        let parsed: UiSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.terminated_linger_secs, Some(45.0));
     }
 }

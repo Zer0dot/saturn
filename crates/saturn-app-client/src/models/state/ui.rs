@@ -119,6 +119,11 @@ pub struct UiState {
     /// keep the canvas clean; users opt in from Settings. Persisted.
     pub show_minimap: bool,
 
+    /// Seconds an auto-terminated (expired / terminate-on-callback) node stays
+    /// greyed out on the canvas before it's swept off. Manual deletes skip the
+    /// linger and vanish immediately. Persisted.
+    pub terminated_linger_secs: f64,
+
     /// Toolbar gear icon + the BYOK spawn-gate both flip this. Lifted out of
     /// Toolbar's local `use_signal` so CreateButton can open it without a router.
     pub settings_modal_open: bool,
@@ -174,6 +179,7 @@ impl Default for UiState {
             show_hotkey_hints: false,
             show_xyzoom: false,
             show_minimap: false,
+            terminated_linger_secs: 30.0,
             settings_modal_open: false,
             confirm_stop_all: false,
             confirm_clear_all: false,
@@ -335,6 +341,11 @@ mod tests {
     fn default_hides_hotkey_hints() {
         // Off by default; hint chips hidden until the user opts in from Settings.
         assert!(!UiState::default().show_hotkey_hints);
+    }
+
+    #[test]
+    fn default_terminated_linger_is_thirty_seconds() {
+        assert_eq!(UiState::default().terminated_linger_secs, 30.0);
     }
 
     #[test]

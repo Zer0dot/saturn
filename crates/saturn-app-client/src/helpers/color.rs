@@ -1,8 +1,17 @@
-use crate::models::{AgentStatus, MessageType, Urgency};
+use crate::models::{AgentNode, AgentStatus, MessageType, Urgency};
 
 /// CSS filter marking an inherited (lineage/fork-mirrored) avatar: a light
 /// orange cast, distinct at node size without hiding the picture.
 pub const INHERITED_AVATAR_TINT: &str = "sepia(0.55) saturate(1.6) hue-rotate(-18deg)";
+
+/// Removal-burst dust color: the node's workstream hue, else its status fill
+/// — the ring the user just saw.
+pub fn burst_color(node: &AgentNode) -> String {
+    node.workstream
+        .as_deref()
+        .map(workstream_color)
+        .unwrap_or_else(|| node_fill(&node.status).to_string())
+}
 
 /// Generate a deterministic HSL color from a workstream ID.
 /// Uses a hash to pick a hue, fixed saturation and lightness for dark-theme readability.

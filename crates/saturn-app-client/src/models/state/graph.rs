@@ -47,7 +47,27 @@ impl GraphState {
             node.interrupted = false;
             // No compaction event will ever arrive for the terminated turn.
             node.compacting = false;
+            node.removal_deadline = None;
         }
+    }
+
+    /// Remove a node and every edge touching it (edges would otherwise leak
+    /// and resurrect on restore). Returns its workstream for count cleanup.
+    pub fn remove_node(&mut self, id: &str) -> Option<String> {
+        let ws = self.nodes.remove(id).and_then(|n| n.workstream);
+        self.edges.retain(|(from, to), _| from != id && to != id);
+        ws
+    }
+
+    /// Grey out a terminated node and arm its linger sweep at `deadline`
+    /// (epoch ms). Returns its workstream for count cleanup; no-op on a
+    /// missing node.
+    pub fn mark_terminated(&mut self, id: &str, deadline: f64) -> Option<String> {
+        self.nodes.get_mut(id).and_then(|node| {
+            node.status = AgentStatus::Terminated;
+            node.removal_deadline = Some(deadline);
+            node.workstream.take()
+        })
     }
 
     /// Display avatar for a node: its own picture, else the nearest ancestor's
@@ -265,6 +285,8 @@ mod tests {
         // A ring left lit by the terminated turn: no compaction event for it
         // will ever arrive, so restore is the last chance to clear it.
         n.compacting = true;
+        // Restore must disarm the linger sweep or the revived node vanishes.
+        n.removal_deadline = Some(1.0);
         g.nodes.insert(n.id.clone(), n);
 
         g.restore_node("a");
@@ -274,6 +296,7 @@ mod tests {
         assert_eq!(restored.error_message, None);
         assert!(!restored.interrupted);
         assert!(!restored.compacting);
+        assert_eq!(restored.removal_deadline, None);
     }
 
     #[test]
@@ -282,6 +305,58 @@ mod tests {
         // No node added; restoring a missing id must not panic or insert one.
         g.restore_node("ghost");
         assert!(!g.nodes.contains_key("ghost"));
+    }
+
+    #[test]
+    fn remove_node_prunes_its_edges_and_returns_workstream() {
+        let mut g = GraphState::default();
+        let mut n = node("a", AgentStatus::Terminated);
+        n.workstream = Some("ws".into());
+        g.nodes.insert(n.id.clone(), n);
+        g.nodes.insert("b".into(), node("b", AgentStatus::Idle));
+        g.ensure_edge("a".into(), "b".into());
+        g.ensure_edge("b".into(), "a".into());
+        g.ensure_edge("b".into(), "b".into());
+
+        assert_eq!(g.remove_node("a"), Some("ws".into()));
+
+        // Both directions pruned — leaked entries resurrect on restore.
+        assert!(!g.nodes.contains_key("a"));
+        assert_eq!(g.edges.len(), 1);
+        assert!(g.edges.contains_key(&("b".into(), "b".into())));
+    }
+
+    #[test]
+    fn remove_node_missing_id_is_noop() {
+        let mut g = GraphState::default();
+        g.ensure_edge("x".into(), "y".into());
+        assert_eq!(g.remove_node("ghost"), None);
+        assert_eq!(g.edges.len(), 1);
+    }
+
+    #[test]
+    fn mark_terminated_arms_the_sweep_and_takes_the_workstream() {
+        let mut g = GraphState::default();
+        let mut n = node("a", AgentStatus::Idle);
+        n.workstream = Some("ws".into());
+        g.nodes.insert(n.id.clone(), n);
+
+        assert_eq!(g.mark_terminated("a", 99.0), Some("ws".into()));
+        let marked = &g.nodes["a"];
+        assert_eq!(marked.status, AgentStatus::Terminated);
+        assert_eq!(marked.removal_deadline, Some(99.0));
+        assert_eq!(marked.workstream, None);
+    }
+
+    #[test]
+    fn mark_terminated_rearm_overwrites_the_deadline() {
+        // A re-termination must push the sweep out, not keep the stale time.
+        let mut g = GraphState::default();
+        g.nodes.insert("a".into(), node("a", AgentStatus::Idle));
+        g.mark_terminated("a", 100.0);
+        g.mark_terminated("a", 500.0);
+        assert_eq!(g.nodes["a"].removal_deadline, Some(500.0));
+        assert_eq!(g.mark_terminated("ghost", 1.0), None);
     }
 
     fn spawned(id: &str, parent: &str) -> AgentNode {
