@@ -62,6 +62,21 @@ pub struct SseSignals {
     pub skill_loadout_rev: Signal<SkillLoadoutRevision>,
 }
 
+impl SseSignals {
+    /// The slice of signals the shared node-removal path touches.
+    pub(super) fn removal(&self) -> crate::helpers::removal::RemovalCtx {
+        crate::helpers::removal::RemovalCtx {
+            graph: self.graph,
+            positions: self.positions,
+            workstreams: self.workstreams,
+            particles: self.particles,
+            sim: self.sim,
+            ui: self.ui,
+            drafts: self.drafts,
+        }
+    }
+}
+
 const EVENT_NAMES: &[&str] = &[
     "agent.spawned",
     "agent.terminated",

@@ -129,6 +129,37 @@ pub fn menu_action<'a>(
     }
 }
 
+/// One agent targeted by a box-select Delete click. Ephemeral forks are never
+/// restorable, so their removal also purges drafts + card state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteTarget {
+    pub id: String,
+    pub ephemeral: bool,
+}
+
+/// A Delete click's selection split: `live` agents get a terminate call;
+/// `lingering` (already-terminated grey) ones are dismissed client-side only.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DeletePartition {
+    pub live: Vec<DeleteTarget>,
+    pub lingering: Vec<DeleteTarget>,
+}
+
+pub fn delete_partition(
+    selected: impl IntoIterator<Item = (String, AgentStatus, bool)>,
+) -> DeletePartition {
+    let mut split = DeletePartition::default();
+    for (id, status, ephemeral) in selected {
+        let target = DeleteTarget { id, ephemeral };
+        if matches!(status, AgentStatus::Terminated) {
+            split.lingering.push(target);
+        } else {
+            split.live.push(target);
+        }
+    }
+    split
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +237,42 @@ mod tests {
     #[test]
     fn menu_action_empty_is_none() {
         assert_eq!(menu_action(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn delete_partition_splits_live_from_lingering() {
+        // Reconnecting is live: mid-turn retry, not a terminated state.
+        let split = delete_partition([
+            ("a".to_string(), AgentStatus::Idle, false),
+            ("b".to_string(), AgentStatus::Terminated, false),
+            ("c".to_string(), AgentStatus::Executing, true),
+            ("d".to_string(), AgentStatus::Errored, false),
+            ("e".to_string(), AgentStatus::Reconnecting, false),
+        ]);
+        let live_ids: Vec<&str> = split.live.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(live_ids, vec!["a", "c", "d", "e"]);
+        assert_eq!(
+            split.lingering,
+            vec![DeleteTarget {
+                id: "b".to_string(),
+                ephemeral: false
+            }]
+        );
+        // Ephemeral flag rides along per target.
+        assert!(split.live[1].ephemeral);
+        assert!(!split.live[0].ephemeral);
+    }
+
+    #[test]
+    fn delete_partition_all_lingering_terminates_nothing() {
+        let split = delete_partition([
+            ("a".to_string(), AgentStatus::Terminated, false),
+            ("b".to_string(), AgentStatus::Terminated, true),
+        ]);
+        assert!(split.live.is_empty());
+        let lingering_ids: Vec<&str> = split.lingering.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(lingering_ids, vec!["a", "b"]);
+        assert!(split.lingering[1].ephemeral);
     }
 
     #[test]

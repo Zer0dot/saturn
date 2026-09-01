@@ -328,48 +328,6 @@ fn armed_deadline(node: Option<&AgentNode>) -> Option<f64> {
     })
 }
 
-/// Drop a removed node's graph/position/selection state; returns its
-/// workstream for count cleanup. `permanent` (ephemerals — never restorable)
-/// also drops drafts + card state; restorable persistent agents keep both so
-/// a later restore brings the composer back intact.
-fn drop_node_state(ctx: SseSignals, id: &str, permanent: bool) -> Option<String> {
-    let SseSignals {
-        mut graph,
-        mut positions,
-        mut ui,
-        mut drafts,
-        ..
-    } = ctx;
-    let ws = graph.write().remove_node(id);
-    positions.write().positions.remove(id);
-    if permanent {
-        let files = drafts.write().remove_agent(id);
-        crate::helpers::dom::revoke_object_urls(&files);
-    }
-    let mut ui_w = ui.write();
-    if permanent {
-        ui_w.cards.remove(id);
-    }
-    if ui_w.selected_node.as_deref() == Some(id) {
-        ui_w.selected_node = None;
-    }
-    ws
-}
-
-/// Dust burst at a removed node's last position; keeps the rAF awake so the
-/// particle expiry sweep runs after it.
-fn burst_at(ctx: SseSignals, x: f64, y: f64, color: String) {
-    let SseSignals {
-        mut particles,
-        mut sim,
-        ..
-    } = ctx;
-    particles
-        .write()
-        .spawn_burst(x, y, color, js_sys::Date::now());
-    sim.write().running = true;
-}
-
 /// Poll interval while a sweep is deferred (selected, re-armed, clock skew).
 const SWEEP_RETRY_MS: u32 = 5_000;
 
@@ -411,7 +369,8 @@ fn sweep_step(ctx: SseSignals, id: &str) -> SweepAction {
         SweepAction::Remove => {
             crate::trace!("[status] linger sweep id={} (remove node)", id);
             // Workstream is normally already taken at grey-out; defensive.
-            if let Some(ws_id) = drop_node_state(ctx, id, false) {
+            if let Some(ws_id) = crate::helpers::removal::drop_node_state(ctx.removal(), id, false)
+            {
                 workstreams.write().decrement(&ws_id);
             }
             sim.write().running = true;
@@ -428,7 +387,6 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Optio
     let SseSignals {
         mut graph,
         positions,
-        mut sim,
         mut workstreams,
         mut ui,
         mut asked_edges,
@@ -444,66 +402,52 @@ pub(super) fn handle_agent_terminated(ctx: SseSignals, id: String, reason: Optio
         st.reasoning.remove(&id);
     }
 
-    // Snapshot BEFORE removal mutates state; a missing position
-    // (spawn/terminate race) only skips the removal burst.
     let removal = removal_policy(reason.as_deref());
-    struct NodeSnapshot {
-        is_ephemeral: bool,
-        pos: Option<(f64, f64)>,
-        color: String,
-    }
+    // (is_ephemeral, position) — position only feeds the traces; a missing
+    // one (spawn/terminate race) merely means the removal bursts nothing.
     let node_snapshot = {
         let g = graph.read();
-        g.nodes.get(&id).map(|node| NodeSnapshot {
-            is_ephemeral: node.is_ephemeral(),
-            pos: positions.read().xy(&id),
-            color: crate::helpers::color::burst_color(node),
-        })
+        g.nodes
+            .get(&id)
+            .map(|node| (node.is_ephemeral(), positions.read().xy(&id)))
     };
 
     match node_snapshot {
-        Some(NodeSnapshot {
-            is_ephemeral: true,
-            pos,
-            color,
-        }) => {
+        Some((true, pos)) => {
             // Ephemeral fork: remove the node (no dead dot); orbit step's
             // `sync_agent_ids` drops the stale id next tick. Node is gone for
-            // good (no restore for ephemerals) — drop its drafts too. No
-            // workstream decrement: forks never carry the membership count.
+            // good (no restore for ephemerals) — drop its drafts too. Forks
+            // never carry a workstream, so the decrement inside is a no-op.
             crate::trace!(
                 "[status] terminate id={} path=ephemeral pos={:?} (remove node)",
                 id,
                 pos
             );
-            let _ = drop_node_state(ctx, &id, true);
-            if let Some((bx, by)) = pos {
-                burst_at(ctx, bx, by, color);
-            } else {
+            if pos.is_none() {
                 crate::trace_warn!(
                     "[status] burst SKIPPED id={} — no position recorded (fork removed without poof)",
                     id
                 );
             }
+            crate::helpers::removal::remove_agent_node(
+                ctx.removal(),
+                &id,
+                true,
+                js_sys::Date::now(),
+            );
         }
-        Some(NodeSnapshot {
-            is_ephemeral: false,
-            pos,
-            color,
-        }) => {
+        Some((false, _)) => {
             // Persistent agent: manual deletes vanish now; automatic
             // terminations grey out, then a linger timer sweeps them off.
             match removal {
                 TerminatedRemoval::Immediate => {
                     crate::trace!("[status] terminate id={} path=manual (remove node)", id);
-                    if let Some(ws_id) = drop_node_state(ctx, &id, false) {
-                        workstreams.write().decrement(&ws_id);
-                    }
-                    if let Some((bx, by)) = pos {
-                        burst_at(ctx, bx, by, color);
-                    } else {
-                        sim.write().running = true;
-                    }
+                    crate::helpers::removal::remove_agent_node(
+                        ctx.removal(),
+                        &id,
+                        false,
+                        js_sys::Date::now(),
+                    );
                 }
                 TerminatedRemoval::Delayed => {
                     let linger_ms =

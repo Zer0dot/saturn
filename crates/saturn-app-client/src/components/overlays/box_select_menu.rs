@@ -5,9 +5,11 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 
+use crate::helpers::removal::{delete_confirms_removal, remove_agent_node, RemovalCtx};
 use crate::models::{
-    menu_action, AgentStatus, BoxMenuAction, BoxSelectState, GraphState, MenuSide, ToastKind,
-    ToastState,
+    delete_partition, menu_action, AgentStatus, BoxMenuAction, BoxSelectState, DraftsState,
+    GraphState, MenuSide, NodePositions, ParticleState, SimState, ToastKind, ToastState, UiState,
+    WorkstreamState,
 };
 
 #[component]
@@ -15,6 +17,15 @@ pub fn BoxSelectMenu() -> Element {
     let mut box_select = use_context::<Signal<BoxSelectState>>();
     let graph = use_context::<Signal<GraphState>>();
     let toasts = use_context::<Signal<ToastState>>();
+    let removal = RemovalCtx {
+        graph,
+        positions: use_context::<Signal<NodePositions>>(),
+        workstreams: use_context::<Signal<WorkstreamState>>(),
+        particles: use_context::<Signal<ParticleState>>(),
+        sim: use_context::<Signal<SimState>>(),
+        ui: use_context::<Signal<UiState>>(),
+        drafts: use_context::<Signal<DraftsState>>(),
+    };
 
     let bs = box_select.read();
     let Some(menu) = bs.menu.clone() else {
@@ -56,44 +67,70 @@ pub fn BoxSelectMenu() -> Element {
                 style: "color: {color}; font-family: 'JetBrains Mono', monospace; \
                         font-size: 10px; letter-spacing: 0.12em;",
                 onclick: move |_| {
-                    // Re-filter at click time: only graph-present agents in the
-                    // action's source state (SSE may have flipped/removed some).
-                    let targets: Vec<String> = {
+                    // Re-filter at click time: only graph-present agents (SSE
+                    // may have flipped/removed some since drag end).
+                    let present: Vec<(String, AgentStatus, bool)> = {
                         let graph_r = graph.read();
                         selected
                             .iter()
-                            .filter(|id| {
-                                graph_r.nodes.get(id.as_str()).is_some_and(|n| {
-                                    let terminated =
-                                        matches!(n.status, AgentStatus::Terminated);
-                                    match action {
-                                        BoxMenuAction::Delete => !terminated,
-                                        BoxMenuAction::Restore => terminated,
-                                    }
-                                })
+                            .filter_map(|id| {
+                                graph_r
+                                    .nodes
+                                    .get(id.as_str())
+                                    .map(|n| (id.clone(), n.status.clone(), n.is_ephemeral()))
                             })
-                            .cloned()
                             .collect()
                     };
                     box_select.write().clear();
                     let mut toasts_c = toasts;
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let mut errors = Vec::new();
-                        for id in targets {
-                            let result = match action {
-                                BoxMenuAction::Delete => {
-                                    crate::net::api::terminate_agent(&id).await
-                                }
-                                BoxMenuAction::Restore => crate::net::api::restore_agent(&id).await,
-                            };
-                            if let Err(e) = result {
-                                errors.push(e);
+                    match action {
+                        BoxMenuAction::Delete => {
+                            let split = delete_partition(present);
+                            // Lingering grey nodes are already terminated
+                            // server-side; dismiss them client-side only.
+                            for t in &split.lingering {
+                                remove_agent_node(removal, &t.id, t.ephemeral, js_sys::Date::now());
                             }
+                            wasm_bindgen_futures::spawn_local(async move {
+                                let mut errors = Vec::new();
+                                for t in split.live {
+                                    let result = crate::net::api::terminate_agent(&t.id).await;
+                                    if delete_confirms_removal(&result) {
+                                        remove_agent_node(
+                                            removal,
+                                            &t.id,
+                                            t.ephemeral,
+                                            js_sys::Date::now(),
+                                        );
+                                    }
+                                    if let Err(e) = result {
+                                        errors.push(e);
+                                    }
+                                }
+                                for msg in batch_error_messages(action, &errors) {
+                                    toasts_c.write().push(ToastKind::Error, msg);
+                                }
+                            });
                         }
-                        for msg in batch_error_messages(action, &errors) {
-                            toasts_c.write().push(ToastKind::Error, msg);
+                        BoxMenuAction::Restore => {
+                            let targets: Vec<String> = present
+                                .into_iter()
+                                .filter(|(_, s, _)| matches!(s, AgentStatus::Terminated))
+                                .map(|(id, _, _)| id)
+                                .collect();
+                            wasm_bindgen_futures::spawn_local(async move {
+                                let mut errors = Vec::new();
+                                for id in targets {
+                                    if let Err(e) = crate::net::api::restore_agent(&id).await {
+                                        errors.push(e);
+                                    }
+                                }
+                                for msg in batch_error_messages(action, &errors) {
+                                    toasts_c.write().push(ToastKind::Error, msg);
+                                }
+                            });
                         }
-                    });
+                    }
                 },
                 "{label}"
             }
@@ -101,17 +138,19 @@ pub fn BoxSelectMenu() -> Element {
     }
 }
 
-/// Batch failures → unique toast messages: drops already-in-desired-state 409s
-/// (raced SSE) and collapses duplicates so a near-cap restore toasts once.
+/// Batch failures → unique toast messages: drops errors whose outcome matched
+/// the click anyway (removal-confirming deletes, already-live restores) and
+/// collapses duplicates so a near-cap restore toasts once.
 fn batch_error_messages(action: BoxMenuAction, errors: &[String]) -> Vec<String> {
-    let benign = match action {
-        BoxMenuAction::Delete => "already_terminated",
-        BoxMenuAction::Restore => "not_terminated",
+    let benign = |e: &String| match action {
+        // A toast here would contradict the node the delete just removed.
+        BoxMenuAction::Delete => crate::helpers::removal::delete_confirms_removal(&Err(e.clone())),
+        BoxMenuAction::Restore => e.contains("not_terminated"),
     };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for e in errors {
-        if e.contains(benign) {
+        if benign(e) {
             continue;
         }
         let msg = match action {
@@ -131,7 +170,18 @@ mod tests {
 
     #[test]
     fn already_terminated_delete_failures_are_silent() {
-        let errors = ["terminate_agent returned 409: already_terminated".to_string()];
+        let errors = ["terminate_agent returned 409: {\"error\":\"Agent is already terminated\",\"code\":\"already_terminated\"}".to_string()];
+        assert!(batch_error_messages(BoxMenuAction::Delete, &errors).is_empty());
+    }
+
+    #[test]
+    fn not_found_delete_failures_are_silent() {
+        // 404 confirms removal — a "Delete failed" toast would contradict
+        // the node that just vanished.
+        let errors = [
+            "terminate_agent returned 404: {\"error\":\"Agent not found\",\"code\":\"not_found\"}"
+                .to_string(),
+        ];
         assert!(batch_error_messages(BoxMenuAction::Delete, &errors).is_empty());
     }
 

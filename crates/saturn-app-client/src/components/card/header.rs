@@ -16,14 +16,20 @@ pub fn CardHeader(
     interrupted: bool,
     is_ephemeral: bool,
 ) -> Element {
-    let mut graph = use_context::<Signal<GraphState>>();
-    let mut positions = use_context::<Signal<NodePositions>>();
+    let graph = use_context::<Signal<GraphState>>();
+    let positions = use_context::<Signal<NodePositions>>();
     let mut ui = use_context::<Signal<UiState>>();
     let ws_socket = use_context::<Signal<Option<web_sys::WebSocket>>>();
-    let mut drafts = use_context::<Signal<DraftsState>>();
-    let mut workstreams = use_context::<Signal<crate::models::WorkstreamState>>();
-    let mut sim = use_context::<Signal<crate::models::SimState>>();
-    let mut particles = use_context::<Signal<crate::models::ParticleState>>();
+    let drafts = use_context::<Signal<DraftsState>>();
+    let removal = crate::helpers::removal::RemovalCtx {
+        graph,
+        positions,
+        workstreams: use_context::<Signal<crate::models::WorkstreamState>>(),
+        particles: use_context::<Signal<crate::models::ParticleState>>(),
+        sim: use_context::<Signal<crate::models::SimState>>(),
+        ui,
+        drafts,
+    };
     let save_signals = crate::components::card::config::SaveSignals {
         graph,
         ui,
@@ -389,54 +395,33 @@ pub fn CardHeader(
                                     onclick: move |_| {
                                         let id = delete_id.clone();
                                         if is_local {
-                                            // Local-only id; drop from client state only.
-                                            graph.write().remove_node(&id);
-                                            positions.write().positions.remove(&id);
-                                            {
-                                                let mut ui_w = ui.write();
-                                                ui_w.cards.remove(&id);
-                                                if ui_w.selected_node.as_deref() == Some(id.as_str()) {
-                                                    ui_w.selected_node = None;
-                                                }
-                                            }
-                                            let files = drafts.write().remove_agent(&id);
-                                            crate::helpers::dom::revoke_object_urls(&files);
+                                            // Local-only draft: no server row,
+                                            // drop client state permanently.
+                                            crate::helpers::removal::remove_agent_node(
+                                                removal,
+                                                &id,
+                                                true,
+                                                js_sys::Date::now(),
+                                            );
                                             return;
                                         }
                                         wasm_bindgen_futures::spawn_local(async move {
-                                            if api::terminate_agent(&id).await.is_ok() {
-                                                // Mirror the SSE "forced" echo locally so the
-                                                // delete (and its burst) lands even under echo
-                                                // lag; whichever side runs second no-ops.
+                                            let result = api::terminate_agent(&id).await;
+                                            if crate::helpers::removal::delete_confirms_removal(
+                                                &result,
+                                            ) {
                                                 crate::trace!(
                                                     "[status] header-delete id={} (optimistic remove)",
                                                     id
                                                 );
-                                                let burst = graph.read().nodes.get(&id).map(|n| {
-                                                    (
-                                                        positions.read().xy(&id),
-                                                        crate::helpers::color::burst_color(n),
-                                                    )
-                                                });
-                                                // Bind before `if let` — body writes other signals.
-                                                let ws = graph.write().remove_node(&id);
-                                                if let Some(ws_id) = ws {
-                                                    workstreams.write().decrement(&ws_id);
-                                                }
-                                                positions.write().positions.remove(&id);
-                                                if let Some((Some((bx, by)), color)) = burst {
-                                                    particles.write().spawn_burst(
-                                                        bx,
-                                                        by,
-                                                        color,
-                                                        js_sys::Date::now(),
-                                                    );
-                                                }
-                                                sim.write().running = true;
-                                                let mut ui_w = ui.write();
-                                                if ui_w.selected_node.as_deref() == Some(id.as_str()) {
-                                                    ui_w.selected_node = None;
-                                                }
+                                                crate::helpers::removal::remove_agent_node(
+                                                    removal,
+                                                    &id,
+                                                    is_ephemeral,
+                                                    js_sys::Date::now(),
+                                                );
+                                            } else if let Err(e) = result {
+                                                report_api_error(&mut toasts, "Delete agent", e);
                                             }
                                         });
                                     },
