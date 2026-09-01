@@ -534,16 +534,42 @@ pub(super) fn sanitize_tool_call_ids_for_provider(
     rewrites
 }
 
-/// Strips replayed ReasoningContent parts from outgoing messages. Most
-/// OpenAI-compatible providers 400 on `assistant.reasoning_content` in input
-/// (Cerebras, DeepSeek); Moonshot requires the echo and is exempt. Messages
-/// left with no parts are dropped — an empty assistant turn is also rejectable.
-pub(super) fn strip_replayed_reasoning(
+/// Normalizes replayed ReasoningContent parts to the provider's contract.
+/// Moonshot requires the echo: pass-through. DeepSeek requires the field on
+/// EVERY assistant message once `tools` is present (thinking mode 400s on any
+/// bare one — e.g. a compaction summary or a turn from a former model), so
+/// bare assistant messages gain an empty part for genai to hoist — on the
+/// native adapter AND gateway routes carrying a DeepSeek-contract model
+/// (OpenRouter-style slugs). Everyone else 400s on the field in input
+/// (Cerebras): parts are stripped, and messages left empty are dropped — an
+/// empty assistant turn is rejectable.
+pub(super) fn normalize_replayed_reasoning(
     messages: Vec<ChatMessage>,
     provider: Option<crate::provider_keys::ProviderName>,
+    model: &str,
 ) -> Vec<ChatMessage> {
-    if provider == Some(crate::provider_keys::ProviderName::Moonshot) {
+    use crate::provider_keys::ProviderName;
+    if provider == Some(ProviderName::Moonshot) {
         return messages;
+    }
+    if provider == Some(ProviderName::DeepSeek)
+        || crate::config::model_wants_deepseek_reasoning_echo(model)
+    {
+        return messages
+            .into_iter()
+            .map(|msg| {
+                if msg.role != ChatRole::Assistant || msg.content.contains_reasoning_content() {
+                    return msg;
+                }
+                let mut parts = msg.content.into_parts();
+                parts.push(ContentPart::ReasoningContent(String::new()));
+                ChatMessage {
+                    role: msg.role,
+                    content: MessageContent::from_parts(parts),
+                    options: msg.options,
+                }
+            })
+            .collect();
     }
     messages
         .into_iter()
@@ -911,14 +937,12 @@ mod tests {
     }
 
     #[test]
-    fn strip_replayed_reasoning_removes_parts_outside_moonshot() {
-        // Regression: Cerebras 400s (`wrong_api_format`) when a replayed
-        // assistant message carries `reasoning_content`.
-        for provider in [
-            None,
-            Some(ProviderName::OpenAI),
-            Some(ProviderName::DeepSeek),
-        ] {
+    fn normalize_replayed_reasoning_echo_set_is_exactly_moonshot_and_deepseek() {
+        // Cerebras-style providers 400 (`wrong_api_format`) on the echo;
+        // Moonshot and DeepSeek 400 without it. Sweeps ProviderName::all()
+        // so widening or narrowing of the exempt set fails here.
+        let exempt = [ProviderName::Moonshot, ProviderName::DeepSeek];
+        for provider in ProviderName::all().iter().map(|p| Some(*p)).chain([None]) {
             let msgs = vec![
                 ChatMessage::user("hi"),
                 build_assistant_message_with_tools_and_reasoning(
@@ -927,26 +951,128 @@ mod tests {
                     Some("thinking...".to_string()),
                 ),
             ];
-            let out = strip_replayed_reasoning(msgs, provider);
+            let out = normalize_replayed_reasoning(msgs, provider, "gpt-4o");
+            let expect_echo = provider.is_some_and(|p| exempt.contains(&p));
             assert_eq!(out.len(), 2);
-            assert!(!out[1].content.contains_reasoning_content());
+            assert_eq!(
+                out[1].content.contains_reasoning_content(),
+                expect_echo,
+                "echo mismatch for {provider:?}"
+            );
             assert_eq!(out[1].content.first_text(), Some("hello"));
         }
     }
 
     #[test]
-    fn strip_replayed_reasoning_keeps_echo_for_moonshot() {
+    fn normalize_replayed_reasoning_injects_empty_part_on_bare_assistant_for_deepseek() {
+        // DeepSeek thinking mode 400s on ANY assistant message missing
+        // reasoning_content once tools are present — compaction summaries and
+        // turns inherited from a non-reasoning model arrive bare.
+        let msgs = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("summary of earlier turns"),
+            truncation_notice(),
+        ];
+        let out = normalize_replayed_reasoning(msgs, Some(ProviderName::DeepSeek), "gpt-4o");
+        assert_eq!(out.len(), 3);
+        assert!(
+            !out[0].content.contains_reasoning_content(),
+            "user untouched"
+        );
+        assert!(out[1].content.contains_reasoning_content());
+        assert!(out[1]
+            .content
+            .parts()
+            .iter()
+            .any(|p| matches!(p, ContentPart::ReasoningContent(r) if r.is_empty())));
+        assert_eq!(
+            out[1].content.first_text(),
+            Some("summary of earlier turns")
+        );
+        assert!(
+            !out[2].content.contains_reasoning_content(),
+            "system role untouched"
+        );
+    }
+
+    #[test]
+    fn normalize_replayed_reasoning_does_not_inject_for_moonshot() {
+        // Moonshot only wants its own reasoning echoed; bare turns stay bare.
+        let msgs = vec![ChatMessage::assistant("no reasoning here")];
+        let out = normalize_replayed_reasoning(msgs, Some(ProviderName::Moonshot), "gpt-4o");
+        assert!(!out[0].content.contains_reasoning_content());
+    }
+
+    #[test]
+    fn normalize_replayed_reasoning_treats_gateway_deepseek_as_deepseek() {
+        // DeepSeek via an OpenAI-wire gateway (OpenRouter-style slug)
+        // resolves provider OpenAI but still needs the DeepSeek contract:
+        // echo kept and bare assistant messages gain the empty part.
+        for model in [
+            "openai::deepseek/deepseek-v4-pro",
+            "openai::deepseek-chat",
+            "openai::DeepSeek-V3",
+        ] {
+            let msgs = vec![
+                build_assistant_message_with_tools_and_reasoning(
+                    "hello",
+                    Vec::new(),
+                    Some("thinking...".to_string()),
+                ),
+                ChatMessage::assistant("bare summary"),
+            ];
+            let out = normalize_replayed_reasoning(msgs, Some(ProviderName::OpenAI), model);
+            assert!(
+                out[0].content.contains_reasoning_content(),
+                "echo kept for {model}"
+            );
+            assert!(
+                out[1].content.contains_reasoning_content(),
+                "injection for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_replayed_reasoning_still_strips_for_deepseek_distills() {
+        // Distill hosts (Cerebras) 400 ON the echo — the contract
+        // detection must not catch them.
         let msgs = vec![build_assistant_message_with_tools_and_reasoning(
             "hello",
             Vec::new(),
             Some("thinking...".to_string()),
         )];
-        let out = strip_replayed_reasoning(msgs, Some(ProviderName::Moonshot));
-        assert!(out[0].content.contains_reasoning_content());
+        let out = normalize_replayed_reasoning(
+            msgs,
+            Some(ProviderName::OpenAI),
+            "openai::deepseek-r1-distill-llama-70b",
+        );
+        assert!(!out[0].content.contains_reasoning_content());
     }
 
     #[test]
-    fn strip_replayed_reasoning_drops_reasoning_only_message() {
+    fn normalize_replayed_reasoning_keeps_existing_reasoning_intact_for_deepseek() {
+        // Replayed reasoning must pass through unmodified — no second part.
+        let msgs = vec![build_assistant_message_with_tools_and_reasoning(
+            "hello",
+            Vec::new(),
+            Some("thinking...".to_string()),
+        )];
+        let out = normalize_replayed_reasoning(msgs, Some(ProviderName::DeepSeek), "gpt-4o");
+        let reasoning: Vec<&str> = out[0]
+            .content
+            .parts()
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ReasoningContent(r) => Some(r.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, vec!["thinking..."]);
+    }
+
+    #[test]
+    fn normalize_replayed_reasoning_drops_reasoning_only_message() {
         let msgs = vec![
             build_assistant_message_with_tools_and_reasoning(
                 "",
@@ -955,13 +1081,13 @@ mod tests {
             ),
             ChatMessage::user("next"),
         ];
-        let out = strip_replayed_reasoning(msgs, None);
+        let out = normalize_replayed_reasoning(msgs, None, "gpt-4o");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].role, ChatRole::User);
     }
 
     #[test]
-    fn strip_replayed_reasoning_preserves_tool_calls() {
+    fn normalize_replayed_reasoning_preserves_tool_calls() {
         let msgs = vec![build_assistant_message_with_tools_and_reasoning(
             "",
             vec![ToolCall {
@@ -972,14 +1098,14 @@ mod tests {
             }],
             Some("thinking".to_string()),
         )];
-        let out = strip_replayed_reasoning(msgs, None);
+        let out = normalize_replayed_reasoning(msgs, None, "gpt-4o");
         assert_eq!(out.len(), 1);
         assert!(!out[0].content.contains_reasoning_content());
         assert_eq!(out[0].content.tool_calls().len(), 1);
     }
 
     #[test]
-    fn strip_replayed_reasoning_removes_all_parts_and_keeps_order() {
+    fn normalize_replayed_reasoning_removes_all_parts_and_keeps_order() {
         let mut msg = build_assistant_message_with_tools_and_reasoning(
             "hello",
             vec![ToolCall {
@@ -992,7 +1118,7 @@ mod tests {
         );
         msg.content
             .push(ContentPart::ReasoningContent("second thought".to_string()));
-        let out = strip_replayed_reasoning(vec![msg], None);
+        let out = normalize_replayed_reasoning(vec![msg], None, "gpt-4o");
         assert!(!out[0].content.contains_reasoning_content());
         let parts = out[0].content.parts();
         assert_eq!(parts.len(), 2);

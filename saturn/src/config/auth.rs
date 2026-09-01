@@ -39,14 +39,18 @@ pub fn resolve_required_byok_provider(
 }
 
 /// Resolves which provider a dispatch routes through, for provider-specific
-/// shaping (e.g. Moonshot's `thinking: disabled`). Delegates to
-/// `resolve_required_byok_provider` to avoid drifting from actual auth routing.
+/// wire shaping (reasoning echo, Moonshot's `thinking: disabled`). Unlike
+/// auth resolution, `api_key_env` must NOT nullify this: it changes where
+/// the key comes from, not the endpoint's dialect.
 pub fn resolve_dispatch_provider(
     overrides: &ModelOverridesMap,
     model_name: &str,
 ) -> Option<ProviderName> {
     let adapter = AdapterKind::from_model(model_name).ok()?;
-    resolve_required_byok_provider(overrides, model_name, adapter)
+    if let Some(p) = overrides.get(model_name).and_then(|o| o.byok_provider) {
+        return Some(p);
+    }
+    ProviderName::from_adapter_kind(adapter)
 }
 
 /// Pure, testable per-dispatch auth resolution. `Some` overrides genai's default auth;
@@ -213,7 +217,69 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_provider_none_for_env_routed_models() {
+    fn dispatch_provider_survives_api_key_env_routing() {
+        // Wire shaping (reasoning echo, thinking dialects) keys on the
+        // endpoint, not the key source — env-routed auth must not erase it.
+        let mut overrides = ModelOverridesMap::default();
+        overrides.insert(
+            "deepseek::deepseek-v4-pro".to_string(),
+            ModelOverride {
+                api_key_env: Some("MY_DEEPSEEK_KEY".to_string()),
+                byok_provider: Some(ProviderName::DeepSeek),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_dispatch_provider(&overrides, "deepseek::deepseek-v4-pro"),
+            Some(ProviderName::DeepSeek)
+        );
+        // byok_provider wins over the adapter even when api_key_env is set —
+        // pins precedence where the adapter alone would say OpenAI. (Config
+        // validation forbids both keys together; the map can still hold both.)
+        let mut kimi = ModelOverridesMap::default();
+        kimi.insert(
+            "openai::kimi-k2.6".to_string(),
+            ModelOverride {
+                api_key_env: Some("MOONSHOT_API_KEY".to_string()),
+                byok_provider: Some(ProviderName::Moonshot),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_dispatch_provider(&kimi, "openai::kimi-k2.6"),
+            Some(ProviderName::Moonshot)
+        );
+        // Even with no byok_provider on the override, the adapter decides.
+        let mut bare = ModelOverridesMap::default();
+        bare.insert(
+            "deepseek::deepseek-v4-pro".to_string(),
+            ModelOverride {
+                api_key_env: Some("MY_DEEPSEEK_KEY".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_dispatch_provider(&bare, "deepseek::deepseek-v4-pro"),
+            Some(ProviderName::DeepSeek)
+        );
+        // Unmapped adapters resolve to no provider at all.
+        assert_eq!(
+            resolve_dispatch_provider(&ModelOverridesMap::default(), "ollama::llama3"),
+            None
+        );
+        // Auth routing is unaffected: env override still wins there.
+        assert_eq!(
+            resolve_required_byok_provider(
+                &bare,
+                "deepseek::deepseek-v4-pro",
+                AdapterKind::DeepSeek
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dispatch_provider_uses_adapter_for_env_routed_models() {
         let mut overrides = ModelOverridesMap::default();
         overrides.insert(
             "openai::custom-model".to_string(),
@@ -224,8 +290,8 @@ mod tests {
         );
         assert_eq!(
             resolve_dispatch_provider(&overrides, "openai::custom-model"),
-            None,
-            "custom-env-routed models get no provider-specific request shaping"
+            Some(ProviderName::OpenAI),
+            "env-routed models keep adapter wire shaping (neutral for OpenAI)"
         );
     }
 }

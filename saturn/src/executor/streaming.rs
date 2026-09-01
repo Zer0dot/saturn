@@ -17,7 +17,7 @@ use super::message_builder::{
 use super::utilities::{
     args_fingerprint, cap_tool_response, check_failed_call_cap, check_send_message_dup_cap,
     ensure_trailing_user, interrupted_tool_result_payload, is_refusal_stop, is_truncated_stop,
-    partial_turn_to_save, record_tool_outcome, redact_tool_args, strip_replayed_reasoning,
+    normalize_replayed_reasoning, partial_turn_to_save, record_tool_outcome, redact_tool_args,
     with_tail_cache_breakpoint, TURN_MAX_OUTPUT_TOKENS,
 };
 use super::{ExecutorContext, ExecutorError};
@@ -322,10 +322,14 @@ impl ExecutorContext {
             // last message so the prefix (tools+system+history) caches —
             // set on the clone, never persistent `messages`, or markers
             // accumulate across rounds. genai maps this per-provider.
-            // Reasoning strip + trailing-role guard run on the clone too —
+            // Reasoning normalize + trailing-role guard run on the clone too —
             // DB history keeps reasoning and never sees the synthetic turn.
             let chat_req = ChatRequest::new(with_tail_cache_breakpoint(ensure_trailing_user(
-                strip_replayed_reasoning(messages.clone(), dispatch_provider),
+                normalize_replayed_reasoning(
+                    messages.clone(),
+                    dispatch_provider,
+                    self.model.as_str(),
+                ),
             )))
             .with_tools(tools_def.clone());
             let options = self.chat_options(TURN_MAX_OUTPUT_TOKENS);
@@ -1111,12 +1115,13 @@ mod tests {
         );
     }
 
-    /// Source-grep pin: the outgoing request chain must read
-    /// `with_tail_cache_breakpoint(ensure_trailing_user(strip_replayed_reasoning(…)))`
-    /// — strip first so the guard sees the final tail (strip can drop a
-    /// reasoning-only assistant), breakpoint outermost so the cache marker
-    /// lands on the true last message. Reordering silently reopens the
-    /// assistant-prefill 400.
+    /// Source-grep pin: the outgoing request chain must nest
+    /// breakpoint(trailing_user(normalize_replayed_reasoning(…)))
+    /// — normalize first so the guard sees the final tail (the strip arm can
+    /// drop a reasoning-only assistant), breakpoint outermost so the cache
+    /// marker lands on the true last message. Reordering silently reopens the
+    /// assistant-prefill 400. Also pins the `dispatch_provider` argument —
+    /// passing `None` compiles and re-breaks the DeepSeek/Moonshot echo.
     #[test]
     fn chat_request_chain_guards_trailing_role_in_order() {
         let src = code_src();
@@ -1127,12 +1132,20 @@ mod tests {
         let guard = src
             .find("ensure_trailing_user(")
             .expect("guard must be in the chat_req chain");
-        let strip = src
-            .find("strip_replayed_reasoning(")
-            .expect("strip must be in the chat_req chain");
+        let norm = src
+            .find("normalize_replayed_reasoning(")
+            .expect("normalize must be in the chat_req chain");
         assert!(
-            guard < strip,
-            "guard wraps strip: strip runs first, guard sees its output"
+            guard < norm,
+            "guard wraps normalize: normalize runs first, guard sees its output"
+        );
+        // Format-stable argument pin: `None` or a hardcoded model compiles
+        // fine but silently re-breaks the DeepSeek/Moonshot echo.
+        let call_window = &src[norm..norm + 200];
+        assert!(
+            call_window.contains("dispatch_provider")
+                && call_window.contains("self.model.as_str()"),
+            "normalize must receive dispatch_provider and self.model, got: {call_window}"
         );
     }
 

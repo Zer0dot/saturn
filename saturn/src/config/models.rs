@@ -358,6 +358,30 @@ pub fn model_supports_images(genai_name: &str) -> bool {
     !leaf.starts_with("deepseek") || vision_line
 }
 
+/// Whether a model's endpoint speaks DeepSeek's reasoning-echo contract
+/// (thinking mode 400s unless replayed `reasoning_content` is passed back).
+/// Matches the family on any route — native adapter or an OpenAI-wire
+/// gateway slug (`openai::deepseek/deepseek-v4-pro`, OpenRouter-style).
+/// `distill` remixes are excluded: their hosts (e.g. Cerebras) speak plain
+/// OpenAI wire and reject the field instead.
+pub fn model_wants_deepseek_reasoning_echo(genai_name: &str) -> bool {
+    if matches!(
+        genai::adapter::AdapterKind::from_model(genai_name),
+        Ok(genai::adapter::AdapterKind::DeepSeek)
+    ) {
+        return true;
+    }
+    let leaf = genai_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(genai_name)
+        .rsplit('/')
+        .next()
+        .unwrap_or(genai_name)
+        .to_ascii_lowercase();
+    leaf.starts_with("deepseek") && !leaf.split(['-', '_', '.']).any(|seg| seg == "distill")
+}
+
 /// Built-in rows as `ModelConfig` for `merged_models()` overlay; only
 /// namespaced entries needing endpoint/BYOK override materialize here.
 fn builtin_models() -> HashMap<String, ModelConfig> {
@@ -787,6 +811,47 @@ mod tests {
         assert!(model_supports_images("openai::kimi-k3"));
         // Unknown/custom models keep images so a custom vision endpoint works.
         assert!(model_supports_images("openai::some-custom-model"));
+    }
+
+    #[test]
+    fn deepseek_reasoning_echo_detection_spans_routes() {
+        // Native adapter and OpenAI-wire gateway slugs both count.
+        assert!(model_wants_deepseek_reasoning_echo(
+            "deepseek::deepseek-v4-pro"
+        ));
+        assert!(model_wants_deepseek_reasoning_echo(
+            "deepseek::deepseek-v4-flash"
+        ));
+        assert!(model_wants_deepseek_reasoning_echo(
+            "openai::deepseek/deepseek-v4-pro"
+        ));
+        assert!(model_wants_deepseek_reasoning_echo(
+            "openai::deepseek/deepseek-v4-flash"
+        ));
+        assert!(model_wants_deepseek_reasoning_echo("openai::deepseek-chat"));
+        assert!(model_wants_deepseek_reasoning_echo("openai::DeepSeek-V3"));
+        assert!(model_wants_deepseek_reasoning_echo(
+            "fireworks::accounts/fireworks/models/deepseek-v3"
+        ));
+        // Family prefix, not a version list — future models match unedited.
+        assert!(model_wants_deepseek_reasoning_echo("deepseek::deepseek-v5"));
+        assert!(model_wants_deepseek_reasoning_echo(
+            "openai::deepseek/deepseek-v5"
+        ));
+        assert!(model_wants_deepseek_reasoning_echo(
+            "openai::deepseek-v5-ultra"
+        ));
+    }
+
+    #[test]
+    fn deepseek_reasoning_echo_detection_excludes_distills_and_foreign_models() {
+        // Distill remixes live on hosts that reject the reasoning echo.
+        assert!(!model_wants_deepseek_reasoning_echo(
+            "openai::deepseek-r1-distill-llama-70b"
+        ));
+        assert!(!model_wants_deepseek_reasoning_echo("gpt-4o"));
+        assert!(!model_wants_deepseek_reasoning_echo("openai::kimi-k3"));
+        assert!(!model_wants_deepseek_reasoning_echo("claude-opus-4-8"));
     }
 
     #[test]

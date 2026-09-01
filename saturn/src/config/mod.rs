@@ -22,8 +22,9 @@ pub use model_context::{
 };
 pub use models::{
     build_models_overrides, builtin_max_output_tokens, model_supports_images,
-    model_supports_thinking_disable, overlay_custom_models, validate_model_config, BuiltinModel,
-    ModelOverride, ModelOverridesMap, BUILTIN_MODELS, UNKNOWN_MODEL_VALUE_DETAIL,
+    model_supports_thinking_disable, model_wants_deepseek_reasoning_echo, overlay_custom_models,
+    validate_model_config, BuiltinModel, ModelOverride, ModelOverridesMap, BUILTIN_MODELS,
+    UNKNOWN_MODEL_VALUE_DETAIL,
 };
 pub use sections::*;
 pub use tiers::{
