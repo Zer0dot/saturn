@@ -61,8 +61,8 @@ pub fn id_matches_model(id: &str, name: &str) -> bool {
 ///
 /// Takes a *resolved* model string, which `[models.*]` entries and operator
 /// pins spell `adapter::model_name`. Discovered ids are bare for Anthropic but
-/// namespaced for Gemini, so the full name is tried before the stripped one —
-/// stripping first would make every Gemini model look undiscovered.
+/// namespaced for Gemini/OpenAI, so the full name is tried before the stripped
+/// one — stripping first would make every namespaced id look undiscovered.
 pub fn find_discovered_for_model<'a>(
     models: &'a [DiscoveredModel],
     name: &str,
@@ -365,6 +365,102 @@ pub async fn fetch_gemini_models(
     Err(format!("models API pagination exceeded {MAX_PAGES} pages"))
 }
 
+#[derive(Deserialize)]
+struct OpenAiPage {
+    #[serde(default)]
+    data: Vec<OpenAiPageModel>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiPageModel {
+    id: String,
+}
+
+/// Whether an OpenAI-listed model can back an agent: drops non-chat lines
+/// (audio/image/embedding/…) and Responses-API-only ids, which 404 on the
+/// chat-completions wire that `openai::` names dispatch over.
+fn openai_model_is_agent_capable(id: &str) -> bool {
+    let n = id.to_ascii_lowercase();
+    const NON_AGENT_MARKERS: &[&str] = &[
+        "whisper",
+        "tts",
+        "dall-e",
+        "embedding",
+        "moderation",
+        "image",
+        "audio",
+        "realtime",
+        "transcribe",
+        "search",
+        "instruct",
+        "davinci",
+        "babbage",
+        "computer-use",
+        // ChatGPT-tuned lines (`chatgpt-4o-latest`, `gpt-5-chat-latest`)
+        // reject tool calls, and Saturn always sends tools.
+        "chatgpt",
+        "-chat",
+        "codex",
+        "o1-mini",
+        "o1-preview",
+        "sora",
+    ];
+    if NON_AGENT_MARKERS.iter().any(|m| n.contains(m)) {
+        return false;
+    }
+    // `pro` ids serve only the Responses API; whole segments so a future
+    // `-prod`-style id isn't swept up.
+    !n.split(['-', '.']).any(|seg| seg == "pro")
+}
+
+/// Fetch the OpenAI model list from `base_url` (single unpaginated response),
+/// keeping only agent-capable chat models. Ids are namespaced `openai::<id>`
+/// so they double as dispatchable genai names; the endpoint returns bare ids
+/// only, so no context metadata is seeded.
+pub async fn fetch_openai_models(
+    base_url: &str,
+    api_key: &str,
+) -> Result<DiscoveredModels, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))?;
+
+    // Key rides the header, never the URL: logged URLs would leak it.
+    let resp = client
+        .get(base_url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|e| format!("models request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("models API returned {}", resp.status()));
+    }
+    let page: OpenAiPage = resp
+        .json()
+        .await
+        .map_err(|e| format!("models response malformed: {e}"))?;
+
+    let mut out: DiscoveredModels = Vec::new();
+    for m in page.data {
+        if !openai_model_is_agent_capable(&m.id) {
+            continue;
+        }
+        let id = format!("openai::{}", m.id);
+        if find_discovered(&out, &id).is_none() {
+            out.push(DiscoveredModel {
+                id,
+                display_name: m.id,
+                provider: ProviderName::OpenAI,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Same model set regardless of API ordering (a reorder is not a change).
 fn same_models_ignoring_order(a: &[DiscoveredModel], b: &[DiscoveredModel]) -> bool {
     a.len() == b.len() && a.iter().all(|m| b.contains(m))
@@ -372,7 +468,11 @@ fn same_models_ignoring_order(a: &[DiscoveredModel], b: &[DiscoveredModel]) -> b
 
 /// Providers with a discovery fetcher. `discovery_url` and the fetch dispatch
 /// must cover every entry.
-pub const DISCOVERY_PROVIDERS: &[ProviderName] = &[ProviderName::Anthropic, ProviderName::Gemini];
+pub const DISCOVERY_PROVIDERS: &[ProviderName] = &[
+    ProviderName::Anthropic,
+    ProviderName::Gemini,
+    ProviderName::OpenAI,
+];
 
 /// Whether `provider` has a discovery fetcher; the rest are registry-only.
 pub fn supports_discovery(provider: ProviderName) -> bool {
@@ -384,6 +484,7 @@ pub fn discovery_url(config: &crate::config::Config, provider: ProviderName) -> 
     match provider {
         ProviderName::Anthropic => Some(&config.discovery.anthropic_models_url),
         ProviderName::Gemini => Some(&config.discovery.gemini_models_url),
+        ProviderName::OpenAI => Some(&config.discovery.openai_models_url),
         _ => None,
     }
 }
@@ -397,16 +498,20 @@ static COMMIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn refresh_lock(provider: ProviderName) -> &'static tokio::sync::Mutex<()> {
     static ANTHROPIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static GEMINI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static OPENAI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static OTHER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     match provider {
         ProviderName::Anthropic => &ANTHROPIC,
         ProviderName::Gemini => &GEMINI,
+        ProviderName::OpenAI => &OPENAI,
         _ => &OTHER,
     }
 }
 
 /// Fetch + persist + swap `provider`'s slice, emitting `models.updated` when
 /// it changed. Other providers' rows pass through; on failure nothing moves.
+/// `Ok(true)` = set changed; `Err` = fetch/persist failed or the API returned
+/// no models while a previous set existed (previous set kept either way).
 pub async fn refresh_provider_models(
     pool: &SqlitePool,
     provider: ProviderName,
@@ -414,17 +519,18 @@ pub async fn refresh_provider_models(
     api_key: &str,
     store: &Arc<RwLock<DiscoveredModels>>,
     events: &broadcast::Sender<SystemEvent>,
-) -> bool {
+) -> Result<bool, String> {
     let _serialized = refresh_lock(provider).lock().await;
     let fetch = match provider {
         ProviderName::Anthropic => fetch_anthropic_models(base_url, api_key).await,
         ProviderName::Gemini => fetch_gemini_models(base_url, api_key).await,
+        ProviderName::OpenAI => fetch_openai_models(base_url, api_key).await,
         other => {
             tracing::warn!(
                 provider = other.as_str(),
-                "Discovery configured for a provider with no fetcher; skipping"
+                "Discovery requested for a provider with no fetcher"
             );
-            return false;
+            return Err(format!("{} has no discovery fetcher", other.as_str()));
         }
     };
     let fetched = match fetch {
@@ -435,7 +541,7 @@ pub async fn refresh_provider_models(
                 error = %e,
                 "Model discovery failed; keeping previous set"
             );
-            return false;
+            return Err(e);
         }
     };
 
@@ -453,9 +559,9 @@ pub async fn refresh_provider_models(
         if had_rows {
             tracing::warn!(
                 provider = provider.as_str(),
-                "Model discovery returned no models; keeping previous set"
+                "Model discovery returned no usable models; keeping previous set"
             );
-            return false;
+            return Err("models API returned no usable models; keeping previous set".to_string());
         }
     }
 
@@ -467,7 +573,7 @@ pub async fn refresh_provider_models(
             .cloned()
             .collect();
         if same_models_ignoring_order(&mine, &fetched) {
-            return false;
+            return Ok(false);
         }
         let mut merged: Vec<DiscoveredModel> = guard
             .iter()
@@ -479,7 +585,7 @@ pub async fn refresh_provider_models(
     };
     if let Err(e) = crate::db::set_discovered_models(pool, &merged).await {
         tracing::warn!(error = %e, "Failed to persist discovered models; keeping previous set");
-        return false;
+        return Err(format!("failed to persist discovered models: {e}"));
     }
     match store.write() {
         Ok(mut guard) => *guard = merged,
@@ -491,7 +597,7 @@ pub async fn refresh_provider_models(
             provider: provider.as_str().to_string(),
         },
     );
-    true
+    Ok(true)
 }
 
 /// Startup wiring: seed the shared store from the persisted blob, then spawn
@@ -520,7 +626,7 @@ pub async fn init_discovered_models(
         let store = store.clone();
         let events = events.clone();
         tokio::spawn(async move {
-            refresh_provider_models(&pool, provider, &url, &key, &store, &events).await;
+            let _ = refresh_provider_models(&pool, provider, &url, &key, &store, &events).await;
         });
     }
     Ok(store)

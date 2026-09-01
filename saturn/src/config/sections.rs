@@ -700,6 +700,10 @@ pub struct DiscoveryConfig {
     /// Gemini ListModels endpoint, paginated via `pageToken`/`nextPageToken`.
     #[serde(default = "default_gemini_models_url")]
     pub gemini_models_url: String,
+
+    /// OpenAI Models API endpoint; unpaginated single list.
+    #[serde(default = "default_openai_models_url")]
+    pub openai_models_url: String,
 }
 
 impl Default for DiscoveryConfig {
@@ -707,6 +711,7 @@ impl Default for DiscoveryConfig {
         Self {
             anthropic_models_url: default_anthropic_models_url(),
             gemini_models_url: default_gemini_models_url(),
+            openai_models_url: default_openai_models_url(),
         }
     }
 }
@@ -717,6 +722,10 @@ fn default_anthropic_models_url() -> String {
 
 fn default_gemini_models_url() -> String {
     "https://generativelanguage.googleapis.com/v1beta/models".into()
+}
+
+fn default_openai_models_url() -> String {
+    "https://api.openai.com/v1/models".into()
 }
 
 fn default_db_path() -> String {

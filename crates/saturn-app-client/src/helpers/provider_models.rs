@@ -46,6 +46,14 @@ pub const PROVIDERS: &[ProviderDef] = &[
     },
 ];
 
+/// Providers the runtime can rerun model discovery for
+/// (`POST /provider-keys/{provider}/discover`).
+const DISCOVERY_PROVIDERS: &[&str] = &["anthropic", "gemini", "openai"];
+
+pub fn supports_discovery(provider_id: &str) -> bool {
+    DISCOVERY_PROVIDERS.contains(&provider_id)
+}
+
 pub fn label_for(provider_id: &str) -> &'static str {
     PROVIDERS
         .iter()
@@ -197,5 +205,21 @@ mod tests {
         assert_eq!(label_for("moonshot"), "Moonshot (Kimi)");
         assert_eq!(label_for("anthropic"), "Anthropic");
         assert_eq!(label_for("nonexistent"), "Unknown");
+    }
+
+    #[test]
+    fn discovery_support_matches_the_runtime_set() {
+        // Must mirror the runtime's DISCOVERY_PROVIDERS, or the "View all
+        // models" button 400s (missing) or never renders (extra).
+        for id in ["anthropic", "gemini", "openai"] {
+            assert!(supports_discovery(id), "{id} must offer discovery");
+            assert!(
+                PROVIDERS.iter().any(|p| p.id == id),
+                "{id} must be a known provider"
+            );
+        }
+        for id in ["moonshot", "groq", "cohere", "xai", "deepseek", "custom"] {
+            assert!(!supports_discovery(id), "{id} must not offer discovery");
+        }
     }
 }

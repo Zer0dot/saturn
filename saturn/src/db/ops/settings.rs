@@ -145,8 +145,8 @@ pub async fn set_discovered_models(
 
 /// Tier overrides from `settings`, per-key fallback to `saturn.toml [tiers]`
 /// on miss or when a stored alias no longer resolves (WARN + fallback).
-/// `discovered` extends validity so a tier pinned to a discovered Anthropic
-/// model survives restart instead of silently reverting.
+/// `discovered` extends validity so a tier pinned to a discovered model
+/// survives restart instead of silently reverting.
 pub async fn get_tier_settings(
     pool: &SqlitePool,
     config: &crate::config::Config,

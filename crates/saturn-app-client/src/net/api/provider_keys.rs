@@ -34,6 +34,24 @@ pub async fn delete_provider_key(provider: &str) -> Result<(), String> {
     .await
 }
 
+#[derive(Deserialize)]
+struct DiscoverResponse {
+    changed: bool,
+}
+
+/// Synchronous discovery rerun; `Ok(true)` when the model set changed (a
+/// `models.updated` SSE refresh follows), `Ok(false)` when already current.
+pub async fn discover_provider_models(provider: &str) -> Result<bool, String> {
+    let resp: DiscoverResponse = api_call(
+        post(&format!("{BASE_URL}/provider-keys/{provider}/discover")),
+        None,
+        "discover_provider_models",
+        true,
+    )
+    .await?;
+    Ok(resp.changed)
+}
+
 // Separate key store from provider-keys; verbose_error surfaces 400/409 detail.
 
 #[derive(Deserialize)]

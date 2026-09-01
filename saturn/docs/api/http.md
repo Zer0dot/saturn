@@ -1849,8 +1849,17 @@ Supported providers:
 
 - **Anthropic** — discovered `id` is the bare model id, which is also its genai name.
 - **Gemini** — discovered `id` is namespaced `gemini::<model>`, because genai only routes a *bare* name to the Gemini adapter when it starts with `gemini` (a bare `gemma-*` id would fall through to the Ollama default). Only agent-capable models are listed: the entry must support `generateContent`, and image/TTS/live/audio/embedding/robotics/computer-use lines are excluded. Gemma is included from major version 4 (the first with native function calling).
+- **OpenAI** — discovered `id` is namespaced `openai::<model>` (routes to the OpenAI chat-completions adapter). The endpoint returns bare ids with no metadata, so discovered entries carry no context window or output cap. Non-chat lines (audio/image/embedding/moderation/transcription/…) and models the chat-completions wire can't drive as agents (Responses-API-only ids such as the `*-pro` and codex lines, tool-less ids like `chatgpt-*` / `*-chat-latest`) are excluded.
 
 Every other provider keeps the static registry.
+
+### POST /provider-keys/{provider}/discover
+
+Rerun model discovery for one provider, synchronously — the response waits for the provider's models API. Only discovery-capable providers (`anthropic`, `gemini`, `openai`) accept it.
+
+**Response:** `{ "changed": bool }` — whether the discovered set changed (a change also emits `models.updated`).
+
+**Status:** 200 (refresh ran), 400 (unknown provider, or provider without discovery), 401 (no session), 404 (no key stored for this provider), 502 (the refresh failed — the provider's models API call errored, returned no models while a previous set existed, or the result couldn't be persisted; the previous set is kept either way).
 
 ### GET /models
 
@@ -1901,15 +1910,15 @@ Every other provider keeps the static registry.
 - `recommended` — featured in the picker's "Recommended" section.
 - `dispatchable` — `true` iff the entry's `provider` BYOK slot is populated. Server-computed snapshot at request time; cross-referenced against `GET /provider-keys`.
 - `supports_images` — `false` when the model rejects image/audio content parts (DeepSeek: its API accepts only `text` parts). Attachments still send; the runtime degrades them to a `[File: name (type) at <path> — …]` text reference. Always present here; older Saturn omits it, so clients must default it to `true`.
-- `max_input_tokens` / `max_output_tokens` — context window and output cap from Anthropic discovery; **absent** when unknown (custom models, non-discovered built-ins, older Saturn). Clients must treat missing fields as unknown.
+- `max_input_tokens` / `max_output_tokens` — context window and output cap from provider discovery; **absent** when unknown (custom models, non-discovered built-ins, OpenAI-discovered entries, older Saturn). Clients must treat missing fields as unknown.
 
-Order matches the compile-time registry (grouped by family, newest mainline first — the same order tier-heal prefers), then discovered-only Anthropic models, then custom-provider models. Visualizer regroups for display.
+Order matches the compile-time registry (grouped by family, newest mainline first — the same order tier-heal prefers), then discovered-only models (every discovering provider, per-provider slices in store order), then custom-provider models. Visualizer regroups for display.
 
 **Status:** 200 on success, 401 without session.
 
 ### SSE: `models.updated`
 
-Fires alongside `provider_key.updated` on every `POST` / `DELETE` to `/provider-keys` — i.e. whenever the dispatchable set may have shifted. Also fires (provider `"anthropic"`) after any background Anthropic discovery refresh that changed the model set — including the startup refresh. Payload:
+Fires alongside `provider_key.updated` on every `POST` / `DELETE` to `/provider-keys` — i.e. whenever the dispatchable set may have shifted. Also fires (provider = the discovering slot) after any discovery refresh that changed the model set — background (startup, key POST) or via `POST /provider-keys/{provider}/discover`. Payload:
 
 ```json
 { "provider": "moonshot" }
@@ -2057,7 +2066,7 @@ A corrupt stored blob degrades to *no overrides* for reads and startup (WARN log
 
 Overrides are **keyed by the resolved genai model string** (e.g. `"claude-sonnet-4-6"`, `"openai::kimi-k2.6"`). POST/DELETE accept any valid model value and resolve it to the canonical key first, so a bare id and its namespaced form share one override — set via `"kimi-k2.6"`, visible under `"openai::kimi-k2.6"`, applied to agents pinned either way. Unlike a pin, a namespaced key needs nothing behind it: an override is inert metadata and never itself dispatches, so it can be set ahead of the model.
 
-Per-field resolution at dispatch: **user override > discovered metadata > global `[context]`**. For a model with Anthropic-discovered metadata and no override, the effective `max_tokens` is the discovered context window and the effective `compact_threshold` defaults to 80% of the effective max; without discovery, unset fields fall back to the global values. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies (the tail is never discovery-seeded). If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction. Model ids resolve to their genai strings before resolution, so agents pinned to a bare built-in id pick up discovered metadata automatically.
+Per-field resolution at dispatch: **user override > discovered metadata > global `[context]`**. For a model with discovered metadata and no override, the effective `max_tokens` is the discovered context window and the effective `compact_threshold` defaults to 80% of the effective max; without discovery, unset fields fall back to the global values. `retain_percent` (1–90) replaces the absolute global tail — effective `compact_tail_tokens` = `retain_percent`% of the **effective** `compact_threshold`; when unset, the global `compact_tail_tokens` applies (the tail is never discovery-seeded). If the effective mix violates `compact_threshold < max_tokens` (e.g. override `max_tokens` below the global threshold), the effective threshold is clamped to 80% of the effective max (floored at 1000 tokens while staying below the max). The effective tail is always clamped to at most 90% of the effective threshold, so a global absolute tail can't swallow a small model's threshold and force whole-history compaction. Model ids resolve to their genai strings before resolution, so agents pinned to a bare built-in id pick up discovered metadata automatically.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -2123,6 +2132,7 @@ Keys are stored canvas-globally (one row per provider; last writer wins) — the
 | POST | /provider-keys | Upsert a provider key |
 | GET | /provider-keys | List which providers have a key set (booleans only) |
 | DELETE | /provider-keys/{provider} | Remove a provider key |
+| POST | /provider-keys/{provider}/discover | Rerun model discovery (see [Model discovery](#model-discovery)) |
 
 ### POST /provider-keys
 
@@ -2135,7 +2145,7 @@ Keys are stored canvas-globally (one row per provider; last writer wins) — the
 
 The captured value is encrypted with `SATURN_CREDENTIALS__KEY` before persisting. The handler does not log the value; the response body is empty; no SSE event payload carries the value either.
 
-**Side effect:** a successful `anthropic` POST schedules a background Anthropic model-discovery refresh (see [Model discovery](#model-discovery)). The 204 does not wait for it; if the refresh changes the model set, a second `models.updated` event follows.
+**Side effect:** a successful POST for a discovery-capable provider (`anthropic`, `gemini`, `openai`) schedules a background model-discovery refresh (see [Model discovery](#model-discovery)). The 204 does not wait for it; if the refresh changes the model set, a second `models.updated` event follows.
 
 **Status:** 204 (success), 400 (invalid provider name, empty value), 401 (no session).
 

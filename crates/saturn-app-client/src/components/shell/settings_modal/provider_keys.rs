@@ -7,7 +7,7 @@ use crate::helpers::errors::report_api_error;
 use crate::helpers::format::truncate_text;
 use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
-use crate::helpers::provider_models::{label_for, PROVIDERS};
+use crate::helpers::provider_models::{label_for, supports_discovery, PROVIDERS};
 use crate::models::{
     builtin_row_visible, placeholder_defaults_for, provider_search_view, CustomProvider,
     DiscoveredContextDefaults, GlobalContextConfig, ModelContextOverride, ModelContextRow,
@@ -351,6 +351,9 @@ fn ProviderRow(
                         if !force_open {
                             div {
                                 class: "flex justify-end gap-1 border-t border-gray-800 mt-1 pt-1.5",
+                                if supports_discovery(provider_id) {
+                                    DiscoverModelsButton { provider_id }
+                                }
                                 button {
                                     class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800/60",
                                     onclick: move |_| show_update.toggle(),
@@ -840,6 +843,46 @@ fn ProviderCatalogDialog(
                     }
                 }
             }
+        }
+    }
+}
+
+/// "View all models": synchronous discovery rerun for a keyed provider. The
+/// row's model list refreshes itself via the `models.updated` SSE refetch.
+#[component]
+fn DiscoverModelsButton(provider_id: &'static str) -> Element {
+    let mut toasts = use_context::<Signal<ToastState>>();
+    let mut running = use_signal(|| false);
+
+    let on_click = move |_| {
+        if running() {
+            return;
+        }
+        running.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match api::discover_provider_models(provider_id).await {
+                Ok(true) => toasts.write().push(
+                    ToastKind::Success,
+                    format!("{} model list refreshed", label_for(provider_id)),
+                ),
+                Ok(false) => toasts.write().push(
+                    ToastKind::Info,
+                    format!("{} models already up to date", label_for(provider_id)),
+                ),
+                Err(e) => report_api_error(&mut toasts, "Discover models", &e),
+            }
+            if let Ok(mut r) = running.try_write() {
+                *r = false;
+            }
+        });
+    };
+
+    rsx! {
+        button {
+            class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800/60 disabled:opacity-50",
+            disabled: running(),
+            onclick: on_click,
+            if running() { "Discovering…" } else { "View all models" }
         }
     }
 }

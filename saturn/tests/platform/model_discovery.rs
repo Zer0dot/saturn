@@ -6,8 +6,8 @@ use axum::http::{header, Method, StatusCode};
 use saturn::config::Config;
 use saturn::events::SystemEvent;
 use saturn::model_discovery::{
-    fetch_anthropic_models, fetch_gemini_models, find_discovered_for_model, id_matches_model,
-    refresh_provider_models, DiscoveredModel,
+    fetch_anthropic_models, fetch_gemini_models, fetch_openai_models, find_discovered_for_model,
+    id_matches_model, refresh_provider_models, DiscoveredModel,
 };
 use saturn::provider_keys::ProviderName;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -351,7 +351,7 @@ async fn malformed_page_fails_fetch_and_refresh_keeps_previous_set() {
         &events,
     )
     .await;
-    assert!(!changed);
+    assert!(changed.is_err(), "a failed fetch must surface as an error");
     assert_eq!(
         *store.read().unwrap(),
         previous,
@@ -391,7 +391,8 @@ async fn refresh_replaces_set_persists_blob_and_emits_models_updated() {
         &store,
         &events,
     )
-    .await;
+    .await
+    .unwrap();
     assert!(changed);
 
     let now = store.read().unwrap().clone();
@@ -413,7 +414,8 @@ async fn refresh_replaces_set_persists_blob_and_emits_models_updated() {
         &store,
         &events,
     )
-    .await;
+    .await
+    .unwrap();
     assert!(!changed);
     assert!(rx.try_recv().is_err(), "unchanged refresh must not emit");
 }
@@ -646,7 +648,7 @@ async fn post_anthropic_key_triggers_background_refresh() {
 }
 
 #[tokio::test]
-async fn post_non_anthropic_key_does_not_trigger_refresh() {
+async fn post_non_discovery_key_does_not_trigger_refresh() {
     let (url, hits, _) = spawn_mock(vec![page(&[], false, "")]).await;
     let mut cfg = Config::default();
     cfg.discovery.anthropic_models_url = url;
@@ -659,7 +661,7 @@ async fn post_non_anthropic_key_does_not_trigger_refresh() {
         app,
         "/api/v1/provider-keys",
         &cookie,
-        serde_json::json!({"provider": "openai", "value": "sk-oa-test"}),
+        serde_json::json!({"provider": "groq", "value": "gq-test"}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -712,7 +714,8 @@ async fn reordered_identical_set_is_not_a_change() {
         &store,
         &events,
     )
-    .await;
+    .await
+    .unwrap();
     assert!(!changed, "an API-side reorder is not a change");
     assert_eq!(*store.read().unwrap(), previous);
     assert!(rx.try_recv().is_err(), "no models.updated on a reorder");
@@ -829,8 +832,8 @@ async fn stale_in_flight_fetch_cannot_clobber_fresher_refresh() {
             .await
         })
     };
-    stale_task.await.unwrap();
-    fresh_task.await.unwrap();
+    let _ = stale_task.await.unwrap();
+    let _ = fresh_task.await.unwrap();
 
     let final_set = store.read().unwrap().clone();
     assert_eq!(final_set.len(), 1);
@@ -1355,7 +1358,8 @@ async fn refresh_replaces_only_its_own_provider_slice() {
         &store,
         &events,
     )
-    .await;
+    .await
+    .unwrap();
     assert!(changed);
 
     let after = store.read().unwrap().clone();
@@ -1439,7 +1443,10 @@ async fn concurrent_refreshes_of_two_providers_keep_both_slices() {
             &events
         ),
     );
-    assert!(a_changed && g_changed, "both refreshes must land");
+    assert!(
+        a_changed.unwrap() && g_changed.unwrap(),
+        "both refreshes must land"
+    );
 
     let after = store.read().unwrap().clone();
     assert!(
@@ -1458,8 +1465,9 @@ async fn concurrent_refreshes_of_two_providers_keep_both_slices() {
 }
 
 #[tokio::test]
-async fn empty_gemini_response_keeps_the_previous_slice() {
-    // A 200 omitting `models` parses as an empty success; it must not wipe.
+async fn empty_response_keeps_the_previous_slice_and_reports_failure() {
+    // A 200 omitting `models` parses as an empty success; it must not wipe,
+    // and a manual rerun must not read as "up to date".
     let (url, _) = spawn_gemini_mock(vec!["{}".to_string()]).await;
     let pool = crate::common::test_pool().await;
     let existing = DiscoveredModel {
@@ -1484,7 +1492,10 @@ async fn empty_gemini_response_keeps_the_previous_slice() {
         &events,
     )
     .await;
-    assert!(!changed, "an empty fetch must not count as a change");
+    assert!(
+        changed.is_err(),
+        "an empty fetch over a non-empty slice must surface as a failure"
+    );
     assert_eq!(*store.read().unwrap(), vec![existing]);
 }
 
@@ -1533,6 +1544,309 @@ async fn gemini_key_post_triggers_discovery_and_lists_the_models() {
     }
     assert!(hits.load(Ordering::SeqCst) >= 1, "key POST must fetch");
     assert!(found, "discovered Gemini model must reach GET /models");
+}
+
+fn openai_page(ids: &[&str]) -> String {
+    let data: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| serde_json::json!({"id": id, "object": "model", "owned_by": "openai"}))
+        .collect();
+    serde_json::json!({"object": "list", "data": data}).to_string()
+}
+
+/// Serves one OpenAI-shaped body, recording the auth header and raw query.
+async fn spawn_openai_mock(
+    body: String,
+    status: StatusCode,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let hits_handle = hits.clone();
+    let seen_handle = seen.clone();
+    let app = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(
+            move |req_headers: axum::http::HeaderMap,
+                  axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                let body = body.clone();
+                let hits = hits_handle.clone();
+                let seen = seen_handle.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let auth = req_headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap().push((auth, q.unwrap_or_default()));
+                    (status, [(header::CONTENT_TYPE, "application/json")], body)
+                }
+            },
+        ),
+    );
+    (serve_mock(app).await, hits, seen)
+}
+
+#[tokio::test]
+async fn openai_fetch_namespaces_ids_and_sends_bearer_auth_off_the_url() {
+    // The duplicate id pins the in-fetch dedup guard.
+    let (url, _, seen) =
+        spawn_openai_mock(openai_page(&["gpt-5.2", "o3", "gpt-5.2"]), StatusCode::OK).await;
+
+    let models = fetch_openai_models(&url, "sk-oa-secret").await.unwrap();
+    assert_eq!(models.len(), 2, "duplicate ids must collapse to one row");
+    // The id must be the dispatchable genai name; the endpoint returns bare
+    // ids only, so no context metadata is seeded.
+    assert_eq!(models[0].id, "openai::gpt-5.2");
+    assert_eq!(models[0].display_name, "gpt-5.2");
+    assert_eq!(models[0].provider, ProviderName::OpenAI);
+    assert_eq!(models[0].max_input_tokens, None);
+    assert_eq!(models[0].max_output_tokens, None);
+    assert_eq!(models[1].id, "openai::o3");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].0, "Bearer sk-oa-secret", "key must ride the header");
+    assert!(
+        !seen[0].1.contains("sk-oa-secret"),
+        "key must never reach the query string (URLs leak into logs): {}",
+        seen[0].1
+    );
+}
+
+#[tokio::test]
+async fn openai_fetch_keeps_only_agent_capable_models() {
+    let (url, _, _) = spawn_openai_mock(
+        openai_page(&[
+            "gpt-5.2",
+            "gpt-4o-mini",
+            "o3",
+            // Non-chat lines that still appear in the list.
+            "whisper-1",
+            "tts-1-hd",
+            "gpt-4o-mini-tts",
+            "dall-e-3",
+            "gpt-image-1",
+            "text-embedding-3-large",
+            "omni-moderation-latest",
+            "gpt-4o-audio-preview",
+            "gpt-4o-realtime-preview",
+            "gpt-4o-transcribe",
+            "gpt-4o-search-preview",
+            "gpt-3.5-turbo-instruct",
+            "davinci-002",
+            "babbage-002",
+            "computer-use-preview",
+            "sora-2",
+            // Chat wire unsupported: no tool calls / Responses-API-only.
+            "chatgpt-4o-latest",
+            "gpt-5-chat-latest",
+            "codex-mini-latest",
+            "o1-mini",
+            "o1-preview",
+            "o1-pro",
+            "gpt-5-pro",
+            "o3-deep-research",
+        ]),
+        StatusCode::OK,
+    )
+    .await;
+
+    let ids: Vec<String> = fetch_openai_models(&url, "sk-oa-test")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["openai::gpt-5.2", "openai::gpt-4o-mini", "openai::o3"],
+        "only tool-capable chat-completions models survive the filter"
+    );
+}
+
+#[tokio::test]
+async fn openai_fetch_fails_on_malformed_body() {
+    let (url, _, _) = spawn_openai_mock("{ not json".to_string(), StatusCode::OK).await;
+    assert!(fetch_openai_models(&url, "sk-oa-test").await.is_err());
+}
+
+#[tokio::test]
+async fn openai_key_post_triggers_discovery_and_lists_the_models() {
+    let (url, hits, _) = spawn_openai_mock(openai_page(&["gpt-5.2"]), StatusCode::OK).await;
+    let mut cfg = Config::default();
+    cfg.discovery.openai_models_url = url;
+    let (app, _state) = crate::common::test_app_with_config_and_state(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "openai-key-trigger")
+        .await
+        .unwrap();
+
+    let resp = post_json(
+        app.clone(),
+        "/api/v1/provider-keys",
+        &cookie,
+        serde_json::json!({"provider": "openai", "value": "sk-oa-live"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Refresh is fire-and-forget; poll until the discovered row shows up.
+    let mut found = false;
+    for _ in 0..50 {
+        let resp = get(app.clone(), "/api/v1/models", &cookie).await;
+        let body = crate::common::body_json(resp).await;
+        found = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "openai::gpt-5.2" && m["dispatchable"] == true);
+        if found {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 1, "key POST must fetch");
+    assert!(found, "discovered OpenAI model must reach GET /models");
+}
+
+#[tokio::test]
+async fn discover_endpoint_refreshes_synchronously_and_reports_change() {
+    let (url, hits, _) = spawn_openai_mock(openai_page(&["gpt-5.2"]), StatusCode::OK).await;
+    let mut cfg = Config::default();
+    cfg.discovery.openai_models_url = url;
+    let (app, state) = crate::common::test_app_with_config_and_state(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "discover-endpoint")
+        .await
+        .unwrap();
+    // Key set directly in state, so no background refresh races the endpoint.
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::OpenAI, "sk-oa-live".to_string());
+
+    let resp = post_json(
+        app.clone(),
+        "/api/v1/provider-keys/openai/discover",
+        &cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = crate::common::body_json(resp).await;
+    assert_eq!(body["changed"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Synchronous: the discovered row is visible immediately, no polling.
+    let body = crate::common::body_json(get(app.clone(), "/api/v1/models", &cookie).await).await;
+    assert!(body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "openai::gpt-5.2"
+            && m["source"] == "discovered"
+            && m["dispatchable"] == true));
+
+    // Identical rerun reports no change.
+    let resp = post_json(
+        app,
+        "/api/v1/provider-keys/openai/discover",
+        &cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = crate::common::body_json(resp).await;
+    assert_eq!(body["changed"], false);
+}
+
+#[tokio::test]
+async fn discover_endpoint_rejects_non_discovery_and_unknown_providers() {
+    let (app, state) = crate::common::test_app_with_config_and_state(Config::default()).await;
+    let cookie = crate::common::make_test_cookie(&app, "discover-reject")
+        .await
+        .unwrap();
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::Groq, "gq-test".to_string());
+
+    let resp = post_json(
+        app.clone(),
+        "/api/v1/provider-keys/groq/discover",
+        &cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = crate::common::body_json(resp).await;
+    assert_eq!(body["code"], "discovery_unsupported");
+
+    let resp = post_json(
+        app,
+        "/api/v1/provider-keys/frobnicator/discover",
+        &cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = crate::common::body_json(resp).await;
+    assert_eq!(body["code"], "invalid_provider");
+}
+
+#[tokio::test]
+async fn discover_endpoint_requires_a_stored_key() {
+    let (app, _state) = crate::common::test_app_with_config_and_state(Config::default()).await;
+    let cookie = crate::common::make_test_cookie(&app, "discover-no-key")
+        .await
+        .unwrap();
+
+    // 404 (not 400) for every discovery provider pins their eligibility too.
+    for provider in ["anthropic", "gemini", "openai"] {
+        let resp = post_json(
+            app.clone(),
+            &format!("/api/v1/provider-keys/{provider}/discover"),
+            &cookie,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{provider} without a key must 404"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discover_endpoint_surfaces_upstream_failure() {
+    let (url, _, _) = spawn_openai_mock("{}".to_string(), StatusCode::INTERNAL_SERVER_ERROR).await;
+    let mut cfg = Config::default();
+    cfg.discovery.openai_models_url = url;
+    let (app, state) = crate::common::test_app_with_config_and_state(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "discover-upstream-fail")
+        .await
+        .unwrap();
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::OpenAI, "sk-oa-bad".to_string());
+
+    let resp = post_json(
+        app,
+        "/api/v1/provider-keys/openai/discover",
+        &cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let body = crate::common::body_json(resp).await;
+    assert_eq!(body["code"], "discovery_failed");
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! `GET /api/v1/models` — model registry endpoint.
 //!
-//! Returns built-in models (`BUILTIN_MODELS`), Anthropic-discovered models
+//! Returns built-in models (`BUILTIN_MODELS`), provider-discovered models
 //! not in the registry, and DB-backed custom models; discovered/custom `id`
 //! is the full genai name, used verbatim as an agent's `model`.
 //! Dispatchability reads in-memory `ProviderKeys` only, never `std::env`,
@@ -66,7 +66,7 @@ fn provider_group_label(p: ProviderName) -> &'static str {
 }
 
 /// Built-in rows (metadata attached by discovered `genai_name` match) followed
-/// by discovered-only Anthropic rows, so they group with the other Anthropic models.
+/// by discovered-only rows, which group with their provider's built-ins.
 fn builtin_and_discovered_entries(
     keys: &crate::provider_keys::ProviderKeys,
     discovered: &DiscoveredModels,
