@@ -88,6 +88,8 @@ pub(super) async fn create_skill(
     if let Err(e) = skills::storage::ensure_root(&root) {
         return storage_error(e);
     }
+    let lock = skills::storage::skill_lock(&root, &req.name);
+    let _guard = lock.lock().await;
 
     // Refuse pre-existing name (use PUT for update).
     if db::get_skill(&state.pool, &req.name)
@@ -203,13 +205,15 @@ pub(super) async fn update_skill(
     if let Some(r) = enforce_enabled(&state) {
         return r;
     }
+    let root = skills_root(&state);
+    let lock = skills::storage::skill_lock(&root, &name);
+    let _guard = lock.lock().await;
     let existing_row = match db::get_skill(&state.pool, &name).await {
         Ok(Some(s)) => s,
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found"),
         Err(e) => return db_error(e),
     };
 
-    let root = skills_root(&state);
     let raw = match skills::storage::read_skill_md(&root, &name) {
         Ok(s) => s,
         Err(e) => return storage_error(e),
@@ -324,6 +328,9 @@ pub(super) async fn delete_skill(
     if let Some(r) = enforce_enabled(&state) {
         return r;
     }
+    let root = skills_root(&state);
+    let lock = skills::storage::skill_lock(&root, &name);
+    let _guard = lock.lock().await;
     if db::get_skill(&state.pool, &name)
         .await
         .ok()
@@ -332,7 +339,6 @@ pub(super) async fn delete_skill(
     {
         return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found");
     }
-    let root = skills_root(&state);
     // Dir must move to _archived/ BEFORE the DB row drops so "in DB implies
     // exists on disk" holds throughout; ghost rows (disk lost out-of-band)
     // have nothing to archive and must still be deletable.
@@ -448,6 +454,16 @@ pub(super) async fn add_supporting_file(
     }
 
     let root = skills_root(&state);
+    let lock = skills::storage::skill_lock(&root, &name);
+    let _guard = lock.lock().await;
+    if db::get_skill(&state.pool, &name)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return error_response(StatusCode::NOT_FOUND, "not_found", "Skill not found");
+    }
     if let Err(e) = skills::storage::write_supporting_file(&root, &name, &rel_path, &content) {
         return storage_error(e);
     }
@@ -471,6 +487,8 @@ pub(super) async fn delete_supporting_file(
         return error_response(StatusCode::BAD_REQUEST, "invalid_file_path", &e.to_string());
     }
     let root = skills_root(&state);
+    let lock = skills::storage::skill_lock(&root, &name);
+    let _guard = lock.lock().await;
     match skills::storage::delete_supporting_file(&root, &name, &file_path) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => storage_error(e),

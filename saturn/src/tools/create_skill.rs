@@ -5,6 +5,7 @@
 //! (operator-only). Exact-name collision errors; near-dupe description (Jaccard
 //! ≥0.5) warns, overridable with `force: true`. On the ephemeral deny-list.
 
+use super::skill_body::{resolve_body, select_body_source};
 use super::{ToolContext, ToolResult};
 use crate::db::{self, Skill};
 use crate::events::{self, SystemEvent};
@@ -32,24 +33,38 @@ pub(crate) fn resolve_author<'a>(
     }
 }
 
+fn supporting_file_error(error: SupportingFileError) -> String {
+    match error {
+        SupportingFileError::MissingFields => {
+            "Each entry in 'files' needs string 'path' and 'content'.".into()
+        }
+        SupportingFileError::Validation(error) => error.to_string(),
+        SupportingFileError::Write { path, source } => {
+            format!("Failed to write file '{path}': {source}")
+        }
+    }
+}
+
 pub fn tool() -> Tool {
     Tool::new("create_skill")
         .with_description(
             "Author a reusable procedural skill other agents (and you) can invoke with \
-             `use_skill`. Write it when you'll do a non-trivial task again — capture the \
-             procedure as a skill instead of re-deriving it. `body` is the markdown procedure \
-             (Claude Skills format); `description` + `when_to_use` drive discovery. Optional \
-             `files` adds supporting markdown the body can reference (e.g. `see reference.md`); \
-             they're staged into the fork's workspace at invocation. Exact-name collisions are \
-             rejected (use `update_skill`); a near-duplicate description returns a warning you can \
-             override with `force: true`.",
+             `use_skill`. Supply exactly one body source: inline markdown in `body`, or a UTF-8 \
+             file in `body_file` (relative to your private workspace; absolute paths are limited \
+             to that workspace and the shared canvas-skills tree). Set `strip_yaml_frontmatter` \
+             to remove a leading YAML block from the selected source. `description` + \
+             `when_to_use` drive discovery. Optional `files` adds supporting markdown the body can \
+             reference. Exact-name collisions are rejected (use `update_skill`); a near-duplicate \
+             description returns a warning you can override with `force: true`.",
         )
         .with_schema(json!({
             "type": "object",
             "properties": {
                 "name": { "type": "string", "description": "Skill identifier: lowercase kebab-case, ≤64 chars (e.g. `release-notes`). This is what `use_skill` takes." },
                 "description": { "type": "string", "description": "One-line summary of what the skill does. Injected into every agent's prompt for discovery. ≤1024 chars, no angle brackets." },
-                "body": { "type": "string", "description": "The procedure, as markdown. Use `$name` / `$ARGUMENTS` placeholders for inputs. Reference supporting files by relative path." },
+                "body": { "type": "string", "description": "Inline procedure markdown. Mutually exclusive with `body_file`; exactly one is required." },
+                "body_file": { "type": "string", "description": "UTF-8 procedure file, at most 1 MiB. Relative paths resolve in your private workspace; contained absolute workspace paths and shared canvas-skills paths are accepted. Mutually exclusive with `body`." },
+                "strip_yaml_frontmatter": { "type": "boolean", "description": "Strip one leading YAML frontmatter block from the selected body source without re-serializing it. Default false." },
                 "when_to_use": { "type": "string", "description": "Optional: when an agent should reach for this skill. Combined with description ≤1536 chars." },
                 "allowed_tools": { "type": "array", "items": { "type": "string" }, "description": "Optional advisory list of tools the skill expects to use." },
                 "argument_hint": { "type": "string", "description": "Optional: human-readable hint about expected inputs, surfaced in `browse_skills`." },
@@ -69,7 +84,7 @@ pub fn tool() -> Tool {
                 },
                 "force": { "type": "boolean", "description": "Set true to author despite a near-duplicate-description warning." }
             },
-            "required": ["name", "description", "body"]
+            "required": ["name", "description"]
         }))
 }
 
@@ -84,8 +99,9 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     let Some(description) = args.get("description").and_then(|v| v.as_str()) else {
         return ToolResult::Error("Missing 'description'.".into());
     };
-    let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
-        return ToolResult::Error("Missing 'body' (the procedure markdown).".into());
+    let (body_source, strip_yaml_frontmatter) = match select_body_source(args, true) {
+        Ok(selected) => selected,
+        Err(e) => return ToolResult::Error(e),
     };
     let when_to_use = args.get("when_to_use").and_then(|v| v.as_str());
     let argument_hint = args.get("argument_hint").and_then(|v| v.as_str());
@@ -173,10 +189,27 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         }
     }
 
+    let body = match resolve_body(
+        body_source,
+        strip_yaml_frontmatter,
+        ctx.workspace_dir,
+        ctx.shared_dir,
+        ctx.config.bash.user.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(body)) => body,
+        Ok(None) => unreachable!("create_skill requires a body source"),
+        Err(e) => return ToolResult::Error(e),
+    };
+
     let root = Path::new(&ctx.skills.dir);
     if let Err(e) = skills::storage::ensure_root(root) {
         return ToolResult::Error(format!("Failed to initialize skills storage: {}", e));
     }
+
+    let lock = skills::storage::skill_lock(root, name);
+    let _guard = lock.lock().await;
 
     let author = resolve_author(ctx.is_skill_scout, ctx.agent_id, ctx.ephemeral_parent_id);
 
@@ -187,51 +220,61 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         updated_at: now,
     };
 
-    if let Err(e) = skills::storage::write_skill(root, name, &fm, body, &sidecar, false) {
-        return ToolResult::Error(format!("Failed to write skill: {}", e));
-    }
-
-    // Validate + write supporting files; roll back the whole skill on any failure.
-    if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
-        if let Err(e) = skills::load::write_supporting_files(
-            root,
-            name,
-            files,
-            &ctx.skills.allowed_file_extensions,
-        ) {
-            let _ = skills::storage::soft_delete_skill(root, name);
-            return ToolResult::Error(match e {
-                SupportingFileError::MissingFields => {
-                    "Each entry in 'files' needs string 'path' and 'content'.".into()
-                }
-                SupportingFileError::Validation(e) => e.to_string(),
-                SupportingFileError::Write { path, source } => {
-                    format!("Failed to write file '{}': {}", path, source)
-                }
-            });
+    // Validate and measure the complete serialized directory before publishing it.
+    let files = match args.get("files").and_then(|v| v.as_array()) {
+        Some(files) => {
+            match skills::load::parse_supporting_files(files, &ctx.skills.allowed_file_extensions) {
+                Ok(files) => files,
+                Err(error) => return ToolResult::Error(supporting_file_error(error)),
+            }
         }
-    }
-
-    // Size cap matches the REST surface's ceiling.
-    match skills::storage::skill_total_size(root, name) {
+        None => Vec::new(),
+    };
+    let skill_md = match skills::storage::render_skill_md(&fm, &body) {
+        Ok(skill_md) => skill_md,
+        Err(error) => return ToolResult::Error(format!("Failed to serialize skill: {error}")),
+    };
+    let sidecar_yaml = match serde_norway::to_string(&sidecar) {
+        Ok(sidecar_yaml) => sidecar_yaml,
+        Err(error) => return ToolResult::Error(format!("Failed to serialize skill: {error}")),
+    };
+    let file_replacements: Vec<_> = files.iter().map(|file| (file.path, file.content)).collect();
+    match skills::storage::skill_total_size_after_update(
+        root,
+        name,
+        &skill_md,
+        &sidecar_yaml,
+        &file_replacements,
+    ) {
         Ok(total) if total > ctx.skills.max_skill_size_bytes => {
-            let _ = skills::storage::soft_delete_skill(root, name);
             return ToolResult::Error(format!(
                 "Skill exceeds the {}-byte size cap ({} bytes).",
                 ctx.skills.max_skill_size_bytes, total
             ));
         }
         Ok(_) => {}
-        Err(e) => {
-            let _ = skills::storage::soft_delete_skill(root, name);
-            return ToolResult::Error(format!("Failed to measure skill size: {}", e));
-        }
+        Err(error) => return ToolResult::Error(format!("Failed to measure skill size: {error}")),
+    }
+
+    if let Err(error) = skills::storage::write_new_skill_atomically(
+        root,
+        name,
+        &skill_md,
+        &sidecar_yaml,
+        &file_replacements,
+    ) {
+        return ToolResult::Error(format!("Failed to write skill: {error}"));
     }
 
     let row: Skill = skills::index::skill_row_from_parts(name, &fm, &sidecar, name, now);
-    if let Err(e) = db::upsert_skill(ctx.pool, &row).await {
-        let _ = skills::storage::soft_delete_skill(root, name);
-        return ToolResult::Error(format!("Failed to index skill: {}", e));
+    if let Err(error) = db::insert_skill(ctx.pool, &row).await {
+        let rollback = skills::storage::remove_new_skill(root, name);
+        return ToolResult::Error(match rollback {
+            Ok(()) => format!("Failed to index skill: {error}"),
+            Err(rollback) => format!(
+                "Failed to index skill: {error}; additionally failed to remove unpublished skill: {rollback}"
+            ),
+        });
     }
 
     events::emit(

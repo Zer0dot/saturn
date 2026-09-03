@@ -85,30 +85,51 @@ pub enum SupportingFileError {
     },
 }
 
+/// Parse and validate supporting-file specs before any filesystem mutation.
+pub fn parse_supporting_files<'a>(
+    files: &'a [serde_json::Value],
+    allowed_extensions: &[String],
+) -> Result<Vec<SupportingFile<'a>>, SupportingFileError> {
+    files
+        .iter()
+        .map(|f| {
+            let path = f.get("path").and_then(|v| v.as_str());
+            let content = f.get("content").and_then(|v| v.as_str());
+            let (Some(path), Some(content)) = (path, content) else {
+                return Err(SupportingFileError::MissingFields);
+            };
+            super::validate::validate_file_path(path).map_err(SupportingFileError::Validation)?;
+            super::validate::validate_file_extension(path, allowed_extensions)
+                .map_err(SupportingFileError::Validation)?;
+            Ok(SupportingFile { path, content })
+        })
+        .collect()
+}
+
+/// Write already-validated supporting files in order.
+pub fn write_validated_supporting_files(
+    root: &Path,
+    name: &str,
+    files: &[SupportingFile<'_>],
+) -> Result<(), SupportingFileError> {
+    for file in files {
+        storage::write_supporting_file(root, name, file.path, file.content.as_bytes()).map_err(
+            |source| SupportingFileError::Write {
+                path: file.path.to_string(),
+                source,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Validate (path + extension) then write each supporting file, in order.
-/// `files` are the raw JSON entries; a non-object or missing-field entry
-/// yields [`SupportingFileError::MissingFields`]. Stops at the first failure.
 pub fn write_supporting_files(
     root: &Path,
     name: &str,
     files: &[serde_json::Value],
     allowed_extensions: &[String],
 ) -> Result<(), SupportingFileError> {
-    for f in files {
-        let path = f.get("path").and_then(|v| v.as_str());
-        let content = f.get("content").and_then(|v| v.as_str());
-        let (Some(path), Some(content)) = (path, content) else {
-            return Err(SupportingFileError::MissingFields);
-        };
-        super::validate::validate_file_path(path).map_err(SupportingFileError::Validation)?;
-        super::validate::validate_file_extension(path, allowed_extensions)
-            .map_err(SupportingFileError::Validation)?;
-        storage::write_supporting_file(root, name, path, content.as_bytes()).map_err(|source| {
-            SupportingFileError::Write {
-                path: path.to_string(),
-                source,
-            }
-        })?;
-    }
-    Ok(())
+    let files = parse_supporting_files(files, allowed_extensions)?;
+    write_validated_supporting_files(root, name, &files)
 }

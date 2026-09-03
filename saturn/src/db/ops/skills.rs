@@ -46,6 +46,33 @@ pub async fn upsert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::
     Ok(())
 }
 
+/// Insert a new skill index row without converting a concurrent create into an
+/// update. Create paths use this after atomically publishing the directory.
+pub async fn insert_skill(pool: &SqlitePool, skill: &Skill) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO skills (name, description, when_to_use, argument_hint, \
+            allowed_tools_json, source_dir, disable_model_invocation, user_invocable, \
+            model, effort, created_by_agent_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&skill.name)
+    .bind(&skill.description)
+    .bind(&skill.when_to_use)
+    .bind(&skill.argument_hint)
+    .bind(&skill.allowed_tools_json)
+    .bind(&skill.source_dir)
+    .bind(skill.disable_model_invocation as i64)
+    .bind(skill.user_invocable as i64)
+    .bind(&skill.model)
+    .bind(&skill.effort)
+    .bind(&skill.created_by_agent_id)
+    .bind(skill.created_at)
+    .bind(skill.updated_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Fetch a single skill by name. `Ok(None)` when missing.
 pub async fn get_skill(pool: &SqlitePool, name: &str) -> Result<Option<Skill>, sqlx::Error> {
     let query = format!("SELECT {} FROM skills WHERE name = ?", SKILL_COLUMNS);

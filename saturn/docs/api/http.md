@@ -1395,6 +1395,12 @@ When `config.skills.enabled = false`, every endpoint here returns `503 skills_di
 
 Agents invoke skills with the `use_skill` / `browse_skills` / `read_skill` tools, author them with `create_skill` / `update_skill` / `delete_skill`, and curate their loadout with `attach_skill` / `detach_skill` (all tool-side, not REST). The REST surface is the operator's management channel (create/import/edit/delete + loadout management) plus the **user-invocation** endpoint below; operator writes bypass the agent-side ownership ACL.
 
+`create_skill` accepts exactly one procedure source: literal `body` or `body_file`. `update_skill` accepts at most one; omitting both preserves the existing body. A relative `body_file` resolves from the calling agent's private workspace. Absolute paths are accepted only when their canonical target remains inside that workspace or the canonical `canvas-skills` directory directly under its shared workspace; traversal and symlink escapes are rejected. Sources must be accessible regular UTF-8 files no larger than 1 MiB raw. These roots come from the authenticated tool context, not tool arguments.
+
+`strip_yaml_frontmatter` defaults to `false` and applies to either source. When true, a first line exactly equal to `---` starts a block that ends at a line exactly equal to `---` or `...` (CRLF delimiters are accepted). Saturn removes the opening line through the closing line, including the closing line ending, and preserves every remaining byte; it does not parse or re-serialize the YAML. A leading opener without a closing delimiter is an error. Inputs without the leading opener are unchanged.
+
+The canonical synchronization check for the host-mounted `parallel-audit` source is opt-in: from `saturn/`, run `SATURN_VALIDATE_CANONICAL_PARALLEL_AUDIT=1 cargo test --test skills canonical_parallel_audit_body_file_sync_is_byte_exact`. The standard suite also runs an equivalent hermetic shared-tree synchronization test.
+
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /skills | List skills (summary form) |

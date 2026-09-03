@@ -16,10 +16,13 @@
 //! the obvious shapes early; this layer catches symlink-out shenanigans.
 
 use super::models::{Frontmatter, SaturnSidecar};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -96,6 +99,25 @@ pub fn skill_dir(root: &Path, name: &str) -> PathBuf {
     root.join(name)
 }
 
+type SkillLocks = Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>;
+static SKILL_LOCKS: OnceLock<SkillLocks> = OnceLock::new();
+
+/// Get the canvas-local mutex shared by every mutation of one skill directory.
+pub fn skill_lock(root: &Path, name: &str) -> Arc<AsyncMutex<()>> {
+    let locks = SKILL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock = locks
+        .entry(skill_dir(root, name))
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone();
+    if locks.len().is_multiple_of(64) {
+        locks.retain(|_, candidate| Arc::strong_count(candidate) > 1);
+    }
+    lock
+}
+
 /// Path to SKILL.md.
 pub fn skill_md_path(root: &Path, name: &str) -> PathBuf {
     skill_dir(root, name).join("SKILL.md")
@@ -125,6 +147,145 @@ pub fn write_skill(
     fs::create_dir_all(&dir)?;
     fs::write(skill_md_path(root, name), render_skill_md(fm, body)?)?;
     fs::write(sidecar_path(root, name), serde_norway::to_string(sidecar)?)?;
+    Ok(())
+}
+
+/// Stage every file for a never-before-created skill, then publish the complete
+/// directory without replacing a concurrent creator's directory.
+pub fn write_new_skill_atomically(
+    root: &Path,
+    name: &str,
+    skill_md: &str,
+    sidecar_yaml: &str,
+    files: &[(&str, &str)],
+) -> Result<(), StorageError> {
+    write_new_skill_with(
+        root,
+        name,
+        skill_md,
+        sidecar_yaml,
+        files,
+        |path, contents| fs::write(path, contents),
+    )
+}
+
+fn write_new_skill_with<F>(
+    root: &Path,
+    name: &str,
+    skill_md: &str,
+    sidecar_yaml: &str,
+    files: &[(&str, &str)],
+    mut write: F,
+) -> Result<(), StorageError>
+where
+    F: FnMut(&Path, &[u8]) -> std::io::Result<()>,
+{
+    let target = skill_dir(root, name);
+    if target.exists() {
+        return Err(StorageError::AlreadyExists {
+            name: name.to_string(),
+        });
+    }
+    let stage = root.join(format!(".{name}.creating-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        write(&stage.join("SKILL.md"), skill_md.as_bytes())?;
+        write(&stage.join("_saturn.yaml"), sidecar_yaml.as_bytes())?;
+        for (path, contents) in files {
+            let target = stage.join(path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write(&target, contents.as_bytes())?;
+        }
+        publish_new_skill(&stage, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            StorageError::AlreadyExists {
+                name: name.to_string(),
+            }
+        } else {
+            StorageError::Io(error)
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn publish_new_skill(stage: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let stage = std::ffi::CString::new(stage.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL staging path"))?;
+    let target = std::ffi::CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL target path"))?;
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            stage.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            1, // RENAME_NOREPLACE
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn publish_new_skill(stage: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn renameatx_np(
+            fromfd: libc::c_int,
+            from: *const libc::c_char,
+            tofd: libc::c_int,
+            to: *const libc::c_char,
+            flags: libc::c_uint,
+        ) -> libc::c_int;
+    }
+    const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+
+    let stage = std::ffi::CString::new(stage.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL staging path"))?;
+    let target = std::ffi::CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL target path"))?;
+    let result = unsafe {
+        renameatx_np(
+            libc::AT_FDCWD,
+            stage.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn publish_new_skill(_stage: &Path, _target: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic no-replace skill publish is unavailable on this platform",
+    ))
+}
+
+/// Remove a newly-published skill after its index insert fails. Failed creates
+/// never enter the archive, which is reserved for user-requested deletions.
+pub fn remove_new_skill(root: &Path, name: &str) -> Result<(), StorageError> {
+    fs::remove_dir_all(skill_dir(root, name))?;
     Ok(())
 }
 
@@ -277,6 +438,39 @@ pub fn skill_total_size(root: &Path, name: &str) -> Result<u64, StorageError> {
     Ok(total)
 }
 
+/// Calculate the exact post-update directory size without changing the skill.
+/// Duplicate supporting-file paths use the last requested content, matching writes.
+pub fn skill_total_size_after_update(
+    root: &Path,
+    name: &str,
+    skill_md: &str,
+    sidecar: &str,
+    files: &[(&str, &str)],
+) -> Result<u64, StorageError> {
+    let dir = skill_dir(root, name);
+    let mut total = skill_total_size(root, name)?;
+    let mut final_files = std::collections::BTreeMap::new();
+    final_files.insert("SKILL.md", skill_md);
+    final_files.insert("_saturn.yaml", sidecar);
+    for (path, content) in files {
+        final_files.insert(*path, *content);
+    }
+    for (path, content) in final_files {
+        total = total
+            .saturating_sub(existing_file_size(&dir.join(path))?)
+            .saturating_add(content.len() as u64);
+    }
+    Ok(total)
+}
+
+fn existing_file_size(path: &Path) -> Result<u64, StorageError> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(StorageError::Io(error)),
+    }
+}
+
 fn walk_total(current: &Path, total: &mut u64) -> Result<(), StorageError> {
     walk_dir(current, &mut |_path, meta| {
         *total = total.saturating_add(meta.len());
@@ -318,14 +512,18 @@ pub fn soft_delete_skill_if_present(
     }
 }
 
-/// Unpacks a `.tar.gz` into the skills root; top-level dir becomes the name.
-/// Validates structure only (one top dir, SKILL.md present, no traversal/
-/// symlinks/devices, size capped at `max_total_bytes`); caller still runs `validate_*`.
-pub fn unpack_tar_gz(
-    root: &Path,
+/// A validated tar archive that has not yet mutated the skills root.
+pub struct ImportedSkill {
+    pub name: String,
+    pub files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// Parse a `.tar.gz` without modifying the skills root. The caller validates
+/// its contents and publishes it while holding that skill's mutation lock.
+pub fn prepare_tar_gz(
     archive_bytes: &[u8],
     max_total_bytes: u64,
-) -> Result<String, StorageError> {
+) -> Result<ImportedSkill, StorageError> {
     use flate2::read::GzDecoder;
     let decoder = GzDecoder::new(archive_bytes);
     let mut archive = tar::Archive::new(decoder);
@@ -343,7 +541,6 @@ pub fn unpack_tar_gz(
             .path()
             .map_err(|e| StorageError::ArchiveParse(e.to_string()))?
             .into_owned();
-        // Reject absolute / traversal entries.
         if path.is_absolute()
             || path
                 .components()
@@ -354,7 +551,6 @@ pub fn unpack_tar_gz(
                 path.display()
             )));
         }
-        // Only files/dirs allowed; symlinks/hardlinks/devices rejected (traversal risk).
         let entry_type = entry.header().entry_type();
         if !entry_type.is_file() && !entry_type.is_dir() {
             return Err(StorageError::ArchiveParse(format!(
@@ -370,7 +566,6 @@ pub fn unpack_tar_gz(
         };
         top_dirs.insert(first);
         if entry_type.is_file() {
-            // Reads at most remaining+1 bytes; bounds one entry's size (gzip-bomb guard).
             let remaining = max_total_bytes.saturating_sub(total_bytes);
             let mut buf = Vec::new();
             entry
@@ -394,42 +589,90 @@ pub fn unpack_tar_gz(
             top_dirs.len()
         )));
     }
-    let skill_name = top_dirs.into_iter().next().unwrap();
-
-    let has_skill_md = files
-        .iter()
-        .any(|(p, _)| p == &PathBuf::from(&skill_name).join("SKILL.md"));
-    if !has_skill_md {
+    let name = top_dirs.into_iter().next().unwrap();
+    let skill_md = PathBuf::from(&name).join("SKILL.md");
+    if !files.iter().any(|(path, _)| path == &skill_md) {
         return Err(StorageError::ArchiveParse(
             "archive missing SKILL.md at the top-level directory root".into(),
         ));
     }
+    let files = files
+        .into_iter()
+        .map(|(path, content)| {
+            let relative = path.strip_prefix(&name).map_err(|_| {
+                StorageError::ArchiveParse(format!(
+                    "archive entry escaped top-level dir: {}",
+                    path.display()
+                ))
+            })?;
+            Ok((relative.to_path_buf(), content))
+        })
+        .collect::<Result<_, StorageError>>()?;
+    Ok(ImportedSkill { name, files })
+}
 
-    let target = root.join(&skill_name);
+/// Stage complete imported contents and publish without replacing an existing
+/// skill directory. Paths must be safe relative paths under `name`.
+pub fn write_new_skill_files_atomically(
+    root: &Path,
+    name: &str,
+    files: &[(PathBuf, Vec<u8>)],
+) -> Result<(), StorageError> {
+    let target = skill_dir(root, name);
     if target.exists() {
         return Err(StorageError::AlreadyExists {
-            name: skill_name.clone(),
+            name: name.to_string(),
         });
     }
-    for (path, content) in &files {
-        let dest = root.join(path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Scope re-check post-create.
-        let canon_root = root.canonicalize()?;
-        let canon_parent = dest.parent().and_then(|p| p.canonicalize().ok());
-        if let Some(p) = canon_parent {
-            if !p.starts_with(&canon_root) {
-                return Err(StorageError::EscapedRoot {
-                    path: path.display().to_string(),
-                });
+    let stage = root.join(format!(".{name}.creating-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        for (relative, contents) in files {
+            if relative.is_absolute()
+                || relative.components().any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::ParentDir | std::path::Component::RootDir
+                    )
+                })
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsafe staged skill path",
+                ));
             }
+            let path = stage.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, contents)?;
         }
-        fs::write(dest, content)?;
+        publish_new_skill(&stage, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
     }
+    result.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            StorageError::AlreadyExists {
+                name: name.to_string(),
+            }
+        } else {
+            StorageError::Io(error)
+        }
+    })
+}
 
-    Ok(skill_name)
+/// Unpacks a `.tar.gz` into the skills root. Prefer [`prepare_tar_gz`] plus
+/// [`write_new_skill_files_atomically`] when other mutations can interleave.
+pub fn unpack_tar_gz(
+    root: &Path,
+    archive_bytes: &[u8],
+    max_total_bytes: u64,
+) -> Result<String, StorageError> {
+    let imported = prepare_tar_gz(archive_bytes, max_total_bytes)?;
+    write_new_skill_files_atomically(root, &imported.name, &imported.files)?;
+    Ok(imported.name)
 }
 
 /// Pack a skill's directory into a `.tar.gz` for export via
@@ -540,6 +783,120 @@ mod tests {
         assert!(
             matches!(err, Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn staged_create_cleans_up_after_an_injected_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        let mut writes = 0;
+        let error = write_new_skill_with(
+            tmp.path(),
+            "foo",
+            "skill",
+            "sidecar",
+            &[("reference.md", "reference")],
+            |path, contents| {
+                writes += 1;
+                if writes == 2 {
+                    return Err(std::io::Error::other("injected write failure"));
+                }
+                fs::write(path, contents)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, StorageError::Io(_)));
+        assert!(!skill_dir(tmp.path(), "foo").exists());
+        assert!(tmp.path().read_dir().unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".foo.creating-")));
+        write_new_skill_atomically(tmp.path(), "foo", "skill", "sidecar", &[]).unwrap();
+        assert!(skill_dir(tmp.path(), "foo").exists());
+    }
+
+    #[test]
+    fn staged_create_never_replaces_another_creator() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        write_new_skill_atomically(tmp.path(), "foo", "first", "sidecar", &[]).unwrap();
+        let error =
+            write_new_skill_atomically(tmp.path(), "foo", "second", "sidecar", &[]).unwrap_err();
+        assert!(matches!(error, StorageError::AlreadyExists { .. }));
+        assert_eq!(
+            fs::read_to_string(skill_md_path(tmp.path(), "foo")).unwrap(),
+            "first"
+        );
+    }
+
+    #[test]
+    fn staged_import_never_replaces_or_partially_merges_a_winner() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        write_new_skill_files_atomically(
+            tmp.path(),
+            "foo",
+            &[(PathBuf::from("SKILL.md"), b"winner".to_vec())],
+        )
+        .unwrap();
+
+        let error = write_new_skill_files_atomically(
+            tmp.path(),
+            "foo",
+            &[
+                (PathBuf::from("SKILL.md"), b"loser".to_vec()),
+                (
+                    PathBuf::from("examples/new.md"),
+                    b"must not appear".to_vec(),
+                ),
+            ],
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, StorageError::AlreadyExists { .. }));
+        assert_eq!(
+            fs::read_to_string(skill_md_path(tmp.path(), "foo")).unwrap(),
+            "winner"
+        );
+        assert!(!skill_dir(tmp.path(), "foo")
+            .join("examples/new.md")
+            .exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn publish_after_staging_never_replaces_a_racing_creator() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        let stage = tmp.path().join(".foo.creating-test");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("SKILL.md"), "staged").unwrap();
+        let target = skill_dir(tmp.path(), "foo");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("SKILL.md"), "winner").unwrap();
+
+        assert!(publish_new_skill(&stage, &target).is_err());
+        assert_eq!(
+            fs::read_to_string(target.join("SKILL.md")).unwrap(),
+            "winner"
+        );
+        assert!(stage.exists());
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn publish_fails_closed_without_atomic_no_replace_support() {
+        let tmp = TempDir::new().unwrap();
+        ensure_root(tmp.path()).unwrap();
+        let stage = tmp.path().join(".foo.creating-test");
+        fs::create_dir(&stage).unwrap();
+        let target = skill_dir(tmp.path(), "foo");
+
+        let error = publish_new_skill(&stage, &target).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(stage.exists());
+        assert!(!target.exists());
     }
 
     #[test]

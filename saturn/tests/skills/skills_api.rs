@@ -8,6 +8,7 @@ use saturn::config::Config;
 use saturn::db;
 use saturn::skills;
 use tempfile::TempDir;
+use tokio::time::{sleep, Duration};
 use tower::ServiceExt;
 
 use crate::common::{body_json, make_test_cookie, test_app_with_config};
@@ -541,6 +542,115 @@ async fn import_tarball_with_disallowed_file_is_rejected() {
         StatusCode::NOT_FOUND,
         "a rejected import must not leave an indexed skill"
     );
+}
+
+#[tokio::test]
+async fn import_serializes_with_rest_create_without_ghosts_or_partial_files() {
+    let tmp = TempDir::new().unwrap();
+    let (app, pool) = test_app_with_config(config_with_skills_dir(tmp.path())).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+    let archive = tarball_with_files("lock-race", &[("examples/import.md", b"import")]);
+
+    let lock = skills::storage::skill_lock(tmp.path(), "lock-race");
+    let guard = lock.lock().await;
+    let import_app = app.clone();
+    let import_cookie = cookie.clone();
+    let import = tokio::spawn(async move {
+        import_archive(&import_app, &import_cookie, archive)
+            .await
+            .status()
+    });
+    sleep(Duration::from_millis(25)).await;
+    assert!(
+        !import.is_finished(),
+        "import must wait for the shared per-skill mutation lock"
+    );
+
+    let create_app = app.clone();
+    let create_cookie = cookie.clone();
+    let create = tokio::spawn(async move {
+        create_app
+            .oneshot(crate::common::json_req(
+                Method::POST,
+                "/api/v1/skills",
+                &create_cookie,
+                &serde_json::json!({
+                    "name": "lock-race",
+                    "description": "REST competitor",
+                    "body": "REST competitor body"
+                }),
+            ))
+            .await
+            .unwrap()
+            .status()
+    });
+
+    drop(guard);
+    assert_eq!(import.await.unwrap(), StatusCode::CREATED);
+    assert_eq!(create.await.unwrap(), StatusCode::CONFLICT);
+    assert_eq!(db::list_skills(&pool).await.unwrap().len(), 1);
+
+    let detail = app
+        .oneshot(crate::common::get_req("/api/v1/skills/lock-race", &cookie))
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail = body_json(detail).await;
+    assert_eq!(detail["body"], "body");
+    assert!(detail["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| { file["path"] == "examples/import.md" && file["size_bytes"] == 6 }));
+    assert!(std::fs::read_dir(tmp.path()).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        !name.starts_with(".lock-race.creating-")
+    }));
+}
+
+#[tokio::test]
+async fn oversized_multipart_import_leaves_no_archived_or_ghost_skill() {
+    let tmp = TempDir::new().unwrap();
+    let mut config = config_with_skills_dir(tmp.path());
+    config.skills.max_skill_size_bytes = 1;
+    let (app, pool) = test_app_with_config(config).await;
+    let cookie = make_test_cookie(&app, "u").await.unwrap();
+    let boundary = "----testboundaryTOO_BIG";
+    let skill = b"---\nname: too-big\ndescription: d\n---\nbody";
+    let mut multipart = Vec::new();
+    multipart.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    multipart.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"SKILL.md\"; filename=\"SKILL.md\"\r\n\r\n",
+    );
+    multipart.extend_from_slice(skill);
+    multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .header("Cookie", &cookie)
+                .method(Method::POST)
+                .uri("/api/v1/skills/import")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(db::get_skill(&pool, "too-big").await.unwrap().is_none());
+    assert!(!tmp.path().join("too-big").exists());
+    assert!(tmp
+        .path()
+        .join("_archived")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_none());
 }
 
 #[tokio::test]

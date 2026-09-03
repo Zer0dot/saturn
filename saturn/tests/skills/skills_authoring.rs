@@ -1,12 +1,16 @@
 //! Agent skill authoring — `create_skill` / `update_skill` / `delete_skill`,
 //! the ownership ACL, and multi-file staging into the execution fork's
-//! workspace. Tools needing a full `ToolContext` are exercised through their
-//! load-bearing building blocks instead: the ownership helper, storage/index
-//! round-trip, and `spawn_skill_fork` (the real shared path the tools call).
+//! workspace. Exercises authoring tools end-to-end plus their storage,
+//! ownership, and fork-staging building blocks.
 
 use saturn::db::{self, AgentStatus, MessageSender, Skill};
 use saturn::skills::run::{spawn_skill_fork, SkillForkParams};
 use saturn::skills::{self, ownership};
+use saturn::tools::{execute_tool, ToolContext, ToolResult};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::path::Path;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
@@ -462,5 +466,636 @@ async fn delete_flow_archives_dir_and_drops_index_row() {
     assert!(
         root.join("_archived").read_dir().unwrap().next().is_some(),
         "archived copy must remain under _archived/"
+    );
+}
+
+struct AuthoringHarness {
+    pool: SqlitePool,
+    agent_id: String,
+    config: saturn::Config,
+    resolved_tiers: saturn::config::ResolvedTiers,
+    events: broadcast::Sender<saturn::events::SystemEvent>,
+    sandbox: saturn::tools::sandbox::SandboxPolicy,
+    protected_paths: saturn::tools::protected::ProtectedPaths,
+    credential_key: saturn::credentials::CredentialKey,
+    mcp: saturn::mcp::McpSupervisor,
+    watcher_runtime: saturn::watcher::WatcherRuntime,
+    interrupt_map: saturn::InterruptMap,
+    sync_parked: saturn::skills::sync_wait::SyncParked,
+    integrations: Vec<saturn::db::Integration>,
+    mcp_namespace_map: HashMap<String, (String, String)>,
+    skills_dir: TempDir,
+    workspace_dir: TempDir,
+    shared_dir: TempDir,
+}
+
+impl AuthoringHarness {
+    async fn new() -> Self {
+        let pool = test_pool().await;
+        let agent = crate::common::create_test_agent(&pool, "author", None).await;
+        let skills_dir = TempDir::new().unwrap();
+        let workspace_dir = TempDir::new().unwrap();
+        let shared_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(shared_dir.path().join("canvas-skills")).unwrap();
+        let (events, _rx) = broadcast::channel(64);
+        let mut config = saturn::Config::default();
+        config.skills.enabled = true;
+        config.skills.dir = skills_dir.path().display().to_string();
+        config.workspace.enabled = true;
+        let resolved_tiers = config.resolve_tiers().unwrap();
+        let credential_key = saturn::credentials::CredentialKey::from_secret(
+            "test-credential-key-at-least-32-bytes!",
+        );
+        let mcp =
+            saturn::mcp::McpSupervisor::new(pool.clone(), saturn::mcp::McpSpawnConfig::default());
+        Self {
+            pool,
+            agent_id: agent.id,
+            config,
+            resolved_tiers,
+            events,
+            sandbox: saturn::tools::sandbox::SandboxPolicy::default(),
+            protected_paths: saturn::tools::protected::ProtectedPaths::default(),
+            credential_key,
+            mcp,
+            watcher_runtime: saturn::watcher::WatcherRuntime::new(),
+            interrupt_map: saturn::InterruptMap::default(),
+            sync_parked: saturn::skills::sync_wait::new_parked(),
+            integrations: Vec::new(),
+            mcp_namespace_map: HashMap::new(),
+            skills_dir,
+            workspace_dir,
+            shared_dir,
+        }
+    }
+
+    fn ctx<'a>(&'a self, shared_dir: &'a Path) -> ToolContext<'a> {
+        ToolContext {
+            pool: &self.pool,
+            agent_id: &self.agent_id,
+            config: &self.config.tools,
+            workspace: &self.config.workspace,
+            limits: &self.config.limits,
+            skills: &self.config.skills,
+            mcp_config: &self.config.mcp,
+            api: &self.config.api,
+            events: &self.events,
+            sandbox: &self.sandbox,
+            protected_paths: &self.protected_paths,
+            uploads_dir: "data/uploads",
+            injected_integrations: &self.integrations,
+            resolved_tiers: &self.resolved_tiers,
+            workspace_dir: Some(self.workspace_dir.path()),
+            shared_dir: Some(shared_dir),
+            github: None,
+            github_config: &self.config.github,
+            credential_key: &self.credential_key,
+            mcp: &self.mcp,
+            mcp_namespace_map: &self.mcp_namespace_map,
+            ephemeral_parent_id: None,
+            is_skill_scout: false,
+            interrupt_map: &self.interrupt_map,
+            sync_parked: &self.sync_parked,
+            watcher_runtime: &self.watcher_runtime,
+        }
+    }
+
+    async fn call(&self, tool: &str, args: serde_json::Value) -> ToolResult {
+        execute_tool(&self.ctx(self.shared_dir.path()), tool, &args).await
+    }
+
+    fn body(&self, name: &str) -> String {
+        match skills::load::read_and_parse(self.skills_dir.path(), name) {
+            Ok(parsed) => parsed.body,
+            Err(_) => panic!("failed to read authored skill '{name}'"),
+        }
+    }
+}
+
+fn success(result: ToolResult) -> serde_json::Value {
+    match result {
+        ToolResult::Success(value) => value,
+        ToolResult::Error(error) => panic!("tool failed: {error}"),
+        ToolResult::SuccessWithBinary(_, _) => panic!("unexpected binary result"),
+    }
+}
+
+fn error(result: ToolResult) -> String {
+    match result {
+        ToolResult::Error(error) => error,
+        ToolResult::Success(value) => panic!("tool unexpectedly succeeded: {value}"),
+        ToolResult::SuccessWithBinary(_, _) => panic!("unexpected binary result"),
+    }
+}
+
+fn fixture_body(bytes: &[u8]) -> &[u8] {
+    assert!(bytes.starts_with(b"---\n"));
+    let close = bytes
+        .windows(5)
+        .position(|window| window == b"\n---\n")
+        .expect("fixture frontmatter closes");
+    &bytes[close + 5..]
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn authoring_body_file_create_update_and_literal_compatibility() {
+    let harness = AuthoringHarness::new().await;
+    let relative_source = b"---\nname: source\ndescription: ignored\n---\n\n# From file\n";
+    std::fs::write(
+        harness.workspace_dir.path().join("source.md"),
+        relative_source,
+    )
+    .unwrap();
+
+    let created = success(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "file-backed",
+                    "description": "A distinct file-backed authoring fixture.",
+                    "body_file": "source.md",
+                    "strip_yaml_frontmatter": true,
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    assert_eq!(created["status"], "created");
+    assert_eq!(
+        harness.body("file-backed").as_bytes(),
+        fixture_body(relative_source)
+    );
+
+    success(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({"name": "file-backed", "body": "literal\nbody\n"}),
+            )
+            .await,
+    );
+    assert_eq!(harness.body("file-backed"), "literal\nbody\n");
+
+    success(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({"name": "file-backed", "description": "Metadata only."}),
+            )
+            .await,
+    );
+    assert_eq!(harness.body("file-backed"), "literal\nbody\n");
+
+    let absolute = harness.workspace_dir.path().join("absolute.md");
+    let unstripped = "---\nsource: nested\n---\nkept exactly\n";
+    std::fs::write(&absolute, unstripped).unwrap();
+    success(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({
+                    "name": "file-backed",
+                    "body_file": absolute,
+                }),
+            )
+            .await,
+    );
+    assert_eq!(harness.body("file-backed"), unstripped);
+
+    let shared_source = harness
+        .shared_dir
+        .path()
+        .join("canvas-skills/skills/upstream/SKILL.md");
+    std::fs::create_dir_all(shared_source.parent().unwrap()).unwrap();
+    let shared_bytes = b"---\nname: upstream\ndescription: d\n...\nshared body\n";
+    std::fs::write(&shared_source, shared_bytes).unwrap();
+    success(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({
+                    "name": "file-backed",
+                    "body_file": shared_source,
+                    "strip_yaml_frontmatter": true
+                }),
+            )
+            .await,
+    );
+    let expected = b"shared body\n";
+    let stored = harness.body("file-backed");
+    assert_eq!(stored.as_bytes(), expected);
+    assert_eq!(sha256(stored.as_bytes()), sha256(expected));
+    let read = success(
+        harness
+            .call("read_skill", serde_json::json!({"name": "file-backed"}))
+            .await,
+    );
+    assert_eq!(read["body"].as_str().unwrap().as_bytes(), expected);
+    assert_eq!(
+        sha256(read["body"].as_str().unwrap().as_bytes()),
+        sha256(expected)
+    );
+}
+
+#[tokio::test]
+async fn update_rejects_exact_limit_body_file_without_mutating_disk_or_index() {
+    const ONE_MIB: usize = 1024 * 1024;
+
+    let harness = AuthoringHarness::new().await;
+    success(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "limit-update",
+                    "description": "A fixture for transactional update size validation.",
+                    "body": "old body",
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    let skill_dir = skills::storage::skill_dir(harness.skills_dir.path(), "limit-update");
+    let before_skill = std::fs::read(skill_dir.join("SKILL.md")).unwrap();
+    let before_sidecar = std::fs::read(skill_dir.join("_saturn.yaml")).unwrap();
+    let before_index = serde_json::to_value(
+        db::get_skill(&harness.pool, "limit-update")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        harness.workspace_dir.path().join("exact-limit.md"),
+        vec![b'x'; ONE_MIB],
+    )
+    .unwrap();
+
+    let error = error(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({
+                    "name": "limit-update",
+                    "body_file": "exact-limit.md"
+                }),
+            )
+            .await,
+    );
+    assert!(error.contains("Skill exceeds"), "{error}");
+    assert_eq!(
+        std::fs::read(skill_dir.join("SKILL.md")).unwrap(),
+        before_skill
+    );
+    assert_eq!(
+        std::fs::read(skill_dir.join("_saturn.yaml")).unwrap(),
+        before_sidecar
+    );
+    let after_index = serde_json::to_value(
+        db::get_skill(&harness.pool, "limit-update")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_index, before_index);
+}
+
+#[tokio::test]
+async fn authoring_crlf_body_file_is_byte_exact_after_create_and_update() {
+    let harness = AuthoringHarness::new().await;
+    let stripped = b"---\r\nname: source\r\ndescription: ignored\r\n---\r\n# Created\r\n";
+    let stripped_path = harness.workspace_dir.path().join("stripped-crlf.md");
+    std::fs::write(&stripped_path, stripped).unwrap();
+
+    success(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "crlf-file-backed",
+                    "description": "A CRLF body-file fixture.",
+                    "body_file": "stripped-crlf.md",
+                    "strip_yaml_frontmatter": true,
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    let created_expected = b"# Created\r\n";
+    let created = harness.body("crlf-file-backed");
+    assert_eq!(sha256(created.as_bytes()), sha256(created_expected));
+    let read = success(
+        harness
+            .call(
+                "read_skill",
+                serde_json::json!({"name": "crlf-file-backed"}),
+            )
+            .await,
+    );
+    assert_eq!(
+        sha256(read["body"].as_str().unwrap().as_bytes()),
+        sha256(created_expected)
+    );
+
+    let unstripped = b"---\r\nsource: nested\r\n---\r\n# Updated\r\n";
+    let unstripped_path = harness.workspace_dir.path().join("unstripped-crlf.md");
+    std::fs::write(&unstripped_path, unstripped).unwrap();
+    success(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({
+                    "name": "crlf-file-backed",
+                    "body_file": "unstripped-crlf.md"
+                }),
+            )
+            .await,
+    );
+    let updated = harness.body("crlf-file-backed");
+    assert_eq!(sha256(updated.as_bytes()), sha256(unstripped));
+    let read = success(
+        harness
+            .call(
+                "read_skill",
+                serde_json::json!({"name": "crlf-file-backed"}),
+            )
+            .await,
+    );
+    assert_eq!(
+        sha256(read["body"].as_str().unwrap().as_bytes()),
+        sha256(unstripped)
+    );
+}
+
+#[tokio::test]
+async fn authoring_exec_enforces_body_source_combinations() {
+    let harness = AuthoringHarness::new().await;
+    let missing = error(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({"name": "missing", "description": "Unique."}),
+            )
+            .await,
+    );
+    assert!(missing.contains("Exactly one"), "{missing}");
+
+    let both = error(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "both",
+                    "description": "Unique both.",
+                    "body": "a",
+                    "body_file": "b"
+                }),
+            )
+            .await,
+    );
+    assert!(both.contains("mutually exclusive"), "{both}");
+
+    success(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "updatable",
+                    "description": "Unique update fixture.",
+                    "body": "old",
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    let both_update = error(
+        harness
+            .call(
+                "update_skill",
+                serde_json::json!({
+                    "name": "updatable",
+                    "body": "a",
+                    "body_file": "b"
+                }),
+            )
+            .await,
+    );
+    assert!(both_update.contains("mutually exclusive"), "{both_update}");
+    assert_eq!(harness.body("updatable"), "old");
+}
+
+#[test]
+fn authoring_tool_schemas_publish_file_body_options() {
+    for name in ["create_skill", "update_skill"] {
+        let tool = saturn::tools::get_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name.as_str() == name)
+            .unwrap();
+        let schema = tool.schema.unwrap();
+        assert!(schema["properties"]["body_file"].is_object(), "{name}");
+        assert!(
+            schema["properties"]["strip_yaml_frontmatter"].is_object(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn canonical_parallel_audit_body_file_sync_is_byte_exact() {
+    if std::env::var_os("SATURN_VALIDATE_CANONICAL_PARALLEL_AUDIT").is_none() {
+        eprintln!("SKIP: set SATURN_VALIDATE_CANONICAL_PARALLEL_AUDIT=1");
+        return;
+    }
+    let source = Path::new("/data/workspace/shared/canvas-skills/skills/parallel-audit/SKILL.md");
+    assert!(
+        source.is_file(),
+        "canonical parallel-audit source is absent"
+    );
+    let source_bytes = std::fs::read(source).unwrap();
+    let expected = fixture_body(&source_bytes);
+    let expected_sha = sha256(expected);
+
+    let harness = AuthoringHarness::new().await;
+    success(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "parallel-audit",
+                    "description": "Canonical synchronization test target.",
+                    "body": "stale",
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    let result = execute_tool(
+        &harness.ctx(Path::new("/data/workspace/shared")),
+        "update_skill",
+        &serde_json::json!({
+            "name": "parallel-audit",
+            "body_file": "/data/workspace/shared/canvas-skills/skills/parallel-audit/SKILL.md",
+            "strip_yaml_frontmatter": true
+        }),
+    )
+    .await;
+    assert_eq!(success(result)["status"], "updated");
+
+    let stored = harness.body("parallel-audit");
+    assert_eq!(stored.as_bytes(), expected);
+    assert_eq!(sha256(stored.as_bytes()), expected_sha);
+
+    let read = success(
+        harness
+            .call("read_skill", serde_json::json!({"name": "parallel-audit"}))
+            .await,
+    );
+    assert_eq!(read["body"].as_str().unwrap().as_bytes(), expected);
+    assert_eq!(
+        sha256(read["body"].as_str().unwrap().as_bytes()),
+        expected_sha
+    );
+}
+
+#[tokio::test]
+async fn create_rejects_exact_limit_body_without_payload_or_archive() {
+    const ONE_MIB: usize = 1024 * 1024;
+
+    let harness = AuthoringHarness::new().await;
+    std::fs::write(
+        harness.workspace_dir.path().join("exact-create-limit.md"),
+        vec![b'x'; ONE_MIB],
+    )
+    .unwrap();
+
+    let result = error(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "limit-create",
+                    "description": "A fixture for transactional create size validation.",
+                    "body_file": "exact-create-limit.md",
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    assert!(result.contains("Skill exceeds"), "{result}");
+    assert!(!skills::storage::skill_dir(harness.skills_dir.path(), "limit-create").exists());
+    assert!(db::get_skill(&harness.pool, "limit-create")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        harness
+            .skills_dir
+            .path()
+            .join("_archived")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none(),
+        "a rejected create must not leave an archived payload"
+    );
+}
+
+#[tokio::test]
+async fn create_write_and_index_failures_leave_no_payload_or_archive() {
+    let harness = AuthoringHarness::new().await;
+
+    let write_error = error(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "write-fail",
+                    "description": "A fixture that deterministically fails staged supporting file output.",
+                    "body": "body",
+                    "files": [
+                        {"path": "node.md", "content": "first"},
+                        {"path": "node.md/child.md", "content": "second"}
+                    ],
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    assert!(
+        write_error.contains("Failed to write skill"),
+        "{write_error}"
+    );
+    assert!(!skills::storage::skill_dir(harness.skills_dir.path(), "write-fail").exists());
+    assert!(db::get_skill(&harness.pool, "write-fail")
+        .await
+        .unwrap()
+        .is_none());
+
+    sqlx::query(
+        "CREATE TRIGGER reject_skill_insert BEFORE INSERT ON skills \
+         WHEN NEW.name = 'index-fail' BEGIN SELECT RAISE(FAIL, 'injected index failure'); END",
+    )
+    .execute(&harness.pool)
+    .await
+    .unwrap();
+    let index_error = error(
+        harness
+            .call(
+                "create_skill",
+                serde_json::json!({
+                    "name": "index-fail",
+                    "description": "A fixture for transactional create index rollback.",
+                    "body": "body",
+                    "force": true
+                }),
+            )
+            .await,
+    );
+    assert!(
+        index_error.contains("Failed to index skill"),
+        "{index_error}"
+    );
+    assert!(!skills::storage::skill_dir(harness.skills_dir.path(), "index-fail").exists());
+    assert!(db::get_skill(&harness.pool, "index-fail")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        harness
+            .skills_dir
+            .path()
+            .join("_archived")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none(),
+        "failed creates must not consume archive storage"
+    );
+    sqlx::query("DROP TRIGGER reject_skill_insert")
+        .execute(&harness.pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        success(
+            harness
+                .call(
+                    "create_skill",
+                    serde_json::json!({
+                        "name": "index-fail",
+                        "description": "A fixture for transactional create index rollback.",
+                        "body": "body",
+                        "force": true
+                    }),
+                )
+                .await,
+        )["status"],
+        "created"
     );
 }

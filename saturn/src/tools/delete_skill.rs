@@ -38,6 +38,10 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return ToolResult::Error("Missing 'name' (the skill to delete).".into());
     };
 
+    let root = Path::new(&ctx.skills.dir);
+    let lock = skills::storage::skill_lock(root, name);
+    let _guard = lock.lock().await;
+
     match skills::load::load_owner_gated(ctx.pool, name, ctx.agent_id).await {
         OwnerGate::Allowed(_) => {}
         OwnerGate::NotFound => {
@@ -60,7 +64,6 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
 
     // Disk move BEFORE the index drop so "in the DB ⇒ exists on disk" holds;
     // ghost rows (disk lost out-of-band) have nothing to archive — still drop.
-    let root = Path::new(&ctx.skills.dir);
     let archived = match skills::storage::soft_delete_skill_if_present(root, name) {
         Ok(p) => p,
         Err(e) => return ToolResult::Error(format!("Failed to archive skill: {}", e)),

@@ -34,23 +34,19 @@ pub enum ParseError {
 /// Tolerates trailing whitespace around the closing delimiter and a missing
 /// trailing newline. Skips `!\`cmd\`` preprocessing blocks — no host-shell-at-load.
 pub fn parse_skill_md(input: &str) -> Result<ParsedSkill, ParseError> {
-    // Normalize line endings so CRLF imports from a Windows packager don't
-    // throw off the `\n---` match.
-    let normalized: String;
-    let src: &str = if input.contains('\r') {
-        normalized = input.replace("\r\n", "\n");
-        normalized.as_str()
-    } else {
-        input
-    };
-
-    let after_opening = src
+    let after_opening = input
         .strip_prefix("---\n")
+        .or_else(|| input.strip_prefix("---\r\n"))
         .ok_or(ParseError::MissingOpening)?;
 
     let (fm_str, body) = split_at_closing(after_opening).ok_or(ParseError::MissingClosing)?;
 
-    let frontmatter: Frontmatter = serde_norway::from_str(fm_str)?;
+    let frontmatter: Frontmatter = if fm_str.contains('\r') {
+        let normalized = fm_str.replace("\r\n", "\n");
+        serde_norway::from_str(&normalized)?
+    } else {
+        serde_norway::from_str(fm_str)?
+    };
     Ok(ParsedSkill {
         frontmatter,
         body: body.to_string(),
@@ -141,7 +137,7 @@ mod tests {
         let input = "---\r\nname: foo\r\ndescription: d\r\n---\r\nbody\r\n";
         let parsed = parse_skill_md(input).unwrap();
         assert_eq!(parsed.frontmatter.name.as_deref(), Some("foo"));
-        assert_eq!(parsed.body, "body\n");
+        assert_eq!(parsed.body, "body\r\n");
     }
 
     #[test]
