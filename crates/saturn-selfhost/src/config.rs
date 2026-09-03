@@ -3,6 +3,7 @@
 //! Env-knob driven (`SATURN_*`). The default image is the published ghcr ref —
 //! the launcher pulls a prebuilt image; it never builds from source.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -14,12 +15,16 @@ pub const DEFAULT_IMAGE: &str = "ghcr.io/zer0dot/saturn-tenant:latest";
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_CPUS: u32 = 4;
 const DEFAULT_MEM_MIB: u32 = 4096;
+const DEFAULT_BIND: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 /// Fully-resolved launcher configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Host port forwarded to the guest's `:8080` (Caddy).
     pub port: u16,
+    /// Host address the app port binds on (from `--bind` / `SATURN_BIND`).
+    /// Non-loopback exposes an unauthenticated Saturn to that network.
+    pub bind: Ipv4Addr,
     /// Host directory bind-mounted at the guest's `/data` — persists across boots.
     pub data_dir: PathBuf,
     /// Persisted boot secrets, kept OUTSIDE `data_dir` so they never live on the
@@ -104,6 +109,7 @@ impl Config {
 
         let cfg = Config {
             port: parse_or("SATURN_PORT", DEFAULT_PORT, &get)?,
+            bind: parse_or("SATURN_BIND", DEFAULT_BIND, &get)?,
             data_dir,
             secrets_file: config_dir.join("secrets.env"),
             run_dir,
@@ -161,6 +167,7 @@ impl Config {
         max_concurrent: Option<u32>,
         data_size_gib: Option<u64>,
         no_codex_oauth: bool,
+        bind: Option<Ipv4Addr>,
     ) -> Result<()> {
         // Flag-only opt-out: absent means "leave the env/default alone".
         if no_codex_oauth {
@@ -168,6 +175,9 @@ impl Config {
         }
         if let Some(p) = port {
             self.port = p;
+        }
+        if let Some(b) = bind {
+            self.bind = b;
         }
         if cap.is_some() {
             self.cap = cap;
@@ -229,6 +239,12 @@ impl Config {
             anyhow::bail!("data size must be >= 1 GiB, got 0 (SATURN_DATA_SIZE_GIB / --size)");
         }
         Ok(())
+    }
+
+    /// The browser-facing URL. Always `localhost` — the loopback forward is
+    /// bound unconditionally, so it works regardless of `--bind`.
+    pub fn app_url(&self) -> String {
+        format!("http://localhost:{}", self.port)
     }
 
     /// Where pull/update record the unpacked image's version. A sibling of the
@@ -403,6 +419,7 @@ mod tests {
     fn defaults_when_env_empty() {
         let c = cfg(&[]).unwrap();
         assert_eq!(c.port, 8080);
+        assert_eq!(c.bind, Ipv4Addr::LOCALHOST);
         assert_eq!(c.cpus, 4);
         assert_eq!(c.mem_mib, 4096);
         assert_eq!(c.image, DEFAULT_IMAGE);
@@ -488,9 +505,55 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.cap, Some(20));
+    }
+
+    #[test]
+    fn bind_parses_from_env_and_flag_wins() {
+        assert_eq!(cfg(&[]).unwrap().bind, Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            cfg(&[("SATURN_BIND", "0.0.0.0")]).unwrap().bind,
+            Ipv4Addr::UNSPECIFIED
+        );
+        assert!(cfg(&[("SATURN_BIND", "not-an-ip")]).is_err());
+
+        let mut c = cfg(&[("SATURN_BIND", "0.0.0.0")]).unwrap();
+        c.apply_overrides(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(Ipv4Addr::new(100, 64, 0, 5)),
+        )
+        .unwrap();
+        assert_eq!(c.bind, Ipv4Addr::new(100, 64, 0, 5));
+    }
+
+    #[test]
+    fn app_url_uses_localhost_for_loopback_and_unspecified_bind() {
+        let mut c = cfg(&[]).unwrap();
+        c.port = 9000;
+        assert_eq!(c.app_url(), "http://localhost:9000");
+        c.bind = Ipv4Addr::UNSPECIFIED;
+        assert_eq!(c.app_url(), "http://localhost:9000");
+    }
+
+    #[test]
+    fn app_url_stays_localhost_for_a_non_loopback_bind() {
+        let mut c = cfg(&[]).unwrap();
+        c.port = 9000;
+        c.bind = Ipv4Addr::new(100, 64, 0, 5);
+        assert_eq!(c.app_url(), "http://localhost:9000");
     }
 
     #[test]
@@ -515,6 +578,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.tool_rounds, Some(500));
@@ -535,7 +599,8 @@ mod tests {
                 Some(0),
                 None,
                 None,
-                false
+                false,
+                None
             )
             .is_err());
     }
@@ -564,6 +629,7 @@ mod tests {
             Some(25),
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.max_concurrent, Some(25));
@@ -571,6 +637,7 @@ mod tests {
         assert_eq!(c.cap, None);
         assert_eq!(c.tool_rounds, None);
         assert_eq!(c.data_size_gib, None);
+        assert_eq!(c.bind, Ipv4Addr::LOCALHOST);
     }
 
     #[test]
@@ -588,7 +655,8 @@ mod tests {
                 None,
                 Some(0),
                 None,
-                false
+                false,
+                None
             )
             .is_err());
     }
@@ -617,6 +685,7 @@ mod tests {
             None,
             Some(64),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.data_size_gib, Some(64));
@@ -639,6 +708,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .unwrap();
         assert!(!c.codex_oauth);
@@ -656,6 +726,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert!(!off.codex_oauth, "no flag must not re-enable it");
@@ -687,7 +758,8 @@ mod tests {
                 None,
                 None,
                 Some(0),
-                false
+                false,
+                None
             )
             .is_err());
     }
@@ -814,6 +886,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.port, 7000, "flag must override env");
@@ -835,7 +908,8 @@ mod tests {
                 None,
                 None,
                 None,
-                false
+                false,
+                None
             )
             .is_err());
     }
@@ -874,6 +948,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.mounts.len(), 1);
@@ -899,6 +974,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(c.mounts.len(), 1);

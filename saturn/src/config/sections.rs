@@ -330,6 +330,7 @@ impl std::fmt::Debug for SessionConfig {
 /// Tenant identity binding + edge-transit proof for hosted deployments.
 /// Both unset = open single-user/dev behavior (any verified cookie is
 /// auto-provisioned, no proof required). `Debug` redacts `edge_proof`.
+#[cfg(feature = "hosted")]
 #[derive(Clone, Default, Deserialize)]
 pub struct TenantConfig {
     /// Provider-namespaced owner identity (`google:<sub>`). When set, only
@@ -344,6 +345,7 @@ pub struct TenantConfig {
     pub edge_proof: Option<String>,
 }
 
+#[cfg(feature = "hosted")]
 impl std::fmt::Debug for TenantConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantConfig")
@@ -356,6 +358,7 @@ impl std::fmt::Debug for TenantConfig {
     }
 }
 
+#[cfg(feature = "hosted")]
 impl TenantConfig {
     /// Charset-gate `edge_proof` at load so a bad value fails boot instead of
     /// reaching the request path. A ';'/whitespace/non-ASCII secret would
@@ -372,6 +375,7 @@ impl TenantConfig {
 /// Reject an edge-transit proof secret outside `^[A-Za-z0-9_-]+$` (the shape
 /// `openssl rand -hex 32` yields): empty, whitespace-padded, or any non-ASCII
 /// or delimiter byte.
+#[cfg(feature = "hosted")]
 fn validate_edge_proof_secret(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1139,8 +1143,8 @@ impl Default for ContextConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "hosted"))]
+mod tenant_tests {
     use super::*;
 
     const HEX32: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

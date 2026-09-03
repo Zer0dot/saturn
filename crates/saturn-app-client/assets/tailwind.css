@@ -458,6 +458,9 @@
   .flex {
     display: flex;
   }
+  .grid {
+    display: grid;
+  }
   .hidden {
     display: none;
   }
@@ -756,6 +759,9 @@
   }
   .appearance-none {
     appearance: none;
+  }
+  .grid-cols-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .flex-col {
     flex-direction: column;
@@ -1964,6 +1970,30 @@
   }
   .\[attachment\:x\] {
     attachment: x;
+  }
+  .group-focus-within\/bubble\:pointer-events-auto {
+    &:is(:where(.group\/bubble):focus-within *) {
+      pointer-events: auto;
+    }
+  }
+  .group-focus-within\/bubble\:opacity-100 {
+    &:is(:where(.group\/bubble):focus-within *) {
+      opacity: 100%;
+    }
+  }
+  .group-hover\/bubble\:pointer-events-auto {
+    &:is(:where(.group\/bubble):hover *) {
+      @media (hover: hover) {
+        pointer-events: auto;
+      }
+    }
+  }
+  .group-hover\/bubble\:opacity-100 {
+    &:is(:where(.group\/bubble):hover *) {
+      @media (hover: hover) {
+        opacity: 100%;
+      }
+    }
   }
   .placeholder\:text-gray-500 {
     &::placeholder {

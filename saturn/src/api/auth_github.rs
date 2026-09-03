@@ -32,9 +32,6 @@ struct StateCookie {
 }
 
 const STATE_COOKIE_NAME: &str = "saturn_github_oauth_state";
-/// Session cookie name (sync with `api::auth::COOKIE_NAME`); read directly
-/// so callback failures redirect with an error code, not the auth middleware's raw JSON.
-const SESSION_COOKIE_NAME: &str = "__Host-saturn_session";
 
 /// Resolve the post-auth redirect base. The request origin WINS when
 /// derivable — a stale config pin must never re-break an install whose real
@@ -257,40 +254,16 @@ async fn app_callback(
         return app_callback_redirect(jar.remove(removal), cfg, "error", Some("invalid_state"));
     }
 
-    let acting_user = match jar.get(SESSION_COOKIE_NAME) {
-        // Cookie value is `<identity>:<nonce>`; the user row keys on identity.
-        Some(c) => match super::auth::split_session_value(c.value()) {
-            None => {
-                return app_callback_redirect(
-                    jar.remove(removal),
-                    cfg,
-                    "error",
-                    Some("session_lost"),
-                )
-            }
-            Some((id, _)) => match db::get_user(&state.pool, id).await {
-                Ok(Some(u)) => u,
-                Ok(None) => {
-                    return app_callback_redirect(
-                        jar.remove(removal),
-                        cfg,
-                        "error",
-                        Some("session_lost"),
-                    )
-                }
-                Err(e) => {
-                    tracing::error!("GitHub app callback: session lookup failed: {}", e);
-                    return app_callback_redirect(
-                        jar.remove(removal),
-                        cfg,
-                        "error",
-                        Some("db_error"),
-                    );
-                }
-            },
-        },
-        None => {
+    // Public route (no require_auth) — session resolved manually so a
+    // failure redirects with an error code instead of the middleware's 401.
+    let acting_user = match super::auth::session_user(&state, &headers).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
             return app_callback_redirect(jar.remove(removal), cfg, "error", Some("session_lost"))
+        }
+        Err(e) => {
+            tracing::error!("GitHub app callback: session lookup failed: {}", e);
+            return app_callback_redirect(jar.remove(removal), cfg, "error", Some("db_error"));
         }
     };
     if state_cookie.uid != acting_user.id {
@@ -542,33 +515,14 @@ async fn callback(
 
     // Public route (no require_auth) — session resolved manually; any problem
     // redirects to the visualizer with code=session_lost instead of a 401.
-    let acting_user = match jar.get(SESSION_COOKIE_NAME) {
-        // Cookie value is `<identity>:<nonce>`; the user row keys on identity.
-        Some(c) => match super::auth::split_session_value(c.value()) {
-            None => {
-                return callback_redirect(jar.remove(removal), cfg, "error", Some("session_lost"));
-            }
-            Some((id, _)) => match db::get_user(&state.pool, id).await {
-                Ok(Some(u)) => u,
-                Ok(None) => {
-                    tracing::warn!(
-                        "GitHub callback: session cookie present but user row missing (DB wiped?)"
-                    );
-                    return callback_redirect(
-                        jar.remove(removal),
-                        cfg,
-                        "error",
-                        Some("session_lost"),
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("GitHub callback: session lookup failed: {}", e);
-                    return callback_redirect(jar.remove(removal), cfg, "error", Some("db_error"));
-                }
-            },
-        },
-        None => {
+    let acting_user = match super::auth::session_user(&state, &headers).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
             return callback_redirect(jar.remove(removal), cfg, "error", Some("session_lost"));
+        }
+        Err(e) => {
+            tracing::error!("GitHub callback: session lookup failed: {}", e);
+            return callback_redirect(jar.remove(removal), cfg, "error", Some("db_error"));
         }
     };
 

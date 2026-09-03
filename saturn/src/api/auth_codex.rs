@@ -234,6 +234,7 @@ impl CodexLoginState {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/codex/start", post(start))
+        .route("/auth/codex/complete", post(complete))
         .route("/auth/codex/status", get(status))
         .route("/auth/codex/logout", post(logout))
 }
@@ -247,10 +248,14 @@ struct StatusResponse {
     plan: Option<String>,
     /// True once a refresh has failed: dispatch keeps erroring until re-login.
     needs_relogin: bool,
+    /// A login is parked here or its exchange is in flight; the client keeps
+    /// offering completion and polling while this holds.
+    pending_login: bool,
     models: Vec<String>,
 }
 
 async fn status(State(state): State<AppState>) -> Response {
+    let pending_login = state.codex_login.has_live_pending();
     let auth = match db::get_codex_auth(&state.pool).await {
         Ok(a) => a,
         Err(e) => return db_error(e),
@@ -261,6 +266,7 @@ async fn status(State(state): State<AppState>) -> Response {
             account_id: None,
             plan: None,
             needs_relogin: false,
+            pending_login,
             models: Vec::new(),
         })
         .into_response();
@@ -274,6 +280,7 @@ async fn status(State(state): State<AppState>) -> Response {
         account_id: auth.account_id,
         plan: auth.plan,
         needs_relogin: auth.refresh_failed,
+        pending_login,
         models,
     })
     .into_response()
@@ -428,7 +435,7 @@ async fn spawn_callback_listener(state: AppState) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CallbackParams {
     #[serde(default)]
     code: Option<String>,
@@ -456,37 +463,159 @@ async fn callback(State(app): State<AppState>, Query(params): Query<CallbackPara
     let (Some(code), Some(state_param)) = (params.code, params.state) else {
         return done_page("Sign-in callback was missing its code.");
     };
-    let Some((pending, epoch)) = app.codex_login.take_matching(&state_param) else {
-        return done_page("Sign-in link was stale — start again from Saturn.");
-    };
-
-    let tokens = match codex_oauth::exchange_code(
-        &app.codex_login.endpoints,
-        &code,
-        &pending.verifier,
-    )
-    .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(error = %e, "codex code exchange failed");
-            return done_page("Could not complete sign-in. Start again from Saturn.");
+    match complete_login(&app, &code, &state_param).await {
+        Ok(Completion::SignedIn) => {
+            done_page("Signed in. You can close this tab and return to Saturn.")
         }
-    };
-    let Some(refresh_token) = tokens.refresh_token.clone() else {
-        return done_page("OpenAI returned no refresh token. Start again from Saturn.");
-    };
-
-    match persist_and_sync(&app, &tokens, &refresh_token, true, None, Some(epoch)).await {
-        Ok(true) => done_page("Signed in. You can close this tab and return to Saturn."),
-        Ok(false) => {
+        Ok(Completion::SignedOutMeanwhile) => {
             done_page("You signed out while this was completing. Sign in again if you meant to.")
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "codex credential persist failed");
+        Err(CompleteError::Stale) => done_page("Sign-in link was stale — start again from Saturn."),
+        Err(CompleteError::Exchange) => {
+            done_page("Could not complete sign-in. Start again from Saturn.")
+        }
+        Err(CompleteError::NoRefreshToken) => {
+            done_page("OpenAI returned no refresh token. Start again from Saturn.")
+        }
+        Err(CompleteError::Persist(_)) => {
             done_page("Signed in, but saving the credential failed. Try again.")
         }
     }
+}
+
+enum Completion {
+    SignedIn,
+    /// A logout landed mid-exchange; nothing was stored.
+    SignedOutMeanwhile,
+}
+
+enum CompleteError {
+    /// No live login matches the state nonce (consumed, expired, or forged).
+    Stale,
+    Exchange,
+    NoRefreshToken,
+    Persist(sqlx::Error),
+}
+
+/// Consume the login `state_param` names, exchange `code`, store the
+/// credential. Shared by the port-1455 callback and the pasted-redirect route.
+async fn complete_login(
+    app: &AppState,
+    code: &str,
+    state_param: &str,
+) -> Result<Completion, CompleteError> {
+    // The slot is consumed before the exchange; without this the login reads
+    // as gone (status `pending_login` false) for the whole OpenAI round-trip.
+    let _in_flight = InFlightGuard::new(&app.codex_login);
+    let Some((pending, epoch)) = app.codex_login.take_matching(state_param) else {
+        return Err(CompleteError::Stale);
+    };
+    let tokens = codex_oauth::exchange_code(&app.codex_login.endpoints, code, &pending.verifier)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "codex code exchange failed");
+            CompleteError::Exchange
+        })?;
+    let Some(refresh_token) = tokens.refresh_token.clone() else {
+        return Err(CompleteError::NoRefreshToken);
+    };
+    match persist_and_sync(app, &tokens, &refresh_token, true, None, Some(epoch)).await {
+        Ok(true) => Ok(Completion::SignedIn),
+        Ok(false) => Ok(Completion::SignedOutMeanwhile),
+        Err(e) => {
+            tracing::warn!(error = %e, "codex credential persist failed");
+            Err(CompleteError::Persist(e))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CompleteRequest {
+    redirect_url: String,
+}
+
+/// Finishes a sign-in whose redirect landed on the browser's own machine
+/// (OpenAI pins it to `localhost:1455`): the user pastes the address that tab
+/// ended up on. Authed, unlike the listener — the pasted code is a bearer
+/// of nothing until it meets the PKCE verifier the pending login holds.
+async fn complete(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+    Json(body): Json<CompleteRequest>,
+) -> Response {
+    use axum::http::StatusCode;
+    let params = match parse_redirect(&body.redirect_url) {
+        Ok(p) => p,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_redirect_url", msg),
+    };
+    if let Some(error) = params.error {
+        if let Some(s) = params.state.as_deref() {
+            let _ = state.codex_login.take_matching(s);
+        }
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "sign_in_declined",
+            &format!("OpenAI declined the sign-in: {error}"),
+        );
+    }
+    let (Some(code), Some(state_param)) = (params.code, params.state) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_redirect_url",
+            "that address carries no sign-in code",
+        );
+    };
+    match complete_login(&state, &code, &state_param).await {
+        Ok(Completion::SignedIn) => Json(serde_json::json!({ "connected": true })).into_response(),
+        Ok(Completion::SignedOutMeanwhile) => error_response(
+            StatusCode::CONFLICT,
+            "signed_out",
+            "you signed out while this was completing — sign in again",
+        ),
+        Err(CompleteError::Stale) => error_response(
+            StatusCode::CONFLICT,
+            "stale_login",
+            "that sign-in link is stale — start the sign-in again",
+        ),
+        Err(CompleteError::Exchange) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "exchange_failed",
+            "OpenAI rejected the code — start the sign-in again",
+        ),
+        Err(CompleteError::NoRefreshToken) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "no_refresh_token",
+            "OpenAI returned no refresh token — start the sign-in again",
+        ),
+        Err(CompleteError::Persist(e)) => db_error(e),
+    }
+}
+
+/// Query params of a pasted redirect: the full
+/// `http://localhost:1455/auth/callback?code=…&state=…` address, or just its
+/// query with or without the leading `?`.
+fn parse_redirect(input: &str) -> Result<CallbackParams, &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("paste the address the sign-in redirected you to");
+    }
+    let query = match url::Url::parse(input) {
+        Ok(u) => u.query().unwrap_or_default().to_string(),
+        Err(_) => input.trim_start_matches('?').to_string(),
+    };
+    let mut params = CallbackParams::default();
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match &*k {
+            "code" => params.code = Some(v.into_owned()),
+            "state" => params.state = Some(v.into_owned()),
+            "error" => params.error = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    if params.code.is_none() && params.state.is_none() && params.error.is_none() {
+        return Err("that address carries no sign-in code");
+    }
+    Ok(params)
 }
 
 /// Store the credential and republish the managed provider. Provider row and
@@ -706,6 +835,32 @@ fn refresh_is_due(expires_at: i64, now: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_redirect_parses_full_url_bare_query_and_encoded_values() {
+        let full =
+            parse_redirect(" http://localhost:1455/auth/callback?code=ab%2Fcd&state=st-1&x=y ")
+                .unwrap();
+        assert_eq!(full.code.as_deref(), Some("ab/cd"));
+        assert_eq!(full.state.as_deref(), Some("st-1"));
+        assert!(full.error.is_none());
+
+        let bare = parse_redirect("code=abc&state=st").unwrap();
+        assert_eq!(bare.code.as_deref(), Some("abc"));
+        let questioned = parse_redirect("?code=abc&state=st").unwrap();
+        assert_eq!(questioned.state.as_deref(), Some("st"));
+
+        let declined =
+            parse_redirect("http://localhost:1455/auth/callback?error=denied&state=st").unwrap();
+        assert_eq!(declined.error.as_deref(), Some("denied"));
+    }
+
+    #[test]
+    fn pasted_redirect_rejects_blank_and_codeless_input() {
+        assert!(parse_redirect("   ").is_err());
+        assert!(parse_redirect("not a redirect").is_err());
+        assert!(parse_redirect("http://localhost:1455/auth/callback").is_err());
+    }
 
     fn pending(state: &str) -> PendingLogin {
         PendingLogin {

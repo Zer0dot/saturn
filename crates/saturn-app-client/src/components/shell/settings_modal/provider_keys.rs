@@ -69,6 +69,9 @@ pub fn ProvidersAndModelsSection() -> Element {
     // offers no subscription sign-in at all.
     let codex = super::codex_sign_in::use_codex_status(reload);
     let codex_waiting = use_signal(|| false);
+    // Pasted `localhost:1455` address, for a browser that isn't on the host.
+    let mut codex_redirect = use_signal(String::new);
+    let codex_pending = codex.read().as_ref().is_some_and(|s| s.pending_login);
 
     let summary = provider_keys.read().summary.clone();
     let grouped = models_registry.read().model_context_rows_by_provider();
@@ -199,6 +202,34 @@ pub fn ProvidersAndModelsSection() -> Element {
                         global: global.clone(),
                         discovered: discovered.clone(),
                         reload,
+                    }
+                }
+            }
+            if codex_waiting() || codex_pending {
+                div {
+                    class: "flex flex-col gap-1.5 rounded border border-gray-700 bg-gray-800/60 p-2",
+                    p {
+                        class: "text-[11px] text-mute",
+                        "Finishing ChatGPT sign-in in the other tab… Not on the same machine as Saturn? Paste the address that tab ended up on."
+                    }
+                    div {
+                        class: "flex gap-1.5",
+                        input {
+                            class: "flex-1 bg-gray-900 border border-gray-700 text-cream text-xs rounded px-2 py-1 focus:outline-none focus:border-gold",
+                            r#type: "text",
+                            placeholder: "http://localhost:1455/auth/callback?code=…&state=…",
+                            value: "{codex_redirect}",
+                            oninput: move |evt| codex_redirect.set(evt.value()),
+                        }
+                        button {
+                            class: "text-xs px-2 py-1 rounded bg-gold hover:bg-amber text-bg disabled:opacity-50",
+                            disabled: codex_redirect.read().trim().is_empty(),
+                            onclick: move |_| {
+                                let url = codex_redirect.read().trim().to_string();
+                                super::codex_sign_in::complete_sign_in(url, codex_redirect, codex_waiting, reload, toasts);
+                            },
+                            "Complete"
+                        }
                     }
                 }
             }

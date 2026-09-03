@@ -8,6 +8,12 @@ edition = "2021"
 # when this dir sits inside a git worktree under another checkout).
 [workspace]
 
+[features]
+default = ["hosted"]
+# Signed `__Host-saturn_session` + sessions table + tenant binding/edge proof.
+# Off = open auth for the selfhost image: plain `saturn_user` id cookie.
+hosted = []
+
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs"] }

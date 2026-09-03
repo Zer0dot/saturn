@@ -3,7 +3,9 @@ mod common;
 
 mod api;
 mod asked_questions;
+#[cfg(feature = "hosted")]
 mod auth_hardening;
+#[cfg(feature = "hosted")]
 mod auto_create_user;
 mod callbacks_api;
 mod custom_providers;
@@ -14,3 +16,5 @@ mod github_reconcile;
 mod inbox_clear;
 mod list_pending_callbacks;
 mod models_discovery;
+#[cfg(not(feature = "hosted"))]
+mod open_auth;

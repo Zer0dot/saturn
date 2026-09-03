@@ -6,6 +6,7 @@
 //! platform split lives behind one trait instead of leaking into the commands.
 //! [`host_runtime`] is the single construction site selecting the platform impl.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -41,6 +42,15 @@ pub struct Disk {
     /// Absolute guest mount point.
     pub guest: PathBuf,
     pub read_only: bool,
+}
+
+/// One host->guest TCP forward. `bind.is_unspecified()` (`0.0.0.0`) means
+/// every host interface; a concrete address scopes the forward to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortMap {
+    pub bind: Ipv4Addr,
+    pub host: u16,
+    pub guest: u16,
 }
 
 /// Host-side passt userspace-network backend for one boot (Linux).
@@ -129,11 +139,11 @@ pub struct VmSpec {
     pub rootfs: PathBuf,
     pub cpus: u32,
     pub mem_mib: u32,
-    /// `(host, guest)` TCP forwards — guest `:8080` (Caddy) reachable on the
-    /// host, plus the Codex OAuth callback port when it could be reserved.
-    /// Realized by the net backend (passt `-t` / gvproxy's expose API), because
+    /// Host->guest TCP forwards — guest `:8080` (Caddy) reachable on the host,
+    /// plus the Codex OAuth callback port when it could be reserved. Realized
+    /// by the net backend (passt `-t` / gvproxy's expose API), because
     /// `krun_set_port_map` returns `-ENOTSUP` once a net device is added.
-    pub port_maps: Vec<(u16, u16)>,
+    pub port_maps: Vec<PortMap>,
     /// Host-side userspace network backend. A real net device gives the guest its
     /// own netns (so `127.0.0.1` stays guest-internal — no TSI host-loopback
     /// leak); the backend libkrun attaches to differs per platform.
@@ -328,7 +338,11 @@ mod tests {
                 rootfs: PathBuf::new(),
                 cpus: 1,
                 mem_mib: 1,
-                port_maps: vec![(1, 1)],
+                port_maps: vec![PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 1,
+                    guest: 1,
+                }],
                 net: NetSpec::Passt(PasstSpec {
                     bin: PathBuf::from("passt"),
                     sock: PathBuf::from("/run/passt.sock"),

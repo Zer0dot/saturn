@@ -59,8 +59,11 @@ pulldown-cmark = { version = "0.13", default-features = false }
 dioxus-ssr = "0.7.9"
 
 [features]
-default = ["web"]
+default = ["web", "hosted"]
 web = ["dioxus/web"]
+# Edge-terminated Google sign-in on non-loopback hosts. Off = open auth
+# (selfhost image): the display-name form is the only door, on any host.
+hosted = []
 # Verbose dev-time tracing of SSE events + agent state transitions to the
 # browser console. Off by default; enable with `dx serve --features dev-logs`
 # (or `cargo build ... --features dev-logs`) when diagnosing wire/state bugs.

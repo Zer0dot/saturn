@@ -28,6 +28,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo clippy -p saturn-app-client --target wasm32-unknown-unknown -- -D warnings
+      # Open-auth (selfhost) feature set: same gates with `hosted` off.
+      - run: cargo clippy -p saturn-app-server --all-targets --no-default-features -- -D warnings
+      - run: cargo test -p saturn-app-server --no-default-features
+      - run: cargo clippy -p saturn-app-client --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
+      - run: cargo test -p saturn-app-client --no-default-features --features web
 
   runtime:
     name: runtime (fmt/clippy/test)
@@ -35,7 +40,15 @@ jobs:
     defaults:
       run:
         working-directory: saturn
+    # Two feature sets = two sets of runtime test binaries; with debuginfo
+    # they overflow the runner's disk mid `cargo test --no-default-features`.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
+      - name: Free runner disk
+        working-directory: /
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
@@ -47,6 +60,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Open-auth (selfhost) feature set.
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo test --no-default-features
 
   # Third cargo root: neither job above reaches it, so without this its
   # tests never run on a PR.

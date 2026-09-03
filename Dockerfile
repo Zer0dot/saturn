@@ -15,6 +15,10 @@
 #     --tag registry.example.com/app:<sha> \
 #     --platform linux/amd64 \
 #     --push .
+#
+# ghcr/selfhost builds pass SATURN_CARGO_FLAGS=--no-default-features and
+# DX_FLAGS="--no-default-features --features web" (open auth); Fly builds
+# pass neither (hosted auth).
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust + dx WASM builder.
@@ -31,6 +35,9 @@
 FROM rust:1-bookworm AS builder
 
 ENV CARGO_TERM_COLOR=always
+
+ARG SATURN_CARGO_FLAGS=""
+ARG DX_FLAGS=""
 
 # pkg-config + libssl-dev for crates that pull openssl-sys
 # (genai, reqwest in some configs). sqlite is bundled via sqlx / rusqlite
@@ -54,7 +61,7 @@ COPY saturn/ .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/saturn/target,id=saturn-target \
-    cargo build --release --bin saturn \
+    cargo build --release --bin saturn ${SATURN_CARGO_FLAGS} \
     && cp target/release/saturn /usr/local/bin/saturn
 
 # --- Visualizer server-side binaries ---
@@ -63,7 +70,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/visualizer/target,id=viz-target \
-    cargo build --release -p saturn-app-server \
+    cargo build --release -p saturn-app-server ${SATURN_CARGO_FLAGS} \
     && cp target/release/saturn-app-server /usr/local/bin/saturn-app-server
 
 # Edge binaries built separately: the tenant stage must not depend on the
@@ -86,7 +93,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/build/visualizer/target,id=viz-target \
     cd crates/saturn-app-client \
     && rm -rf /build/visualizer/target/dx/saturn-app-client/release/web/public \
-    && dx build --release --platform web \
+    && dx build --release --platform web ${DX_FLAGS} \
     && mkdir -p /app/static/web \
     && cp -R /build/visualizer/target/dx/saturn-app-client/release/web/public /app/static/web/
 

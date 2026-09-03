@@ -38,6 +38,19 @@ pub async fn start_codex_login() -> Result<String, String> {
     Ok(resp.authorize_url)
 }
 
+/// `POST /auth/codex/complete {redirect_url}` — finishes a sign-in whose
+/// redirect landed on this browser's own machine. Verbose: a stale or
+/// declined login is a reason the user must read.
+pub async fn complete_codex_login(redirect_url: &str) -> Result<(), String> {
+    api_call_unit(
+        post(&format!("{BASE_URL}/auth/codex/complete")),
+        Some(&serde_json::json!({ "redirect_url": redirect_url })),
+        "complete_codex_login",
+        true,
+    )
+    .await
+}
+
 pub async fn logout_codex() -> Result<(), String> {
     api_call_unit(
         post(&format!("{BASE_URL}/auth/codex/logout")),

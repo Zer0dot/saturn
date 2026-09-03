@@ -24,7 +24,9 @@ fn post_ask(agent_id: &str, cookie: &str, question: &str) -> Request<Body> {
 #[tokio::test]
 async fn ask_then_list_returns_user_asks_to_agent_with_target_id() {
     let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::mint_signed_session_cookie("user-a");
+    let cookie = crate::common::make_test_cookie(&app, "user-a")
+        .await
+        .unwrap();
     let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
 
     let resp = app
@@ -94,8 +96,12 @@ async fn ask_then_list_returns_user_asks_to_agent_with_target_id() {
 #[tokio::test]
 async fn get_callback_by_id_is_scoped_to_asker() {
     let (app, pool) = crate::common::test_app().await;
-    let cookie_a = crate::common::mint_signed_session_cookie("user-a");
-    let cookie_b = crate::common::mint_signed_session_cookie("user-b");
+    let cookie_a = crate::common::make_test_cookie(&app, "user-a")
+        .await
+        .unwrap();
+    let cookie_b = crate::common::make_test_cookie(&app, "user-b")
+        .await
+        .unwrap();
     let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
 
     let resp = app
@@ -143,7 +149,9 @@ async fn get_callback_by_id_is_scoped_to_asker() {
 #[tokio::test]
 async fn list_callbacks_validates_role_status_and_pagination() {
     let (app, _pool) = crate::common::test_app().await;
-    let cookie = crate::common::mint_signed_session_cookie("user-a");
+    let cookie = crate::common::make_test_cookie(&app, "user-a")
+        .await
+        .unwrap();
 
     assert_eq!(
         app.clone()
@@ -325,7 +333,9 @@ async fn batched_callback_sub_questions_round_trip_and_classifies_as_ask() {
 #[tokio::test]
 async fn alias_asked_returns_array_with_kind() {
     let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::mint_signed_session_cookie("user-a");
+    let cookie = crate::common::make_test_cookie(&app, "user-a")
+        .await
+        .unwrap();
     let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
     assert_eq!(
         app.clone()
@@ -380,7 +390,9 @@ async fn count(app: &axum::Router, uri: &str, cookie: &str) -> usize {
 #[tokio::test]
 async fn list_callbacks_status_filter() {
     let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::mint_signed_session_cookie("user-a");
+    let cookie = crate::common::make_test_cookie(&app, "user-a")
+        .await
+        .unwrap();
     let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
     let cb1 = ask(&app, &agent_x.id, &cookie, "q1").await;
     let _cb2 = ask(&app, &agent_x.id, &cookie, "q2").await;
@@ -409,7 +421,9 @@ async fn list_callbacks_status_filter() {
 #[tokio::test]
 async fn list_callbacks_paginates() {
     let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::mint_signed_session_cookie("user-a");
+    let cookie = crate::common::make_test_cookie(&app, "user-a")
+        .await
+        .unwrap();
     let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
     for i in 0..3 {
         ask(&app, &agent_x.id, &cookie, &format!("q{i}")).await;
@@ -450,7 +464,9 @@ async fn get_callback_by_id_agent_asker_is_canvas_shared() {
     )
     .await
     .unwrap();
-    let viewer = crate::common::mint_signed_session_cookie("some-viewer");
+    let viewer = crate::common::make_test_cookie(&app, "some-viewer")
+        .await
+        .unwrap();
     let resp = app
         .clone()
         .oneshot(get_req(&format!("/api/v1/callbacks/{}", cb.id), &viewer))
@@ -468,7 +484,9 @@ async fn get_callback_by_id_agent_asker_is_canvas_shared() {
 #[tokio::test]
 async fn legacy_asked_surfaces_resolution_fields() {
     let (app, pool) = crate::common::test_app().await;
-    let cookie = crate::common::mint_signed_session_cookie("user-a");
+    let cookie = crate::common::make_test_cookie(&app, "user-a")
+        .await
+        .unwrap();
     let agent_x = crate::common::create_test_agent(&pool, "agent-x", None).await;
     let cb = ask(&app, &agent_x.id, &cookie, "q").await;
     db::fail_callback(&pool, &cb, "message_deleted")

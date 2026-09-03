@@ -63,7 +63,7 @@ pub fn empty_interrupt_map() -> saturn::InterruptMap {
     Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn test_config() -> Config {
+pub fn test_config() -> Config {
     let mut cfg = Config::default();
     cfg.session.secret = Some(TEST_SESSION_SECRET.to_string());
     cfg.credentials.key = Some(TEST_CREDENTIAL_KEY.to_string());
@@ -303,22 +303,26 @@ pub async fn test_app_authed() -> (Router, SqlitePool, String) {
 }
 
 /// Session cookie name on the wire (sync with `saturn::api::auth::COOKIE_NAME`).
+#[cfg(feature = "hosted")]
 pub const SESSION_COOKIE_NAME: &str = "__Host-saturn_session";
 
 /// Mint a signed session cookie without `POST /login` — exercises
 /// `require_auth`'s auto-create branch (HMAC verifies, no `users` row yet).
 /// Value shape is `<identity>:<nonce>` (edge-style, fresh nonce per call).
+#[cfg(feature = "hosted")]
 pub fn mint_signed_session_cookie(id: &str) -> String {
     mint_signed_session_cookie_with_nonce(id, &format!("testnonce{}", rand_suffix()))
 }
 
 /// Same as `mint_signed_session_cookie` but with a caller-pinned nonce, for
 /// revocation/expiry tests that need to target the sessions row.
+#[cfg(feature = "hosted")]
 pub fn mint_signed_session_cookie_with_nonce(id: &str, nonce: &str) -> String {
     mint_signed_session_cookie_raw_value(&format!("{id}:{nonce}"))
 }
 
 /// Sign an arbitrary raw cookie value (e.g. a nonce-less legacy shape).
+#[cfg(feature = "hosted")]
 pub fn mint_signed_session_cookie_raw_value(value: &str) -> String {
     use cookie::{Cookie, CookieJar};
     let key = test_session_key();
@@ -331,6 +335,7 @@ pub fn mint_signed_session_cookie_raw_value(value: &str) -> String {
     format!("{SESSION_COOKIE_NAME}={}", signed.value())
 }
 
+#[cfg(feature = "hosted")]
 fn rand_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -340,7 +345,8 @@ fn rand_suffix() -> String {
 /// Log in a user on an existing router; returns the `Cookie` header value
 /// (multi-user tests / routers built via `test_app_with_events`).
 pub async fn make_test_cookie(app: &Router, display_name: &str) -> Result<String, String> {
-    let body = format!(r#"{{"display_name":"{}"}}"#, display_name);
+    // `existing: true` = "log in as, or create, this name" in both auth modes.
+    let body = format!(r#"{{"display_name":"{}","existing":true}}"#, display_name);
     let resp = app
         .clone()
         .oneshot(
@@ -362,6 +368,6 @@ pub async fn make_test_cookie(app: &Router, display_name: &str) -> Result<String
         .ok_or("no set-cookie header")?
         .to_str()
         .map_err(|e| format!("set-cookie not utf8: {e}"))?;
-    // Take everything up to the first `;` — that's `__Host-saturn_session=<value>`.
+    // Up to the first `;`: `<cookie name>=<value>`, whichever auth mode.
     Ok(set_cookie.split(';').next().unwrap().to_string())
 }

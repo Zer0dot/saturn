@@ -48,19 +48,45 @@ pub fn start_sign_in(
     wasm_bindgen_futures::spawn_local(async move {
         match api::start_codex_login().await {
             Ok(url) => {
-                if open_consent_tab(&url, &mut toasts) {
-                    let _ = waiting.try_write().map(|mut w| *w = true);
-                    if let PollOutcome::TimedOut =
-                        poll_until_connected(status, waiting, reload).await
-                    {
-                        toasts.write().push(
-                            ToastKind::Error,
-                            "ChatGPT sign-in timed out. Try again.".to_string(),
-                        );
-                    }
+                // The login is parked on the runtime whether or not the tab
+                // opened, so the paste box must be offered either way.
+                let _ = waiting.try_write().map(|mut w| *w = true);
+                open_consent_tab(&url, &mut toasts);
+                match poll_until_connected(status, waiting, reload).await {
+                    PollOutcome::TimedOut => toasts.write().push(
+                        ToastKind::Error,
+                        "ChatGPT sign-in timed out. Try again.".to_string(),
+                    ),
+                    PollOutcome::Ended => toasts.write().push(
+                        ToastKind::Error,
+                        "ChatGPT sign-in didn't complete. Start it again.".to_string(),
+                    ),
+                    PollOutcome::Connected | PollOutcome::Abandoned => {}
                 }
             }
             Err(e) => report_api_error(&mut toasts, "Start ChatGPT sign-in", &e),
+        }
+    });
+}
+
+/// The redirect landed on the browser's machine, not Saturn's: the user pastes
+/// the address that tab ended up on and the runtime finishes the exchange.
+/// Clearing `waiting` retires the status poll without a timeout toast.
+pub fn complete_sign_in(
+    redirect_url: String,
+    mut redirect: Signal<String>,
+    mut waiting: Signal<bool>,
+    mut reload: Signal<u32>,
+    mut toasts: Signal<ToastState>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        match api::complete_codex_login(&redirect_url).await {
+            Ok(()) => {
+                let _ = redirect.try_write().map(|mut r| r.clear());
+                let _ = waiting.try_write().map(|mut w| *w = false);
+                let _ = reload.try_write().map(|mut r| *r += 1);
+            }
+            Err(e) => report_api_error(&mut toasts, "Complete ChatGPT sign-in", &e),
         }
     });
 }
@@ -101,13 +127,20 @@ async fn poll_until_connected(
             return PollOutcome::Abandoned;
         }
         if let Ok(Some(s)) = api::fetch_codex_status().await {
-            if login_landed(&s) {
-                if status.try_write().map(|mut w| *w = Some(s)).is_err() {
-                    return PollOutcome::Abandoned;
+            match poll_verdict(&s) {
+                Verdict::Connected => {
+                    if status.try_write().map(|mut w| *w = Some(s)).is_err() {
+                        return PollOutcome::Abandoned;
+                    }
+                    let _ = waiting.try_write().map(|mut w| *w = false);
+                    let _ = reload.try_write().map(|mut r| *r += 1);
+                    return PollOutcome::Connected;
                 }
-                let _ = waiting.try_write().map(|mut w| *w = false);
-                let _ = reload.try_write().map(|mut r| *r += 1);
-                return PollOutcome::Connected;
+                Verdict::Ended => {
+                    let _ = waiting.try_write().map(|mut w| *w = false);
+                    return PollOutcome::Ended;
+                }
+                Verdict::Keep => {}
             }
         }
     }
@@ -122,10 +155,30 @@ fn login_landed(s: &CodexStatus) -> bool {
     s.connected && !s.needs_relogin
 }
 
-/// Why the poll stopped; only `TimedOut` owes the user an explanation.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Connected,
+    /// The runtime no longer holds the login and nothing landed: it was
+    /// declined, went stale, or the exchange failed. Polling on is pointless.
+    Ended,
+    Keep,
+}
+
+fn poll_verdict(s: &CodexStatus) -> Verdict {
+    if login_landed(s) {
+        Verdict::Connected
+    } else if !s.pending_login {
+        Verdict::Ended
+    } else {
+        Verdict::Keep
+    }
+}
+
+/// Why the poll stopped; `TimedOut` and `Ended` owe the user an explanation.
 enum PollOutcome {
     Connected,
     TimedOut,
+    Ended,
     Abandoned,
 }
 
@@ -139,6 +192,26 @@ mod tests {
             needs_relogin,
             ..Default::default()
         }
+    }
+
+    fn pending(connected: bool, needs_relogin: bool) -> CodexStatus {
+        CodexStatus {
+            pending_login: true,
+            ..status(connected, needs_relogin)
+        }
+    }
+
+    /// A poll keeps waiting only while the runtime still holds the login;
+    /// a dropped login (declined, stale, failed exchange) ends it without
+    /// burning the full timeout.
+    #[test]
+    fn poll_stops_when_the_runtime_drops_the_login() {
+        assert_eq!(poll_verdict(&pending(false, false)), Verdict::Keep);
+        assert_eq!(poll_verdict(&status(false, false)), Verdict::Ended);
+        assert_eq!(poll_verdict(&status(true, false)), Verdict::Connected);
+        // Re-login: still connected on the old credential while it waits.
+        assert_eq!(poll_verdict(&pending(true, true)), Verdict::Keep);
+        assert_eq!(poll_verdict(&status(true, true)), Verdict::Ended);
     }
 
     #[test]

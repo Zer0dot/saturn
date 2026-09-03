@@ -139,6 +139,7 @@ fn friendly_rename_error(err: &crate::net::api::AuthError) -> String {
             // Server error body is already user-readable; surface verbatim.
             msg.clone()
         }
+        AuthError::NameExists(_) => "That name is taken.".into(),
         AuthError::Network(_) => "Couldn't save — try again.".into(),
     }
 }

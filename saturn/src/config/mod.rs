@@ -63,6 +63,7 @@ pub struct Config {
     #[serde(default)]
     pub session: SessionConfig,
     /// Hosted-tenant binding: owner identity + edge-transit proof secret.
+    #[cfg(feature = "hosted")]
     #[serde(default)]
     pub tenant: TenantConfig,
     #[serde(default)]

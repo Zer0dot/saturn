@@ -64,6 +64,9 @@ pub struct CodexStatus {
     pub plan: Option<String>,
     #[serde(default)]
     pub needs_relogin: bool,
+    /// A login is parked on the runtime; the paste box stays offered.
+    #[serde(default)]
+    pub pending_login: bool,
     #[serde(default)]
     pub models: Vec<String>,
 }

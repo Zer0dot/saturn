@@ -7,18 +7,20 @@ use crate::models::User;
 struct ApiErrorBody {
     #[serde(default)]
     error: String,
-    #[allow(dead_code)]
     #[serde(default)]
     code: String,
 }
 
-/// `POST /login {display_name, timezone?}` — creates/fetches the user, sets the
-/// session cookie. `timezone` omitted → server keeps any previously-stored value.
-pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, AuthError> {
-    let mut body = serde_json::json!({ "display_name": display_name });
-    if let Some(tz) = timezone {
-        body["timezone"] = serde_json::Value::String(tz.to_string());
-    }
+/// `POST /login {display_name, timezone?, existing?}` — creates/fetches the
+/// user, sets the identity cookie. `timezone` omitted → server keeps any
+/// previously-stored value. `existing` confirms reusing a taken name (open
+/// auth answers `409 name_exists` without it; hosted ignores the flag).
+pub async fn login(
+    display_name: &str,
+    timezone: Option<&str>,
+    existing: bool,
+) -> Result<User, AuthError> {
+    let body = login_body(display_name, timezone, existing);
     let resp = post(&format!("{BASE_URL}/login"))
         .json(&body)
         .map_err(|e| AuthError::Network(format!("login serialize failed: {e}")))?
@@ -33,17 +35,40 @@ pub async fn login(display_name: &str, timezone: Option<&str>) -> Result<User, A
             .await
             .map_err(|e| AuthError::Network(format!("login parse failed: {e}")));
     }
-    if status == 400 {
-        let msg = resp
-            .json::<ApiErrorBody>()
-            .await
-            .map(|b| b.error)
-            .unwrap_or_else(|_| "invalid display name".to_string());
-        return Err(AuthError::InvalidDisplayName(msg));
+    if status == 400 || status == 409 {
+        let body = resp.json::<ApiErrorBody>().await.ok();
+        return Err(classify_login_rejection(status, body, display_name));
     }
     Err(AuthError::Network(format!(
         "login returned status {status}"
     )))
+}
+
+/// `existing` is sent explicitly: a first submit must say `false`, or the
+/// server would silently log into a taken name instead of asking.
+fn login_body(display_name: &str, timezone: Option<&str>, existing: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({ "display_name": display_name, "existing": existing });
+    if let Some(tz) = timezone {
+        body["timezone"] = serde_json::Value::String(tz.to_string());
+    }
+    body
+}
+
+/// 409 `name_exists` carries the taken name; every other 400/409 is a
+/// user-readable reason (`invalid_display_name`, agent-title `name_collision`).
+fn classify_login_rejection(
+    status: u16,
+    body: Option<ApiErrorBody>,
+    display_name: &str,
+) -> AuthError {
+    match body {
+        Some(b) if status == 409 && b.code == "name_exists" => {
+            AuthError::NameExists(display_name.trim().to_string())
+        }
+        Some(b) => AuthError::InvalidDisplayName(b.error),
+        None if status == 409 => AuthError::InvalidDisplayName("that name is taken".to_string()),
+        None => AuthError::InvalidDisplayName("invalid display name".to_string()),
+    }
 }
 
 /// `PUT /me/display-name {display_name}` — rename current user (e.g. an OAuth
@@ -196,7 +221,66 @@ pub async fn fetch_users() -> Result<Vec<User>, AuthError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_transient_gateway, FETCH_ME_STATUS_PREFIX};
+    use super::FETCH_ME_STATUS_PREFIX;
+    use super::{
+        classify_login_rejection, is_transient_gateway, login_body, ApiErrorBody, AuthError,
+    };
+
+    #[test]
+    fn first_submit_sends_existing_false_and_omits_a_missing_timezone() {
+        let body = login_body("ada", None, false);
+        assert_eq!(body["display_name"], "ada");
+        assert_eq!(body["existing"], false);
+        assert!(body.get("timezone").is_none());
+    }
+
+    #[test]
+    fn confirmed_submit_sends_existing_true_and_the_timezone() {
+        let body = login_body("ada", Some("Europe/Berlin"), true);
+        assert_eq!(body["existing"], true);
+        assert_eq!(body["timezone"], "Europe/Berlin");
+    }
+
+    fn body(code: &str, error: &str) -> Option<ApiErrorBody> {
+        Some(ApiErrorBody {
+            error: error.to_string(),
+            code: code.to_string(),
+        })
+    }
+
+    #[test]
+    fn name_exists_409_carries_the_taken_name() {
+        match classify_login_rejection(
+            409,
+            body("name_exists", "a user named 'ada' exists"),
+            " ada ",
+        ) {
+            AuthError::NameExists(name) => assert_eq!(name, "ada"),
+            other => panic!("expected NameExists, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_rejections_surface_the_server_reason() {
+        for (status, code) in [(409, "name_collision"), (400, "invalid_display_name")] {
+            match classify_login_rejection(status, body(code, "reason"), "x") {
+                AuthError::InvalidDisplayName(msg) => assert_eq!(msg, "reason"),
+                other => panic!("expected InvalidDisplayName, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unparseable_rejection_bodies_get_a_generic_reason() {
+        assert!(matches!(
+            classify_login_rejection(409, None, "x"),
+            AuthError::InvalidDisplayName(m) if m == "that name is taken"
+        ));
+        assert!(matches!(
+            classify_login_rejection(400, None, "x"),
+            AuthError::InvalidDisplayName(m) if m == "invalid display name"
+        ));
+    }
 
     #[test]
     fn gateway_statuses_are_transient() {

@@ -5,6 +5,7 @@
 //! a detached forked child, and every failure path just leaves the (already
 //! printed) URL for the user.
 
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 /// Health-poll budget for the detached opener — matches the boot health wait, so
@@ -20,7 +21,7 @@ const OPEN_INTERVAL: Duration = Duration::from_secs(2);
 /// the namespace the process is uid 0, and browsers refuse to launch as root — so
 /// a post-namespace open would silently fail. The child waits for health then
 /// opens; the parent returns immediately and goes on to boot the VM.
-pub fn open_when_healthy(url: &str, port: u16, no_open_flag: bool) {
+pub fn open_when_healthy(url: &str, bind: Ipv4Addr, port: u16, no_open_flag: bool) {
     if !should_open_browser(no_open_flag, |k| std::env::var(k).ok(), is_wsl()) {
         return;
     }
@@ -28,7 +29,7 @@ pub fn open_when_healthy(url: &str, port: u16, no_open_flag: bool) {
     // process is single-threaded here; the child only polls + opens, then exits.
     match unsafe { libc::fork() } {
         0 => {
-            if crate::health::wait_healthy(port, "/health", OPEN_TIMEOUT, OPEN_INTERVAL) {
+            if crate::health::wait_healthy(bind, port, "/health", OPEN_TIMEOUT, OPEN_INTERVAL) {
                 let _ = open::that_detached(url);
             }
             std::process::exit(0);

@@ -6,6 +6,9 @@
 # is unchanged and unaffected — both invoke the same Dockerfile, only the
 # destination registry + tags differ.
 #
+# The ghcr image is built open-auth (--no-default-features): no Google
+# login, no signed session cookie — see the Dockerfile build-args below.
+#
 # On-demand only (manual dispatch, or called by selfhost-release.yml): image
 # builds are ~15-25 min (the Dockerfile's RUN --mount=type=cache mounts are
 # NOT persisted by the type=gha layer cache, so every run is a cold Rust +
@@ -102,6 +105,10 @@ jobs:
           # registry path (fly-deploy.yml, no --target → full image).
           target: tenant
           platforms: linux/${{ matrix.arch }}
+          # Open auth (selfhost): no Google, no signed session cookie.
+          build-args: |
+            SATURN_CARGO_FLAGS=--no-default-features
+            DX_FLAGS=--no-default-features --features web
           # push-by-digest: no tag lands here; the merge job tags the manifest.
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           # Baked per-arch, so it survives the merge job's manifest-only retag;

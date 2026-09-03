@@ -751,7 +751,8 @@ async fn try_up(a: &Args, dir: PathBuf) -> Result<()> {
 async fn login(api_port: u16) -> Result<String> {
     let resp = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{api_port}/api/v1/login"))
-        .json(&json!({ "display_name": "harness" }))
+        // existing: open auth 409s a taken name; hosted ignores the field.
+        .json(&json!({ "display_name": "harness", "existing": true }))
         .send()
         .await
         .context("POST /login")?;

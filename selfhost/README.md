@@ -70,6 +70,27 @@ Saturn on `:3000`, or a stray `dx serve`) — otherwise the host process would
 shadow the guest and serve host data on the Saturn tab. Stop the conflicting
 process or pass `--port <free port>`.
 
+### Remote access (`--bind`)
+
+The forward binds `127.0.0.1` by default, so only this host can reach it. Bind
+it to a non-loopback address (e.g. your Tailscale IP, or `0.0.0.0` for every
+interface) to reach Saturn from another machine — the loopback forward stays
+bound too, so `http://localhost:<port>` keeps working on this host either way:
+
+```sh
+saturn up --bind 0.0.0.0        # or your interface IP; env: SATURN_BIND
+```
+
+Then open `http://<that address>:<port>` from the other machine. **Saturn has
+no authentication** — anyone who can reach `bind:port` can use it, so only bind
+off loopback on a network you already trust (e.g. a Tailscale tailnet).
+
+ChatGPT (Codex) sign-in from that other machine: OpenAI redirects the consent
+tab to `localhost:1455`, which is the *browser's* machine, so the tab shows a
+connection error. Copy that tab's address and paste it into the "Complete" box
+under Settings → Providers — it appears there while a sign-in is pending —
+and Saturn finishes the sign-in from it.
+
 ### Local workspace mounts (`--mount`)
 
 By default the guest sees no host files — agents work inside the isolated `/data`

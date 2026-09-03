@@ -1647,6 +1647,7 @@ async fn graph_includes_avatar_path() {
     assert!(node(&bare.id)["avatar_path"].is_null());
 }
 
+#[cfg(feature = "hosted")]
 #[tokio::test]
 async fn login_creates_new_user() {
     let (app, _pool) = test_app().await;
@@ -1677,6 +1678,7 @@ async fn login_creates_new_user() {
     assert!(body["id"].is_string());
 }
 
+#[cfg(feature = "hosted")]
 #[tokio::test]
 async fn login_returns_existing_user() {
     let (app, _pool) = test_app().await;
@@ -1829,6 +1831,7 @@ async fn me_returns_current_user() {
     assert_eq!(body["display_name"], "test_user");
 }
 
+#[cfg(feature = "hosted")]
 #[tokio::test]
 async fn logout_clears_cookie() {
     let (app, _pool, cookie) = test_app_authed().await;

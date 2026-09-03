@@ -205,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Fail boot on a malformed edge-proof secret rather than panicking a
     // request path or silently 403ing the fleet at runtime.
+    #[cfg(feature = "hosted")]
     if let Err(msg) = config.tenant.validate_edge_proof() {
         eprintln!("FATAL: invalid SATURN_TENANT__EDGE_PROOF: {msg}");
         std::process::exit(1);

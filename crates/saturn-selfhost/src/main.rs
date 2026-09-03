@@ -23,6 +23,7 @@ mod secrets;
 mod selfupdate;
 mod userns;
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -42,6 +43,11 @@ struct Cli {
     /// Host port forwarded to the guest (overrides SATURN_PORT).
     #[arg(long, global = true)]
     port: Option<u16>,
+    /// Host address the app port binds on (overrides SATURN_BIND; default
+    /// 127.0.0.1). Non-loopback exposes an unauthenticated Saturn to that
+    /// network.
+    #[arg(long, global = true)]
+    bind: Option<Ipv4Addr>,
     /// OCI image to pull and boot (overrides SATURN_IMAGE).
     #[arg(long, global = true)]
     image: Option<String>,
@@ -140,6 +146,7 @@ fn main() -> Result<()> {
         cli.max_concurrent,
         cli.data_size_gib,
         cli.no_codex_oauth,
+        cli.bind,
     )?;
 
     // After cfg resolution: the record lives beside the rootfs the cfg locates.
@@ -172,11 +179,7 @@ fn main() -> Result<()> {
                     // must launch as the real user, because inside the namespace we
                     // are uid 0 and browsers refuse to run as root. The child waits
                     // for health, the parent boots the VM.
-                    browser::open_when_healthy(
-                        &format!("http://localhost:{}", cfg.port),
-                        cfg.port,
-                        cli.no_open,
-                    );
+                    browser::open_when_healthy(&cfg.app_url(), cfg.bind, cfg.port, cli.no_open);
                     userns::reenter()?;
                     commands::up(&cfg)
                 }
@@ -223,6 +226,12 @@ mod tests {
     fn max_concurrent_flag_parses() {
         let cli = super::Cli::try_parse_from(["saturn", "up", "--max-concurrent", "10"]).unwrap();
         assert_eq!(cli.max_concurrent, Some(10));
+    }
+
+    #[test]
+    fn bind_flag_parses() {
+        let cli = super::Cli::try_parse_from(["saturn", "up", "--bind", "0.0.0.0"]).unwrap();
+        assert_eq!(cli.bind, Some(std::net::Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]

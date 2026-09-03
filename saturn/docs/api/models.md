@@ -12,15 +12,19 @@
 
 ## Authentication
 
-**All endpoints except `POST /login` require a valid session cookie.** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`.
+**Two build modes.** Hosted (default cargo features) uses a signed session cookie; open (`--no-default-features`, the selfhost image) uses a plain id cookie with no server-side session state. **All endpoints except `POST /login` require a valid identity cookie in either mode.** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`.
 
-The session cookie is `__Host-saturn_session`, HTTP-only, signed with HMAC-SHA256 (key derived from `SATURN_SESSION__SECRET` on the server). The signed value is `<identity>:<nonce>` — the nonce keys a server-side session row, so logout revokes the session everywhere and sessions expire (7d idle / 30d absolute). Clients never construct or read this cookie directly — the browser handles it automatically once `POST /login` returns.
+**Hosted mode:** the cookie is `__Host-saturn_session`, HTTP-only, signed with HMAC-SHA256 (key derived from `SATURN_SESSION__SECRET` on the server). The signed value is `<identity>:<nonce>` — the nonce keys a server-side session row, so logout revokes the session everywhere and sessions expire (7d idle / 30d absolute).
 
-**Visualizer / browser client requirements:**
+**Open mode:** the cookie is `saturn_user=<user uuid>` — plain, unsigned, `HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000` (400 days), no `Secure`, no `__Host-` prefix, no session rows, no revocation. `require_auth` just looks the id up in `users`. The network is the trust boundary — user ids are already public via `GET /users`, so the cookie is a name tag, not a credential.
+
+Clients never construct or read either cookie directly — the browser handles it automatically once `POST /login` returns.
+
+**Visualizer / browser client requirements (both modes):**
 - All `fetch` calls to Saturn must use `credentials: 'include'`
 - All `EventSource` connections must use `withCredentials: true`
-- The visualizer must serve from `http://localhost` or `http://127.0.0.1` for CORS to allow the request (any port is fine)
-- The cookie is `SameSite=Lax`, `Path=/`, `Secure` (the `__Host-` prefix requires it; localhost is a secure context, so plain-HTTP local dev still works)
+- Cross-origin calls (no proxy in front — e.g. `dx serve` on `:8080` talking to `:3000`) are CORS-allowed only from `http://localhost` / `http://127.0.0.1` origins, in both modes. Behind Caddy the app is same-origin, so any hostname works
+- The open `saturn_user` cookie has no `Secure` flag, so plain-HTTP non-localhost origins (VPN/LAN IPs) work; the hosted `__Host-` cookie requires a secure context (localhost or HTTPS)
 
 **Example (TypeScript):**
 ```ts

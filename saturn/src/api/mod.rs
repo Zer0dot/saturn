@@ -339,17 +339,19 @@ pub fn router(state: AppState) -> Router {
 
     // GitHub OAuth callback is deliberately public: it resolves the session
     // itself, redirecting on missing/stale session instead of a raw 401 JSON.
-    // Edge-transit proof gates ALL of /api/v1 (public routes included) when
-    // configured; /webhooks stays outside (URL-token auth, no edge cookie).
     let api = Router::new()
         .merge(auth::public_routes())
         .merge(auth_github::public_routes())
         .merge(authed)
-        .layer(DefaultBodyLimit::max(1_048_576)) // /api/v1 ceiling: 1MB
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_edge_proof,
-        ));
+        // /api/v1 ceiling: 1MB
+        .layer(DefaultBodyLimit::max(1_048_576));
+    // Edge-transit proof gates ALL of /api/v1 (public routes included) when
+    // configured; /webhooks stays outside (URL-token auth, no edge cookie).
+    #[cfg(feature = "hosted")]
+    let api = api.layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::require_edge_proof,
+    ));
 
     // `/webhooks/{token}` is public, outside `/api/v1`: external senders
     // can't carry cookies, so auth is the URL token; module caps body at 64KB.

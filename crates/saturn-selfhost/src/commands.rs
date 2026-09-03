@@ -5,6 +5,7 @@
 //! that they have no backend).
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use anyhow::Result;
 use crate::config::Config;
 use crate::health;
 use crate::runtime::{
-    host_runtime, BootEnv, Disk, GvproxySpec, Mount, NetSpec, PasstSpec, Runtime, VmSpec,
+    host_runtime, BootEnv, Disk, GvproxySpec, Mount, NetSpec, PasstSpec, PortMap, Runtime, VmSpec,
 };
 use crate::secrets::Secrets;
 
@@ -42,8 +43,9 @@ const CODEX_CALLBACK_PORT: u16 = 1455;
 pub(crate) fn build_vm_spec(cfg: &Config, secrets: &Secrets, rootfs: &Path) -> VmSpec {
     let mut cfg = cfg.clone();
     // Short-circuit: don't probe the port when the feature is already off.
-    cfg.codex_oauth = cfg.codex_oauth
-        && codex_survives_port_check(true, crate::health::port_in_use(CODEX_CALLBACK_PORT));
+    let port_busy = crate::health::port_in_use(Ipv4Addr::LOCALHOST, CODEX_CALLBACK_PORT)
+        == crate::health::PortProbe::Busy;
+    cfg.codex_oauth = cfg.codex_oauth && codex_survives_port_check(true, port_busy);
     build_vm_spec_for(&cfg, secrets, rootfs, std::env::consts::OS)
 }
 
@@ -61,13 +63,50 @@ fn codex_survives_port_check(enabled: bool, port_busy: bool) -> bool {
     enabled
 }
 
-/// The app forward, plus the Codex callback when the sign-in is enabled.
-/// Same port on both sides: OpenAI redirects the browser to `localhost:1455`,
-/// and the guest listener has to be what answers there.
-fn codex_port_maps(cfg: &Config) -> Vec<(u16, u16)> {
-    let mut maps = vec![(cfg.port, GUEST_PORT)];
+/// App forward(s): loopback always, plus `cfg.bind` when it is any other
+/// concrete address (`127.0.0.2` included — `is_loopback()` is too wide).
+/// `bind` is not persisted, so every later bare command probes loopback;
+/// keeping that forward regardless of `--bind` is what makes them correct.
+/// Unspecified (`0.0.0.0`) already listens everywhere: a single entry.
+fn app_port_maps(cfg: &Config) -> Vec<PortMap> {
+    if cfg.bind.is_unspecified() {
+        return vec![PortMap {
+            bind: cfg.bind,
+            host: cfg.port,
+            guest: GUEST_PORT,
+        }];
+    }
+    let loopback = PortMap {
+        bind: Ipv4Addr::LOCALHOST,
+        host: cfg.port,
+        guest: GUEST_PORT,
+    };
+    if cfg.bind == Ipv4Addr::LOCALHOST {
+        vec![loopback]
+    } else {
+        vec![
+            loopback,
+            PortMap {
+                bind: cfg.bind,
+                host: cfg.port,
+                guest: GUEST_PORT,
+            },
+        ]
+    }
+}
+
+/// The app forward(s), plus the Codex callback when the sign-in is enabled.
+/// The callback ALWAYS binds loopback, same port on both sides: OpenAI
+/// redirects the browser to `localhost:1455`, so the guest listener has to be
+/// what answers there regardless of where the app itself is exposed.
+fn codex_port_maps(cfg: &Config) -> Vec<PortMap> {
+    let mut maps = app_port_maps(cfg);
     if codex_enabled(cfg) {
-        maps.push((CODEX_CALLBACK_PORT, CODEX_CALLBACK_PORT));
+        maps.push(PortMap {
+            bind: Ipv4Addr::LOCALHOST,
+            host: CODEX_CALLBACK_PORT,
+            guest: CODEX_CALLBACK_PORT,
+        });
     }
     maps
 }
@@ -526,6 +565,24 @@ fn mount_warning(m: &Mount) -> String {
     )
 }
 
+/// Non-loopback bind exposes an unauthenticated Saturn beyond this host, at an
+/// address `app_url()` (fixed at `localhost`) doesn't advertise — the one
+/// boot-time warning line for that case, `None` on the loopback default.
+fn bind_exposure_warning(bind: Ipv4Addr, port: u16) -> Option<String> {
+    if bind.is_loopback() {
+        return None;
+    }
+    let reach = if bind.is_unspecified() {
+        format!("on every interface (http://<this host's ip>:{port})")
+    } else {
+        format!("at http://{bind}:{port}")
+    };
+    Some(format!(
+        "warning: --bind {bind} — Saturn is also reachable {reach} with no \
+         authentication; anyone on that network can use it."
+    ))
+}
+
 /// Boot health-poll budget. Cold boot + Saturn migrations + Caddy can take a
 /// while on first run.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
@@ -543,24 +600,50 @@ pub enum Precheck {
 pub fn precheck_up(cfg: &Config) -> Result<Precheck> {
     let rt = host_runtime(cfg);
     if rt.is_running() {
-        println!("already running → http://localhost:{}", cfg.port);
+        println!("already running → {}", cfg.app_url());
         return Ok(Precheck::AlreadyRunning);
     }
     // Fail fast on a busy port before the expensive pull: booting onto a taken
     // port would hang the health wait, and — because passt forwards the host port
     // straight into the guest — a stray host-loopback listener there (e.g. a dev
     // `./dev.sh` Saturn on :3000, or a `dx serve`) would shadow the guest and
-    // serve host data on the Saturn tab. Refuse with the fix.
-    if health::port_in_use(cfg.port) {
-        anyhow::bail!(
-            "port {p} is already held by a host process — stop it (e.g. the local \
-             dev stack on :{p}) or boot on another port with `--port <free port>`. \
-             The guest's port is forwarded from this host port, so a conflicting \
-             host-loopback listener would shadow the microVM.",
-            p = cfg.port
-        );
+    // serve host data on the Saturn tab. Every address this boot would forward
+    // the app port on (loopback always, plus a non-loopback `--bind`) must be
+    // probed, or a stray listener on the un-probed one shadows the guest.
+    for bind in precheck_probe_addrs(cfg) {
+        match health::port_in_use(bind, cfg.port) {
+            health::PortProbe::Free => {}
+            health::PortProbe::Busy => anyhow::bail!(
+                "port {p} is already held by a host process on {bind} — stop it \
+                 (e.g. the local dev stack on :{p}) or boot on another port with \
+                 `--port <free port>`. The guest's port is forwarded from this \
+                 host port, so a conflicting host-loopback listener would shadow \
+                 the microVM.",
+                p = cfg.port
+            ),
+            health::PortProbe::Privileged => anyhow::bail!(
+                "port {p} needs root to bind on this host; pick a port above \
+                 1023 with `--port <port>`",
+                p = cfg.port
+            ),
+            health::PortProbe::Unassignable => anyhow::bail!(
+                "address {bind} is not assigned to this host (SATURN_BIND / \
+                 --bind); pick an interface address that exists"
+            ),
+        }
     }
     Ok(Precheck::Proceed)
+}
+
+/// Every address the app port will be bound on, plus loopback for a wildcard
+/// bind: BSD/macOS `SO_REUSEADDR` lets `0.0.0.0` coexist with a loopback
+/// listener that would then shadow the guest.
+fn precheck_probe_addrs(cfg: &Config) -> Vec<Ipv4Addr> {
+    let mut addrs: Vec<Ipv4Addr> = app_port_maps(cfg).iter().map(|m| m.bind).collect();
+    if cfg.bind.is_unspecified() {
+        addrs.push(Ipv4Addr::LOCALHOST);
+    }
+    addrs
 }
 
 /// Pull (if needed), boot the microVM, wait for health, print the URL.
@@ -607,18 +690,29 @@ pub fn up(cfg: &Config) -> Result<()> {
         return Err(e);
     }
 
-    println!("booting — waiting for http://localhost:{}…", cfg.port);
+    if let Some(w) = bind_exposure_warning(cfg.bind, cfg.port) {
+        eprintln!("{w}");
+    }
+    println!("booting — waiting for {}…", cfg.app_url());
     // Remove the staged env AND (macOS) the block image once the guest has read
     // them, on the healthy and the timed-out path alike.
     let healthy = await_health_then_cleanup(
         &cfg.boot_dir(),
-        || health::wait_healthy(cfg.port, "/health", HEALTH_TIMEOUT, HEALTH_INTERVAL),
+        || {
+            health::wait_healthy(
+                cfg.bind,
+                cfg.port,
+                "/health",
+                HEALTH_TIMEOUT,
+                HEALTH_INTERVAL,
+            )
+        },
         |dir| scrub_boot_secrets(dir, &boot_env_image),
     );
     if healthy {
         // The browser opener was already forked (before the user-namespace switch)
         // and is waiting on this same health signal — nothing to launch here.
-        println!("up → http://localhost:{}", cfg.port);
+        println!("up → {}", cfg.app_url());
         Ok(())
     } else {
         anyhow::bail!(
@@ -718,10 +812,10 @@ pub fn status(cfg: &Config) -> Result<()> {
     let rt = host_runtime(cfg);
     let running = rt.is_running();
     println!("status   : {}", running_label(running));
-    println!("url      : http://localhost:{}", cfg.port);
+    println!("url      : {}", cfg.app_url());
     // One-shot live probe — a pidfile can be "running" while the guest is mid-boot
     // or wedged, so report what the port actually answers right now.
-    let healthy = health::is_healthy(cfg.port, "/health");
+    let healthy = health::is_healthy(cfg.bind, cfg.port, "/health");
     println!("health   : {}", health_label(healthy));
     println!("data dir : {}", cfg.data_dir.display());
     for m in &cfg.mounts {
@@ -1023,6 +1117,7 @@ mod tests {
     fn test_cfg() -> Config {
         Config {
             port: 9000,
+            bind: Ipv4Addr::LOCALHOST,
             data_dir: PathBuf::from("/home/u/.saturn"),
             secrets_file: PathBuf::from("/home/u/.config/saturn-selfhost/secrets.env"),
             // Never a real path: precheck reads run_dir's pidfile, so a live
@@ -1184,17 +1279,129 @@ mod tests {
     #[test]
     fn spec_maps_host_port_to_guest_8080() {
         let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-        assert_eq!(spec.port_maps[0], (9000, 8080));
+        assert_eq!(
+            spec.port_maps[0],
+            PortMap {
+                bind: Ipv4Addr::LOCALHOST,
+                host: 9000,
+                guest: 8080
+            }
+        );
     }
 
     #[test]
     fn codex_sign_in_adds_the_registered_callback_forward_and_env() {
         let spec = build_vm_spec_for(&test_cfg(), &fixed_secrets(), Path::new("/rootfs"), "linux");
-        assert_eq!(spec.port_maps, vec![(9000, 8080), (1455, 1455)]);
+        assert_eq!(
+            spec.port_maps,
+            vec![
+                PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 9000,
+                    guest: 8080
+                },
+                PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 1455,
+                    guest: 1455
+                },
+            ]
+        );
         assert!(spec
             .env
             .iter()
             .any(|(k, v)| k == "SATURN_SELFHOST__CODEX_OAUTH" && v == "true"));
+    }
+
+    /// The Codex callback forward is fixed by OpenAI's client registration to
+    /// `localhost:1455` — it must never follow a non-loopback app bind.
+    #[test]
+    fn codex_forward_stays_loopback_when_app_bind_is_unspecified() {
+        let cfg = Config {
+            bind: Ipv4Addr::UNSPECIFIED,
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert_eq!(
+            spec.port_maps,
+            vec![
+                PortMap {
+                    bind: Ipv4Addr::UNSPECIFIED,
+                    host: 9000,
+                    guest: 8080
+                },
+                PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 1455,
+                    guest: 1455
+                },
+            ]
+        );
+    }
+
+    /// `bind` isn't persisted, so a later bare command always defaults back to
+    /// loopback — the loopback forward must stay up under a non-loopback
+    /// `--bind`, or that later probe reads a live guest as down.
+    #[test]
+    fn non_loopback_bind_adds_a_forward_without_dropping_loopback() {
+        let cfg = Config {
+            bind: Ipv4Addr::new(192, 168, 1, 10),
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert_eq!(
+            spec.port_maps,
+            vec![
+                PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 9000,
+                    guest: 8080
+                },
+                PortMap {
+                    bind: Ipv4Addr::new(192, 168, 1, 10),
+                    host: 9000,
+                    guest: 8080
+                },
+                PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 1455,
+                    guest: 1455
+                },
+            ]
+        );
+    }
+
+    /// `127.0.0.2` is loopback-range but not the exact address `status`/
+    /// `precheck_up` probe — it needs its own forward alongside 127.0.0.1, and
+    /// (being loopback) no exposure warning.
+    #[test]
+    fn other_loopback_bind_adds_a_forward_and_warns_not() {
+        let cfg = Config {
+            bind: Ipv4Addr::new(127, 0, 0, 2),
+            ..test_cfg()
+        };
+        let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
+        assert_eq!(
+            spec.port_maps,
+            vec![
+                PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 9000,
+                    guest: 8080
+                },
+                PortMap {
+                    bind: Ipv4Addr::new(127, 0, 0, 2),
+                    host: 9000,
+                    guest: 8080
+                },
+                PortMap {
+                    bind: Ipv4Addr::LOCALHOST,
+                    host: 1455,
+                    guest: 1455
+                },
+            ]
+        );
+        assert!(bind_exposure_warning(cfg.bind, cfg.port).is_none());
     }
 
     /// Duplicate host ports make passt/gvproxy refuse to start, so the app
@@ -1207,7 +1414,14 @@ mod tests {
             ..test_cfg()
         };
         let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
-        assert_eq!(spec.port_maps, vec![(1455, 8080)]);
+        assert_eq!(
+            spec.port_maps,
+            vec![PortMap {
+                bind: Ipv4Addr::LOCALHOST,
+                host: 1455,
+                guest: 8080
+            }]
+        );
         assert!(!spec
             .env
             .iter()
@@ -1223,7 +1437,14 @@ mod tests {
             ..test_cfg()
         };
         let spec = build_vm_spec_for(&cfg, &fixed_secrets(), Path::new("/rootfs"), "linux");
-        assert_eq!(spec.port_maps, vec![(9000, 8080)]);
+        assert_eq!(
+            spec.port_maps,
+            vec![PortMap {
+                bind: Ipv4Addr::LOCALHOST,
+                host: 9000,
+                guest: 8080
+            }]
+        );
         assert!(!spec
             .env
             .iter()
@@ -1252,12 +1473,14 @@ mod tests {
             ..test_cfg()
         };
         let forwards = |spec: &VmSpec| {
-            spec.port_maps
-                .contains(&(CODEX_CALLBACK_PORT, CODEX_CALLBACK_PORT))
-                && spec
-                    .env
-                    .iter()
-                    .any(|(k, v)| k == "SATURN_SELFHOST__CODEX_OAUTH" && v == "true")
+            spec.port_maps.contains(&PortMap {
+                bind: Ipv4Addr::LOCALHOST,
+                host: CODEX_CALLBACK_PORT,
+                guest: CODEX_CALLBACK_PORT,
+            }) && spec
+                .env
+                .iter()
+                .any(|(k, v)| k == "SATURN_SELFHOST__CODEX_OAUTH" && v == "true")
         };
 
         let held = std::net::TcpListener::bind(("127.0.0.1", CODEX_CALLBACK_PORT)).ok();
@@ -1876,6 +2099,19 @@ mod tests {
     }
 
     #[test]
+    fn bind_exposure_warning_fires_only_off_loopback() {
+        assert!(bind_exposure_warning(Ipv4Addr::LOCALHOST, 8080).is_none());
+        let w = bind_exposure_warning(Ipv4Addr::UNSPECIFIED, 8080).unwrap();
+        assert!(w.contains("--bind 0.0.0.0"));
+        assert!(w.contains("every interface"));
+        assert!(w.contains(":8080"));
+        assert!(w.contains("no authentication"));
+        let w = bind_exposure_warning(Ipv4Addr::new(100, 64, 0, 5), 9000).unwrap();
+        assert!(w.contains("http://100.64.0.5:9000"));
+        assert!(w.contains("no authentication"));
+    }
+
+    #[test]
     fn test_cfg_run_dir_is_hermetic() {
         // precheck's is_running probes run_dir's pidfile; a real path lets a
         // live VM on the host machine leak into the suite.
@@ -1893,6 +2129,42 @@ mod tests {
         // fix (stop the dev stack / rebind) is actionable.
         assert!(err.contains("host-loopback"), "message: {err}");
         assert!(err.contains("--port"));
+    }
+
+    /// A bind address the host doesn't have (typo, or a tailnet IP before the
+    /// interface is up) must not be reported as "already held" — that names
+    /// the wrong remedy (stopping a process instead of fixing the address).
+    #[test]
+    fn precheck_probes_every_forward_plus_loopback_for_a_wildcard_bind() {
+        let mut cfg = test_cfg();
+        assert_eq!(precheck_probe_addrs(&cfg), vec![Ipv4Addr::LOCALHOST]);
+        cfg.bind = Ipv4Addr::UNSPECIFIED;
+        assert_eq!(
+            precheck_probe_addrs(&cfg),
+            vec![Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST]
+        );
+        cfg.bind = Ipv4Addr::new(100, 64, 0, 5);
+        assert_eq!(
+            precheck_probe_addrs(&cfg),
+            vec![Ipv4Addr::LOCALHOST, Ipv4Addr::new(100, 64, 0, 5)]
+        );
+    }
+    #[test]
+    fn precheck_reports_an_unassignable_bind_distinctly_from_busy() {
+        // Port 0: the OS always has a free ephemeral port, so the loopback leg
+        // of the probe passes without binding-then-dropping a fixed port a
+        // parallel test could grab in between. `bind()` rejects TEST-NET-1
+        // (never assigned to a real interface) on the address, before port
+        // allocation, so this is deterministic even at port 0.
+        let cfg = Config {
+            port: 0,
+            bind: Ipv4Addr::new(192, 0, 2, 1), // TEST-NET-1: never assigned
+            ..test_cfg()
+        };
+        let err = precheck_up(&cfg).unwrap_err().to_string();
+        assert!(err.contains("not assigned to this host"), "message: {err}");
+        assert!(err.contains("SATURN_BIND"));
+        assert!(!err.contains("already held"));
     }
 
     #[test]

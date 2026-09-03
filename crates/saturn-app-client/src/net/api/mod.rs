@@ -114,8 +114,11 @@ pub(super) async fn api_call_unit(
 pub enum AuthError {
     /// 401 — no valid session cookie; bounce to login.
     Unauthorized,
-    /// 400 from `/login` with code `invalid_display_name`.
+    /// 400/409 from `/login` or a rename: the server's user-readable reason.
     InvalidDisplayName(String),
+    /// 409 `name_exists` from `/login` (open auth): the taken name, so the
+    /// form can offer "log in as X?" and re-post with `existing: true`.
+    NameExists(String),
     /// Network failure, JSON parse error, or unexpected status.
     Network(String),
 }
@@ -125,6 +128,7 @@ impl std::fmt::Display for AuthError {
         match self {
             AuthError::Unauthorized => write!(f, "not logged in"),
             AuthError::InvalidDisplayName(msg) => write!(f, "{msg}"),
+            AuthError::NameExists(name) => write!(f, "a user named '{name}' already exists"),
             AuthError::Network(msg) => write!(f, "{msg}"),
         }
     }

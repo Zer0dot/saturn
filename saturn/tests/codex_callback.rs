@@ -28,12 +28,21 @@ fn spawn_fake_issuer_with_delay(
     spawn_fake_issuer_with_delays(models, token_delay, std::time::Duration::ZERO)
 }
 
-/// Same, but stalls the *catalog* response instead — the second network hop,
-/// which a guard placed before it would leave unprotected.
 fn spawn_fake_issuer_with_delays(
     models: Option<&'static [&'static str]>,
     token_delay: std::time::Duration,
     catalog_delay: std::time::Duration,
+) -> (String, mpsc::Receiver<String>) {
+    spawn_fake_issuer_full(models, token_delay, catalog_delay, Some("rt-fresh"))
+}
+
+/// Same, but stalls the *catalog* response instead — the second network hop,
+/// which a guard placed before it would leave unprotected.
+fn spawn_fake_issuer_full(
+    models: Option<&'static [&'static str]>,
+    token_delay: std::time::Duration,
+    catalog_delay: std::time::Duration,
+    refresh_token: Option<&'static str>,
 ) -> (String, mpsc::Receiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -67,7 +76,7 @@ fn spawn_fake_issuer_with_delays(
                 let payload = base64_url(&serde_json::to_vec(&claims).unwrap());
                 serde_json::json!({
                     "access_token": "at-fresh",
-                    "refresh_token": "rt-fresh",
+                    "refresh_token": refresh_token,
                     "id_token": format!("h.{payload}.s"),
                     "expires_in": 3600
                 })
@@ -639,4 +648,239 @@ async fn a_healthy_credential_is_left_alone() {
         .unwrap()
         .unwrap();
     assert_eq!(after.expires_at, before.expires_at);
+}
+
+/// The main API router over the same fake-issuer state, plus a session: the
+/// pasted-redirect route is authed, unlike the port-1455 listener.
+async fn api_app(state: &saturn::api::AppState) -> (axum::Router, String) {
+    let app = saturn::api::router(state.clone());
+    let cookie = common::make_test_cookie(&app, "remote-user").await.unwrap();
+    (app, cookie)
+}
+
+fn complete_req(cookie: &str, redirect_url: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/codex/complete")
+        .header("Cookie", cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "redirect_url": redirect_url }).to_string(),
+        ))
+        .unwrap()
+}
+
+/// A browser on another machine lands on its own localhost:1455; pasting that
+/// address back must complete the very same exchange, and only once.
+#[tokio::test]
+async fn a_pasted_redirect_completes_the_sign_in_once() {
+    let (_listener, state) = callback_app(Some(&["gpt-5.5"])).await;
+    let (app, cookie) = api_app(&state).await;
+    let (csrf, _challenge) = state.codex_login.begin_login_for_test();
+    let url = format!("http://localhost:1455/auth/callback?code=the-code&state={csrf}");
+
+    let resp = app
+        .clone()
+        .oneshot(complete_req(&cookie, &url))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let auth = saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .expect("the pasted redirect must store the credential");
+    assert_eq!(auth.account_id.as_deref(), Some("acct-fake"));
+    let overrides =
+        saturn::db::list_custom_model_overrides(&state.pool, &test_credential_key(), true)
+            .await
+            .unwrap();
+    assert_eq!(
+        overrides.len(),
+        1,
+        "the catalog is published like a callback login"
+    );
+
+    let replay = app.oneshot(complete_req(&cookie, &url)).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_pasted_redirect_needs_a_session_and_a_usable_address() {
+    let (_listener, state) = callback_app(Some(&["gpt-5.5"])).await;
+    let (app, cookie) = api_app(&state).await;
+    let (csrf, _challenge) = state.codex_login.begin_login_for_test();
+
+    let anon = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/codex/complete")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"redirect_url":"code=x&state=y"}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(anon).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Garbage is rejected without touching the pending login.
+    let bad = app
+        .clone()
+        .oneshot(complete_req(&cookie, "not a redirect"))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert!(state.codex_login.listener_is_busy_for_test());
+
+    // A wrong state is stale and leaves the real login intact.
+    let wrong = app
+        .clone()
+        .oneshot(complete_req(
+            &cookie,
+            "http://localhost:1455/auth/callback?code=c&state=not-it",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::CONFLICT);
+    assert!(state.codex_login.listener_is_busy_for_test());
+
+    // A declined consent consumes the login and stores nothing.
+    let declined = app
+        .oneshot(complete_req(
+            &cookie,
+            &format!("http://localhost:1455/auth/callback?error=access_denied&state={csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(declined.status(), StatusCode::BAD_REQUEST);
+    assert!(saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!state.codex_login.listener_is_busy_for_test());
+}
+
+fn status_req(cookie: &str) -> Request<Body> {
+    Request::builder()
+        .uri("/api/v1/auth/codex/status")
+        .header("Cookie", cookie)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// The client offers the paste box for as long as a login is parked, and
+/// stops polling once it is gone — both read `pending_login`.
+#[tokio::test]
+async fn status_reports_a_pending_login_until_it_is_consumed() {
+    let (_listener, state) = callback_app(Some(&["gpt-5.5"])).await;
+    let (app, cookie) = api_app(&state).await;
+
+    let before = common::body_json(app.clone().oneshot(status_req(&cookie)).await.unwrap()).await;
+    assert_eq!(before["pending_login"], false);
+
+    let (csrf, _challenge) = state.codex_login.begin_login_for_test();
+    let during = common::body_json(app.clone().oneshot(status_req(&cookie)).await.unwrap()).await;
+    assert_eq!(during["pending_login"], true);
+    assert_eq!(during["connected"], false);
+
+    let url = format!("http://localhost:1455/auth/callback?code=the-code&state={csrf}");
+    app.clone()
+        .oneshot(complete_req(&cookie, &url))
+        .await
+        .unwrap();
+    let after = common::body_json(app.oneshot(status_req(&cookie)).await.unwrap()).await;
+    assert_eq!(after["pending_login"], false);
+    assert_eq!(after["connected"], true);
+}
+
+#[tokio::test]
+async fn a_pasted_redirect_reports_an_issuer_refusal_as_502() {
+    // Nothing listens on port 1: the exchange itself fails.
+    let (_listener, state) = app_against("http://127.0.0.1:1".to_string()).await;
+    let (app, cookie) = api_app(&state).await;
+    let (csrf, _challenge) = state.codex_login.begin_login_for_test();
+    let url = format!("http://localhost:1455/auth/callback?code=c&state={csrf}");
+
+    let resp = app.oneshot(complete_req(&cookie, &url)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(common::body_json(resp).await["code"], "exchange_failed");
+    assert!(saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_pasted_redirect_without_a_refresh_token_is_502_and_stores_nothing() {
+    let issuer = spawn_fake_issuer_full(
+        Some(&["gpt-5.5"]),
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+        None,
+    )
+    .0;
+    let (_listener, state) = app_against(issuer).await;
+    let (app, cookie) = api_app(&state).await;
+    let (csrf, _challenge) = state.codex_login.begin_login_for_test();
+    let url = format!("http://localhost:1455/auth/callback?code=c&state={csrf}");
+
+    let resp = app.oneshot(complete_req(&cookie, &url)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(common::body_json(resp).await["code"], "no_refresh_token");
+    assert!(saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// A sign-out landing while the pasted exchange is mid-flight must win:
+/// 409 `signed_out`, and no credential resurrected.
+#[tokio::test]
+async fn a_pasted_redirect_loses_to_a_concurrent_sign_out() {
+    let (_listener, state) = callback_app_slow(Some(&["gpt-5.5"])).await;
+    let (app, cookie) = api_app(&state).await;
+    let (csrf, _challenge) = state.codex_login.begin_login_for_test();
+    let url = format!("http://localhost:1455/auth/callback?code=c&state={csrf}");
+
+    let complete = tokio::spawn({
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move { app.oneshot(complete_req(&cookie, &url)).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    saturn::api::auth_codex::logout_for_test(&state).await;
+
+    let resp = complete.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(common::body_json(resp).await["code"], "signed_out");
+    assert!(saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// The paste route consumes the login before the exchange; status must keep
+/// reporting it pending for that whole round-trip, or the client's poll
+/// declares the sign-in dead while it is succeeding.
+#[tokio::test]
+async fn status_stays_pending_while_a_pasted_exchange_is_in_flight() {
+    let (_listener, state) = callback_app_slow(Some(&["gpt-5.5"])).await;
+    let (app, cookie) = api_app(&state).await;
+    let (csrf, _challenge) = state.codex_login.begin_login_for_test();
+    let url = format!("http://localhost:1455/auth/callback?code=c&state={csrf}");
+
+    let complete = tokio::spawn({
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move { app.oneshot(complete_req(&cookie, &url)).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let mid = common::body_json(app.clone().oneshot(status_req(&cookie)).await.unwrap()).await;
+    assert_eq!(
+        mid["pending_login"], true,
+        "in-flight exchange still pending"
+    );
+
+    assert_eq!(complete.await.unwrap().status(), StatusCode::OK);
+    let after = common::body_json(app.oneshot(status_req(&cookie)).await.unwrap()).await;
+    assert_eq!(after["pending_login"], false);
+    assert_eq!(after["connected"], true);
 }

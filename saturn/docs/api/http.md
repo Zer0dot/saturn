@@ -2,15 +2,17 @@
 
 All endpoints prefixed with `/api/v1`. See [models.md](models.md) for data schemas, enums, and error format.
 
-**All endpoints except `POST /login` require a valid session cookie (`__Host-saturn_session`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
+**Two build modes.** Auth is a cargo feature. **Hosted** (default features) is everything documented below unless labeled "open mode": signed `__Host-saturn_session`, revocable server-side sessions, tenant binding, auto-provisioning. **Open** (`--no-default-features`, the selfhost image) drops all of that for a plain `saturn_user=<user uuid>` id cookie (`HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000`, no `Secure`, no `__Host-` prefix) — no session rows, no revocation, no tenant binding, no edge-transit proof. The network is the trust boundary in open mode; user ids are already public via `GET /users`, so the cookie is a name tag, not a credential. A cookie naming the reserved `system` id (any case) is rejected on every authed route with `403 forbidden`, and `POST /login` refuses that name. `SATURN_SESSION__SECRET` is still required in open mode — it signs the GitHub App OAuth state cookies.
 
-**Sessions are revocable server-side.** The signed cookie value is `<identity>:<nonce>`; the nonce keys a `sessions` row tracked by the runtime. A session is rejected (`401`) once revoked by `POST /logout`, after 7 days idle, or 30 days after issue. A cookie without a nonce (pre-nonce format) is rejected — re-login mints a fresh one.
+**All endpoints except `POST /login` require a valid identity cookie (hosted: `__Host-saturn_session`; open: `saturn_user`).** Without it, requests return `401 Unauthorized` with `code: "unauthorized"`. See [models.md → Authentication](models.md#authentication) for client integration details (cookies, CORS credentials, EventSource).
 
-**Tenant binding (hosted deployments):** when `SATURN_TENANT__OWNER=<provider>:<sub>` is set, only that identity (plus already-provisioned users) is authorized; any other verified identity gets `403` `code: "not_tenant_member"`. When `SATURN_TENANT__EDGE_PROOF` is set, every `/api/v1` request must additionally prove it transited the edge (injected header or fly-replay state) or it gets `403` `code: "edge_proof_required"`. Both unset (local/dev) = open behavior below.
+**Hosted mode — sessions are revocable server-side.** The signed cookie value is `<identity>:<nonce>`; the nonce keys a `sessions` row tracked by the runtime. A session is rejected (`401`) once revoked by `POST /logout`, after 7 days idle, or 30 days after issue. A cookie without a nonce (pre-nonce format) is rejected — re-login mints a fresh one. Open mode has no sessions to revoke — the `saturn_user` cookie is looked up directly against `users` on every request.
 
-**Auto-provisioning:** when a request carries a verified `__Host-saturn_session` (HMAC matches `SATURN_SESSION__SECRET`) but no `users` row exists for its identity, the middleware creates the row on the fly using the identity as both `id` and initial `display_name` (control chars stripped, capped at 64 chars, empty fallback `"user"`). This is the edge OAuth bridge — the edge mints cookies after Google verification and Saturn trusts the HMAC. The reserved `system` id is rejected with `403 forbidden`. Clients can rename via [`PUT /me/display-name`](#put-medisplay-name) after the first request.
+**Hosted mode — tenant binding:** when `SATURN_TENANT__OWNER=<provider>:<sub>` is set, only that identity (plus already-provisioned users) is authorized; any other verified identity gets `403` `code: "not_tenant_member"`. When `SATURN_TENANT__EDGE_PROOF` is set, every `/api/v1` request must additionally prove it transited the edge (injected header or fly-replay state) or it gets `403` `code: "edge_proof_required"`. Both unset (local/dev) = open behavior below. `SATURN_TENANT__*` env is ignored entirely in open mode.
 
-If the cookie value (after normalization) collides with an existing user's `display_name` OR an active agent's title, the middleware substitutes a salted `user-<8hex>` fallback so the client is never wedged at 500. The salt is server-side, derived from `SATURN_SESSION__SECRET`. Friends who see `user-3a7f1b2c` instead of their sub on first load can rename via `PUT /me/display-name`.
+**Hosted mode — auto-provisioning:** when a request carries a verified `__Host-saturn_session` (HMAC matches `SATURN_SESSION__SECRET`) but no `users` row exists for its identity, the middleware creates the row on the fly using the identity as both `id` and initial `display_name` (control chars stripped, capped at 64 chars, empty fallback `"user"`). This is the edge OAuth bridge — the edge mints cookies after Google verification and Saturn trusts the HMAC. The reserved `system` id is rejected with `403 forbidden`. Clients can rename via [`PUT /me/display-name`](#put-medisplay-name) after the first request. Open mode has no auto-provisioning — users are created only via `POST /login`.
+
+**Hosted mode —** if the cookie value (after normalization) collides with an existing user's `display_name` OR an active agent's title, the middleware substitutes a salted `user-<8hex>` fallback so the client is never wedged at 500. The salt is server-side, derived from `SATURN_SESSION__SECRET`. Friends who see `user-3a7f1b2c` instead of their sub on first load can rename via `PUT /me/display-name`.
 
 ## Auth
 
@@ -25,33 +27,40 @@ If the cookie value (after normalization) collides with an existing user's `disp
 
 ### POST /login
 
-**Public** (no session required). Creates the user if no user with that display name exists, otherwise returns the existing one. Always sets the session cookie on success.
+**Public** (no session required). Behavior forks by build mode.
+
+**Hosted mode:** creates the user if no user with that display name exists, otherwise returns the existing one (`existing` is ignored). Always sets the session cookie on success.
+
+**Open mode:** if a user with that display name already exists and `existing` is not `true`, returns `409` `code: "name_exists"` and sets **no** cookie. Clients should confirm ("A user named X already exists. Log in as X?") and re-POST with `existing: true` to log in as that user. If the name is free, creates the user and sets the cookie.
 
 **Request:**
 ```json
 {
   "display_name": "alice",
-  "timezone": "America/New_York"
+  "timezone": "America/New_York",
+  "existing": false
 }
 ```
 
 - `display_name` is trimmed before validation
 - Must be non-empty after trim and ≤ 64 characters
-- Display names are unique per Saturn instance — repeated logins with the same name return the same `User`
+- `existing` is **optional**, open mode only — `true` logs in as the existing user with that name instead of 409ing; hosted mode ignores it, since a repeat login there always returns the existing user
 - `timezone` is **optional** — IANA zone name (e.g. `"America/New_York"`, `"Europe/Berlin"`, `"Asia/Tokyo"`). When supplied on first login, persists on the user row so agents can look it up via the `get_timezone` tool. Validated against the `chrono-tz` IANA database; bogus values return `400 invalid_timezone`. Sending it on a repeat login also updates the stored value (a logged-in user moving across zones).
   - **Visualizer integration:** read from `Intl.DateTimeFormat().resolvedOptions().timeZone` and include in the body. If the user is already logged in (cookie present), prefer `PUT /me/timezone` over re-logging.
 
-**Response:** `User` (200), with `Set-Cookie: __Host-saturn_session=...; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000`. The signed value is `<user_id>:<nonce>` — a fresh nonce (= fresh revocable session) per login. The `User` body includes the `timezone` field (null if unset).
+**Response:** `User` (200). Hosted: `Set-Cookie: __Host-saturn_session=...; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000` — the signed value is `<user_id>:<nonce>`, a fresh nonce (= fresh revocable session) per login. Open: `Set-Cookie: saturn_user=<user_id>; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000` — plain, unsigned, no `Secure`. The `User` body includes the `timezone` field (null if unset).
 
-**Status:** 200, 400 (`invalid_display_name`, `invalid_timezone`), 500
+**Status:** 200, 400 (`invalid_display_name`, `invalid_timezone`), 403 (`login_disabled` — hosted tenant mode), 409 (`name_collision` — agent-title clash; `name_exists` — open mode), 500
 
 ---
 
 ### POST /logout
 
-Revokes the caller's session server-side (the same cookie stops verifying everywhere, not just in this browser) and clears the cookie. Requires a valid session.
+**Hosted mode:** revokes the caller's session server-side (the same cookie stops verifying everywhere, not just in this browser) and clears the cookie. Requires a valid session.
 
-**Response:** `{ "ok": true }` (200), with a removal `Set-Cookie` header (Secure, Path=/, Max-Age=0)
+**Open mode:** just clears the cookie — there's no server-side session row to revoke.
+
+**Response:** `{ "ok": true }` (200), with a removal `Set-Cookie` header (Path=/, Max-Age=0; hosted also sets Secure)
 
 **Status:** 200, 401 (`unauthorized`)
 
@@ -2181,6 +2190,7 @@ subscription instead of an API key.
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | /auth/codex/start | Begin PKCE sign-in; returns the consent URL to open |
+| POST | /auth/codex/complete | Finish a sign-in from a pasted redirect address (browser on another machine) |
 | GET | /auth/codex/status | Connection state, plan, and the models it offers |
 | POST | /auth/codex/logout | Disconnect and remove the credential |
 
@@ -2195,7 +2205,23 @@ become dispatchable; a background loop refreshes the token before it lapses.
 409 `callback_unreachable` (the API is bound to loopback, so the callback can
 never reach it).
 
-`GET /auth/codex/status` → `{connected, account_id?, plan?, needs_relogin, models[]}`.
+`POST /auth/codex/complete {"redirect_url": "..."}` → `{"connected": true}`.
+When the browser is not on the Saturn host (a `--bind` tailnet deploy), OpenAI's
+`localhost:1455` redirect lands on the browser's own machine; the user pastes
+the address that tab ended up on (the full URL, or just its `code=…&state=…`
+query) and this route runs the same PKCE-state check + code exchange as the
+listener. One shot per login: a replay is stale. 400 `invalid_redirect_url`
+(no code/state in it), 400 `sign_in_declined` (the redirect carried
+`error=`; the pending login is consumed), 409 `stale_login` (no live login
+matches the state), 409 `signed_out` (a logout landed mid-exchange), 502
+`exchange_failed` (OpenAI refused the code) / `no_refresh_token` (the exchange
+succeeded but returned no refresh token; nothing is stored), 500 `db_error`
+(the credential write failed after a successful exchange).
+
+`GET /auth/codex/status` → `{connected, account_id?, plan?, needs_relogin, pending_login, models[]}`.
+`pending_login` is true while a started sign-in is parked on the runtime (consent
+tab open, or its redirect not yet pasted/received) or its code exchange is still
+in flight; the client shows the paste box and keeps polling only while it holds.
 `needs_relogin` goes true when a refresh is rejected: dispatch keeps failing
 until the user signs in again.
 

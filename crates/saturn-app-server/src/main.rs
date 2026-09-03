@@ -8,6 +8,7 @@ mod ws;
 use std::sync::Arc;
 
 use axum::{routing::get, Router};
+#[cfg(feature = "hosted")]
 use saturn_app_auth::SessionSecret;
 use std::net::SocketAddr;
 use tower_http::trace::TraceLayer;
@@ -24,6 +25,7 @@ async fn main() {
         )
         .init();
 
+    #[cfg(feature = "hosted")]
     let secret = SessionSecret::from_env();
 
     let database = db::init_db();
@@ -32,6 +34,7 @@ async fn main() {
 
     let state = Arc::new(AppState {
         db: database,
+        #[cfg(feature = "hosted")]
         secret,
         sessions: Default::default(),
         tx,

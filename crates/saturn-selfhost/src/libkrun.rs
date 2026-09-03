@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::runtime::{BootEnv, Disk, GvproxySpec, NetSpec, PasstSpec, VmSpec};
+use crate::runtime::{BootEnv, Disk, GvproxySpec, NetSpec, PasstSpec, PortMap, VmSpec};
 
 /// libkrun's reserved virtiofs tag for the guest root filesystem.
 const ROOT_TAG: &str = "/dev/root";
@@ -266,7 +266,7 @@ pub fn boot(spec: &VmSpec, pid_file: &Path, log_file: &Path) -> Result<()> {
 /// into the VM child (inherited across `fork`; there is no `exec`, so CLOEXEC is
 /// irrelevant). passt is recorded to its pidfile so `down` can stop it; it is
 /// orphaned to init when `up` exits, so it is not a child we reap.
-fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[(u16, u16)]) -> Result<RawFd> {
+fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[PortMap]) -> Result<RawFd> {
     // Stale socket from a prior boot would make passt fail to bind; clear it.
     let _ = std::fs::remove_file(&passt.sock);
     if let Some(parent) = passt.sock.parent() {
@@ -327,7 +327,7 @@ fn spawn_passt_and_connect(passt: &PasstSpec, port_maps: &[(u16, u16)]) -> Resul
 /// socket path already exists, so stale sockets from a prior boot are cleared
 /// first. The generated config file is what disables gvproxy's guest->host
 /// loopback NAT — it must be (re)written before every spawn.
-fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_maps: &[(u16, u16)]) -> Result<()> {
+fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_maps: &[PortMap]) -> Result<()> {
     let _ = std::fs::remove_file(&gvproxy.vfkit_sock);
     let _ = std::fs::remove_file(&gvproxy.api_sock);
     for p in [&gvproxy.vfkit_sock, &gvproxy.api_sock, &gvproxy.config_file] {
@@ -383,12 +383,12 @@ fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_maps: &[(u16, u16)]) -> 
     // Expose the host->guest forwards (replaces passt -t / krun_set_port_map).
     // One request per pair: the API takes a single mapping, and the connection
     // is consumed by `read_to_end`, so each pair reconnects.
-    for (i, (host_port, guest_port)) in port_maps.iter().copied().enumerate() {
+    for (i, map) in port_maps.iter().enumerate() {
         if i > 0 {
             conn = UnixStream::connect(&gvproxy.api_sock)
-                .with_context(|| format!("reconnecting to gvproxy API for {host_port}"))?;
+                .with_context(|| format!("reconnecting to gvproxy API for {}", map.host))?;
         }
-        let request = crate::netcfg::gvproxy_expose_request(host_port, guest_port);
+        let request = crate::netcfg::gvproxy_expose_request(map);
         conn.set_read_timeout(Some(Duration::from_secs(5))).ok();
         conn.set_write_timeout(Some(Duration::from_secs(5))).ok();
         conn.write_all(request.as_bytes())
@@ -399,7 +399,9 @@ fn spawn_gvproxy_and_expose(gvproxy: &GvproxySpec, port_maps: &[(u16, u16)]) -> 
         let head = String::from_utf8_lossy(&response);
         if !crate::netcfg::http_response_ok(&head) {
             bail!(
-                "gvproxy refused the port forward {host_port}->{guest_port}: {}",
+                "gvproxy refused the port forward {}->{}: {}",
+                map.host,
+                map.guest,
                 head.lines().next().unwrap_or("(empty response)")
             );
         }

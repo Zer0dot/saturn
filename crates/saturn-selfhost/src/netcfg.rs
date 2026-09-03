@@ -10,6 +10,8 @@
 //! (delivered over the boot share, run before the entrypoint exec) brings `eth0`
 //! up with the static address and default route via raw ioctls + netlink.
 
+use crate::runtime::PortMap;
+
 /// One backend's fixed guest link plus the resolvers seeded into the guest.
 pub struct Backend {
     pub guest_addr: &'static str,
@@ -99,23 +101,20 @@ pub fn resolv_conf_cmd(backend: &Backend) -> String {
     format!("printf '{lines}' > /etc/resolv.conf; ")
 }
 
-/// Host loopback address the host->guest forwards bind to. Scoping the forward
-/// keeps the guest reachable only from the host, never the LAN.
-pub const FORWARD_BIND_ADDR: &str = "127.0.0.1";
-
 /// passt argv (after the binary path) for one boot: foreground, its control
-/// socket at `sock`, the fixed guest link, and a host->guest TCP forward for each
-/// `(host, guest)` pair in `forwards`. passt runs its own DHCP/NDP + NAT; the
-/// host->guest forward replaces `krun_set_port_map`, which returns `-ENOTSUP`
-/// once a net device disables TSI.
+/// socket at `sock`, the fixed guest link, and a host->guest TCP forward for
+/// each entry in `forwards`. passt runs its own DHCP/NDP + NAT; the host->guest
+/// forward replaces `krun_set_port_map`, which returns `-ENOTSUP` once a net
+/// device disables TSI.
 ///
 /// `--map-host-loopback none` / `--map-guest-addr none` disable passt's default
 /// guest->host redirections: without them the guest reaches the host's loopback
 /// (via the gateway address) and global services, reopening the TSI leak this
-/// device exists to close. Each `-t` forward binds `127.0.0.1` so the guest is
-/// reachable from the host only, not the LAN.
+/// device exists to close. Each `-t` forward is qualified with its `bind`
+/// address so it's reachable only from there — except an unspecified
+/// (`0.0.0.0`) bind, which passt only accepts as an address-less spec.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
-pub fn passt_args(sock: &str, forwards: &[(u16, u16)]) -> Vec<String> {
+pub fn passt_args(sock: &str, forwards: &[PortMap]) -> Vec<String> {
     let mut args = vec![
         "-f".to_string(),
         "-s".to_string(),
@@ -131,9 +130,16 @@ pub fn passt_args(sock: &str, forwards: &[(u16, u16)]) -> Vec<String> {
         "--map-guest-addr".to_string(),
         "none".to_string(),
     ];
-    for (host, guest) in forwards {
+    // Two specs on the same host port (e.g. loopback + a 127.0.0.0/8 bind) only
+    // warn-and-bind-both on passt >= 2025_09 (the pinned build); older passt
+    // rejects the second spec outright.
+    for m in forwards {
         args.push("-t".to_string());
-        args.push(format!("{FORWARD_BIND_ADDR}/{host}:{guest}"));
+        args.push(if m.bind.is_unspecified() {
+            format!("{}:{}", m.host, m.guest)
+        } else {
+            format!("{}/{}:{}", m.bind, m.host, m.guest)
+        });
     }
     args
 }
@@ -177,21 +183,24 @@ pub fn gvproxy_config_yaml() -> String {
     )
 }
 
-/// JSON body for gvproxy's `/services/forwarder/expose`: bind the host port on
-/// loopback only, forward to the guest's fixed address. Replaces both passt `-t`
+/// JSON body for gvproxy's `/services/forwarder/expose`: bind the host port at
+/// `map.bind`, forward to the guest's fixed address. Replaces both passt `-t`
 /// and `krun_set_port_map` (`-ENOTSUP` once a net device is added).
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
-pub fn gvproxy_expose_body(host_port: u16, guest_port: u16) -> String {
+pub fn gvproxy_expose_body(map: &PortMap) -> String {
     format!(
-        "{{\"local\":\"{FORWARD_BIND_ADDR}:{host_port}\",\"remote\":\"{guest}:{guest_port}\"}}",
+        "{{\"local\":\"{}:{}\",\"remote\":\"{guest}:{}\"}}",
+        map.bind,
+        map.host,
+        map.guest,
         guest = GVPROXY.guest_addr,
     )
 }
 
 /// The full HTTP/1.1 request exposing one forward over gvproxy's API socket.
 #[cfg_attr(not(feature = "libkrun"), allow(dead_code))]
-pub fn gvproxy_expose_request(host_port: u16, guest_port: u16) -> String {
-    let body = gvproxy_expose_body(host_port, guest_port);
+pub fn gvproxy_expose_request(map: &PortMap) -> String {
+    let body = gvproxy_expose_body(map);
     format!(
         "POST /services/forwarder/expose HTTP/1.1\r\n\
          Host: gvproxy\r\n\
@@ -213,10 +222,19 @@ pub fn http_response_ok(head: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    fn map(bind: Ipv4Addr, host: u16, guest: u16) -> PortMap {
+        PortMap { bind, host, guest }
+    }
+
+    fn loopback_map(host: u16, guest: u16) -> PortMap {
+        map(Ipv4Addr::LOCALHOST, host, guest)
+    }
 
     #[test]
     fn passt_args_pin_the_guest_link_and_forward() {
-        let args = passt_args("/run/passt.sock", &[(8080, 8080)]);
+        let args = passt_args("/run/passt.sock", &[loopback_map(8080, 8080)]);
         // Foreground + control socket + fixed link, then the TCP forward.
         assert_eq!(&args[0..3], &["-f", "-s", "/run/passt.sock"]);
         let joined = args.join(" ");
@@ -231,7 +249,7 @@ mod tests {
         // Without these, the guest reaches host loopback via the gateway addr
         // (172.16.0.1) and the host global addr — the TSI leak the net device
         // is meant to close.
-        let args = passt_args("/s", &[(8080, 8080)]);
+        let args = passt_args("/s", &[loopback_map(8080, 8080)]);
         let joined = args.join(" ");
         assert!(joined.contains("--map-host-loopback none"));
         assert!(joined.contains("--map-guest-addr none"));
@@ -239,9 +257,9 @@ mod tests {
 
     #[test]
     fn passt_forwards_bind_loopback_only() {
-        // Every -t forward must be loopback-scoped so the guest is reachable
-        // from the host, never the LAN (unqualified -t binds all interfaces).
-        let args = passt_args("/s", &[(18090, 8080), (9099, 9099)]);
+        // The default config's forwards are loopback-scoped so the guest is
+        // reachable from the host, never the LAN.
+        let args = passt_args("/s", &[loopback_map(18090, 8080), loopback_map(9099, 9099)]);
         for (i, a) in args.iter().enumerate() {
             if a == "-t" {
                 assert!(
@@ -255,7 +273,7 @@ mod tests {
 
     #[test]
     fn passt_args_emit_one_forward_per_pair() {
-        let args = passt_args("/s", &[(18090, 8080), (9099, 9099)]);
+        let args = passt_args("/s", &[loopback_map(18090, 8080), loopback_map(9099, 9099)]);
         let ts = args.iter().filter(|a| a.as_str() == "-t").count();
         assert_eq!(ts, 2, "one -t per host->guest pair");
         assert!(args.iter().any(|a| a == "127.0.0.1/18090:8080"));
@@ -267,6 +285,49 @@ mod tests {
         let args = passt_args("/s", &[]);
         assert!(!args.iter().any(|a| a == "-t"), "no forward => no -t");
         assert!(args.iter().any(|a| a == "-a"));
+    }
+
+    #[test]
+    fn passt_args_qualify_an_explicit_non_loopback_bind() {
+        let args = passt_args("/s", &[map(Ipv4Addr::new(100, 64, 0, 5), 9000, 8080)]);
+        assert!(args.iter().any(|a| a == "100.64.0.5/9000:8080"));
+    }
+
+    #[test]
+    fn passt_args_unspecified_bind_is_an_unqualified_forward() {
+        // passt only accepts "all interfaces" as an address-less -t spec.
+        let args = passt_args("/s", &[map(Ipv4Addr::UNSPECIFIED, 9000, 8080)]);
+        let t = args.iter().position(|a| a == "-t").unwrap();
+        assert_eq!(args[t + 1], "9000:8080");
+    }
+
+    #[test]
+    fn passt_forwards_both_loopback_and_an_explicit_non_loopback_bind() {
+        // A non-loopback --bind keeps the loopback forward too (same ports on
+        // both), so a later bare command's loopback probe stays correct.
+        let args = passt_args(
+            "/s",
+            &[
+                loopback_map(9000, 8080),
+                map(Ipv4Addr::new(192, 168, 1, 10), 9000, 8080),
+            ],
+        );
+        assert!(args.iter().any(|a| a == "127.0.0.1/9000:8080"));
+        assert!(args.iter().any(|a| a == "192.168.1.10/9000:8080"));
+        assert_eq!(args.iter().filter(|a| a.as_str() == "-t").count(), 2);
+    }
+
+    #[test]
+    fn passt_codex_forward_stays_loopback_when_app_bind_is_unspecified() {
+        let args = passt_args(
+            "/s",
+            &[
+                map(Ipv4Addr::UNSPECIFIED, 9000, 8080),
+                loopback_map(1455, 1455),
+            ],
+        );
+        assert!(args.iter().any(|a| a == "9000:8080"));
+        assert!(args.iter().any(|a| a == "127.0.0.1/1455:1455"));
     }
 
     #[test]
@@ -343,7 +404,7 @@ mod tests {
 
     #[test]
     fn gvproxy_expose_binds_loopback_and_targets_the_guest() {
-        let body = gvproxy_expose_body(9000, 8080);
+        let body = gvproxy_expose_body(&loopback_map(9000, 8080));
         assert_eq!(
             body,
             "{\"local\":\"127.0.0.1:9000\",\"remote\":\"192.168.127.2:8080\"}"
@@ -351,8 +412,26 @@ mod tests {
     }
 
     #[test]
+    fn gvproxy_expose_body_binds_the_wildcard_for_an_unspecified_bind() {
+        let body = gvproxy_expose_body(&map(Ipv4Addr::UNSPECIFIED, 9000, 8080));
+        assert_eq!(
+            body,
+            "{\"local\":\"0.0.0.0:9000\",\"remote\":\"192.168.127.2:8080\"}"
+        );
+    }
+
+    #[test]
+    fn gvproxy_expose_body_reflects_an_explicit_non_loopback_bind() {
+        let body = gvproxy_expose_body(&map(Ipv4Addr::new(100, 64, 0, 5), 9000, 8080));
+        assert_eq!(
+            body,
+            "{\"local\":\"100.64.0.5:9000\",\"remote\":\"192.168.127.2:8080\"}"
+        );
+    }
+
+    #[test]
     fn gvproxy_expose_request_is_well_formed_http() {
-        let req = gvproxy_expose_request(9000, 8080);
+        let req = gvproxy_expose_request(&loopback_map(9000, 8080));
         assert!(req.starts_with("POST /services/forwarder/expose HTTP/1.1\r\n"));
         let body = req.split("\r\n\r\n").nth(1).unwrap();
         assert!(req.contains(&format!("Content-Length: {}\r\n", body.len())));
