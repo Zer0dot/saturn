@@ -31,6 +31,7 @@ fn render_segment(text: &str, role: &str) -> Element {
 pub(in crate::components::card::history) fn render_text_with_files(
     text: &str,
     role: &str,
+    message_seq: Option<i64>,
 ) -> Element {
     let text = strip_envelope(text);
     if let Some((filename, body)) = parse_inline_file(text) {
@@ -60,6 +61,7 @@ pub(in crate::components::card::history) fn render_text_with_files(
                     FilePlaceholder {
                         filename,
                         mime_type: mime,
+                        message_seq,
                     }
                 });
             }
@@ -95,6 +97,7 @@ pub(in crate::components::card::history) fn render_pending_text(
                 FilePlaceholder {
                     filename: att.filename.clone(),
                     mime_type: att.mime.clone(),
+                    message_seq: None,
                 }
             }),
             None if is_marker => {
@@ -353,13 +356,83 @@ mod split_attachment_marker_tests {
     }
 }
 
+fn message_scoped_file_url(filename: &str, message_seq: Option<i64>) -> String {
+    let url = format!("{}/files/{filename}", api::BASE_URL);
+    message_seq.map_or(url.clone(), |seq| format!("{url}?v={seq}"))
+}
+
+#[cfg(test)]
+mod message_scoped_file_url_tests {
+    use super::*;
+    use crate::models::{HistoryEntry, LightboxState};
+    use serde_json::json;
+
+    #[component]
+    fn HistoryAttachment(entry: HistoryEntry) -> Element {
+        use_context_provider(|| Signal::new(LightboxState::default()));
+        render_content(&entry.content, "User", entry.seq)
+    }
+
+    fn history_entry(seq: Option<i64>) -> HistoryEntry {
+        HistoryEntry {
+            role: "user".to_string(),
+            content: json!("[File: reused.png (image/png)]"),
+            created_at: 0.0,
+            seq,
+            from: None,
+        }
+    }
+
+    fn render_history_attachment(entry: HistoryEntry) -> String {
+        let mut dom =
+            VirtualDom::new_with_props(HistoryAttachment, HistoryAttachmentProps { entry });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn message_scoped_file_url_distinguishes_reused_history_filenames() {
+        let first = render_history_attachment(history_entry(Some(41)));
+        let second = render_history_attachment(history_entry(Some(42)));
+        let first_url = format!("{}/files/reused.png?v=41", api::BASE_URL);
+        let second_url = format!("{}/files/reused.png?v=42", api::BASE_URL);
+
+        assert!(first.contains(&first_url), "{first}");
+        assert!(second.contains(&second_url), "{second}");
+        assert!(!first.contains(&second_url), "{first}");
+        assert!(!second.contains(&first_url), "{second}");
+        assert_eq!(
+            message_scoped_file_url("unique.png", None),
+            format!("{}/files/unique.png", api::BASE_URL)
+        );
+    }
+
+    #[test]
+    fn message_scoped_file_url_versions_content_addressed_filenames() {
+        let filename = "0123456789abcdef.png";
+
+        assert_eq!(
+            message_scoped_file_url(filename, Some(41)),
+            format!("{}/files/{filename}?v=41", api::BASE_URL)
+        );
+        assert_eq!(
+            message_scoped_file_url(filename, Some(42)),
+            format!("{}/files/{filename}?v=42", api::BASE_URL)
+        );
+        assert_eq!(
+            message_scoped_file_url(filename, None),
+            format!("{}/files/{filename}", api::BASE_URL)
+        );
+    }
+}
+
 /// `[File: name (mime)]` placeholder as inline image or `<a download>` chip.
 /// Images open a lightbox on click; the wrapping `<a href>` preserves
 /// middle/modified-click open-in-tab and right-click save.
 #[component]
-fn FilePlaceholder(filename: String, mime_type: String) -> Element {
+fn FilePlaceholder(filename: String, mime_type: String, message_seq: Option<i64>) -> Element {
     let mut lightbox = use_context::<Signal<crate::models::LightboxState>>();
-    let url = format!("{}/files/{filename}", api::BASE_URL);
+    let url = message_scoped_file_url(&filename, message_seq);
     let is_image = mime_type.starts_with("image/");
 
     let ext = filename
@@ -406,14 +479,18 @@ fn FilePlaceholder(filename: String, mime_type: String) -> Element {
     }
 }
 
-pub(in crate::components::card::history) fn render_content(value: &Value, role: &str) -> Element {
+pub(in crate::components::card::history) fn render_content(
+    value: &Value,
+    role: &str,
+    message_seq: Option<i64>,
+) -> Element {
     match value {
-        Value::String(s) => render_text_with_files(s, role),
-        Value::Object(_) => render_object_part(value, role, false),
+        Value::String(s) => render_text_with_files(s, role, message_seq),
+        Value::Object(_) => render_object_part(value, role, false, message_seq),
         Value::Array(arr) => {
             rsx! {
                 for (i, item) in arr.iter().enumerate() {
-                    {render_array_item(item, role, i)}
+                    {render_array_item(item, role, i, message_seq)}
                 }
             }
         }
@@ -429,28 +506,33 @@ pub(in crate::components::card::history) fn render_content(value: &Value, role: 
     }
 }
 
-fn render_array_item(item: &Value, role: &str, _index: usize) -> Element {
+fn render_array_item(item: &Value, role: &str, _index: usize, message_seq: Option<i64>) -> Element {
     match item {
-        Value::Object(_) => render_object_part(item, role, true),
+        Value::Object(_) => render_object_part(item, role, true, message_seq),
         Value::String(s) => {
-            rsx! { div { class: "mb-1", {render_text_with_files(s, role)} } }
+            rsx! { div { class: "mb-1", {render_text_with_files(s, role, message_seq)} } }
         }
-        _ => render_content(item, role),
+        _ => render_content(item, role, message_seq),
     }
 }
 
 /// Object-part dispatch: text / tool call / tool response / JSON fallback.
 /// `in_array` adds per-item margin and skips `ReasoningContent` — reasoning
 /// is shown by the "Thinking" disclosure; rendering here would dump raw JSON.
-fn render_object_part(item: &Value, role: &str, in_array: bool) -> Element {
+fn render_object_part(
+    item: &Value,
+    role: &str,
+    in_array: bool,
+    message_seq: Option<i64>,
+) -> Element {
     if in_array && item.get("ReasoningContent").is_some() {
         return rsx! {};
     }
     if let Some(text) = get_text(item) {
         if in_array {
-            return rsx! { div { class: "mb-1", {render_text_with_files(text, role)} } };
+            return rsx! { div { class: "mb-1", {render_text_with_files(text, role, message_seq)} } };
         }
-        return render_text_with_files(text, role);
+        return render_text_with_files(text, role, message_seq);
     }
     if get_tool_call(item).is_some() {
         return render_tool_call_args(item);

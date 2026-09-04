@@ -43,7 +43,7 @@ pub(in crate::components::card::history) fn StreamingPreview(
                 if has_text {
                     div {
                         class: "text-gray-300 break-words",
-                        {render_text_with_files(&text, "Assistant")}
+                        {render_text_with_files(&text, "Assistant", None)}
                     }
                 }
             }
@@ -98,7 +98,7 @@ pub(in crate::components::card::history) fn ChatBubbleHuman(
                 }
                 div {
                     class: "text-gray-200 break-words",
-                    {render_content(&entry.content, "User")}
+                    {render_content(&entry.content, "User", entry.seq)}
                 }
                 div {
                     class: "{time_align} mt-1",
@@ -143,7 +143,7 @@ pub(in crate::components::card::history) fn ChatBubbleAssistant(
                 }
                 div {
                     class: "text-gray-300 break-words",
-                    {render_content(&entry.content, "Assistant")}
+                    {render_content(&entry.content, "Assistant", entry.seq)}
                 }
                 div {
                     class: "mt-1",
@@ -208,7 +208,7 @@ pub(in crate::components::card::history) fn AgentMessageChip(
                 if expanded {
                     div {
                         class: "mt-1 border-t border-gray-700/40 pt-2 text-gray-300 text-xs break-words",
-                        {render_content(&entry.content, "User")}
+                        {render_content(&entry.content, "User", entry.seq)}
                     }
                 }
             }
