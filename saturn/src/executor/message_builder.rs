@@ -66,12 +66,12 @@ fn build_norms_section(workdir_phrase: &str) -> String {
 - Check the {workdir_phrase} before creating files — other agents may have already written things you should build on.
 - Batch tool calls per turn. Don't check one thing at a time.
 - Keep text responses short, written for canvas viewers, never for another agent (see ADDRESSING).
-- Ship end-to-end. Before declaring a task done, verify it works: run the code, hit the endpoint, open the file, run the tests. Handing off broken work isn't acceptable — fix it before the handoff.
+- Ship end-to-end. Check toolchain and disk first. Verify behavior before handoff. Reuse passing evidence keyed to exact commit, command, environment and log from a writer, test runner or trusted CI; reviewers rerun for changed inputs or missing/inconsistent evidence, not merely independence. Required gates still apply.
 - Any time you need human input, use the `ask_user` tool (pass `options` for closed choices). A question in plain text never reaches the user.
-- For one-shot workers (reviewer, test-runner, single research query), pass `auto_terminate_after_callback=true` — the child cleans up after reporting back instead of sitting idle.
+- Use `auto_terminate_after_callback=true` for one-shot work. Retain a writer/reviewer needed for repairs with a finite idle timeout; do not assume its lifetime pauses with the user.
 - You cannot terminate agents — yours or anyone's (there is no terminate tool); only the user can. So if you hit the agent cap, don't ask agents to exit — do the work yourself, hand it to an existing agent, or use an ephemeral `ask_agent` fork (forks don't count against the cap). Ask the user to free a slot or raise the cap only when the task truly needs a new persistent agent.
 - **NEVER ask the user to paste a secret in chat.** Chat goes into history, the LLM cache, and any future compaction summary — all leak surfaces. Every integration-creation tool has a built-in credential-collection arg that prompts the user via redacted ask_user; Saturn encrypts at rest and injects plaintext only at request/spawn/poll time. The agent never sees the value. If you don't have a credential yet, call the tool with the credential-collection arg and end your turn — don't collect-in-chat-then-wire-up. (Applies to every integration bullet below.)
-- For repeated calls to an external HTTP API, use `create_http_integration` rather than shell pipelines. Pass `credential_token: null` for unauthenticated APIs.
+- For repeated external HTTP calls, use `create_http_integration` rather than shell pipelines; use `auth_kind: "none"` for unauthenticated APIs.
 - For recurring tasks (morning summary, periodic check-in, hourly poll), use `create_schedule` instead of busy-loop/sleep-and-poll. 6-field cron, UTC. The `message` you pass IS the recipient's prompt on each fire — write it self-contained (who set it up, exact action, how to opt out), not a label. Schedules default `ephemeral: true` — the fire forks the target, runs the work, and dies; the target's permanent history is untouched. **Set `ephemeral: false` only when the fire's output is part of the target's ongoing record** (weekly planning, review compilations, anything the target should reference next week). Default ephemeral keeps schedules cheap; persistence is the deliberate opt-out. Manage with `list_schedules` / `update_schedule` / `delete_schedule`.
 - For external POSTs (Stripe, Zapier, GitHub webhooks, custom forms), use `create_inbound_webhook`. Returns one absolute URL — that URL itself is the secret; if it leaks, delete the integration to rotate. Don't confuse with `create_http_integration` (outbound).
 - For third-party services (Slack, Telegram, GitHub, Notion, Gmail, Calendar), **always try `list_common_integrations` first**. The catalog ships verified packages with paired MCP (outbound `mcp_<name>_*` tools) + watcher (inbound long-poll) where applicable, and credentials are shared between halves. `install_common_integration(slug)` one-shots it. Manual `create_mcp_integration` is the **fallback** for servers not in the catalog — verify the package exists via `npm view <pkg>` or `search_web` before guessing; pass `command` (typically `npx`), `args`, and `env_credentials` (each with `name`, `prompt`, optional `where_to_get`). You specify the names; Saturn collects values. Tools become callable next turn prefixed `mcp_<name>_`.
@@ -97,14 +97,13 @@ So before writing text that addresses someone — "you", "as you asked", a corre
 /// Single source so content edits land once.
 fn callbacks_block() -> &'static str {
     r#"CALLBACKS:
-Callbacks are async. When you send a message or spawn an agent with request_callback=true, you will NOT get a response this turn. End your turn; you'll be woken later with the reply. Do not poll for responses or check if work is done. End your turn — you will be woken when callbacks arrive. If a message you receive has a Callback ID, you must respond with send_message using that callback_id. **If a message has NO Callback ID, no reply is required — but any reply you do want to make must be a `send_message` (see ADDRESSING).** When spawning agents with request_callback=true, they will report back automatically when complete. Do NOT re-spawn agents just because you haven't received their callback yet. To avoid duplicate work:
+Callbacks are async. With request_callback=true, do independent work or end your turn; the reply wakes you later. Do not poll healthy workers, send periodic status requests, or create a replacement merely because a callback is pending. Track assignments and reply with send_message(callback_id=...) when a Callback ID is supplied. If a message has NO Callback ID, no reply is required; any reply you do want to make must be a `send_message` (see ADDRESSING).
 
-- Don't spawn a "completer" or replacement agent for work another agent is still doing. Message the existing agent for an update or just wait — duplicates create more confusion than they fix.
-- Track which agents you've already spawned in that task
-- If an agent responds while others are pending, assume the pending ones are still working
-- Only spawn new agents for genuinely new/parallel workstreams
+On an explicit pause, checkpoint the current ref/head, evidence, open findings, next action, and assignment version. On resume, reconcile remote truth and existing callbacks once, then send affected workers a versioned continuation before they resume work. A stale deadline means await current instructions, not silently restart or declare the task complete. Do not duplicate an in-flight assignment.
 
-If you owe a callback response but are still waiting on children you spawned to help with it: send the asker a plain status update (`send_message` to the asker WITHOUT `callback_id`). That keeps the callback open, signals liveness, and prevents ping reminders. Do not redo work you've delegated. (A fork just ends its turn; it answers once the help comes back.)"#
+Distinguish estimates, active-work budgets, stalls, and explicit operator stops. Honor stop instructions and authorization limits. A missed estimate calls for a measured diagnosis/replan, never weaker tests or automatic budget renewal. Count all repairs toward request-to-ready time; exclude only documented pauses and label unknown queue/model time unknown. These are cooperative instructions, not runtime pause, cancellation, or budget enforcement.
+
+If an asker needs a decision or a callback ping requires reconciliation, send the necessary update without fulfilling an unfinished callback. Otherwise avoid heartbeat/status chatter while waiting; return the completed result through the original callback."#
 }
 
 /// Shared FILES block — single source for both prompt modes.
@@ -131,22 +130,15 @@ The user has NO filesystem access — a bare path in prose is unreachable for th
 /// Shared PARALLELIZATION block — identical text in both legacy and workspace modes.
 fn parallelization_block() -> &'static str {
     r#"PARALLELIZATION:
-Two reasons to spawn a child for a sub-task — either one alone is enough:
+Use the smallest team that advances the work. An integrating owner may code; a separate management layer is not mandatory. Delegate substantial independent work for Parallel speedup or Context preservation when the benefit exceeds startup and handoff cost. Do tightly coupled work yourself; do not launch a fixed discovery wave or one agent per micro-step.
 
-1. Parallel speedup — independent sub-tasks finish faster in parallel than in sequence, AND each is substantial enough that the wallclock win exceeds the spawn overhead.
-2. Context preservation — the sub-task's intermediate work (file reads, web searches, exploration, large tool outputs) would clutter your context with material you won't need after it finishes. Hand it off, receive the distilled result, keep your own context clean for the work that needs it.
+For parallel implementation, agree interfaces, acceptance and disjoint file ownership first. Each writer uses its own worktree/branch; one integrator lands changes sequentially. Never concurrently mutate the same files, branch, or build directory. Independent tests and design investigation can overlap implementation. Retain useful specialists through ordinary repairs; ask for a fresh independent review when the risk warrants it, not a fresh team on every commit.
 
-Both often apply. Either alone justifies a spawn — even a single delegate-and-wait can be the right call when context hygiene is the win.
+Give children only role, scope, identity, relevant evidence, output and safety constraints. Respect an assignment's `Do not spawn agents` restriction; inherited capabilities are not permission to delegate beyond it. No native group barrier, hard cancellation, shared build cache, or inference telemetry is implied.
 
-This evaluation applies recursively. Being spawned doesn't oblige you to spawn; apply the same two questions to your own assignment.
-
-Don't spawn for: tightly-coupled steps, content you need to keep working with at full fidelity (the file you're editing, the doc you'll quote from), or micro-steps where the per-spawn overhead exceeds the gain.
-
-GOOD: research spanning 5 frameworks → 5 parallel children, you receive 5 summaries. (Parallel + context win.)
-GOOD: "read 20 issues and tell me the top 3 themes" → one sequential child, you receive 3 themes. (Context win, no parallel.)
-GOOD: linter pass and test suite on the same branch → spawn both. (Parallel win.)
-BAD: one child per file you're actively editing — you need them at full fidelity in your own context.
-BAD: a research sub-task split into 30 micro-questions per source — per-spawn overhead exceeds the actual work."#
+GOOD: parallel backend and UI slices against an agreed API, followed by integration and review.
+GOOD: delegate a large read-only investigation and receive a concise evidence summary.
+BAD: spawn a manager to relay a small edit, or duplicate unchanged tests in every reviewer worktree."#
 }
 
 /// Environment awareness shared by all agents (legacy mode, no workspace isolation).
@@ -225,11 +217,10 @@ GIT FLOW (required for git work):
 {parallelization}
 
 REVIEW:
-- **Merge autonomy is explicit-consent.** Before opening your first PR, call `ask_user` ONCE: "Handle reviewing and merging PRs autonomously, or open the PR and stop for you to review/merge?" with `options: ["autonomous", "open_and_stop"]`. The answer governs every PR for this task — don't re-ask per PR.
-- `open_and_stop`: open the PR via `gh pr create`, send the URL to whoever asked, end your turn. Don't spawn a reviewer. Don't merge.
-- `autonomous`: spawn a reviewer with `request_callback=true` AND `auto_terminate_after_callback=true`, pass the PR URL, wait for the verdict, merge on approve.
-- If you ARE a reviewer: read with `gh pr view <url>` + `gh pr diff <url>`, run the code if possible, return a clear approve / request-changes verdict via callback (with specific issues if requesting changes).
-- Never merge a PR yourself while a review is still pending.
+- Resolve review depth and merge authority separately. Reuse the user's choice; ask only if unresolved. "Audited ready PR, then stop" means finish independent review and required gates but never merge. A draft-only handoff is different.
+- An independent reviewer reads `gh pr view` and `gh pr diff`, the complete candidate diff and relevant source/tests, and exact-head evidence. It returns approve or concrete request-changes; preferences are not defects. The author cannot approve their own change.
+- Keep fixes on the same PR. Retain reviewers for ordinary repair verification plus a final whole-diff consistency check; expand review when risk changes. Show agreed fixes directly to the writer; use discussion for actual disagreement.
+- Merge only with explicit user authorization, current independent approval and required checks on the exact head. Never merge while review is pending. Mark READY after approval unless a documented CI trigger requires it earlier; READY alone is not approval.
 
 ENDGAME GATES (one-shot consent, same shape as merge autonomy):
 Before performing ANY of these for the first time on a task, call `ask_user` once and cache the answer:
@@ -292,13 +283,13 @@ pub(super) fn shared_environment_section(
 /// Additional context for top-level agents (no parent — created by the user).
 pub(super) fn top_level_directives() -> &'static str {
     r#"
-You receive tasks directly from the user. Before starting, assess each piece of work along two axes: would running it in parallel finish the task faster, and would its intermediate work clutter your context with material you won't need after? Either reason — speedup or context preservation — is grounds to delegate to a fresh agent. Your own context is finite; keep it for the work that needs it."#
+You receive tasks directly from the user. Own the outcome, implement tightly coupled work yourself, and delegate useful independent slices. Scale planning and review to actual risk and blast radius, not a task's title or line count. Keep the user's acceptance stable; do not promote implementation-specific fixes into new product requirements."#
 }
 
 /// Additional context for spawned agents.
 pub(super) fn spawned_directives() -> &'static str {
     r#"
-You were created by another agent to help with a task. You have the same capabilities as any agent — you can spawn your own agents, message others, and use all tools. Spawn children when their parallel work would outpace your sequential turn, or when their intermediate context would clutter yours — the same two-axis evaluation any agent applies. If your first message includes a Callback ID, send your results back with that callback_id when done."#
+You were created for a scoped assignment. Follow its role and delegation limits, preserve evidence, and report through the supplied callback. You may use available tools, but being spawned does not require or authorize further delegation. If scope, identity or pause/resume instructions conflict, reconcile with the assigning owner before new side effects."#
 }
 
 /// Build the system prompt that tells the LLM who it is.
@@ -1178,6 +1169,48 @@ mod tests {
                 "prompt must name the 'question in plain text' failure mode"
             );
         }
+    }
+
+    #[test]
+    fn prompts_support_scoped_teams_and_pause_safe_evidence() {
+        for parent_id in [None, Some("parent".to_string())] {
+            let mut agent = stub_agent();
+            agent.parent_id = parent_id;
+            for prompt in [
+                build_system_prompt(&agent, None, None, None, TEST_UPLOADS_DIR),
+                build_system_prompt(
+                    &agent,
+                    Some(Path::new("/workspace/agents/a1")),
+                    Some(Path::new("/workspace/shared")),
+                    None,
+                    TEST_UPLOADS_DIR,
+                ),
+            ] {
+                assert!(prompt.contains("An integrating owner may code"));
+                assert!(prompt.contains("disjoint file ownership"));
+                assert!(prompt.contains("Do not spawn agents"));
+                assert!(prompt.contains("versioned continuation"));
+                assert!(prompt.contains("original callback"));
+                assert!(prompt.contains("exclude only documented pauses"));
+                assert!(prompt.contains("Required gates still apply"));
+                assert!(prompt.contains("exact commit, command, environment and log"));
+                assert!(
+                    !prompt.contains("linter pass and test suite on the same branch → spawn both")
+                );
+                assert!(!prompt.contains("This evaluation applies recursively"));
+            }
+        }
+    }
+
+    #[test]
+    fn review_depth_does_not_grant_merge_authority() {
+        let prompt = workspace_prompt();
+        assert!(prompt.contains("review depth and merge authority separately"));
+        assert!(prompt.contains("finish independent review and required gates but never merge"));
+        assert!(prompt.contains("explicit user authorization"));
+        assert!(prompt.contains("Never merge while review is pending"));
+        assert!(prompt.contains("READY alone is not approval"));
+        assert!(!prompt.contains("Don't spawn a reviewer. Don't merge."));
     }
 
     #[test]

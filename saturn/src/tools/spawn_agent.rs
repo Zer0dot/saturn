@@ -172,7 +172,7 @@ fn read_include(alias: &str, base: Option<&std::path::Path>, rel: &str) -> Resul
 
 pub fn tool() -> Tool {
     Tool::new("spawn_agent")
-        .with_description("Create a new child agent. Use this aggressively for parallel work. Most moderate-to-complex tasks should be split across multiple agents. Always provide a `system_prompt` (role + standing constraints): it's re-applied every turn and survives history compaction, unlike `message`. Use request_callback=true if you need the child to report back.")
+        .with_description("Create a child for substantial independent work or context isolation when that benefit exceeds handoff cost; do tightly coupled work yourself. Respect assignment delegation limits. Provide a concise `system_prompt` for role and standing constraints, and task/evidence in `message`. Use request_callback=true when a result is needed; retain repair collaborators rather than replacing them every round.")
         .with_schema(json!({
             "type": "object",
             "properties": {
@@ -631,6 +631,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(next.msg_type, MessageType::Standard);
+    }
+
+    #[test]
+    fn tool_description_delegates_by_benefit_not_quota() {
+        let definition = super::tool();
+        let description = definition.description.as_deref().unwrap();
+        assert!(description.contains("substantial independent work"));
+        assert!(description.contains("Respect assignment delegation limits"));
+        assert!(description.contains("retain repair collaborators"));
+        assert!(!description.contains("aggressively"));
+        assert!(!description.contains("Most moderate-to-complex tasks should"));
     }
 
     #[test]
