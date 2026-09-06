@@ -153,6 +153,136 @@ async fn priority_send_creates_priority_message_and_signals_interrupt() {
 }
 
 #[tokio::test]
+async fn send_resolves_exact_titles_and_ids_deterministically() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let receiver = create_test_agent(&pool, "recipient", None).await;
+
+    let duplicate = db::create_agent(
+        &pool,
+        "recipient",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .expect_err("active persistent titles must remain unique");
+    assert!(
+        format!("{duplicate}").to_lowercase().contains("unique")
+            || format!("{duplicate}").to_lowercase().contains("constraint"),
+        "the title uniqueness constraint makes title resolution deterministic"
+    );
+
+    for recipient in [receiver.title.as_str(), receiver.id.as_str()] {
+        let result = execute_tool(
+            &harness.ctx(&pool, &sender.id),
+            "send_message",
+            &json!({ "to_agent": recipient, "payload": recipient }),
+        )
+        .await;
+        assert!(
+            matches!(result, ToolResult::Success(_)),
+            "send_message must resolve the exact {recipient:?} recipient"
+        );
+    }
+
+    let inbox = db::get_agent_inbox(&pool, &receiver.id, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox.len(),
+        2,
+        "both exact title and UUID sends reach the target"
+    );
+}
+
+#[tokio::test]
+async fn send_rejects_ephemeral_recipient_ids_without_creating_delivery_or_callback() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let parent = create_test_agent(&pool, "parent", None).await;
+    let fork = db::create_ephemeral_agent(
+        &pool,
+        "fork",
+        None,
+        Some(&parent.id),
+        None,
+        None,
+        None,
+        None,
+        &parent.id,
+        Some(0),
+    )
+    .await
+    .expect("live ephemeral fork");
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &sender.id),
+        "send_message",
+        &json!({ "to_agent": fork.id, "payload": "do not deliver", "request_callback": true }),
+    )
+    .await;
+    assert!(
+        matches!(result, ToolResult::Error(_)),
+        "fork IDs are not addressable"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0,
+        "rejected fork sends must not create a message"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM callbacks")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0,
+        "rejected fork sends must not create a callback"
+    );
+}
+
+#[tokio::test]
+async fn send_prefers_id_over_another_agents_matching_title() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let sender = create_test_agent(&pool, "sender", None).await;
+    let id_owner = create_test_agent(&pool, "id owner", None).await;
+    let title_owner = create_test_agent(&pool, &id_owner.id, None).await;
+
+    let result = execute_tool(
+        &harness.ctx(&pool, &sender.id),
+        "send_message",
+        &json!({ "to_agent": id_owner.id, "payload": "ID wins" }),
+    )
+    .await;
+    assert!(matches!(result, ToolResult::Success(_)));
+    assert_eq!(
+        db::get_agent_inbox(&pool, &id_owner.id, true)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the UUID owner receives a colliding recipient value"
+    );
+    assert!(
+        db::get_agent_inbox(&pool, &title_owner.id, true)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the title holder must not receive an ID-precedence send"
+    );
+}
+
+#[tokio::test]
 async fn standard_send_does_not_signal_interrupt() {
     let pool = test_pool().await;
     let harness = Harness::new(&pool);

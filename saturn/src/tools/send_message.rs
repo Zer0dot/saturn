@@ -15,8 +15,8 @@ pub fn tool() -> Tool {
              history. **For read-only queries use `ask_agent` instead** — forks the target, \
              parallel-safe, target's history untouched. Reserve `send_message` for state the \
              target must retain. For callback responses, only `callback_id` and `payload` are \
-             needed (recipient derived). For new messages, provide `to_agent` (ID or title). \
-             `request_callback=true` requires a response (you'll get a reply or a failure). \
+             needed (recipient derived). For new messages, provide `to_agent` (ID or exact title; \
+             IDs match first). `request_callback=true` requires a response (you'll get a reply or a failure). \
              `priority=true` interrupts a mid-turn recipient and jumps their queue; \
              add `request_callback` for an urgent ask. \
              Forward files via `attachments` (paths under uploads dir); `[File: <name> \
@@ -27,7 +27,7 @@ pub fn tool() -> Tool {
             "properties": {
                 "to_agent": {
                     "type": "string",
-                    "description": "The recipient agent's ID or exact title. Not needed when responding to a callback (derived from callback_id)."
+                    "description": "The recipient agent's ID or exact title. IDs match first. Not needed when responding to a callback (derived from callback_id)."
                 },
                 "payload": {
                     "type": "string",
@@ -154,8 +154,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             );
         };
 
-        // Titles are unique among active persistent agents — lookup is deterministic.
-        let resolved = match db::get_agent_by_title(ctx.pool, to_agent).await {
+        let resolved = match resolve_recipient(ctx.pool, to_agent).await {
             Ok(Some(agent)) => agent,
             Ok(None) => {
                 return ToolResult::Error(format!(
@@ -286,6 +285,18 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
     }
 }
 
+/// Resolve an exact ID before falling back to an active persistent title.
+async fn resolve_recipient(
+    pool: &sqlx::SqlitePool,
+    recipient: &str,
+) -> Result<Option<crate::db::Agent>, sqlx::Error> {
+    match db::get_agent(pool, recipient).await? {
+        Some(agent) if agent.ephemeral_parent_id.is_none() => Ok(Some(agent)),
+        Some(_) => Ok(None),
+        None => db::get_agent_by_title(pool, recipient).await,
+    }
+}
+
 /// A fork's own ask is answered by its turn output, delivered by the executor;
 /// honoring a `callback_id` for it would resolve the same ask twice. Callbacks
 /// it owes anyone else (a child's `request_callback`) still go through here.
@@ -380,6 +391,70 @@ mod tests {
             desc.contains("urgent ask"),
             "send_message description must surface the priority+request_callback combo"
         );
+        assert!(
+            desc.contains("IDs match first"),
+            "send_message description must state ID-first recipient resolution"
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_resolution_accepts_exact_ids_and_unique_titles() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(":memory:")
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .expect("in-memory database");
+        db::run_migrations(&pool).await.expect("migrations");
+        let recipient = db::create_agent(
+            &pool,
+            "recipient",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("recipient");
+
+        let duplicate = db::create_agent(
+            &pool,
+            "recipient",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect_err("active persistent titles must remain unique");
+        assert!(
+            format!("{duplicate}").to_lowercase().contains("unique")
+                || format!("{duplicate}").to_lowercase().contains("constraint"),
+            "title uniqueness makes title resolution deterministic"
+        );
+
+        for recipient_ref in [recipient.title.as_str(), recipient.id.as_str()] {
+            let resolved = resolve_recipient(&pool, recipient_ref)
+                .await
+                .expect("recipient lookup");
+            assert_eq!(
+                resolved.expect("recipient must resolve").id,
+                recipient.id,
+                "exact title and UUID must resolve the recipient"
+            );
+        }
     }
 
     /// Source-level check mirroring `post_message_impl`'s: the race isn't
