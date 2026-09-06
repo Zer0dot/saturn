@@ -260,6 +260,30 @@ pub async fn list_custom_model_overrides(
     Ok(out)
 }
 
+/// Decrypt the access token for the provider owned by `managed_by`.
+/// Returns `None` when the row or usable credential is absent.
+pub async fn get_managed_provider_access_token(
+    pool: &SqlitePool,
+    credential_key: &CredentialKey,
+    managed_by: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let blob: Option<Option<Vec<u8>>> =
+        sqlx::query_scalar("SELECT encrypted_key FROM custom_providers WHERE managed_by = ?")
+            .bind(managed_by)
+            .fetch_optional(pool)
+            .await?;
+    let Some(Some(blob)) = blob else {
+        return Ok(None);
+    };
+    match decrypt(credential_key, &blob) {
+        Ok(token) => Ok(Some(token)),
+        Err(_) => {
+            tracing::warn!("managed provider access token failed to decrypt");
+            Ok(None)
+        }
+    }
+}
+
 /// One custom model as `GET /models` needs it. `provider_id` is the stable
 /// DB id used to group rows under the right provider even when two providers
 /// share a `group` (display_name) or a name is edited; `genai_name`
@@ -336,6 +360,24 @@ pub async fn get_custom_provider_managed_by(
     Ok(row.flatten())
 }
 
+/// Why `save_managed_provider_login` failed. `CatalogCollisionExhausted` is
+/// deliberate and recoverable: nothing was written, so the stored catalog,
+/// pins, and credential are exactly what they were before the call.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveLoginError {
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+    /// Cross-provider collision filtering emptied a non-empty refreshed
+    /// catalog. Replacing anyway would delete the stored catalog and unpin
+    /// every agent/tier/skill naming it — the exact wholesale loss the
+    /// collision skip exists to prevent piecemeal. The transaction is
+    /// abandoned instead; the user renames the colliding provider's models.
+    #[error(
+        "every refreshed model slug is already claimed by another provider; the stored catalog was kept"
+    )]
+    CatalogCollisionExhausted,
+}
+
 /// Upsert the single provider row owned by `managed_by` together with the
 /// paired `codex_auth` refresh credential, in one transaction. Returns the
 /// provider id.
@@ -358,7 +400,7 @@ pub async fn save_managed_provider_login(
     models: Option<&[String]>,
     create_if_missing: bool,
     refresh: CodexRefresh<'_>,
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, SaveLoginError> {
     let encrypted = encrypt(credential_key, api_key);
     let encrypted_refresh = encrypt(credential_key, refresh.token);
     // IMMEDIATE, not deferred: this reads the generation and then writes it.
@@ -456,34 +498,49 @@ pub async fn save_managed_provider_login(
                 before - models.len()
             );
         }
+        // Every slug collided: replacing would delete the stored catalog and
+        // unpin everything naming it, on a fetch the provider never actually
+        // served this account. Abandon the whole transaction — credential
+        // write included — so the last-known-good catalog, pins, and stored
+        // tokens survive untouched, and let the caller report a safe error
+        // instead of success. The tx rolls back on drop.
+        if models.is_empty() && before > 0 {
+            return Err(SaveLoginError::CatalogCollisionExhausted);
+        }
         let models = &models[..];
 
-        // A slug the account lost is about to vanish from the catalog; unpin
-        // it, or an agent keeps naming a model with no override entry.
+        // Decide no-op only after collision filtering under BEGIN IMMEDIATE.
+        // A pre-transaction same-set check can race another provider's write
+        // and bypass the collision guard entirely.
         let previous = provider_model_names(&mut tx, &id).await?;
         let kept: std::collections::HashSet<String> = models
             .iter()
             .map(|m| format!("{wire_protocol}::{m}"))
             .collect();
-        let dropped: Vec<String> = previous.into_iter().filter(|n| !kept.contains(n)).collect();
-        unpin_models(&mut tx, &dropped).await?;
+        let unchanged = previous.len() == kept.len() && previous.iter().all(|n| kept.contains(n));
+        if !unchanged {
+            // A slug the account lost is about to vanish from the catalog;
+            // unpin it, or an agent keeps naming a model with no override.
+            let dropped: Vec<String> = previous.into_iter().filter(|n| !kept.contains(n)).collect();
+            unpin_models(&mut tx, &dropped).await?;
 
-        sqlx::query("DELETE FROM custom_models WHERE provider_id = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-        for model_id in models {
-            sqlx::query(
-                "INSERT INTO custom_models (id, provider_id, model_id, display_label, tier_hint, created_at) \
-                 VALUES (?, ?, ?, ?, NULL, ?)",
-            )
-            .bind(new_id())
-            .bind(&id)
-            .bind(model_id)
-            .bind(model_id)
-            .bind(now())
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("DELETE FROM custom_models WHERE provider_id = ?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            for model_id in models {
+                sqlx::query(
+                    "INSERT INTO custom_models (id, provider_id, model_id, display_label, tier_hint, created_at) \
+                     VALUES (?, ?, ?, ?, NULL, ?)",
+                )
+                .bind(new_id())
+                .bind(&id)
+                .bind(model_id)
+                .bind(model_id)
+                .bind(now())
+                .execute(&mut *tx)
+                .await?;
+            }
         }
     }
 

@@ -539,6 +539,134 @@ async fn a_rejection_does_not_latch_a_row_a_re_login_replaced() {
     );
 }
 
+/// The token endpoint rejects every refresh with a 400.
+fn spawn_token_rejecting_issuer() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let Ok(mut sock) = stream else { continue };
+            sock.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                .ok();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf);
+            let body = "{\"error\":\"invalid_grant\"}";
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).ok();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// SAT227-UI-001, backend half: when the background refresh loop
+/// authoritatively latches needs-relogin it must announce the invalidation,
+/// so a mounted Settings fails closed instead of discovering it as a 409 on
+/// the next Refresh click. The catalog is not touched by a rejection.
+#[tokio::test]
+async fn a_rejected_background_refresh_latches_and_announces_the_invalidation() {
+    let (_app, state) = app_against(spawn_token_rejecting_issuer()).await;
+    seed_connected(&state.pool, &["gpt-5.5"]).await;
+    sqlx::query("UPDATE codex_auth SET expires_at = 0 WHERE id = 1")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let mut events = state.events.subscribe();
+
+    let refreshed = saturn::api::auth_codex::refresh_if_due(&state)
+        .await
+        .unwrap();
+
+    assert!(!refreshed, "a rejection is not a successful refresh");
+    let auth = saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(auth.refresh_failed, "the rejection must latch");
+    assert!(
+        matches!(
+            events.try_recv(),
+            Ok(saturn::events::SystemEvent::CodexAuthInvalidated { .. })
+        ),
+        "clients must be told the moment the invalidation is authoritative"
+    );
+    assert_eq!(
+        saturn::db::all_custom_model_names(&state.pool)
+            .await
+            .unwrap(),
+        vec!["openai_resp::gpt-5.5"],
+        "a rejection never rewrites the catalog"
+    );
+}
+
+/// SAT227-BE-003 background path: even when fetched == stored before the
+/// transaction, the successful catalog must reach in-transaction collision
+/// filtering. Full exhaustion aborts the token/catalog write and emits no
+/// success/model event; the due loop retries later.
+#[tokio::test]
+async fn background_same_set_collision_aborts_without_rotating_credentials() {
+    let (_app, state) = app_against(spawn_fake_issuer(Some(&["gpt-5.5"]))).await;
+    let provider_id = seed_connected(&state.pool, &["gpt-5.5"]).await;
+    sqlx::query("UPDATE codex_auth SET expires_at = 0 WHERE id = 1")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let theirs = saturn::db::insert_custom_provider(
+        &state.pool,
+        &state.credential_key,
+        "mine",
+        "https://api.example.com/v1/",
+        "openai_resp",
+        Some("sk-test"),
+    )
+    .await
+    .unwrap();
+    saturn::db::insert_custom_model(&state.pool, &theirs, "gpt-5.5", "gpt-5.5", None)
+        .await
+        .unwrap();
+    let credential_before: (Vec<u8>, Vec<u8>, String, i64) = sqlx::query_as(
+        "SELECT p.encrypted_key, c.encrypted_refresh, c.generation, c.updated_at \
+         FROM custom_providers p CROSS JOIN codex_auth c WHERE p.id = ? AND c.id = 1",
+    )
+    .bind(&provider_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let mut events = state.events.subscribe();
+
+    let refreshed = saturn::api::auth_codex::refresh_if_due(&state)
+        .await
+        .unwrap();
+
+    assert!(!refreshed, "collision exhaustion is not refresh success");
+    let credential_after: (Vec<u8>, Vec<u8>, String, i64) = sqlx::query_as(
+        "SELECT p.encrypted_key, c.encrypted_refresh, c.generation, c.updated_at \
+         FROM custom_providers p CROSS JOIN codex_auth c WHERE p.id = ? AND c.id = 1",
+    )
+    .bind(&provider_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        credential_after, credential_before,
+        "credentials rolled back"
+    );
+    assert_eq!(
+        saturn::db::list_custom_models(&state.pool, &provider_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|m| m.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gpt-5.5"]
+    );
+    assert!(events.try_recv().is_err(), "no models.updated on abort");
+}
+
 /// The whole exchange — token POST *and* catalog fetch — is network I/O, so a
 /// sign-out can land at any point in it. The credential the user just
 /// discarded must not come back.
@@ -883,4 +1011,489 @@ async fn status_stays_pending_while_a_pasted_exchange_is_in_flight() {
     let after = common::body_json(app.oneshot(status_req(&cookie)).await.unwrap()).await;
     assert_eq!(after["pending_login"], false);
     assert_eq!(after["connected"], true);
+}
+
+fn refresh_models_req(cookie: Option<&str>) -> Request<Body> {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/codex/refresh-models");
+    if let Some(cookie) = cookie {
+        request = request.header("Cookie", cookie);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn manual_refresh_replaces_a_changed_catalog_and_reports_safe_delta() {
+    let (_listener, state) = app_against(spawn_fake_issuer(Some(&["gpt-new", "gpt-keep"]))).await;
+    seed_connected(&state.pool, &["gpt-old", "gpt-keep"]).await;
+    sqlx::query("UPDATE codex_auth SET expires_at = 0 WHERE id = 1")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let mut events = state.events.subscribe();
+    let (app, cookie) = api_app(&state).await;
+
+    let response = app
+        .oneshot(refresh_models_req(Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = common::body_json(response).await;
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["added"], serde_json::json!(["gpt-new"]));
+    assert_eq!(body["removed"], serde_json::json!(["gpt-old"]));
+    assert!(body["last_success_at"].as_i64().unwrap() > 0);
+
+    let mut models = saturn::db::all_custom_model_names(&state.pool)
+        .await
+        .unwrap();
+    models.sort();
+    assert_eq!(
+        models,
+        vec!["openai_resp::gpt-keep", "openai_resp::gpt-new"]
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(saturn::events::SystemEvent::ModelsUpdated { .. })
+    ));
+    assert_eq!(
+        saturn::db::get_codex_refresh_state(&state.pool, &state.credential_key)
+            .await
+            .unwrap()
+            .map(|(token, _)| token)
+            .as_deref(),
+        Some("rt-fresh")
+    );
+}
+
+#[tokio::test]
+async fn manual_refresh_treats_reordering_as_a_no_op_without_an_event() {
+    let (_listener, state) =
+        app_against(spawn_fake_issuer(Some(&["gpt-second", "gpt-first"]))).await;
+    seed_connected(&state.pool, &["gpt-first", "gpt-second"]).await;
+    let mut events = state.events.subscribe();
+    let (app, cookie) = api_app(&state).await;
+
+    let response = app
+        .oneshot(refresh_models_req(Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = common::body_json(response).await;
+    assert_eq!(body["changed"], false);
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["added"], serde_json::json!([]));
+    assert_eq!(body["removed"], serde_json::json!([]));
+    assert!(
+        events.try_recv().is_err(),
+        "a reorder is not a model change"
+    );
+    assert_eq!(
+        saturn::db::get_codex_refresh_state(&state.pool, &state.credential_key)
+            .await
+            .unwrap()
+            .map(|(token, _)| token)
+            .as_deref(),
+        Some("rt-stale"),
+        "a healthy access token must not be rotated"
+    );
+}
+
+#[tokio::test]
+async fn manual_refresh_failure_preserves_catalog_token_and_last_success() {
+    let (_listener, state) = app_against(spawn_fake_issuer(None)).await;
+    seed_connected(&state.pool, &["gpt-keep"]).await;
+    sqlx::query("UPDATE codex_auth SET expires_at = 0 WHERE id = 1")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let refresh_before = saturn::db::get_codex_refresh_state(&state.pool, &state.credential_key)
+        .await
+        .unwrap();
+    let auth_before = saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let overrides_before =
+        saturn::db::list_custom_model_overrides(&state.pool, &state.credential_key, true)
+            .await
+            .unwrap();
+    let (app, cookie) = api_app(&state).await;
+
+    let response = app
+        .oneshot(refresh_models_req(Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+    let auth_after = saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let overrides_after =
+        saturn::db::list_custom_model_overrides(&state.pool, &state.credential_key, true)
+            .await
+            .unwrap();
+    assert_eq!(auth_after.updated_at, auth_before.updated_at);
+    assert_eq!(auth_after.expires_at, auth_before.expires_at);
+    assert_eq!(
+        saturn::db::get_codex_refresh_state(&state.pool, &state.credential_key)
+            .await
+            .unwrap(),
+        refresh_before
+    );
+    assert_eq!(overrides_after[0].0, overrides_before[0].0);
+    assert_eq!(
+        overrides_after[0].1.resolved_key,
+        overrides_before[0].1.resolved_key
+    );
+}
+
+#[tokio::test]
+async fn concurrent_manual_refresh_is_rate_limited_before_a_second_fetch() {
+    let (issuer, _requests) = spawn_fake_issuer_with_delays(
+        Some(&["gpt-new"]),
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(600),
+    );
+    let (_listener, state) = app_against(issuer).await;
+    seed_connected(&state.pool, &["gpt-old"]).await;
+    let (app, cookie) = api_app(&state).await;
+
+    let first = tokio::spawn({
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            app.oneshot(refresh_models_req(Some(&cookie)))
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let second = app
+        .oneshot(refresh_models_req(Some(&cookie)))
+        .await
+        .unwrap();
+
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn manual_refresh_is_absent_when_disabled_and_requires_auth_when_enabled() {
+    let (disabled, _pool) = common::test_app().await;
+    assert_eq!(
+        disabled
+            .oneshot(refresh_models_req(None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let (_listener, state) = callback_app(Some(&["gpt-new"])).await;
+    let (enabled, _cookie) = api_app(&state).await;
+    assert_eq!(
+        enabled
+            .oneshot(refresh_models_req(None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// SAT227-BE-002, route level: a manual refresh whose fetched catalog is
+/// fully claimed by a user provider under the same wire protocol aborts with
+/// a safe 409 — stored catalog, credential, and every pin survive, and no
+/// `models.updated` fires.
+#[tokio::test]
+async fn colliding_catalog_aborts_manual_refresh_and_preserves_last_known_good() {
+    let (_listener, state) = app_against(spawn_fake_issuer(Some(&["gpt-5.5"]))).await;
+    // Fetched == stored before BEGIN IMMEDIATE. This is the bypass shape:
+    // callers must still pass the successful catalog into collision filtering.
+    let provider_id = seed_connected(&state.pool, &["gpt-5.5"]).await;
+    let agent = common::create_test_agent(&state.pool, "Pinned", None).await;
+    sqlx::query("UPDATE agents SET model = ?, skill_scout_model = ? WHERE id = ?")
+        .bind("openai_resp::gpt-5.5")
+        .bind("openai_resp::gpt-5.5")
+        .bind(&agent.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    saturn::db::set_setting(&state.pool, "tier_powerful", "openai_resp::gpt-5.5")
+        .await
+        .unwrap();
+    // A user provider claims the sole fetched slug under the same wire.
+    let theirs = saturn::db::insert_custom_provider(
+        &state.pool,
+        &state.credential_key,
+        "mine",
+        "https://api.example.com/v1/",
+        "openai_resp",
+        Some("sk-test"),
+    )
+    .await
+    .unwrap();
+    saturn::db::insert_custom_model(&state.pool, &theirs, "gpt-5.5", "gpt-5.5", None)
+        .await
+        .unwrap();
+
+    let auth_before = saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = state.events.subscribe();
+    let (app, cookie) = api_app(&state).await;
+    let models_before =
+        common::body_json(app.clone().oneshot(get_models_req(&cookie)).await.unwrap()).await;
+
+    let response = app
+        .clone()
+        .oneshot(refresh_models_req(Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let error = common::body_json(response).await;
+    assert_eq!(error["code"], "catalog_collision");
+
+    let models = saturn::db::list_custom_models(&state.pool, &provider_id)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-5.5"], "catalog preserved");
+    let pins: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT model, skill_scout_model FROM agents WHERE id = ?")
+            .bind(&agent.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pins,
+        (
+            Some("openai_resp::gpt-5.5".to_string()),
+            Some("openai_resp::gpt-5.5".to_string())
+        ),
+        "agent pins preserved"
+    );
+    assert_eq!(
+        saturn::db::get_setting(&state.pool, "tier_powerful")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("openai_resp::gpt-5.5"),
+        "tier pin preserved"
+    );
+    let auth_after = saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(auth_after.updated_at, auth_before.updated_at);
+    assert_eq!(auth_after.expires_at, auth_before.expires_at);
+    assert!(!auth_after.refresh_failed);
+    assert!(
+        events.try_recv().is_err(),
+        "no models.updated on an aborted refresh"
+    );
+    let models_after =
+        common::body_json(app.clone().oneshot(get_models_req(&cookie)).await.unwrap()).await;
+    assert_eq!(models_after, models_before, "GET /models unchanged");
+}
+
+fn spawn_fake_catalog_sequence(catalogs: Vec<&'static [&'static str]>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (stream, models) in listener.incoming().zip(catalogs) {
+            let Ok(mut sock) = stream else { continue };
+            sock.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                .ok();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf);
+            let body = serde_json::json!({
+                "models": models
+                    .iter()
+                    .map(|slug| serde_json::json!({ "slug": slug }))
+                    .collect::<Vec<_>>()
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).ok();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+fn get_models_req(cookie: &str) -> Request<Body> {
+    Request::builder()
+        .uri("/api/v1/models")
+        .header("Cookie", cookie)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn invalid_manual_catalogs_preserve_every_last_known_good_surface() {
+    let invalid: Vec<&'static [&'static str]> =
+        vec![&[""], &["   "], &[" gpt-new"], &["gpt-new "], &["gpt::new"]];
+    let mut catalogs = invalid.clone();
+    catalogs.push(&["gpt-valid"]);
+    let (_listener, state) = app_against(spawn_fake_catalog_sequence(catalogs)).await;
+    let provider_id = seed_connected(&state.pool, &["gpt-keep"]).await;
+    let agent = common::create_test_agent(&state.pool, "Pinned", None).await;
+    sqlx::query("UPDATE agents SET model = ?, skill_scout_model = ? WHERE id = ?")
+        .bind("openai_resp::gpt-keep")
+        .bind("openai_resp::gpt-keep")
+        .bind(&agent.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO skills (name, description, source_dir, model, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 0, 0)",
+    )
+    .bind("pinned-skill")
+    .bind("desc")
+    .bind("pinned-skill")
+    .bind("openai_resp::gpt-keep")
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    saturn::db::set_setting(&state.pool, "tier_powerful", "openai_resp::gpt-keep")
+        .await
+        .unwrap();
+    let (app, cookie) = api_app(&state).await;
+    let mut events = state.events.subscribe();
+
+    let catalog_before: Vec<(String, String, String, String, Option<String>, i64)> =
+        sqlx::query_as(
+            "SELECT id, provider_id, model_id, display_label, tier_hint, created_at \
+             FROM custom_models WHERE provider_id = ? ORDER BY rowid",
+        )
+        .bind(&provider_id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    let credential_before: (Vec<u8>, Vec<u8>, String) = sqlx::query_as(
+        "SELECT p.encrypted_key, c.encrypted_refresh, c.generation \
+         FROM custom_providers p CROSS JOIN codex_auth c WHERE p.id = ? AND c.id = 1",
+    )
+    .bind(&provider_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let auth_before = saturn::db::get_codex_auth(&state.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let models_before =
+        common::body_json(app.clone().oneshot(get_models_req(&cookie)).await.unwrap()).await;
+
+    for slugs in invalid {
+        let response = app
+            .clone()
+            .oneshot(refresh_models_req(Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{slugs:?}");
+        let error = common::body_json(response).await;
+        assert_eq!(error["code"], "catalog_refresh_failed", "{slugs:?}");
+        assert_eq!(
+            error["error"], "Codex models could not be refreshed; the previous list was kept",
+            "{slugs:?}"
+        );
+
+        let catalog_after: Vec<(String, String, String, String, Option<String>, i64)> =
+            sqlx::query_as(
+                "SELECT id, provider_id, model_id, display_label, tier_hint, created_at \
+                 FROM custom_models WHERE provider_id = ? ORDER BY rowid",
+            )
+            .bind(&provider_id)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog_after, catalog_before,
+            "catalog changed for {slugs:?}"
+        );
+        let credential_after: (Vec<u8>, Vec<u8>, String) = sqlx::query_as(
+            "SELECT p.encrypted_key, c.encrypted_refresh, c.generation \
+             FROM custom_providers p CROSS JOIN codex_auth c WHERE p.id = ? AND c.id = 1",
+        )
+        .bind(&provider_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            credential_after, credential_before,
+            "credential changed for {slugs:?}"
+        );
+        let auth_after = saturn::db::get_codex_auth(&state.pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth_after.expires_at, auth_before.expires_at);
+        assert_eq!(auth_after.updated_at, auth_before.updated_at);
+        assert_eq!(auth_after.refresh_failed, auth_before.refresh_failed);
+        assert_eq!(auth_after.account_id, auth_before.account_id);
+        assert_eq!(auth_after.plan, auth_before.plan);
+
+        let pins: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT model, skill_scout_model FROM agents WHERE id = ?")
+                .bind(&agent.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            pins,
+            (
+                Some("openai_resp::gpt-keep".to_string()),
+                Some("openai_resp::gpt-keep".to_string())
+            )
+        );
+        let skill: Option<String> =
+            sqlx::query_scalar("SELECT model FROM skills WHERE name = 'pinned-skill'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(skill.as_deref(), Some("openai_resp::gpt-keep"));
+        assert_eq!(
+            saturn::db::get_setting(&state.pool, "tier_powerful")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("openai_resp::gpt-keep")
+        );
+        assert!(events.try_recv().is_err(), "event emitted for {slugs:?}");
+        let models_after =
+            common::body_json(app.clone().oneshot(get_models_req(&cookie)).await.unwrap()).await;
+        assert_eq!(
+            models_after, models_before,
+            "GET /models changed for {slugs:?}"
+        );
+    }
+
+    let valid = app
+        .oneshot(refresh_models_req(Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), StatusCode::OK);
+    assert_eq!(common::body_json(valid).await["changed"], true);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(saturn::events::SystemEvent::ModelsUpdated { .. })
+    ));
+    assert_eq!(
+        saturn::db::all_custom_model_names(&state.pool)
+            .await
+            .unwrap(),
+        vec!["openai_resp::gpt-valid"]
+    );
 }

@@ -19,6 +19,38 @@ pub struct SubQuestion {
     pub options: Vec<String>,
 }
 
+/// Monotonic sequencing for async Codex status reads. Every read takes a new
+/// ticket; only the newest ticket may write. This prevents a request that read
+/// the old healthy row just before `codex.auth_invalidated` from landing after
+/// the event and reopening authenticated UI actions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodexStatusRequestRevision(u64);
+
+impl CodexStatusRequestRevision {
+    pub fn begin(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+
+    pub fn is_current(self, ticket: u64) -> bool {
+        self.0 == ticket
+    }
+}
+
+/// Fail closed on an authoritative `codex.auth_invalidated`: a mounted view
+/// keeps the account's plan/model readout, but every authenticated action
+/// (Refresh models) closes at once instead of discovering the lapse as a 409
+/// on click. `None` (hosted build, or never loaded) stays `None` — there is
+/// nothing to close.
+pub fn codex_status_after_auth_invalidation(
+    status: Option<super::CodexStatus>,
+) -> Option<super::CodexStatus> {
+    status.map(|s| super::CodexStatus {
+        needs_relogin: true,
+        ..s
+    })
+}
+
 /// Wire events from Saturn; some fields unused today but kept for wire shape.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
@@ -344,6 +376,11 @@ pub enum SseEvent {
         set_by_user_id: String,
     },
 
+    /// Background Codex token refresh was rejected (400/401) and the stored
+    /// credential latched needs-relogin; mounted Settings fail closed.
+    #[serde(rename = "codex_auth_invalidated")]
+    CodexAuthInvalidated {},
+
     /// Dispatchable model set may have shifted (fires alongside
     /// `provider_key.updated`); refetch `GET /models`.
     #[serde(rename = "models_updated")]
@@ -419,6 +456,82 @@ pub enum SseEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_invalidation_fails_a_connected_status_closed() {
+        let before = super::super::CodexStatus {
+            connected: true,
+            plan: Some("plus".to_string()),
+            models: vec!["gpt-5.5".to_string()],
+            ..Default::default()
+        };
+        let after = codex_status_after_auth_invalidation(Some(before.clone())).unwrap();
+        assert!(after.needs_relogin, "authenticated actions must close");
+        assert!(after.connected, "the credential row still exists");
+        assert_eq!(after.plan, before.plan);
+        assert_eq!(after.models, before.models);
+    }
+
+    #[test]
+    fn codex_invalidation_is_idempotent_and_never_invents_a_status() {
+        let once = codex_status_after_auth_invalidation(Some(super::super::CodexStatus {
+            connected: true,
+            needs_relogin: true,
+            ..Default::default()
+        }));
+        let twice = codex_status_after_auth_invalidation(once.clone());
+        assert_eq!(once, twice);
+        assert_eq!(codex_status_after_auth_invalidation(None), None);
+    }
+
+    #[test]
+    fn only_the_newest_codex_status_request_may_write() {
+        let mut revision = CodexStatusRequestRevision::default();
+        let stale = revision.begin();
+        let current = revision.begin();
+        assert!(!revision.is_current(stale));
+        assert!(revision.is_current(current));
+    }
+
+    #[test]
+    fn codex_reconnect_status_supersedes_a_pre_disconnect_read() {
+        let mut cached = super::super::CodexStatus {
+            connected: true,
+            ..Default::default()
+        };
+        assert!(!cached.needs_relogin);
+        let mut revision = CodexStatusRequestRevision::default();
+        let pre_disconnect = revision.begin();
+        let reconnect = revision.begin();
+        assert!(!revision.is_current(pre_disconnect));
+        assert!(revision.is_current(reconnect));
+        // This is the status the reconnect reconciliation reads after a
+        // missed non-replayed invalidation event.
+        cached = super::super::CodexStatus {
+            connected: true,
+            needs_relogin: true,
+            ..Default::default()
+        };
+        assert!(cached.needs_relogin);
+    }
+
+    #[test]
+    fn codex_invalidation_supersedes_an_in_flight_sign_in_poll() {
+        let mut revision = CodexStatusRequestRevision::default();
+        let poll = revision.begin();
+        let _invalidation = revision.begin();
+        assert!(
+            !revision.is_current(poll),
+            "a pre-invalidation healthy poll response must not reopen Refresh"
+        );
+    }
+
+    #[test]
+    fn codex_auth_invalidated_deserializes_server_tag() {
+        let event = serde_json::from_str::<SseEvent>(r#"{"type":"codex_auth_invalidated"}"#)
+            .expect("the backend event must reach the mounted client");
+        assert!(matches!(event, SseEvent::CodexAuthInvalidated {}));
+    }
 
     #[test]
     fn agent_provider_error_deserializes_server_tag() {

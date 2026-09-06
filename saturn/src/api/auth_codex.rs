@@ -58,6 +58,8 @@ pub struct CodexLoginState {
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Where the flow talks to; tests point it at a local fake issuer.
     endpoints: Arc<codex_oauth::Endpoints>,
+    /// Manual refreshes are rate-limited to one provider request at a time.
+    model_refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CodexLoginState {
@@ -236,6 +238,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/codex/start", post(start))
         .route("/auth/codex/complete", post(complete))
         .route("/auth/codex/status", get(status))
+        .route("/auth/codex/refresh-models", post(refresh_models))
         .route("/auth/codex/logout", post(logout))
 }
 
@@ -494,7 +497,7 @@ enum CompleteError {
     Stale,
     Exchange,
     NoRefreshToken,
-    Persist(sqlx::Error),
+    Persist(db::SaveLoginError),
 }
 
 /// Consume the login `state_param` names, exchange `code`, store the
@@ -587,7 +590,14 @@ async fn complete(
             "no_refresh_token",
             "OpenAI returned no refresh token — start the sign-in again",
         ),
-        Err(CompleteError::Persist(e)) => db_error(e),
+        Err(CompleteError::Persist(db::SaveLoginError::CatalogCollisionExhausted)) => {
+            error_response(
+                StatusCode::CONFLICT,
+                "catalog_collision",
+                "every model in this account's catalog is already provided by another provider; nothing was saved",
+            )
+        }
+        Err(CompleteError::Persist(db::SaveLoginError::Sqlx(e))) => db_error(e),
     }
 }
 
@@ -637,7 +647,43 @@ async fn persist_and_sync(
     seed_catalog: bool,
     expect_generation: Option<&str>,
     expect_logout_epoch: Option<usize>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, db::SaveLoginError> {
+    let fetched = codex_oauth::fetch_models(&app.codex_login.endpoints, &tokens.access_token).await;
+    let models = match (fetched, seed_catalog) {
+        (Some(models), _) => Some(models),
+        (None, true) => Some(codex_oauth::fallback_models()),
+        (None, false) => None,
+    };
+    persist_selected(
+        app,
+        tokens,
+        refresh_token,
+        seed_catalog,
+        expect_generation,
+        expect_logout_epoch,
+        models,
+    )
+    .await
+    .map(|result| result.applied)
+}
+
+struct PersistResult {
+    applied: bool,
+    changed: bool,
+    models: Vec<String>,
+    last_success_at: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_selected(
+    app: &AppState,
+    tokens: &codex_oauth::TokenSet,
+    refresh_token: &str,
+    seed_catalog: bool,
+    expect_generation: Option<&str>,
+    expect_logout_epoch: Option<usize>,
+    models: Option<Vec<String>>,
+) -> Result<PersistResult, db::SaveLoginError> {
     let claims = tokens
         .id_token
         .as_deref()
@@ -646,38 +692,18 @@ async fn persist_and_sync(
     let expires_at = chrono::Utc::now()
         .timestamp()
         .saturating_add(tokens.expires_in);
+    let models = models.map(|models| filter_reserved_models(app, models));
+    let models = models.filter(|models| !models.is_empty());
+    let previous = managed_model_ids(app).await?;
 
-    let fetched = codex_oauth::fetch_models(&app.codex_login.endpoints, &tokens.access_token).await;
-    let models = match (fetched, seed_catalog) {
-        (Some(models), _) => Some(models),
-        (None, true) => Some(codex_oauth::fallback_models()),
-        (None, false) => None,
-    };
-    // A slug a built-in or operator entry already mints would lose the
-    // override slot and spend that entry's key instead of the subscription.
-    let models = models.map(|models| {
-        models
-            .into_iter()
-            .filter(|slug| {
-                let reserved = app
-                    .config
-                    .genai_name_is_reserved(&format!("{WIRE_PROTOCOL}::{slug}"));
-                if reserved {
-                    tracing::warn!(slug, "skipping codex model — the name is already taken");
-                }
-                !reserved
-            })
-            .collect::<Vec<_>>()
-    });
-    // Filtering everything out is not "the account has no models" — writing
-    // an empty catalog would delete the rows and unpin every agent on them.
-    let models = models.filter(|m| !m.is_empty());
-
-    // Last thing before the write: everything above is network I/O, so the
-    // sign-out may have landed at any point during it.
     if expect_logout_epoch.is_some_and(|e| e != app.codex_login.logout_epoch()) {
         tracing::warn!("codex sign-in completed after a logout — discarding it");
-        return Ok(false);
+        return Ok(PersistResult {
+            applied: false,
+            changed: false,
+            models: Vec::new(),
+            last_success_at: 0,
+        });
     }
 
     let saved = db::save_managed_provider_login(
@@ -688,6 +714,9 @@ async fn persist_and_sync(
         codex_oauth::BASE_URL,
         WIRE_PROTOCOL,
         &tokens.access_token,
+        // Every successful catalog reaches the BEGIN IMMEDIATE collision
+        // guard, even when its pre-filtered set matches the stored set. Only
+        // the transaction has an authoritative view of other providers.
         models.as_deref(),
         seed_catalog,
         db::CodexRefresh {
@@ -699,25 +728,213 @@ async fn persist_and_sync(
         },
     )
     .await?;
-    // The provider row is gone (a logout landed mid-refresh); the save dropped
-    // the orphaned credential with it, so there is nothing left to publish.
     if saved.is_none() {
-        return Ok(true);
+        return Ok(PersistResult {
+            applied: false,
+            changed: false,
+            models: Vec::new(),
+            last_success_at: 0,
+        });
     }
 
+    let current = managed_model_ids(app).await?;
+    let changed = !same_model_ids(&previous, &current);
     super::custom_providers::rebuild_and_swap(app).await?;
-    events::emit(
-        &app.events,
-        SystemEvent::ModelsUpdated {
-            provider: "custom".to_string(),
-        },
-    );
-    // The catalog can shrink between logins; re-point any tier left on a
-    // model that no longer dispatches.
-    if models.is_some() {
+    if changed {
+        events::emit(
+            &app.events,
+            SystemEvent::ModelsUpdated {
+                provider: "custom".to_string(),
+            },
+        );
         super::heal_broken_tiers(app).await;
     }
-    Ok(true)
+    let last_success_at = db::get_codex_auth(&app.pool)
+        .await?
+        .map(|auth| auth.updated_at)
+        .unwrap_or_default();
+    Ok(PersistResult {
+        applied: true,
+        changed,
+        models: current,
+        last_success_at,
+    })
+}
+
+fn filter_reserved_models(app: &AppState, models: Vec<String>) -> Vec<String> {
+    models
+        .into_iter()
+        .filter(|slug| {
+            let reserved = app
+                .config
+                .genai_name_is_reserved(&format!("{WIRE_PROTOCOL}::{slug}"));
+            if reserved {
+                tracing::warn!("skipping a Codex model whose name is already taken");
+            }
+            !reserved
+        })
+        .collect()
+}
+
+fn same_model_ids(left: &[String], right: &[String]) -> bool {
+    let left: std::collections::HashSet<_> = left.iter().collect();
+    let right: std::collections::HashSet<_> = right.iter().collect();
+    left == right
+}
+
+#[derive(serde::Serialize)]
+struct RefreshModelsResponse {
+    changed: bool,
+    count: usize,
+    added: Vec<String>,
+    removed: Vec<String>,
+    last_success_at: i64,
+}
+
+async fn refresh_models(
+    State(state): State<AppState>,
+    CurrentUser(_user): CurrentUser,
+) -> Response {
+    let Ok(_guard) = state.codex_login.model_refresh.try_lock() else {
+        return error_response(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "refresh_in_progress",
+            "a Codex model refresh is already in progress",
+        );
+    };
+    let auth = match db::get_codex_auth(&state.pool).await {
+        Ok(Some(auth)) if !auth.refresh_failed => auth,
+        Ok(Some(_)) => {
+            return error_response(
+                axum::http::StatusCode::CONFLICT,
+                "relogin_required",
+                "reconnect Codex before refreshing models",
+            )
+        }
+        Ok(None) => {
+            return error_response(
+                axum::http::StatusCode::CONFLICT,
+                "not_connected",
+                "connect Codex before refreshing models",
+            )
+        }
+        Err(e) => return db_error(e),
+    };
+    let before = match managed_model_ids(&state).await {
+        Ok(models) => models,
+        Err(e) => return db_error(e),
+    };
+    let Some((refresh_token, generation)) =
+        (match db::get_codex_refresh_state(&state.pool, &state.credential_key).await {
+            Ok(state) => state,
+            Err(e) => return db_error(e),
+        })
+    else {
+        return error_response(
+            axum::http::StatusCode::CONFLICT,
+            "relogin_required",
+            "reconnect Codex before refreshing models",
+        );
+    };
+
+    let tokens = if should_attempt_refresh(&auth, chrono::Utc::now().timestamp()) {
+        match codex_oauth::refresh_tokens(&state.codex_login.endpoints, &refresh_token).await {
+            Ok(tokens) => tokens,
+            Err(_) => {
+                return error_response(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "token_refresh_failed",
+                    "Codex authentication could not be refreshed; try again",
+                )
+            }
+        }
+    } else {
+        let access_token = match db::get_managed_provider_access_token(
+            &state.pool,
+            &state.credential_key,
+            MANAGED_BY,
+        )
+        .await
+        {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                return error_response(
+                    axum::http::StatusCode::CONFLICT,
+                    "relogin_required",
+                    "reconnect Codex before refreshing models",
+                )
+            }
+            Err(e) => return db_error(e),
+        };
+        codex_oauth::TokenSet {
+            access_token,
+            refresh_token: None,
+            id_token: None,
+            expires_in: auth
+                .expires_at
+                .saturating_sub(chrono::Utc::now().timestamp()),
+        }
+    };
+    let Some(models) =
+        codex_oauth::fetch_models(&state.codex_login.endpoints, &tokens.access_token).await
+    else {
+        return error_response(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "catalog_refresh_failed",
+            "Codex models could not be refreshed; the previous list was kept",
+        );
+    };
+    let models = filter_reserved_models(&state, models);
+    if models.is_empty() {
+        return error_response(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "catalog_refresh_failed",
+            "Codex models could not be refreshed; the previous list was kept",
+        );
+    }
+    let next_refresh = tokens.refresh_token.clone().unwrap_or(refresh_token);
+    let result = match persist_selected(
+        &state,
+        &tokens,
+        &next_refresh,
+        false,
+        Some(&generation),
+        None,
+        Some(models.clone()),
+    )
+    .await
+    {
+        Ok(result) if result.applied => result,
+        Ok(_) => {
+            return error_response(
+                axum::http::StatusCode::CONFLICT,
+                "login_changed",
+                "the Codex login changed during refresh; try again",
+            )
+        }
+        Err(db::SaveLoginError::CatalogCollisionExhausted) => {
+            return error_response(
+                axum::http::StatusCode::CONFLICT,
+                "catalog_collision",
+                "every refreshed Codex model is already provided by another provider; the previous list was kept",
+            )
+        }
+        Err(db::SaveLoginError::Sqlx(e)) => return db_error(e),
+    };
+    let before_set: std::collections::HashSet<_> = before.iter().cloned().collect();
+    let after_set: std::collections::HashSet<_> = result.models.iter().cloned().collect();
+    let mut added: Vec<_> = after_set.difference(&before_set).cloned().collect();
+    let mut removed: Vec<_> = before_set.difference(&after_set).cloned().collect();
+    added.sort();
+    removed.sort();
+    Json(RefreshModelsResponse {
+        changed: result.changed,
+        count: after_set.len(),
+        added,
+        removed,
+        last_success_at: result.last_success_at,
+    })
+    .into_response()
 }
 
 /// Terminal page for the browser tab; no styling beyond a readable line.
@@ -772,7 +989,7 @@ pub async fn refresh_if_due(state: &AppState) -> Result<bool, sqlx::Error> {
         Ok(tokens) => {
             // OpenAI may or may not rotate; keep the old token when it doesn't.
             let next_refresh = tokens.refresh_token.clone().unwrap_or(refresh_token);
-            persist_and_sync(
+            match persist_and_sync(
                 state,
                 &tokens,
                 &next_refresh,
@@ -780,14 +997,28 @@ pub async fn refresh_if_due(state: &AppState) -> Result<bool, sqlx::Error> {
                 Some(&generation),
                 None,
             )
-            .await?;
-            Ok(true)
+            .await
+            {
+                Ok(_) => Ok(true),
+                // The stored catalog and pins were kept; the next tick retries.
+                Err(db::SaveLoginError::CatalogCollisionExhausted) => {
+                    tracing::warn!(
+                        "codex catalog refresh aborted: every model is claimed by another provider"
+                    );
+                    Ok(false)
+                }
+                Err(db::SaveLoginError::Sqlx(e)) => Err(e),
+            }
         }
         // Only a rejection latches. A blip inside the 5-minute skew window
         // would otherwise disable auto-refresh until a manual re-login.
         Err(e) if is_credential_rejection(&e) => {
             tracing::warn!(error = %e, "codex token rejected — re-login required");
-            db::mark_codex_refresh_failed_for(&state.pool, &generation).await?;
+            if db::mark_codex_refresh_failed_for(&state.pool, &generation).await? {
+                // Authoritative invalidation: mounted clients close
+                // authenticated actions now instead of on their next 409.
+                events::emit(&state.events, SystemEvent::CodexAuthInvalidated {});
+            }
             Ok(false)
         }
         Err(e) => {
@@ -1015,31 +1246,16 @@ mod tests {
     fn only_a_credential_rejection_latches_the_relogin_flag() {
         use crate::codex_oauth::CodexError;
         for status in [400, 401] {
-            assert!(is_credential_rejection(&CodexError::Status {
-                status,
-                body: "invalid_grant".to_string(),
-            }));
+            assert!(is_credential_rejection(&CodexError::Status { status }));
         }
 
         let transient = [
             CodexError::Http("connection refused".to_string()),
             CodexError::Malformed("not json".to_string()),
-            CodexError::Status {
-                status: 403,
-                body: String::new(),
-            },
-            CodexError::Status {
-                status: 408,
-                body: String::new(),
-            },
-            CodexError::Status {
-                status: 429,
-                body: String::new(),
-            },
-            CodexError::Status {
-                status: 503,
-                body: String::new(),
-            },
+            CodexError::Status { status: 403 },
+            CodexError::Status { status: 408 },
+            CodexError::Status { status: 429 },
+            CodexError::Status { status: 503 },
         ];
         for err in transient {
             assert!(

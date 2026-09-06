@@ -51,11 +51,12 @@ pub async fn get_codex_refresh_state(
 /// still the stored one: a rejection of the credential a refresh started with
 /// must not latch the row a re-login has since replaced — that account would
 /// never be retried. Dispatch keeps failing until the user reconnects.
+/// Returns true when the row was actually latched.
 pub async fn mark_codex_refresh_failed_for(
     pool: &SqlitePool,
     generation: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
         "UPDATE codex_auth SET refresh_failed = 1, updated_at = ? \
          WHERE id = ? AND generation = ?",
     )
@@ -64,5 +65,7 @@ pub async fn mark_codex_refresh_failed_for(
     .bind(generation)
     .execute(pool)
     .await?;
-    Ok(())
+    // False when a re-login replaced the row mid-flight: nothing was latched,
+    // so callers must not announce an invalidation that never happened.
+    Ok(result.rows_affected() > 0)
 }

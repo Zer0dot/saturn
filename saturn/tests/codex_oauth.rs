@@ -451,6 +451,132 @@ async fn a_catalog_less_save_leaves_the_models_alone() {
     assert_eq!(ids, vec!["gpt-5.5", "gpt-5.4"]);
 }
 
+/// SAT227-BE-002, db level: collision filtering that empties a non-empty
+/// refreshed catalog must abort the whole transaction with a typed error —
+/// the stored catalog, pins, and credential survive untouched.
+#[tokio::test]
+async fn a_fully_colliding_catalog_aborts_without_touching_the_stored_login() {
+    let (_app, pool) = test_app_with_config(selfhost_config()).await;
+    // Fetched == stored before the transaction: this exact shape used to be
+    // collapsed to `None` by the caller, bypassing collision filtering.
+    let id = seed_connected(&pool, &["gpt-5.5"]).await;
+    saturn::db::set_setting(&pool, "tier_powerful", "openai_resp::gpt-5.5")
+        .await
+        .unwrap();
+    // A user provider claims the sole refreshed slug under the same wire.
+    let theirs = saturn::db::insert_custom_provider(
+        &pool,
+        &test_credential_key(),
+        "mine",
+        "https://api.example.com/v1/",
+        "openai_resp",
+        Some("sk-test"),
+    )
+    .await
+    .unwrap();
+    saturn::db::insert_custom_model(&pool, &theirs, "gpt-5.5", "gpt-5.5", None)
+        .await
+        .unwrap();
+
+    let err = saturn::db::save_managed_provider_login(
+        &pool,
+        &test_credential_key(),
+        "codex",
+        "Codex",
+        "https://chatgpt.com/backend-api/codex/",
+        "openai_resp",
+        "at-rotated",
+        Some(&["gpt-5.5".to_string()]),
+        false,
+        saturn::db::CodexRefresh {
+            token: "rt-rotated",
+            account_id: None,
+            plan: None,
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+            expect_generation: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, saturn::db::SaveLoginError::CatalogCollisionExhausted),
+        "{err}"
+    );
+
+    let models = saturn::db::list_custom_models(&pool, &id).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-5.5"], "catalog untouched");
+    assert_eq!(
+        saturn::db::get_setting(&pool, "tier_powerful")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("openai_resp::gpt-5.5"),
+        "tier pin untouched"
+    );
+    assert_eq!(
+        saturn::db::get_managed_provider_access_token(&pool, &test_credential_key(), "codex")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("access-token"),
+        "the abort must roll the credential write back too"
+    );
+    let (token, _) = saturn::db::get_codex_refresh_state(&pool, &test_credential_key())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(token, "refresh-token", "refresh credential rolled back");
+}
+
+/// The partial case must not overcorrect: unclaimed slugs still replace, and
+/// the colliding ones keep their first-registration-wins skip.
+#[tokio::test]
+async fn a_partially_colliding_catalog_replaces_with_the_unclaimed_remainder() {
+    let (_app, pool) = test_app_with_config(selfhost_config()).await;
+    // Also pre-transaction same-set: filtering in the transaction is what
+    // changes this to only the unclaimed remainder.
+    let id = seed_connected(&pool, &["gpt-5.5", "gpt-5.6"]).await;
+    let theirs = saturn::db::insert_custom_provider(
+        &pool,
+        &test_credential_key(),
+        "mine",
+        "https://api.example.com/v1/",
+        "openai_resp",
+        Some("sk-test"),
+    )
+    .await
+    .unwrap();
+    saturn::db::insert_custom_model(&pool, &theirs, "gpt-5.5", "gpt-5.5", None)
+        .await
+        .unwrap();
+
+    let saved = saturn::db::save_managed_provider_login(
+        &pool,
+        &test_credential_key(),
+        "codex",
+        "Codex",
+        "https://chatgpt.com/backend-api/codex/",
+        "openai_resp",
+        "at-rotated",
+        Some(&["gpt-5.5".to_string(), "gpt-5.6".to_string()]),
+        false,
+        saturn::db::CodexRefresh {
+            token: "rt-rotated",
+            account_id: None,
+            plan: None,
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+            expect_generation: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(saved.is_some());
+    let models = saturn::db::list_custom_models(&pool, &id).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-5.6"], "only the colliding slug is skipped");
+}
+
 /// Refresh responses carry no id_token; the stored plan must survive one.
 #[tokio::test]
 async fn a_refresh_without_an_id_token_keeps_the_stored_identity() {

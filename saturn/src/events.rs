@@ -410,6 +410,11 @@ pub enum SystemEvent {
         model: Option<String>,
         set_by_user_id: String,
     },
+    /// The background Codex token refresh was authoritatively rejected
+    /// (400/401) and the stored credential latched `refresh_failed`. Mounted
+    /// Settings must close authenticated actions (Refresh models) instead of
+    /// discovering the invalidation as a 409 on click.
+    CodexAuthInvalidated {},
     /// The default-tier selector changed via `POST /api/v1/settings/models/default`.
     SettingsDefaultTierUpdated {
         /// `"cheap"` / `"normal"` / `"powerful"`.
@@ -518,6 +523,7 @@ impl SystemEvent {
             Self::ProviderKeyUpdated { .. } => "provider_key.updated",
             Self::ModelsUpdated { .. } => "models.updated",
             Self::SettingsTierModelsUpdated { .. } => "settings.tier_models_updated",
+            Self::CodexAuthInvalidated { .. } => "codex.auth_invalidated",
             Self::SettingsDefaultTierUpdated { .. } => "settings.default_tier_updated",
             Self::SettingsReasoningEffortUpdated { .. } => "settings.reasoning_effort_updated",
             Self::WebSearchUpdated { .. } => "web_search.updated",

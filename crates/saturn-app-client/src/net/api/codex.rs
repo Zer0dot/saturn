@@ -60,3 +60,19 @@ pub async fn logout_codex() -> Result<(), String> {
     )
     .await
 }
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CodexModelsRefresh {
+    pub changed: bool,
+    pub count: usize,
+}
+
+pub async fn refresh_codex_models() -> Result<CodexModelsRefresh, String> {
+    api_call(
+        post(&format!("{BASE_URL}/auth/codex/refresh-models")),
+        None,
+        "refresh_codex_models",
+        true,
+    )
+    .await
+}

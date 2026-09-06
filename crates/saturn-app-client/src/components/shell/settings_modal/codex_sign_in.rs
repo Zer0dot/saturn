@@ -17,16 +17,30 @@ const POLL_LIMIT: u32 = 240;
 /// Sign-in status, refetched on every `reload` tick. `None` means the runtime
 /// does not expose the routes at all — the hosted build, where the catalog
 /// must not offer a per-user subscription login.
+///
+/// The signal is app-wide context, not mount-local: a `codex.auth_invalidated`
+/// SSE event (background token refresh rejected) writes to it while Settings
+/// is mounted, failing the view closed instead of leaving a stale "connected"
+/// whose Refresh button 409s on click.
 pub fn use_codex_status(reload: Signal<u32>) -> Signal<Option<CodexStatus>> {
-    let mut status = use_signal(|| None::<CodexStatus>);
+    let mut status = use_context::<Signal<Option<CodexStatus>>>();
+    let mut revision = use_context::<Signal<crate::models::CodexStatusRequestRevision>>();
     use_effect(move || {
         let _ = reload();
+        let ticket = revision.write().begin();
         wasm_bindgen_futures::spawn_local(async move {
             // An error (or a missing route) reads as "not available"; the
-            // catalog simply omits the entry.
+            // catalog simply omits the entry. Only the newest request writes:
+            // an older pre-invalidation response must not reopen Refresh.
             if let Ok(s) = api::fetch_codex_status().await {
-                if let Ok(mut w) = status.try_write() {
-                    *w = s;
+                let current = revision
+                    .try_read()
+                    .map(|r| r.is_current(ticket))
+                    .unwrap_or(false);
+                if current {
+                    if let Ok(mut w) = status.try_write() {
+                        *w = s;
+                    }
                 }
             }
         });
@@ -41,6 +55,7 @@ pub fn use_codex_status(reload: Signal<u32>) -> Signal<Option<CodexStatus>> {
 /// scheduled, and a hard write would panic.
 pub fn start_sign_in(
     status: Signal<Option<CodexStatus>>,
+    status_revision: Signal<crate::models::CodexStatusRequestRevision>,
     mut waiting: Signal<bool>,
     reload: Signal<u32>,
     mut toasts: Signal<ToastState>,
@@ -52,7 +67,7 @@ pub fn start_sign_in(
                 // opened, so the paste box must be offered either way.
                 let _ = waiting.try_write().map(|mut w| *w = true);
                 open_consent_tab(&url, &mut toasts);
-                match poll_until_connected(status, waiting, reload).await {
+                match poll_until_connected(status, status_revision, waiting, reload).await {
                     PollOutcome::TimedOut => toasts.write().push(
                         ToastKind::Error,
                         "ChatGPT sign-in timed out. Try again.".to_string(),
@@ -91,6 +106,42 @@ pub fn complete_sign_in(
     });
 }
 
+pub fn refresh_models(
+    mut running: Signal<bool>,
+    mut reload: Signal<u32>,
+    mut toasts: Signal<ToastState>,
+) {
+    if running() {
+        return;
+    }
+    running.set(true);
+    wasm_bindgen_futures::spawn_local(async move {
+        match api::refresh_codex_models().await {
+            Ok(result) => {
+                toasts.write().push(
+                    if result.changed {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Info
+                    },
+                    refresh_summary(result.changed, result.count),
+                );
+                let _ = reload.try_write().map(|mut value| *value += 1);
+            }
+            Err(error) => report_api_error(&mut toasts, "Refresh Codex models", &error),
+        }
+        let _ = running.try_write().map(|mut value| *value = false);
+    });
+}
+
+fn refresh_summary(changed: bool, count: usize) -> String {
+    if changed {
+        format!("Codex model list refreshed ({count} available)")
+    } else {
+        format!("Codex models already up to date ({count} available)")
+    }
+}
+
 pub fn disconnect(mut reload: Signal<u32>, mut toasts: Signal<ToastState>) {
     wasm_bindgen_futures::spawn_local(async move {
         match api::logout_codex().await {
@@ -118,6 +169,7 @@ fn open_consent_tab(url: &str, toasts: &mut Signal<ToastState>) -> bool {
 
 async fn poll_until_connected(
     mut status: Signal<Option<CodexStatus>>,
+    mut status_revision: Signal<crate::models::CodexStatusRequestRevision>,
     mut waiting: Signal<bool>,
     mut reload: Signal<u32>,
 ) -> PollOutcome {
@@ -126,7 +178,17 @@ async fn poll_until_connected(
         if waiting.try_read().map(|w| !*w).unwrap_or(true) {
             return PollOutcome::Abandoned;
         }
+        let ticket = status_revision.write().begin();
         if let Ok(Some(s)) = api::fetch_codex_status().await {
+            // An invalidation/reconnect/reload that began after this poll read
+            // wins. Never let the older healthy response reopen Refresh.
+            let current = status_revision
+                .try_read()
+                .map(|r| r.is_current(ticket))
+                .unwrap_or(false);
+            if !current {
+                continue;
+            }
             match poll_verdict(&s) {
                 Verdict::Connected => {
                     if status.try_write().map(|mut w| *w = Some(s)).is_err() {
@@ -212,6 +274,18 @@ mod tests {
         // Re-login: still connected on the old credential while it waits.
         assert_eq!(poll_verdict(&pending(true, true)), Verdict::Keep);
         assert_eq!(poll_verdict(&status(true, true)), Verdict::Ended);
+    }
+
+    #[test]
+    fn refresh_summary_distinguishes_change_from_no_op() {
+        assert_eq!(
+            refresh_summary(true, 3),
+            "Codex model list refreshed (3 available)"
+        );
+        assert_eq!(
+            refresh_summary(false, 3),
+            "Codex models already up to date (3 available)"
+        );
     }
 
     #[test]

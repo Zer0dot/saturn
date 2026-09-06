@@ -68,6 +68,7 @@ pub fn ProvidersAndModelsSection() -> Element {
     // Absent on the hosted build, where the routes 404 — the catalog then
     // offers no subscription sign-in at all.
     let codex = super::codex_sign_in::use_codex_status(reload);
+    let codex_status_revision = use_context::<Signal<crate::models::CodexStatusRequestRevision>>();
     let codex_waiting = use_signal(|| false);
     // Pasted `localhost:1455` address, for a browser that isn't on the host.
     let mut codex_redirect = use_signal(String::new);
@@ -201,6 +202,9 @@ pub fn ProvidersAndModelsSection() -> Element {
                         overrides: overrides.clone(),
                         global: global.clone(),
                         discovered: discovered.clone(),
+                        codex_status: codex,
+                        codex_status_revision,
+                        codex_waiting,
                         reload,
                     }
                 }
@@ -247,7 +251,7 @@ pub fn ProvidersAndModelsSection() -> Element {
                     oauth: codex
                         .read()
                         .as_ref()
-                        .map(|s| vec![("Codex", s.connected)])
+                        .map(|s| vec![("Codex", codex_catalog_configured(s))])
                         .unwrap_or_default(),
                     on_close: move |_| show_catalog.set(false),
                     on_pick_builtin: move |id: &'static str| {
@@ -260,7 +264,13 @@ pub fn ProvidersAndModelsSection() -> Element {
                     },
                     on_pick_oauth: move |_| {
                         show_catalog.set(false);
-                        super::codex_sign_in::start_sign_in(codex, codex_waiting, reload, toasts);
+                        super::codex_sign_in::start_sign_in(
+                            codex,
+                            codex_status_revision,
+                            codex_waiting,
+                            reload,
+                            toasts,
+                        );
                     },
                 }
             }
@@ -400,6 +410,31 @@ fn ProviderRow(
     }
 }
 
+/// A healthy connected account is already configured. A latched credential
+/// is deliberately selectable again so the existing in-place sign-in flow is
+/// available as Reconnect without destructive logout/unpin.
+fn codex_catalog_configured(status: &crate::models::CodexStatus) -> bool {
+    status.connected && !status.needs_relogin
+}
+
+/// Retire manual-refresh progress when the authoritative shared status stops
+/// being authenticated. The status read deliberately lives inside the effect,
+/// making invalidation a Dioxus dependency for an already-mounted row.
+fn use_codex_refresh_progress_guard(
+    codex_status: Signal<Option<crate::models::CodexStatus>>,
+    mut refreshing_models: Signal<bool>,
+) {
+    use_effect(move || {
+        let authenticated = codex_status
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.connected && !s.needs_relogin);
+        if !authenticated && refreshing_models() {
+            refreshing_models.set(false);
+        }
+    });
+}
+
 /// Custom-provider row: its own key (URL + Remove), model-chip management, and
 /// per-model context editors — the full custom-provider surface in one place.
 #[component]
@@ -410,11 +445,30 @@ fn CustomProviderRow(
     overrides: HashMap<String, ModelContextOverride>,
     global: GlobalContextConfig,
     discovered: HashMap<String, DiscoveredContextDefaults>,
+    codex_status: Signal<Option<crate::models::CodexStatus>>,
+    codex_status_revision: Signal<crate::models::CodexStatusRequestRevision>,
+    codex_waiting: Signal<bool>,
     mut reload: Signal<u32>,
 ) -> Element {
     let mut open = use_signal(|| false);
     let mut removing = use_signal(|| false);
     let mut show_update = use_signal(|| false);
+    let (codex_connected, codex_needs_relogin) = codex_status
+        .read()
+        .as_ref()
+        .map(|s| {
+            (
+                s.connected && !s.needs_relogin,
+                s.connected && s.needs_relogin,
+            )
+        })
+        .unwrap_or((false, false));
+    let refreshing_models = use_signal(|| false);
+    // An authoritative background 400/401 can invalidate auth while this row
+    // is mounted (even while its own request is in flight). Retire stale
+    // progress as soon as the shared status closes authenticated actions; the
+    // request completion still uses try_write, so an unmounted row is safe.
+    use_codex_refresh_progress_guard(codex_status, refreshing_models);
     let mut toasts = use_context::<Signal<ToastState>>();
     let managed = provider.managed_by.is_some();
     let expanded = open() || force_open;
@@ -544,7 +598,32 @@ fn CustomProviderRow(
                         // the only action — the others answer 409 anyway.
                         if managed {
                             div {
-                                class: "flex justify-end border-t border-gray-800 pt-1.5",
+                                class: "flex justify-end gap-1 border-t border-gray-800 pt-1.5",
+                                if codex_connected {
+                                    button {
+                                        class: "text-[11px] px-2 py-0.5 rounded text-mute hover:text-cream hover:bg-gray-800/60 disabled:opacity-50",
+                                        disabled: refreshing_models(),
+                                        onclick: move |_| super::codex_sign_in::refresh_models(
+                                            refreshing_models,
+                                            reload,
+                                            toasts,
+                                        ),
+                                        if refreshing_models() { "Refreshing…" } else { "Refresh models" }
+                                    }
+                                } else if codex_needs_relogin {
+                                    button {
+                                        class: "text-[11px] px-2 py-0.5 rounded text-gold hover:text-cream hover:bg-gray-800/60 disabled:opacity-50",
+                                        disabled: codex_waiting(),
+                                        onclick: move |_| super::codex_sign_in::start_sign_in(
+                                            codex_status,
+                                            codex_status_revision,
+                                            codex_waiting,
+                                            reload,
+                                            toasts,
+                                        ),
+                                        if codex_waiting() { "Reconnecting…" } else { "Reconnect" }
+                                    }
+                                }
                                 button {
                                     class: "text-[11px] px-2 py-0.5 rounded text-rose-300 hover:text-rose-200 hover:bg-rose-900/40",
                                     onclick: move |_| super::codex_sign_in::disconnect(reload, toasts),
@@ -1120,6 +1199,67 @@ mod tests {
                 Row { reload }
             }
         }
+    }
+
+    thread_local! {
+        static CODEX_STATUS_STASH: RefCell<Option<Signal<Option<crate::models::CodexStatus>>>> = const { RefCell::new(None) };
+        static CODEX_RUNNING_STASH: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn CodexProgressGuard() -> Element {
+        let status = use_signal(|| {
+            Some(crate::models::CodexStatus {
+                connected: true,
+                ..Default::default()
+            })
+        });
+        let running = use_signal(|| true);
+        CODEX_STATUS_STASH.with(|s| *s.borrow_mut() = Some(status));
+        CODEX_RUNNING_STASH.with(|s| *s.borrow_mut() = Some(running));
+        use_codex_refresh_progress_guard(status, running);
+        rsx! { div { "guard" } }
+    }
+
+    #[test]
+    fn mounted_codex_invalidation_retires_refresh_progress() {
+        let mut dom = VirtualDom::new(CodexProgressGuard);
+        dom.rebuild_in_place();
+        let mut status = CODEX_STATUS_STASH.with(|s| s.borrow().expect("status rendered"));
+        let running = CODEX_RUNNING_STASH.with(|s| s.borrow().expect("progress rendered"));
+        assert!(dom.in_runtime(|| *running.peek()));
+
+        dom.in_runtime(|| {
+            status.set(Some(crate::models::CodexStatus {
+                connected: true,
+                needs_relogin: true,
+                ..Default::default()
+            }));
+        });
+        dom.render_immediate(&mut NoOpMutations);
+
+        assert!(
+            !dom.in_runtime(|| *running.peek()),
+            "the mounted reactive effect must clear stale Refreshing progress"
+        );
+    }
+
+    #[test]
+    fn codex_catalog_reopens_sign_in_only_when_relogin_is_needed() {
+        let healthy = crate::models::CodexStatus {
+            connected: true,
+            ..Default::default()
+        };
+        let expired = crate::models::CodexStatus {
+            connected: true,
+            needs_relogin: true,
+            ..Default::default()
+        };
+        assert!(codex_catalog_configured(&healthy));
+        assert!(!codex_catalog_configured(&expired));
+        assert!(!codex_catalog_configured(
+            &crate::models::CodexStatus::default()
+        ));
     }
 
     // A row that unmounts mid-request must still refresh the list behind it.

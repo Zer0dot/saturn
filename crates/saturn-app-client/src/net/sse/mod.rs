@@ -53,6 +53,9 @@ pub struct SseSignals {
     pub provider_keys: Signal<ProviderKeysState>,
     pub tier_models: Signal<TierModelsState>,
     pub models_registry: Signal<ModelsState>,
+    /// Self-host Codex sign-in status; `None` until loaded or on hosted builds.
+    pub codex_status: Signal<Option<CodexStatus>>,
+    pub codex_status_revision: Signal<CodexStatusRequestRevision>,
     pub model_context: Signal<ModelContextState>,
     pub web_search: Signal<WebSearchState>,
     pub presence: Signal<PresenceState>,
@@ -131,6 +134,7 @@ const EVENT_NAMES: &[&str] = &[
     "settings.reasoning_effort_updated",
     "settings.model_context_updated",
     "models.updated",
+    "codex.auth_invalidated",
     "host_grant.granted",
     "host_grant.revoked",
     "web_search.updated",
@@ -159,6 +163,8 @@ pub fn connect_sse(ctx: SseSignals) {
     let ui_open = ctx.ui;
     let mut asked_reconnect = ctx.asked_questions;
     let mut graph_reconnect = ctx.graph;
+    let codex_reconnect = ctx.codex_status;
+    let codex_revision_reconnect = ctx.codex_status_revision;
     let on_open = Closure::<dyn FnMut()>::new(move || {
         let mut c = conn.write();
         c.sse_connected = true;
@@ -166,6 +172,10 @@ pub fn connect_sse(ctx: SseSignals) {
         c.reconnecting = false;
         drop(c);
         clear_all_compacting(&mut graph_reconnect.write());
+        // The invalidation event is not replayed. If it landed while SSE was
+        // disconnected, this authoritative status read closes a mounted
+        // Settings view before its next Refresh click.
+        refetch_codex_status(codex_reconnect, codex_revision_reconnect);
         // Dispatcher pause is in-memory-only Saturn-side and can flip during a
         // disconnect; refetch on every (re)connect instead of trusting stale SSE.
         wasm_bindgen_futures::spawn_local(async move {
@@ -521,6 +531,7 @@ fn dispatch(event: SseEvent, ctx: SseSignals) {
             handle_reasoning_effort_updated(ctx, value)
         }
         SseEvent::ModelsUpdated { .. } => handle_models_updated(ctx),
+        SseEvent::CodexAuthInvalidated {} => handle_codex_auth_invalidated(ctx),
         SseEvent::HostGrantGranted { .. } | SseEvent::HostGrantRevoked { .. } => {
             bump_host_grants(ctx)
         }

@@ -54,8 +54,8 @@ const FALLBACK_MODELS: &[&str] = &["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"];
 pub enum CodexError {
     #[error("codex oauth http error: {0}")]
     Http(String),
-    #[error("codex oauth rejected the request: {status} {body}")]
-    Status { status: u16, body: String },
+    #[error("codex oauth rejected the request with status {status}")]
+    Status { status: u16 },
     #[error("codex oauth response was not usable: {0}")]
     Malformed(String),
 }
@@ -194,23 +194,9 @@ async fn post_token(endpoints: &Endpoints, form: &[(&str, &str)]) -> Result<Toke
     if !status.is_success() {
         return Err(CodexError::Status {
             status: status.as_u16(),
-            body: truncate_for_log(&body),
         });
     }
     serde_json::from_str(&body).map_err(|e| CodexError::Malformed(e.to_string()))
-}
-
-/// Never let a provider error body grow an unbounded log line.
-fn truncate_for_log(body: &str) -> String {
-    const MAX: usize = 200;
-    if body.len() <= MAX {
-        return body.to_string();
-    }
-    let mut end = MAX;
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &body[..end])
 }
 
 pub async fn exchange_code(
@@ -263,16 +249,24 @@ struct ModelEntry {
 /// than replace it with a guess.
 pub async fn fetch_models(endpoints: &Endpoints, access_token: &str) -> Option<Vec<String>> {
     match fetch_models_inner(endpoints, access_token).await {
-        Ok(models) if !models.is_empty() => Some(dedup_preserving_order(models)),
-        Ok(_) => {
+        Ok(models) if models.is_empty() => {
             tracing::warn!("codex model catalog was empty");
             None
         }
+        Ok(models) if models.iter().any(|slug| !valid_model_slug(slug)) => {
+            tracing::warn!("codex model catalog contained an invalid model id");
+            None
+        }
+        Ok(models) => Some(dedup_preserving_order(models)),
         Err(e) => {
             tracing::warn!(error = %e, "codex model catalog fetch failed");
             None
         }
     }
+}
+
+fn valid_model_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.trim() == slug && !slug.contains("::")
 }
 
 /// Seeds a first login when the catalog is unreadable, so a fetch outage can't
@@ -313,7 +307,6 @@ async fn fetch_models_inner(
     if !status.is_success() {
         return Err(CodexError::Status {
             status: status.as_u16(),
-            body: truncate_for_log(&body),
         });
     }
     let parsed: ModelsResponse =
@@ -404,14 +397,22 @@ mod tests {
         assert!(set.refresh_token.is_none());
     }
 
-    /// 3 bytes per char so the 200-byte cut lands mid-character.
     #[test]
-    fn log_truncation_never_splits_a_utf8_char() {
-        let body = "€".repeat(300);
-        let out = truncate_for_log(&body);
-        assert!(out.ends_with('…'));
-        assert!(out.len() <= 202, "cut must retreat to a boundary");
-        assert!(out.trim_end_matches('…').chars().all(|c| c == '€'));
+    fn provider_status_errors_do_not_expose_response_bodies() {
+        let error = CodexError::Status { status: 429 };
+        let rendered = error.to_string();
+        assert!(rendered.contains("429"));
+        assert!(!rendered.contains("secret-provider-payload"));
+    }
+
+    #[test]
+    fn model_slug_validation_matches_the_custom_provider_namespace_boundary() {
+        for valid in ["gpt-5.5", "gpt 5", "gpt:5"] {
+            assert!(valid_model_slug(valid), "{valid:?}");
+        }
+        for invalid in ["", " ", "\t", " gpt-5.5", "gpt-5.5 ", "::", "gpt::5"] {
+            assert!(!valid_model_slug(invalid), "{invalid:?}");
+        }
     }
 
     #[test]

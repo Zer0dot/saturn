@@ -186,6 +186,52 @@ fn tier_heal_notice(tier: &str, model: Option<&str>, set_by_user_id: &str) -> Op
     ))
 }
 
+/// Start an authoritative Codex status read. A monotonic ticket makes this
+/// the only writer if a pre-disconnect/poll request completes later.
+pub(super) fn refetch_codex_status(
+    mut codex_status: Signal<Option<CodexStatus>>,
+    mut revision: Signal<CodexStatusRequestRevision>,
+) {
+    let ticket = revision.write().begin();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(status) = crate::net::api::fetch_codex_status().await {
+            let current = revision
+                .try_read()
+                .map(|r| r.is_current(ticket))
+                .unwrap_or(false);
+            if current {
+                let _ = codex_status.try_write().map(|mut w| *w = status);
+            }
+        }
+    });
+}
+
+/// `codex.auth_invalidated`: the background refresh loop latched
+/// needs-relogin. Fail the shared status closed at once — a mounted Settings
+/// disables its stale Refresh instead of discovering the lapse as a 409 on
+/// click — then refetch the authoritative status to reconcile the rest.
+pub(super) fn handle_codex_auth_invalidated(ctx: SseSignals) {
+    let SseSignals {
+        mut codex_status,
+        mut codex_status_revision,
+        mut toasts,
+        ..
+    } = ctx;
+    // Invalidate every request started before this event before failing
+    // closed, then start one sequenced authoritative reconciliation.
+    codex_status_revision.write().begin();
+    let current = codex_status.try_read().map(|s| s.clone()).unwrap_or(None);
+    let closed = crate::models::codex_status_after_auth_invalidation(current);
+    if closed.is_some() {
+        let _ = codex_status.try_write().map(|mut w| *w = closed);
+        toasts.write().push(
+            ToastKind::Info,
+            "ChatGPT sign-in expired — reconnect Codex from Settings.".to_string(),
+        );
+    }
+    refetch_codex_status(codex_status, codex_status_revision);
+}
+
 /// `models.updated` fires when the server-computed `dispatchable` set may have
 /// shifted; the payload's `provider` is only a hint, so re-fetch the whole list.
 /// A discovery refresh also reseeds the model-context `discovered` map without

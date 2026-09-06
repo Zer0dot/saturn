@@ -94,6 +94,11 @@ fn App() -> Element {
         use_context_provider(|| Signal::new(PendingBuiltinKeysState::default()));
     let tier_models = use_context_provider(|| Signal::new(TierModelsState::default()));
     let models_registry = use_context_provider(|| Signal::new(ModelsState::default()));
+    // Self-host Codex sign-in status, shared so `codex.auth_invalidated` can
+    // fail a mounted Settings closed. None until loaded / on hosted builds.
+    let codex_status = use_context_provider(|| Signal::new(None::<models::CodexStatus>));
+    let codex_status_revision =
+        use_context_provider(|| Signal::new(models::CodexStatusRequestRevision::default()));
     let model_context = use_context_provider(|| Signal::new(ModelContextState::default()));
     let web_search = use_context_provider(|| Signal::new(WebSearchState::default()));
     let presence = use_context_provider(|| Signal::new(PresenceState::default()));
@@ -521,6 +526,8 @@ fn App() -> Element {
             provider_keys,
             tier_models,
             models_registry,
+            codex_status,
+            codex_status_revision,
             model_context,
             web_search,
             presence,
