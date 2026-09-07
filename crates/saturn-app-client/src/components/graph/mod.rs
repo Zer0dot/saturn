@@ -3,12 +3,14 @@ mod cursors;
 mod edge_line;
 mod node;
 mod particle;
+mod position_dom;
 mod workstream_hull;
 
 pub use backdrop::{BackdropDefs, ViewportBackdrop, ViewportRingBand, ViewportStarfield};
 pub use edge_line::{AskedEdgeLine, EdgeLine};
 pub use node::NodeCircle;
 pub use particle::ParticleLayer;
+pub use position_dom::sync_document_positions;
 pub use workstream_hull::WorkstreamHulls;
 
 use std::collections::{HashMap, HashSet};
@@ -36,8 +38,26 @@ pub fn GraphLayer() -> Element {
     let current_user = use_context::<Signal<CurrentUserState>>();
     let box_select = use_context::<Signal<BoxSelectState>>();
 
+    use_effect(move || {
+        let positions_read = positions.read();
+        let graph_read = graph.read();
+        let asked_read = asked_edges.read();
+        if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+            position_dom::sync_document_positions(
+                &document,
+                &graph_read,
+                &positions_read,
+                &asked_read,
+            );
+        }
+    });
+
     // Memoed so 60Hz position writes don't re-render GraphLayer, only the flip.
     let display_ready = use_memo(move || positions.read().display_ready);
+    let edge_fade = use_memo(move || {
+        let params = &sim.read().params;
+        (params.edge_fade_duration_secs, params.edge_min_opacity)
+    });
 
     // Gate render until display_ready (positions + auto-fit both settled) to
     // avoid a seeded-layout flash. Empty canvas never sets display_ready, so
@@ -48,6 +68,7 @@ pub fn GraphLayer() -> Element {
     }
 
     let graph_read = graph.read();
+    let positions_read = positions.peek();
     let ui_read = ui.read();
     let selected = ui_read.selected_node.clone();
     // creating_node or restoring_agent arms click-to-place → ghost shows for both.
@@ -92,10 +113,7 @@ pub fn GraphLayer() -> Element {
         (0.0, 0.0)
     };
 
-    let (fade_duration, min_opacity) = {
-        let p = &sim.read().params;
-        (p.edge_fade_duration_secs, p.edge_min_opacity)
-    };
+    let (fade_duration, min_opacity) = edge_fade();
     let now = js_sys::Date::now() / 1000.0;
 
     rsx! {
@@ -124,6 +142,7 @@ pub fn GraphLayer() -> Element {
                 key: "{edge.from}-{edge.to}",
                 from_id: edge.from.clone(),
                 to_id: edge.to.clone(),
+                initial_position: edge_position(&positions_read, &edge.from, &edge.to),
                 message_count: edge.message_count,
                 pending_callback: edge.has_pending_callback(),
                 edge_opacity: edge.opacity(now, fade_duration, min_opacity),
@@ -134,31 +153,49 @@ pub fn GraphLayer() -> Element {
         for (cb_id, ask) in asked_edges.read().by_callback.iter() {
             AskedEdgeLine {
                 key: "{cb_id}",
-                asker_id: ask.asker_id.clone(),
-                target_id: ask.target_id.clone(),
+                callback_id: cb_id.clone(),
+                initial_position: edge_position(&positions_read, &ask.asker_id, &ask.target_id),
             }
         }
 
         ParticleLayer {}
 
         for node in graph_read.nodes.values() {
-            NodeCircle {
-                key: "{node.id}",
-                id: node.id.clone(),
-                title: node.title.clone(),
-                status: node.status.clone(),
-                workstream: node.workstream.clone(),
-                inbox_count: node.inbox_count,
-                selected: selected.as_deref() == Some(node.id.as_str()),
-                compacting: node.compacting,
-                interrupted: node.interrupted,
-                has_pending_question: pending_questions.contains(&node.id),
-                remote_focus: remote_focus_by_agent.get(&node.id).cloned(),
-                current_user_color: current_user_color.clone(),
-                is_ephemeral: node.is_ephemeral(),
-                box_selected: box_selected.contains(&node.id),
-                in_drag_group: in_drag_group(dragging_node.as_deref(), &box_selected, &node.id),
-                avatar: graph_read.avatar_for(&node.id),
+            {
+                let (x, y) = positions_read.xy(&node.id).unwrap_or((0.0, 0.0));
+                let in_drag_group =
+                    in_drag_group(dragging_node.as_deref(), &box_selected, &node.id);
+                let transition = if dragging_node.as_deref() == Some(node.id.as_str())
+                    || in_drag_group
+                {
+                    "transition: none;"
+                } else {
+                    "transition: transform 50ms linear;"
+                };
+                rsx! {
+                    g {
+                        key: "{node.id}",
+                        id: "{position_dom::node_dom_id(&node.id)}",
+                        style: "{transition}",
+                        transform: "translate({x}, {y})",
+                        NodeCircle {
+                            id: node.id.clone(),
+                            title: node.title.clone(),
+                            status: node.status.clone(),
+                            workstream: node.workstream.clone(),
+                            inbox_count: node.inbox_count,
+                            selected: selected.as_deref() == Some(node.id.as_str()),
+                            compacting: node.compacting,
+                            interrupted: node.interrupted,
+                            has_pending_question: pending_questions.contains(&node.id),
+                            remote_focus: remote_focus_by_agent.get(&node.id).cloned(),
+                            current_user_color: current_user_color.clone(),
+                            is_ephemeral: node.is_ephemeral(),
+                            box_selected: box_selected.contains(&node.id),
+                            avatar: graph_read.avatar_for(&node.id),
+                        }
+                    }
+                }
             }
         }
 
@@ -207,6 +244,12 @@ pub fn GraphLayer() -> Element {
             }
         }
     }
+}
+
+fn edge_position(positions: &NodePositions, from: &str, to: &str) -> Option<(f64, f64, f64, f64)> {
+    let (x1, y1) = positions.xy(from)?;
+    let (x2, y2) = positions.xy(to)?;
+    Some((x1, y1, x2, y2))
 }
 
 /// True when `node_id` rides the active group drag: the drag handle and the

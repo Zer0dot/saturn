@@ -34,17 +34,12 @@ pub fn NodeCircle(
     current_user_color: Option<String>,
     is_ephemeral: bool,
     box_selected: bool,
-    in_drag_group: bool,
     avatar: Option<(String, bool)>,
 ) -> Element {
     let mut ui = use_context::<Signal<UiState>>();
     let mut positions = use_context::<Signal<NodePositions>>();
     let mut pointer = use_context::<Signal<PointerState>>();
     let mut box_select = use_context::<Signal<BoxSelectState>>();
-
-    // Position lives in its own signal so AgentPanel/HistoryView (subscribed
-    // to `graph` only) don't re-render at 60Hz during drag or sim tick.
-    let (x, y) = positions.read().xy(&id).unwrap_or((0.0, 0.0));
 
     let fill = node_fill(&status);
     // workstream/current_user_color intentionally unused; kept for prop API.
@@ -110,15 +105,6 @@ pub fn NodeCircle(
 
     let tooltip = format!("{title} | {} | inbox: {}", status.label(), inbox_count);
 
-    // No CSS transition while locally dragged (handle or group member): the
-    // per-mousemove transform churn starves the transition and the dot freezes.
-    let is_dragging = ui.read().dragging_node.as_deref() == Some(id.as_str());
-    let transition = if is_dragging || in_drag_group {
-        "transition: none;"
-    } else {
-        "transition: transform 50ms linear;"
-    };
-
     // Inbox badge in absolute pixels (radius-relative would be illegible), NE of node.
     const BADGE_R: f64 = 7.0;
     const BADGE_X: f64 = 11.0;
@@ -142,8 +128,6 @@ pub fn NodeCircle(
 
     rsx! {
         g {
-            style: "{transition}",
-            transform: "translate({x}, {y})",
             opacity: "{opacity}",
 
             // (1) Status ring: `saturn-pulse` animates `r` via keyframes, others
