@@ -135,6 +135,16 @@ impl Config {
         Ok(())
     }
 
+    /// Validates PATH entries before any target process can consume them.
+    pub fn validate_bash(&self) -> Result<(), String> {
+        for (index, entry) in self.tools.bash.user_path_additions.iter().enumerate() {
+            validate_user_path_addition(entry).map_err(|reason| {
+                format!("tools.bash.user_path_additions[{index}] '{entry}': {reason}")
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn workspace_root_if_enabled(&self) -> Option<&str> {
         if self.workspace.enabled {
             Some(&self.workspace.root)
@@ -142,6 +152,40 @@ impl Config {
             None
         }
     }
+}
+
+fn validate_user_path_addition(entry: &str) -> Result<(), &'static str> {
+    if entry.trim().is_empty() {
+        return Err("must not be empty");
+    }
+    let path = std::path::Path::new(entry);
+    if path.is_absolute() {
+        return Err("must be relative to the target HOME");
+    }
+    if entry.split('/').any(str::is_empty) {
+        return Err("must not contain empty path components");
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err("must not contain parent traversal");
+    }
+    if entry.contains(':') {
+        return Err("must be a single PATH entry");
+    }
+    if entry.chars().any(|ch| {
+        matches!(
+            ch,
+            '~' | '$' | '`' | '*' | '?' | '[' | ']' | '{' | '}' | '\\'
+        )
+    }) {
+        return Err("must not contain shell expansion syntax");
+    }
+    if entry.chars().any(char::is_control) {
+        return Err("must not contain control characters");
+    }
+    Ok(())
 }
 
 impl Config {
@@ -210,5 +254,40 @@ mod tests {
     #[test]
     fn workspace_mounts_note_defaults_none() {
         assert!(WorkspaceConfig::default().mounts_note.is_none());
+    }
+
+    #[test]
+    fn bash_user_path_additions_default_empty_and_accept_safe_entries() {
+        let mut config = Config::default();
+        assert!(config.tools.bash.user_path_additions.is_empty());
+        config.tools.bash.user_path_additions = vec![".cargo/bin".into(), ".local/bin".into()];
+        config.validate_bash().expect("safe HOME-relative paths");
+    }
+
+    #[test]
+    fn bash_user_path_additions_reject_unsafe_entries() {
+        for entry in [
+            "",
+            "   ",
+            "/usr/bin",
+            "../bin",
+            "tools/../bin",
+            "tools//bin",
+            "tools/bin/",
+            "~/bin",
+            "$HOME/bin",
+            "${HOME}/bin",
+            "$(echo bin)",
+            "`echo bin`",
+            "bin:*",
+            "bin\\tool",
+        ] {
+            let mut config = Config::default();
+            config.tools.bash.user_path_additions = vec![entry.into()];
+            let error = config
+                .validate_bash()
+                .expect_err("unsafe PATH addition must be rejected");
+            assert!(error.contains(entry), "error omitted {entry:?}: {error}");
+        }
     }
 }

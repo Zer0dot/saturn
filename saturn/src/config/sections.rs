@@ -178,6 +178,10 @@ pub struct BashConfig {
     /// `namespace_pid_file` to take effect.
     #[serde(default)]
     pub namespace_root: Option<String>,
+
+    /// Home-relative directories prepended to the target user's inherited PATH.
+    #[serde(default)]
+    pub user_path_additions: Vec<String>,
 }
 
 /// Configuration for the read_file tool.
@@ -1051,6 +1055,7 @@ impl Default for BashConfig {
             user: None,
             namespace_pid_file: None,
             namespace_root: None,
+            user_path_additions: Vec::new(),
         }
     }
 }

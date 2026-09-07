@@ -669,6 +669,9 @@ fn validate_env_var_name(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
         return Err("must not be empty");
     }
+    if matches!(s, "HOME" | "PATH") {
+        return Err("is reserved for Saturn's target shell environment");
+    }
     if s.len() > 64 {
         return Err("must be 64 characters or fewer");
     }
@@ -702,6 +705,10 @@ mod tests {
         assert!(validate_env_var_name("_X").is_ok());
         assert!(validate_env_var_name("FOO123").is_ok());
         assert!(validate_env_var_name("").is_err());
+        for name in ["HOME", "PATH"] {
+            let error = validate_env_var_name(name).expect_err("target env is reserved");
+            assert!(error.contains("reserved"));
+        }
         assert!(validate_env_var_name("1FOO").is_err()); // starts with digit
         assert!(validate_env_var_name("foo-bar").is_err()); // hyphen
         assert!(validate_env_var_name("FOO BAR").is_err()); // space

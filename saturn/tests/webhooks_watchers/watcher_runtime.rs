@@ -780,6 +780,74 @@ async fn skip_and_advance_when_only_attached_agent_is_terminated() {
 }
 
 #[tokio::test]
+async fn legacy_home_or_path_credential_ref_fails_clearly_before_spawn() {
+    use saturn::api::integrations::CredentialRef;
+
+    for reserved in ["HOME", "PATH"] {
+        let pool = crate::common::test_pool().await;
+        let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+        let cfg = WatcherConfig {
+            poll_command: "echo must-not-run".into(),
+            interval_seconds: 30,
+            on_fire_message: "fired".into(),
+            timeout_seconds: 5,
+            description: None,
+            persistent: true,
+            enabled: true,
+            last_polled_at: None,
+            consecutive_errors: 0,
+            last_errors: vec![],
+            credential_refs: vec![CredentialRef {
+                name: reserved.into(),
+                source_credential_id: None,
+                source_credential_name: "legacy:missing".into(),
+            }],
+            last_poll_outcome: None,
+            last_poll_output: None,
+            last_poll_duration_ms: None,
+            http_poll: None,
+        };
+        let watcher_id = make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
+        let runtime = WatcherRuntime::new();
+        let (events, _) = broadcast::channel(16);
+        runtime
+            .tick(
+                &pool,
+                &events,
+                &watcher_test_config(),
+                &disabled_sandbox(),
+                &crate::common::test_credential_key(),
+                &crate::common::empty_interrupt_map(),
+            )
+            .await
+            .expect("tick");
+
+        let pool_clone = pool.clone();
+        let id = watcher_id.clone();
+        wait_for_async(move || {
+            let pool = pool_clone.clone();
+            let id = id.clone();
+            async move { fetch_config(&pool, &id).await.last_polled_at.is_some() }
+        })
+        .await;
+
+        let post = fetch_config(&pool, &watcher_id).await;
+        assert_eq!(post.last_poll_outcome.as_deref(), Some("credential_error"));
+        assert_eq!(post.consecutive_errors, 1);
+        let error = post.last_errors.last().expect("reserved-name error");
+        assert!(error.contains(reserved), "reserved name omitted: {error}");
+        assert!(error.contains("reserved"), "unclear error: {error}");
+        assert!(
+            db::get_agent_inbox(&pool, &agent.id, true)
+                .await
+                .expect("inbox")
+                .is_empty(),
+            "legacy conflict must fail before the command fires"
+        );
+    }
+}
+
+#[tokio::test]
 async fn reused_credential_decrypts_and_injects_into_poll_env() {
     // End-to-end credential reuse: a watcher's credential_refs pointing at an
     // mcp:<id>:<var> credential must decrypt and inject the plaintext as an

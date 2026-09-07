@@ -66,6 +66,29 @@ pub(super) async fn run_watcher_poll(
         }
     };
 
+    if let Some(reference) = cfg
+        .credential_refs
+        .iter()
+        .find(|reference| matches!(reference.name.as_str(), "HOME" | "PATH"))
+    {
+        handle_error(
+            pool,
+            &watcher.id,
+            &cfg,
+            now_secs,
+            format!(
+                "watcher credential env var '{}' is reserved for Saturn's target shell environment",
+                reference.name
+            ),
+            "credential_error",
+            None,
+            None,
+            &[],
+        )
+        .await;
+        return;
+    }
+
     // scope=self_only has one agent: pick first non-terminated, else
     // skip-and-advance to avoid busy-looping an orphan.
     let agents = match db::get_agents_for_integration(pool, &watcher.id).await {
@@ -179,6 +202,7 @@ pub(super) async fn run_watcher_poll(
         sandbox,
         run_as_user: config.tools.bash.user.as_deref(),
         agent_ns: agent_ns.as_ref(),
+        user_path_additions: &config.tools.bash.user_path_additions,
         extra_env: &extra_env,
         stdin: None,
     })
@@ -452,6 +476,7 @@ async fn run_http_poll(
         sandbox,
         run_as_user: config.tools.bash.user.as_deref(),
         agent_ns: agent_ns.as_ref(),
+        user_path_additions: &config.tools.bash.user_path_additions,
         extra_env: &extra_env,
         stdin: Some(resp_body.as_bytes()),
     })

@@ -51,6 +51,7 @@ working_dir = "/workspace"
 # Absent or stale anchor falls back to `user`, which is strictly more limited.
 namespace_pid_file = "/run/saturn-agent-ns.pid"
 namespace_root = "/data/agentroot/merged"
+user_path_additions = [".cargo/bin", ".local/bin"]
 
 [uploads]
 enabled = true

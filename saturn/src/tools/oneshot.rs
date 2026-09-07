@@ -6,7 +6,9 @@
 //! alone orphans grandchildren). Not owned: path validation, output decoding/wrapping.
 
 use super::sandbox::{self, SandboxPolicy};
-use std::path::Path;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -31,7 +33,9 @@ pub struct OneshotOpts<'a> {
     /// If set, join the agent's persistent user namespace instead — the agent is
     /// uid 0 in there, so `run_as_user` is redundant and ignored.
     pub agent_ns: Option<&'a super::agent_ns::AgentNs>,
-    /// Env vars added *after* the safe-env scrub — intentional caller injects.
+    /// Validated home-relative entries prepended to the target PATH.
+    pub user_path_additions: &'a [String],
+    /// Intentional caller env, scrubbed from inheritance then re-injected.
     pub extra_env: &'a [(&'a str, &'a str)],
     /// Bytes piped to stdin then closed (EOF); `None` inherits stdin, avoiding argv leak.
     pub stdin: Option<&'a [u8]>,
@@ -46,6 +50,8 @@ pub struct OneshotOutput {
 
 #[derive(thiserror::Error, Debug)]
 pub enum OneshotError {
+    #[error("Target shell setup failed: {0}")]
+    Setup(String),
     #[error("Failed to spawn command: {0}")]
     Spawn(std::io::Error),
     #[error("Command timed out after {0:?}")]
@@ -90,83 +96,188 @@ impl Drop for GroupKill {
     }
 }
 
-/// Namespace join, else uid drop, else a bare shell. Split out so the choice is
-/// assertable without spawning.
-#[cfg(not(target_os = "macos"))]
-fn build_command(opts: &OneshotOpts<'_>) -> Command {
-    let mut cmd = select_command(opts);
-    // The namespace path carries cwd inside the chroot (`env --chdir`); a parent
-    // chdir would resolve against the host root and be discarded by chroot.
-    if let (Some(dir), None) = (opts.working_dir, opts.agent_ns) {
-        cmd.current_dir(dir);
+fn resolve_operator_program(name: &str) -> Result<PathBuf, OneshotError> {
+    let path = std::env::var_os("PATH")
+        .ok_or_else(|| OneshotError::Setup("operator PATH is not set".into()))?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return std::fs::canonicalize(&candidate).map_err(|error| {
+                OneshotError::Setup(format!(
+                    "failed to resolve operator launcher '{}': {}",
+                    candidate.display(),
+                    error
+                ))
+            });
+        }
     }
-    cmd
+    Err(OneshotError::Setup(format!(
+        "required launcher '{name}' was not found on the operator PATH"
+    )))
+}
+
+fn target_home(opts: &OneshotOpts<'_>) -> Result<Option<PathBuf>, OneshotError> {
+    if let Some(home) = opts.agent_ns.and_then(|namespace| namespace.home()) {
+        return Ok(Some(home.to_path_buf()));
+    }
+    if let Some(user) = opts.run_as_user {
+        return super::agent_ns::user_home(user).map(Some).ok_or_else(|| {
+            OneshotError::Setup(format!("could not resolve HOME for target user '{user}'"))
+        });
+    }
+    Ok(std::env::var_os("HOME").map(PathBuf::from))
+}
+
+fn compose_target_path(
+    home: Option<&Path>,
+    additions: &[String],
+    operator_path: Option<&OsStr>,
+) -> Result<Option<OsString>, OneshotError> {
+    if additions.is_empty() {
+        return Ok(operator_path.map(OsStr::to_owned));
+    }
+    let home = home.ok_or_else(|| {
+        OneshotError::Setup("target HOME is required for user_path_additions".into())
+    })?;
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for addition in additions {
+        let entry = home.join(addition);
+        if seen.insert(entry.clone()) {
+            entries.push(entry);
+        }
+    }
+    if let Some(path) = operator_path {
+        for entry in std::env::split_paths(path) {
+            if seen.insert(entry.clone()) {
+                entries.push(entry);
+            }
+        }
+    }
+    std::env::join_paths(entries)
+        .map(Some)
+        .map_err(|error| OneshotError::Setup(format!("could not construct target PATH: {error}")))
+}
+
+fn target_path(
+    home: Option<&Path>,
+    additions: &[String],
+) -> Result<Option<OsString>, OneshotError> {
+    let operator_path = std::env::var_os("PATH");
+    compose_target_path(home, additions, operator_path.as_deref())
+}
+
+fn target_environment(opts: &OneshotOpts<'_>) -> Result<Vec<(OsString, OsString)>, OneshotError> {
+    for (key, _) in opts.extra_env {
+        if matches!(*key, "HOME" | "PATH") {
+            return Err(OneshotError::Setup(format!(
+                "extra environment variable '{key}' is reserved for the target shell"
+            )));
+        }
+    }
+    let home = target_home(opts)?;
+    let path = target_path(home.as_deref(), opts.user_path_additions)?;
+    let mut environment = Vec::with_capacity(2);
+    if let Some(home) = home {
+        environment.push((OsString::from("HOME"), home.into_os_string()));
+    }
+    if let Some(path) = path {
+        environment.push((OsString::from("PATH"), path));
+    }
+    Ok(environment)
+}
+
+fn push_environment(command: &mut Command, environment: &[(OsString, OsString)]) {
+    for (key, value) in environment {
+        let mut assignment = key.clone();
+        assignment.push("=");
+        assignment.push(value);
+        command.arg(assignment);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn select_command(opts: &OneshotOpts<'_>) -> Command {
-    if let Some(ns) = opts.agent_ns {
-        let argv = ns.argv(opts.command, opts.working_dir);
-        let mut c = Command::new(&argv[0]);
-        c.args(&argv[1..]);
-        c
+fn build_command(
+    opts: &OneshotOpts<'_>,
+    environment: &[(OsString, OsString)],
+) -> Result<Command, OneshotError> {
+    let env = resolve_operator_program("env")?;
+    let bash = resolve_operator_program("bash")?;
+    let mut command = if let Some(namespace) = opts.agent_ns {
+        let nsenter = resolve_operator_program("nsenter")?;
+        let chroot = resolve_operator_program("chroot")?;
+        let argv = namespace.argv(
+            opts.command,
+            opts.working_dir,
+            environment,
+            super::agent_ns::AgentNsPrograms {
+                nsenter: &nsenter,
+                chroot: &chroot,
+                env: &env,
+                bash: &bash,
+            },
+        );
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        command
     } else if let Some(user) = opts.run_as_user {
-        let mut c = Command::new("runuser");
-        c.arg("-u")
-            .arg(user)
-            .arg("--")
-            .arg("bash")
-            .arg("-c")
-            .arg(opts.command);
-        c
+        let mut command = Command::new(resolve_operator_program("runuser")?);
+        command.arg("-u").arg(user).arg("--").arg(&env);
+        push_environment(&mut command, environment);
+        command.arg(&bash).arg("-c").arg(opts.command);
+        command
     } else {
-        let mut c = Command::new("bash");
-        c.arg("-c").arg(opts.command);
-        c
+        let mut command = Command::new(&env);
+        push_environment(&mut command, environment);
+        command.arg(&bash).arg("-c").arg(opts.command);
+        command
+    };
+    if let (Some(dir), None) = (opts.working_dir, opts.agent_ns) {
+        command.current_dir(dir);
     }
+    Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn build_command(
+    opts: &OneshotOpts<'_>,
+    environment: &[(OsString, OsString)],
+) -> Result<Command, OneshotError> {
+    let env = resolve_operator_program("env")?;
+    let bash = resolve_operator_program("bash")?;
+    let mut command = if opts.sandbox.enabled {
+        let dir = opts.working_dir.and_then(|path| path.to_str());
+        let profile = sandbox::generate_seatbelt_profile(opts.sandbox, dir);
+        let mut command = Command::new(resolve_operator_program("sandbox-exec")?);
+        command.arg("-p").arg(profile).arg(&env);
+        push_environment(&mut command, environment);
+        command.arg(&bash).arg("-c").arg(opts.command);
+        command
+    } else if let Some(user) = opts.run_as_user {
+        let mut command = Command::new(resolve_operator_program("runuser")?);
+        command.arg("-u").arg(user).arg("--").arg(&env);
+        push_environment(&mut command, environment);
+        command.arg(&bash).arg("-c").arg(opts.command);
+        command
+    } else {
+        let mut command = Command::new(&env);
+        push_environment(&mut command, environment);
+        command.arg(&bash).arg("-c").arg(opts.command);
+        command
+    };
+    if let Some(dir) = opts.working_dir {
+        command.current_dir(dir);
+    }
+    Ok(command)
 }
 
 /// Spawn a shell command with the full sandbox stack and collect its output.
 pub async fn run_oneshot(opts: OneshotOpts<'_>) -> Result<OneshotOutput, OneshotError> {
-    // Namespace join, uid drop, or a bare shell; macOS adds sandbox-exec.
-    #[cfg(target_os = "macos")]
-    let mut cmd = if opts.sandbox.enabled {
-        let dir_str = opts.working_dir.and_then(|p| p.to_str());
-        let profile = sandbox::generate_seatbelt_profile(opts.sandbox, dir_str);
-        let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p")
-            .arg(&profile)
-            .arg("bash")
-            .arg("-c")
-            .arg(opts.command);
-        c
-    } else if let Some(user) = opts.run_as_user {
-        let mut c = Command::new("runuser");
-        c.arg("-u")
-            .arg(user)
-            .arg("--")
-            .arg("bash")
-            .arg("-c")
-            .arg(opts.command);
-        c
-    } else {
-        let mut c = Command::new("bash");
-        c.arg("-c").arg(opts.command);
-        c
-    };
-
-    #[cfg(not(target_os = "macos"))]
-    let mut cmd = build_command(&opts);
-
-    #[cfg(target_os = "macos")]
-    if let Some(dir) = opts.working_dir {
-        cmd.current_dir(dir);
-    }
-
+    let environment = target_environment(&opts)?;
+    let mut cmd = build_command(&opts, &environment)?;
     apply_safe_env(&mut cmd);
-
-    for (key, val) in opts.extra_env {
-        cmd.env(*key, *val);
+    for (key, value) in opts.extra_env {
+        cmd.env(*key, *value);
     }
 
     cmd.stdout(Stdio::piped());
@@ -284,6 +395,39 @@ mod tests {
         assert!(!path.trim().is_empty(), "PATH was empty");
     }
 
+    #[test]
+    fn configured_paths_prepend_in_order_and_dedupe_the_operator_tail() {
+        let home = Path::new("/home/agent");
+        let additions = vec![
+            ".cargo/bin".to_string(),
+            ".local/bin".to_string(),
+            ".cargo/bin".to_string(),
+        ];
+        let operator = OsStr::new("/usr/bin:/home/agent/.cargo/bin:/usr/bin:/bin");
+        let path = compose_target_path(Some(home), &additions, Some(operator))
+            .expect("target PATH")
+            .expect("PATH exists");
+        let entries: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            entries,
+            [
+                PathBuf::from("/home/agent/.cargo/bin"),
+                PathBuf::from("/home/agent/.local/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_path_config_preserves_the_native_operator_path_exactly() {
+        let operator = OsStr::new("/bin:/usr/bin:/bin");
+        assert_eq!(
+            compose_target_path(Some(Path::new("/home/agent")), &[], Some(operator)).unwrap(),
+            Some(operator.to_owned())
+        );
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn opts_for<'a>(
         sandbox: &'a SandboxPolicy,
@@ -298,9 +442,41 @@ mod tests {
             sandbox,
             run_as_user: user,
             agent_ns: ns,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[],
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn target_home_and_path_cannot_be_overridden_by_extra_env() {
+        let policy = disabled_policy();
+        for key in ["HOME", "PATH"] {
+            let environment = [(key, "/hijack")];
+            let mut opts = opts_for(&policy, None, None, None);
+            opts.extra_env = &environment;
+            let error = target_environment(&opts).expect_err("reserved env must fail");
+            assert!(error.to_string().contains(key));
+            assert!(error.to_string().contains("reserved"));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn extra_env_is_not_serialized_into_launcher_argv() {
+        let policy = disabled_policy();
+        let secret = "secret-argv-canary";
+        let environment = [("TOKEN", secret)];
+        let mut opts = opts_for(&policy, None, None, None);
+        opts.extra_env = &environment;
+        let target_env = target_environment(&opts).expect("target environment");
+        assert!(target_env.iter().all(|(_, value)| value != secret));
+        let command = build_command(&opts, &target_env).expect("operator launchers resolve");
+        assert!(command
+            .as_std()
+            .get_args()
+            .all(|argument| !argument.to_string_lossy().contains(secret)));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -311,8 +487,9 @@ mod tests {
             crate::tools::agent_ns::AgentNs::for_test(42, "/data/agentroot/merged", Some("/home"));
         // Both configured: the namespace must win, or agents silently lose root
         // while the runuser path quietly claims to be sandboxing them.
-        let cmd = build_command(&opts_for(&policy, Some("agent"), Some(&ns), None));
-        assert_eq!(cmd.as_std().get_program(), "nsenter");
+        let opts = opts_for(&policy, Some("agent"), Some(&ns), None);
+        let cmd = build_command(&opts, &[]).expect("operator launchers resolve");
+        assert!(Path::new(cmd.as_std().get_program()).ends_with("nsenter"));
         let args: Vec<_> = cmd.as_std().get_args().collect();
         assert!(args.iter().any(|a| *a == "--user=/proc/42/ns/user"));
         assert!(!args.iter().any(|a| *a == "runuser"));
@@ -328,12 +505,17 @@ mod tests {
             None,
         );
         assert!(ns.is_none(), "a missing pid file must yield no namespace");
-        let cmd = build_command(&opts_for(&policy, Some("agent"), None, None));
-        assert_eq!(cmd.as_std().get_program(), "runuser");
+        let opts = opts_for(&policy, Some("agent"), None, None);
+        let cmd = build_command(&opts, &[]).expect("operator launchers resolve");
+        assert!(Path::new(cmd.as_std().get_program()).ends_with("runuser"));
 
-        // Without a configured user either, a bare shell is the only option.
-        let cmd = build_command(&opts_for(&policy, None, None, None));
-        assert_eq!(cmd.as_std().get_program(), "bash");
+        let opts = opts_for(&policy, None, None, None);
+        let cmd = build_command(&opts, &[]).expect("operator launchers resolve");
+        assert!(Path::new(cmd.as_std().get_program()).ends_with("env"));
+        assert!(cmd
+            .as_std()
+            .get_args()
+            .any(|arg| Path::new(arg).ends_with("bash")));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -345,7 +527,7 @@ mod tests {
         // A parent chdir resolves against the host root and chroot discards it;
         // the cwd has to ride inside the argv instead.
         let opts = opts_for(&policy, None, Some(&ns), Some(dir));
-        let cmd = build_command(&opts);
+        let cmd = build_command(&opts, &[]).expect("operator launchers resolve");
         assert!(cmd.as_std().get_current_dir().is_none());
         assert!(cmd
             .as_std()
@@ -363,6 +545,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[],
         })
@@ -383,6 +566,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[("ONESHOT_TEST_VAR", "wired-in")],
         })
@@ -404,6 +588,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             extra_env: &[],
             stdin: Some(body),
         })
@@ -424,6 +609,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[],
         })
@@ -455,6 +641,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[],
         })
@@ -494,6 +681,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[],
         })
@@ -519,6 +707,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[],
         })
@@ -548,6 +737,7 @@ mod tests {
             sandbox: &policy,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             stdin: None,
             extra_env: &[],
         })

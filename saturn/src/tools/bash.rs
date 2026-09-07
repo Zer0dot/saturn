@@ -117,6 +117,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         sandbox: ctx.sandbox,
         run_as_user: ctx.config.bash.user.as_deref(),
         agent_ns: agent_ns.as_ref(),
+        user_path_additions: &ctx.config.bash.user_path_additions,
         extra_env: &extra_env,
         stdin: None,
     })
@@ -154,6 +155,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 "stderr": stderr
             }))
         }
+        Err(OneshotError::Setup(message)) => ToolResult::Error(message),
         Err(OneshotError::Timeout(_)) => {
             debug!(
                 agent_id = %ctx.agent_id,
@@ -348,6 +350,7 @@ mod tests {
             sandbox: &sandbox,
             run_as_user: None,
             agent_ns: None,
+            user_path_additions: &[],
             extra_env: &env,
             stdin: None,
         })

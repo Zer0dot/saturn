@@ -227,6 +227,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
 
+    if let Err(message) = config.validate_bash() {
+        return Err(format!("Invalid bash configuration: {message}").into());
+    }
+
     if let Some(parent) = std::path::Path::new(&config.database.path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;

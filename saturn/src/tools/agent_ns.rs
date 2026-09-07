@@ -8,7 +8,15 @@
 //! rootfs ownership cannot break it; the join itself is Linux-only, matching the
 //! guest the runtime always ships in.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+pub(crate) struct AgentNsPrograms<'a> {
+    pub nsenter: &'a Path,
+    pub chroot: &'a Path,
+    pub env: &'a Path,
+    pub bash: &'a Path,
+}
 
 /// A live agent namespace: the anchor holding it open, and the overlay root to
 /// chroot into once joined.
@@ -56,42 +64,46 @@ impl AgentNs {
         }
     }
 
-    /// argv that joins the namespace and runs `command` under bash.
-    ///
-    /// `--setuid 0 --setgid 0` is mandatory: without it the joining process keeps
-    /// its outer uid, which is unmapped inside and lands it on the overflow id
-    /// with no ownership of anything.
-    pub fn argv(&self, command: &str, working_dir: Option<&Path>) -> Vec<String> {
+    pub(crate) fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    /// `--setuid 0 --setgid 0` is mandatory: the outer uid is unmapped inside.
+    pub(crate) fn argv(
+        &self,
+        command: &str,
+        working_dir: Option<&Path>,
+        target_env: &[(OsString, OsString)],
+        programs: AgentNsPrograms<'_>,
+    ) -> Vec<OsString> {
         let pid = self.anchor_pid;
         let mut argv = vec![
-            "nsenter".to_string(),
-            format!("--user=/proc/{pid}/ns/user"),
-            format!("--mount=/proc/{pid}/ns/mnt"),
-            "--setuid".to_string(),
-            "0".to_string(),
-            "--setgid".to_string(),
-            "0".to_string(),
-            "--".to_string(),
-            "chroot".to_string(),
-            self.root.display().to_string(),
+            programs.nsenter.as_os_str().to_owned(),
+            format!("--user=/proc/{pid}/ns/user").into(),
+            format!("--mount=/proc/{pid}/ns/mnt").into(),
+            "--setuid".into(),
+            "0".into(),
+            "--setgid".into(),
+            "0".into(),
+            "--".into(),
+            programs.chroot.as_os_str().to_owned(),
+            self.root.as_os_str().to_owned(),
+            programs.env.as_os_str().to_owned(),
         ];
-        // cwd and HOME are set inside the chroot, not by the parent: the parent's
-        // chdir would resolve against the host root and be discarded by chroot,
-        // and nsenter (unlike runuser) forwards the runtime's own HOME, which
-        // would hide the agent's .gitconfig and its git credential helper.
-        let chdir = working_dir.and_then(|d| d.to_str());
-        if chdir.is_some() || self.home.is_some() {
-            argv.push("env".to_string());
-            if let Some(dir) = chdir {
-                argv.push(format!("--chdir={dir}"));
-            }
-            if let Some(home) = self.home.as_ref().and_then(|h| h.to_str()) {
-                argv.push(format!("HOME={home}"));
-            }
+        if let Some(dir) = working_dir {
+            let mut chdir = OsString::from("--chdir=");
+            chdir.push(dir);
+            argv.push(chdir);
         }
-        argv.push("bash".to_string());
-        argv.push("-c".to_string());
-        argv.push(command.to_string());
+        for (key, value) in target_env {
+            let mut assignment = key.clone();
+            assignment.push("=");
+            assignment.push(value);
+            argv.push(assignment);
+        }
+        argv.push(programs.bash.as_os_str().to_owned());
+        argv.push("-c".into());
+        argv.push(command.into());
         argv
     }
 }
@@ -105,7 +117,7 @@ pub fn from_bash_config(cfg: &crate::config::BashConfig) -> Option<AgentNs> {
     // "not configured" would swallow the typo that caused it.
     let ns = match (configured, cfg.namespace_root.as_deref()) {
         (Some(pid_file), Some(root)) => {
-            let home = cfg.user.as_deref().and_then(agent_home);
+            let home = cfg.user.as_deref().and_then(user_home);
             AgentNs::load(Path::new(pid_file), Path::new(root), home.as_deref())
         }
         (None, None) => return None,
@@ -134,7 +146,7 @@ fn plausible_anchor_pid(pid: i32) -> bool {
 /// Home directory of `user` from the passwd database, memoized per name.
 /// Keyed by user, not process-wide: a single slot would pin the first name
 /// resolved and cache a transient lookup failure forever.
-fn agent_home(user: &str) -> Option<PathBuf> {
+pub(crate) fn user_home(user: &str) -> Option<PathBuf> {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
     static CACHE: OnceLock<RwLock<HashMap<String, PathBuf>>> = OnceLock::new();
@@ -178,18 +190,37 @@ mod tests {
         }
     }
 
+    fn argv(
+        ns: &AgentNs,
+        command: &str,
+        working_dir: Option<&Path>,
+        target_env: &[(OsString, OsString)],
+    ) -> Vec<String> {
+        ns.argv(
+            command,
+            working_dir,
+            target_env,
+            AgentNsPrograms {
+                nsenter: Path::new("/operator/nsenter"),
+                chroot: Path::new("/operator/chroot"),
+                env: Path::new("/operator/env"),
+                bash: Path::new("/operator/bash"),
+            },
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+    }
+
     #[test]
     fn argv_joins_both_namespaces_and_becomes_inner_root() {
-        let argv = ns().argv("echo hi", None);
-        assert_eq!(argv[0], "nsenter");
-        // Positional, not `contains`: these must precede `--`, or nsenter reads
-        // them as the command to run rather than as its own options.
+        let argv = argv(&ns(), "echo hi", None, &[]);
+        assert_eq!(argv[0], "/operator/nsenter");
         let sep = argv.iter().position(|a| a == "--").unwrap();
         let user = argv.iter().position(|a| a == "--user=/proc/42/ns/user");
         let mount = argv.iter().position(|a| a == "--mount=/proc/42/ns/mnt");
         assert!(user.is_some_and(|i| i < sep), "--user must precede --");
         assert!(mount.is_some_and(|i| i < sep), "--mount must precede --");
-        // Dropping --setuid/--setgid leaves the joiner on the overflow uid.
         let setuid = argv.iter().position(|a| a == "--setuid").unwrap();
         assert_eq!(argv[setuid + 1], "0");
         let setgid = argv.iter().position(|a| a == "--setgid").unwrap();
@@ -197,58 +228,54 @@ mod tests {
     }
 
     #[test]
-    fn argv_chroots_into_the_overlay_root_before_bash() {
-        let argv = ns().argv("echo hi", None);
-        let chroot = argv.iter().position(|a| a == "chroot").unwrap();
+    fn argv_uses_operator_launchers_across_chroot() {
+        let argv = argv(&ns(), "echo hi", None, &[]);
+        let chroot = argv.iter().position(|a| a == "/operator/chroot").unwrap();
         assert_eq!(argv[chroot + 1], "/data/agentroot/merged");
-        let bash = argv.iter().position(|a| a == "bash").unwrap();
-        assert!(chroot < bash, "chroot must precede the shell");
+        let env = argv.iter().position(|a| a == "/operator/env").unwrap();
+        let bash = argv.iter().position(|a| a == "/operator/bash").unwrap();
+        assert!(chroot < env && env < bash);
         assert_eq!(argv[bash + 1], "-c");
         assert_eq!(argv[bash + 2], "echo hi");
     }
 
     #[test]
     fn working_dir_is_applied_inside_the_chroot() {
-        let argv = ns().argv("pwd", Some(Path::new("/data/workspace/a1")));
+        let argv = argv(&ns(), "pwd", Some(Path::new("/data/workspace/a1")), &[]);
         let chdir = argv
             .iter()
             .position(|a| a == "--chdir=/data/workspace/a1")
             .expect("workdir must ride as env --chdir");
-        let chroot = argv.iter().position(|a| a == "chroot").unwrap();
+        let chroot = argv.iter().position(|a| a == "/operator/chroot").unwrap();
         assert!(chroot < chdir, "chdir must resolve inside the new root");
     }
 
     #[test]
-    fn no_working_dir_or_home_leaves_argv_free_of_env_wrapper() {
-        let argv = ns().argv("pwd", None);
-        assert!(!argv.iter().any(|a| a == "env"));
-    }
-
-    #[test]
-    fn home_is_set_inside_the_chroot() {
-        // nsenter forwards the runtime's HOME (/root), which would hide the
-        // agent's .gitconfig and break git-over-HTTPS auth.
-        let argv = ns_with_home().argv("git push", None);
+    fn target_environment_is_applied_after_chroot() {
+        let target_env = [
+            (OsString::from("HOME"), OsString::from("/data/workspace")),
+            (
+                OsString::from("PATH"),
+                OsString::from("/data/workspace/bin:/bin"),
+            ),
+        ];
+        let argv = argv(&ns_with_home(), "git push", None, &target_env);
+        let chroot = argv.iter().position(|a| a == "/operator/chroot").unwrap();
         let home = argv
             .iter()
             .position(|a| a == "HOME=/data/workspace")
-            .expect("HOME must be re-pointed at the agent's home");
-        let chroot = argv.iter().position(|a| a == "chroot").unwrap();
-        let bash = argv.iter().position(|a| a == "bash").unwrap();
-        assert!(chroot < home && home < bash);
-    }
-
-    #[test]
-    fn home_and_working_dir_share_one_env_wrapper() {
-        let argv = ns_with_home().argv("pwd", Some(Path::new("/data/workspace/a1")));
-        assert_eq!(argv.iter().filter(|a| *a == "env").count(), 1);
-        assert!(argv.contains(&"--chdir=/data/workspace/a1".to_string()));
-        assert!(argv.contains(&"HOME=/data/workspace".to_string()));
+            .unwrap();
+        let path = argv
+            .iter()
+            .position(|a| a == "PATH=/data/workspace/bin:/bin")
+            .unwrap();
+        let bash = argv.iter().position(|a| a == "/operator/bash").unwrap();
+        assert!(chroot < home && home < path && path < bash);
     }
 
     #[test]
     fn command_is_one_argv_entry_so_shell_metachars_survive() {
-        let argv = ns().argv("echo 'a b' && ls | wc -l", None);
+        let argv = argv(&ns(), "echo 'a b' && ls | wc -l", None, &[]);
         assert!(argv.contains(&"echo 'a b' && ls | wc -l".to_string()));
     }
 
@@ -310,8 +337,8 @@ mod tests {
     fn agent_home_reads_the_passwd_database() {
         // `root` is the one account guaranteed present wherever this runs; a
         // silently-None resolver would strip HOME from every namespaced command.
-        assert_eq!(agent_home("root"), Some(PathBuf::from("/root")));
-        assert_eq!(agent_home("nosuchuser-saturn"), None);
+        assert_eq!(user_home("root"), Some(PathBuf::from("/root")));
+        assert_eq!(user_home("nosuchuser-saturn"), None);
     }
 
     #[test]
