@@ -205,13 +205,17 @@ mod tests {
             eprintln!("SKIP ownership_switches_to_agent_uid_when_root: not root");
             return;
         }
-        let Some((uid, _gid)) = resolve_agent_ids("nobody") else {
+        let Some((uid, gid)) = resolve_agent_ids("nobody") else {
             eprintln!("SKIP ownership_switches_to_agent_uid_when_root: no 'nobody' user");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("saturn-agentfs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("owned.txt");
+        // The target uid must traverse the parent even with a private TMPDIR.
+        let dir = tempfile::Builder::new()
+            .prefix("saturn-agentfs-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::os::unix::fs::chown(dir.path(), Some(uid), Some(gid)).unwrap();
+        let path = dir.path().join("owned.txt");
         let p = path.clone();
         with_agent_fs(Some("nobody"), move || {
             std::fs::write(&p, b"hi").unwrap();
@@ -221,7 +225,6 @@ mod tests {
 
         use std::os::unix::fs::MetadataExt;
         let owner = std::fs::metadata(&path).unwrap().uid();
-        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(owner, uid, "file should be owned by the agent uid");
     }
 }
