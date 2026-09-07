@@ -632,9 +632,9 @@ fn parse_redirect(input: &str) -> Result<CallbackParams, &'static str> {
 /// refresh token are written in one transaction, so a failure leaves the
 /// previous credential intact rather than half-applied.
 ///
-/// `seed_catalog` distinguishes a fresh sign-in (no catalog yet — fall back to
-/// static slugs if the fetch fails) from a refresh (keep what is stored, since
-/// a fetch blip would otherwise delete models agents are pinned to).
+/// `seed_catalog` permits the login to create its managed provider. Static
+/// slugs are used only when no catalog is stored yet; a re-login fetch failure
+/// keeps the existing catalog and every agent or tier pinned to it.
 ///
 /// `Ok(false)` means a logout landed while this was in flight and the write was
 /// abandoned. `expect_logout_epoch` is checked after the catalog fetch, which
@@ -649,10 +649,11 @@ async fn persist_and_sync(
     expect_logout_epoch: Option<usize>,
 ) -> Result<bool, db::SaveLoginError> {
     let fetched = codex_oauth::fetch_models(&app.codex_login.endpoints, &tokens.access_token).await;
-    let models = match (fetched, seed_catalog) {
-        (Some(models), _) => Some(models),
-        (None, true) => Some(codex_oauth::fallback_models()),
-        (None, false) => None,
+    let has_stored_catalog = !managed_model_ids(app).await?.is_empty();
+    let models = match (fetched, seed_catalog, has_stored_catalog) {
+        (Some(models), _, _) => Some(models),
+        (None, true, false) => Some(codex_oauth::fallback_models()),
+        (None, _, _) => None,
     };
     persist_selected(
         app,

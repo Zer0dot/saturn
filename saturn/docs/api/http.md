@@ -1947,7 +1947,7 @@ Per-tier model values (cheap/normal/powerful) and the default-tier selector live
 
 Stored values are **model strings as POSTed** (e.g. `"kimi-k2.6"`, `"claude-haiku-4-5"`, or a namespaced `"openai::kimi-k3"`). The runtime resolves values to genai model strings via the merged-built-ins-plus-`[models.*]` map.
 
-**Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed at a dispatchable one — built-in models whose BYOK slot is set first (registry order = preference order), then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Each re-pointed tier persists to `settings` and emits `settings.tier_models_updated`. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
+**Tier self-heal:** after every provider-key or custom-provider mutation (and once at startup), any tier pointing at a model that can no longer dispatch is re-pointed deterministically. Removing a catalog model first deletes that stale tier override, revealing the `saturn.toml` / compile default. If that default cannot dispatch, self-heal chooses built-in models whose BYOK slot is set first (registry order = preference order), then keyed custom models (each re-checked against the dispatch auth gate — a keyed row that still can't dispatch, e.g. a built-in genai-name collision, is never picked), preferring a `tier_hint` match. Every effective tier change emits `settings.tier_models_updated` with `set_by_user_id: "system"`, which makes the visualizer refetch the authoritative setting and show an auto-switch notice. Healed candidates persist to `settings`; falling back to the configured default leaves the removed override absent. No-op while every tier dispatches or when nothing is dispatchable, so explicit choices are never overwritten with a working key in place.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -2205,6 +2205,9 @@ client registration pins, served by a temporary listener the runtime binds for
 the duration of the sign-in, not by this API. On success the access token
 becomes the key of a **managed** custom-provider row (see below) and its models
 become dispatchable; a background loop refreshes the token before it lapses.
+A re-login keeps the stored model catalog when OpenAI's catalog request fails,
+so existing agent and tier selections remain stable. A first login with no
+catalog response seeds `gpt-5.5`, `gpt-5.4`, and `gpt-5.4-mini` instead.
 
 `POST /auth/codex/start` → `{"authorize_url": "https://auth.openai.com/..."}`.
 409 `callback_port_unavailable` (port 1455 is taken — a running `codex login`),

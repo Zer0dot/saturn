@@ -22,6 +22,7 @@ const TIERS: [(&str, &str); 3] = [
 /// `set_by_user_id: "system"` — a heal is a system action even when a user's
 /// mutation triggered it, and the client keys its notice toast on that.
 pub async fn heal_broken_tiers(state: &AppState) {
+    let before = tier_aliases(state);
     // Reload no matter what heal decides: a mutation may have deleted a tier
     // setting outright (its model's provider was removed), which leaves the
     // live snapshot pointing at a model the DB no longer names.
@@ -30,6 +31,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "tier heal: failed to list candidate models");
+            emit_alias_changes(state, &before);
             return;
         }
     };
@@ -47,6 +49,7 @@ pub async fn heal_broken_tiers(state: &AppState) {
                 .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "tier heal: failed to list keyed models");
+                emit_alias_changes(state, &before);
                 return;
             }
         };
@@ -88,10 +91,11 @@ pub async fn heal_broken_tiers(state: &AppState) {
         (aliases, broken, candidates)
     };
     if broken.is_empty() || candidates.is_empty() {
+        emit_alias_changes(state, &before);
         return;
     }
 
-    let mut changed: Vec<(&'static str, String)> = Vec::new();
+    let mut persisted = false;
     for i in broken {
         let (tier, key) = TIERS[i];
         let Some(pick) = pick_for_tier(&candidates, tier) else {
@@ -105,20 +109,33 @@ pub async fn heal_broken_tiers(state: &AppState) {
             tracing::warn!(tier, error = %e, "tier heal: failed to persist tier model");
             break;
         }
-        changed.push((tier, pick.to_string()));
+        persisted = true;
+        tracing::info!(tier, model = %pick, "tier heal: re-pointed tier at a dispatchable model");
     }
-    if changed.is_empty() {
-        return;
+    if persisted {
+        reload_tiers(state).await;
     }
+    emit_alias_changes(state, &before);
+}
 
-    reload_tiers(state).await;
+fn tier_aliases(state: &AppState) -> [String; 3] {
+    let tiers = state.tiers.read().expect("tiers RwLock poisoned");
+    [
+        tiers.cheap_alias.clone(),
+        tiers.normal_alias.clone(),
+        tiers.powerful_alias.clone(),
+    ]
+}
 
-    for (tier, model) in changed {
-        tracing::info!(tier, model = %model, "tier heal: re-pointed tier at a dispatchable model");
+fn emit_alias_changes(state: &AppState, before: &[String; 3]) {
+    for (i, model) in tier_aliases(state).into_iter().enumerate() {
+        if model == before[i] {
+            continue;
+        }
         events::emit(
             &state.events,
             SystemEvent::SettingsTierModelsUpdated {
-                tier: tier.to_string(),
+                tier: TIERS[i].0.to_string(),
                 model: Some(model),
                 set_by_user_id: "system".to_string(),
             },

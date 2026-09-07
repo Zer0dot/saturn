@@ -246,6 +246,132 @@ async fn a_sign_in_whose_catalog_fetch_fails_falls_back_to_static_slugs() {
         .is_some());
 }
 
+/// Re-authentication is an update, not a fresh catalog seed. A catalog
+/// outage during that flow must keep the selected default through live state,
+/// restart resolution, and the model inherited by a subsequently spawned agent.
+#[tokio::test]
+async fn reauthentication_catalog_failure_preserves_the_selected_default_model() {
+    let (app, state) = callback_app(None).await;
+    seed_connected(&state.pool, &["gpt-selected", "gpt-other"]).await;
+    saturn::db::set_setting(
+        &state.pool,
+        saturn::db::TIER_KEY_POWERFUL,
+        "openai_resp::gpt-selected",
+    )
+    .await
+    .unwrap();
+    saturn::db::set_setting(&state.pool, saturn::db::TIER_KEY_DEFAULT, "powerful")
+        .await
+        .unwrap();
+    sync_custom_models_and_tiers(&state).await;
+    let (csrf, _) = state.codex_login.begin_login_for_test();
+
+    let resp = app.oneshot(callback_req("new-code", &csrf)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert_eq!(
+        saturn::db::get_setting(&state.pool, saturn::db::TIER_KEY_POWERFUL)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("openai_resp::gpt-selected")
+    );
+    assert_eq!(
+        state.tiers.read().unwrap().default_model,
+        "openai_resp::gpt-selected",
+        "live dispatch must retain the selected default"
+    );
+
+    let custom = saturn::db::list_custom_model_overrides(&state.pool, &state.credential_key, true)
+        .await
+        .unwrap();
+    let mut restart_models = saturn::config::build_models_overrides(&state.config.merged_models());
+    saturn::config::overlay_custom_models(&mut restart_models, custom);
+    let restarted =
+        saturn::db::get_tier_settings(&state.pool, &state.config, &Vec::new(), &restart_models)
+            .await
+            .unwrap();
+    assert_eq!(
+        restarted.default_model, "openai_resp::gpt-selected",
+        "persisted settings must survive a settings reload"
+    );
+
+    let agent = common::create_test_agent(&state.pool, "After re-auth", None).await;
+    assert_eq!(
+        saturn::dispatcher::resolve_agent_model(
+            agent.model.as_deref(),
+            &state.config,
+            &restarted.default_model,
+        ),
+        "openai_resp::gpt-selected",
+        "an unpinned new agent must inherit the preserved default"
+    );
+}
+
+/// A successful catalog replacement can genuinely remove the selected model.
+/// The fallback is authoritative and must be announced so Settings cannot keep
+/// displaying the stale selection while dispatch uses the configured default.
+#[tokio::test]
+async fn unavailable_selected_model_emits_its_deterministic_fallback() {
+    let (app, state) = callback_app(Some(&["gpt-new"])).await;
+    seed_connected(&state.pool, &["gpt-selected"]).await;
+    saturn::db::set_setting(
+        &state.pool,
+        saturn::db::TIER_KEY_POWERFUL,
+        "openai_resp::gpt-selected",
+    )
+    .await
+    .unwrap();
+    state.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "sk-anthropic".into(),
+    );
+    sync_custom_models_and_tiers(&state).await;
+    let mut events = state.events.subscribe();
+    let (csrf, _) = state.codex_login.begin_login_for_test();
+
+    let resp = app.oneshot(callback_req("new-code", &csrf)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert_eq!(
+        state.tiers.read().unwrap().powerful_alias,
+        state.config.tiers.powerful,
+        "the configured tier model is the first deterministic fallback"
+    );
+    assert_eq!(
+        saturn::db::get_setting(&state.pool, saturn::db::TIER_KEY_POWERFUL)
+            .await
+            .unwrap(),
+        None,
+        "the stale selection must not remain persisted"
+    );
+    let notice = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        saturn::events::SystemEvent::SettingsTierModelsUpdated {
+            tier,
+            model,
+            set_by_user_id,
+        } if tier == "powerful" => Some((model, set_by_user_id)),
+        _ => None,
+    });
+    assert_eq!(
+        notice,
+        Some((Some(state.config.tiers.powerful.clone()), "system".into())),
+        "the client must visibly reconcile to the actual fallback"
+    );
+}
+
+async fn sync_custom_models_and_tiers(state: &saturn::api::AppState) {
+    let custom = saturn::db::list_custom_model_overrides(&state.pool, &state.credential_key, true)
+        .await
+        .unwrap();
+    saturn::config::overlay_custom_models(&mut state.models_overrides.write().unwrap(), custom);
+    let models = state.models_overrides.read().unwrap().clone();
+    let tiers = saturn::db::get_tier_settings(&state.pool, &state.config, &Vec::new(), &models)
+        .await
+        .unwrap();
+    *state.tiers.write().unwrap() = tiers;
+}
+
 /// The pending login is single-use: a replayed callback must not mint a
 /// second credential off the same state nonce.
 #[tokio::test]
