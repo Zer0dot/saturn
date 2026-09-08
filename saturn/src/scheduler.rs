@@ -322,11 +322,14 @@ async fn fire_as_ephemeral_forks(
             continue;
         }
         match crate::trigger_fork::spawn_trigger_fork(
-            pool,
-            events,
-            interrupt_map,
-            workspace,
+            crate::trigger_fork::TriggerForkContext {
+                pool,
+                events,
+                interrupt_map,
+                workspace,
+            },
             schedule,
+            message_payload,
             message_payload,
             target,
         )

@@ -104,6 +104,101 @@ async fn setup_with_agent() -> (axum::Router, sqlx::SqlitePool, String, String) 
     (app, pool, cookie, agent.id)
 }
 
+#[tokio::test]
+async fn rest_watcher_detail_hides_legacy_errors_without_mutating_stored_config() {
+    let (app, pool, cookie, agent_id) = setup_with_agent().await;
+
+    async fn seed_watcher(
+        pool: &sqlx::SqlitePool,
+        agent_id: &str,
+        last_errors_version: Option<u8>,
+        last_error: &str,
+    ) -> String {
+        let mut config = serde_json::json!({
+            "poll_command": "true",
+            "interval_seconds": 60,
+            "on_fire_message": "fired",
+            "last_errors": [last_error],
+        });
+        if let Some(last_errors_version) = last_errors_version {
+            config["last_errors_version"] = serde_json::json!(last_errors_version);
+        }
+        let config = config.to_string();
+        let watcher = saturn::db::create_integration(
+            pool,
+            "watcher",
+            "watcher",
+            "legacy-error-boundary",
+            &config,
+            true,
+            "self_only",
+            "agent",
+            agent_id,
+        )
+        .await
+        .unwrap();
+        saturn::db::create_agent_integration(pool, agent_id, &watcher.id)
+            .await
+            .unwrap();
+        watcher.id
+    }
+
+    let legacy_id = seed_watcher(&pool, &agent_id, None, "omitted-secret-must-not-leak").await;
+    let zero_id = seed_watcher(&pool, &agent_id, Some(0), "zero-secret-must-not-leak").await;
+    let current_id = seed_watcher(&pool, &agent_id, Some(1), "safe-current-diagnostic").await;
+
+    let legacy = app
+        .clone()
+        .oneshot(crate::common::get_req(
+            &format!("/api/v1/agents/{agent_id}/integrations/{legacy_id}"),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::OK);
+    let legacy = body_json(legacy).await;
+    assert_eq!(legacy["config"]["last_errors"], serde_json::json!([]));
+    assert!(!legacy.to_string().contains("omitted-secret-must-not-leak"));
+
+    let zero = app
+        .clone()
+        .oneshot(crate::common::get_req(
+            &format!("/api/v1/agents/{agent_id}/integrations/{zero_id}"),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(zero.status(), StatusCode::OK);
+    let zero = body_json(zero).await;
+    assert_eq!(zero["config"]["last_errors"], serde_json::json!([]));
+    assert!(!zero.to_string().contains("zero-secret-must-not-leak"));
+
+    let current = app
+        .clone()
+        .oneshot(crate::common::get_req(
+            &format!("/api/v1/agents/{agent_id}/integrations/{current_id}"),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(current.status(), StatusCode::OK);
+    let current = body_json(current).await;
+    assert_eq!(
+        current["config"]["last_errors"],
+        serde_json::json!(["safe-current-diagnostic"])
+    );
+
+    let stored = saturn::db::get_integration(&pool, &legacy_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.config["last_errors"],
+        serde_json::json!(["omitted-secret-must-not-leak"]),
+        "read boundary must not rewrite private stored legacy diagnostics"
+    );
+}
+
 /// POST `/integrations` with an HTTP variant body. Returns the response.
 async fn post_http_integration(
     app: &axum::Router,
@@ -705,6 +800,7 @@ async fn rest_delete_watcher_cancels_in_flight_poll_subprocess() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,

@@ -70,6 +70,7 @@ async fn cancel_reaps_http_poll_post_process_subprocess() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "MY_TOKEN".into(),
             source_credential_id: Some(cred.id.clone()),

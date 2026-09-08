@@ -8,7 +8,7 @@ mod ask_agent;
 mod ask_user;
 mod attach_integration;
 mod attach_skill;
-mod bash;
+pub(crate) mod bash;
 mod browse_skills;
 mod create_http_integration;
 mod create_inbound_webhook;

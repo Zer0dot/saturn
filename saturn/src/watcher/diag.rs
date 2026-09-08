@@ -9,9 +9,7 @@
 /// `list_watchers`. 2 KiB: fits a `getUpdates` body without bloating the row.
 pub(super) const LAST_POLL_OUTPUT_CAP: usize = 2048;
 
-/// Pre-scrub byte cap: bounds worst-case CPU of the O(n*m) credential scrub
-/// against adversarial `poll_command` output. 256 KiB safely exceeds both
-/// realistic output and any credential, so nothing straddles the boundary.
+/// Intermediate diagnostic cap applied only after credential scrubbing.
 const MAX_SCRUB_INPUT_BYTES: usize = 256 * 1024;
 
 /// Minimum credential length to scrub; short values (e.g. `"the"`, `"api"`)
@@ -38,27 +36,34 @@ pub(super) fn scrub_credentials_str(s: &str, credentials: &[(String, String)]) -
     out
 }
 
-/// Caps raw bytes at `MAX_SCRUB_INPUT_BYTES` before utf8-lossy conversion,
-/// bounding pre-scrub CPU on an adversarial multi-MB poll_command.
-fn cap_and_lossy(bytes: &[u8]) -> String {
-    let capped = &bytes[..bytes.len().min(MAX_SCRUB_INPUT_BYTES)];
-    String::from_utf8_lossy(capped).into_owned()
+fn truncate_utf8(mut value: String, cap: usize) -> String {
+    if value.len() <= cap {
+        return value;
+    }
+    let mut boundary = cap;
+    while boundary > 0 && !value.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    value.truncate(boundary);
+    value
 }
 
-/// Truncates captured stdout for `last_poll_output`: scrub credentials first
-/// (secrets never reach the DB), then head-truncate to `LAST_POLL_OUTPUT_CAP`
-/// at a char boundary; `cap_and_lossy` pre-bounds bytes so a multi-MB poll can't pin CPU.
+/// Converts and scrubs the complete captured stream before the 256 KiB cut.
+fn scrub_then_cap(bytes: &[u8], credentials: &[(String, String)]) -> String {
+    let lossy = String::from_utf8_lossy(bytes);
+    truncate_utf8(
+        scrub_credentials_str(&lossy, credentials),
+        MAX_SCRUB_INPUT_BYTES,
+    )
+}
+
+/// Scrubs captured stdout before every cut, then caps persisted diagnostics.
 pub(super) fn truncate_for_diag(bytes: &[u8], credentials: &[(String, String)]) -> String {
-    let lossy = cap_and_lossy(bytes);
-    let s = scrub_credentials_str(&lossy, credentials);
+    let s = scrub_then_cap(bytes, credentials);
     if s.len() <= LAST_POLL_OUTPUT_CAP {
         return s;
     }
-    let mut boundary = LAST_POLL_OUTPUT_CAP;
-    while boundary > 0 && !s.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    let mut head = s[..boundary].to_string();
+    let mut head = truncate_utf8(s, LAST_POLL_OUTPUT_CAP);
     head.push_str("\n... [truncated]");
     head
 }
@@ -189,20 +194,25 @@ mod tests {
         let _ = out.as_str();
     }
 
-    /// Locks `MAX_SCRUB_INPUT_BYTES` via the extracted helper — testing
-    /// `cap_and_lossy` directly observes the cap firing, unlike via `truncate_for_diag`.
     #[test]
-    fn cap_and_lossy_bounds_huge_input_at_max_scrub_input_bytes() {
-        let huge: Vec<u8> = std::iter::repeat_n(b'x', 4 * MAX_SCRUB_INPUT_BYTES).collect();
-        let out = cap_and_lossy(&huge);
-        // Cap enforced — bytes-in is 1 MiB, bytes-out is 256 KiB.
+    fn scrub_then_cap_redacts_secret_straddling_256k_boundary() {
+        let prefix = "distinct-secret-prefix";
+        let suffix = "distinct-secret-suffix";
+        let secret = format!("{prefix}{}{suffix}", "s".repeat(512));
+        let mut raw = "x".repeat(MAX_SCRUB_INPUT_BYTES - prefix.len() / 2);
+        raw.push_str(&secret);
+        raw.push_str("tail");
+        let out = scrub_then_cap(raw.as_bytes(), &[("GH_TOKEN".to_string(), secret.clone())]);
         assert_eq!(out.len(), MAX_SCRUB_INPUT_BYTES);
+        assert!(out.contains("[REDAC"));
+        assert!(!out.contains(prefix));
+        assert!(!out.contains(suffix));
     }
 
     #[test]
-    fn cap_and_lossy_passes_through_small_input_unchanged() {
+    fn scrub_then_cap_passes_through_small_input_unchanged() {
         let small = b"hello world";
-        let out = cap_and_lossy(small);
+        let out = scrub_then_cap(small, &[]);
         assert_eq!(out.as_bytes(), small);
     }
 }

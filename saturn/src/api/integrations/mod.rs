@@ -6,6 +6,9 @@
 //! agent's integrations (no per-agent ownership yet).
 
 mod crud;
+
+#[cfg(test)]
+pub(crate) use crud::delete_integration as test_delete_integration;
 mod helpers;
 mod read;
 mod test_runner;
@@ -216,6 +219,10 @@ pub struct WatcherConfig {
     /// Ring buffer of last 5 stderr-truncated entries (4KB cap each).
     #[serde(default)]
     pub last_errors: Vec<String>,
+    /// Schema version of `last_errors`. Missing/0 means entries predate the
+    /// scrub-before-persist boundary and are never exposed or preserved.
+    #[serde(default)]
+    pub last_errors_version: u8,
     /// Credentials referenced by `poll_command`: maps env var name to a lookup
     /// key in `credentials` (`mcp:<id>:<var>` or `watcher:<id>:<var>`).
     /// Decrypted + injected via `OneshotOpts.extra_env` — agent never sees plaintext.
@@ -500,20 +507,25 @@ fn derive_status(kind: &str, config: &serde_json::Value) -> String {
 /// warns and returns an obviously-broken `Http` placeholder so the UI can
 /// still render the envelope.
 fn parse_config(id: &str, kind: &str, value: &serde_json::Value) -> IntegrationConfig {
-    let parsed: Result<IntegrationConfig, _> =
-        match kind {
-            "http" => serde_json::from_value::<HttpIntegrationConfig>(value.clone())
-                .map(IntegrationConfig::Http),
-            "mcp" => serde_json::from_value::<McpIntegrationConfig>(value.clone())
-                .map(IntegrationConfig::Mcp),
-            "schedule" => serde_json::from_value::<ScheduleConfig>(value.clone())
-                .map(IntegrationConfig::Schedule),
-            "webhook" => serde_json::from_value::<WebhookConfig>(value.clone())
-                .map(IntegrationConfig::Webhook),
-            "watcher" => serde_json::from_value::<WatcherConfig>(value.clone())
-                .map(IntegrationConfig::Watcher),
-            _ => Err(serde::de::Error::custom("unknown kind")),
-        };
+    let parsed: Result<IntegrationConfig, _> = match kind {
+        "http" => serde_json::from_value::<HttpIntegrationConfig>(value.clone())
+            .map(IntegrationConfig::Http),
+        "mcp" => serde_json::from_value::<McpIntegrationConfig>(value.clone())
+            .map(IntegrationConfig::Mcp),
+        "schedule" => {
+            serde_json::from_value::<ScheduleConfig>(value.clone()).map(IntegrationConfig::Schedule)
+        }
+        "webhook" => {
+            serde_json::from_value::<WebhookConfig>(value.clone()).map(IntegrationConfig::Webhook)
+        }
+        "watcher" => serde_json::from_value::<WatcherConfig>(value.clone()).map(|mut config| {
+            if config.last_errors_version == 0 {
+                config.last_errors.clear();
+            }
+            IntegrationConfig::Watcher(config)
+        }),
+        _ => Err(serde::de::Error::custom("unknown kind")),
+    };
     match parsed {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -554,6 +566,7 @@ mod watcher_config_tests {
             last_polled_at: None,
             consecutive_errors: 0,
             last_errors: vec![],
+            last_errors_version: 1,
             credential_refs: vec![],
             last_poll_outcome: None,
             last_poll_output: None,

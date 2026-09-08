@@ -96,17 +96,11 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         "bash: executing command"
     );
 
-    // GitHub env when an App is connected: GH_TOKEN for `gh`/git creds; commit
-    // identity set so commits attribute to the App's bot, not the agent user.
-    let mut extra_env: Vec<(&str, &str)> = Vec::new();
-    if let Some(gh) = ctx.github {
-        extra_env.push(("GH_TOKEN", gh.token.as_str()));
-        extra_env.push(("GITHUB_TOKEN", gh.token.as_str()));
-        extra_env.push(("GIT_AUTHOR_NAME", gh.bot_login.as_str()));
-        extra_env.push(("GIT_AUTHOR_EMAIL", gh.bot_email.as_str()));
-        extra_env.push(("GIT_COMMITTER_NAME", gh.bot_login.as_str()));
-        extra_env.push(("GIT_COMMITTER_EMAIL", gh.bot_email.as_str()));
-    }
+    let github_env = github_cli_env(ctx.github);
+    let mut extra_env: Vec<(&str, &str)> = github_env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
     extra_env.extend(workspace_env(ctx.workspace_dir, ctx.shared_dir));
 
     let agent_ns = super::agent_ns::from_bash_config(&ctx.config.bash);
@@ -212,6 +206,23 @@ fn effective_working_dir(
     }
 }
 
+/// Returns the GitHub CLI and Git identity environment shared by shell callers.
+pub(crate) fn github_cli_env(
+    github: Option<&crate::github_app::GithubAuth>,
+) -> Vec<(&'static str, String)> {
+    let Some(github) = github else {
+        return Vec::new();
+    };
+    vec![
+        ("GH_TOKEN", github.token.clone()),
+        ("GITHUB_TOKEN", github.token.clone()),
+        ("GIT_AUTHOR_NAME", github.bot_login.clone()),
+        ("GIT_AUTHOR_EMAIL", github.bot_email.clone()),
+        ("GIT_COMMITTER_NAME", github.bot_login.clone()),
+        ("GIT_COMMITTER_EMAIL", github.bot_email.clone()),
+    ]
+}
+
 /// `$WS`/`$SHARED` let commands name workspace paths without the agent UUID.
 fn workspace_env<'a>(
     workspace_dir: Option<&'a Path>,
@@ -229,7 +240,7 @@ fn workspace_env<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_working_dir, validate_timeout, workspace_env};
+    use super::{effective_working_dir, github_cli_env, validate_timeout, workspace_env};
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
@@ -330,6 +341,36 @@ mod tests {
     fn explicit_relative_without_workspace_uses_config_working_dir() {
         let dir = effective_working_dir(Some("sub"), None, Some("/workspace"));
         assert_eq!(dir, Some(PathBuf::from("/workspace/sub")));
+    }
+
+    #[test]
+    fn github_cli_env_is_empty_without_auth_and_complete_with_auth() {
+        let auth = crate::github_app::GithubAuth {
+            token: "token".into(),
+            account_login: "account".into(),
+            bot_login: "bot[bot]".into(),
+            bot_email: "7+bot[bot]@users.noreply.github.com".into(),
+            effective_repos: None,
+            pat: false,
+        };
+        assert!(github_cli_env(None).is_empty());
+        assert_eq!(
+            github_cli_env(Some(&auth)),
+            vec![
+                ("GH_TOKEN", "token".into()),
+                ("GITHUB_TOKEN", "token".into()),
+                ("GIT_AUTHOR_NAME", "bot[bot]".into()),
+                (
+                    "GIT_AUTHOR_EMAIL",
+                    "7+bot[bot]@users.noreply.github.com".into()
+                ),
+                ("GIT_COMMITTER_NAME", "bot[bot]".into()),
+                (
+                    "GIT_COMMITTER_EMAIL",
+                    "7+bot[bot]@users.noreply.github.com".into()
+                ),
+            ]
+        );
     }
 
     #[test]

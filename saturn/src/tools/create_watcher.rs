@@ -237,6 +237,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs,
         last_poll_outcome: None,
         last_poll_output: None,

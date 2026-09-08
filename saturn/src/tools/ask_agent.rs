@@ -141,6 +141,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             options: opts_ref,
             workstream: target.workstream.as_deref(),
             payload: question,
+            event_payload: None,
             snapshot_rowid,
         },
     )

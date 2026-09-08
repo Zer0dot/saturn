@@ -137,6 +137,7 @@ async fn empty_stdout_does_not_fire() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -214,6 +215,7 @@ async fn non_empty_stdout_fires_message_and_advances_last_fire_at() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -292,6 +294,7 @@ async fn nonzero_exit_increments_consecutive_errors() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -366,6 +369,7 @@ async fn continuous_mode_reissues_across_ticks() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -459,6 +463,7 @@ async fn timeout_increments_error_counter_with_marker_in_last_errors() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -529,6 +534,7 @@ async fn disabled_watcher_excluded_from_list_due_watchers() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -573,6 +579,7 @@ async fn last_fire_at_preserved_across_subsequent_no_fire_poll() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -641,6 +648,7 @@ async fn fire_emits_trigger_fired_and_message_sent_events() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -723,6 +731,7 @@ async fn skip_and_advance_when_only_attached_agent_is_terminated() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -797,6 +806,7 @@ async fn legacy_home_or_path_credential_ref_fails_clearly_before_spawn() {
             last_polled_at: None,
             consecutive_errors: 0,
             last_errors: vec![],
+            last_errors_version: 1,
             credential_refs: vec![CredentialRef {
                 name: reserved.into(),
                 source_credential_id: None,
@@ -880,6 +890,7 @@ async fn reused_credential_decrypts_and_injects_into_poll_env() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "REUSED_TOKEN".into(),
             source_credential_id: None,
@@ -935,6 +946,238 @@ async fn reused_credential_decrypts_and_injects_into_poll_env() {
 }
 
 #[tokio::test]
+async fn watcher_shell_inherits_github_auth_and_scrubs_diagnostics() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+    let credential_key = crate::common::test_credential_key();
+    let token = "watcher-github-token";
+    let encrypted = saturn::credentials::encrypt(&credential_key, token);
+    saturn::db::save_github_pat(&pool, &encrypted, "watcher-bot", Some(42), None)
+        .await
+        .expect("save active GitHub PAT");
+
+    let cfg = WatcherConfig {
+        poll_command: "printf '%s|%s|%s|%s|%s|%s' \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"$GIT_AUTHOR_NAME\" \"$GIT_AUTHOR_EMAIL\" \"$GIT_COMMITTER_NAME\" \"$GIT_COMMITTER_EMAIL\"".into(),
+        interval_seconds: 30,
+        on_fire_message: "fired body: {stdout}".into(),
+        timeout_seconds: 5,
+        description: None,
+        persistent: true,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 0,
+        last_errors: vec![],
+        last_errors_version: 1,
+        credential_refs: vec![],
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: None,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
+    let runtime = WatcherRuntime::new();
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    runtime
+        .tick(
+            &pool,
+            &events_tx,
+            &watcher_test_config(),
+            &disabled_sandbox(),
+            &credential_key,
+            &crate::common::empty_interrupt_map(),
+        )
+        .await
+        .expect("tick");
+
+    let agent_id = agent.id.clone();
+    let watcher_id_for_wait = watcher_id.clone();
+    let pool_clone = pool.clone();
+    wait_for_async(move || {
+        let pool = pool_clone.clone();
+        let agent_id = agent_id.clone();
+        let watcher_id = watcher_id_for_wait.clone();
+        async move {
+            let finished = fetch_config(&pool, &watcher_id)
+                .await
+                .last_poll_outcome
+                .as_deref()
+                == Some("fired");
+            let delivered = db::get_agent_inbox(&pool, &agent_id, true)
+                .await
+                .map(|messages| !messages.is_empty())
+                .unwrap_or(false);
+            finished && delivered
+        }
+    })
+    .await;
+
+    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+    assert!(
+        inbox[0].payload.contains(
+            "watcher-github-token|watcher-github-token|watcher-bot|42+watcher-bot@users.noreply.github.com|watcher-bot|42+watcher-bot@users.noreply.github.com"
+        ),
+        "owner delivery preserves raw watcher stdout"
+    );
+    let persisted = fetch_config(&pool, &watcher_id).await;
+    let diagnostic = persisted
+        .last_poll_output
+        .expect("fire stores diagnostic output");
+    assert!(diagnostic.contains("[REDACTED:GH_TOKEN]"));
+    assert!(!diagnostic.contains(token));
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), events_rx.recv())
+        .await
+        .expect("public MessageSent event")
+        .expect("event channel open");
+    match event {
+        saturn::events::SystemEvent::MessageSent { payload, .. } => {
+            assert!(payload.contains("[REDACTED:GH_TOKEN]"));
+            assert!(
+                !payload.contains(token),
+                "public event leaked inherited token"
+            );
+        }
+        other => panic!("expected MessageSent, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn watcher_shell_error_scrubs_inherited_token_from_every_diagnostic() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+    let credential_key = crate::common::test_credential_key();
+    let token = "watcher-error-github-token";
+    let encrypted = saturn::credentials::encrypt(&credential_key, token);
+    saturn::db::save_github_pat(&pool, &encrypted, "watcher-bot", Some(42), None)
+        .await
+        .expect("save active GitHub PAT");
+    let cfg = WatcherConfig {
+        poll_command: "printf '%s' \"$GH_TOKEN\" >&2; exit 7".into(),
+        interval_seconds: 30,
+        on_fire_message: "must not fire: {stdout}".into(),
+        timeout_seconds: 5,
+        description: None,
+        persistent: true,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 0,
+        last_errors: vec![],
+        last_errors_version: 1,
+        credential_refs: vec![],
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: None,
+    };
+    let watcher_id = make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
+    let runtime = WatcherRuntime::new();
+    let (events_tx, _events_rx) = broadcast::channel(64);
+    runtime
+        .tick(
+            &pool,
+            &events_tx,
+            &watcher_test_config(),
+            &disabled_sandbox(),
+            &credential_key,
+            &crate::common::empty_interrupt_map(),
+        )
+        .await
+        .expect("tick");
+
+    let pool_clone = pool.clone();
+    let id = watcher_id.clone();
+    wait_for_async(move || {
+        let pool = pool_clone.clone();
+        let id = id.clone();
+        async move {
+            let config = fetch_config(&pool, &id).await;
+            config.last_poll_outcome.as_deref() == Some("error") && !config.last_errors.is_empty()
+        }
+    })
+    .await;
+
+    let persisted = fetch_config(&pool, &watcher_id).await;
+    let output = persisted
+        .last_poll_output
+        .expect("error stores diagnostics");
+    assert!(output.contains("[REDACTED:GH_TOKEN]"));
+    assert!(!output.contains(token));
+    assert!(persisted
+        .last_errors
+        .iter()
+        .any(|error| error.contains("[REDACTED:GH_TOKEN]")));
+    assert!(persisted
+        .last_errors
+        .iter()
+        .all(|error| !error.contains(token)));
+    assert!(db::get_agent_inbox(&pool, &agent.id, true)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn watcher_shell_without_github_auth_injects_no_github_vars() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+    let cfg = WatcherConfig {
+        poll_command:
+            "test -z \"${GH_TOKEN+x}\" && test -z \"${GITHUB_TOKEN+x}\" && printf no-github-auth"
+                .into(),
+        interval_seconds: 30,
+        on_fire_message: "fired body: {stdout}".into(),
+        timeout_seconds: 5,
+        description: None,
+        persistent: true,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 0,
+        last_errors: vec![],
+        last_errors_version: 1,
+        credential_refs: vec![],
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: None,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
+    let runtime = WatcherRuntime::new();
+    let (events_tx, _events_rx) = broadcast::channel(64);
+    runtime
+        .tick(
+            &pool,
+            &events_tx,
+            &watcher_test_config(),
+            &disabled_sandbox(),
+            &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
+        )
+        .await
+        .expect("tick");
+
+    let pool_clone = pool.clone();
+    let id = watcher_id.clone();
+    wait_for_async(move || {
+        let pool = pool_clone.clone();
+        let id = id.clone();
+        async move { fetch_config(&pool, &id).await.last_polled_at.is_some() }
+    })
+    .await;
+    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].payload.contains("no-github-auth"));
+    assert_eq!(
+        fetch_config(&pool, &watcher_id)
+            .await
+            .last_poll_outcome
+            .as_deref(),
+        Some("fired")
+    );
+}
+
+#[tokio::test]
 async fn watcher_poll_resolves_credential_by_id_over_name() {
     use saturn::api::integrations::CredentialRef;
     // id-first resolution: `source_credential_id` is real, `source_credential_name`
@@ -963,6 +1206,7 @@ async fn watcher_poll_resolves_credential_by_id_over_name() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "TOKEN".into(),
             source_credential_id: Some(cred.id.clone()),
@@ -1045,6 +1289,7 @@ async fn watcher_poll_falls_back_to_name_when_id_is_stale() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "TOKEN".into(),
             source_credential_id: Some("stale-id-no-longer-exists".into()),
@@ -1124,6 +1369,7 @@ async fn missing_referenced_credential_surfaces_clear_error() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "TOKEN".into(),
             source_credential_id: None,
@@ -1196,6 +1442,7 @@ async fn overlapping_run_skipped_via_in_flight_set() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1258,6 +1505,7 @@ async fn fire_writes_full_stdout_to_overflow_file() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1339,6 +1587,7 @@ async fn fire_message_substitutes_template_placeholders() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1413,6 +1662,7 @@ async fn delete_watcher_removes_overflow_file() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1460,6 +1710,7 @@ async fn ring_buffer_appends_oldest_dropped_at_cap() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1527,6 +1778,58 @@ async fn ring_buffer_appends_oldest_dropped_at_cap() {
 }
 
 #[tokio::test]
+async fn legacy_raw_error_ring_is_purged_on_ordinary_no_fire_rewrite() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+    // Missing version represents a persisted pre-upgrade config whose raw
+    // diagnostic cannot be safely retroactively scrubbed.
+    let cfg = WatcherConfig {
+        poll_command: "true".into(),
+        interval_seconds: 60,
+        on_fire_message: "fired".into(),
+        timeout_seconds: 5,
+        description: None,
+        persistent: false,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 1,
+        last_errors: vec!["legacy-raw-secret-must-be-purged".into()],
+        last_errors_version: 0,
+        credential_refs: vec![],
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: None,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let watcher_id = make_watcher(&pool, &agent.id, &cfg, now).await;
+    let runtime = WatcherRuntime::new();
+    let (events, _rx) = broadcast::channel(8);
+    runtime
+        .tick(
+            &pool,
+            &events,
+            &watcher_test_config(),
+            &disabled_sandbox(),
+            &crate::common::test_credential_key(),
+            &crate::common::empty_interrupt_map(),
+        )
+        .await
+        .unwrap();
+    let pool_clone = pool.clone();
+    let id = watcher_id.clone();
+    wait_for_async(move || {
+        let pool = pool_clone.clone();
+        let id = id.clone();
+        async move { fetch_config(&pool, &id).await.last_errors_version == 1 }
+    })
+    .await;
+    let rewritten = fetch_config(&pool, &watcher_id).await;
+    assert!(rewritten.last_errors.is_empty());
+    assert_eq!(rewritten.last_errors_version, 1);
+}
+
+#[tokio::test]
 async fn last_errors_preserved_across_recovery() {
     // consecutive_errors resets to 0 on success but last_errors is preserved
     // as a sliding window; simulate via a prior-error seed row + one no-fire poll.
@@ -1548,6 +1851,7 @@ async fn last_errors_preserved_across_recovery() {
             "exit 1: second old error".into(),
             "exit 1: third old error".into(),
         ],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1611,6 +1915,7 @@ async fn auto_disables_at_threshold_and_posts_system_message() {
         // Pre-set to 19 so one failed poll trips the threshold (avoids 20 slow polls).
         consecutive_errors: 19,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1690,6 +1995,7 @@ async fn auto_disabled_watcher_excluded_from_due_list() {
         last_polled_at: None,
         consecutive_errors: 19,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1852,6 +2158,7 @@ async fn cancel_reaps_in_flight_poll_subprocess() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,
@@ -1913,4 +2220,283 @@ async fn cancel_reaps_in_flight_poll_subprocess() {
         "grandchild pid {} survived cancel — orphan leak",
         pid
     );
+}
+
+#[tokio::test]
+async fn explicit_github_and_git_credential_refs_win_all_six_collisions() {
+    use saturn::api::integrations::CredentialRef;
+
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+    let user = saturn::db::create_user(&pool, "owner").await.unwrap();
+    let key = crate::common::test_credential_key();
+    let inherited = saturn::credentials::encrypt(&key, "inherited-github-token");
+    db::save_github_pat(&pool, &inherited, "inherited-bot", Some(42), None)
+        .await
+        .unwrap();
+    let explicit = [
+        ("GH_TOKEN", "explicit-gh-token"),
+        ("GITHUB_TOKEN", "explicit-github-token"),
+        ("GIT_AUTHOR_NAME", "explicit-author"),
+        ("GIT_AUTHOR_EMAIL", "explicit-author@example.test"),
+        ("GIT_COMMITTER_NAME", "explicit-committer"),
+        ("GIT_COMMITTER_EMAIL", "explicit-committer@example.test"),
+    ];
+    let mut credential_refs = Vec::new();
+    for (name, value) in explicit {
+        let source = format!("watcher:precedence:{name}");
+        let credential = db::create_credential(
+            &pool,
+            &user.id,
+            &source,
+            saturn::credentials::encrypt(&key, value),
+        )
+        .await
+        .unwrap();
+        credential_refs.push(CredentialRef {
+            name: name.into(),
+            source_credential_id: Some(credential.id),
+            source_credential_name: source,
+        });
+    }
+    let cfg = WatcherConfig {
+        poll_command: "printf '%s|%s|%s|%s|%s|%s' \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"$GIT_AUTHOR_NAME\" \"$GIT_AUTHOR_EMAIL\" \"$GIT_COMMITTER_NAME\" \"$GIT_COMMITTER_EMAIL\"".into(),
+        interval_seconds: 30,
+        on_fire_message: "result={stdout}".into(),
+        timeout_seconds: 5,
+        description: None,
+        persistent: true,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 0,
+        last_errors: vec![],
+        last_errors_version: 1,
+        credential_refs,
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: None,
+    };
+    make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
+    let runtime = WatcherRuntime::new();
+    let (events, mut rx) = broadcast::channel(64);
+    runtime
+        .tick(
+            &pool,
+            &events,
+            &watcher_test_config(),
+            &disabled_sandbox(),
+            &key,
+            &crate::common::empty_interrupt_map(),
+        )
+        .await
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("watcher fire event")
+            .unwrap();
+        if matches!(
+            event,
+            saturn::events::SystemEvent::TriggerFired { ref agent_id, .. }
+                if agent_id == &agent.id
+        ) {
+            break;
+        }
+    }
+    let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].payload.contains(
+        "explicit-gh-token|explicit-github-token|explicit-author|explicit-author@example.test|explicit-committer|explicit-committer@example.test"
+    ));
+    assert!(!inbox[0].payload.contains("inherited-github-token"));
+    assert!(!inbox[0].payload.contains("inherited-bot"));
+}
+
+#[tokio::test]
+async fn either_explicit_github_token_alias_suppresses_both_inherited_aliases() {
+    use saturn::api::integrations::CredentialRef;
+
+    for (explicit_name, explicit_value, expected) in [
+        ("GH_TOKEN", "explicit-gh", "explicit-gh|absent"),
+        ("GITHUB_TOKEN", "explicit-github", "absent|explicit-github"),
+    ] {
+        let pool = crate::common::test_pool().await;
+        let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+        let user = saturn::db::create_user(&pool, "owner").await.unwrap();
+        let key = crate::common::test_credential_key();
+        db::save_github_pat(
+            &pool,
+            &saturn::credentials::encrypt(&key, "inherited-github-token"),
+            "inherited-bot",
+            Some(42),
+            None,
+        )
+        .await
+        .unwrap();
+        let source = format!("watcher:alias:{explicit_name}");
+        let credential = db::create_credential(
+            &pool,
+            &user.id,
+            &source,
+            saturn::credentials::encrypt(&key, explicit_value),
+        )
+        .await
+        .unwrap();
+        let cfg = WatcherConfig {
+            poll_command: "printf '%s|%s' \"${GH_TOKEN-absent}\" \"${GITHUB_TOKEN-absent}\"".into(),
+            interval_seconds: 30,
+            on_fire_message: "result={stdout}".into(),
+            timeout_seconds: 5,
+            description: None,
+            persistent: true,
+            enabled: true,
+            last_polled_at: None,
+            consecutive_errors: 0,
+            last_errors: vec![],
+            last_errors_version: 1,
+            credential_refs: vec![CredentialRef {
+                name: explicit_name.into(),
+                source_credential_id: Some(credential.id),
+                source_credential_name: source,
+            }],
+            last_poll_outcome: None,
+            last_poll_output: None,
+            last_poll_duration_ms: None,
+            http_poll: None,
+        };
+        make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
+        let runtime = WatcherRuntime::new();
+        let (events, _rx) = broadcast::channel(8);
+        runtime
+            .tick(
+                &pool,
+                &events,
+                &watcher_test_config(),
+                &disabled_sandbox(),
+                &key,
+                &crate::common::empty_interrupt_map(),
+            )
+            .await
+            .unwrap();
+        let pool_clone = pool.clone();
+        let agent_id = agent.id.clone();
+        wait_for_async(move || {
+            let pool = pool_clone.clone();
+            let agent_id = agent_id.clone();
+            async move {
+                db::get_agent_inbox(&pool, &agent_id, true)
+                    .await
+                    .is_ok_and(|messages| !messages.is_empty())
+            }
+        })
+        .await;
+        let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(
+            inbox[0].payload.contains(expected),
+            "{explicit_name}: {}",
+            inbox[0].payload
+        );
+        assert!(!inbox[0].payload.contains("inherited-github-token"));
+    }
+}
+
+#[tokio::test]
+async fn ephemeral_inherited_token_is_raw_private_and_redacted_on_every_public_cut() {
+    let pool = crate::common::test_pool().await;
+    let agent = crate::common::create_test_agent(&pool, "watcher-target", None).await;
+    let key = crate::common::test_credential_key();
+    let secret_prefix = "distinct-inherited-prefix";
+    let secret_suffix = "distinct-inherited-suffix";
+    let token = format!("{secret_prefix}{}{secret_suffix}", "s".repeat(512));
+    let encrypted = saturn::credentials::encrypt(&key, &token);
+    db::save_github_pat(&pool, &encrypted, "watcher-bot", Some(42), None)
+        .await
+        .unwrap();
+    let padding = "x".repeat(4096 - token.len() - secret_prefix.len() / 2);
+    let cfg = WatcherConfig {
+        poll_command: format!("printf '%s%s%s' \"$GH_TOKEN\" '{padding}' \"$GH_TOKEN\""),
+        interval_seconds: 30,
+        on_fire_message: "result={stdout}".into(),
+        timeout_seconds: 5,
+        description: None,
+        persistent: false,
+        enabled: true,
+        last_polled_at: None,
+        consecutive_errors: 0,
+        last_errors: vec![],
+        last_errors_version: 1,
+        credential_refs: vec![],
+        last_poll_outcome: None,
+        last_poll_output: None,
+        last_poll_duration_ms: None,
+        http_poll: None,
+    };
+    let watcher_id = make_watcher(&pool, &agent.id, &cfg, chrono::Utc::now().timestamp()).await;
+    let runtime = WatcherRuntime::new();
+    let (events, mut rx) = broadcast::channel(128);
+    runtime
+        .tick(
+            &pool,
+            &events,
+            &watcher_test_config(),
+            &disabled_sandbox(),
+            &key,
+            &crate::common::empty_interrupt_map(),
+        )
+        .await
+        .unwrap();
+
+    let mut public_payloads = Vec::new();
+    let mut fork_id = None;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("ephemeral watcher events")
+            .unwrap();
+        match event {
+            saturn::events::SystemEvent::MessageSent { payload, .. } => {
+                public_payloads.push(payload);
+            }
+            saturn::events::SystemEvent::WatcherFireForked {
+                fork_id: id,
+                message,
+                ..
+            } => {
+                fork_id = Some(id);
+                public_payloads.push(message);
+            }
+            saturn::events::SystemEvent::TriggerFired {
+                integration_id,
+                message_preview,
+                ..
+            } if integration_id == watcher_id => {
+                public_payloads.push(message_preview);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(public_payloads.len(), 3);
+    for payload in &public_payloads {
+        assert!(!payload.contains(&token));
+        assert!(!payload.contains(secret_prefix));
+        assert!(!payload.contains(secret_suffix));
+    }
+    assert!(public_payloads
+        .iter()
+        .any(|payload| payload.contains("[REDACTED:GH_TOKEN]")));
+
+    let fork_id = fork_id.expect("watcher fork id");
+    let private = db::get_agent_inbox(&pool, &fork_id, true).await.unwrap();
+    assert_eq!(private.len(), 1);
+    assert!(private[0].payload.contains(&token));
+    assert!(private[0].payload.contains(secret_prefix));
+    let persisted = fetch_config(&pool, &watcher_id).await;
+    let diagnostic = persisted.last_poll_output.unwrap();
+    assert!(diagnostic.contains("[REDACTED:GH_TOKEN]"));
+    assert!(!diagnostic.contains(&token));
+    assert!(!diagnostic.contains(secret_prefix));
+    assert!(!diagnostic.contains(secret_suffix));
 }

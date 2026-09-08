@@ -186,6 +186,10 @@ fn seed_target_tools(home: &std::path::Path) {
         &cargo_bin.join("cargo"),
         "#!/bin/bash\nprintf 'user-tool uid=%s home=%s extra=%s map=' \"$(id -u)\" \"$HOME\" \"${EXTRA_ENV:-missing}\"\nhead -n1 /proc/self/uid_map\n",
     );
+    write_script(
+        &cargo_bin.join("gh"),
+        "#!/bin/bash\nprintf 'github uid=%s home=%s gh=%s github=%s argv=' \"$(id -u)\" \"$HOME\" \"${GH_TOKEN:-missing}\" \"${GITHUB_TOKEN:-missing}\"\ntr '\\0' ' ' <\"/proc/$PPID/cmdline\"\n",
+    );
     for launcher in ["runuser", "nsenter", "chroot", "env", "bash"] {
         write_script(
             &cargo_bin.join(launcher),
@@ -390,7 +394,7 @@ async fn tick_until_spawned(
 }
 
 #[tokio::test]
-async fn real_user_namespace_runs_watcher_twice_with_target_home_and_path() {
+async fn real_user_namespace_watcher_combines_home_path_credentials_and_github_auth() {
     if !require_root("real userns test") {
         return;
     }
@@ -454,8 +458,18 @@ async fn real_user_namespace_runs_watcher_twice_with_target_home_and_path() {
     )
     .await
     .expect("create credential");
+    let github_token = "target-shell-github-token";
+    db::save_github_pat(
+        &pool,
+        &saturn::credentials::encrypt(&credential_key, github_token),
+        "watcher-bot",
+        Some(42),
+        None,
+    )
+    .await
+    .expect("save GitHub PAT");
     let watcher = WatcherConfig {
-        poll_command: "cargo".into(),
+        poll_command: "cargo; gh".into(),
         interval_seconds: 30,
         on_fire_message: "fired: {stdout}".into(),
         timeout_seconds: 5,
@@ -465,6 +479,7 @@ async fn real_user_namespace_runs_watcher_twice_with_target_home_and_path() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "EXTRA_ENV".into(),
             source_credential_id: Some(credential.id),
@@ -527,6 +542,19 @@ async fn real_user_namespace_runs_watcher_twice_with_target_home_and_path() {
             user.home.display()
         )));
         assert_uid_map(&message.payload, outer_uid);
+        assert!(message.payload.contains(&format!(
+            "github uid=0 home={} gh={github_token} github={github_token} argv=",
+            user.home.display()
+        )));
+        let argv = message
+            .payload
+            .split("argv=")
+            .nth(1)
+            .expect("launcher argv");
+        assert!(
+            !argv.contains(github_token),
+            "GitHub token leaked into argv"
+        );
         assert!(!message.payload.contains("HIJACKED"));
     }
     let stored = db::get_integration(&pool, &integration.id)
@@ -536,6 +564,8 @@ async fn real_user_namespace_runs_watcher_twice_with_target_home_and_path() {
     let stored: WatcherConfig = serde_json::from_value(stored.config).expect("watcher config");
     let diagnostic = stored.last_poll_output.expect("poll diagnostic");
     assert!(diagnostic.contains("extra=[REDACTED:EXTRA_ENV]"));
+    assert!(diagnostic.contains("gh=[REDACTED:GH_TOKEN]"));
     assert!(!diagnostic.contains("extra-ok"));
+    assert!(!diagnostic.contains(github_token));
     assert_no_launcher_canary(&user.home);
 }

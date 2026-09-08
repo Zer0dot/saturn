@@ -272,7 +272,7 @@ pub(super) async fn update_integration(
     }
 }
 
-pub(super) async fn delete_integration(
+pub(crate) async fn delete_integration(
     State(state): State<AppState>,
     Path((agent_id, int_id)): Path<(String, String)>,
     CurrentUser(user): CurrentUser,

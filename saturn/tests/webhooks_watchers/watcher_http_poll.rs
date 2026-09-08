@@ -86,6 +86,7 @@ jq -cn --arg fire "from:$CID leak:[$LEAK]" --arg cursor "$((U + 1))" --argjson a
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![CredentialRef {
             name: "MY_TOKEN".into(),
             source_credential_id: Some(cred.id.clone()),
@@ -252,6 +253,7 @@ async fn http_poll_ephemeral_fire_spawns_fork_not_inbox_message() {
         last_polled_at: None,
         consecutive_errors: 0,
         last_errors: vec![],
+        last_errors_version: 1,
         credential_refs: vec![],
         last_poll_outcome: None,
         last_poll_output: None,

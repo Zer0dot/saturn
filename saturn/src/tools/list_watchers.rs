@@ -122,7 +122,10 @@ fn watcher_summary(
         "last_fire_at": last_fire_at,
         "last_polled_at": cfg.last_polled_at,
         "consecutive_errors": cfg.consecutive_errors,
-        "last_errors": cfg.last_errors,
+        // A missing version is a legacy raw ring: no exact-value scrub can
+        // prove it safe, so hide it immediately until the next normal rewrite
+        // purges it. Current-version diagnostics remain useful.
+        "last_errors": if cfg.last_errors_version >= 1 { cfg.last_errors.clone() } else { Vec::new() },
         "last_poll_outcome": cfg.last_poll_outcome,
         "last_poll_output": cfg.last_poll_output,
         "last_poll_duration_ms": cfg.last_poll_duration_ms,
@@ -166,12 +169,30 @@ mod tests {
             last_polled_at: None,
             consecutive_errors: 0,
             last_errors: vec![],
+            last_errors_version: 1,
             credential_refs: vec![],
             last_poll_outcome: None,
             last_poll_output: None,
             last_poll_duration_ms: None,
             http_poll: None,
         }
+    }
+
+    #[test]
+    fn legacy_raw_error_ring_is_hidden_until_rewritten() {
+        let mut cfg = base_cfg();
+        cfg.last_errors_version = 0;
+        cfg.last_errors = vec!["historic-secret-never-public".into()];
+        let shown = watcher_summary("id", "watcher", None, None, &cfg, true);
+        assert_eq!(shown["last_errors"], serde_json::json!([]));
+        assert!(!shown.to_string().contains("historic-secret-never-public"));
+
+        cfg.last_errors_version = 1;
+        let rewritten = watcher_summary("id", "watcher", None, None, &cfg, true);
+        assert_eq!(
+            rewritten["last_errors"],
+            serde_json::json!(["historic-secret-never-public"])
+        );
     }
 
     #[test]

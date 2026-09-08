@@ -213,8 +213,15 @@ pub(crate) async fn resolve_github_auth(
         };
     let inst = db::get_github_installation(pool).await.ok().flatten()?;
 
-    // Scope = canvas pool ∪ agent extras; empty pool = full installation, unscoped.
-    let repo_pool = db::get_repo_pool(pool).await.unwrap_or_default();
+    // Scope = canvas pool ∪ agent extras; only a successful empty pool is
+    // full-installation scope. A read failure must not widen App authority.
+    let repo_pool = match db::get_repo_pool(pool).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read GitHub repo pool; skipping GitHub auth");
+            return None;
+        }
+    };
     let (repo_ids, effective_repos) = if repo_pool.is_empty() {
         (Vec::new(), None)
     } else {
@@ -482,5 +489,54 @@ mod github_auth_tests {
         )
         .await;
         assert!(auth.is_none(), "PAT read error must fail closed");
+    }
+
+    #[tokio::test]
+    async fn repo_pool_read_error_never_mints_full_installation_token() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(
+                r"^/app/installations/\d+/access_tokens$",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (_d, pool) = test_pool().await;
+        db::save_github_installation(
+            &pool,
+            42,
+            "acme-org",
+            Some("Organization"),
+            "saturn-app",
+            "saturn-app[bot]",
+            Some(1),
+            Some("all"),
+            None,
+        )
+        .await
+        .unwrap();
+        // An unavailable pool must not be interpreted as an intentionally empty
+        // pool, which would request a full-installation token.
+        sqlx::query("DROP TABLE github_repo_pool")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cfg = crate::config::GithubConfig {
+            app_id: Some("123456".into()),
+            app_slug: Some("saturn-app".into()),
+            private_key: Some(crate::github_app::test_support::TEST_KEY.into()),
+            api_base: server.uri(),
+            ..Default::default()
+        };
+        let auth = resolve_github_auth(
+            &pool,
+            &key(),
+            &cfg,
+            &crate::github_app::GithubTokenCache::new(),
+            "agent-1",
+        )
+        .await;
+        assert!(auth.is_none(), "repo-pool read error must fail closed");
     }
 }

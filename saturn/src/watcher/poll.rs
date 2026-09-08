@@ -5,7 +5,7 @@ use super::credentials::resolve_poll_credentials;
 use super::diag::{combine_stdio_for_diag, truncate_for_diag};
 use super::outcome::{
     advance_no_target, apply_tight_loop_floor, cfg_consecutive_after_error, compute_next_no_fire,
-    handle_error, handle_fire, summarize_stderr,
+    handle_error, handle_fire, preserved_last_errors, summarize_stderr,
 };
 use super::state_write::{apply_poll_outcome, vec_to_json_array};
 use crate::api::integrations::{HttpPollConfig, WatcherConfig, WatcherRequest};
@@ -15,24 +15,36 @@ use crate::db::{self, Integration, SqlitePool};
 use crate::events::SystemEvent;
 use crate::tools::oneshot::{run_oneshot, OneshotError, OneshotOpts};
 use crate::tools::sandbox::SandboxPolicy;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+pub(super) struct PollContext<'a> {
+    pub pool: &'a SqlitePool,
+    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub config: &'a Arc<Config>,
+    pub sandbox: &'a Arc<SandboxPolicy>,
+    pub credential_key: &'a Arc<CredentialKey>,
+    pub github_token_cache: &'a crate::github_app::GithubTokenCache,
+    pub interrupt_map: &'a crate::InterruptMap,
+}
+
 /// Run one watcher poll end-to-end. Resolves the agent + workspace,
 /// invokes `run_oneshot`, decides fire/no-fire, writes the post-poll
 /// state, enqueues the inbox message and emits events when fired.
-pub(super) async fn run_watcher_poll(
-    pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
-    config: &Arc<Config>,
-    sandbox: &Arc<SandboxPolicy>,
-    credential_key: &Arc<CredentialKey>,
-    interrupt_map: &crate::InterruptMap,
-    watcher: Integration,
-) {
+pub(super) async fn run_watcher_poll(ctx: PollContext<'_>, watcher: Integration) {
+    let PollContext {
+        pool,
+        events,
+        config,
+        sandbox,
+        credential_key,
+        github_token_cache,
+        interrupt_map,
+    } = ctx;
     // Capture wall-clock once so every state-write shares one timestamp
     // (Instant/elapsed below is separate — it measures actual run duration).
     let now_secs = chrono::Utc::now().timestamp();
@@ -180,6 +192,42 @@ pub(super) async fn run_watcher_poll(
         return;
     }
 
+    // One deadline covers inherited auth and the shell; auth failure may still
+    // fall back to an unauthenticated shell when budget remains.
+    let started = Instant::now();
+    let budget = Duration::from_secs(cfg.timeout_seconds.max(1) as u64);
+    let deadline = tokio::time::Instant::from_std(started + budget);
+    let github = match tokio::time::timeout_at(
+        deadline,
+        crate::executor::resolve_github_auth(
+            pool,
+            credential_key,
+            &config.github,
+            github_token_cache,
+            &target.id,
+        ),
+    )
+    .await
+    {
+        Ok(github) => github,
+        Err(_) => {
+            handle_error(
+                pool,
+                &watcher.id,
+                &cfg,
+                now_secs,
+                format!("timeout after {:?}", budget),
+                "timeout",
+                None,
+                Some(started.elapsed().as_millis() as i64),
+                &credential_plaintext,
+            )
+            .await;
+            return;
+        }
+    };
+    let github_env = crate::tools::bash::github_cli_env(github.as_ref());
+
     // Owned Strings so extra_env's &str refs live long enough; cloned (not
     // moved) so credential_plaintext survives for the post-poll diag scrub —
     // must not leak into last_poll_output/last_errors.
@@ -188,16 +236,53 @@ pub(super) async fn run_watcher_poll(
         ("WATCHER_ID".to_string(), watcher.id.clone()),
     ];
     env_owned.extend(credential_plaintext.iter().cloned());
+    let explicit_names: HashSet<&str> = credential_plaintext
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    // GH_TOKEN and GITHUB_TOKEN are one GitHub CLI precedence group: gh
+    // prefers GH_TOKEN, so an explicit value for either must suppress both
+    // inherited aliases rather than merely its exact spelling.
+    let explicit_github_token =
+        explicit_names.contains("GH_TOKEN") || explicit_names.contains("GITHUB_TOKEN");
+    env_owned.extend(
+        github_env
+            .iter()
+            .filter(|(key, _)| {
+                !explicit_names.contains(*key)
+                    && (!matches!(*key, "GH_TOKEN" | "GITHUB_TOKEN") || !explicit_github_token)
+            })
+            .map(|(key, value)| ((*key).to_string(), value.clone())),
+    );
+    let mut diagnostic_plaintext = credential_plaintext.clone();
+    if let Some(github) = github.as_ref() {
+        diagnostic_plaintext.push(("GH_TOKEN".to_string(), github.token.clone()));
+    }
     let extra_env: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    let started = Instant::now();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        handle_error(
+            pool,
+            &watcher.id,
+            &cfg,
+            now_secs,
+            format!("timeout after {:?}", budget),
+            "timeout",
+            None,
+            Some(started.elapsed().as_millis() as i64),
+            &diagnostic_plaintext,
+        )
+        .await;
+        return;
+    }
     let agent_ns = crate::tools::agent_ns::from_bash_config(&config.tools.bash);
     let result = run_oneshot(OneshotOpts {
         command: &cfg.poll_command,
-        timeout: Duration::from_secs(cfg.timeout_seconds.max(1) as u64),
+        timeout: remaining,
         working_dir: workspace_dir.as_deref(),
         sandbox,
         run_as_user: config.tools.bash.user.as_deref(),
@@ -227,7 +312,7 @@ pub(super) async fn run_watcher_poll(
                 out.stdout,
                 now_secs,
                 duration_ms,
-                &credential_plaintext,
+                &diagnostic_plaintext,
             )
             .await;
         }
@@ -238,8 +323,8 @@ pub(super) async fn run_watcher_poll(
             let next_fire_at = compute_next_no_fire(&cfg, now_secs);
             // Success resets consecutive_errors but preserves last_errors as
             // a sliding window — agents still see prior failures after recovery.
-            let preserved_last_errors = vec_to_json_array(&cfg.last_errors);
-            let truncated_output = truncate_for_diag(&out.stdout, &credential_plaintext);
+            let preserved_last_errors = vec_to_json_array(&preserved_last_errors(&cfg));
+            let truncated_output = truncate_for_diag(&out.stdout, &diagnostic_plaintext);
             let duration_ms = elapsed.as_millis() as i64;
             apply_poll_outcome(
                 pool,
@@ -260,8 +345,9 @@ pub(super) async fn run_watcher_poll(
             .await;
         }
         Ok(out) => {
-            let stderr_summary = summarize_stderr(&out.stderr, out.exit_code);
-            let combined = combine_stdio_for_diag(&out.stdout, &out.stderr, &credential_plaintext);
+            let stderr_summary =
+                summarize_stderr(&out.stderr, out.exit_code, &diagnostic_plaintext);
+            let combined = combine_stdio_for_diag(&out.stdout, &out.stderr, &diagnostic_plaintext);
             handle_error(
                 pool,
                 &watcher.id,
@@ -271,7 +357,7 @@ pub(super) async fn run_watcher_poll(
                 "error",
                 Some(&combined),
                 Some(elapsed.as_millis() as i64),
-                &credential_plaintext,
+                &diagnostic_plaintext,
             )
             .await;
         }
@@ -286,7 +372,7 @@ pub(super) async fn run_watcher_poll(
                 "timeout",
                 None,
                 Some(elapsed.as_millis() as i64),
-                &credential_plaintext,
+                &diagnostic_plaintext,
             )
             .await;
         }
@@ -302,7 +388,7 @@ pub(super) async fn run_watcher_poll(
                 "error",
                 None,
                 Some(elapsed.as_millis() as i64),
-                &credential_plaintext,
+                &diagnostic_plaintext,
             )
             .await;
         }
@@ -486,7 +572,7 @@ async fn run_http_poll(
     let pp_out = match pp {
         Ok(out) if out.exit_code == 0 => out,
         Ok(out) => {
-            let summary = summarize_stderr(&out.stderr, out.exit_code);
+            let summary = summarize_stderr(&out.stderr, out.exit_code, credentials);
             let combined = combine_stdio_for_diag(&out.stdout, &out.stderr, credentials);
             handle_error(
                 pool,
@@ -610,7 +696,7 @@ async fn run_http_poll(
         }
         _ => {
             let next_fire_at = compute_next_no_fire(cfg, now_secs);
-            let preserved_last_errors = vec_to_json_array(&cfg.last_errors);
+            let preserved_last_errors = vec_to_json_array(&preserved_last_errors(cfg));
             let truncated_output = truncate_for_diag(&pp_out.stdout, credentials);
             apply_poll_outcome(
                 pool,
@@ -630,5 +716,495 @@ async fn run_http_poll(
             )
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::integrations::WatcherConfig;
+    use crate::db::GithubRepo;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc as StdArc;
+    use tokio::sync::{Barrier, Semaphore};
+
+    async fn test_pool() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::DatabaseConfig {
+            path: dir.path().join("watcher.db").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let pool = crate::create_pool(&config).await.unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+        (dir, pool)
+    }
+
+    async fn test_agent(pool: &SqlitePool, title: &str) -> db::Agent {
+        db::create_agent(pool, title, None, None, None, None, None, None, false)
+            .await
+            .unwrap()
+    }
+
+    fn watcher_config(command: String) -> WatcherConfig {
+        WatcherConfig {
+            poll_command: command,
+            interval_seconds: 30,
+            on_fire_message: "result={stdout}".into(),
+            timeout_seconds: 5,
+            description: None,
+            persistent: true,
+            enabled: true,
+            last_polled_at: None,
+            consecutive_errors: 0,
+            last_errors: vec![],
+            last_errors_version: 1,
+            credential_refs: vec![],
+            last_poll_outcome: None,
+            last_poll_output: None,
+            last_poll_duration_ms: None,
+            http_poll: None,
+        }
+    }
+
+    async fn test_watcher(
+        pool: &SqlitePool,
+        agent: &db::Agent,
+        config: WatcherConfig,
+    ) -> Integration {
+        test_watcher_for_target(pool, agent, agent, config).await
+    }
+
+    async fn test_watcher_for_target(
+        pool: &SqlitePool,
+        creator: &db::Agent,
+        target: &db::Agent,
+        config: WatcherConfig,
+    ) -> Integration {
+        let config = serde_json::to_string(&config).unwrap();
+        let watcher = db::create_integration(
+            pool,
+            "watcher",
+            "watcher",
+            "test-watcher",
+            &config,
+            true,
+            "self_only",
+            "agent",
+            &creator.id,
+        )
+        .await
+        .unwrap();
+        db::create_agent_integration(pool, &target.id, &watcher.id)
+            .await
+            .unwrap();
+        watcher
+    }
+
+    fn app_config(api_base: Option<String>) -> Arc<Config> {
+        let mut config = Config::default();
+        config.workspace.enabled = false;
+        config.github.app_id = Some("123".into());
+        config.github.app_slug = Some("test-app".into());
+        config.github.private_key = Some(crate::github_app::test_support::TEST_KEY.into());
+        if let Some(api_base) = api_base {
+            config.github.api_base = api_base;
+        }
+        Arc::new(config)
+    }
+
+    async fn install_app(pool: &SqlitePool) {
+        db::save_github_installation(
+            pool,
+            77,
+            "acme",
+            Some("Organization"),
+            "test-app",
+            "test-app[bot]",
+            Some(99),
+            Some("selected"),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_poll(
+        pool: &SqlitePool,
+        events: &broadcast::Sender<SystemEvent>,
+        config: &Arc<Config>,
+        sandbox: &Arc<SandboxPolicy>,
+        key: &Arc<CredentialKey>,
+        cache: &crate::github_app::GithubTokenCache,
+        interrupts: &crate::InterruptMap,
+        watcher: Integration,
+    ) {
+        run_watcher_poll(
+            PollContext {
+                pool,
+                events,
+                config,
+                sandbox,
+                credential_key: key,
+                github_token_cache: cache,
+                interrupt_map: interrupts,
+            },
+            watcher,
+        )
+        .await;
+    }
+
+    fn token_hash(token: &str) -> String {
+        format!("{:x}", Sha256::digest(token.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn selected_attached_target_controls_app_scope_and_delivery() {
+        let (_dir, pool) = test_pool().await;
+        install_app(&pool).await;
+        let creator = test_agent(&pool, "creator").await;
+        let target = test_agent(&pool, "target").await;
+        db::set_repo_pool(
+            &pool,
+            &[GithubRepo {
+                id: 10,
+                full_name: "acme/base".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        db::add_agent_repo_extra(
+            &pool,
+            &creator.id,
+            &GithubRepo {
+                id: 11,
+                full_name: "acme/creator".into(),
+            },
+        )
+        .await
+        .unwrap();
+        db::add_agent_repo_extra(
+            &pool,
+            &target.id,
+            &GithubRepo {
+                id: 22,
+                full_name: "acme/target".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let watcher = test_watcher_for_target(
+            &pool,
+            &creator,
+            &target,
+            watcher_config("printf %s \"$GH_TOKEN\"".into()),
+        )
+        .await;
+        assert_ne!(watcher.created_by_id, target.id);
+        assert_eq!(
+            db::get_agents_for_integration(&pool, &watcher.id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|agent| agent.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![target.id.as_str()],
+            "the sole live attachment is the selected target, independent of row order"
+        );
+
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app/installations/77/access_tokens"))
+            .and(body_json(serde_json::json!({"repository_ids": [10, 22]})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "token": "target-token",
+                "expires_at": "2099-01-01T00:00:00Z"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cache = crate::github_app::GithubTokenCache::new();
+        let config = app_config(Some(server.uri()));
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+        let key = Arc::new(CredentialKey::from_secret("selected-target-test-key"));
+        let interrupts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (events, _) = broadcast::channel(64);
+
+        run_poll(
+            &pool,
+            &events,
+            &config,
+            &sandbox,
+            &key,
+            &cache,
+            &interrupts,
+            watcher,
+        )
+        .await;
+
+        let creator_inbox = db::get_agent_inbox(&pool, &creator.id, true).await.unwrap();
+        let target_inbox = db::get_agent_inbox(&pool, &target.id, true).await.unwrap();
+        assert!(
+            creator_inbox.is_empty(),
+            "creator must not receive the fire"
+        );
+        assert_eq!(target_inbox.len(), 1);
+        assert!(target_inbox[0].payload.contains("target-token"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            serde_json::json!({"repository_ids": [10, 22]}),
+            "scope must come from the selected attached target, not the creator"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn later_poll_and_new_runtime_resolve_fresh_scope_without_persistence() {
+        let (_dir, pool) = test_pool().await;
+        install_app(&pool).await;
+        let agent = test_agent(&pool, "target").await;
+        let watcher = test_watcher(
+            &pool,
+            &agent,
+            watcher_config("printf %s \"$GH_TOKEN\" | sha256sum | cut -d' ' -f1".into()),
+        )
+        .await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let response_number = StdArc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/app/installations/77/access_tokens"))
+            .respond_with({
+                let response_number = response_number.clone();
+                move |_: &wiremock::Request| {
+                    let index = response_number.fetch_add(1, Ordering::SeqCst);
+                    let token = ["scope-one-token", "scope-two-token", "runtime-two-token"][index];
+                    ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                        "token": token,
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    }))
+                }
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+        let cache_one = crate::github_app::GithubTokenCache::new();
+        let config = app_config(Some(server.uri()));
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+        let key = Arc::new(CredentialKey::from_secret("freshness-test-key"));
+        let interrupts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (events, _) = broadcast::channel(64);
+
+        db::set_repo_pool(
+            &pool,
+            &[GithubRepo {
+                id: 1,
+                full_name: "acme/one".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        run_poll(
+            &pool,
+            &events,
+            &config,
+            &sandbox,
+            &key,
+            &cache_one,
+            &interrupts,
+            watcher.clone(),
+        )
+        .await;
+
+        db::set_repo_pool(
+            &pool,
+            &[GithubRepo {
+                id: 2,
+                full_name: "acme/two".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        run_poll(
+            &pool,
+            &events,
+            &config,
+            &sandbox,
+            &key,
+            &cache_one,
+            &interrupts,
+            watcher.clone(),
+        )
+        .await;
+        let cache_two = crate::github_app::GithubTokenCache::new();
+        run_poll(
+            &pool,
+            &events,
+            &config,
+            &sandbox,
+            &key,
+            &cache_two,
+            &interrupts,
+            watcher.clone(),
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        let bodies: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                serde_json::json!({"repository_ids": [1]}),
+                serde_json::json!({"repository_ids": [2]}),
+                serde_json::json!({"repository_ids": [2]}),
+            ]
+        );
+        let inbox = db::get_agent_inbox(&pool, &agent.id, true).await.unwrap();
+        assert_eq!(inbox.len(), 3);
+        for (message, token) in
+            inbox
+                .iter()
+                .zip(["scope-one-token", "scope-two-token", "runtime-two-token"])
+        {
+            assert!(message.payload.contains(&token_hash(token)));
+            assert!(!message.payload.contains(token));
+        }
+        let persisted = db::get_integration(&pool, &watcher.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted = persisted.config.to_string();
+        for token in ["scope-one-token", "scope-two-token", "runtime-two-token"] {
+            assert!(!persisted.contains(token));
+        }
+        let persisted_config: WatcherConfig = serde_json::from_value(
+            db::get_integration(&pool, &watcher.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .config,
+        )
+        .unwrap();
+        assert!(persisted_config.credential_refs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auth_failure_falls_back_but_exhausted_total_budget_skips_shell() {
+        let (_dir, pool) = test_pool().await;
+        install_app(&pool).await;
+        db::set_repo_pool(
+            &pool,
+            &[GithubRepo {
+                id: 1,
+                full_name: "acme/one".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let fallback_target = test_agent(&pool, "fallback").await;
+        let fallback = test_watcher(
+            &pool,
+            &fallback_target,
+            watcher_config("test -z \"${GH_TOKEN+x}\" && printf fallback-ran".into()),
+        )
+        .await;
+        let config = app_config(None);
+        let sandbox = Arc::new(SandboxPolicy {
+            enabled: false,
+            allowed_roots: vec![],
+        });
+        let key = Arc::new(CredentialKey::from_secret("total-budget-test-key"));
+        let interrupts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (events, _) = broadcast::channel(64);
+        let failed_cache =
+            crate::github_app::GithubTokenCache::with_test_minter(|_, _, _, _| async {
+                Err("mint rejected".to_string())
+            });
+        run_poll(
+            &pool,
+            &events,
+            &config,
+            &sandbox,
+            &key,
+            &failed_cache,
+            &interrupts,
+            fallback,
+        )
+        .await;
+        let inbox = db::get_agent_inbox(&pool, &fallback_target.id, true)
+            .await
+            .unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox[0].payload.contains("fallback-ran"));
+
+        let timeout_target = test_agent(&pool, "timeout").await;
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("shell-ran");
+        let mut timeout_cfg = watcher_config(format!("touch {}", marker.display()));
+        timeout_cfg.timeout_seconds = 1;
+        let timeout_watcher = test_watcher(&pool, &timeout_target, timeout_cfg).await;
+        let timeout_watcher_id = timeout_watcher.id.clone();
+        let entered = StdArc::new(Barrier::new(2));
+        let release = StdArc::new(Semaphore::new(0));
+        let blocked_cache = crate::github_app::GithubTokenCache::with_test_minter({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_, _, _, _| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.wait().await;
+                    release.acquire().await.unwrap().forget();
+                    Ok(("too-late".into(), i64::MAX))
+                }
+            }
+        });
+        let task = tokio::spawn({
+            let pool = pool.clone();
+            let events = events.clone();
+            let config = config.clone();
+            let sandbox = sandbox.clone();
+            let key = key.clone();
+            let cache = blocked_cache.clone();
+            async move {
+                let interrupts = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                run_poll(
+                    &pool,
+                    &events,
+                    &config,
+                    &sandbox,
+                    &key,
+                    &cache,
+                    &interrupts,
+                    timeout_watcher,
+                )
+                .await;
+            }
+        });
+        entered.wait().await;
+        task.await.unwrap();
+        release.add_permits(1);
+        assert!(!marker.exists());
+        let timeout = db::get_integration(&pool, &timeout_watcher_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let timeout: WatcherConfig = serde_json::from_value(timeout.config).unwrap();
+        assert_eq!(timeout.last_poll_outcome.as_deref(), Some("timeout"));
     }
 }

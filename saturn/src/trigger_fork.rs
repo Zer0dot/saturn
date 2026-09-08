@@ -15,16 +15,21 @@ use genai::chat::{ChatMessage, ChatRole, MessageContent};
 /// Spawn an ephemeral fork of `target` for one trigger fire; returns the fork
 /// id. Any post-creation failure terminates the partial fork to prevent an
 /// immortal orphan.
+pub struct TriggerForkContext<'a> {
+    pub pool: &'a SqlitePool,
+    pub events: &'a broadcast::Sender<SystemEvent>,
+    pub interrupt_map: &'a crate::InterruptMap,
+    pub workspace: &'a WorkspaceConfig,
+}
+
 pub async fn spawn_trigger_fork(
-    pool: &SqlitePool,
-    events: &broadcast::Sender<SystemEvent>,
-    interrupt_map: &crate::InterruptMap,
-    workspace: &WorkspaceConfig,
+    ctx: TriggerForkContext<'_>,
     integration: &db::Integration,
     message_payload: &str,
+    event_message_payload: &str,
     target: &db::Agent,
 ) -> Result<String, String> {
-    let snapshot_rowid = db::get_latest_history_rowid(pool, &target.id)
+    let snapshot_rowid = db::get_latest_history_rowid(ctx.pool, &target.id)
         .await
         .map_err(|e| format!("snapshot rowid read failed: {}", e))?;
 
@@ -38,6 +43,8 @@ pub async fn spawn_trigger_fork(
     // identical markers.
     let mut payload = events::build_trigger_prefix(&integration.kind, &integration.id);
     payload.push_str(message_payload);
+    let mut event_payload = events::build_trigger_prefix(&integration.kind, &integration.id);
+    event_payload.push_str(event_message_payload);
 
     let params = AskForkParams {
         asker: MessageSender::System,
@@ -48,11 +55,19 @@ pub async fn spawn_trigger_fork(
         options: None,
         workstream: None,
         payload: &payload,
+        event_payload: Some(&event_payload),
         snapshot_rowid,
     };
-    let (fork, callback) = spawn_ask_fork(pool, events, interrupt_map, workspace, target, params)
-        .await
-        .map_err(trigger_error_message)?;
+    let (fork, callback) = spawn_ask_fork(
+        ctx.pool,
+        ctx.events,
+        ctx.interrupt_map,
+        ctx.workspace,
+        target,
+        params,
+    )
+    .await
+    .map_err(trigger_error_message)?;
 
     // Mirrors AgentAskAgent/UserAskAgent so forked work agglomerates under the
     // visualizer's "asked" tab; CallbackFulfilled carries response keyed by callback_id.
@@ -62,7 +77,7 @@ pub async fn spawn_trigger_fork(
             target_id: target.id.clone(),
             fork_id: fork.id.clone(),
             callback_id: callback.id.clone(),
-            message: message_payload.to_string(),
+            message: event_message_payload.to_string(),
         },
         _ => SystemEvent::ScheduleFireForked {
             schedule_id: integration.id.clone(),
@@ -72,7 +87,7 @@ pub async fn spawn_trigger_fork(
             message: message_payload.to_string(),
         },
     };
-    events::emit(events, forked);
+    events::emit(ctx.events, forked);
 
     Ok(fork.id)
 }
@@ -103,6 +118,8 @@ pub struct AskForkParams<'a> {
     pub workstream: Option<&'a str>,
     /// CallbackRequest body queued to the fork.
     pub payload: &'a str,
+    /// Optional canvas-visible replacement; private delivery keeps `payload`.
+    pub event_payload: Option<&'a str>,
     /// Bounds inherited history; each caller picks its snapshot policy.
     pub snapshot_rowid: Option<i64>,
 }
@@ -208,7 +225,7 @@ pub async fn spawn_ask_fork(
             workstream: p.workstream.map(|s| s.to_string()),
             msg_type: MessageType::CallbackRequest.as_str().to_string(),
             urgency: "normal".to_string(),
-            payload: p.payload.to_string(),
+            payload: p.event_payload.unwrap_or(p.payload).to_string(),
             created_at: msg.created_at,
             attachments: Vec::new(),
         },

@@ -277,6 +277,7 @@ pub async fn update_watcher_after_poll(
                     '$.last_polled_at', ?, \
                     '$.consecutive_errors', ?, \
                     '$.last_errors', json(?), \
+                    '$.last_errors_version', 1, \
                     '$.last_poll_outcome', ?, \
                     '$.last_poll_output', ?, \
                     '$.last_poll_duration_ms', ?{enabled}), \
@@ -292,6 +293,7 @@ pub async fn update_watcher_after_poll(
                     '$.last_polled_at', ?, \
                     '$.consecutive_errors', ?, \
                     '$.last_errors', json(?), \
+                    '$.last_errors_version', 1, \
                     '$.last_poll_outcome', ?, \
                     '$.last_poll_output', ?, \
                     '$.last_poll_duration_ms', ?{enabled}), \

@@ -26,6 +26,19 @@ const STDERR_ENTRY_CAP: usize = 4096;
 /// across streaks for post-recovery diagnostics.
 const LAST_ERRORS_RING_CAP: usize = 5;
 
+/// `last_errors` entries written before this boundary were raw and may contain
+/// arbitrary historic secrets. They cannot be safely redacted after the fact,
+/// so ordinary rewrites purge them instead of carrying them forward.
+pub(super) const SCRUBBED_LAST_ERRORS_VERSION: u8 = 1;
+
+pub(super) fn preserved_last_errors(cfg: &WatcherConfig) -> Vec<String> {
+    if cfg.last_errors_version >= SCRUBBED_LAST_ERRORS_VERSION {
+        cfg.last_errors.clone()
+    } else {
+        Vec::new()
+    }
+}
+
 /// After this many consecutive errors, the watcher is disabled
 /// (`enabled=false`) and a `[watcher-auto-disabled:...]` message lands
 /// in the owner's inbox — distinct prefix so NORMS doesn't treat it as a trigger.
@@ -114,29 +127,9 @@ pub(super) async fn handle_fire(
         None => None, // legacy non-isolated workspace — no overflow file
     };
 
-    // Inline-truncate stdout; point at the overflow path for the rest if we have one.
-    let inline = if stdout_str.len() > STDOUT_INLINE_CAP {
-        let boundary = stdout_str
-            .char_indices()
-            .nth(STDOUT_INLINE_CAP)
-            .map(|(i, _)| i)
-            .unwrap_or(stdout_str.len());
-        let head = &stdout_str[..boundary];
-        match overflow_path.as_deref() {
-            Some(p) => format!(
-                "{}…\n[stdout truncated to {}B inline. Full payload at {} — call \
-                 `read_file` if you need the rest.]",
-                head, STDOUT_INLINE_CAP, p
-            ),
-            None => format!(
-                "{}…\n[stdout truncated to {}B inline; overflow file unavailable \
-                 (no per-agent workspace).]",
-                head, STDOUT_INLINE_CAP
-            ),
-        }
-    } else {
-        stdout_str
-    };
+    let inline = truncate_fire_inline(stdout_str, overflow_path.as_deref());
+    let public_stdout = diag::scrub_credentials_str(&String::from_utf8_lossy(&stdout), credentials);
+    let public_inline = truncate_fire_inline(public_stdout, overflow_path.as_deref());
 
     // Substitute the on_fire_message placeholders, then prepend
     // `[trigger:watcher:<id>]` so NORMS detects provenance even if the template omits it.
@@ -160,15 +153,31 @@ pub(super) async fn handle_fire(
         p.push_str(&body);
         p
     };
-    let preview = if payload.len() > 80 {
-        let boundary = payload
+    let public_body = diag::scrub_credentials_str(
+        &render_on_fire_template(
+            &cfg.on_fire_message,
+            &public_inline,
+            &timestamp,
+            &watcher.title,
+            &watcher.id,
+            overflow_path.as_deref(),
+        ),
+        credentials,
+    );
+    let public_payload = {
+        let mut payload = events::build_trigger_prefix(&watcher.kind, &watcher.id);
+        payload.push_str(&public_body);
+        payload
+    };
+    let preview = if public_payload.len() > 80 {
+        let boundary = public_payload
             .char_indices()
             .nth(80)
             .map(|(i, _)| i)
-            .unwrap_or(payload.len());
-        format!("{}…", &payload[..boundary])
+            .unwrap_or(public_payload.len());
+        format!("{}…", &public_payload[..boundary])
     } else {
-        payload.clone()
+        public_payload.clone()
     };
 
     // Persistent: System message into the target's inbox (permanent history).
@@ -197,7 +206,7 @@ pub(super) async fn handle_fire(
                         to: target.id.clone(),
                         msg_type: MessageType::System.as_str().to_string(),
                         urgency: "normal".to_string(),
-                        payload: msg.payload,
+                        payload: public_payload.clone(),
                         created_at: msg.created_at,
                         workstream: None,
                         attachments: vec![],
@@ -268,12 +277,15 @@ pub(super) async fn handle_fire(
             }
         }
         match crate::trigger_fork::spawn_trigger_fork(
-            pool,
-            events,
-            interrupt_map,
-            &config.workspace,
+            crate::trigger_fork::TriggerForkContext {
+                pool,
+                events,
+                interrupt_map,
+                workspace: &config.workspace,
+            },
             watcher,
             &body,
+            &public_body,
             target,
         )
         .await
@@ -331,7 +343,7 @@ async fn advance_after_fire(
     truncated_for_diag: &str,
 ) {
     let next_fire_at = compute_next_no_fire(cfg, now_secs);
-    let preserved_last_errors = vec_to_json_array(&cfg.last_errors);
+    let preserved_last_errors = vec_to_json_array(&preserved_last_errors(cfg));
     apply_poll_outcome(
         pool,
         &watcher.id,
@@ -355,6 +367,30 @@ async fn advance_after_fire(
 /// watcher_name, watcher_id, overflow_path). Unknown placeholders pass
 /// through verbatim; caller prepends `[trigger:watcher:<id>]`, so templates
 /// shouldn't include it themselves (avoids double-prefixing).
+fn truncate_fire_inline(stdout: String, overflow_path: Option<&str>) -> String {
+    if stdout.len() <= STDOUT_INLINE_CAP {
+        return stdout;
+    }
+    let boundary = stdout
+        .char_indices()
+        .nth(STDOUT_INLINE_CAP)
+        .map(|(index, _)| index)
+        .unwrap_or(stdout.len());
+    let head = &stdout[..boundary];
+    match overflow_path {
+        Some(path) => format!(
+            "{}…\n[stdout truncated to {}B inline. Full payload at {} — call \
+             `read_file` if you need the rest.]",
+            head, STDOUT_INLINE_CAP, path
+        ),
+        None => format!(
+            "{}…\n[stdout truncated to {}B inline; overflow file unavailable \
+             (no per-agent workspace).]",
+            head, STDOUT_INLINE_CAP
+        ),
+    }
+}
+
 fn render_on_fire_template(
     template: &str,
     stdout: &str,
@@ -393,7 +429,7 @@ pub(super) async fn handle_error(
 
     // FIFO ring, oldest dropped when over cap. Not reset on success elsewhere —
     // last_errors is a sliding window across streaks, unlike consecutive_errors.
-    let mut new_last_errors: Vec<String> = cfg.last_errors.clone();
+    let mut new_last_errors = preserved_last_errors(cfg);
     new_last_errors.push(truncated.clone());
     while new_last_errors.len() > LAST_ERRORS_RING_CAP {
         new_last_errors.remove(0);
@@ -537,9 +573,14 @@ pub(super) async fn apply_tight_loop_floor(cfg: &WatcherConfig, elapsed: Duratio
 
 /// Truncates stderr to a single-line summary with exit code, for
 /// meaningful `last_errors` entries without a full dump.
-pub(super) fn summarize_stderr(stderr: &[u8], exit_code: i32) -> String {
+pub(super) fn summarize_stderr(
+    stderr: &[u8],
+    exit_code: i32,
+    credentials: &[(String, String)],
+) -> String {
     let s = String::from_utf8_lossy(stderr);
-    let trimmed = s.trim();
+    let scrubbed = diag::scrub_credentials_str(&s, credentials);
+    let trimmed = scrubbed.trim();
     let head: String = trimmed.chars().take(200).collect();
     if trimmed.is_empty() {
         format!("exit {} (no stderr)", exit_code)
@@ -564,7 +605,7 @@ pub(super) async fn advance_no_target(
         None,
         now_secs,
         cfg.consecutive_errors,
-        &vec_to_json_array(&cfg.last_errors),
+        &vec_to_json_array(&preserved_last_errors(cfg)),
         None,
         &db::WatcherPollDiag {
             outcome: "skipped_no_target",
@@ -593,6 +634,7 @@ mod tests {
             last_polled_at: None,
             consecutive_errors: 0,
             last_errors: vec![],
+            last_errors_version: 1,
             credential_refs: vec![],
             last_poll_outcome: None,
             last_poll_output: None,
@@ -656,21 +698,33 @@ mod tests {
 
     #[test]
     fn summarize_stderr_includes_exit_code() {
-        let s = summarize_stderr(b"connection refused\n", 7);
+        let s = summarize_stderr(b"connection refused\n", 7, &[]);
         assert!(s.contains("exit 7"));
         assert!(s.contains("connection refused"));
     }
 
     #[test]
     fn summarize_stderr_handles_empty_output() {
-        let s = summarize_stderr(b"", 1);
+        let s = summarize_stderr(b"", 1, &[]);
         assert_eq!(s, "exit 1 (no stderr)");
+    }
+
+    #[test]
+    fn summarize_stderr_scrubs_secret_straddling_200_char_boundary() {
+        let prefix = "distinct-prefix";
+        let suffix = "distinct-suffix";
+        let secret = format!("{prefix}{}{suffix}", "s".repeat(80));
+        let raw = format!("{}{}tail", "x".repeat(190), secret);
+        let summary = summarize_stderr(raw.as_bytes(), 7, &[("GH_TOKEN".to_string(), secret)]);
+        assert!(summary.contains("[REDAC"));
+        assert!(!summary.contains(prefix));
+        assert!(!summary.contains(suffix));
     }
 
     #[test]
     fn summarize_stderr_truncates_long_output() {
         let big = "x".repeat(1_000);
-        let s = summarize_stderr(big.as_bytes(), 2);
+        let s = summarize_stderr(big.as_bytes(), 2, &[]);
         // Truncated to 200 chars + the "exit 2: " prefix.
         assert!(s.starts_with("exit 2:"));
         assert!(
@@ -757,13 +811,8 @@ mod tests {
     fn stderr_summary_to_last_errors_ring_is_scrubbed() {
         let creds = vec![("BOT_TOKEN".to_string(), "12345:secret-token".to_string())];
         let raw_stderr = b"curl failed: Bearer 12345:secret-token rejected by upstream";
-        let summary = summarize_stderr(raw_stderr, 22);
-        // Sanity: credential is present in the summary pre-scrub.
-        assert!(summary.contains("12345:secret-token"));
-
-        // The exact flow inside handle_error: scrub, then truncate-for-ring.
-        let scrubbed = diag::scrub_credentials_str(&summary, &creds);
-        let ring_entry = truncate_stderr_entry(&scrubbed);
+        let summary = summarize_stderr(raw_stderr, 22, &creds);
+        let ring_entry = truncate_stderr_entry(&summary);
 
         assert!(ring_entry.contains("[REDACTED:BOT_TOKEN]"));
         assert!(!ring_entry.contains("12345:secret-token"));

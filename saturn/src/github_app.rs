@@ -12,9 +12,13 @@ use crate::credentials::CredentialKey;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::AbortHandle;
 
 /// App identity + signing key this instance authenticates as; decrypted PEM
 /// lives only here, redacted in `Debug`, never copied into `GithubConfig`.
@@ -499,33 +503,153 @@ fn parse_rfc3339_secs(s: &str) -> Result<i64, String> {
         .map_err(|e| format!("invalid expires_at {s:?}: {e}"))
 }
 
+#[derive(Clone)]
 struct CachedToken {
-    installation_id: i64,
     token: String,
     expires_at: i64,
 }
 
-/// Stable repo-set cache key: `"ALL"` for empty, else sorted deduped ids —
-/// order-independent so the same pool maps to one entry.
-fn repos_key(repository_ids: &[i64]) -> String {
-    if repository_ids.is_empty() {
-        return "ALL".to_string();
-    }
-    let mut v = repository_ids.to_vec();
-    v.sort_unstable();
-    v.dedup();
-    v.iter()
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
+type MintResult = Result<CachedToken, String>;
+type MintFuture = Pin<Box<dyn Future<Output = MintResult> + Send>>;
+type TokenMinter = dyn Fn(AppCreds, i64, Vec<i64>, i64) -> MintFuture + Send + Sync;
+
+struct MintFlight {
+    outcome: Mutex<Option<MintResult>>,
+    settled: Notify,
+    // Incremented while the cache lock is held, so a zero-waiter cleanup
+    // cannot race a new joiner into waiting on an aborted flight.
+    waiters: AtomicUsize,
+    aborted: AtomicBool,
+    mint_abort: StdMutex<Option<AbortHandle>>,
 }
 
-/// Process-lifetime installation-token cache, `Arc`-shared across agent turns
-/// so concurrent agents reuse one token. Re-mints when absent, on installation
-/// or repo-scope change, or within 60s of expiry.
-#[derive(Clone, Default)]
+struct FlightWaiterGuard {
+    cache: GithubTokenCache,
+    key: String,
+    flight: Arc<MintFlight>,
+}
+
+impl Drop for FlightWaiterGuard {
+    fn drop(&mut self) {
+        if self.flight.waiters.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+
+        // The final waiter owns cancellation only while this exact flight is
+        // still current. A concurrent join increments under this same lock;
+        // it either keeps the live flight or creates a new one after removal.
+        #[cfg(test)]
+        self.cache.pause_final_waiter_cleanup();
+        let mut state = self.cache.inner.lock().expect("token cache mutex poisoned");
+        if state
+            .flights
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+            && self.flight.waiters.load(Ordering::SeqCst) == 0
+        {
+            state.flights.remove(&self.key);
+            self.flight.aborted.store(true, Ordering::SeqCst);
+            if let Some(abort) = self
+                .flight
+                .mint_abort
+                .lock()
+                .expect("mint abort mutex poisoned")
+                .as_ref()
+            {
+                abort.abort();
+            }
+        }
+    }
+}
+
+impl MintFlight {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            settled: Notify::new(),
+            waiters: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+            mint_abort: StdMutex::new(None),
+        }
+    }
+
+    fn attach_abort(&self, abort: AbortHandle) {
+        *self.mint_abort.lock().expect("mint abort mutex poisoned") = Some(abort);
+    }
+
+    async fn wait(&self) -> MintResult {
+        loop {
+            let notified = self.settled.notified();
+            if let Some(outcome) = self.outcome.lock().await.clone() {
+                return outcome;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Stable repo-set cache key: `"ALL"` for empty, else sorted deduped ids.
+fn normalize_repository_ids(repository_ids: &[i64]) -> Vec<i64> {
+    let mut ids = repository_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn repos_key(repository_ids: &[i64]) -> String {
+    let repository_ids = normalize_repository_ids(repository_ids);
+    if repository_ids.is_empty() {
+        "ALL".to_string()
+    } else {
+        repository_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn token_key(installation_id: i64, repository_ids: &[i64]) -> String {
+    format!("{installation_id}:{}", repos_key(repository_ids))
+}
+
+#[derive(Default)]
+struct TokenCacheState {
+    tokens: HashMap<String, CachedToken>,
+    flights: HashMap<String, Arc<MintFlight>>,
+}
+
+/// Process-lifetime App-token cache with outcome-bearing per-scope flights.
+#[derive(Clone)]
 pub struct GithubTokenCache {
-    inner: Arc<Mutex<HashMap<String, CachedToken>>>,
+    inner: Arc<StdMutex<TokenCacheState>>,
+    minter: Arc<TokenMinter>,
+    #[cfg(test)]
+    final_waiter_hook: Arc<StdMutex<Option<Arc<FinalWaiterHook>>>>,
+}
+
+#[cfg(test)]
+struct FinalWaiterHook {
+    decremented: std::sync::mpsc::SyncSender<()>,
+    resume: StdMutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Default for GithubTokenCache {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(TokenCacheState::default())),
+            minter: Arc::new(|creds, installation_id, repository_ids, now| {
+                Box::pin(async move {
+                    let scope = (!repository_ids.is_empty()).then_some(repository_ids.as_slice());
+                    let (token, expires_at) =
+                        mint_installation_token(&creds, installation_id, scope, now).await?;
+                    Ok(CachedToken { token, expires_at })
+                })
+            }),
+            #[cfg(test)]
+            final_waiter_hook: Arc::new(StdMutex::new(None)),
+        }
+    }
 }
 
 impl GithubTokenCache {
@@ -533,9 +657,124 @@ impl GithubTokenCache {
         Self::default()
     }
 
-    /// Return a valid token for `installation_id` scoped to `repository_ids`
-    /// (empty = full installation), minting if needed. The lock is held across
-    /// the mint so a concurrent burst collapses to one token request.
+    #[cfg(test)]
+    pub(crate) fn with_test_minter<F, Fut>(minter: F) -> Self
+    where
+        F: Fn(AppCreds, i64, Vec<i64>, i64) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(String, i64), String>> + Send + 'static,
+    {
+        Self {
+            inner: Arc::new(StdMutex::new(TokenCacheState::default())),
+            minter: Arc::new(move |creds, installation_id, repository_ids, now| {
+                let future = minter(creds, installation_id, repository_ids, now);
+                Box::pin(async move {
+                    future
+                        .await
+                        .map(|(token, expires_at)| CachedToken { token, expires_at })
+                })
+            }),
+            final_waiter_hook: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_final_waiter_hook(&self, hook: Option<Arc<FinalWaiterHook>>) {
+        *self
+            .final_waiter_hook
+            .lock()
+            .expect("final waiter hook mutex poisoned") = hook;
+    }
+
+    #[cfg(test)]
+    fn pause_final_waiter_cleanup(&self) {
+        let hook = self
+            .final_waiter_hook
+            .lock()
+            .expect("final waiter hook mutex poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            hook.decremented
+                .send(())
+                .expect("test must await decrement");
+            hook.resume
+                .lock()
+                .expect("final waiter resume mutex poisoned")
+                .recv()
+                .expect("test must release final waiter cleanup");
+        }
+    }
+
+    #[cfg(test)]
+    async fn test_waiter_count(&self, installation_id: i64, repository_ids: &[i64]) -> usize {
+        let ids = normalize_repository_ids(repository_ids);
+        let key = token_key(installation_id, &ids);
+        let state = self.inner.lock().expect("token cache mutex poisoned");
+        state
+            .flights
+            .get(&key)
+            .map_or(0, |flight| flight.waiters.load(Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
+    async fn test_has_flight(&self, installation_id: i64, repository_ids: &[i64]) -> bool {
+        let key = token_key(installation_id, &normalize_repository_ids(repository_ids));
+        self.inner
+            .lock()
+            .expect("token cache mutex poisoned")
+            .flights
+            .contains_key(&key)
+    }
+
+    #[cfg(test)]
+    async fn test_cached_token(
+        &self,
+        installation_id: i64,
+        repository_ids: &[i64],
+    ) -> Option<String> {
+        let key = token_key(installation_id, &normalize_repository_ids(repository_ids));
+        self.inner
+            .lock()
+            .expect("token cache mutex poisoned")
+            .tokens
+            .get(&key)
+            .map(|token| token.token.clone())
+    }
+
+    async fn valid_token(&self, key: &str, gh_now: i64) -> Option<String> {
+        let state = self.inner.lock().expect("token cache mutex poisoned");
+        state
+            .tokens
+            .get(key)
+            .and_then(|cached| (cached.expires_at - gh_now > 60).then(|| cached.token.clone()))
+    }
+
+    async fn complete_flight(&self, key: String, flight: Arc<MintFlight>, outcome: MintResult) {
+        *flight.outcome.lock().await = Some(outcome.clone());
+        {
+            let mut state = self.inner.lock().expect("token cache mutex poisoned");
+            // A cancelled final waiter removes its flight before aborting the
+            // detached task. Never cache a result after that ownership loss.
+            if !flight.aborted.load(Ordering::SeqCst) {
+                if let Ok(token) = &outcome {
+                    state
+                        .tokens
+                        .retain(|_, cached| cached.expires_at - github_now(now_secs()) > 60);
+                    state.tokens.insert(key.clone(), token.clone());
+                }
+            }
+            if state
+                .flights
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                state.flights.remove(&key);
+            }
+        }
+        flight.settled.notify_waiters();
+    }
+
+    /// Return a valid token for one installation and normalized repository scope.
+    /// Contemporaneous callers share success or failure even if the leader cancels.
     pub async fn get_or_mint(
         &self,
         creds: &AppCreds,
@@ -543,34 +782,55 @@ impl GithubTokenCache {
         repository_ids: &[i64],
     ) -> Result<String, String> {
         let now = now_secs();
-        // expires_at is GitHub's clock; compare on it or a skewed host clock
-        // mis-times expiry by the full offset.
         let gh_now = github_now(now);
-        let key = repos_key(repository_ids);
-        let mut guard = self.inner.lock().await;
-        if let Some(c) = guard.get(&key) {
-            if c.installation_id == installation_id && c.expires_at - gh_now > 60 {
-                return Ok(c.token.clone());
-            }
+        let repository_ids = normalize_repository_ids(repository_ids);
+        let key = token_key(installation_id, &repository_ids);
+        if let Some(token) = self.valid_token(&key, gh_now).await {
+            return Ok(token);
         }
-        let scope = if repository_ids.is_empty() {
-            None
-        } else {
-            Some(repository_ids)
+
+        let (flight, leader) = {
+            let mut state = self.inner.lock().expect("token cache mutex poisoned");
+            if let Some(cached) = state.tokens.get(&key) {
+                if cached.expires_at - gh_now > 60 {
+                    return Ok(cached.token.clone());
+                }
+            }
+            let selected = match state.flights.get(&key) {
+                Some(flight) => (flight.clone(), false),
+                None => {
+                    let flight = Arc::new(MintFlight::new());
+                    state.flights.insert(key.clone(), flight.clone());
+                    (flight, true)
+                }
+            };
+            // Acquire before releasing the state-selection critical section:
+            // final-waiter cleanup and joins then cannot orphan a newcomer.
+            selected.0.waiters.fetch_add(1, Ordering::SeqCst);
+            selected
         };
-        let (token, expires_at) =
-            mint_installation_token(creds, installation_id, scope, now).await?;
-        // Evict stale/other-installation entries so the map stays bounded.
-        guard.retain(|_, c| c.installation_id == installation_id && c.expires_at - gh_now > 60);
-        guard.insert(
-            key,
-            CachedToken {
-                installation_id,
-                token: token.clone(),
-                expires_at,
-            },
-        );
-        Ok(token)
+        let waiter = FlightWaiterGuard {
+            cache: self.clone(),
+            key: key.clone(),
+            flight: flight.clone(),
+        };
+
+        if leader {
+            let cache = self.clone();
+            let creds = creds.clone();
+            let key = key.clone();
+            let flight_for_task = flight.clone();
+            let minter = self.minter.clone();
+            let handle = tokio::spawn(async move {
+                let outcome = minter(creds, installation_id, repository_ids, now).await;
+                cache.complete_flight(key, flight_for_task, outcome).await;
+            });
+            flight.attach_abort(handle.abort_handle());
+        }
+
+        let outcome = flight.wait().await;
+        drop(waiter);
+        outcome.map(|cached| cached.token)
     }
 }
 
@@ -1663,5 +1923,323 @@ mod tests {
             let r = delete_installation(&cfg_for(&server.uri()), 42, 1_000_000).await;
             assert_eq!(r.is_ok(), ok, "status {status}");
         }
+    }
+
+    #[tokio::test]
+    async fn cache_does_not_serialize_mints_for_distinct_scopes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let both_entered = Arc::new(Barrier::new(3));
+        let cache = GithubTokenCache::with_test_minter({
+            let calls = calls.clone();
+            let both_entered = both_entered.clone();
+            move |_, _, scope, _| {
+                let calls = calls.clone();
+                let both_entered = both_entered.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    both_entered.wait().await;
+                    Ok((format!("token-{}", scope[0]), i64::MAX))
+                }
+            }
+        });
+        let cfg = cfg_for("http://unused");
+        let a = tokio::spawn({
+            let cache = cache.clone();
+            let cfg = cfg.clone();
+            async move { cache.get_or_mint(&cfg, 7, &[1]).await }
+        });
+        let b = tokio::spawn({
+            let cache = cache.clone();
+            let cfg = cfg.clone();
+            async move { cache.get_or_mint(&cfg, 7, &[2]).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), both_entered.wait())
+            .await
+            .expect("distinct scopes must enter their mints concurrently");
+        assert_eq!(a.await.unwrap().unwrap(), "token-1");
+        assert_eq!(b.await.unwrap().unwrap(), "token-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    async fn wait_for_waiters(cache: &GithubTokenCache, expected: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if cache.test_waiter_count(7, &[1, 2]).await == expected {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bounded wait for mint waiters");
+    }
+
+    struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn last_waiter_cancellation_reaps_mint_without_late_cache_and_allows_retry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cache = GithubTokenCache::with_test_minter({
+            let calls = calls.clone();
+            let entered = entered.clone();
+            let cancelled = cancelled.clone();
+            move |_, _, _, _| {
+                let calls = calls.clone();
+                let entered = entered.clone();
+                let cancelled = cancelled.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _drop_signal = DropSignal(cancelled);
+                        entered.wait().await;
+                        std::future::pending::<Result<(String, i64), String>>().await
+                    } else {
+                        Ok(("retry-token".into(), i64::MAX))
+                    }
+                }
+            }
+        });
+        let creds = cfg_for("http://unused");
+        let waiter = tokio::spawn({
+            let cache = cache.clone();
+            let creds = creds.clone();
+            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.wait())
+            .await
+            .expect("mint entered deterministic barrier");
+        wait_for_waiters(&cache, 1).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !cancelled.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("last waiter must cancel and reap detached mint");
+        assert!(!cache.test_has_flight(7, &[1, 2]).await);
+        assert_eq!(cache.test_cached_token(7, &[1, 2]).await, None);
+        assert_eq!(
+            cache.get_or_mint(&creds, 7, &[2, 1]).await.unwrap(),
+            "retry-token"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cache.test_cached_token(7, &[1, 2]).await.as_deref(),
+            Some("retry-token")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renewed_waiter_after_final_decrement_keeps_shared_mint_alive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::sync_channel;
+        use tokio::sync::{Barrier, Semaphore};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Semaphore::new(0));
+        let cache = GithubTokenCache::with_test_minter({
+            let calls = calls.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_, _, _, _| {
+                let calls = calls.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.wait().await;
+                    release.acquire().await.unwrap().forget();
+                    Ok(("shared-token".to_string(), i64::MAX))
+                }
+            }
+        });
+        let creds = cfg_for("http://unused");
+        let leader = tokio::spawn({
+            let cache = cache.clone();
+            let creds = creds.clone();
+            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
+        });
+        entered.wait().await;
+
+        let (decremented_tx, decremented_rx) = sync_channel(1);
+        let (resume_tx, resume_rx) = sync_channel(1);
+        cache.set_final_waiter_hook(Some(Arc::new(FinalWaiterHook {
+            decremented: decremented_tx,
+            resume: StdMutex::new(resume_rx),
+        })));
+        leader.abort();
+        decremented_rx
+            .recv()
+            .expect("final decrement must pause before cache cleanup");
+
+        let follower = tokio::spawn({
+            let cache = cache.clone();
+            let creds = creds.clone();
+            async move { cache.get_or_mint(&creds, 7, &[2, 1]).await }
+        });
+        wait_for_waiters(&cache, 1).await;
+        cache.set_final_waiter_hook(None);
+        resume_tx.send(()).expect("release final cleanup");
+        assert!(leader.await.unwrap_err().is_cancelled());
+
+        release.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), follower)
+                .await
+                .expect("renewed waiter must not hang")
+                .unwrap()
+                .unwrap(),
+            "shared-token"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn same_scope_failed_http_flight_is_shared_then_later_call_retries() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+        use tokio::sync::{Barrier, Semaphore};
+
+        #[derive(Clone)]
+        struct MintServer {
+            calls: Arc<AtomicUsize>,
+            bodies: Arc<StdMutex<Vec<serde_json::Value>>>,
+            entered: Arc<Barrier>,
+            release: Arc<Semaphore>,
+        }
+
+        async fn mint(
+            State(state): State<MintServer>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> Response {
+            state.bodies.lock().unwrap().push(body);
+            let call = state.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                state.entered.wait().await;
+                state.release.acquire().await.unwrap().forget();
+                return (StatusCode::INTERNAL_SERVER_ERROR, "mint failed").into_response();
+            }
+            axum::Json(serde_json::json!({
+                "token": "retry-token",
+                "expires_at": "2099-01-01T00:00:00Z"
+            }))
+            .into_response()
+        }
+
+        let state = MintServer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            bodies: Arc::new(StdMutex::new(Vec::new())),
+            entered: Arc::new(Barrier::new(2)),
+            release: Arc::new(Semaphore::new(0)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/app/installations/7/access_tokens", post(mint))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let cache = GithubTokenCache::new();
+        let creds = cfg_for(&format!("http://{address}"));
+        let first = tokio::spawn({
+            let cache = cache.clone();
+            let creds = creds.clone();
+            async move { cache.get_or_mint(&creds, 7, &[2, 1]).await }
+        });
+        state.entered.wait().await;
+        let second = tokio::spawn({
+            let cache = cache.clone();
+            let creds = creds.clone();
+            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
+        });
+        wait_for_waiters(&cache, 2).await;
+        state.release.add_permits(1);
+        let first_error = first.await.unwrap().unwrap_err();
+        let second_error = second.await.unwrap().unwrap_err();
+        assert_eq!(first_error, second_error);
+        assert!(first_error.contains("500"));
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            cache.get_or_mint(&creds, 7, &[1, 2]).await.unwrap(),
+            "retry-token"
+        );
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *state.bodies.lock().unwrap(),
+            vec![
+                serde_json::json!({"repository_ids": [1, 2]}),
+                serde_json::json!({"repository_ids": [1, 2]}),
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_leading_waiter_does_not_cancel_shared_mint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Barrier, Semaphore};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Semaphore::new(0));
+        let cache = GithubTokenCache::with_test_minter({
+            let calls = calls.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_, _, _, _| {
+                let calls = calls.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.wait().await;
+                    release.acquire().await.unwrap().forget();
+                    Ok(("shared-token".to_string(), i64::MAX))
+                }
+            }
+        });
+        let creds = cfg_for("http://unused");
+        let leader = tokio::spawn({
+            let cache = cache.clone();
+            let creds = creds.clone();
+            async move { cache.get_or_mint(&creds, 7, &[1, 2]).await }
+        });
+        entered.wait().await;
+        let follower = tokio::spawn({
+            let cache = cache.clone();
+            let creds = creds.clone();
+            async move { cache.get_or_mint(&creds, 7, &[2, 1]).await }
+        });
+        wait_for_waiters(&cache, 2).await;
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        wait_for_waiters(&cache, 1).await;
+        release.add_permits(1);
+        assert_eq!(follower.await.unwrap().unwrap(), "shared-token");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
