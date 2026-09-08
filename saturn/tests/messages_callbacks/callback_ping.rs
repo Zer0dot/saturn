@@ -139,24 +139,6 @@ async fn idle_agent_with_unprocessed_message_is_not_pinged() {
 }
 
 #[tokio::test]
-async fn get_pending_callback_details_returns_first_ping_immediately() {
-    // Details query must also surface a zombie's callback on the first pass.
-    let pool = crate::common::test_pool().await;
-    let requester = crate::common::create_test_agent(&pool, "requester", None).await;
-    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
-    let cb_id = insert_pending_callback(&pool, &requester.id, &responder.id, 3600).await;
-
-    let details = db::get_pending_callback_details(&pool, &responder.id, 30)
-        .await
-        .unwrap();
-    assert!(
-        details.iter().any(|(id, _, _)| id == &cb_id),
-        "pending callback must surface in details on first tick (got: {:?})",
-        details
-    );
-}
-
-#[tokio::test]
 async fn delegator_with_outbound_pending_is_not_pinged_until_grace_elapses() {
     // Outbound-pending delegator: no zombie short-circuit, waits expected_wait_secs.
     let pool = crate::common::test_pool().await;
@@ -213,8 +195,7 @@ async fn messages_table_has_no_legacy_from_agent_column() {
 }
 
 #[tokio::test]
-async fn get_pending_callback_details_respects_delegator_grace() {
-    // Details must hide the inbound during delegator grace, surface it after.
+async fn callback_ping_respects_delegator_grace() {
     let pool = crate::common::test_pool().await;
     let requester = crate::common::create_test_agent(&pool, "requester", None).await;
     let responder = crate::common::create_test_agent(&pool, "responder", None).await;
@@ -222,12 +203,9 @@ async fn get_pending_callback_details_respects_delegator_grace() {
     let inbound_id = insert_pending_callback(&pool, &requester.id, &responder.id, 3600).await;
     insert_pending_callback(&pool, &responder.id, &child.id, 60).await;
 
-    let details = db::get_pending_callback_details(&pool, &responder.id, 30)
-        .await
-        .unwrap();
     assert!(
-        !details.iter().any(|(id, _, _)| id == &inbound_id),
-        "details must hide the inbound callback while outbound is pending and grace is in effect"
+        enqueue_callback_ping(&pool, &responder.id).await.is_none(),
+        "atomic reminder evaluation must honor the delegator grace period"
     );
 
     let far_past = now_ts() - 7200;
@@ -237,12 +215,9 @@ async fn get_pending_callback_details_respects_delegator_grace() {
         .execute(&pool)
         .await
         .unwrap();
-    let details = db::get_pending_callback_details(&pool, &responder.id, 30)
-        .await
-        .unwrap();
     assert!(
-        details.iter().any(|(id, _, _)| id == &inbound_id),
-        "details must surface the callback once delegator grace elapses"
+        enqueue_callback_ping(&pool, &responder.id).await.is_some(),
+        "atomic reminder evaluation must enqueue after the grace period"
     );
 }
 
@@ -280,4 +255,370 @@ async fn ephemeral_forks_are_never_pinged() {
         !ids.contains(&fork.id.as_str()),
         "an ephemeral fork must never be pinged (got: {ids:?})"
     );
+}
+
+async fn enqueue_callback_ping(pool: &db::SqlitePool, agent_id: &str) -> Option<db::Message> {
+    db::enqueue_callback_ping(
+        pool,
+        agent_id,
+        30,
+        saturn::dispatcher::ping::build_ping_payload,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn callback_ping_enqueues_and_marks_current_pending_callback_together() {
+    let pool = crate::common::test_pool().await;
+    let requester = crate::common::create_test_agent(&pool, "requester", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let callback_id = insert_pending_callback(&pool, &requester.id, &responder.id, 3600).await;
+
+    let message = enqueue_callback_ping(&pool, &responder.id)
+        .await
+        .expect("current pending callback must enqueue a reminder");
+    assert_eq!(message.to_agent, responder.id);
+    assert_eq!(message.msg_type, db::MessageType::System);
+    assert_eq!(message.callback_id.as_deref(), Some(callback_id.as_str()));
+
+    let last_pinged_at: Option<i64> =
+        sqlx::query_scalar("SELECT last_pinged_at FROM callbacks WHERE id = ?")
+            .bind(&callback_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        last_pinged_at.is_some(),
+        "committed reminder must mark its callback"
+    );
+}
+
+#[tokio::test]
+async fn fulfilled_callback_cannot_enqueue_or_mark_a_stale_reminder() {
+    let pool = crate::common::test_pool().await;
+    let requester = crate::common::create_test_agent(&pool, "requester", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let callback_id = insert_pending_callback(&pool, &requester.id, &responder.id, 3600).await;
+
+    assert!(db::fulfill_callback(&pool, &callback_id).await.unwrap());
+    assert!(
+        enqueue_callback_ping(&pool, &responder.id).await.is_none(),
+        "a fulfillment committed before reminder evaluation must be a no-op"
+    );
+
+    let last_pinged_at: Option<i64> =
+        sqlx::query_scalar("SELECT last_pinged_at FROM callbacks WHERE id = ?")
+            .bind(&callback_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        last_pinged_at.is_none(),
+        "stale reminder evaluation must not mutate a fulfilled callback"
+    );
+    let system_messages: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE to_agent = ? AND msg_type = 'system'",
+    )
+    .bind(&responder.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        system_messages, 0,
+        "fulfilled callback must not enqueue a reminder"
+    );
+}
+
+async fn wal_pool(path: &std::path::Path) -> db::SqlitePool {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn callback_request_publication_rolls_back_the_production_writer_on_message_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("callbacks.db");
+    let writer = wal_pool(&path).await;
+    sqlx::query("PRAGMA journal_mode = WAL")
+        .execute(&writer)
+        .await
+        .unwrap();
+    db::run_migrations(&writer).await.unwrap();
+    let observer = wal_pool(&path).await;
+    let requester = crate::common::create_test_agent(&writer, "requester", None).await;
+    let responder = crate::common::create_test_agent(&writer, "responder", None).await;
+
+    sqlx::query(
+        "CREATE TRIGGER reject_callback_request
+         AFTER INSERT ON messages WHEN NEW.msg_type = 'callback_request'
+         BEGIN SELECT RAISE(ABORT, 'reject callback request'); END",
+    )
+    .execute(&writer)
+    .await
+    .unwrap();
+
+    let published = db::create_callback_request_message(
+        &writer,
+        &db::MessageSender::Agent(requester.id.clone()),
+        &responder.id,
+        30,
+        None,
+        db::Urgency::Normal,
+        "real request",
+        None,
+    )
+    .await;
+    assert!(
+        published.is_err(),
+        "the request-message trigger must abort publication"
+    );
+
+    let callbacks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM callbacks WHERE to_agent = ?")
+        .bind(&responder.id)
+        .fetch_one(&observer)
+        .await
+        .unwrap();
+    let requests: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE to_agent = ? AND msg_type = 'callback_request'",
+    )
+    .bind(&responder.id)
+    .fetch_one(&observer)
+    .await
+    .unwrap();
+    assert_eq!(
+        callbacks, 0,
+        "the public writer must not leave a callback without its request"
+    );
+    assert_eq!(
+        requests, 0,
+        "the failed publication must leave no request message"
+    );
+}
+
+#[tokio::test]
+async fn actual_failure_writer_prevents_a_following_ping_in_two_connection_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("callbacks.db");
+    let terminator = wal_pool(&path).await;
+    sqlx::query("PRAGMA journal_mode = WAL")
+        .execute(&terminator)
+        .await
+        .unwrap();
+    db::run_migrations(&terminator).await.unwrap();
+    let pinger = wal_pool(&path).await;
+    let requester = crate::common::create_test_agent(&terminator, "requester", None).await;
+    let responder = crate::common::create_test_agent(&terminator, "responder", None).await;
+    insert_pending_callback(&terminator, &requester.id, &responder.id, 30).await;
+
+    let failed = db::fail_pending_obligations(
+        &terminator,
+        &responder.id,
+        db::ObligationFailReason::Terminated,
+        &crate::common::empty_interrupt_map(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        failed.len(),
+        1,
+        "the production failure writer must select the pending callback"
+    );
+    assert!(
+        enqueue_callback_ping(&pinger, &responder.id)
+            .await
+            .is_none(),
+        "a ping after the actual failure commit must not see a pending callback"
+    );
+}
+
+#[tokio::test]
+async fn never_pinged_callback_precedes_an_older_callback_repeat() {
+    let pool = crate::common::test_pool().await;
+    let requester = crate::common::create_test_agent(&pool, "requester", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let first = insert_pending_callback(&pool, &requester.id, &responder.id, 0).await;
+    let second = insert_pending_callback(&pool, &requester.id, &responder.id, 0).await;
+    sqlx::query("UPDATE callbacks SET created_at = ? WHERE id = ?")
+        .bind(now_ts() - 120)
+        .bind(&first)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let first_reminder = enqueue_callback_ping(&pool, &responder.id)
+        .await
+        .expect("oldest never-pinged callback");
+    assert_eq!(first_reminder.callback_id.as_deref(), Some(first.as_str()));
+    db::mark_message_processed(&pool, &first_reminder.id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE callbacks SET last_pinged_at = ? WHERE id = ?")
+        .bind(now_ts() - 31)
+        .bind(&first)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let second_reminder = enqueue_callback_ping(&pool, &responder.id)
+        .await
+        .expect("never-pinged callback must not be starved by a repeat");
+    assert_eq!(
+        second_reminder.callback_id.as_deref(),
+        Some(second.as_str()),
+        "never-pinged obligations must precede due reminder repeats"
+    );
+}
+
+#[tokio::test]
+async fn fail_outgoing_asks_retracts_responder_reminder_before_failure_turn() {
+    let pool = crate::common::test_pool().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let (callback, request) = db::create_callback_request_message(
+        &pool,
+        &db::MessageSender::Agent(asker.id.clone()),
+        &responder.id,
+        30,
+        None,
+        db::Urgency::Normal,
+        "answer this",
+        None,
+    )
+    .await
+    .unwrap();
+    db::mark_message_processed(&pool, &request.id)
+        .await
+        .unwrap();
+    let reminder = enqueue_callback_ping(&pool, &responder.id)
+        .await
+        .expect("responder reminder");
+    let ordinary = db::create_message(
+        &pool,
+        &db::MessageSender::System,
+        &responder.id,
+        db::MessageType::System,
+        db::Urgency::Normal,
+        None,
+        "ordinary system notice",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let failed = db::fail_outgoing_asks(&pool, &asker.id).await.unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].id, callback.id);
+    assert!(
+        db::get_message(&pool, &reminder.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "failing the ask must atomically retract its responder reminder"
+    );
+
+    let failure = db::get_next_message(&pool, &responder.id, None)
+        .await
+        .unwrap()
+        .expect("failure notice");
+    assert_eq!(failure.msg_type, db::MessageType::CallbackFailed);
+    db::mark_message_processed(&pool, &failure.id)
+        .await
+        .unwrap();
+    let next = db::get_next_message(&pool, &responder.id, None)
+        .await
+        .unwrap()
+        .expect("ordinary system message remains");
+    assert_eq!(next.id, ordinary.id);
+}
+
+#[tokio::test]
+async fn direct_callback_failure_retracts_only_its_linked_reminder() {
+    let pool = crate::common::test_pool().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    let callback_id = insert_pending_callback(&pool, &asker.id, &responder.id, 30).await;
+    let reminder = enqueue_callback_ping(&pool, &responder.id)
+        .await
+        .expect("responder reminder");
+    let ordinary = db::create_message(
+        &pool,
+        &db::MessageSender::System,
+        &responder.id,
+        db::MessageType::System,
+        db::Urgency::Normal,
+        None,
+        "ordinary system notice",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    db::fail_callback(&pool, &callback_id, "message_deleted")
+        .await
+        .unwrap();
+
+    assert!(db::get_message(&pool, &reminder.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db::get_message(&pool, &ordinary.id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn failing_responder_obligations_retracts_only_linked_reminders() {
+    let pool = crate::common::test_pool().await;
+    let asker = crate::common::create_test_agent(&pool, "asker", None).await;
+    let responder = crate::common::create_test_agent(&pool, "responder", None).await;
+    insert_pending_callback(&pool, &asker.id, &responder.id, 30).await;
+    let reminder = enqueue_callback_ping(&pool, &responder.id)
+        .await
+        .expect("responder reminder");
+    let ordinary = db::create_message(
+        &pool,
+        &db::MessageSender::System,
+        &responder.id,
+        db::MessageType::System,
+        db::Urgency::Normal,
+        None,
+        "ordinary system notice",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let failed = db::fail_pending_obligations(
+        &pool,
+        &responder.id,
+        db::ObligationFailReason::Terminated,
+        &crate::common::empty_interrupt_map(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(failed.len(), 1);
+    assert!(db::get_message(&pool, &reminder.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db::get_message(&pool, &ordinary.id)
+        .await
+        .unwrap()
+        .is_some());
 }

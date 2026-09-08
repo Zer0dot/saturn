@@ -283,6 +283,138 @@ async fn send_prefers_id_over_another_agents_matching_title() {
 }
 
 #[tokio::test]
+async fn fulfilled_callback_removes_its_queued_reminder_before_next_turn() {
+    let pool = test_pool().await;
+    let harness = Harness::new(&pool);
+    let requester = create_test_agent(&pool, "requester", None).await;
+    let responder = create_test_agent(&pool, "responder", None).await;
+    let helper = create_test_agent(&pool, "helper", None).await;
+
+    let ToolResult::Success(request) = execute_tool(
+        &harness.ctx(&pool, &requester.id),
+        "send_message",
+        &json!({
+            "to_agent": responder.id,
+            "payload": "original request",
+            "request_callback": true
+        }),
+    )
+    .await
+    else {
+        panic!("UUID-addressed callback request must succeed");
+    };
+    let inbound_id = request["callback_id"]
+        .as_str()
+        .expect("request_callback returns an id");
+    let original = db::get_next_message(&pool, &responder.id, None)
+        .await
+        .unwrap()
+        .expect("callback request");
+    assert_eq!(original.msg_type, MessageType::CallbackRequest);
+    db::mark_message_processed(&pool, &original.id)
+        .await
+        .unwrap();
+
+    let reminder = db::enqueue_callback_ping(
+        &pool,
+        &responder.id,
+        30,
+        saturn::dispatcher::ping::build_ping_payload,
+    )
+    .await
+    .unwrap()
+    .expect("pending callback reminder");
+    assert_eq!(reminder.msg_type, MessageType::System);
+
+    let ordinary = db::create_message(
+        &pool,
+        &MessageSender::System,
+        &responder.id,
+        MessageType::System,
+        Urgency::Normal,
+        None,
+        "ordinary system notice",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ToolResult::Success(delegated) = execute_tool(
+        &harness.ctx(&pool, &responder.id),
+        "send_message",
+        &json!({
+            "to_agent": helper.id,
+            "payload": "delegated work",
+            "request_callback": true
+        }),
+    )
+    .await
+    else {
+        panic!("UUID-addressed delegated callback must succeed");
+    };
+    let delegated_id = delegated["callback_id"]
+        .as_str()
+        .expect("delegated callback id");
+    let helper_request = db::get_next_message(&pool, &helper.id, None)
+        .await
+        .unwrap()
+        .expect("helper callback request");
+    db::mark_message_processed(&pool, &helper_request.id)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        execute_tool(
+            &harness.ctx(&pool, &helper.id),
+            "send_message",
+            &json!({ "callback_id": delegated_id, "payload": "helper answer" }),
+        )
+        .await,
+        ToolResult::Success(_)
+    ));
+    let intervening = db::get_next_message(&pool, &responder.id, None)
+        .await
+        .unwrap()
+        .expect("callback response outranks system messages");
+    assert_eq!(intervening.msg_type, MessageType::CallbackResponse);
+    db::mark_message_processed(&pool, &intervening.id)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        execute_tool(
+            &harness.ctx(&pool, &responder.id),
+            "send_message",
+            &json!({ "callback_id": inbound_id, "payload": "final answer" }),
+        )
+        .await,
+        ToolResult::Success(_)
+    ));
+
+    assert!(
+        db::get_message(&pool, &reminder.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "fulfillment must remove the queued reminder it made stale"
+    );
+    let next = db::get_next_message(&pool, &responder.id, None)
+        .await
+        .unwrap()
+        .expect("ordinary system messages remain queued");
+    assert_eq!(next.id, ordinary.id);
+    db::mark_message_processed(&pool, &next.id).await.unwrap();
+    assert!(
+        db::get_next_message(&pool, &responder.id, None)
+            .await
+            .unwrap()
+            .is_none(),
+        "no stale callback reminder may reach the following turn"
+    );
+}
+
+#[tokio::test]
 async fn standard_send_does_not_signal_interrupt() {
     let pool = test_pool().await;
     let harness = Harness::new(&pool);

@@ -7,7 +7,7 @@
 
 use crate::db::OutboundPendingCallback;
 
-/// Inbound obligation details, as returned by `db::get_pending_callback_details`.
+/// Inbound obligation details used to build one callback reminder.
 pub type InboundObligation = (String, String, String); // (callback_id, requester, original_message)
 
 /// Build the SYSTEM REMINDER payload for an agent pinged about unfulfilled

@@ -483,40 +483,23 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                         "Pinging agent with pending callbacks: {} ({})",
                         agent.title, agent.id
                     );
-                    // Outbound context stops ping wording from urging a redo.
-                    let inbound = db::get_pending_callback_details(&pool, &agent.id, ping_interval)
-                        .await
-                        .unwrap_or_default();
-                    let outbound = db::list_outbound_pending_callbacks(&pool, &agent.id)
-                        .await
-                        .unwrap_or_default();
-                    let callback_ids: Vec<String> =
-                        inbound.iter().map(|(id, _, _)| id.clone()).collect();
-                    let payload = ping::build_ping_payload(
-                        &inbound,
-                        &outbound,
-                        chrono::Utc::now().timestamp(),
-                    );
-                    let sender = db::MessageSender::System;
-                    match db::create_message(
+                    // The candidate list is only a prefilter. This rechecks callback,
+                    // idle, and inbox state before committing the reminder.
+                    match db::enqueue_callback_ping(
                         &pool,
-                        &sender,
                         &agent.id,
-                        db::MessageType::System,
-                        db::Urgency::Normal,
-                        None, // workstream
-                        &payload,
-                        None, // callback_id
-                        None, // attachments
+                        ping_interval,
+                        ping::build_ping_payload,
                     )
                     .await
                     {
-                        Ok(msg) => {
+                        Ok(Some(msg)) => {
+                            let sender = db::MessageSender::System;
                             events::emit(
                                 &events,
                                 SystemEvent::MessageSent {
                                     id: msg.id,
-                                    sender: sender.clone(),
+                                    sender,
                                     to: agent.id.clone(),
                                     msg_type: "system".to_string(),
                                     urgency: "normal".to_string(),
@@ -527,15 +510,8 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                                 },
                             );
                         }
-                        Err(e) => {
-                            warn!("Failed to ping agent {}: {}", agent.id, e);
-                        }
-                    }
-                    // Mark pinged so they don't refire until the interval elapses
-                    if !callback_ids.is_empty() {
-                        if let Err(e) = db::mark_callbacks_pinged(&pool, &callback_ids).await {
-                            warn!("Failed to mark callbacks as pinged: {}", e);
-                        }
+                        Ok(None) => {}
+                        Err(e) => warn!("Failed to ping agent {}: {}", agent.id, e),
                     }
                 }
             }

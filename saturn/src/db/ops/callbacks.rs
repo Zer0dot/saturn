@@ -79,6 +79,56 @@ const CALLBACK_COLUMNS: &str = "id, sender_kind, sender_id, to_agent, status, cr
 /// fail_reason for asker-terminated-first; const keeps both fail-paths in sync.
 const ASKER_TERMINATED_REASON: &str = "asker_terminated";
 
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::{Mutex, OnceLock};
+    use tokio::sync::oneshot;
+
+    pub struct FailureReadGate {
+        function: &'static str,
+        observed: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static FAILURE_READ_GATE: OnceLock<Mutex<Option<FailureReadGate>>> = OnceLock::new();
+
+    fn gate() -> &'static Mutex<Option<FailureReadGate>> {
+        FAILURE_READ_GATE.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn install_failure_read_gate(
+        function: &'static str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (observed_tx, observed_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let old = gate().lock().unwrap().replace(FailureReadGate {
+            function,
+            observed: observed_tx,
+            release: release_rx,
+        });
+        assert!(old.is_none(), "only one failure-read gate may be installed");
+        (observed_rx, release_tx)
+    }
+
+    pub async fn pause_after_failure_read(function: &str) {
+        let gate = {
+            let mut installed = gate().lock().unwrap();
+            match installed.take() {
+                Some(gate) if gate.function == function => Some(gate),
+                Some(gate) => {
+                    *installed = Some(gate);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(gate) = gate {
+            gate.observed.send(()).unwrap();
+            gate.release.await.unwrap();
+        }
+    }
+}
+
 /// SELECT with derived `target_id` (COALESCE ephemeral_parent_id else to_agent);
 /// `c.`-qualified since the `agents` join shares column names. Caller appends WHERE.
 const CALLBACK_SELECT_WITH_TARGET: &str = "SELECT c.id, c.sender_kind, c.sender_id, c.to_agent, c.status, c.created_at, c.expected_wait_secs, c.last_pinged_at, c.target_user_id, c.question, c.options, c.sub_questions, c.purpose, c.purpose_ref, c.response_payload, c.resolved_at, c.fail_reason, COALESCE(a.ephemeral_parent_id, c.to_agent) AS target_id FROM callbacks c LEFT JOIN agents a ON a.id = c.to_agent";
@@ -119,20 +169,39 @@ pub async fn list_agents_needing_callback_ping(
     .map(|rows| rows.into_iter().map(row_to_agent).collect())
 }
 
-/// Pending callback details (id, requester name, original message) due for
-/// a ping. Same three-branch timing as `list_agents_needing_callback_ping`.
-pub async fn get_pending_callback_details(
+/// Atomically evaluate and enqueue a callback reminder for one agent.
+///
+/// The candidate list is only an optimization. This transaction rechecks the
+/// authoritative callback, agent, and inbox state before it writes anything.
+/// Each message owns one callback ID so fulfillment can remove it atomically.
+pub async fn enqueue_callback_ping<F>(
     pool: &SqlitePool,
     agent_id: &str,
     ping_interval_secs: u64,
-) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+    build_payload: F,
+) -> Result<Option<Message>, sqlx::Error>
+where
+    F: FnOnce(&[(String, String, String)], &[OutboundPendingCallback], i64) -> String,
+{
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The throttle begins when this writer owns current callback state.
     let ts = now();
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+    let inbound: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT c.id, COALESCE(a.title, 'unknown'), COALESCE(m.payload, 'no message found')
          FROM callbacks c
          LEFT JOIN agents a ON c.sender_kind = 'agent' AND a.id = c.sender_id
          LEFT JOIN messages m ON m.callback_id = c.id AND m.msg_type = 'callback_request'
          WHERE c.to_agent = ? AND c.status = 'pending'
+           AND EXISTS (
+             SELECT 1 FROM agents recipient
+             WHERE recipient.id = ?
+               AND recipient.status = 'idle'
+               AND recipient.ephemeral_parent_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM messages queued
+                 WHERE queued.to_agent = recipient.id AND queued.processed = 0
+               )
+           )
            AND (
              (c.last_pinged_at IS NULL AND NOT EXISTS (
                  SELECT 1 FROM callbacks o
@@ -140,36 +209,49 @@ pub async fn get_pending_callback_details(
              ))
              OR (c.last_pinged_at IS NULL AND c.created_at + c.expected_wait_secs <= ?)
              OR (c.last_pinged_at IS NOT NULL AND c.last_pinged_at + ? <= ?)
-           )",
+           )
+         ORDER BY (c.last_pinged_at IS NULL) DESC,
+                  c.last_pinged_at ASC, c.created_at ASC, c.id ASC
+         LIMIT 1",
     )
+    .bind(agent_id)
     .bind(agent_id)
     .bind(agent_id)
     .bind(ts)
     .bind(ping_interval_secs as i64)
     .bind(ts)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(rows)
-}
 
-/// Update `last_pinged_at` for the given callback IDs to the current time.
-pub async fn mark_callbacks_pinged(
-    pool: &SqlitePool,
-    callback_ids: &[String],
-) -> Result<(), sqlx::Error> {
-    if callback_ids.is_empty() {
-        return Ok(());
+    if inbound.is_empty() {
+        tx.commit().await?;
+        return Ok(None);
     }
-    let ts = now();
-    let placeholders = "?,".repeat(callback_ids.len());
-    let placeholders = placeholders.trim_end_matches(',');
-    let sql = format!("UPDATE callbacks SET last_pinged_at = ? WHERE id IN ({placeholders})");
-    let mut q = sqlx::query(&sql).bind(ts);
-    for id in callback_ids {
-        q = q.bind(id);
-    }
-    q.execute(pool).await?;
-    Ok(())
+
+    let outbound = list_outbound_pending_callbacks_with_executor(&mut *tx, agent_id).await?;
+    let payload = build_payload(&inbound, &outbound, ts);
+    let callback_id = &inbound[0].0;
+    let sender = MessageSender::System;
+    let message = super::messages::create_message(
+        &mut *tx,
+        &sender,
+        agent_id,
+        MessageType::System,
+        Urgency::Normal,
+        None,
+        &payload,
+        Some(callback_id),
+        None,
+    )
+    .await?;
+
+    sqlx::query("UPDATE callbacks SET last_pinged_at = ? WHERE status = 'pending' AND id = ?")
+        .bind(ts)
+        .bind(callback_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(message))
 }
 
 /// Create a callback obligation. `to_agent: None` = user-facing (ask_user),
@@ -240,6 +322,49 @@ where
     })
 }
 
+/// Publish an agent callback request and its inbox message in one commit.
+/// A dispatcher cannot observe a pending callback without its request.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_callback_request_message(
+    pool: &SqlitePool,
+    asker: &MessageSender,
+    to_agent: &str,
+    expected_wait_secs: u64,
+    workstream: Option<&str>,
+    urgency: Urgency,
+    payload: &str,
+    attachments: Option<&[String]>,
+) -> Result<(Callback, Message), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let callback = create_callback(
+        &mut *tx,
+        asker,
+        Some(to_agent),
+        expected_wait_secs,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let message = super::messages::create_message(
+        &mut *tx,
+        asker,
+        to_agent,
+        MessageType::CallbackRequest,
+        urgency,
+        workstream,
+        payload,
+        Some(&callback.id),
+        attachments,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((callback, message))
+}
+
 /// Persist the responder's answer on the callback row (all asker kinds);
 /// read surfaces use the column instead of joining through `messages`.
 pub async fn set_callback_response_payload(
@@ -274,13 +399,19 @@ pub async fn get_user_asked_callbacks(
 
 /// CAS-claim a callback as fulfilled (`status='pending'` guard); `true` =
 /// winner (sole owner of response delivery), `false` loser must not enqueue.
+/// A winning claim also removes its linked, unprocessed reminder atomically.
 pub async fn fulfill_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let res =
         sqlx::query("UPDATE callbacks SET status = 'fulfilled', resolved_at = ? WHERE id = ? AND status = 'pending'")
             .bind(now())
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+    if res.rows_affected() == 1 {
+        retract_callback_reminder(&mut tx, id).await?;
+    }
+    tx.commit().await?;
     Ok(res.rows_affected() == 1)
 }
 
@@ -296,25 +427,41 @@ pub async fn reopen_callback(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::
     Ok(res.rows_affected() == 1)
 }
 
-/// Shared fail-path UPDATE (→ `failed`, stamps `resolved_at`/`fail_reason`);
-/// executor-generic so transactional and pool fail flows can't drift.
-async fn mark_callback_failed<'e, E>(executor: E, id: &str, reason: &str) -> Result<(), sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
-{
+async fn retract_callback_reminder(
+    executor: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE callbacks SET status = 'failed', resolved_at = ?, fail_reason = ? WHERE id = ?",
+        "DELETE FROM messages
+         WHERE callback_id = ? AND msg_type = 'system' AND processed = 0",
     )
-    .bind(now())
-    .bind(reason)
     .bind(id)
     .execute(executor)
     .await?;
     Ok(())
 }
 
+/// Shared fail-path UPDATE plus linked-reminder retraction.
+async fn mark_callback_failed(
+    executor: &mut sqlx::SqliteConnection,
+    id: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE callbacks SET status = 'failed', resolved_at = ?, fail_reason = ? WHERE id = ?",
+    )
+    .bind(now())
+    .bind(reason)
+    .bind(id)
+    .execute(&mut *executor)
+    .await?;
+    retract_callback_reminder(executor, id).await
+}
+
 pub async fn fail_callback(pool: &SqlitePool, id: &str, reason: &str) -> Result<(), sqlx::Error> {
-    mark_callback_failed(pool, id, reason).await
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    mark_callback_failed(&mut tx, id, reason).await?;
+    tx.commit().await
 }
 
 /// Callbacks this agent must fulfill; blocks termination while pending.
@@ -401,6 +548,16 @@ pub async fn list_outbound_pending_callbacks(
     pool: &SqlitePool,
     from_agent: &str,
 ) -> Result<Vec<OutboundPendingCallback>, sqlx::Error> {
+    list_outbound_pending_callbacks_with_executor(pool, from_agent).await
+}
+
+async fn list_outbound_pending_callbacks_with_executor<'e, E>(
+    executor: E,
+    from_agent: &str,
+) -> Result<Vec<OutboundPendingCallback>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     // Union: pending rows + fulfilled rows whose response message is still
     // unprocessed in the caller's inbox — both are open to the caller.
     let rows: Vec<(String, Option<String>, Option<String>, Option<String>, i64, i64, Option<i64>, Option<String>, Option<String>, i64)> = sqlx::query_as(
@@ -425,7 +582,7 @@ pub async fn list_outbound_pending_callbacks(
     )
     .bind(from_agent)
     .bind(from_agent)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     Ok(rows
         .into_iter()
@@ -533,7 +690,7 @@ pub async fn fail_pending_obligations(
     reason: ObligationFailReason,
     interrupt_map: &crate::InterruptMap,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     // Read obligations inside the transaction to avoid races.
     let obligations: Vec<Callback> = sqlx::query_as::<_, CallbackRow>(&format!(
@@ -547,13 +704,16 @@ pub async fn fail_pending_obligations(
     .map(row_to_callback)
     .collect();
 
+    #[cfg(test)]
+    test_hooks::pause_after_failure_read("fail_pending_obligations").await;
+
     if obligations.is_empty() {
         tx.commit().await?;
         return Ok(obligations);
     }
 
     for callback in &obligations {
-        mark_callback_failed(&mut *tx, &callback.id, reason.as_str()).await?;
+        mark_callback_failed(&mut tx, &callback.id, reason.as_str()).await?;
 
         // Inbox notify agent askers only; user/system askers have no inbox
         // (user askers get `UserCallbackFailed` SSE from the lifecycle layer).
@@ -597,7 +757,7 @@ pub async fn fail_outgoing_asks(
     pool: &SqlitePool,
     dead_agent_id: &str,
 ) -> Result<Vec<Callback>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     let asks: Vec<Callback> = sqlx::query_as::<_, CallbackRow>(&format!(
         "SELECT {CALLBACK_COLUMNS}
@@ -610,13 +770,16 @@ pub async fn fail_outgoing_asks(
     .map(row_to_callback)
     .collect();
 
+    #[cfg(test)]
+    test_hooks::pause_after_failure_read("fail_outgoing_asks").await;
+
     if asks.is_empty() {
         tx.commit().await?;
         return Ok(asks);
     }
 
     for callback in &asks {
-        mark_callback_failed(&mut *tx, &callback.id, ASKER_TERMINATED_REASON).await?;
+        mark_callback_failed(&mut tx, &callback.id, ASKER_TERMINATED_REASON).await?;
 
         if let Some(to) = &callback.to_agent {
             let msg_id = new_id();
@@ -647,7 +810,7 @@ pub async fn fail_awaiting_user_callbacks(
     pool: &SqlitePool,
     agent_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let ids: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM callbacks
          WHERE sender_kind = 'agent' AND sender_id = ? AND to_agent IS NULL AND status = 'pending'",
@@ -655,8 +818,12 @@ pub async fn fail_awaiting_user_callbacks(
     .bind(agent_id)
     .fetch_all(&mut *tx)
     .await?;
+
+    #[cfg(test)]
+    test_hooks::pause_after_failure_read("fail_awaiting_user_callbacks").await;
+
     for (id,) in &ids {
-        mark_callback_failed(&mut *tx, id, ASKER_TERMINATED_REASON).await?;
+        mark_callback_failed(&mut tx, id, ASKER_TERMINATED_REASON).await?;
     }
     tx.commit().await?;
     Ok(ids.into_iter().map(|(id,)| id).collect())
@@ -771,6 +938,7 @@ pub async fn list_callbacks_for_user(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     /// Source-level check (race not behaviorally exercisable): the asker's
     /// interrupt signal MUST precede the callback_failed INSERT — post-commit
     /// signaling lets the dispatcher consume the notice on an aborted turn.
@@ -793,5 +961,172 @@ mod tests {
             "interrupt::signal must precede the callback_failed insert \
              (signal@{signal_at} vs insert@{insert_at})"
         );
+    }
+
+    #[test]
+    fn callback_writers_take_the_lock_before_sampling_or_reading_state() {
+        let src = include_str!("callbacks.rs");
+        let ping = src
+            .split("pub async fn enqueue_callback_ping")
+            .nth(1)
+            .and_then(|body| body.split("pub async fn create_callback").next())
+            .expect("enqueue_callback_ping present");
+        assert!(
+            ping.find("BEGIN IMMEDIATE").unwrap() < ping.find("let ts = now()").unwrap(),
+            "the ping throttle timestamp must be sampled after lock acquisition"
+        );
+        for function in [
+            "fail_pending_obligations",
+            "fail_outgoing_asks",
+            "fail_awaiting_user_callbacks",
+        ] {
+            let body = src
+                .split(&format!("pub async fn {function}"))
+                .nth(1)
+                .and_then(|body| body.split("\npub async fn ").next())
+                .expect("failure writer present");
+            let lock = body
+                .find("pool.begin_with(\"BEGIN IMMEDIATE\")")
+                .expect("failure writer must take an immediate transaction");
+            let read = body
+                .find("fetch_all(&mut *tx)")
+                .expect("failure writer must read callback state through its transaction");
+            assert!(
+                lock < read,
+                "{function} must reserve the write transaction before reading callbacks"
+            );
+        }
+    }
+
+    async fn wal_pool(path: &std::path::Path, busy_timeout: std::time::Duration) -> SqlitePool {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .foreign_keys(true)
+                    .busy_timeout(busy_timeout),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn assert_failure_writer_holds_immediate_lock<F, Fut>(function: &'static str, invoke: F)
+    where
+        F: FnOnce(SqlitePool, String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), sqlx::Error>> + Send + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("callbacks.db");
+        let writer = wal_pool(&path, std::time::Duration::from_secs(5)).await;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&writer)
+            .await
+            .unwrap();
+        crate::db::run_migrations(&writer).await.unwrap();
+        let observer = wal_pool(&path, std::time::Duration::ZERO).await;
+        let asker =
+            crate::db::create_agent(&writer, "asker", None, None, None, None, None, None, false)
+                .await
+                .unwrap();
+        let responder = crate::db::create_agent(
+            &writer,
+            "responder",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        create_callback(
+            &writer,
+            &MessageSender::Agent(asker.id.clone()),
+            Some(&responder.id),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        create_callback(
+            &writer,
+            &MessageSender::Agent(responder.id.clone()),
+            None,
+            0,
+            None,
+            Some("question"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (observed, release) = test_hooks::install_failure_read_gate(function);
+        let worker = tokio::spawn(invoke(
+            writer.clone(),
+            asker.id.clone(),
+            responder.id.clone(),
+        ));
+        observed.await.unwrap();
+
+        let competing_writer = observer.begin_with("BEGIN IMMEDIATE").await;
+        assert!(
+            competing_writer.is_err(),
+            "{function} must retain its immediate write lock after selecting callbacks"
+        );
+
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+
+        let failed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM callbacks WHERE status = 'failed'")
+                .fetch_one(&observer)
+                .await
+                .unwrap();
+        assert_eq!(failed, 1, "{function} must fail its selected callback");
+    }
+
+    #[tokio::test]
+    async fn failure_writers_hold_current_callback_state_against_a_competing_ping_writer() {
+        assert_failure_writer_holds_immediate_lock(
+            "fail_pending_obligations",
+            |pool, _asker, responder| async move {
+                fail_pending_obligations(
+                    &pool,
+                    &responder,
+                    ObligationFailReason::Terminated,
+                    &std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                )
+                .await
+                .map(|_| ())
+            },
+        )
+        .await;
+        assert_failure_writer_holds_immediate_lock("fail_outgoing_asks", |pool, asker, _responder| async move {
+            fail_outgoing_asks(&pool, &asker).await.map(|_| ())
+        })
+        .await;
+        assert_failure_writer_holds_immediate_lock(
+            "fail_awaiting_user_callbacks",
+            |pool, _asker, responder| async move {
+                fail_awaiting_user_callbacks(&pool, &responder)
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await;
     }
 }

@@ -1,7 +1,7 @@
 //! send_message tool - queue messages to other agents.
 
 use super::{ToolContext, ToolResult};
-use crate::db::{self, AgentStatus, MessageSender, MessageType};
+use crate::db::{self, AgentStatus, MessageType};
 use crate::events::{self, SystemEvent};
 use genai::chat::Tool;
 use serde_json::{json, Value};
@@ -146,7 +146,7 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
         return answer_ask(ctx, cb_id, payload, &attachments, workstream.as_deref()).await;
     }
 
-    let (to_id, msg_type, urgency, cb_id) = {
+    let (to_id, msg_type, urgency, expected_wait) = {
         // Non-callback message — to_agent is required.
         let Some(to_agent) = to_agent else {
             return ToolResult::Error(
@@ -185,42 +185,27 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             db::Urgency::Normal
         };
 
-        if request_callback {
+        let expected_wait = if request_callback {
             let ping_interval = ctx.config.callback_ping_interval_secs;
-            let expected_wait = args
-                .get("expected_wait_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(ping_interval)
-                .max(ping_interval);
-            let callback = match db::create_callback(
-                ctx.pool,
-                &MessageSender::Agent(ctx.agent_id.to_string()),
-                Some(&to),
-                expected_wait,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+            Some(
+                args.get("expected_wait_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(ping_interval)
+                    .max(ping_interval),
             )
-            .await
-            {
-                Ok(cb) => cb,
-                Err(e) => return ToolResult::Error(format!("Failed to create callback: {}", e)),
-            };
-            events::emit(
-                ctx.events,
-                SystemEvent::CallbackCreated {
-                    id: callback.id.clone(),
-                    from: ctx.agent_id.to_string(),
-                    to: to.clone(),
-                },
-            );
-            (to, MessageType::CallbackRequest, urgency, Some(callback.id))
         } else {
-            (to, MessageType::Standard, urgency, None)
-        }
+            None
+        };
+        (
+            to,
+            if request_callback {
+                MessageType::CallbackRequest
+            } else {
+                MessageType::Standard
+            },
+            urgency,
+            expected_wait,
+        )
     };
 
     info!(
@@ -245,21 +230,47 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
             crate::interrupt::InterruptCause::PriorityMessage,
         );
     }
-    let created = db::create_message(
-        ctx.pool,
-        &sender,
-        &to_id,
-        msg_type.clone(),
-        urgency,
-        workstream.as_deref(),
-        payload,
-        cb_id.as_deref(),
-        attachments_opt.as_deref(),
-    )
-    .await;
+    let created = if let Some(expected_wait) = expected_wait {
+        db::create_callback_request_message(
+            ctx.pool,
+            &sender,
+            &to_id,
+            expected_wait,
+            workstream.as_deref(),
+            urgency,
+            payload,
+            attachments_opt.as_deref(),
+        )
+        .await
+        .map(|(callback, message)| (Some(callback), message))
+    } else {
+        db::create_message(
+            ctx.pool,
+            &sender,
+            &to_id,
+            msg_type.clone(),
+            urgency,
+            workstream.as_deref(),
+            payload,
+            None,
+            attachments_opt.as_deref(),
+        )
+        .await
+        .map(|message| (None, message))
+    };
 
     match created {
-        Ok(msg) => {
+        Ok((callback, msg)) => {
+            if let Some(callback) = callback {
+                events::emit(
+                    ctx.events,
+                    SystemEvent::CallbackCreated {
+                        id: callback.id,
+                        from: ctx.agent_id.to_string(),
+                        to: to_id.clone(),
+                    },
+                );
+            }
             events::emit(
                 ctx.events,
                 SystemEvent::MessageSent {
@@ -275,8 +286,8 @@ pub async fn exec(ctx: &ToolContext<'_>, args: &Value) -> ToolResult {
                 },
             );
             let mut response = json!({"status": "sent", "message_id": msg.id});
-            if let Some(ref cb) = cb_id {
-                response["callback_id"] = json!(cb);
+            if let Some(callback_id) = msg.callback_id.as_ref() {
+                response["callback_id"] = json!(callback_id);
                 response["note"] = json!("Recipient must respond with this callback_id");
             }
             ToolResult::Success(response)
@@ -478,19 +489,19 @@ mod tests {
             "exec must contain exactly one interrupt::signal call site"
         );
         assert_eq!(
-            body.matches("db::create_message(").count(),
+            body.matches("db::create_callback_request_message(").count(),
             1,
-            "exec must contain exactly one db::create_message call site"
+            "exec must contain exactly one atomic callback-request call site"
         );
         let signal_at = body
             .find("interrupt::signal(")
             .expect("exec must signal the priority interrupt");
         let create_at = body
-            .find("db::create_message(")
+            .find("let created = if")
             .expect("exec must create the message");
         assert!(
             signal_at < create_at,
-            "interrupt::signal must precede db::create_message in exec \
+            "interrupt::signal must precede message publication in exec \
              (signal@{signal_at} vs create@{create_at})"
         );
     }
