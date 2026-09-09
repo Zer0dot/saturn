@@ -61,8 +61,8 @@ pub fn id_matches_model(id: &str, name: &str) -> bool {
 ///
 /// Takes a *resolved* model string, which `[models.*]` entries and operator
 /// pins spell `adapter::model_name`. Discovered ids are bare for Anthropic but
-/// namespaced for Gemini/OpenAI, so the full name is tried before the stripped
-/// one — stripping first would make every namespaced id look undiscovered.
+/// namespaced for Gemini/OpenAI/DeepSeek, so the full name is tried before
+/// the stripped one — stripping first would make every namespaced id look undiscovered.
 pub fn find_discovered_for_model<'a>(
     models: &'a [DiscoveredModel],
     name: &str,
@@ -119,6 +119,53 @@ mod namespace_tests {
             );
         }
         assert!(find_discovered_for_model(&models, "anthropic::other").is_none());
+    }
+}
+
+#[cfg(test)]
+mod deepseek_tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_shaped_page_into_namespaced_models() {
+        let body = r#"{
+            "object": "list",
+            "data": [
+                {"id": "deepseek-chat", "object": "model", "created": 1700000000, "owned_by": "deepseek"},
+                {"id": "deepseek-reasoner", "object": "model", "created": 1700000001, "owned_by": "deepseek"}
+            ]
+        }"#;
+        let page: DeepSeekPage = serde_json::from_str(body).unwrap();
+        let models: Vec<DiscoveredModel> =
+            page.data.into_iter().map(|m| m.into_discovered()).collect();
+
+        assert_eq!(models.len(), 2);
+        // Namespaced so the id is the dispatchable genai name, like Gemini.
+        assert_eq!(models[0].id, "deepseek::deepseek-chat");
+        assert_eq!(models[0].display_name, "deepseek-chat");
+        assert_eq!(models[0].provider, ProviderName::DeepSeek);
+        // The wire shape carries no token limits; they stay unset.
+        assert_eq!(models[0].max_input_tokens, None);
+        assert_eq!(models[0].max_output_tokens, None);
+        assert_eq!(models[1].id, "deepseek::deepseek-reasoner");
+    }
+
+    #[test]
+    fn deepseek_page_without_data_parses_as_empty() {
+        // A 200 whose body omits `data` must not error; the refresh layer
+        // treats an empty fetch as "keep the previous set".
+        let page: DeepSeekPage = serde_json::from_str(r#"{"object":"list"}"#).unwrap();
+        assert!(page.data.is_empty());
+    }
+
+    #[test]
+    fn supports_discovery_and_url_cover_deepseek() {
+        assert!(supports_discovery(ProviderName::DeepSeek));
+        let config = crate::config::Config::default();
+        assert_eq!(
+            discovery_url(&config, ProviderName::DeepSeek),
+            Some("https://api.deepseek.com/v1/models")
+        );
     }
 }
 
@@ -207,6 +254,36 @@ impl GeminiPageModel {
             provider: ProviderName::Gemini,
             max_input_tokens,
             max_output_tokens: self.output_token_limit,
+        }
+    }
+}
+
+/// DeepSeek's Models API is OpenAI-shaped: `{"object":"list","data":[…]}`,
+/// unpaginated, with no display-name or token-limit fields.
+#[derive(Deserialize)]
+struct DeepSeekPage {
+    #[serde(default)]
+    data: Vec<DeepSeekPageModel>,
+}
+
+#[derive(Deserialize)]
+struct DeepSeekPageModel {
+    id: String,
+}
+
+impl DeepSeekPageModel {
+    fn into_discovered(self) -> DiscoveredModel {
+        let bare = self.id;
+        DiscoveredModel {
+            // Namespaced so the id doubles as the dispatchable genai name.
+            id: format!("deepseek::{bare}"),
+            // The wire shape has no display name; the bare id is the label.
+            display_name: bare,
+            provider: ProviderName::DeepSeek,
+            // No context-window/output fields in the response; the effective
+            // context config falls back to the global `[context]` section.
+            max_input_tokens: None,
+            max_output_tokens: None,
         }
     }
 }
@@ -365,6 +442,43 @@ pub async fn fetch_gemini_models(
     Err(format!("models API pagination exceeded {MAX_PAGES} pages"))
 }
 
+/// Fetch the DeepSeek model list from `base_url`. The endpoint is
+/// OpenAI-shaped and unpaginated, so one request is the whole list; the key
+/// rides `Authorization: Bearer`, never the query string. Same all-or-nothing
+/// contract as the other fetchers: any failure keeps the persisted set.
+pub async fn fetch_deepseek_models(
+    base_url: &str,
+    api_key: &str,
+) -> Result<DiscoveredModels, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))?;
+
+    let resp = client
+        .get(base_url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|e| format!("models request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("models API returned {}", resp.status()));
+    }
+    let page: DeepSeekPage = resp
+        .json()
+        .await
+        .map_err(|e| format!("models response malformed: {e}"))?;
+    let mut out: DiscoveredModels = Vec::new();
+    for m in page.data {
+        let model = m.into_discovered();
+        if find_discovered(&out, &model.id).is_none() {
+            out.push(model);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Deserialize)]
 struct OpenAiPage {
     #[serde(default)]
@@ -472,6 +586,7 @@ pub const DISCOVERY_PROVIDERS: &[ProviderName] = &[
     ProviderName::Anthropic,
     ProviderName::Gemini,
     ProviderName::OpenAI,
+    ProviderName::DeepSeek,
 ];
 
 /// Whether `provider` has a discovery fetcher; the rest are registry-only.
@@ -485,6 +600,7 @@ pub fn discovery_url(config: &crate::config::Config, provider: ProviderName) -> 
         ProviderName::Anthropic => Some(&config.discovery.anthropic_models_url),
         ProviderName::Gemini => Some(&config.discovery.gemini_models_url),
         ProviderName::OpenAI => Some(&config.discovery.openai_models_url),
+        ProviderName::DeepSeek => Some(&config.discovery.deepseek_models_url),
         _ => None,
     }
 }
@@ -499,11 +615,13 @@ fn refresh_lock(provider: ProviderName) -> &'static tokio::sync::Mutex<()> {
     static ANTHROPIC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static GEMINI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static OPENAI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static DEEPSEEK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static OTHER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     match provider {
         ProviderName::Anthropic => &ANTHROPIC,
         ProviderName::Gemini => &GEMINI,
         ProviderName::OpenAI => &OPENAI,
+        ProviderName::DeepSeek => &DEEPSEEK,
         _ => &OTHER,
     }
 }
@@ -525,6 +643,7 @@ pub async fn refresh_provider_models(
         ProviderName::Anthropic => fetch_anthropic_models(base_url, api_key).await,
         ProviderName::Gemini => fetch_gemini_models(base_url, api_key).await,
         ProviderName::OpenAI => fetch_openai_models(base_url, api_key).await,
+        ProviderName::DeepSeek => fetch_deepseek_models(base_url, api_key).await,
         other => {
             tracing::warn!(
                 provider = other.as_str(),

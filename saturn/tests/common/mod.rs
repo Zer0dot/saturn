@@ -113,11 +113,14 @@ async fn build_app(
     if cfg.credentials.key.is_none() {
         cfg.credentials.key = Some(TEST_CREDENTIAL_KEY.to_string());
     }
-    // Keep tests hermetic: an anthropic key POST spawns a background model
-    // discovery — never let it reach the real API. Tests that exercise
-    // discovery override this with a local mock URL.
+    // Keep tests hermetic: a key POST for a discovery-capable provider spawns
+    // a background model discovery — never let it reach the real API. Tests
+    // that exercise discovery override this with a local mock URL.
     if cfg.discovery == saturn::config::DiscoveryConfig::default() {
         cfg.discovery.anthropic_models_url = "http://127.0.0.1:1/unroutable".to_string();
+        cfg.discovery.gemini_models_url = "http://127.0.0.1:1/unroutable".to_string();
+        cfg.discovery.openai_models_url = "http://127.0.0.1:1/unroutable".to_string();
+        cfg.discovery.deepseek_models_url = "http://127.0.0.1:1/unroutable".to_string();
     }
     let pool = test_pool().await;
     let (events_tx, _) = broadcast::channel::<SystemEvent>(1024);

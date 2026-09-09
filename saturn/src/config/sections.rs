@@ -712,6 +712,10 @@ pub struct DiscoveryConfig {
     /// OpenAI Models API endpoint; unpaginated single list.
     #[serde(default = "default_openai_models_url")]
     pub openai_models_url: String,
+
+    /// DeepSeek Models API endpoint; OpenAI-shaped and unpaginated.
+    #[serde(default = "default_deepseek_models_url")]
+    pub deepseek_models_url: String,
 }
 
 impl Default for DiscoveryConfig {
@@ -720,6 +724,7 @@ impl Default for DiscoveryConfig {
             anthropic_models_url: default_anthropic_models_url(),
             gemini_models_url: default_gemini_models_url(),
             openai_models_url: default_openai_models_url(),
+            deepseek_models_url: default_deepseek_models_url(),
         }
     }
 }
@@ -734,6 +739,10 @@ fn default_gemini_models_url() -> String {
 
 fn default_openai_models_url() -> String {
     "https://api.openai.com/v1/models".into()
+}
+
+fn default_deepseek_models_url() -> String {
+    "https://api.deepseek.com/v1/models".into()
 }
 
 fn default_db_path() -> String {

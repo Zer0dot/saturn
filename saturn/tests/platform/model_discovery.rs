@@ -6,8 +6,8 @@ use axum::http::{header, Method, StatusCode};
 use saturn::config::Config;
 use saturn::events::SystemEvent;
 use saturn::model_discovery::{
-    fetch_anthropic_models, fetch_gemini_models, fetch_openai_models, find_discovered_for_model,
-    id_matches_model, refresh_provider_models, DiscoveredModel,
+    fetch_anthropic_models, fetch_deepseek_models, fetch_gemini_models, fetch_openai_models,
+    find_discovered_for_model, id_matches_model, refresh_provider_models, DiscoveredModel,
 };
 use saturn::provider_keys::ProviderName;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1806,7 +1806,7 @@ async fn discover_endpoint_requires_a_stored_key() {
         .unwrap();
 
     // 404 (not 400) for every discovery provider pins their eligibility too.
-    for provider in ["anthropic", "gemini", "openai"] {
+    for provider in ["anthropic", "gemini", "openai", "deepseek"] {
         let resp = post_json(
             app.clone(),
             &format!("/api/v1/provider-keys/{provider}/discover"),
@@ -1866,4 +1866,204 @@ async fn legacy_blob_without_provider_reads_back_as_anthropic() {
     let models = saturn::db::get_discovered_models(&pool).await.unwrap();
     assert_eq!(models.len(), 1, "legacy blob must still deserialize");
     assert_eq!(models[0].provider, ProviderName::Anthropic);
+}
+
+/// DeepSeek Models API page: OpenAI-shaped (`object: "list"`), unpaginated.
+fn deepseek_page(ids: &[&str]) -> String {
+    let data: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "object": "model",
+                "created": 1_700_000_000,
+                "owned_by": "deepseek",
+            })
+        })
+        .collect();
+    serde_json::json!({ "object": "list", "data": data }).to_string()
+}
+
+#[tokio::test]
+async fn deepseek_fetch_namespaces_ids_in_a_single_request() {
+    // `spawn_mock` serves `/v1/models`, the same path the default URL uses.
+    let (url, hits, _) =
+        spawn_mock(vec![deepseek_page(&["deepseek-chat", "deepseek-reasoner"])]).await;
+
+    let models = fetch_deepseek_models(&url, "sk-ds-test").await.unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "OpenAI-shaped list is unpaginated — one request is the whole list"
+    );
+    assert_eq!(models.len(), 2);
+    // The id must be the dispatchable genai name.
+    assert_eq!(models[0].id, "deepseek::deepseek-chat");
+    assert_eq!(models[0].display_name, "deepseek-chat");
+    assert_eq!(models[0].provider, ProviderName::DeepSeek);
+    // DeepSeek's list exposes no token limits; context config falls back to
+    // the global `[context]` section rather than a fabricated window.
+    assert_eq!(models[0].max_input_tokens, None);
+    assert_eq!(models[0].max_output_tokens, None);
+    assert_eq!(models[1].id, "deepseek::deepseek-reasoner");
+}
+
+#[tokio::test]
+async fn deepseek_fetch_sends_bearer_token_never_in_the_query() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let handle = seen.clone();
+    let body = deepseek_page(&["deepseek-chat"]);
+    let app = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(
+            move |req_headers: axum::http::HeaderMap,
+                  axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                let body = body.clone();
+                let handle = handle.clone();
+                async move {
+                    let auth = req_headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    handle.lock().unwrap().push((auth, q.unwrap_or_default()));
+                    ([(header::CONTENT_TYPE, "application/json")], body)
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    fetch_deepseek_models(&format!("http://{addr}/v1/models"), "sk-ds-secret")
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[0].0, "Bearer sk-ds-secret",
+        "key must ride the Authorization header"
+    );
+    assert!(
+        !seen[0].1.contains("sk-ds-secret"),
+        "key must never reach the query string (URLs leak into logs): {}",
+        seen[0].1
+    );
+}
+
+#[tokio::test]
+async fn deepseek_failure_is_single_request_secret_safe_and_keeps_previous_catalog() {
+    let api_key = "sk-ds-must-not-leak";
+    // DeepSeek is OpenAI-shaped, so the current-main helper is the exact wire
+    // fixture we need. Include the key in the body to prove status errors do
+    // not reflect an upstream body into logs or the public error.
+    let (url, hits, seen) = spawn_openai_mock(
+        serde_json::json!({"error": api_key}).to_string(),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    let pool = crate::common::test_pool().await;
+    let previous = vec![DiscoveredModel {
+        id: "deepseek::deepseek-old".to_string(),
+        display_name: "deepseek-old".to_string(),
+        provider: ProviderName::DeepSeek,
+        max_input_tokens: None,
+        max_output_tokens: None,
+    }];
+    saturn::db::set_discovered_models(&pool, &previous)
+        .await
+        .unwrap();
+    let store = Arc::new(std::sync::RwLock::new(previous.clone()));
+    let (events, _) = tokio::sync::broadcast::channel::<SystemEvent>(16);
+    let mut rx = events.subscribe();
+
+    let error = refresh_provider_models(
+        &pool,
+        ProviderName::DeepSeek,
+        &url,
+        api_key,
+        &store,
+        &events,
+    )
+    .await
+    .expect_err("upstream failure must surface");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "failure is not retried");
+    assert_eq!(error, "models API returned 502 Bad Gateway");
+    assert!(!error.contains(api_key), "API key leaked in error: {error}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, format!("Bearer {api_key}"));
+        assert!(!seen[0].1.contains(api_key), "API key leaked in URL query");
+    }
+    assert_eq!(*store.read().unwrap(), previous);
+    assert_eq!(
+        saturn::db::get_discovered_models(&pool).await.unwrap(),
+        previous
+    );
+    assert!(rx.try_recv().is_err(), "failed refresh must not emit");
+}
+
+#[tokio::test]
+async fn post_deepseek_key_triggers_background_refresh() {
+    let (url, hits, _) =
+        spawn_mock(vec![deepseek_page(&["deepseek-nova", "deepseek-v4-flash"])]).await;
+    let mut cfg = Config::default();
+    cfg.discovery.deepseek_models_url = url;
+    let (app, state) = crate::common::test_app_with_config_and_state(cfg).await;
+    let cookie = crate::common::make_test_cookie(&app, "deepseek-key-trigger")
+        .await
+        .unwrap();
+
+    let resp = post_json(
+        app.clone(),
+        "/api/v1/provider-keys",
+        &cookie,
+        serde_json::json!({"provider": "deepseek", "value": "sk-ds-live"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Refresh is fire-and-forget; poll until the discovered row shows up.
+    let mut found = false;
+    for _ in 0..50 {
+        let resp = get(app.clone(), "/api/v1/models", &cookie).await;
+        let body = crate::common::body_json(resp).await;
+        found = body["models"].as_array().unwrap().iter().any(|m| {
+            m["id"] == "deepseek::deepseek-nova"
+                && m["source"] == "discovered"
+                && m["dispatchable"] == true
+        });
+        if found {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 1, "key POST must fetch");
+    assert!(found, "discovered DeepSeek model must reach GET /models");
+
+    // A discovered id that is already represented by a builtin genai name
+    // enriches that row rather than adding a second picker entry.
+    let body = crate::common::body_json(get(app, "/api/v1/models", &cookie).await).await;
+    let models = body["models"].as_array().unwrap();
+    let builtin_rows: Vec<_> = models
+        .iter()
+        .filter(|m| m["id"] == "deepseek-v4-flash")
+        .collect();
+    assert_eq!(builtin_rows.len(), 1);
+    assert_eq!(builtin_rows[0]["source"], "builtin");
+    assert!(!models
+        .iter()
+        .any(|m| m["id"] == "deepseek::deepseek-v4-flash"));
+
+    // Refresh persisted both wire rows for the next process start.
+    let persisted = saturn::db::get_discovered_models(&state.pool)
+        .await
+        .unwrap();
+    assert!(persisted.iter().any(|m| m.id == "deepseek::deepseek-nova"));
+    assert!(persisted
+        .iter()
+        .any(|m| m.id == "deepseek::deepseek-v4-flash"));
 }
