@@ -35,7 +35,7 @@ fi
 echo "→ libkrunfw ${LIBKRUNFW_VERSION} (prebuilt)"
 if ! compgen -G "${PREFIX}/lib*/libkrunfw.so.*" >/dev/null; then
     tgz="${BUILD_DIR}/libkrunfw-${ARCH}.tgz"
-    curl -fL --retry 3 -o "${tgz}" \
+    curl -fL --retry 3 --retry-all-errors -o "${tgz}" \
         "https://github.com/libkrun/libkrunfw/releases/download/v${LIBKRUNFW_VERSION}/libkrunfw-${ARCH}.tgz"
     echo "${LIBKRUNFW_SHA256}  ${tgz}" | sha256sum -c -
     tar -xzf "${tgz}" -C "${PREFIX}"
@@ -59,9 +59,10 @@ fi
 echo "→ passt ${PASST_VERSION} (source)"
 passt_stamp="${BUILD_DIR}/passt.stamp"
 passt_bin="${BUILD_DIR}/passt/passt"
+# Curl's default retry set excludes transient receive failures.
 if [ ! -f "${passt_stamp}" ] || [ "$(cat "${passt_stamp}")" != "${PASST_VERSION}" ]; then
     tgz="${BUILD_DIR}/passt-src.tar.gz"
-    curl -fL --retry 3 -o "${tgz}" "${PASST_SNAPSHOT_URL}"
+    curl -fL --retry 3 --retry-all-errors -o "${tgz}" "${PASST_SNAPSHOT_URL}"
     echo "${PASST_SNAPSHOT_SHA256}  ${tgz}" | sha256sum -c -
     rm -rf "${BUILD_DIR}/passt-src" "${BUILD_DIR}/passt"
     mkdir -p "${BUILD_DIR}/passt-src"
@@ -129,11 +130,11 @@ echo "→ licenses + manifest"
 # Fetched at the pinned ref, not copied from the clone: on a warm prefix cache
 # the libkrun build (and its clone) is skipped entirely.
 libkrun_repo_path="${LIBKRUN_REPO#https://github.com/}"
-curl -fL --retry 3 -o "${APPDIR}/usr/share/licenses/libkrun/LICENSE" \
+curl -fL --retry 3 --retry-all-errors -o "${APPDIR}/usr/share/licenses/libkrun/LICENSE" \
     "https://raw.githubusercontent.com/${libkrun_repo_path}/${LIBKRUN_REF}/LICENSE"
-curl -fL --retry 3 -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
+curl -fL --retry 3 --retry-all-errors -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
     "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE" ||
-    curl -fL --retry 3 -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
+    curl -fL --retry 3 --retry-all-errors -o "${APPDIR}/usr/share/licenses/libkrunfw/LICENSE" \
         "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE-GPL-2.0-only"
 # passt LICENSES from the extracted source tree (present on a cold build; on a
 # warm passt cache the tree may be gone, so tolerate absence).
@@ -183,10 +184,10 @@ done
 
 echo "→ appimagetool"
 tool="${BUILD_DIR}/appimagetool"
-[ -x "${tool}" ] || { curl -fL --retry 3 -o "${tool}" "${APPIMAGETOOL_URL}" && chmod +x "${tool}"; }
+[ -x "${tool}" ] || { curl -fL --retry 3 --retry-all-errors -o "${tool}" "${APPIMAGETOOL_URL}" && chmod +x "${tool}"; }
 runtime="${BUILD_DIR}/runtime-${ARCH}"
 if [ ! -f "${runtime}" ]; then
-    curl -fL --retry 3 -o "${runtime}" "${TYPE2_RUNTIME_URL}"
+    curl -fL --retry 3 --retry-all-errors -o "${runtime}" "${TYPE2_RUNTIME_URL}"
 fi
 echo "${TYPE2_RUNTIME_SHA256}  ${runtime}" | sha256sum -c -
 ARCH="${ARCH}" "${tool}" --appimage-extract-and-run --runtime-file "${runtime}" \

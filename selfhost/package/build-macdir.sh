@@ -76,7 +76,7 @@ stage_libkrunfw() {
     echo "→ libkrunfw ${LIBKRUNFW_VERSION} (prebuilt kernel.c → dylib)"
     if compgen -G "${PREFIX}/lib/${KRUNFW_DYLIB}" >/dev/null; then return 0; fi
     local tgz="${BUILD_DIR}/libkrunfw-prebuilt-${MAC_ARCH}.tgz"
-    [ -f "${tgz}" ] || curl -fL --retry 3 -o "${tgz}" "${LIBKRUNFW_PREBUILT_URL}"
+    [ -f "${tgz}" ] || curl -fL --retry 3 --retry-all-errors -o "${tgz}" "${LIBKRUNFW_PREBUILT_URL}"
     verify_sha256 "${tgz}" "${LIBKRUNFW_PREBUILT_SHA256}"
     rm -rf "${BUILD_DIR}/libkrunfw-src"
     mkdir -p "${BUILD_DIR}/libkrunfw-src"
@@ -130,7 +130,7 @@ stage_gvproxy() {
     echo "→ gvproxy ${GVPROXY_VERSION} (prebuilt)"
     local bin="${BUILD_DIR}/gvproxy"
     if [ -x "${bin}" ]; then return 0; fi
-    curl -fL --retry 3 -o "${bin}" "${GVPROXY_URL}"
+    curl -fL --retry 3 --retry-all-errors -o "${bin}" "${GVPROXY_URL}"
     verify_sha256 "${bin}" "${GVPROXY_SHA256}"
     chmod +x "${bin}"
 }
@@ -149,7 +149,7 @@ stage_e2fsprogs() {
     if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${E2FSPROGS_VERSION}" ] &&
         [ -f "${built}" ] && [ -f "${fsck}" ] && [ -f "${resize}" ]; then return 0; fi
     local tgz="${BUILD_DIR}/e2fsprogs-${E2FSPROGS_VERSION}.tar.gz"
-    [ -f "${tgz}" ] || curl -fL --retry 3 -o "${tgz}" "${E2FSPROGS_URL}"
+    [ -f "${tgz}" ] || curl -fL --retry 3 --retry-all-errors -o "${tgz}" "${E2FSPROGS_URL}"
     verify_sha256 "${tgz}" "${E2FSPROGS_SHA256}"
     rm -rf "${BUILD_DIR}/e2fsprogs-src" "${BUILD_DIR}/e2fsprogs-build"
     mkdir -p "${BUILD_DIR}/e2fsprogs-src" "${BUILD_DIR}/e2fsprogs-build"
@@ -282,17 +282,17 @@ stage_linkage_and_sign() {
 stage_licenses() {
     echo "→ licenses + manifest"
     local repo_path="${LIBKRUN_REPO#https://github.com/}"
-    curl -fL --retry 3 -o "${DIST}/share/licenses/libkrun/LICENSE" \
+    curl -fL --retry 3 --retry-all-errors -o "${DIST}/share/licenses/libkrun/LICENSE" \
         "https://raw.githubusercontent.com/${repo_path}/${LIBKRUN_REF}/LICENSE"
     # libkrunfw ships its GPL license in the prebuilt tarball (kernel is GPL).
     if [ -f "${BUILD_DIR}/libkrunfw-src/LICENSE-GPL-2.0-only" ]; then
         cp "${BUILD_DIR}/libkrunfw-src/LICENSE-GPL-2.0-only" \
             "${DIST}/share/licenses/libkrunfw/LICENSE-GPL-2.0-only"
     else
-        curl -fL --retry 3 -o "${DIST}/share/licenses/libkrunfw/LICENSE-GPL-2.0-only" \
+        curl -fL --retry 3 --retry-all-errors -o "${DIST}/share/licenses/libkrunfw/LICENSE-GPL-2.0-only" \
             "https://raw.githubusercontent.com/libkrun/libkrunfw/v${LIBKRUNFW_VERSION}/LICENSE-GPL-2.0-only"
     fi
-    curl -fL --retry 3 -o "${DIST}/share/licenses/gvproxy/LICENSE" \
+    curl -fL --retry 3 --retry-all-errors -o "${DIST}/share/licenses/gvproxy/LICENSE" \
         "https://raw.githubusercontent.com/containers/gvisor-tap-vsock/${GVPROXY_VERSION}/LICENSE"
     if [ -f "${BUILD_DIR}/e2fsprogs-src/NOTICE" ]; then
         cp "${BUILD_DIR}/e2fsprogs-src/NOTICE" "${DIST}/share/licenses/e2fsprogs/NOTICE"
