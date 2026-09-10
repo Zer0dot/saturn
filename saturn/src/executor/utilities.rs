@@ -91,13 +91,15 @@ pub fn provider_chat_options(
     }
     match crate::config::parse_reasoning_effort(effort) {
         Some(e) => {
-            // xhigh/max are Anthropic-only tiers; OpenAI-family adapters
-            // forward the keyword raw (400 risk) — clamp elsewhere to high.
+            // Only adapters with extended effort tiers may receive xhigh/max.
             use genai::adapter::AdapterKind;
             use genai::chat::ReasoningEffort;
-            let anthropic = matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic));
+            let extended_effort = matches!(
+                AdapterKind::from_model(model),
+                Ok(AdapterKind::Anthropic | AdapterKind::OpenAIResp)
+            );
             let e = match e {
-                ReasoningEffort::XHigh | ReasoningEffort::Max if !anthropic => {
+                ReasoningEffort::XHigh | ReasoningEffort::Max if !extended_effort => {
                     ReasoningEffort::High
                 }
                 e => e,
@@ -1137,11 +1139,28 @@ mod tests {
     }
 
     #[test]
-    fn xhigh_and_max_clamp_to_high_outside_anthropic() {
+    fn xhigh_and_max_are_retained_only_for_extended_effort_adapters() {
         use genai::chat::ReasoningEffort;
-        // Anthropic-only tiers must not reach OpenAI-family adapters raw.
-        // "openai::kimi-k3" is the real dispatch string (registry genai_name).
-        for effort in ["xhigh", "max"] {
+
+        for (effort, expected) in [
+            ("xhigh", ReasoningEffort::XHigh),
+            ("max", ReasoningEffort::Max),
+        ] {
+            let codex = provider_chat_options(
+                effort,
+                Some(ProviderName::OpenAI),
+                false,
+                "openai_resp::gpt-5.5",
+            );
+            assert_eq!(
+                codex
+                    .reasoning_effort
+                    .as_ref()
+                    .map(ReasoningEffort::variant_name),
+                Some(expected.variant_name()),
+                "Codex must retain {effort}"
+            );
+
             for model in ["kimi-k3", "openai::kimi-k3"] {
                 let kimi = provider_chat_options(effort, Some(ProviderName::Moonshot), true, model);
                 assert!(
@@ -1150,20 +1169,73 @@ mod tests {
                 );
             }
         }
-        // Non-shim Anthropic models keep the requested tier (genai's adapter
-        // downgrades per model capability itself).
+
         let opus = provider_chat_options("xhigh", None, false, "claude-opus-4-8");
         assert!(matches!(
             opus.reasoning_effort,
             Some(ReasoningEffort::XHigh)
         ));
-        // Shim models route it through output_config.effort instead.
         let fable = provider_chat_options("max", None, false, "claude-fable-5");
         assert_eq!(
             fable.extra_body.as_ref().unwrap()["output_config"]["effort"],
             "max"
         );
         assert!(fable.reasoning_effort.is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_wire_request_carries_extended_reasoning_effort() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "resp_1",
+                "status": "completed",
+                "model": "gpt-5.5",
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "ok"}],
+                }],
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        let model = "openai_resp::gpt-5.5";
+
+        for effort in ["xhigh", "max"] {
+            let opts = provider_chat_options(effort, Some(ProviderName::OpenAI), false, model);
+            client
+                .exec_chat(
+                    model,
+                    genai::chat::ChatRequest::from_user("hi"),
+                    Some(&opts),
+                )
+                .await
+                .expect("mock Codex request should succeed");
+        }
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        for (request, effort) in received.iter().zip(["xhigh", "max"]) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["model"], "gpt-5.5");
+            assert_eq!(body["reasoning"]["effort"], effort);
+            assert_eq!(body["reasoning"]["summary"], "detailed");
+        }
     }
 
     #[test]
