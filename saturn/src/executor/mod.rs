@@ -273,6 +273,8 @@ pub enum ExecutorError {
     NoMessage,
     #[error("Tool error: {0}")]
     Tool(String),
+    #[error("{0}")]
+    Attachment(String),
     #[error("Compaction error: {0}")]
     Compaction(#[from] context::CompactionError),
     /// Pre-LLM gate: no BYOK key; dispatcher flips the agent to `Errored`.
@@ -285,6 +287,12 @@ pub enum ExecutorError {
     /// No-End stream past the retry budget; halts like any exhausted budget.
     #[error("stream ended without a completion event after {attempts} attempts")]
     StreamTruncated { attempts: u32 },
+}
+
+impl From<message_builder::AttachmentError> for ExecutorError {
+    fn from(error: message_builder::AttachmentError) -> Self {
+        Self::Attachment(error.to_string())
+    }
 }
 
 impl ExecutorContext {
@@ -306,8 +314,9 @@ impl ExecutorContext {
 
         let batch = self.fetch_message_and_setup(&agent).await?;
 
-        let (history, token_count) =
-            context::get_history_with_token_count(&self.pool, &agent.id).await?;
+        let (mut history, _) = context::get_history_with_token_count(&self.pool, &agent.id).await?;
+        self.normalize_history_for_provider(&agent.id, &mut history);
+        let token_count = context::count_history_tokens(&history);
         let history = self
             .pre_turn_compaction(&agent.id, history, token_count)
             .await?;

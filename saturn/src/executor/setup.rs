@@ -91,7 +91,7 @@ impl ExecutorContext {
                 .ephemeral_parent_id
                 .as_ref()
                 .and(agent.spawn_callback_id.as_deref());
-            let user_parts = build_user_content(&message, &sender_title, spawn_ask);
+            let user_parts = build_user_content(&message, &sender_title, spawn_ask)?;
             items.push(BatchItem {
                 message,
                 user_parts,

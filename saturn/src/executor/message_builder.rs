@@ -6,7 +6,19 @@
 use crate::db::{Agent, AttachedSkill, Message, MessageSender, MessageType};
 use crate::github_app::GithubAuth;
 use genai::chat::{ChatMessage, ChatRole, ContentPart, MessageContent, ToolCall, ToolResponse};
-use tracing::{debug, warn};
+use tracing::debug;
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum AttachmentError {
+    #[error("Anthropic cannot read attachment '{name}' ({content_type}): only images, UTF-8 text, and genuine PDF files are supported; remove this message, convert the attachment to text or PDF, resend it, then retry the agent")]
+    UnsupportedAnthropic { name: String, content_type: String },
+    #[error("attachment '{path}' could not be read: {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
 
 /// Builds the SKILLS section from the agent's *attached* skills. Always
 /// renders (canvas-catalog pointer + authoring nudge even at zero attached);
@@ -404,7 +416,7 @@ pub(super) fn build_user_content(
     message: &Message,
     sender_title: &str,
     spawn_callback_id: Option<&str>,
-) -> Vec<ContentPart> {
+) -> Result<Vec<ContentPart>, AttachmentError> {
     use chrono::{Local, TimeZone};
 
     let sender_line = match &message.sender {
@@ -480,7 +492,7 @@ pub(super) fn build_user_content(
 
     let attachments = message.attachments.as_deref().unwrap_or(&[]);
     if attachments.is_empty() {
-        return vec![ContentPart::Text(text)];
+        return Ok(vec![ContentPart::Text(text)]);
     }
 
     let has_markers =
@@ -502,7 +514,7 @@ pub(super) fn build_user_content(
                     }
                     // Markers are 1-indexed.
                     if n >= 1 && n <= attachments.len() {
-                        result_parts.extend(resolve_attachment(&attachments[n - 1]));
+                        result_parts.extend(resolve_attachment(&attachments[n - 1])?);
                     }
                     pos = abs_start + end + 1;
                 } else {
@@ -517,33 +529,26 @@ pub(super) fn build_user_content(
                 break;
             }
         }
-        result_parts
+        Ok(result_parts)
     } else {
         // No markers — append all attachments after text
         let mut parts = vec![ContentPart::Text(text)];
         for path_str in attachments {
-            parts.extend(resolve_attachment(path_str));
+            parts.extend(resolve_attachment(path_str)?);
         }
-        parts
+        Ok(parts)
     }
 }
 
 /// Resolve an attachment path to LLM-ready content parts.
-///
-/// Empty `Vec` on read failure (logged at `warn`) so callers can extend
-/// their accumulator unconditionally without breaking message assembly.
-fn resolve_attachment(path_str: &str) -> Vec<ContentPart> {
+fn resolve_attachment(path_str: &str) -> Result<Vec<ContentPart>, AttachmentError> {
     let path = std::path::Path::new(path_str);
-    match crate::tools::read_file::read_as_content_parts(path) {
-        Ok(file_parts) => {
-            debug!(path = %path_str, "Resolved attachment");
-            file_parts
-        }
-        Err(e) => {
-            warn!(path = %path_str, error = %e, "Failed to read attachment");
-            Vec::new()
-        }
-    }
+    crate::tools::read_file::read_as_content_parts(path)
+        .inspect(|_| debug!(path = %path_str, "Resolved attachment"))
+        .map_err(|source| AttachmentError::Read {
+            path: path_str.to_string(),
+            source,
+        })
 }
 
 /// Build an assistant message containing text + tool_use blocks and optional reasoning.
@@ -617,63 +622,37 @@ pub(super) fn strip_binary_parts(msg: &ChatMessage, paths: &[String]) -> ChatMes
 
 /// Build the two `ChatMessage`s a binary-bearing user turn needs: history
 /// (binaries → filename placeholders, never base64) and outgoing (kept for
-/// adapters that accept them, else degraded via `degrade_unsupported_binaries`).
-/// Centralizes both live-binary call sites so they can't drift — degrading
-/// before stripping, or persisting the degraded copy, would corrupt history
-/// reload. `strip_labels`/`source_paths` positionally match history labels
-/// and each binary's on-disk path.
+/// adapters that accept them, else prepared for that provider).
 pub(super) fn split_binary_message(
     parts: Vec<ContentPart>,
     model: &str,
     uploads_dir: &str,
     strip_labels: &[String],
     source_paths: &[String],
-) -> (ChatMessage, ChatMessage) {
+) -> Result<(ChatMessage, ChatMessage), AttachmentError> {
     let history = strip_binary_parts(
         &ChatMessage::user(MessageContent::from_parts(parts.clone())),
         strip_labels,
     );
-    let outgoing = ChatMessage::user(MessageContent::from_parts(degrade_unsupported_binaries(
+    let outgoing = ChatMessage::user(MessageContent::from_parts(prepare_binaries_for_provider(
         parts,
         model,
         uploads_dir,
         source_paths,
-    )));
-    (history, outgoing)
+    )?));
+    Ok((history, outgoing))
 }
 
-/// Replace binary parts a model can't ingest with a text reference carrying
-/// the file's path; Anthropic/Gemini targets pass everything through untouched.
-///
-/// genai's OpenAI-compatible adapters (OpenAI, Kimi, Groq, xAI, etc.) reject
-/// non-image/audio `Binary` parts with a 400 (only Anthropic/Gemini inline
-/// natively); text-only models (DeepSeek) reject images/audio too. Degrade to
-/// text in both cases, never via `read_upload` (loops).
-///
-/// `source_paths` positionally gives each `Binary`'s on-disk path (image/
-/// audio included in the count). A caller-known path (e.g. a `read_file`
-/// target) wins over reconstructing under `uploads_dir` by name; pass
-/// `&[]` to always resolve by name (uploads' stored names are unique).
-pub(super) fn degrade_unsupported_binaries(
+/// Prepare live binary parts for the selected provider before any request.
+pub(super) fn prepare_binaries_for_provider(
     parts: Vec<ContentPart>,
     model: &str,
     uploads_dir: &str,
     source_paths: &[String],
-) -> Vec<ContentPart> {
+) -> Result<Vec<ContentPart>, AttachmentError> {
     use genai::adapter::AdapterKind;
+    let adapter = AdapterKind::from_model(model).ok();
     let media_ok = crate::config::model_supports_images(model);
-    // Only Anthropic/Gemini inline documents natively; everywhere else they
-    // degrade. A text-only model never short-circuits — its media degrades too.
-    if media_ok
-        && matches!(
-            AdapterKind::from_model(model),
-            Ok(AdapterKind::Anthropic) | Ok(AdapterKind::Gemini)
-        )
-    {
-        return parts;
-    }
-    // `bin_idx` advances on every Binary part (not just degraded ones) so it
-    // stays aligned with `source_paths`, which carries one entry per binary.
     let mut bin_idx = 0;
     parts
         .into_iter()
@@ -681,15 +660,119 @@ pub(super) fn degrade_unsupported_binaries(
             ContentPart::Binary(binary) => {
                 let source = source_paths.get(bin_idx).map(String::as_str);
                 bin_idx += 1;
-                if media_ok && (binary.is_image() || binary.is_audio()) {
-                    ContentPart::Binary(binary)
-                } else {
-                    ContentPart::Text(unsupported_binary_reference(&binary, uploads_dir, source))
+                match adapter {
+                    Some(AdapterKind::Anthropic) => prepare_anthropic_binary(binary),
+                    Some(AdapterKind::Gemini) if media_ok => Ok(ContentPart::Binary(binary)),
+                    _ if media_ok && (binary.is_image() || binary.is_audio()) => {
+                        Ok(ContentPart::Binary(binary))
+                    }
+                    _ => Ok(ContentPart::Text(unsupported_binary_reference(
+                        &binary,
+                        uploads_dir,
+                        source,
+                    ))),
                 }
             }
-            other => other,
+            other => Ok(other),
         })
         .collect()
+}
+
+fn prepare_anthropic_binary(
+    mut binary: genai::chat::Binary,
+) -> Result<ContentPart, AttachmentError> {
+    use base64::Engine as _;
+    use genai::chat::BinarySource;
+
+    let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
+    match &binary.source {
+        BinarySource::Url(_) if binary.is_image() || binary.is_pdf() => {
+            Ok(ContentPart::Binary(binary))
+        }
+        BinarySource::Url(_) => Err(AttachmentError::UnsupportedAnthropic {
+            name,
+            content_type: binary.content_type,
+        }),
+        BinarySource::Base64(encoded) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map_err(|_| AttachmentError::UnsupportedAnthropic {
+                    name: name.clone(),
+                    content_type: binary.content_type.clone(),
+                })?;
+            if is_pdf_bytes(&bytes) {
+                binary.content_type = "application/pdf".to_string();
+                return Ok(ContentPart::Binary(binary));
+            }
+            if binary.is_image() {
+                return Ok(ContentPart::Binary(binary));
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if !text.contains('\0') {
+                    return Ok(ContentPart::Text(format_text_attachment(&name, text)));
+                }
+            }
+            Err(AttachmentError::UnsupportedAnthropic {
+                name,
+                content_type: binary.content_type,
+            })
+        }
+    }
+}
+
+fn is_pdf_bytes(bytes: &[u8]) -> bool {
+    let header_end = bytes.len().min(1024);
+    let has_header = bytes[..header_end].windows(8).any(|w| {
+        w[0..5] == *b"%PDF-" && w[5].is_ascii_digit() && w[6] == b'.' && w[7].is_ascii_digit()
+    });
+    let trailer_start = bytes.len().saturating_sub(1024);
+    has_header && bytes[trailer_start..].windows(5).any(|w| w == b"%%EOF")
+}
+
+fn format_text_attachment(name: &str, text: &str) -> String {
+    format!("\n--- File: {name} ---\n{text}\n--- End file ---")
+}
+
+/// Make replayed history safe for Anthropic without leaving legacy binary
+/// rows able to poison every retry. Unsupported bytes become an explicit
+/// history marker; UTF-8 and genuine PDFs retain their content.
+pub(super) fn normalize_replayed_binaries_for_provider(
+    messages: &mut [ChatMessage],
+    model: &str,
+) -> usize {
+    use genai::adapter::AdapterKind;
+    if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
+        return 0;
+    }
+    let mut replaced = 0;
+    for message in messages {
+        let parts = std::mem::take(&mut message.content).into_parts();
+        let normalized: Vec<ContentPart> = parts
+            .into_iter()
+            .map(|part| match part {
+                ContentPart::Binary(binary) => match prepare_anthropic_binary(binary) {
+                    Ok(part) => part,
+                    Err(err) => {
+                        replaced += 1;
+                        ContentPart::Text(format!("[Historical attachment unavailable: {err}]"))
+                    }
+                },
+                other => other,
+            })
+            .collect();
+        message.content = MessageContent::from_parts(normalized);
+    }
+    replaced
+}
+
+#[cfg(test)]
+fn prepare_binaries_for_test(
+    parts: Vec<ContentPart>,
+    model: &str,
+    uploads_dir: &str,
+    source_paths: &[String],
+) -> Vec<ContentPart> {
+    prepare_binaries_for_provider(parts, model, uploads_dir, source_paths).unwrap()
 }
 
 /// Build the binary text stand-in: name, content type, absolute path
@@ -1771,6 +1854,19 @@ mod tests {
         ))
     }
 
+    fn pdf_part(name: &str) -> ContentPart {
+        use base64::Engine as _;
+        use genai::chat::Binary;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+            "../../tests/fixtures/anthropic_attachments/minimal.pdf"
+        ));
+        ContentPart::Binary(Binary::from_base64(
+            "application/pdf",
+            encoded,
+            Some(name.to_string()),
+        ))
+    }
+
     fn is_binary(part: &ContentPart) -> bool {
         matches!(part, ContentPart::Binary(_))
     }
@@ -1787,7 +1883,7 @@ mod tests {
             ContentPart::Text("see attached".into()),
             binary_part("application/pdf", "report.pdf"),
         ];
-        let out = degrade_unsupported_binaries(
+        let out = prepare_binaries_for_test(
             parts,
             "openai::kimi-k2.6",
             &dir.path().to_string_lossy(),
@@ -1818,7 +1914,7 @@ mod tests {
     fn openai_adapter_uses_generic_hint_for_non_pdf_binary() {
         // Non-PDF documents can't use pdftotext; the hint stays generic.
         let parts = vec![binary_part("application/octet-stream", "data.bin")];
-        let out = degrade_unsupported_binaries(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
+        let out = prepare_binaries_for_test(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
         let t = match &out[0] {
             ContentPart::Text(t) => t,
             other => panic!("expected text reference, got {other:?}"),
@@ -1836,7 +1932,7 @@ mod tests {
         std::fs::write(dir.path().join("shot.png"), b"PNG").unwrap();
         let abs = std::fs::canonicalize(dir.path().join("shot.png")).unwrap();
         let parts = vec![binary_part("image/png", "shot.png")];
-        let out = degrade_unsupported_binaries(
+        let out = prepare_binaries_for_test(
             parts,
             "deepseek::deepseek-v4-flash",
             &dir.path().to_string_lossy(),
@@ -1858,7 +1954,7 @@ mod tests {
     fn text_only_model_degrades_audio_too() {
         let parts = vec![binary_part("audio/wav", "clip.wav")];
         let out =
-            degrade_unsupported_binaries(parts, "deepseek::deepseek-v4-pro", "/no/such/dir", &[]);
+            prepare_binaries_for_test(parts, "deepseek::deepseek-v4-pro", "/no/such/dir", &[]);
         let t = match &out[0] {
             ContentPart::Text(t) => t,
             other => panic!("expected text reference, got {other:?}"),
@@ -1880,7 +1976,7 @@ mod tests {
             binary_part("image/png", "shot.png"),
             binary_part("application/pdf", "doc.pdf"),
         ];
-        let out = degrade_unsupported_binaries(
+        let out = prepare_binaries_for_test(
             parts,
             "deepseek::deepseek-v4-flash",
             "",
@@ -1905,7 +2001,7 @@ mod tests {
     fn vision_capable_openai_adapter_still_passes_images_through() {
         // Only text-only models degrade media; Kimi keeps the image part.
         let parts = vec![binary_part("image/png", "shot.png")];
-        let out = degrade_unsupported_binaries(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
+        let out = prepare_binaries_for_test(parts, "openai::kimi-k2.6", "/no/such/dir", &[]);
         assert!(is_binary(&out[0]), "image passes through on a vision model");
     }
 
@@ -1926,7 +2022,7 @@ mod tests {
             binary_part("application/pdf", "doc.pdf"),
         ];
         // source_paths is 1:1 with binary parts: [image, pdf].
-        let out = degrade_unsupported_binaries(
+        let out = prepare_binaries_for_test(
             parts,
             "openai::kimi-k2.6",
             "",
@@ -1957,7 +2053,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("it's.pdf"), b"%PDF-1.4 fake").unwrap();
         let parts = vec![binary_part("application/pdf", "it's.pdf")];
-        let out = degrade_unsupported_binaries(
+        let out = prepare_binaries_for_test(
             parts,
             "openai::kimi-k2.6",
             &dir.path().to_string_lossy(),
@@ -1985,7 +2081,7 @@ mod tests {
         let decoy_abs = std::fs::canonicalize(uploads.path().join("report.pdf")).unwrap();
 
         let parts = vec![binary_part("application/pdf", "report.pdf")];
-        let out = degrade_unsupported_binaries(
+        let out = prepare_binaries_for_test(
             parts,
             "openai::kimi-k2.6",
             &uploads.path().to_string_lossy(),
@@ -2018,7 +2114,8 @@ mod tests {
             &dir.path().to_string_lossy(),
             &["report.pdf".to_string()],
             &[],
-        );
+        )
+        .unwrap();
         // History: a placeholder, no binary, no extraction hint (just the label).
         let h = match history.content.parts().first() {
             Some(ContentPart::Text(t)) => t.clone(),
@@ -2055,7 +2152,7 @@ mod tests {
             ContentPart::Text("\n--- File: notes.md ---\nhello\n--- End file ---".to_string()),
             binary_part("image/png", "img.png"),
         ];
-        let (history, _) = split_binary_message(parts, "claude-opus-4-8", "", &[], &[]);
+        let (history, _) = split_binary_message(parts, "claude-opus-4-8", "", &[], &[]).unwrap();
         let texts: Vec<&str> = history
             .content
             .parts()
@@ -2078,14 +2175,15 @@ mod tests {
     fn split_binary_message_keeps_binary_outgoing_for_anthropic() {
         // Anthropic ingests documents natively — the outgoing copy keeps the
         // binary, while history still stores the stripped placeholder.
-        let parts = vec![binary_part("application/pdf", "report.pdf")];
+        let parts = vec![pdf_part("report.pdf")];
         let (history, outgoing) = split_binary_message(
             parts,
             "claude-opus-4-8",
             "",
             &["report.pdf".to_string()],
             &[],
-        );
+        )
+        .unwrap();
         assert!(
             !history.content.parts().iter().any(is_binary),
             "history is always stripped"
@@ -2104,19 +2202,37 @@ mod tests {
             binary_part("image/png", "shot.png"),
             binary_part("audio/mpeg", "clip.mp3"),
         ];
-        let out = degrade_unsupported_binaries(parts, "openai::kimi-k2.6", "", &[]);
+        let out = prepare_binaries_for_test(parts, "openai::kimi-k2.6", "", &[]);
         assert!(is_binary(&out[0]));
         assert!(is_binary(&out[1]));
     }
 
     #[test]
-    fn anthropic_and_gemini_pass_document_binaries_through() {
-        // Both inline arbitrary documents natively — a PDF must survive.
-        for model in ["claude-opus-4-8", "gemini-2.5-pro"] {
-            let parts = vec![binary_part("application/pdf", "report.pdf")];
-            let out = degrade_unsupported_binaries(parts, model, "", &[]);
-            assert!(is_binary(&out[0]), "expected binary preserved for {model}");
-        }
+    fn anthropic_and_gemini_pass_pdf_binaries_through() {
+        let anthropic =
+            prepare_binaries_for_provider(vec![pdf_part("report.pdf")], "claude-opus-4-8", "", &[])
+                .unwrap();
+        assert!(is_binary(&anthropic[0]));
+
+        let gemini = prepare_binaries_for_test(
+            vec![binary_part("application/pdf", "report.pdf")],
+            "gemini-2.5-pro",
+            "",
+            &[],
+        );
+        assert!(is_binary(&gemini[0]));
+    }
+
+    #[test]
+    fn anthropic_preserves_images_before_utf8_fallback() {
+        let prepared = prepare_binaries_for_provider(
+            vec![binary_part("image/png", "shot.png")],
+            "claude-opus-4-8",
+            "",
+            &[],
+        )
+        .unwrap();
+        assert!(is_binary(&prepared[0]));
     }
 
     #[test]
@@ -2124,7 +2240,202 @@ mod tests {
         // When the adapter can't be determined, a reference is safer than a
         // hard 400 from an unknown provider.
         let parts = vec![binary_part("application/pdf", "report.pdf")];
-        let out = degrade_unsupported_binaries(parts, "::totally-unknown-model", "", &[]);
+        let out = prepare_binaries_for_test(parts, "::totally-unknown-model", "", &[]);
         assert!(matches!(&out[0], ContentPart::Text(_)));
+    }
+    fn attachment_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/anthropic_attachments")
+            .join(name)
+    }
+
+    async fn mock_anthropic_client() -> (wiremock::MockServer, genai::Client) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_fixture", "type": "message", "role": "assistant",
+                "model": "claude-opus-4-8",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{}/", server.uri());
+        let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+            move |mut target: genai::ServiceTarget| {
+                target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+                target.auth = genai::resolver::AuthData::from_single("hermetic-test-key");
+                Ok(target)
+            },
+        );
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        (server, client)
+    }
+
+    async fn send_anthropic_fixture(client: &genai::Client, message: ChatMessage) {
+        client
+            .exec_chat(
+                "claude-opus-4-8",
+                genai::chat::ChatRequest::new(vec![message]),
+                None,
+            )
+            .await
+            .expect("hermetic Anthropic request succeeds");
+    }
+
+    #[tokio::test]
+    async fn anthropic_inlines_text_code_sql_logs_and_patches() {
+        let (server, client) = mock_anthropic_client().await;
+        let names = [
+            "notes.md",
+            "example.rs",
+            "query.sql",
+            "runtime.log",
+            "change.patch",
+        ];
+        for name in names {
+            let parts = resolve_attachment(&attachment_fixture(name).to_string_lossy()).unwrap();
+            let (_, outgoing) =
+                split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]).unwrap();
+            send_anthropic_fixture(&client, outgoing).await;
+        }
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), names.len());
+        for (name, request) in names.iter().zip(received) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let content = body["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                content.contains(name),
+                "serialized text names {name}: {body}"
+            );
+            assert!(
+                !body.to_string().contains("\"type\":\"document\""),
+                "{name} must not serialize as a document: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_rejects_bundle_and_archive_locally() {
+        let (server, _client) = mock_anthropic_client().await;
+        for name in ["repository.bundle", "archive.tar.gz"] {
+            let parts = resolve_attachment(&attachment_fixture(name).to_string_lossy()).unwrap();
+            let err =
+                split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]).unwrap_err();
+            let detail = err.to_string();
+            assert!(detail.contains(name), "error names attachment: {detail}");
+            assert!(
+                detail.contains("convert the attachment to text or PDF"),
+                "actionable: {detail}"
+            );
+            assert!(
+                !detail.contains("400"),
+                "local error, not provider 400: {detail}"
+            );
+        }
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "unsupported inputs fail before an Anthropic request"
+        );
+    }
+
+    #[test]
+    fn anthropic_sniffs_pdf_bytes_instead_of_trusting_media_type() {
+        use base64::Engine as _;
+        use genai::chat::Binary;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+            "../../tests/fixtures/anthropic_attachments/minimal.pdf"
+        ));
+        let part = ContentPart::Binary(Binary::from_base64(
+            "application/octet-stream",
+            encoded,
+            Some("renamed.bin".into()),
+        ));
+        let prepared =
+            prepare_binaries_for_provider(vec![part], "claude-opus-4-8", "/unused", &[]).unwrap();
+        let binary = prepared[0].as_binary().expect("PDF stays binary");
+        assert_eq!(binary.content_type, "application/pdf");
+    }
+
+    #[test]
+    fn anthropic_does_not_trust_pdf_extension_for_binary_bytes() {
+        use base64::Engine as _;
+        use genai::chat::Binary;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+            "../../tests/fixtures/anthropic_attachments/archive.tar.gz"
+        ));
+        let part = ContentPart::Binary(Binary::from_base64(
+            "application/pdf",
+            encoded,
+            Some("not-really.pdf".into()),
+        ));
+        let err = prepare_binaries_for_provider(vec![part], "claude-opus-4-8", "/unused", &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("genuine PDF"));
+    }
+
+    #[tokio::test]
+    async fn replayed_legacy_binary_cannot_poison_anthropic_request() {
+        use base64::Engine as _;
+        use genai::chat::Binary;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+            "../../tests/fixtures/anthropic_attachments/repository.bundle"
+        ));
+        let mut messages = vec![ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Binary(Binary::from_base64(
+                "application/octet-stream",
+                encoded,
+                Some("repository.bundle".into()),
+            )),
+        ]))];
+
+        let replaced = normalize_replayed_binaries_for_provider(&mut messages, "claude-opus-4-8");
+        assert_eq!(replaced, 1);
+        let (server, client) = mock_anthropic_client().await;
+        send_anthropic_fixture(&client, messages.remove(0)).await;
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(text.contains("Historical attachment unavailable"));
+        assert!(text.contains("repository.bundle"));
+        assert!(!body.to_string().contains("\"type\":\"document\""));
+    }
+
+    #[tokio::test]
+    async fn genuine_pdf_serializes_as_anthropic_pdf_document() {
+        let (server, client) = mock_anthropic_client().await;
+        let parts =
+            resolve_attachment(&attachment_fixture("minimal.pdf").to_string_lossy()).unwrap();
+        let (_, outgoing) =
+            split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]).unwrap();
+        send_anthropic_fixture(&client, outgoing).await;
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+        let document = &body["messages"][0]["content"][0];
+        assert_eq!(document["type"], "document");
+        assert_eq!(document["source"]["type"], "base64");
+        assert_eq!(document["source"]["media_type"], "application/pdf");
+        let data = document["source"]["data"].as_str().unwrap();
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        assert_eq!(
+            decoded,
+            include_bytes!("../../tests/fixtures/anthropic_attachments/minimal.pdf")
+        );
     }
 }

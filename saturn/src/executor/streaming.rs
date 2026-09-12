@@ -885,7 +885,7 @@ impl ExecutorContext {
                     &self.uploads_dir,
                     &pending_binary_paths,
                     &pending_binary_src_paths,
-                );
+                )?;
                 db::append_history_message(
                     &self.pool,
                     &agent.id,

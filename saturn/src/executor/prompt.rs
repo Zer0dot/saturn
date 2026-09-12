@@ -78,7 +78,7 @@ impl ExecutorContext {
                 &self.uploads_dir,
                 &[],
                 &[],
-            );
+            )?;
             self.history_append_and_emit(
                 &agent.id,
                 &user_msg_stripped,

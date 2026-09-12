@@ -386,6 +386,15 @@ impl ExecutorContext {
                 token_count,
             },
         );
+        let mut loaded = None;
+        let prepared = if let Some(history) = preloaded {
+            (history, token_count)
+        } else {
+            let history = loaded.insert(db::get_history_messages(&self.pool, agent_id).await?);
+            self.normalize_history_for_provider(agent_id, history);
+            let normalized_count = crate::context::count_history_tokens(history);
+            (history.as_slice(), normalized_count)
+        };
         let outcome = crate::context::compact_history(
             &self.pool,
             agent_id,
@@ -393,7 +402,7 @@ impl ExecutorContext {
             &self.client,
             &self.events,
             self.context_config.compact_tail_tokens,
-            preloaded.map(|h| (h, token_count)),
+            Some(prepared),
             &self.compaction_chat_options(),
         )
         .await;
@@ -423,10 +432,9 @@ impl ExecutorContext {
         )
     }
 
-    /// Make loaded history safe for the outgoing provider: re-home/repair
-    /// tool rounds, then rewrite call ids Anthropic rejects. Must run on any
-    /// history entering `messages` — prompt build AND the mid-turn
-    /// compaction rebuild.
+    /// Make loaded history safe for the outgoing provider: repair tool rounds,
+    /// normalize legacy binaries, then rewrite strict Anthropic call ids. Must
+    /// run before both turn requests and compaction requests.
     pub(super) fn normalize_history_for_provider(
         &self,
         agent_id: &str,
@@ -441,6 +449,15 @@ impl ExecutorContext {
                 deduped = repairs.deduped,
                 orphaned = repairs.orphaned,
                 "Normalized broken tool rounds in history"
+            );
+        }
+        let binary_replacements =
+            super::message_builder::normalize_replayed_binaries_for_provider(messages, &self.model);
+        if binary_replacements > 0 {
+            tracing::warn!(
+                agent_id = %agent_id,
+                count = binary_replacements,
+                "Replaced unsupported binary attachments in replayed Anthropic history"
             );
         }
         let target_is_anthropic = matches!(

@@ -26,8 +26,8 @@ use tracing::{debug, info, warn};
 pub const COMPACTION_HALT_MESSAGE: &str = "history compaction failed and cannot self-recover";
 
 /// Returns `Some(user-visible message)` when the error should halt the agent
-/// into `Errored` (Llm, MissingProviderKey, Refusal, StreamTruncated, and
-/// Compaction variants); `None` = mark idle.
+/// into `Errored` (provider, attachment, refusal, truncation, or terminal
+/// compaction failures); `None` = mark idle.
 pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<String> {
     match err {
         crate::executor::ExecutorError::Llm(llm_err) => Some(llm_err.to_string()),
@@ -36,7 +36,8 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
             adapter
         )),
         err @ crate::executor::ExecutorError::Refusal { .. }
-        | err @ crate::executor::ExecutorError::StreamTruncated { .. } => Some(err.to_string()),
+        | err @ crate::executor::ExecutorError::StreamTruncated { .. }
+        | err @ crate::executor::ExecutorError::Attachment(_) => Some(err.to_string()),
         // Raised only for failures that repeat identically; idling would
         // re-list the agent and re-run the doomed compaction every poll.
         crate::executor::ExecutorError::Compaction(e) => {
@@ -783,6 +784,13 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_errors_halt_with_the_actionable_local_message() {
+        let detail = "Anthropic cannot read attachment 'archive.tar.gz'; convert it to PDF";
+        let error = crate::executor::ExecutorError::Attachment(detail.to_string());
+        assert_eq!(halt_message_for_error(&error).as_deref(), Some(detail));
+    }
 
     #[test]
     fn resolve_agent_model_with_builtin_id_resolves_via_config() {
