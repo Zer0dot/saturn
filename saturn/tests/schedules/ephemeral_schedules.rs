@@ -135,7 +135,10 @@ async fn ephemeral_schedule_does_not_signal_interrupt() {
     let interrupt_map = crate::common::empty_interrupt_map();
     let (tx, mut rx) =
         tokio::sync::watch::channel::<Option<saturn::interrupt::InterruptCause>>(None);
-    interrupt_map.lock().unwrap().insert(target.id.clone(), tx);
+    interrupt_map
+        .lock()
+        .unwrap()
+        .insert(target.id.clone(), tx.into());
 
     let fired = scheduler::tick(
         &pool,

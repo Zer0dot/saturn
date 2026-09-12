@@ -31,10 +31,5 @@ pub use db::{create_pool, run_migrations};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
-
-/// Per-agent interrupt signaling: agent_id → watch sender, entry exists only
-/// while executing. Value carries the cause so history framing differs by
-/// source (priority message vs operator stop).
-pub type InterruptMap =
-    Arc<Mutex<HashMap<String, watch::Sender<Option<interrupt::InterruptCause>>>>>;
+/// Per-agent interrupt signaling, present only while an agent executes.
+pub type InterruptMap = Arc<Mutex<HashMap<String, interrupt::InterruptEntry>>>;

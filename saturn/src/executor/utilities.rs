@@ -1436,7 +1436,7 @@ mod tests {
     fn the_answer_path_appends_the_notice_on_a_truncated_stop() {
         let src = include_str!("streaming.rs");
         let persist = src
-            .find("end = TurnEnd::Answered;")
+            .find("end = TurnEnd::Answered(")
             .expect("answer path must persist the reply");
         let guard = src[persist..]
             .find("is_truncated_stop(stop_reason.as_ref())")

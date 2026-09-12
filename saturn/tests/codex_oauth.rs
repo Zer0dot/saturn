@@ -1132,7 +1132,7 @@ async fn the_logout_route_interrupts_a_mid_turn_agent() {
         .interrupt_map
         .lock()
         .unwrap()
-        .insert(agent.id.clone(), tx);
+        .insert(agent.id.clone(), tx.into());
 
     let resp = app
         .oneshot(req(Method::POST, "/api/v1/auth/codex/logout", &cookie))

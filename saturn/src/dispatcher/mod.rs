@@ -133,6 +133,63 @@ pub async fn halt_agent_on_llm_error(
     }
 }
 
+fn terminal_notice_detail(err: &crate::executor::ExecutorError) -> Option<String> {
+    match err {
+        crate::executor::ExecutorError::Llm(err) => Some(err.to_string()),
+        crate::executor::ExecutorError::StreamTruncated { .. } => {
+            Some("stream ended without a completion event".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Serialize terminal notices and status writes against reconnect-time model
+/// mutation. `None` means the old outcome became stale; `Some` carries whether
+/// the terminal status write succeeded.
+#[allow(clippy::too_many_arguments)]
+pub async fn finalize_terminal_outcome(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    workspace: &crate::config::WorkspaceConfig,
+    interrupt_map: &crate::InterruptMap,
+    agent_id: &str,
+    dispatched_model: Option<&str>,
+    is_fork: bool,
+    err: &crate::executor::ExecutorError,
+) -> Option<bool> {
+    let message = halt_message_for_error(err)?;
+    let _finalization = crate::interrupt::lock_finalization(interrupt_map, agent_id).await;
+    let model_changed = db::get_agent(pool, agent_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|current| current.model.as_deref() != dispatched_model);
+    if model_changed {
+        info!(
+            agent_id,
+            "Ignoring stale terminal outcome after model change"
+        );
+        return None;
+    }
+    if let Some(detail) = terminal_notice_detail(err) {
+        crate::executor::llm_retry::note_api_error(pool, events_tx, agent_id, &detail, false).await;
+    }
+    let halted = if is_fork {
+        halt_fork_on_llm_error(
+            pool,
+            events_tx,
+            workspace,
+            interrupt_map,
+            agent_id,
+            &message,
+        )
+        .await
+    } else {
+        halt_agent_on_llm_error(pool, events_tx, agent_id, &message).await
+    };
+    Some(halted)
+}
+
 /// LLM-error halt for an ephemeral fork. Forks are never redispatched or
 /// retried, so parking one in Errored leaks it as an unreapable ghost:
 /// persist the error, then terminate — failing the spawn callback so the
@@ -608,7 +665,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
                 interrupt_map
                     .lock()
                     .unwrap()
-                    .insert(agent.id.clone(), interrupt_tx);
+                    .insert(agent.id.clone(), interrupt_tx.into());
             }
 
             // Snapshot tiers; settings writes after this affect only the next turn.
@@ -662,38 +719,35 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
 
             let handle = tokio::spawn(async move {
                 let agent_id = agent.id.clone();
+                let dispatched_model = agent.model.clone();
                 let is_fork = agent.ephemeral_parent_id.is_some();
 
                 let exec_result = ctx.execute(agent, interrupt_rx).await;
 
-                // Remove interrupt channel before post-turn DB work so a late
-                // signal can't hit a stale receiver.
-                interrupt_map_worker.lock().unwrap().remove(&agent_id);
-
-                // LLM error or BYOK gate: halt into Errored, skipping the idle flip — else
-                // the dispatcher re-dispatches the same prompt forever, burning tokens.
-                // Forks additionally terminate: Errored forks are unreachable ghosts.
-                if let Err(ref e) = exec_result {
-                    if let Some(msg) = halt_message_for_error(e) {
-                        let halted = if is_fork {
-                            halt_fork_on_llm_error(
-                                &ctx.pool,
-                                &ctx.events,
-                                &ctx.workspace_config,
-                                &interrupt_map_worker,
-                                &agent_id,
-                                &msg,
-                            )
-                            .await
-                        } else {
-                            halt_agent_on_llm_error(&ctx.pool, &ctx.events, &agent_id, &msg).await
-                        };
+                // Terminal outcomes publish their notice + status only after
+                // winning the same boundary as reconnect-time model mutation.
+                if let Err(ref error) = exec_result {
+                    if let Some(halted) = finalize_terminal_outcome(
+                        &ctx.pool,
+                        &ctx.events,
+                        &ctx.workspace_config,
+                        &interrupt_map_worker,
+                        &agent_id,
+                        dispatched_model.as_deref(),
+                        is_fork,
+                        error,
+                    )
+                    .await
+                    {
+                        interrupt_map_worker.lock().unwrap().remove(&agent_id);
                         if halted {
                             idle_set.store(true, Ordering::Release);
                         }
                         return;
                     }
                 }
+
+                interrupt_map_worker.lock().unwrap().remove(&agent_id);
 
                 if let Err(e) = exec_result {
                     warn!("Agent {} error: {}", agent_id, e);

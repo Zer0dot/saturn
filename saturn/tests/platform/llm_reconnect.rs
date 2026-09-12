@@ -354,21 +354,17 @@ async fn fatal_error_returns_immediately_without_status_change() {
         AgentStatus::Executing,
         "fatal path must not touch status"
     );
-    // The user still hears about it, in history and as a UI error — but with
-    // no reconnect status churn.
-    let (mut saw_row, mut saw_toast) = (false, false);
-    while let Ok(ev) = rx.try_recv() {
-        match ev {
-            SystemEvent::AgentHistoryUpdated { .. } => saw_row = true,
-            SystemEvent::AgentProviderError { retrying, .. } => {
-                assert!(!retrying, "a fatal error is not being retried");
-                saw_toast = true;
-            }
-            other => panic!("fatal path must not emit {other:?}"),
-        }
-    }
-    assert!(saw_row, "fatal path must leave a history trace");
-    assert!(saw_toast, "fatal path must raise a UI error");
+    assert!(
+        rx.try_recv().is_err(),
+        "terminal observables wait for the dispatcher's model-gated halt boundary"
+    );
+    assert!(
+        db::get_history_entries(&pool, &agent.id, 10, 0, db::HistoryOrder::Asc)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a model switch must still be able to stale this terminal outcome"
+    );
 }
 
 #[tokio::test]
@@ -549,4 +545,912 @@ async fn concurrency_count_includes_reconnecting() {
     enter_reconnecting(&pool, &tx, &b.id).await;
 
     assert_eq!(db::count_executing_agents(&pool).await.unwrap(), 2);
+}
+
+#[derive(Clone)]
+struct ModelSwitchResponder {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl wiremock::Respond for ModelSwitchResponder {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let model = body["model"].as_str().unwrap().to_string();
+        self.seen.lock().unwrap().push(model.clone());
+        if model == "old" {
+            return wiremock::ResponseTemplate::new(503)
+                .set_body_json(serde_json::json!({"error":{"message":"retry me"}}));
+        }
+
+        let frame = |delta: serde_json::Value, finish: Option<&str>| {
+            serde_json::json!({
+                "id": "switch-ok",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            })
+        };
+        let body = [
+            format!(
+                "data: {}\n\n",
+                frame(serde_json::json!({"role":"assistant"}), None)
+            ),
+            format!(
+                "data: {}\n\n",
+                frame(serde_json::json!({"content":"new model answer"}), None)
+            ),
+            format!("data: {}\n\n", frame(serde_json::json!({}), Some("stop"))),
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "id": "switch-ok", "object": "chat.completion.chunk",
+                    "created": 0, "model": model, "choices": [],
+                    "usage": {"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}
+                })
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        wiremock::ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(body)
+    }
+}
+
+fn switching_executor(
+    state: &saturn::api::AppState,
+    model: &str,
+    endpoint: String,
+) -> saturn::executor::ExecutorContext {
+    let resolver = genai::resolver::ServiceTargetResolver::from_resolver_fn(
+        move |mut target: genai::ServiceTarget| {
+            target.endpoint = genai::resolver::Endpoint::from_owned(endpoint.clone());
+            target.auth = genai::resolver::AuthData::from_single("test-key");
+            Ok(target)
+        },
+    );
+    let client = genai::Client::builder()
+        .with_service_target_resolver(resolver)
+        .build();
+    let sandbox = std::sync::Arc::new(
+        saturn::tools::sandbox::SandboxPolicy::from_config(&state.config.tools.sandbox).unwrap(),
+    );
+    saturn::executor::ExecutorContext {
+        pool: state.pool.clone(),
+        model: std::sync::Arc::new(state.config.resolve_model(model)),
+        reasoning_effort: std::sync::Arc::new("off".into()),
+        tools_config: state.config.tools.clone(),
+        workspace_config: state.config.workspace.clone(),
+        mcp_config: state.config.mcp.clone(),
+        limits_config: state.config.limits.clone(),
+        skills_config: state.config.skills.clone(),
+        api_config: state.config.api.clone(),
+        context_config: state.config.context.clone(),
+        max_output_tokens: None,
+        uploads_dir: state.config.uploads.dir.clone(),
+        events: state.events.clone(),
+        sandbox,
+        protected_paths: std::sync::Arc::new(
+            saturn::tools::protected::ProtectedPaths::from_config(&[]),
+        ),
+        client,
+        resolved_tiers: std::sync::Arc::new(state.tiers.read().unwrap().clone()),
+        workspace_dir: None,
+        shared_dir: None,
+        credential_key: state.credential_key.clone(),
+        mcp: state.mcp.clone(),
+        interrupt_map: state.interrupt_map.clone(),
+        provider_keys: state.provider_keys.clone(),
+        models_overrides: state.models_overrides.clone(),
+        scout_tracker: saturn::skills::scout::new_tracker(),
+        skills_prompt_cache: saturn::skills::prompt_cache::new_cache(),
+        sync_parked: saturn::skills::sync_wait::new_parked(),
+        watcher_runtime: state.watcher.clone(),
+        github_config: state.config.github.clone(),
+        github_token_cache: saturn::github_app::GithubTokenCache::new(),
+    }
+}
+
+#[tokio::test]
+async fn reconnect_model_change_retries_same_batch_only_on_new_model() {
+    use axum::http::Method;
+    use saturn::config::ModelConfig;
+    use tower::ServiceExt;
+    use wiremock::matchers::method;
+
+    let server = wiremock::MockServer::start().await;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    wiremock::Mock::given(method("POST"))
+        .respond_with(ModelSwitchResponder { seen: seen.clone() })
+        .mount(&server)
+        .await;
+
+    let mut config = crate::common::test_config();
+    for name in ["old", "new"] {
+        config.models.insert(
+            name.into(),
+            ModelConfig {
+                adapter: "openai".into(),
+                model_name: name.into(),
+                endpoint: Some(format!("{}/v1/", server.uri())),
+                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
+                byok_provider: None,
+            },
+        );
+    }
+    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
+    let cookie = crate::common::make_test_cookie(&app, "model-switcher")
+        .await
+        .unwrap();
+    let agent = db::create_agent(
+        &state.pool,
+        "switcher",
+        None,
+        None,
+        None,
+        None,
+        Some("old"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let message = crate::common::create_test_message(&state.pool, &agent.id, "answer once").await;
+    set_executing(&state.pool, &agent.id).await;
+
+    let (interrupt_tx, interrupt_rx) = watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent.id.clone(), interrupt_tx.into());
+    let first_ctx = switching_executor(&state, "old", format!("{}/v1/", server.uri()));
+    let first_agent = agent.clone();
+    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupt_rx).await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if db::get_agent(&state.pool, &agent.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == AgentStatus::Reconnecting
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old-model failure must enter reconnecting");
+
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &serde_json::json!({"model":"new"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = crate::common::body_json(response).await;
+    assert_eq!(body["model"], "new", "PUT reports the selected model");
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), first)
+        .await
+        .expect("model mutation must cancel the reconnect backoff")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed,
+        "the interrupted batch must remain queued for the new model"
+    );
+    assert_eq!(seen.lock().unwrap().as_slice(), ["old"]);
+
+    assert!(db::transition_turn_end_to_idle(&state.pool, &agent.id)
+        .await
+        .unwrap());
+    let updated = db::get_agent(&state.pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_keep, next_interrupt) = watch::channel(None);
+    switching_executor(
+        &state,
+        updated.model.as_deref().unwrap(),
+        format!("{}/v1/", server.uri()),
+    )
+    .execute(updated, next_interrupt)
+    .await
+    .unwrap();
+
+    assert_eq!(seen.lock().unwrap().as_slice(), ["old", "new"]);
+    assert!(
+        db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed,
+        "the successful new-model attempt consumes the original batch"
+    );
+    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|entry| entry.to_string().contains("answer once"))
+            .count(),
+        1,
+        "re-dispatch must reuse, not duplicate, the user history row"
+    );
+    assert!(
+        history
+            .iter()
+            .any(|entry| entry.to_string().contains("new model answer")),
+        "the new model's answer must land"
+    );
+}
+
+#[tokio::test]
+async fn errored_agent_model_change_resumes_without_manual_retry() {
+    use axum::http::Method;
+    use saturn::config::ModelConfig;
+    use tower::ServiceExt;
+
+    let mut config = crate::common::test_config();
+    for name in ["old", "new"] {
+        config.models.insert(
+            name.into(),
+            ModelConfig {
+                adapter: "openai".into(),
+                model_name: name.into(),
+                endpoint: Some("http://127.0.0.1:1/v1/".into()),
+                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
+                byok_provider: None,
+            },
+        );
+    }
+    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
+    let cookie = crate::common::make_test_cookie(&app, "errored-model-switcher")
+        .await
+        .unwrap();
+    let agent = db::create_agent(
+        &state.pool,
+        "errored-switcher",
+        None,
+        None,
+        None,
+        None,
+        Some("old"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    set_executing(&state.pool, &agent.id).await;
+    assert!(
+        db::set_agent_errored(&state.pool, &agent.id, "LLM error: old model refused")
+            .await
+            .unwrap()
+    );
+
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &serde_json::json!({"model":"new"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = crate::common::body_json(response).await;
+    assert_eq!(body["model"], "new");
+    assert_eq!(body["status"], "idle");
+    assert!(body["error_message"].is_null());
+
+    let stored = db::get_agent(&state.pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, AgentStatus::Idle);
+    assert_eq!(stored.model.as_deref(), Some("new"));
+    assert!(stored.error_message.is_none());
+}
+
+#[derive(Clone)]
+struct FinalizationRaceProvider {
+    old_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    progress_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn openai_frames(model: &str, text: &str) -> String {
+    let frame = |delta: serde_json::Value, finish: Option<&str>| {
+        serde_json::json!({
+            "id": "race-ok", "object": "chat.completion.chunk", "created": 0,
+            "model": model,
+            "choices": [{"index":0,"delta":delta,"finish_reason":finish}],
+        })
+    };
+    [
+        format!(
+            "data: {}\n\n",
+            frame(serde_json::json!({"role":"assistant"}), None)
+        ),
+        format!(
+            "data: {}\n\n",
+            frame(serde_json::json!({"content":text}), None)
+        ),
+        format!("data: {}\n\n", frame(serde_json::json!({}), Some("stop"))),
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "id":"race-ok", "object":"chat.completion.chunk", "created":0,
+                "model":model, "choices":[],
+                "usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}
+            })
+        ),
+        "data: [DONE]\n\n".into(),
+    ]
+    .concat()
+}
+
+async fn finalization_race_provider(
+    axum::extract::State(state): axum::extract::State<FinalizationRaceProvider>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::body::Body;
+    use axum::response::IntoResponse;
+
+    let bytes = axum::body::to_bytes(request.into_body(), 2_000_000)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let model = body["model"].as_str().unwrap().to_string();
+    state.seen.lock().unwrap().push(model.clone());
+    if model == "old"
+        && state
+            .old_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+    {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"error":{"message":"retry me"}})),
+        )
+            .into_response();
+    }
+
+    let text = if model == "old" {
+        state
+            .progress_sent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        "stale old answer"
+    } else {
+        "fresh new answer"
+    };
+    axum::response::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(openai_frames(&model, text)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn model_put_linearizes_before_recovered_old_attempt_finalization() {
+    use axum::http::Method;
+    use saturn::config::ModelConfig;
+    use tower::ServiceExt;
+
+    let provider_state = FinalizationRaceProvider {
+        old_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        progress_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let provider = axum::Router::new()
+        .fallback(finalization_race_provider)
+        .with_state(provider_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+    let mut config = crate::common::test_config();
+    for name in ["old", "new"] {
+        config.models.insert(
+            name.into(),
+            ModelConfig {
+                adapter: "openai".into(),
+                model_name: name.into(),
+                endpoint: Some(endpoint.clone()),
+                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
+                byok_provider: None,
+            },
+        );
+    }
+    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
+    let cookie = crate::common::make_test_cookie(&app, "finalization-racer")
+        .await
+        .unwrap();
+    let agent = db::create_agent(
+        &state.pool,
+        "finalization-racer",
+        None,
+        None,
+        None,
+        None,
+        Some("old"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let message = crate::common::create_test_message(&state.pool, &agent.id, "race once").await;
+    set_executing(&state.pool, &agent.id).await;
+    let (interrupt_tx, interrupt_rx) = watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent.id.clone(), interrupt_tx.into());
+    let first_ctx = switching_executor(&state, "old", endpoint.clone());
+    let first_agent = agent.clone();
+    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupt_rx).await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if db::get_agent(&state.pool, &agent.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == AgentStatus::Reconnecting
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first old request must enter reconnecting");
+
+    let gate = saturn::interrupt::lock_finalization(&state.interrupt_map, &agent.id)
+        .await
+        .unwrap();
+    let put_app = app.clone();
+    let put_id = agent.id.clone();
+    let put = tokio::spawn(async move {
+        put_app
+            .oneshot(crate::common::json_req(
+                Method::PUT,
+                &format!("/api/v1/agents/{put_id}"),
+                &cookie,
+                &serde_json::json!({"model":"new"}),
+            ))
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !provider_state
+            .progress_sent
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old retry must recover and produce a final response");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if db::get_agent(&state.pool, &agent.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == AgentStatus::Executing
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("real stream progress must restore executing before finalization");
+
+    drop(gate);
+    let response = put.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(3), first)
+        .await
+        .expect("stale old finalization must yield to the model PUT")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed,
+        "the recovered old attempt must not consume the batch"
+    );
+    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|entry| entry.to_string().contains("stale old answer")),
+        "the old answer must not persist after the accepted model change"
+    );
+
+    assert!(db::transition_turn_end_to_idle(&state.pool, &agent.id)
+        .await
+        .unwrap());
+    let updated = db::get_agent(&state.pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_keep, next_interrupt) = watch::channel(None);
+    switching_executor(&state, "new", endpoint)
+        .execute(updated, next_interrupt)
+        .await
+        .unwrap();
+    assert_eq!(
+        provider_state.seen.lock().unwrap().as_slice(),
+        ["old", "old", "new"]
+    );
+    provider_task.abort();
+}
+
+#[derive(Clone)]
+struct FatalRaceProvider {
+    old_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fatal_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release_fatal: std::sync::Arc<tokio::sync::Notify>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn fatal_race_provider(
+    axum::extract::State(state): axum::extract::State<FatalRaceProvider>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let bytes = axum::body::to_bytes(request.into_body(), 2_000_000)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let model = body["model"].as_str().unwrap().to_string();
+    state.seen.lock().unwrap().push(model.clone());
+    if model == "old" {
+        let attempt = state
+            .old_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt == 0 {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error":{"message":"retry me"}})),
+            )
+                .into_response();
+        }
+        state
+            .fatal_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state.release_fatal.notified().await;
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error":{"message":"old fatal"}})),
+        )
+            .into_response();
+    }
+
+    axum::response::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(axum::body::Body::from(openai_frames(
+            &model,
+            "fresh after stale fatal",
+        )))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn accepted_model_put_supersedes_recovered_old_fatal_response() {
+    use axum::http::Method;
+    use saturn::config::ModelConfig;
+    use tower::ServiceExt;
+
+    let provider_state = FatalRaceProvider {
+        old_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        fatal_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        release_fatal: std::sync::Arc::new(tokio::sync::Notify::new()),
+        seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let provider = axum::Router::new()
+        .fallback(fatal_race_provider)
+        .with_state(provider_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+    let mut config = crate::common::test_config();
+    for name in ["old", "new"] {
+        config.models.insert(
+            name.into(),
+            ModelConfig {
+                adapter: "openai".into(),
+                model_name: name.into(),
+                endpoint: Some(endpoint.clone()),
+                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
+                byok_provider: None,
+            },
+        );
+    }
+    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
+    let cookie = crate::common::make_test_cookie(&app, "fatal-racer")
+        .await
+        .unwrap();
+    let agent = db::create_agent(
+        &state.pool,
+        "fatal-racer",
+        None,
+        None,
+        None,
+        None,
+        Some("old"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let message = crate::common::create_test_message(&state.pool, &agent.id, "survive fatal").await;
+    set_executing(&state.pool, &agent.id).await;
+    let (interrupt_tx, interrupt_rx) = watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent.id.clone(), interrupt_tx.into());
+    let first_ctx = switching_executor(&state, "old", endpoint.clone());
+    let first_agent = agent.clone();
+    let first = tokio::spawn(async move { first_ctx.execute(first_agent, interrupt_rx).await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !provider_state
+            .fatal_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old retry must reach its pending fatal response");
+    assert_eq!(
+        db::get_agent(&state.pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Reconnecting
+    );
+
+    provider_state.release_fatal.notify_one();
+    let old_error = tokio::time::timeout(std::time::Duration::from_secs(3), first)
+        .await
+        .expect("old fatal classification must finish")
+        .unwrap()
+        .expect_err("old fatal response must reach the deferred terminal boundary");
+    let before_put = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert!(
+        !before_put
+            .iter()
+            .any(|entry| entry.to_string().contains("could not be completed")),
+        "classification must not publish before the gated terminal boundary"
+    );
+
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &serde_json::json!({"model":"new"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert!(
+        saturn::dispatcher::finalize_terminal_outcome(
+            &state.pool,
+            &state.events,
+            &state.config.workspace,
+            &state.interrupt_map,
+            &agent.id,
+            Some("old"),
+            false,
+            &old_error,
+        )
+        .await
+        .is_none(),
+        "PUT committed after classification must stale the deferred outcome"
+    );
+    state.interrupt_map.lock().unwrap().remove(&agent.id);
+
+    assert!(
+        !db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    assert_ne!(
+        db::get_agent(&state.pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Errored,
+        "the stale old fatal response must not halt the agent"
+    );
+    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|entry| entry.to_string().contains("old fatal")),
+        "the superseded fatal response must not leave a terminal notice"
+    );
+
+    assert!(db::transition_turn_end_to_idle(&state.pool, &agent.id)
+        .await
+        .unwrap());
+    let updated = db::get_agent(&state.pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_keep, next_interrupt) = watch::channel(None);
+    switching_executor(&state, "new", endpoint)
+        .execute(updated, next_interrupt)
+        .await
+        .unwrap();
+    assert_eq!(
+        provider_state.seen.lock().unwrap().as_slice(),
+        ["old", "old", "new"]
+    );
+    provider_task.abort();
+}
+
+#[tokio::test]
+async fn terminal_stop_beats_model_put_and_old_fatal_boundary() {
+    use axum::http::Method;
+    use saturn::config::ModelConfig;
+    use tower::ServiceExt;
+
+    let mut config = crate::common::test_config();
+    for name in ["old", "new"] {
+        config.models.insert(
+            name.into(),
+            ModelConfig {
+                adapter: "openai".into(),
+                model_name: name.into(),
+                endpoint: Some("http://127.0.0.1:1/v1/".into()),
+                api_key_env: Some("MODEL_SWITCH_TEST_KEY".into()),
+                byok_provider: None,
+            },
+        );
+    }
+    let (app, state) = crate::common::test_app_with_config_and_state(config).await;
+    let cookie = crate::common::make_test_cookie(&app, "terminal-racer")
+        .await
+        .unwrap();
+    let agent = db::create_agent(
+        &state.pool,
+        "terminal-racer",
+        None,
+        None,
+        None,
+        None,
+        Some("old"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let message =
+        crate::common::create_test_message(&state.pool, &agent.id, "stop this batch").await;
+    set_executing(&state.pool, &agent.id).await;
+    let (events, _events_rx) = broadcast::channel(32);
+    enter_reconnecting(&state.pool, &events, &agent.id).await;
+
+    let (interrupt_tx, mut interrupt_rx) = watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent.id.clone(), interrupt_tx.into());
+    saturn::interrupt::signal(
+        &state.interrupt_map,
+        &agent.id,
+        InterruptCause::OperatorStop,
+    );
+
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &serde_json::json!({"model":"new"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        saturn::executor::llm_retry::latched_interrupt(&interrupt_rx),
+        Some(InterruptCause::OperatorStop),
+        "ModelChanged must not replace the terminal stop"
+    );
+
+    let fatal_url = spawn_one_shot_server(http_response(
+        "400 Bad Request",
+        r#"{"error":{"type":"invalid_request_error"}}"#,
+    ));
+    let fatal = first_stream_error(&client_for(fatal_url)).await;
+    let mut retry = RetryState {
+        entered_reconnecting: true,
+        ..Default::default()
+    };
+    let outcome = llm_failure_backoff(
+        &state.pool,
+        &events,
+        &agent.id,
+        fatal,
+        false,
+        &mut retry,
+        &mut interrupt_rx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Some(InterruptCause::OperatorStop));
+
+    let updated = db::get_agent(&state.pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    switching_executor(&state, "new", "http://127.0.0.1:1/v1/".into())
+        .execute(updated, interrupt_rx)
+        .await
+        .unwrap();
+    assert!(
+        db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed,
+        "OperatorStop must consume rather than revive the interrupted batch"
+    );
+    let history = db::get_history_entries(&state.pool, &agent.id, 20, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|entry| entry.to_string().contains("Turn stopped by operator")),
+        "terminal stop framing must survive the competing model change"
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|entry| entry.to_string().contains("could not be completed")),
+        "the old fatal outcome must not replace the terminal interrupt"
+    );
 }

@@ -93,7 +93,7 @@ impl Harness {
         self.interrupt_map
             .lock()
             .unwrap()
-            .insert(agent_id.to_string(), tx);
+            .insert(agent_id.to_string(), tx.into());
         rx
     }
 }

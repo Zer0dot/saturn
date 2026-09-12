@@ -26,7 +26,7 @@ async fn terminate_signals_terminated_cause_for_executing_agent() {
 
     // Mirror the dispatcher's watch-sender insert; keep rx to observe the signal.
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent.id.clone(), tx);
+    imap.lock().unwrap().insert(agent.id.clone(), tx.into());
 
     let outcome = saturn::lifecycle::terminate(&pool, &events_tx, &ws, &imap, &agent.id, "test")
         .await
@@ -210,7 +210,7 @@ async fn terminate_reaps_workspace_when_the_agent_interrupts_itself() {
     let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(16);
     let imap = crate::common::empty_interrupt_map();
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent.id.clone(), tx);
+    imap.lock().unwrap().insert(agent.id.clone(), tx.into());
 
     // Mirrors `executor::streaming`'s biased tool-vs-interrupt select!.
     let winner = tokio::select! {

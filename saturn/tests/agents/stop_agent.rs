@@ -61,7 +61,7 @@ async fn stop_executing_agent_signals_interrupt_channel() {
     let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(64);
     let imap = crate::common::empty_interrupt_map();
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent.id.clone(), tx);
+    imap.lock().unwrap().insert(agent.id.clone(), tx.into());
 
     let outcome = lifecycle::stop_agent(&pool, &events_tx, &test_workspace(), &imap, &agent.id)
         .await
@@ -89,7 +89,7 @@ async fn stop_signals_asker_priority_interrupt_on_failed_obligation() {
     let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(64);
     let imap = crate::common::empty_interrupt_map();
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(asker.id.clone(), tx);
+    imap.lock().unwrap().insert(asker.id.clone(), tx.into());
 
     lifecycle::stop_agent(&pool, &events_tx, &test_workspace(), &imap, &responder.id)
         .await
@@ -458,8 +458,10 @@ async fn terminate_cascade_isolates_cause_per_agent() {
     let imap = crate::common::empty_interrupt_map();
     let (resp_tx, mut resp_rx) = watch::channel::<Option<InterruptCause>>(None);
     let (fork_tx, mut fork_rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(responder.id.clone(), resp_tx);
-    imap.lock().unwrap().insert(fork.id.clone(), fork_tx);
+    imap.lock()
+        .unwrap()
+        .insert(responder.id.clone(), resp_tx.into());
+    imap.lock().unwrap().insert(fork.id.clone(), fork_tx.into());
 
     lifecycle::terminate(
         &pool,
@@ -661,7 +663,7 @@ async fn operator_stop_signal_wins_over_subsequent_priority_message_signal() {
     let imap = crate::common::empty_interrupt_map();
     let agent_id = "race-target";
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent_id.to_string(), tx);
+    imap.lock().unwrap().insert(agent_id.to_string(), tx.into());
 
     saturn::interrupt::signal(&imap, agent_id, InterruptCause::OperatorStop);
     saturn::interrupt::signal(&imap, agent_id, InterruptCause::PriorityMessage);
@@ -679,7 +681,7 @@ async fn terminated_signal_wins_over_subsequent_priority_message_signal() {
     let imap = crate::common::empty_interrupt_map();
     let agent_id = "race-target-auto";
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent_id.to_string(), tx);
+    imap.lock().unwrap().insert(agent_id.to_string(), tx.into());
 
     saturn::interrupt::signal(&imap, agent_id, InterruptCause::Terminated);
     saturn::interrupt::signal(&imap, agent_id, InterruptCause::PriorityMessage);
@@ -697,7 +699,7 @@ async fn priority_then_operator_stop_signal_lands_operator_stop() {
     let imap = crate::common::empty_interrupt_map();
     let agent_id = "race-target-b";
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(agent_id.to_string(), tx);
+    imap.lock().unwrap().insert(agent_id.to_string(), tx.into());
 
     saturn::interrupt::signal(&imap, agent_id, InterruptCause::PriorityMessage);
     saturn::interrupt::signal(&imap, agent_id, InterruptCause::OperatorStop);

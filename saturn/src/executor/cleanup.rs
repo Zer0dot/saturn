@@ -15,7 +15,7 @@ impl ExecutorContext {
     pub(super) async fn settle_fork_ask(
         &self,
         agent: &Agent,
-        end: TurnEnd,
+        end: &TurnEnd,
     ) -> Result<(), ExecutorError> {
         if agent.ephemeral_parent_id.is_none() || !settles_this_turn(end) {
             return Ok(());
@@ -23,7 +23,7 @@ impl ExecutorContext {
         let answer = match end {
             // An empty turn is silence, not an answer: deliver nothing and
             // let the asker be told instead.
-            TurnEnd::Answered => last_assistant_text(&self.pool, &agent.id).await?,
+            TurnEnd::Answered(_) => last_assistant_text(&self.pool, &agent.id).await?,
             // Aborted turns end on executor prose (tool-round cap, compaction
             // bail) or nothing at all — never the model's answer.
             _ => None,
@@ -44,8 +44,13 @@ impl ExecutorContext {
         &self,
         agent: &Agent,
         batch: &[BatchItem],
-        interrupted: bool,
+        end: &mut TurnEnd,
     ) -> Result<(), ExecutorError> {
+        if matches!(end, TurnEnd::Interrupted(cause) if cause.retries_batch()) {
+            info!(agent_id = %agent.id, "Model change left batch queued for re-dispatch");
+            return Ok(());
+        }
+
         // All-or-nothing: a crash mid-batch must not re-deliver already-landed siblings.
         let ids: Vec<String> = batch.iter().map(|i| i.message.id.clone()).collect();
         db::mark_messages_processed(&self.pool, &ids).await?;
@@ -58,9 +63,10 @@ impl ExecutorContext {
                 },
             );
         }
+        end.release_finalization();
 
         let batch_len = ids.len();
-        if interrupted {
+        if end.is_interrupted() {
             info!(agent_id = %agent.id, count = batch_len, "Interrupted batch marked processed");
             return Ok(());
         }
@@ -184,13 +190,13 @@ impl ExecutorContext {
     }
 }
 
-/// Whether this turn ends the fork's chance to answer. A priority interrupt
-/// merges into its next turn, so the ask stays open; every other ending is
-/// terminal for the fork, and leaving the ask unsettled strands the asker.
-fn settles_this_turn(end: TurnEnd) -> bool {
+/// Whether this turn ends the fork's chance to answer. Priority and model
+/// changes resume on another turn, so their ask stays open; every other ending
+/// is terminal for the fork, and leaving the ask unsettled strands the asker.
+fn settles_this_turn(end: &TurnEnd) -> bool {
     match end {
-        TurnEnd::Interrupted(cause) => !cause.is_silent_merge(),
-        TurnEnd::Answered | TurnEnd::Aborted => true,
+        TurnEnd::Interrupted(cause) => !cause.is_resumable(),
+        TurnEnd::Answered(_) | TurnEnd::Aborted(_) => true,
     }
 }
 
@@ -242,23 +248,23 @@ mod tests {
             .unwrap();
     }
 
-    /// Nothing pings a fork any more, so the only turn that may leave its ask
-    /// open is the one that merges into the fork's next turn.
+    /// Nothing pings a fork any more, so only an interrupt that schedules a
+    /// follow-up turn may leave its ask open.
     #[test]
-    fn only_a_priority_merge_leaves_the_ask_open() {
+    fn only_resumable_interrupts_leave_the_ask_open() {
         use crate::interrupt::InterruptCause;
 
-        assert!(!settles_this_turn(TurnEnd::Interrupted(
+        assert!(!settles_this_turn(&TurnEnd::Interrupted(
             InterruptCause::PriorityMessage
         )));
         for end in [
-            TurnEnd::Answered,
-            TurnEnd::Aborted,
+            TurnEnd::Answered(None),
+            TurnEnd::Aborted(None),
             TurnEnd::Interrupted(InterruptCause::OperatorStop),
             TurnEnd::Interrupted(InterruptCause::Terminated),
         ] {
             assert!(
-                settles_this_turn(end),
+                settles_this_turn(&end),
                 "{end:?} ends the fork — its ask must not be left open"
             );
         }

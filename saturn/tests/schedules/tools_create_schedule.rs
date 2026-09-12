@@ -795,7 +795,10 @@ async fn schedule_fire_creates_priority_message_and_signals_interrupt() {
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let (tx, mut rx) =
         tokio::sync::watch::channel::<Option<saturn::interrupt::InterruptCause>>(None);
-    interrupt_map.lock().unwrap().insert(target.id.clone(), tx);
+    interrupt_map
+        .lock()
+        .unwrap()
+        .insert(target.id.clone(), tx.into());
 
     let fired = scheduler::tick(
         &pool,

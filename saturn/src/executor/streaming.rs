@@ -25,15 +25,24 @@ use super::{ExecutorContext, ExecutorError};
 /// How a turn finished. Only `Answered` leaves the model's own words as the
 /// last history row; the others end on executor-authored prose (or nothing),
 /// which must never be delivered as a fork's answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum TurnEnd {
-    Answered,
+    Answered(Option<tokio::sync::OwnedMutexGuard<()>>),
     Interrupted(InterruptCause),
-    Aborted,
+    Aborted(Option<tokio::sync::OwnedMutexGuard<()>>),
 }
 
 impl TurnEnd {
-    pub(super) fn is_interrupted(self) -> bool {
+    pub(super) fn release_finalization(&mut self) {
+        match self {
+            Self::Answered(guard) | Self::Aborted(guard) => {
+                guard.take();
+            }
+            Self::Interrupted(_) => {}
+        }
+    }
+
+    pub(super) fn is_interrupted(&self) -> bool {
         matches!(self, Self::Interrupted(_))
     }
 }
@@ -161,6 +170,9 @@ impl ExecutorContext {
             }
             return Ok(());
         }
+        if cause.retries_batch() {
+            return Ok(());
+        }
         self.emit_interrupt_notice(agent_id, cause).await
     }
 
@@ -184,7 +196,7 @@ impl ExecutorContext {
         // Fail closed: only the branch that persists the model's own final
         // turn flips this to `Answered`, so any exit path added later can't
         // silently hand executor prose (or nothing) to a fork's asker.
-        let mut end = TurnEnd::Aborted;
+        let mut end = TurnEnd::Aborted(None);
         let max_tool_rounds = self.tools_config.max_tool_rounds;
         let send_message_dup_cap = self.tools_config.max_same_target_send_messages_per_turn;
         let mut tool_round = 0;
@@ -226,7 +238,7 @@ impl ExecutorContext {
             // Interrupt check before the LLM call; copy cause out before any
             // await (a held watch::Ref isn't Send). Priority = silent merge;
             // operator stop writes framing; termination is a clean cut.
-            let cause_opt = *interrupt_rx.borrow();
+            let cause_opt = super::llm_retry::latched_interrupt(interrupt_rx);
             if let Some(cause) = cause_opt {
                 info!(agent_id = %agent.id, tool_round, cause = ?cause, "Turn interrupted");
                 self.emit_interrupt_notice(&agent.id, cause).await?;
@@ -404,7 +416,7 @@ impl ExecutorContext {
                     // An interrupt latched on a prior iteration: watch::changed
                     // only wakes on an UNSEEN transition, so the select below
                     // won't fire for it. Copy the value out before any await.
-                    let cause_opt = *interrupt_rx.borrow();
+                    let cause_opt = super::llm_retry::latched_interrupt(interrupt_rx);
                     if let Some(cause) = cause_opt {
                         info!(agent_id = %agent.id, tool_round, cause = ?cause, "Stream interrupted");
                         self.handle_stream_interrupt(
@@ -547,18 +559,15 @@ impl ExecutorContext {
                             retry.server_attempts += 1;
                             let detail = "stream ended without a completion event";
                             if retry.server_attempts > super::llm_retry::MAX_SERVER_ATTEMPTS {
+                                let cause_opt = super::llm_retry::latched_interrupt(interrupt_rx);
+                                if let Some(cause) = cause_opt {
+                                    self.emit_interrupt_notice(&agent.id, cause).await?;
+                                    return Ok(TurnEnd::Interrupted(cause));
+                                }
                                 warn!(
                                     agent_id = %agent.id,
                                     "Stream ended without End event; retry budget spent"
                                 );
-                                super::llm_retry::note_api_error(
-                                    &self.pool,
-                                    &self.events,
-                                    &agent.id,
-                                    detail,
-                                    false,
-                                )
-                                .await;
                                 return Err(ExecutorError::StreamTruncated {
                                     attempts: retry.server_attempts,
                                 });
@@ -618,6 +627,12 @@ impl ExecutorContext {
                 }
             };
 
+            let outcome_guard =
+                crate::interrupt::lock_finalization(&self.interrupt_map, &agent.id).await;
+            if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+                return Ok(TurnEnd::Interrupted(cause));
+            }
+
             // Refusals arrive as a successful stream with empty content;
             // without this check the turn ends as a silent idle no-op.
             if is_refusal_stop(stream_end.captured_stop_reason.as_ref()) {
@@ -648,6 +663,8 @@ impl ExecutorContext {
 
             // No tool calls = LLM is done with this message
             if tool_calls.is_empty() {
+                let finalization_guard = outcome_guard;
+
                 // Save final assistant response (text + reasoning). Must
                 // attach reasoning_content here too, or a plain
                 // ChatMessage::assistant() silently drops captured thinking.
@@ -661,7 +678,7 @@ impl ExecutorContext {
                     self.history_append_and_emit(&agent.id, &assistant_msg, None, "self")
                         .await?;
                     // The one exit that leaves the model's own words last.
-                    end = TurnEnd::Answered;
+                    end = TurnEnd::Answered(finalization_guard);
                     if is_truncated_stop(stop_reason.as_ref()) {
                         warn!(
                             agent_id = %agent.id,
@@ -671,6 +688,7 @@ impl ExecutorContext {
                         self.append_truncation_notice(&agent.id).await?;
                     }
                 } else {
+                    end = TurnEnd::Aborted(finalization_guard);
                     // Fully-empty completion: nothing to persist, but the
                     // message still gets consumed — leave a diagnosable trace.
                     warn!(
@@ -681,6 +699,8 @@ impl ExecutorContext {
                 }
                 break;
             }
+
+            drop(outcome_guard);
 
             // Record activity for the skill scout's gate (≥1 tool call this
             // turn). Persistent agents only — ephemeral ids would leak the tracker.
@@ -743,7 +763,7 @@ impl ExecutorContext {
                 // `Terminated`, skip synthetic tool_result writes — no next
                 // prompt needs the tool_use/tool_result balance, and the
                 // entry would misleadingly read as a tool error in history.
-                let pre_cause = *interrupt_rx.borrow();
+                let pre_cause = super::llm_retry::latched_interrupt(interrupt_rx);
                 if let Some(cause) = pre_cause {
                     tool_loop_interrupted = Some(cause);
                     for remaining in &tool_calls[idx..] {

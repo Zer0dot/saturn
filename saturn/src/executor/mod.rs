@@ -344,18 +344,18 @@ impl ExecutorContext {
                 );
                 // The prior attempt may have died before delivering; the CAS
                 // claim makes a second settle a no-op if it didn't.
-                self.settle_fork_ask(&agent, TurnEnd::Answered).await?;
-                return self.post_turn_cleanup(&agent, &batch, false).await;
+                let mut end = TurnEnd::Answered(None);
+                self.settle_fork_ask(&agent, &end).await?;
+                return self.post_turn_cleanup(&agent, &batch, &mut end).await;
             }
         }
 
-        let end = self
+        let mut end = self
             .run_tool_loop(&agent, &mut messages, &mut interrupt_rx, github.as_ref())
             .await?;
 
-        self.settle_fork_ask(&agent, end).await?;
-        self.post_turn_cleanup(&agent, &batch, end.is_interrupted())
-            .await
+        self.settle_fork_ask(&agent, &end).await?;
+        self.post_turn_cleanup(&agent, &batch, &mut end).await
     }
 }
 

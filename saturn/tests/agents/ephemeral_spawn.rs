@@ -166,7 +166,9 @@ async fn maybe_auto_terminate_is_a_clean_cut() {
     let ws = WorkspaceConfig::default();
     let imap = crate::common::empty_interrupt_map();
     let (interrupt_tx, mut interrupt_rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(child.id.clone(), interrupt_tx);
+    imap.lock()
+        .unwrap()
+        .insert(child.id.clone(), interrupt_tx.into());
 
     let fired = saturn::lifecycle::maybe_auto_terminate_after_callback(
         &pool, &events_tx, &ws, &imap, &child.id, &cb.id,

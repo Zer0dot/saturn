@@ -153,6 +153,10 @@ pub(super) async fn update_agent_handler(
     };
 
     let old_title = agent.title.clone();
+    let model_changing = body
+        .model
+        .as_ref()
+        .is_some_and(|model| model.as_deref() != agent.model.as_deref());
     let title_changing = body
         .title
         .as_ref()
@@ -220,8 +224,51 @@ pub(super) async fn update_agent_handler(
         avatar_transform: body.avatar_transform,
     };
 
-    match db::update_agent(&state.pool, &id, &fields).await {
-        Ok(Some(updated)) => {
+    let update_result = if model_changing && agent.status == AgentStatus::Reconnecting {
+        let _finalization = crate::interrupt::lock_finalization(&state.interrupt_map, &id).await;
+        let result = db::update_agent(&state.pool, &id, &fields).await;
+        if matches!(result, Ok(Some(_))) {
+            crate::interrupt::signal(
+                &state.interrupt_map,
+                &id,
+                crate::interrupt::InterruptCause::ModelChanged,
+            );
+        }
+        result
+    } else {
+        db::update_agent(&state.pool, &id, &fields).await
+    };
+
+    match update_result {
+        Ok(Some(mut updated)) => {
+            if model_changing
+                && updated.status == AgentStatus::Errored
+                && updated.ephemeral_parent_id.is_none()
+                && !updated.error_message.as_deref().is_some_and(|message| {
+                    message.contains(crate::dispatcher::COMPACTION_HALT_MESSAGE)
+                })
+            {
+                match db::clear_agent_error(&state.pool, &id).await {
+                    Ok(true) => {
+                        updated.status = AgentStatus::Idle;
+                        updated.error_message = None;
+                        events::emit(
+                            &state.events,
+                            SystemEvent::AgentStatusChanged {
+                                id: id.clone(),
+                                status: "idle".to_string(),
+                            },
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(
+                        agent_id = %id,
+                        error = %e,
+                        "Failed to resume errored agent after model change"
+                    ),
+                }
+            }
+
             // On rename, inject a system notice so the LLM adopts its new name.
             if title_changing {
                 let notice = format!(

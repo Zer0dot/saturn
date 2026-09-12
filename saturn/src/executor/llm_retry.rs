@@ -252,6 +252,12 @@ fn is_connect_failure(err: &genai::Error) -> bool {
 /// agent's interrupt channel. `saw_progress` = this attempt streamed real
 /// content before failing. `Ok(None)` = retry now; `Ok(Some(cause))` =
 /// interrupted during the wait; `Err` = fatal or retry budget exhausted.
+pub fn latched_interrupt(
+    interrupt_rx: &watch::Receiver<Option<InterruptCause>>,
+) -> Option<InterruptCause> {
+    *interrupt_rx.borrow()
+}
+
 pub async fn llm_failure_backoff(
     pool: &SqlitePool,
     events_tx: &broadcast::Sender<SystemEvent>,
@@ -261,13 +267,18 @@ pub async fn llm_failure_backoff(
     state: &mut RetryState,
     interrupt_rx: &mut watch::Receiver<Option<InterruptCause>>,
 ) -> Result<Option<InterruptCause>, ExecutorError> {
-    // Every give-up is user-visible; retries notify once per reconnecting
-    // episode — a silent halt reads as the model stopping mid-sentence.
+    // Terminal notices are deferred to the dispatcher's gated halt boundary;
+    // retrying notices still land once per reconnecting episode.
     macro_rules! give_up {
         () => {{
-            note_api_error(pool, events_tx, agent_id, &err.to_string(), false).await;
+            if let Some(cause) = latched_interrupt(interrupt_rx) {
+                return Ok(Some(cause));
+            }
             return Err(ExecutorError::Llm(err));
         }};
+    }
+    if let Some(cause) = latched_interrupt(interrupt_rx) {
+        return Ok(Some(cause));
     }
     match classify_llm_error(&err) {
         LlmRetryClass::Fatal => give_up!(),
@@ -331,43 +342,30 @@ mod tests {
     use genai::ModelIden;
     use serde_json::json;
 
-    /// Every give-up must post the terminal notice, and each episode's first
-    /// retry the retrying one — a silent halt reads as the model stopping
-    /// mid-sentence.
+    /// Retry notices originate here, but terminal notices must wait for the
+    /// dispatcher's model-gated outcome boundary.
     #[test]
-    fn every_give_up_path_tells_the_user() {
+    fn give_up_defers_terminal_notice() {
         let src = include_str!("llm_retry.rs");
         let body = src
-            .find("pub async fn llm_failure_backoff")
-            .map(|i| &src[i..])
+            .split("pub async fn llm_failure_backoff")
+            .nth(1)
             .expect("backoff entry point must exist");
-        let end = body.find("\n}\n").unwrap_or(body.len());
-        let body = &body[..end];
-        // The macro's own body must be the ONLY bare `return Err` — the
-        // un-semicoloned needle catches statement AND match-arm tail forms.
-        assert_eq!(
-            body.matches("return Err(ExecutorError::Llm(err))").count(),
-            1,
-            "a bare give-up path would drop the user notice"
+        let macro_body = body
+            .split("match classify_llm_error")
+            .next()
+            .expect("give-up macro must precede classification");
+        assert!(
+            !macro_body.contains("note_api_error"),
+            "terminal notice would race the model-gated dispatcher outcome"
         );
         assert!(
             body.matches("give_up!()").count() >= 3,
-            "all three classes must give up through the notifying macro"
+            "all terminal classes must share the deferred give-up path"
         );
-        // Containment, not mere order: the notice must precede the flag-set,
-        // which is the gate block's last statement — below it is ungated.
-        let gate = body
-            .find("if !state.entered_reconnecting")
-            .expect("episode gate must exist");
-        let flag_set = body
-            .find("state.entered_reconnecting = true;")
-            .expect("episode flag-set must exist");
-        let notice = body
-            .find("note_api_error(pool, events_tx, agent_id, &err.to_string(), true)")
-            .expect("the episode-opening retry must notify");
         assert!(
-            gate < notice && notice < flag_set,
-            "the retrying notice must sit inside the episode gate"
+            body.contains("note_api_error(pool, events_tx, agent_id, &err.to_string(), true)"),
+            "retrying episodes still need their one visible notice"
         );
     }
 
@@ -394,8 +392,8 @@ mod tests {
 
     /// A 500-loop must not append one notice row + SSE per attempt — one
     /// per reconnecting episode, re-armed only by real stream progress.
-    /// A latched interrupt makes backoff_wait return without sleeping; the
-    /// notice posts before the wait, so the dedup path is fully exercised.
+    /// A live interrupt makes backoff_wait return without sleeping; clearing
+    /// it between calls keeps the retry classifier itself under test.
     #[tokio::test]
     async fn retry_loop_posts_one_notice_per_reconnecting_episode() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -413,11 +411,15 @@ mod tests {
         .await
         .unwrap();
         let (tx, mut rx) = broadcast::channel::<SystemEvent>(64);
-        let (_keep, mut irx) =
-            watch::channel::<Option<InterruptCause>>(Some(InterruptCause::OperatorStop));
+        let (itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
         let mut state = RetryState::default();
 
         for _ in 0..3 {
+            let signal = itx.clone();
+            let wake = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                signal.send(Some(InterruptCause::OperatorStop)).unwrap();
+            });
             let out = llm_failure_backoff(
                 &pool,
                 &tx,
@@ -429,23 +431,35 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(out.is_some(), "latched interrupt must skip the sleep");
+            assert_eq!(out, Some(InterruptCause::OperatorStop));
+            wake.await.unwrap();
+            itx.send(None).unwrap();
+            irx.borrow_and_update();
         }
         // Stream progress ends the episode — the real exit path, then the
         // flag reset mirroring streaming.rs's progress gate.
         exit_reconnecting(&pool, &tx, &agent.id).await;
         state.entered_reconnecting = false;
-        llm_failure_backoff(
-            &pool,
-            &tx,
-            &agent.id,
-            http_error(503),
-            false,
-            &mut state,
-            &mut irx,
-        )
-        .await
-        .unwrap();
+        let signal = itx.clone();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            signal.send(Some(InterruptCause::OperatorStop)).unwrap();
+        });
+        assert_eq!(
+            llm_failure_backoff(
+                &pool,
+                &tx,
+                &agent.id,
+                http_error(503),
+                false,
+                &mut state,
+                &mut irx,
+            )
+            .await
+            .unwrap(),
+            Some(InterruptCause::OperatorStop)
+        );
+        wake.await.unwrap();
 
         let rows = db::get_history_entries(&pool, &agent.id, 50, 0, db::HistoryOrder::Asc)
             .await
@@ -478,25 +492,66 @@ mod tests {
         let agent = db::create_agent(&pool, "Scribe", None, None, None, None, None, None, false)
             .await
             .unwrap();
+        db::transition_agent_status(
+            &pool,
+            &agent.id,
+            db::AgentStatus::Idle,
+            db::AgentStatus::Executing,
+        )
+        .await
+        .unwrap();
         let (tx, _rx) = broadcast::channel::<SystemEvent>(64);
-        let (_keep, mut irx) =
-            watch::channel::<Option<InterruptCause>>(Some(InterruptCause::OperatorStop));
+        let (itx, mut irx) = watch::channel::<Option<InterruptCause>>(None);
         let mut state = RetryState::default();
 
-        let mut last = Ok(None);
-        for _ in 0..=MAX_SERVER_ATTEMPTS {
-            last = llm_failure_backoff(
+        let signal = itx.clone();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            signal.send(Some(InterruptCause::OperatorStop)).unwrap();
+        });
+        let first = llm_failure_backoff(
+            &pool,
+            &tx,
+            &agent.id,
+            http_error(500),
+            false,
+            &mut state,
+            &mut irx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, Some(InterruptCause::OperatorStop));
+        wake.await.unwrap();
+        itx.send(None).unwrap();
+        irx.borrow_and_update();
+
+        state.server_attempts = MAX_SERVER_ATTEMPTS;
+        let last = llm_failure_backoff(
+            &pool,
+            &tx,
+            &agent.id,
+            http_error(500),
+            false,
+            &mut state,
+            &mut irx,
+        )
+        .await;
+        let error = last.expect_err("budget exhaustion must end the turn");
+        assert!(
+            crate::dispatcher::finalize_terminal_outcome(
                 &pool,
                 &tx,
+                &crate::config::WorkspaceConfig::default(),
+                &crate::InterruptMap::default(),
                 &agent.id,
-                http_error(500),
+                None,
                 false,
-                &mut state,
-                &mut irx,
+                &error,
             )
-            .await;
-        }
-        assert!(last.is_err(), "budget exhaustion must end the turn");
+            .await
+            .is_some(),
+            "current-model terminal outcome must publish through the dispatcher boundary"
+        );
 
         let texts: Vec<String> =
             db::get_history_entries(&pool, &agent.id, 50, 0, db::HistoryOrder::Asc)

@@ -2,16 +2,46 @@
 //!
 //! Emitters that wake an executing agent: priority sends (user POST or the
 //! agent `send_message` tool), schedule fires, callback answers/failure
-//! notices delivered to a waiting asker, and operator stop/terminate.
+//! notices delivered to a waiting asker, model changes during reconnect, and
+//! operator stop/terminate.
 //! All go through this single helper
 //! so interrupt semantics (a watch channel guarded by a Mutex) live in one
 //! place; the carried `InterruptCause` picks the history framing on fire.
 
 use crate::InterruptMap;
+use std::sync::Arc;
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 
-/// Why an agent's turn was interrupted. `PriorityMessage`/`OperatorStop`
-/// let the agent resume; `Terminated` is a teardown. Only `PriorityMessage`
-/// is a silent merge (no framing, no badge); `OperatorStop` writes one.
+/// Active turn controls. Final answer persistence and reconnect-time model
+/// changes share `finalization` so exactly one operation linearizes first.
+#[derive(Clone)]
+pub struct InterruptEntry {
+    sender: watch::Sender<Option<InterruptCause>>,
+    finalization: Arc<Mutex<()>>,
+}
+
+impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
+    fn from(sender: watch::Sender<Option<InterruptCause>>) -> Self {
+        Self {
+            sender,
+            finalization: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+/// Lock the active turn's final-answer boundary, if it still exists.
+pub async fn lock_finalization(map: &InterruptMap, agent_id: &str) -> Option<OwnedMutexGuard<()>> {
+    let lock = map
+        .lock()
+        .unwrap()
+        .get(agent_id)
+        .map(|entry| entry.finalization.clone())?;
+    Some(lock.lock_owned().await)
+}
+
+/// Why an agent's turn was interrupted. Priority/model-change/operator causes
+/// let the agent resume; `Terminated` is teardown. Only `PriorityMessage` is a
+/// silent merge (no framing, no badge); `OperatorStop` writes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptCause {
     /// A Priority message (user POST, agent priority send, or schedule fire)
@@ -19,6 +49,9 @@ pub enum InterruptCause {
     /// framing/badge), and the new message merges into the next turn rather
     /// than interrupting.
     PriorityMessage,
+    /// Changing the selected model restarts the current batch so the next
+    /// attempt rebuilds its executor context with the new provider/model.
+    ModelChanged,
     /// Operator Stop (`/agents/{id}/stop` or `/stop-all`): turn ends, agent
     /// stays alive and resumes on next dispatch if work is queued.
     OperatorStop,
@@ -33,6 +66,7 @@ impl InterruptCause {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::PriorityMessage => "priority_message",
+            Self::ModelChanged => "model_changed",
             Self::OperatorStop => "operator_stop",
             Self::Terminated => "terminated",
         }
@@ -46,7 +80,7 @@ impl InterruptCause {
             Self::OperatorStop => {
                 Some("[Turn stopped by operator. This turn's work is saved to history.]")
             }
-            Self::PriorityMessage | Self::Terminated => None,
+            Self::PriorityMessage | Self::ModelChanged | Self::Terminated => None,
         }
     }
 
@@ -56,8 +90,19 @@ impl InterruptCause {
         matches!(self, Self::PriorityMessage)
     }
 
+    /// True when this interrupt abandons the current attempt and re-dispatches
+    /// its original inbox batch instead of consuming it.
+    pub fn retries_batch(&self) -> bool {
+        matches!(self, Self::ModelChanged)
+    }
+
+    /// True when an interrupted fork remains able to answer on a later turn.
+    pub fn is_resumable(&self) -> bool {
+        self.is_silent_merge() || self.retries_batch()
+    }
+
     /// True for causes that must halt regardless of a later signal; `signal`
-    /// uses this so a terminal cause is never downgraded to `PriorityMessage`.
+    /// uses this so a terminal cause is never downgraded to a resumable one.
     fn is_terminal(&self) -> bool {
         matches!(self, Self::OperatorStop | Self::Terminated)
     }
@@ -68,11 +113,10 @@ impl InterruptCause {
 /// only the latest value, so a race must not let a stop/terminate be lost.
 pub fn signal(map: &InterruptMap, agent_id: &str, cause: InterruptCause) {
     let map = map.lock().unwrap();
-    if let Some(tx) = map.get(agent_id) {
-        let _ = tx.send_if_modified(|current| {
-            // Don't downgrade a terminal cause to PriorityMessage.
-            if current.is_some_and(|c| c.is_terminal()) && cause == InterruptCause::PriorityMessage
-            {
+    if let Some(entry) = map.get(agent_id) {
+        let _ = entry.sender.send_if_modified(|current| {
+            // Don't downgrade a terminal cause to a resumable one.
+            if current.is_some_and(|c| c.is_terminal()) && !cause.is_terminal() {
                 return false;
             }
             // No-op if unchanged; watch::send only notifies on actual modification.
@@ -88,11 +132,14 @@ pub fn signal(map: &InterruptMap, agent_id: &str, cause: InterruptCause) {
 
 #[cfg(test)]
 mod tests {
+    use super::signal;
     use super::InterruptCause::*;
+    use tokio::sync::watch;
 
     #[test]
     fn priority_is_silent_merge_others_are_not() {
         assert!(PriorityMessage.is_silent_merge());
+        assert!(!ModelChanged.is_silent_merge());
         assert!(!OperatorStop.is_silent_merge());
         assert!(!Terminated.is_silent_merge());
     }
@@ -100,14 +147,27 @@ mod tests {
     #[test]
     fn only_operator_stop_writes_framing() {
         assert_eq!(PriorityMessage.history_framing(), None);
+        assert_eq!(ModelChanged.history_framing(), None);
         assert_eq!(Terminated.history_framing(), None);
         assert!(OperatorStop.history_framing().is_some());
     }
 
     #[test]
+    fn model_change_cannot_downgrade_terminal_interrupts() {
+        for terminal in [OperatorStop, Terminated] {
+            let map: crate::InterruptMap = Default::default();
+            let (tx, mut rx) = watch::channel(None);
+            map.lock().unwrap().insert("agent".into(), tx.into());
+            signal(&map, "agent", terminal);
+            signal(&map, "agent", ModelChanged);
+            assert_eq!(*rx.borrow_and_update(), Some(terminal));
+        }
+    }
+
+    #[test]
     fn silent_merge_implies_no_framing() {
         // The two must agree: a silent-merge cause never carries a framing row.
-        for cause in [PriorityMessage, OperatorStop, Terminated] {
+        for cause in [PriorityMessage, ModelChanged, OperatorStop, Terminated] {
             if cause.is_silent_merge() {
                 assert_eq!(cause.history_framing(), None, "{cause:?}");
             }

@@ -21,7 +21,7 @@ fn install_channel(
         .interrupt_map
         .lock()
         .unwrap()
-        .insert(agent_id.to_string(), tx);
+        .insert(agent_id.to_string(), tx.into());
     rx
 }
 
@@ -109,7 +109,7 @@ async fn responder_termination_signals_asker_interrupt() {
     let (events_tx, _events_rx) = broadcast::channel::<SystemEvent>(64);
     let imap = crate::common::empty_interrupt_map();
     let (tx, mut rx) = watch::channel::<Option<InterruptCause>>(None);
-    imap.lock().unwrap().insert(asker.id.clone(), tx);
+    imap.lock().unwrap().insert(asker.id.clone(), tx.into());
 
     lifecycle::terminate(
         &pool,
