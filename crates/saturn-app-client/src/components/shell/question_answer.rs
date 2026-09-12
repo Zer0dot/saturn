@@ -486,12 +486,7 @@ pub(crate) fn submit_user_answer(
         match crate::net::api::send_priority_message(&agent_id, &answer, &[], Some(&callback_id))
             .await
         {
-            Ok(()) => {
-                let mut st = ask_user.write();
-                st.pending.retain(|q| q.callback_id != callback_id);
-                st.deferred.remove(&callback_id);
-                st.release_submit(&callback_id);
-            }
+            Ok(()) => ask_user.write().remove_pending(&callback_id),
             Err(e) => {
                 // Flip the bubble to an inline error rather than a transient toast alone.
                 pending_sends.write().mark_failed(send_id);
@@ -721,12 +716,7 @@ pub(crate) fn submit_batched_answer(
         match crate::net::api::send_priority_message(&agent_id, &payload, &[], Some(&callback_id))
             .await
         {
-            Ok(()) => {
-                let mut st = ask_user.write();
-                st.pending.retain(|q| q.callback_id != callback_id);
-                st.deferred.remove(&callback_id);
-                st.release_submit(&callback_id);
-            }
+            Ok(()) => ask_user.write().remove_pending(&callback_id),
             Err(e) => {
                 // Flip the bubble to an inline error rather than a transient toast alone.
                 pending_sends.write().mark_failed(send_id);

@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 use super::{api_call, get, post, BASE_URL};
-use crate::models::{AskedQuestion, AskedQuestionStatus, Asker};
+use crate::models::{AskedQuestion, AskedQuestionStatus, Asker, PendingQuestion};
 
 /// Typed asker on a `Callback` row. `id` is omitted when `kind == "system"`.
 #[derive(Debug, Deserialize)]
@@ -28,6 +28,23 @@ pub struct PendingCallback {
     pub sub_questions: Option<Vec<crate::models::SubQuestion>>,
     #[serde(default)]
     pub purpose: Option<String>,
+}
+
+impl PendingCallback {
+    pub fn into_question(self, agent_title: String) -> Option<PendingQuestion> {
+        let agent_id = self.asker.id.filter(|_| self.asker.kind == "agent")?;
+        Some(PendingQuestion {
+            agent_id,
+            agent_title,
+            callback_id: self.id,
+            question: self.question.unwrap_or_default(),
+            options: self.options.unwrap_or_default(),
+            sub_questions: self.sub_questions.unwrap_or_default(),
+            target_user: self.target_user_id,
+            purpose: self.purpose,
+            created_at: self.created_at as f64,
+        })
+    }
 }
 
 pub async fn fetch_pending_callbacks() -> Result<Vec<PendingCallback>, String> {

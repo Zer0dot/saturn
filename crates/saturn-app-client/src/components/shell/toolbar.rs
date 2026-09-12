@@ -120,7 +120,15 @@ pub fn Toolbar() -> Element {
                     }
                 }
                 {
-                    let q_count = ask_user.read().pending.len();
+                    let user_id = current_user
+                        .read()
+                        .user
+                        .as_ref()
+                        .map(|user| user.id.clone());
+                    let q_count = ask_user
+                        .read()
+                        .questions_for_user(user_id.as_deref())
+                        .len();
                     let btn_class = if q_count > 0 {
                         "relative text-amber hover:text-gold p-1 rounded transition-colors"
                     } else {

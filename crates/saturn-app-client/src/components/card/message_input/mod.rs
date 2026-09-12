@@ -41,6 +41,23 @@ fn active_question_index(pending: &[PendingQuestion], deferred: &HashSet<String>
         .position(|q| !deferred.contains(&q.callback_id))
 }
 
+fn questions_for_chat(
+    pending: &[PendingQuestion],
+    agent_id: &str,
+    my_id: Option<&str>,
+) -> Vec<PendingQuestion> {
+    let Some(my_id) = my_id else {
+        return Vec::new();
+    };
+    pending
+        .iter()
+        .filter(|question| {
+            question.agent_id == agent_id && can_answer_question(&question.target_user, Some(my_id))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Active question AND (empty box or forced) — never hides a typed draft.
 fn should_take_over(has_active: bool, composer_empty: bool, force_open: bool) -> bool {
     has_active && (composer_empty || force_open)
@@ -459,14 +476,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     let my_id = current_user.read().user.as_ref().map(|u| u.id.clone());
     let (pending_for_agent, active_idx) = {
         let st = ask_user.read();
-        let pending: Vec<PendingQuestion> = st
-            .pending
-            .iter()
-            .filter(|q| {
-                q.agent_id == agent_id && can_answer_question(&q.target_user, my_id.as_deref())
-            })
-            .cloned()
-            .collect();
+        let pending = questions_for_chat(&st.pending, &agent_id, my_id.as_deref());
         let idx = active_question_index(&pending, &st.deferred);
         (pending, idx)
     };
@@ -923,6 +933,27 @@ mod tests {
             purpose: None,
             created_at: 0.0,
         }
+    }
+
+    #[test]
+    fn question_appears_only_in_its_agent_chat_for_the_target_user() {
+        let mut mine = q("mine");
+        mine.target_user = Some("alice".into());
+        let mut other_agent = q("other-agent");
+        other_agent.agent_id = "b".into();
+        let mut other_user = q("other-user");
+        other_user.target_user = Some("alice".into());
+
+        let pending = vec![mine, other_agent, other_user];
+        let routed = questions_for_chat(&pending, "a", Some("alice"));
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].callback_id, "mine");
+        assert!(questions_for_chat(&pending, "b", Some("alice"))
+            .iter()
+            .any(|question| question.callback_id == "other-agent"));
+        assert!(questions_for_chat(&pending, "a", Some("alice"))
+            .iter()
+            .any(|question| question.callback_id == "other-user"));
     }
 
     #[test]

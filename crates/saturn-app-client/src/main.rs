@@ -493,6 +493,20 @@ fn App() -> Element {
         });
     });
 
+    // User-facing asks must never survive an authenticated identity change.
+    use_effect(move || {
+        let user_id = current_user
+            .read()
+            .user
+            .as_ref()
+            .map(|user| user.id.clone());
+        if ask_user.write().sync_user(user_id.as_deref()) && user_id.is_some() {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = net::sse::refresh_pending_questions(ask_user, graph, current_user).await;
+            });
+        }
+    });
+
     // Effect B: main bootstrap; re-fires on user None→Some, runs once per session.
     use_effect(move || {
         if current_user.read().user.is_none() || bootstrapped() {
@@ -706,47 +720,15 @@ fn App() -> Element {
                         }
                     }
 
-                    // Fetch pending ask_user callbacks so questions survive refresh.
-                    match net::api::fetch_pending_callbacks().await {
-                        Ok(callbacks) => {
-                            let g = graph.read();
-                            let mut questions = Vec::new();
-                            for cb in callbacks {
-                                // Skip non-agent askers (shouldn't happen in practice).
-                                let Some(agent_id) =
-                                    cb.asker.id.filter(|_| cb.asker.kind == "agent")
-                                else {
-                                    continue;
-                                };
-                                let agent_title = g
-                                    .nodes
-                                    .get(&agent_id)
-                                    .map(|n| n.title.clone())
-                                    .unwrap_or_else(|| {
-                                        agent_id[..8.min(agent_id.len())].to_string()
-                                    });
-                                questions.push(models::PendingQuestion {
-                                    agent_id,
-                                    agent_title,
-                                    callback_id: cb.id,
-                                    question: cb.question.unwrap_or_default(),
-                                    options: cb.options.unwrap_or_default(),
-                                    sub_questions: cb.sub_questions.unwrap_or_default(),
-                                    target_user: cb.target_user_id,
-                                    purpose: cb.purpose,
-                                    created_at: cb.created_at as f64,
-                                });
-                            }
-                            drop(g);
-                            if !questions.is_empty() {
-                                ask_user.write().pending = questions;
-                            }
-                        }
-                        Err(e) => helpers::errors::report_api_error(
+                    // Reconcile after the graph exists so asks route to named chats.
+                    if let Err(e) =
+                        net::sse::refresh_pending_questions(ask_user, graph, current_user).await
+                    {
+                        helpers::errors::report_api_error(
                             &mut toasts,
                             "Fetch pending callbacks",
                             &e,
-                        ),
+                        );
                     }
                 }
                 Err(e) => {

@@ -16,7 +16,11 @@ mod misc;
 mod workstream;
 
 use agent_lifecycle::*;
-use callbacks::*;
+pub(crate) use callbacks::refresh_pending_questions;
+use callbacks::{
+    handle_ask_user, handle_callback_cleanup, handle_callback_created, handle_user_callback_failed,
+    handle_user_callback_fulfilled,
+};
 use history_stream::*;
 use integrations::*;
 use messages::*;
@@ -163,6 +167,9 @@ pub fn connect_sse(ctx: SseSignals) {
     let ui_open = ctx.ui;
     let mut asked_reconnect = ctx.asked_questions;
     let mut graph_reconnect = ctx.graph;
+    let graph_pending = ctx.graph;
+    let ask_user_reconnect = ctx.ask_user;
+    let current_user_reconnect = ctx.current_user;
     let codex_reconnect = ctx.codex_status;
     let codex_revision_reconnect = ctx.codex_status_revision;
     let on_open = Closure::<dyn FnMut()>::new(move || {
@@ -185,6 +192,16 @@ pub fn connect_sse(ctx: SseSignals) {
                     d.paused_since = status.paused_since;
                 }
             }
+        });
+        // Pending asks are user-scoped and forward-only on SSE, so reconnect
+        // reconciles the REST snapshot while preserving events racing the read.
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = refresh_pending_questions(
+                ask_user_reconnect,
+                graph_pending,
+                current_user_reconnect,
+            )
+            .await;
         });
         // Backfills the open agent's Asked tab: asks (created/resolved) during the
         // disconnect window missed SSE; merge_refresh dedups, preserves scroll pos.

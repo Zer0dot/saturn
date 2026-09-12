@@ -83,9 +83,128 @@ pub struct AskUserState {
     /// in-chat takeover can both mount controls for the same callback with
     /// separate listeners, so this set collapses double-submits to one send.
     pub submitting: HashSet<String>,
+    /// Settled callbacks cannot be resurrected by an older REST response.
+    settled: HashSet<String>,
+    session_user_id: Option<String>,
+    session_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQuestionsRefresh {
+    callback_ids: HashSet<String>,
+    session_revision: u64,
 }
 
 impl AskUserState {
+    /// Clear user-scoped state whenever the authenticated identity changes.
+    pub fn sync_user(&mut self, my_id: Option<&str>) -> bool {
+        if self.session_user_id.as_deref() == my_id {
+            return false;
+        }
+        self.pending.clear();
+        self.deferred.clear();
+        self.submitting.clear();
+        self.settled.clear();
+        self.session_user_id = my_id.map(str::to_string);
+        self.session_revision = self.session_revision.wrapping_add(1);
+        true
+    }
+
+    pub fn questions_for_user(&self, my_id: Option<&str>) -> Vec<PendingQuestion> {
+        let Some(my_id) = my_id else {
+            return Vec::new();
+        };
+        self.pending
+            .iter()
+            .filter(|question| {
+                question
+                    .target_user
+                    .as_deref()
+                    .is_none_or(|target| target == my_id)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Capture the callbacks a REST refresh is authoritative for.
+    pub fn begin_refresh(&mut self, my_id: Option<&str>) -> PendingQuestionsRefresh {
+        self.sync_user(my_id);
+        PendingQuestionsRefresh {
+            callback_ids: self.pending.iter().map(|q| q.callback_id.clone()).collect(),
+            session_revision: self.session_revision,
+        }
+    }
+
+    /// Add or update one live question if this user can answer it.
+    pub fn upsert_for_user(&mut self, question: PendingQuestion, my_id: Option<&str>) -> bool {
+        self.sync_user(my_id);
+        let Some(my_id) = my_id else {
+            return false;
+        };
+        let for_me = match question.target_user.as_deref() {
+            None => true,
+            Some(target) => target == my_id,
+        };
+        if !for_me {
+            return false;
+        }
+        self.upsert(question)
+    }
+
+    /// Reconcile a user-scoped REST result without dropping newer SSE asks.
+    pub fn reconcile_refresh(
+        &mut self,
+        refresh: PendingQuestionsRefresh,
+        questions: Vec<PendingQuestion>,
+        my_id: Option<&str>,
+    ) {
+        if refresh.session_revision != self.session_revision
+            || self.session_user_id.as_deref() != my_id
+            || my_id.is_none()
+        {
+            return;
+        }
+        let questions: Vec<PendingQuestion> = questions
+            .into_iter()
+            .filter(|question| match question.target_user.as_deref() {
+                None => true,
+                Some(target) => my_id == Some(target),
+            })
+            .collect();
+        let fetched_ids: HashSet<String> =
+            questions.iter().map(|q| q.callback_id.clone()).collect();
+        for callback_id in refresh.callback_ids.difference(&fetched_ids) {
+            self.remove_pending(callback_id);
+        }
+        for question in questions {
+            self.upsert(question);
+        }
+    }
+
+    /// Remove and tombstone a settled callback so stale refreshes cannot revive it.
+    pub fn remove_pending(&mut self, callback_id: &str) {
+        self.pending.retain(|q| q.callback_id != callback_id);
+        self.deferred.remove(callback_id);
+        self.submitting.remove(callback_id);
+        self.settled.insert(callback_id.to_string());
+    }
+
+    fn upsert(&mut self, question: PendingQuestion) -> bool {
+        if self.settled.contains(&question.callback_id) {
+            return false;
+        }
+        if let Some(existing) = self
+            .pending
+            .iter_mut()
+            .find(|q| q.callback_id == question.callback_id)
+        {
+            *existing = question;
+            return false;
+        }
+        self.pending.push(question);
+        true
+    }
+
     /// Claim a callback for submission: `true` if this caller won (it should
     /// POST), `false` if a sibling instance already claimed it. Synchronous so
     /// two listeners on one keypress can't both pass before one marks in-flight.
@@ -96,6 +215,138 @@ impl AskUserState {
     /// Release a submit claim after the send completes or fails, so a retry can resubmit.
     pub fn release_submit(&mut self, callback_id: &str) {
         self.submitting.remove(callback_id);
+    }
+}
+
+#[cfg(test)]
+mod ask_user_state_tests {
+    use super::*;
+
+    fn question(callback_id: &str, target_user: Option<&str>) -> PendingQuestion {
+        PendingQuestion {
+            agent_id: "agent-1".into(),
+            agent_title: "Atlas".into(),
+            callback_id: callback_id.into(),
+            question: "Which color?".into(),
+            options: vec!["Gold".into(), "Blue".into()],
+            sub_questions: vec![],
+            target_user: target_user.map(str::to_string),
+            purpose: None,
+            created_at: 1.0,
+        }
+    }
+
+    #[test]
+    fn live_asks_route_only_to_the_target_user_and_deduplicate() {
+        let mut state = AskUserState::default();
+        assert!(!state.upsert_for_user(question("foreign", Some("alice")), Some("alice")));
+        assert!(state.pending.is_empty());
+
+        assert!(state.upsert_for_user(question("mine", Some("alice")), Some("alice")));
+        assert!(!state.upsert_for_user(question("mine", Some("alice")), Some("alice")));
+        assert!(state.upsert_for_user(question("open", None), Some("alice")));
+        assert_eq!(
+            state
+                .pending
+                .iter()
+                .map(|q| q.callback_id.as_str())
+                .collect::<Vec<_>>(),
+            ["mine", "open"]
+        );
+    }
+
+    #[test]
+    fn refresh_composes_with_live_events_without_hiding_or_duplicating_asks() {
+        let mut state = AskUserState::default();
+        state.upsert_for_user(question("existing", None), Some("alice"));
+        let refresh = state.begin_refresh(Some("alice"));
+
+        state.upsert_for_user(question("arrived-live", Some("alice")), Some("alice"));
+        state.reconcile_refresh(
+            refresh,
+            vec![
+                question("existing", None),
+                question("from-rest", Some("alice")),
+                question("foreign-rest", Some("alice")),
+            ],
+            Some("alice"),
+        );
+
+        assert_eq!(state.pending.len(), 3);
+        assert_eq!(
+            state
+                .pending
+                .iter()
+                .filter(|q| q.callback_id == "existing")
+                .count(),
+            1
+        );
+        assert!(state
+            .pending
+            .iter()
+            .any(|q| q.callback_id == "arrived-live"));
+        assert!(state.pending.iter().any(|q| q.callback_id == "from-rest"));
+    }
+
+    #[test]
+    fn refresh_removes_closed_asks_and_stale_results_cannot_revive_them() {
+        let mut state = AskUserState::default();
+        state.upsert_for_user(question("closed-offline", None), Some("alice"));
+        let refresh = state.begin_refresh(Some("alice"));
+        state.reconcile_refresh(refresh, vec![], Some("alice"));
+        assert!(state.pending.is_empty());
+
+        let stale_refresh = state.begin_refresh(Some("alice"));
+        state.remove_pending("settled-during-request");
+        state.reconcile_refresh(
+            stale_refresh,
+            vec![
+                question("closed-offline", None),
+                question("settled-during-request", None),
+            ],
+            Some("alice"),
+        );
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn identity_switch_clears_old_asks_and_rejects_old_refresh_results() {
+        let mut state = AskUserState::default();
+        state.upsert_for_user(question("alice-secret", Some("alice")), Some("alice"));
+        let alice_refresh = state.begin_refresh(Some("alice"));
+
+        assert!(state.sync_user(None));
+        assert!(state.pending.is_empty());
+        assert!(state.sync_user(Some("alice")));
+        state.reconcile_refresh(
+            alice_refresh,
+            vec![question("alice-from-rest", Some("alice"))],
+            Some("alice"),
+        );
+        assert!(state.pending.is_empty());
+
+        let alice_refresh = state.begin_refresh(Some("alice"));
+        state.reconcile_refresh(
+            alice_refresh,
+            vec![question("alice-from-rest", Some("alice"))],
+            Some("alice"),
+        );
+        assert_eq!(state.pending[0].callback_id, "alice-from-rest");
+    }
+
+    #[test]
+    fn stale_refresh_cannot_return_after_logout_and_same_user_login() {
+        let mut state = AskUserState::default();
+        let old_refresh = state.begin_refresh(Some("alice"));
+        state.sync_user(None);
+        state.sync_user(Some("alice"));
+
+        state.reconcile_refresh(
+            old_refresh,
+            vec![question("already-closed", Some("alice"))],
+            Some("alice"),
+        );
+        assert!(state.pending.is_empty());
     }
 }
 
