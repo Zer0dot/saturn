@@ -11,8 +11,8 @@ use crate::helpers::hooks::use_tick;
 use crate::helpers::typewriter::{start_typewriter, TypewriterSignals};
 use crate::models::{
     merge_history_entries, CurrentUserState, FilesState, GraphState, HistoryEntry,
-    HistoryStreamState, PendingSend, PendingSendsState, SimState, StreamingState, ToastState,
-    UiState,
+    HistoryScrollPosition, HistoryScrollState, HistoryStreamState, PendingSend, PendingSendsState,
+    SimState, StreamingState, ToastState, UiState,
 };
 use crate::net::api;
 
@@ -25,6 +25,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let graph = use_context::<Signal<GraphState>>();
     let mut files_state = use_context::<Signal<FilesState>>();
     let mut ui = use_context::<Signal<UiState>>();
+    let history_scroll = use_context::<HistoryScrollState>();
     let mut pending_sends = use_context::<Signal<PendingSendsState>>();
     let batch_size = sim.read().params.history_batch_size;
 
@@ -34,6 +35,7 @@ pub fn HistoryView(agent_id: String) -> Element {
     let mut loading = use_signal(|| false);
     let mut initial_loaded = use_signal(|| false);
     let mut needs_scroll_bottom = use_signal(|| false);
+    let mut needs_scroll_restore = use_signal(|| Option::<HistoryScrollPosition>::None);
     let mut history_stream = use_context::<Signal<HistoryStreamState>>();
     let mut is_at_bottom = use_signal(|| true);
     let mut current_agent = use_signal(String::new);
@@ -61,6 +63,7 @@ pub fn HistoryView(agent_id: String) -> Element {
         loading.set(false);
         initial_loaded.set(false);
         needs_scroll_bottom.set(false);
+        needs_scroll_restore.set(None);
         is_at_bottom.set(true);
         last_pending_count.set(0);
         stream_target.set(None);
@@ -100,8 +103,10 @@ pub fn HistoryView(agent_id: String) -> Element {
     });
 
     // Initial fetch (re-runs when current_agent changes)
+    let history_scroll_fetch = history_scroll.clone();
     let _initial = use_resource(move || {
         let id = current_agent.read().clone();
+        let saved_position = history_scroll_fetch.get(&id);
         async move {
             // Local drafts have no server-side history yet; skip the fetch.
             if id.is_empty() || id.starts_with("local-") || initial_loaded() {
@@ -143,7 +148,12 @@ pub fn HistoryView(agent_id: String) -> Element {
                     entries.set(batch);
                     offset.set(len);
                     initial_loaded.set(true);
-                    needs_scroll_bottom.set(true);
+                    if let Some(position) = saved_position {
+                        is_at_bottom.set(position.at_bottom);
+                        needs_scroll_restore.set(Some(position));
+                    } else {
+                        needs_scroll_bottom.set(true);
+                    }
                 }
                 Err(e) => {
                     crate::helpers::errors::report_api_error(&mut toasts, "Load chat history", e);
@@ -162,6 +172,20 @@ pub fn HistoryView(agent_id: String) -> Element {
             let sid = scroll_id_effect.clone();
             let cb = Closure::once(move || {
                 scroll_to_bottom(&sid);
+            });
+            let window = web_sys::window().unwrap();
+            let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
+    });
+
+    let scroll_id_restore = scroll_id.clone();
+    use_effect(move || {
+        if let Some(position) = needs_scroll_restore() {
+            needs_scroll_restore.set(None);
+            let sid = scroll_id_restore.clone();
+            let cb = Closure::once(move || {
+                restore_scroll_position(&sid, position);
             });
             let window = web_sys::window().unwrap();
             let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
@@ -308,6 +332,7 @@ pub fn HistoryView(agent_id: String) -> Element {
 
     let aid2 = agent_id.clone();
     let scroll_id_scroll = scroll_id.clone();
+    let history_scroll_onscroll = history_scroll.clone();
     let onscroll = move |_evt: Event<ScrollData>| {
         let window = web_sys::window().unwrap();
         let document = window.document().unwrap();
@@ -315,8 +340,15 @@ pub fn HistoryView(agent_id: String) -> Element {
             let scroll_top = el.scroll_top();
             let client_height = el.client_height();
             let scroll_height = el.scroll_height();
-            let at_bottom = scroll_top + client_height >= scroll_height - 30;
+            let at_bottom = is_near_bottom(scroll_top, client_height, scroll_height);
             is_at_bottom.set(at_bottom);
+            history_scroll_onscroll.save(
+                &aid2,
+                HistoryScrollPosition {
+                    top: scroll_top,
+                    at_bottom,
+                },
+            );
             if scroll_top < 40 && !all_loaded() && !loading() && !aid2.starts_with("local-") {
                 let id = aid2.clone();
                 let sid = scroll_id_scroll.clone();
@@ -472,9 +504,14 @@ pub fn HistoryView(agent_id: String) -> Element {
     // Reactivity-bound read (drives the conditional render below).
     let show_jump = !is_at_bottom();
     let scroll_id_jump = scroll_id.clone();
+    let agent_id_jump = agent_id.clone();
+    let history_scroll_jump = history_scroll.clone();
     let on_jump_click = move |_| {
         scroll_to_bottom(&scroll_id_jump);
         is_at_bottom.set(true);
+        if let Some(position) = current_scroll_position(&scroll_id_jump) {
+            history_scroll_jump.save(&agent_id_jump, position);
+        }
     };
 
     rsx! {
@@ -588,6 +625,32 @@ fn scroll_to_bottom(id: &str) {
         let html_el: web_sys::HtmlElement = el.unchecked_into();
         html_el.set_scroll_top(html_el.scroll_height());
     }
+}
+
+fn restore_scroll_position(id: &str, position: HistoryScrollPosition) {
+    if position.at_bottom {
+        scroll_to_bottom(id);
+        return;
+    }
+    if let Some(el) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id(id))
+    {
+        el.set_scroll_top(position.top);
+    }
+}
+
+fn current_scroll_position(id: &str) -> Option<HistoryScrollPosition> {
+    let el = web_sys::window()?.document()?.get_element_by_id(id)?;
+    let top = el.scroll_top();
+    Some(HistoryScrollPosition {
+        top,
+        at_bottom: is_near_bottom(top, el.client_height(), el.scroll_height()),
+    })
+}
+
+fn is_near_bottom(scroll_top: i32, client_height: i32, scroll_height: i32) -> bool {
+    scroll_top + client_height >= scroll_height - 30
 }
 
 /// Envelope-stripped body text of each own-user row, for matching optimistic
@@ -746,6 +809,18 @@ fn PendingSendBubble(
         // height as a finalized row, so replacement/removal never shifts the list.
         div { class: "h-4" }
         }
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::is_near_bottom;
+
+    #[test]
+    fn bottom_follow_threshold_distinguishes_history_from_latest() {
+        assert!(!is_near_bottom(400, 500, 1_000));
+        assert!(is_near_bottom(470, 500, 1_000));
+        assert!(is_near_bottom(500, 500, 1_000));
     }
 }
 

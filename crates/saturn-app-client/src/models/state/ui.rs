@@ -1,6 +1,28 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::models::Camera;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryScrollPosition {
+    pub top: i32,
+    pub at_bottom: bool,
+}
+
+/// Session-lifetime scroll positions shared across remounted agent panels.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryScrollState(Rc<RefCell<HashMap<String, HistoryScrollPosition>>>);
+
+impl HistoryScrollState {
+    pub fn get(&self, agent_id: &str) -> Option<HistoryScrollPosition> {
+        self.0.borrow().get(agent_id).copied()
+    }
+
+    pub fn save(&self, agent_id: &str, position: HistoryScrollPosition) {
+        self.0.borrow_mut().insert(agent_id.to_string(), position);
+    }
+}
 
 /// Split out from `UiState` so 60Hz mousemove writes during drag/pan don't
 /// invalidate subscribers of the larger UI signal (AgentPanel, HistoryView).
@@ -382,5 +404,47 @@ mod tests {
             resolve_agent_panel_toggle(true, true),
             AgentPanelToggle::Toggle
         );
+    }
+
+    #[test]
+    fn history_scroll_positions_are_independent_per_agent() {
+        let state = HistoryScrollState::default();
+        let historical = HistoryScrollPosition {
+            top: 420,
+            at_bottom: false,
+        };
+        let following = HistoryScrollPosition {
+            top: 900,
+            at_bottom: true,
+        };
+
+        state.save("agent-a", historical);
+        state.save("agent-b", following);
+
+        assert_eq!(state.get("agent-a"), Some(historical));
+        assert_eq!(state.get("agent-b"), Some(following));
+        assert_eq!(state.get("agent-c"), None);
+    }
+
+    #[test]
+    fn history_scroll_state_survives_context_clone_and_rerender_updates() {
+        let state = HistoryScrollState::default();
+        let remounted = state.clone();
+        state.save(
+            "agent-a",
+            HistoryScrollPosition {
+                top: 120,
+                at_bottom: false,
+            },
+        );
+        remounted.save(
+            "agent-a",
+            HistoryScrollPosition {
+                top: 560,
+                at_bottom: false,
+            },
+        );
+
+        assert_eq!(state.get("agent-a").map(|position| position.top), Some(560));
     }
 }

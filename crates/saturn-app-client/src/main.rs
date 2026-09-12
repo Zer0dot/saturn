@@ -28,12 +28,12 @@ use models::{
     Action, AgentNode, AgentPanelWidth, AskUserState, AskedEdgesState, AskedQuestionsState,
     AvatarModalState, BoxSelectState, ConnectionState, CurrentUserState, DispatcherState,
     DraftsState, Edge, EdgeKey, EscapeOutcome, FilesState, GithubAuthState, GithubPatState,
-    GraphState, HistoryStreamState, HostGrantsRevision, InboxStreamState, IntegrationsState,
-    KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState, NodePositions, OverlayFlags,
-    ParticleState, PendingBuiltinKeysState, PendingSendsState, PointerState, Position,
-    PresenceState, ProviderKeysState, SimState, StreamingState, TierModelsState, ToastKind,
-    ToastState, TutorialState, UiState, UsersState, WebSearchState, WorkstreamInfo,
-    WorkstreamState,
+    GraphState, HistoryScrollState, HistoryStreamState, HostGrantsRevision, InboxStreamState,
+    IntegrationsState, KeyBinding, Keymap, LightboxState, ModelContextState, ModelsState,
+    NodePositions, OverlayFlags, ParticleState, PendingBuiltinKeysState, PendingSendsState,
+    PointerState, Position, PresenceState, ProviderKeysState, SimState, StreamingState,
+    TierModelsState, ToastKind, ToastState, TutorialState, UiState, UsersState, WebSearchState,
+    WorkstreamInfo, WorkstreamState,
 };
 use net::api::AuthError;
 use settings::{
@@ -73,6 +73,7 @@ fn App() -> Element {
     let dispatcher = use_context_provider(|| Signal::new(DispatcherState::default()));
     let mut workstreams = use_context_provider(|| Signal::new(WorkstreamState::default()));
     let particles = use_context_provider(|| Signal::new(ParticleState::default()));
+    let _history_scroll = use_context_provider(HistoryScrollState::default);
     let history_stream = use_context_provider(|| Signal::new(HistoryStreamState::default()));
     let inbox_stream = use_context_provider(|| Signal::new(InboxStreamState::default()));
     let streaming = use_context_provider(|| Signal::new(StreamingState::default()));
