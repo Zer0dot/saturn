@@ -1598,7 +1598,7 @@ async fn openai_fetch_namespaces_ids_and_sends_bearer_auth_off_the_url() {
         spawn_openai_mock(openai_page(&["gpt-5.2", "o3", "gpt-5.2"]), StatusCode::OK).await;
 
     let models = fetch_openai_models(&url, "sk-oa-secret").await.unwrap();
-    assert_eq!(models.len(), 2, "duplicate ids must collapse to one row");
+    assert_eq!(models.len(), 4, "each id gets one row per supported wire");
     // The id must be the dispatchable genai name; the endpoint returns bare
     // ids only, so no context metadata is seeded.
     assert_eq!(models[0].id, "openai::gpt-5.2");
@@ -1606,7 +1606,9 @@ async fn openai_fetch_namespaces_ids_and_sends_bearer_auth_off_the_url() {
     assert_eq!(models[0].provider, ProviderName::OpenAI);
     assert_eq!(models[0].max_input_tokens, None);
     assert_eq!(models[0].max_output_tokens, None);
-    assert_eq!(models[1].id, "openai::o3");
+    assert_eq!(models[1].id, "openai_resp::gpt-5.2");
+    assert_eq!(models[2].id, "openai::o3");
+    assert_eq!(models[3].id, "openai_resp::o3");
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].0, "Bearer sk-oa-secret", "key must ride the header");
@@ -1645,6 +1647,7 @@ async fn openai_fetch_keeps_only_agent_capable_models() {
             "chatgpt-4o-latest",
             "gpt-5-chat-latest",
             "codex-mini-latest",
+            "gpt-5.1-codex",
             "o1-mini",
             "o1-preview",
             "o1-pro",
@@ -1663,9 +1666,444 @@ async fn openai_fetch_keeps_only_agent_capable_models() {
         .collect();
     assert_eq!(
         ids,
-        vec!["openai::gpt-5.2", "openai::gpt-4o-mini", "openai::o3"],
-        "only tool-capable chat-completions models survive the filter"
+        vec![
+            "openai::gpt-5.2",
+            "openai_resp::gpt-5.2",
+            "openai::gpt-4o-mini",
+            "openai_resp::gpt-4o-mini",
+            "openai::o3",
+            "openai_resp::o3",
+            "openai_resp::gpt-5.1-codex",
+        ],
+        "Chat rows stay compatible while only documented families gain Responses rows"
     );
+}
+
+#[tokio::test]
+async fn openai_responses_allowlist_has_conservative_family_boundaries() {
+    let (url, _, _) = spawn_openai_mock(
+        openai_page(&[
+            "gpt-4.1-2025-04-14",
+            "gpt-4o-2024-11-20",
+            "o3-mini-2025-01-31",
+            "o4-mini-2025-04-16",
+            "gpt-5.3-codex",
+            "gpt-3.5-turbo",
+            "gpt-4-turbo",
+            "o1",
+            "o1-2024-12-17",
+            "unknown-model",
+            "ft:gpt-4o:org:model:id",
+            "gpt-5-chat-latest",
+            "codex-mini-latest",
+        ]),
+        StatusCode::OK,
+    )
+    .await;
+
+    let ids: Vec<String> = fetch_openai_models(&url, "sk-oa-test")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    for eligible in [
+        "openai_resp::gpt-4.1-2025-04-14",
+        "openai_resp::gpt-4o-2024-11-20",
+        "openai_resp::o3-mini-2025-01-31",
+        "openai_resp::o4-mini-2025-04-16",
+        "openai_resp::gpt-5.3-codex",
+    ] {
+        assert!(ids.iter().any(|id| id == eligible), "missing {eligible}");
+    }
+    for unproven in [
+        "openai_resp::gpt-3.5-turbo",
+        "openai_resp::gpt-4-turbo",
+        "openai_resp::gpt-5-pro",
+        "openai_resp::o1",
+        "openai_resp::o1-2024-12-17",
+        "openai_resp::unknown-model",
+        "openai_resp::ft:gpt-4o:org:model:id",
+        "openai_resp::gpt-5-chat-latest",
+        "openai_resp::codex-mini-latest",
+    ] {
+        assert!(!ids.iter().any(|id| id == unproven), "admitted {unproven}");
+    }
+    for compatible in [
+        "openai::gpt-3.5-turbo",
+        "openai::gpt-4-turbo",
+        "openai::o1",
+        "openai::unknown-model",
+        "openai::ft:gpt-4o:org:model:id",
+    ] {
+        assert!(
+            ids.iter().any(|id| id == compatible),
+            "dropped {compatible}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovered_openai_names_select_the_real_genai_wire_path() {
+    use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "resp_1",
+            "status": "completed",
+            "model": "gpt-5.2",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok"}],
+            }],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl_1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-5.2",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }],
+        })))
+        .mount(&server)
+        .await;
+
+    let endpoint = format!("{}/", server.uri());
+    let resolver =
+        ServiceTargetResolver::from_resolver_fn(move |mut target: genai::ServiceTarget| {
+            target.endpoint = Endpoint::from_owned(endpoint.clone());
+            target.auth = AuthData::from_single("test-key");
+            Ok(target)
+        });
+    let client = genai::Client::builder()
+        .with_service_target_resolver(resolver)
+        .build();
+
+    let (models_url, _, _) = spawn_openai_mock(openai_page(&["gpt-5.2"]), StatusCode::OK).await;
+    let discovered = fetch_openai_models(&models_url, "sk-oa-test")
+        .await
+        .unwrap();
+    for model in [
+        discovered
+            .iter()
+            .find(|m| m.id == "openai_resp::gpt-5.2")
+            .unwrap()
+            .id
+            .as_str(),
+        discovered
+            .iter()
+            .find(|m| m.id == "openai::gpt-5.2")
+            .unwrap()
+            .id
+            .as_str(),
+        "openai::kimi-k3",
+    ] {
+        client
+            .exec_chat(model, genai::chat::ChatRequest::from_user("hi"), None)
+            .await
+            .expect("mock OpenAI request should succeed");
+    }
+
+    let paths: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["/responses", "/chat/completions", "/chat/completions"]
+    );
+}
+
+#[tokio::test]
+async fn openai_refresh_preserves_chat_pins_and_adds_responses_selection() {
+    let (url, _, _) = spawn_openai_mock(openai_page(&["gpt-5.2"]), StatusCode::OK).await;
+    let mut cfg = Config::default();
+    cfg.discovery.openai_models_url = url;
+    let (app, state) = crate::common::test_app_with_config_and_state(cfg).await;
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::OpenAI, "sk-oa-live".to_string());
+    state
+        .discovered_models
+        .write()
+        .unwrap()
+        .push(DiscoveredModel {
+            id: "openai::gpt-5.2".to_string(),
+            display_name: "gpt-5.2".to_string(),
+            provider: ProviderName::OpenAI,
+            max_input_tokens: None,
+            max_output_tokens: None,
+        });
+    let cookie = crate::common::make_test_cookie(&app, "openai-pin-refresh")
+        .await
+        .unwrap();
+
+    let created = post_json(
+        app.clone(),
+        "/api/v1/agents",
+        &cookie,
+        serde_json::json!({"title": "Pinned Chat", "model": "openai::gpt-5.2"}),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let agent_id = crate::common::body_json(created).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tier = post_json(
+        app.clone(),
+        "/api/v1/settings/tier-models",
+        &cookie,
+        serde_json::json!({"normal": "openai::gpt-5.2"}),
+    )
+    .await;
+    assert_eq!(tier.status(), StatusCode::NO_CONTENT);
+
+    let refreshed = post_json(
+        app.clone(),
+        "/api/v1/provider-keys/openai/discover",
+        &cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(refreshed.status(), StatusCode::OK);
+
+    let models = crate::common::body_json(get(app.clone(), "/api/v1/models", &cookie).await).await;
+    for id in ["openai::gpt-5.2", "openai_resp::gpt-5.2"] {
+        let row = models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(row["dispatchable"], true, "{id} must remain selectable");
+        assert_eq!(row["provider"], "openai");
+    }
+    let agent = crate::common::body_json(
+        get(app.clone(), &format!("/api/v1/agents/{agent_id}"), &cookie).await,
+    )
+    .await;
+    assert_eq!(agent["model"], "openai::gpt-5.2");
+    let tiers =
+        crate::common::body_json(get(app, "/api/v1/settings/tier-models", &cookie).await).await;
+    assert_eq!(tiers["normal"], "openai::gpt-5.2");
+}
+
+#[tokio::test]
+async fn custom_responses_owner_suppresses_native_row_and_keeps_endpoint_and_auth() {
+    use wiremock::matchers::{header as match_header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .and(match_header("authorization", "Bearer sk-custom"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "resp_custom",
+            "status": "completed",
+            "model": "gpt-5.3-codex",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "custom"}],
+            }],
+        })))
+        .mount(&server)
+        .await;
+
+    let (app, state) = crate::common::test_app_with_config_and_state(Config::default()).await;
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::OpenAI, "sk-native".to_string());
+    let provider_id = saturn::db::insert_custom_provider(
+        &state.pool,
+        &state.credential_key,
+        "Custom Responses",
+        &server.uri(),
+        "openai_resp",
+        Some("sk-custom"),
+    )
+    .await
+    .unwrap();
+    saturn::db::insert_custom_model(
+        &state.pool,
+        &provider_id,
+        "gpt-5.3-codex",
+        "Custom Codex",
+        None,
+    )
+    .await
+    .unwrap();
+    let custom = saturn::db::list_custom_model_overrides(
+        &state.pool,
+        &state.credential_key,
+        state.config.selfhost.codex_oauth,
+    )
+    .await
+    .unwrap();
+    saturn::config::overlay_custom_models(&mut state.models_overrides.write().unwrap(), custom);
+    *state.discovered_models.write().unwrap() = vec![DiscoveredModel {
+        id: "openai_resp::gpt-5.3-codex".to_string(),
+        display_name: "gpt-5.3-codex".to_string(),
+        provider: ProviderName::OpenAI,
+        max_input_tokens: None,
+        max_output_tokens: None,
+    }];
+    let cookie = crate::common::make_test_cookie(&app, "custom-responses-owner")
+        .await
+        .unwrap();
+
+    let created = post_json(
+        app.clone(),
+        "/api/v1/agents",
+        &cookie,
+        serde_json::json!({
+            "title": "Custom-owned pin",
+            "model": "openai_resp::gpt-5.3-codex"
+        }),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let agent_id = crate::common::body_json(created).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let body = crate::common::body_json(get(app.clone(), "/api/v1/models", &cookie).await).await;
+    let matching: Vec<_> = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["genai_name"] == "openai_resp::gpt-5.3-codex")
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0]["source"], "custom");
+    assert_eq!(matching[0]["provider"], "custom");
+    assert_eq!(matching[0]["dispatchable"], true);
+
+    let client =
+        saturn::config::build_client(state.models_overrides.clone(), state.provider_keys.clone());
+    let response = client
+        .exec_chat(
+            "openai_resp::gpt-5.3-codex",
+            genai::chat::ChatRequest::from_user("hi"),
+            None,
+        )
+        .await
+        .expect("the custom owner must keep endpoint and auth");
+    assert_eq!(response.first_text(), Some("custom"));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/responses");
+
+    let agent =
+        crate::common::body_json(get(app, &format!("/api/v1/agents/{agent_id}"), &cookie).await)
+            .await;
+    assert_eq!(agent["model"], "openai_resp::gpt-5.3-codex");
+}
+
+#[tokio::test]
+async fn disabled_managed_owner_suppresses_native_row_and_keeps_deny() {
+    let mut cfg = Config::default();
+    cfg.selfhost.codex_oauth = false;
+    let (app, state) = crate::common::test_app_with_config_and_state(cfg).await;
+    state
+        .provider_keys
+        .write()
+        .unwrap()
+        .set(ProviderName::OpenAI, "sk-native".to_string());
+    let provider_id = saturn::db::insert_custom_provider(
+        &state.pool,
+        &state.credential_key,
+        "Managed Codex",
+        "https://managed.example/backend/",
+        "openai_resp",
+        Some("oauth-token"),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE custom_providers SET managed_by = 'codex' WHERE id = ?")
+        .bind(&provider_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    saturn::db::insert_custom_model(
+        &state.pool,
+        &provider_id,
+        "gpt-5.3-codex",
+        "Managed Codex",
+        None,
+    )
+    .await
+    .unwrap();
+    let withheld = saturn::db::list_custom_model_overrides(
+        &state.pool,
+        &state.credential_key,
+        state.config.selfhost.codex_oauth,
+    )
+    .await
+    .unwrap();
+    saturn::config::overlay_custom_models(&mut state.models_overrides.write().unwrap(), withheld);
+    *state.discovered_models.write().unwrap() = vec![DiscoveredModel {
+        id: "openai_resp::gpt-5.3-codex".to_string(),
+        display_name: "gpt-5.3-codex".to_string(),
+        provider: ProviderName::OpenAI,
+        max_input_tokens: None,
+        max_output_tokens: None,
+    }];
+    let cookie = crate::common::make_test_cookie(&app, "managed-responses-owner")
+        .await
+        .unwrap();
+
+    let body = crate::common::body_json(get(app, "/api/v1/models", &cookie).await).await;
+    assert!(
+        body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["genai_name"] != "openai_resp::gpt-5.3-codex"),
+        "a withheld owner must not become a native, dispatchable model"
+    );
+    let resolver = saturn::config::build_service_target_resolver(
+        state.models_overrides.clone(),
+        state.provider_keys.clone(),
+    );
+    let original_endpoint = "https://api.openai.example/v1/";
+    let target = genai::ServiceTarget {
+        endpoint: genai::resolver::Endpoint::from_static(original_endpoint),
+        auth: genai::resolver::AuthData::from_single("genai-default"),
+        model: genai::ModelIden::new(
+            genai::adapter::AdapterKind::OpenAIResp,
+            "openai_resp::gpt-5.3-codex",
+        ),
+    };
+    let resolved = match resolver {
+        genai::resolver::ServiceTargetResolver::ResolverFn(fun) => fun.exec_fn(target).unwrap(),
+        genai::resolver::ServiceTargetResolver::ResolverAsyncFn(_) => {
+            panic!("Saturn installs the synchronous resolver")
+        }
+    };
+    assert_eq!(resolved.endpoint.base_url(), original_endpoint);
+    assert!(matches!(resolved.auth, genai::resolver::AuthData::None));
 }
 
 #[tokio::test]

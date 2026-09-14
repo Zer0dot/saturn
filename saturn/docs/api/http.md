@@ -1859,12 +1859,13 @@ DB-registered custom-provider models are also enumerated (`source: "custom"`). O
 - A discovered id not in the built-in registry appears as a new entry (`source: "discovered"`, `provider` set to the discovering provider, label from the provider's display name, no tier hint, not recommended) and is immediately dispatchable/valid everywhere a model value is accepted (`POST /agents`, tier settings, context overrides).
 - A discovered id already in the registry — exactly, or as a dated snapshot of a built-in genai name (`<genai_name>-YYYYMMDD`, the shape the Anthropic API uses for some generations) — keeps its built-in entry (tier hints, flags) but gains the context metadata (`max_input_tokens` / `max_output_tokens`); no duplicate `discovered` row appears. An exact-id match wins over a dated snapshot when both are listed.
 - A successful refresh **replaces that provider's slice** of the discovered set — its retired ids drop out, other providers' rows are untouched, and built-ins are never removed. A failed refresh keeps the last successful set, which persists across restarts.
+- A discovered genai name claimed by an operator entry or DB custom/managed provider is not advertised as native. Operator entries remain non-enumerated; a visible DB custom owner remains the sole picker row with its endpoint and credential routing, while a withheld managed row stays absent rather than reappearing as a native BYOK model.
 
 Supported providers:
 
 - **Anthropic** — discovered `id` is the bare model id, which is also its genai name.
 - **Gemini** — discovered `id` is namespaced `gemini::<model>`, because genai only routes a *bare* name to the Gemini adapter when it starts with `gemini` (a bare `gemma-*` id would fall through to the Ollama default). Only agent-capable models are listed: the entry must support `generateContent`, and image/TTS/live/audio/embedding/robotics/computer-use lines are excluded. Gemma is included from major version 4 (the first with native function calling).
-- **OpenAI** — discovered `id` is namespaced `openai::<model>` (routes to the OpenAI chat-completions adapter). The endpoint returns bare ids with no metadata, so discovered entries carry no context window or output cap. Non-chat lines (audio/image/embedding/moderation/transcription/…) and models the chat-completions wire can't drive as agents (Responses-API-only ids such as the `*-pro` and codex lines, tool-less ids like `chatgpt-*` / `*-chat-latest`) are excluded.
+- **OpenAI** — every previously admitted Chat Completions model remains available as `openai::<model>`. Models in Saturn's conservative documented Responses allowlist also appear as `openai_resp::<model>`; Responses-only entries are never given a Chat row. The allowlist covers GPT-5/5.1/5.2, GPT-4.1/4o (including documented mini/nano variants), o3/o3-mini/o4-mini, and the explicit GPT-5.1/5.2/5.3 Codex aliases, plus their dated snapshots. It does not infer support for GPT-3.5, classic GPT-4, o1, unknown, or fine-tuned ids because the Models API returns ids rather than endpoint capabilities. Audio/image/embedding/moderation/transcription and tool-less ChatGPT lines remain excluded. OpenAI discovery carries no context window or output cap.
 
 Every other provider keeps the static registry.
 
@@ -1916,6 +1917,7 @@ Rerun model discovery for one provider, synchronously — the response waits for
 
 - `id` — what `POST /agents` / `PUT /agents/{id}` accept in the `model` field (e.g. `claude-opus-4-8`, `kimi-k3`).
 - `genai_name` — fully resolved genai model string. Bare (`"claude-opus-4-8"`) for native-adapter entries; namespaced (`"openai::kimi-k3"`) for entries that need entry-level routing (custom endpoint, entry-specific BYOK provider, or an adapter whose prefix inference genai's own docs leave unguaranteed).
+  The prefix also exposes the effective OpenAI relative endpoint: `openai_resp::` appends `responses`, while `openai::` appends `chat/completions`. These paths are relative to the resolved base URL; custom bases are not assumed to contain `/v1`.
 - `provider` — BYOK slot that backs the entry, or `"custom"` for custom-provider models. For built-ins, matches the `provider` field on `/provider-keys`.
 - `label` — human-readable display name for the dropdown.
 - `group` — display grouping for the picker (provider family, or custom provider name).

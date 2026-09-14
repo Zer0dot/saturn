@@ -490,9 +490,8 @@ struct OpenAiPageModel {
     id: String,
 }
 
-/// Whether an OpenAI-listed model can back an agent: drops non-chat lines
-/// (audio/image/embedding/…) and Responses-API-only ids, which 404 on the
-/// chat-completions wire that `openai::` names dispatch over.
+/// Whether an OpenAI-listed model can back an agent over Chat Completions.
+/// This compatibility classifier is intentionally independent of Responses.
 fn openai_model_is_agent_capable(id: &str) -> bool {
     let n = id.to_ascii_lowercase();
     const NON_AGENT_MARKERS: &[&str] = &[
@@ -527,10 +526,62 @@ fn openai_model_is_agent_capable(id: &str) -> bool {
     !n.split(['-', '.']).any(|seg| seg == "pro")
 }
 
-/// Fetch the OpenAI model list from `base_url` (single unpaginated response),
-/// keeping only agent-capable chat models. Ids are namespaced `openai::<id>`
-/// so they double as dispatchable genai names; the endpoint returns bare ids
-/// only, so no context metadata is seeded.
+/// Exact aliases and dated snapshots with documented Responses tool support.
+fn openai_model_supports_responses(id: &str) -> bool {
+    const ALIASES: &[&str] = &[
+        "gpt-5",
+        "gpt-5.1",
+        "gpt-5.2",
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "gpt-4.1-nano",
+        "gpt-4o",
+        "gpt-4o-mini",
+        "o3",
+        "o3-mini",
+        "o4-mini",
+        "gpt-5.1-codex",
+        "gpt-5.1-codex-mini",
+        "gpt-5.1-codex-max",
+        "gpt-5.2-codex",
+        "gpt-5.3-codex",
+    ];
+    let n = id.to_ascii_lowercase();
+    ALIASES
+        .iter()
+        .any(|alias| n == *alias || is_openai_dated_snapshot(&n, alias))
+}
+
+fn is_openai_dated_snapshot(id: &str, alias: &str) -> bool {
+    let Some(date) = id.strip_prefix(alias).and_then(|s| s.strip_prefix('-')) else {
+        return false;
+    };
+    date.len() == 10
+        && date.as_bytes()[4] == b'-'
+        && date.as_bytes()[7] == b'-'
+        && date
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+}
+
+fn push_openai_model(out: &mut DiscoveredModels, wire: &str, bare: &str) {
+    let id = format!("{wire}::{bare}");
+    if find_discovered(out, &id).is_none() {
+        out.push(DiscoveredModel {
+            id,
+            display_name: bare.to_string(),
+            provider: ProviderName::OpenAI,
+            max_input_tokens: None,
+            max_output_tokens: None,
+        });
+    }
+}
+
+/// Fetch the OpenAI model list from `base_url` (single unpaginated response).
+/// Existing Chat-compatible rows remain available; documented eligible
+/// models also get a Responses row. The list exposes ids, not capabilities,
+/// so eligibility is a conservative positive family list.
 pub async fn fetch_openai_models(
     base_url: &str,
     api_key: &str,
@@ -558,18 +609,11 @@ pub async fn fetch_openai_models(
 
     let mut out: DiscoveredModels = Vec::new();
     for m in page.data {
-        if !openai_model_is_agent_capable(&m.id) {
-            continue;
+        if openai_model_is_agent_capable(&m.id) {
+            push_openai_model(&mut out, "openai", &m.id);
         }
-        let id = format!("openai::{}", m.id);
-        if find_discovered(&out, &id).is_none() {
-            out.push(DiscoveredModel {
-                id,
-                display_name: m.id,
-                provider: ProviderName::OpenAI,
-                max_input_tokens: None,
-                max_output_tokens: None,
-            });
+        if openai_model_supports_responses(&m.id) {
+            push_openai_model(&mut out, "openai_resp", &m.id);
         }
     }
     Ok(out)

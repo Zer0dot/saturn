@@ -300,9 +300,9 @@ pub fn ConfigView(agent_id: String) -> Element {
     for m in registry.models.iter() {
         let tiers = tiers_for_alias(&m.id);
         let base = if tiers.is_empty() {
-            m.label.clone()
+            m.picker_label()
         } else {
-            format!("{} ({})", tiers.join("/"), m.label)
+            format!("{} ({})", tiers.join("/"), m.picker_label())
         };
         let label = if m.dispatchable {
             base

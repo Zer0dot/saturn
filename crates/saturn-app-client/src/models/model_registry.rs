@@ -39,6 +39,29 @@ pub struct ModelEntry {
     pub max_output_tokens: Option<u64>,
 }
 
+impl ModelEntry {
+    /// Picker label including an OpenAI model's effective relative endpoint.
+    pub fn picker_label(&self) -> String {
+        match model_transport_label(&self.genai_name) {
+            Some(transport) => format!("{} — {transport}", self.label),
+            None => self.label.clone(),
+        }
+    }
+}
+
+/// Human-facing transport and relative endpoint for OpenAI adapter prefixes.
+pub fn model_transport_label(genai_name: &str) -> Option<&'static str> {
+    wire_transport_label(genai_name.split_once("::")?.0)
+}
+
+pub fn wire_transport_label(wire: &str) -> Option<&'static str> {
+    match wire {
+        "openai_resp" => Some("Responses (responses)"),
+        "openai" => Some("Chat Completions (chat/completions)"),
+        _ => None,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -83,7 +106,7 @@ impl ModelsState {
             } else {
                 m.group.clone()
             };
-            let entry = (m.id.clone(), m.label.clone());
+            let entry = (m.id.clone(), m.picker_label());
             match groups.iter_mut().find(|(g, _)| g == &group) {
                 Some((_, v)) => v.push(entry),
                 None => groups.push((group, vec![entry])),
@@ -155,6 +178,10 @@ impl ModelsState {
     /// so a tier pointing at a now-keyless model still shows its name.
     pub fn label_for(&self, id: &str) -> Option<String> {
         self.entry_for(id).map(|m| m.label.clone())
+    }
+
+    pub fn picker_label_for(&self, id: &str) -> Option<String> {
+        self.entry_for(id).map(ModelEntry::picker_label)
     }
 }
 
@@ -469,6 +496,44 @@ mod tests {
         };
         assert_eq!(state.label_for("kimi"), Some("kimi".to_string()));
         assert_eq!(state.label_for("nope"), None);
+    }
+
+    #[test]
+    fn picker_labels_expose_openai_relative_endpoints() {
+        let responses = registry_entry(
+            "openai_resp::gpt-5.2",
+            "openai_resp::gpt-5.2",
+            "gpt-5.2",
+            true,
+        );
+        let chat = registry_entry("openai::gpt-5.2", "openai::gpt-5.2", "gpt-5.2", true);
+        let moonshot = ModelEntry {
+            provider: "moonshot".into(),
+            ..registry_entry("kimi-k3", "openai::kimi-k3", "Kimi K3", true)
+        };
+
+        assert_eq!(responses.picker_label(), "gpt-5.2 — Responses (responses)");
+        assert_eq!(
+            chat.picker_label(),
+            "gpt-5.2 — Chat Completions (chat/completions)"
+        );
+        assert_eq!(
+            moonshot.picker_label(),
+            "Kimi K3 — Chat Completions (chat/completions)"
+        );
+    }
+
+    #[test]
+    fn wire_labels_are_relative_to_the_configured_base_url() {
+        assert_eq!(
+            wire_transport_label("openai_resp"),
+            Some("Responses (responses)")
+        );
+        assert_eq!(
+            wire_transport_label("openai"),
+            Some("Chat Completions (chat/completions)")
+        );
+        assert_eq!(wire_transport_label("anthropic"), None);
     }
 
     #[test]

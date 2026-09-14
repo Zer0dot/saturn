@@ -15,6 +15,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use std::collections::HashSet;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/models", get(get_models))
@@ -70,6 +71,7 @@ fn provider_group_label(p: ProviderName) -> &'static str {
 fn builtin_and_discovered_entries(
     keys: &crate::provider_keys::ProviderKeys,
     discovered: &DiscoveredModels,
+    claimed_names: &HashSet<String>,
 ) -> Vec<ModelEntry> {
     let mut models: Vec<ModelEntry> = BUILTIN_MODELS
         .iter()
@@ -95,6 +97,9 @@ fn builtin_and_discovered_entries(
         .collect();
 
     for d in discovered {
+        if claimed_names.contains(&d.id) {
+            continue;
+        }
         if BUILTIN_MODELS
             .iter()
             .any(|m| m.id == d.id || id_matches_model(&d.id, m.genai_name))
@@ -121,6 +126,19 @@ fn builtin_and_discovered_entries(
 }
 
 async fn get_models(State(state): State<AppState>) -> Response {
+    // A DB name owns dispatch even when its key is unusable or it is withheld.
+    let mut claimed_names: HashSet<String> = state
+        .models_overrides
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    match db::all_custom_model_names(&state.pool).await {
+        Ok(names) => claimed_names.extend(names),
+        Err(e) => return db_error(e),
+    }
+
     // Scoped so the read guards drop before the `.await` below.
     let mut models: Vec<ModelEntry> = {
         let keys = state
@@ -131,7 +149,7 @@ async fn get_models(State(state): State<AppState>) -> Response {
             .discovered_models
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        builtin_and_discovered_entries(&keys, &discovered)
+        builtin_and_discovered_entries(&keys, &discovered, &claimed_names)
     };
 
     match db::list_custom_models_for_discovery(&state.pool, state.config.selfhost.codex_oauth).await

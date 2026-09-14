@@ -331,12 +331,12 @@ fn KeyModelGate(
                             option {
                                 value: "{m.id}",
                                 selected: current_model == m.id,
-                                "{m.label}"
+                                "{m.picker_label()}"
                             }
                         }
                     }
                 } else if let Some(only) = model_opts.first() {
-                    p { class: "text-cream/80 text-xs", "Model: {only.label}" }
+                    p { class: "text-cream/80 text-xs", "Model: {only.picker_label()}" }
                 }
                 div {
                     class: "flex justify-end",
@@ -400,13 +400,17 @@ fn clamp(selected: &str, avail: &[&'static str], fallback: &'static str) -> Stri
     }
 }
 
-/// Resolve model selection: stored pick if still valid, else the tenant's
-/// normal-tier alias, else the first option (empty string if none exist).
+/// Preserve explicit selections and tiers, then prefer native OpenAI Responses.
 fn pick_model(selected: &str, opts: &[ModelEntry], default_alias: &str) -> String {
     if opts.iter().any(|m| m.id == selected) {
         selected.to_string()
     } else if opts.iter().any(|m| m.id == default_alias) {
         default_alias.to_string()
+    } else if let Some(model) = opts
+        .iter()
+        .find(|m| m.provider == "openai" && m.genai_name.starts_with("openai_resp::"))
+    {
+        model.id.clone()
     } else {
         opts.first().map(|m| m.id.clone()).unwrap_or_default()
     }
@@ -533,6 +537,39 @@ mod tests {
         assert_eq!(pick_model("gpt5", &opts, "sonnet"), "sonnet"); // stale → default tier
         assert_eq!(pick_model("gpt5", &opts, "gpt5"), "haiku"); // both stale → first
         assert_eq!(pick_model("x", &[], "y"), ""); // no options → default tier fallback
+    }
+
+    #[test]
+    fn pick_model_prefers_native_responses_independent_of_api_order() {
+        let responses = ModelEntry {
+            genai_name: "openai_resp::gpt-5.2".into(),
+            ..entry("openai_resp::gpt-5.2", "openai")
+        };
+        let chat = ModelEntry {
+            genai_name: "openai::gpt-5.2".into(),
+            ..entry("openai::gpt-5.2", "openai")
+        };
+        for opts in [
+            vec![chat.clone(), responses.clone()],
+            vec![responses.clone(), chat.clone()],
+        ] {
+            assert_eq!(pick_model("", &opts, "stale"), responses.id);
+            assert_eq!(pick_model(&chat.id, &opts, "stale"), chat.id);
+            assert_eq!(pick_model("stale", &opts, &chat.id), chat.id);
+        }
+
+        let custom_chat = ModelEntry {
+            provider: "custom".into(),
+            ..chat
+        };
+        let custom_responses = ModelEntry {
+            provider: "custom".into(),
+            ..responses
+        };
+        assert_eq!(
+            pick_model("", &[custom_chat.clone(), custom_responses], "stale"),
+            custom_chat.id
+        );
     }
 }
 

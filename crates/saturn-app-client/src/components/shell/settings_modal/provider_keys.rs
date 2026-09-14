@@ -9,10 +9,10 @@ use crate::helpers::hooks::{call_if_mounted, use_mounted};
 use crate::helpers::provider_catalog::{search_catalog, CatalogAction};
 use crate::helpers::provider_models::{label_for, supports_discovery, PROVIDERS};
 use crate::models::{
-    builtin_row_visible, placeholder_defaults_for, provider_search_view, CustomProvider,
-    DiscoveredContextDefaults, GlobalContextConfig, ModelContextOverride, ModelContextRow,
-    ModelContextState, ModelsState, PendingBuiltinKeysState, ProviderKeysState, ToastKind,
-    ToastState,
+    builtin_row_visible, placeholder_defaults_for, provider_search_view, wire_transport_label,
+    CustomProvider, DiscoveredContextDefaults, GlobalContextConfig, ModelContextOverride,
+    ModelContextRow, ModelContextState, ModelsState, PendingBuiltinKeysState, ProviderKeysState,
+    ToastKind, ToastState,
 };
 use crate::net::api;
 
@@ -551,6 +551,13 @@ fn CustomProviderRow(
                         class: "text-[10px] text-gray-600 truncate min-w-0",
                         title: "{provider.base_url}",
                         "{truncate_text(&provider.base_url, 40)}"
+                    }
+                    if let Some(transport) = wire_transport_label(&provider.wire_protocol) {
+                        span {
+                            class: "text-[10px] text-gray-500",
+                            title: "Relative to the base URL above",
+                            "Transport: {transport}"
+                        }
                     }
                     // Search force-open lists filtered context editors only —
                     // hide chips, add-model, and key actions so none can read
