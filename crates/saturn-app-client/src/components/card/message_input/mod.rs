@@ -76,6 +76,52 @@ fn apply_composer_escape(ui: &mut UiState) {
     }
 }
 
+fn ctrl_left_nudge(
+    value: &str,
+    selection_start: u32,
+    selection_end: u32,
+    ctrl: bool,
+    meta: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<u32> {
+    if !ctrl || meta || shift || alt || selection_start != selection_end {
+        return None;
+    }
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let mut position = usize::try_from(selection_start).ok()?.min(units.len());
+    let original = position;
+    while position > 0 && units[position - 1] == b'\n' as u16 {
+        position -= 1;
+    }
+    if position < original {
+        u32::try_from(position).ok()
+    } else {
+        None
+    }
+}
+
+fn prepare_ctrl_left(textarea_id: &str, ctrl: bool, meta: bool, shift: bool, alt: bool) {
+    if !ctrl || meta || shift || alt {
+        return;
+    }
+    let Some(textarea) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id(textarea_id))
+        .and_then(|element| element.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+    else {
+        return;
+    };
+    let (Ok(Some(start)), Ok(Some(end))) = (textarea.selection_start(), textarea.selection_end())
+    else {
+        return;
+    };
+    if let Some(position) = ctrl_left_nudge(&textarea.value(), start, end, ctrl, meta, shift, alt) {
+        // The browser completes locale-aware word movement from the prior line.
+        let _ = textarea.set_selection_range(position, position);
+    }
+}
+
 #[component]
 pub fn MessageInput(agent_id: String) -> Element {
     // Draft text/files/priority/height live in the app-lifetime store so they
@@ -599,6 +645,7 @@ pub fn MessageInput(agent_id: String) -> Element {
     let container_id = format!("message-input-{}", aid.read());
     let file_picker_id = format!("file-picker-{}", aid.read());
     let textarea_id = format!("textarea-{}", aid.read());
+    let textarea_id_for_keydown = textarea_id.clone();
 
     rsx! {
         if pending_count > 0 {
@@ -701,6 +748,16 @@ pub fn MessageInput(agent_id: String) -> Element {
                             evt.prevent_default();
                             apply_composer_escape(&mut ui.write());
                             return;
+                        }
+                        if evt.key() == Key::ArrowLeft {
+                            let modifiers = evt.modifiers();
+                            prepare_ctrl_left(
+                                &textarea_id_for_keydown,
+                                modifiers.ctrl(),
+                                modifiers.meta(),
+                                modifiers.shift(),
+                                modifiers.alt(),
+                            );
                         }
                         if evt.key() == Key::Enter && !evt.modifiers().shift() {
                             evt.prevent_default();
@@ -881,6 +938,59 @@ fn focus_draft_name(input_id: String) {
 mod tests {
     use super::*;
     use crate::models::AgentNode;
+
+    #[test]
+    fn ctrl_left_steps_before_shift_enter_newline_for_native_word_navigation() {
+        assert_eq!(
+            ctrl_left_nudge("alpha beta\n", 11, 11, true, false, false, false),
+            Some(10)
+        );
+        assert_eq!(
+            ctrl_left_nudge("alpha beta\n\n", 12, 12, true, false, false, false),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn ctrl_left_nudge_preserves_intraline_and_document_boundaries() {
+        assert_eq!(
+            ctrl_left_nudge("alpha beta", 10, 10, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            ctrl_left_nudge("alpha beta", 0, 0, true, false, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_left_nudge_does_not_claim_other_platform_shortcuts_or_selections() {
+        let text = "alpha beta\n";
+        assert_eq!(
+            ctrl_left_nudge(text, 11, 11, false, true, false, false),
+            None
+        );
+        assert_eq!(
+            ctrl_left_nudge(text, 11, 11, true, false, true, false),
+            None
+        );
+        assert_eq!(
+            ctrl_left_nudge(text, 11, 11, true, false, false, true),
+            None
+        );
+        assert_eq!(
+            ctrl_left_nudge(text, 6, 11, true, false, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_left_nudge_uses_browser_utf16_offsets() {
+        assert_eq!(
+            ctrl_left_nudge("😀 beta\n", 8, 8, true, false, false, false),
+            Some(7)
+        );
+    }
 
     #[test]
     fn composer_disabled_for_local_draft() {
