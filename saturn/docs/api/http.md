@@ -1866,12 +1866,13 @@ Supported providers:
 - **Anthropic** — discovered `id` is the bare model id, which is also its genai name.
 - **Gemini** — discovered `id` is namespaced `gemini::<model>`, because genai only routes a *bare* name to the Gemini adapter when it starts with `gemini` (a bare `gemma-*` id would fall through to the Ollama default). Only agent-capable models are listed: the entry must support `generateContent`, and image/TTS/live/audio/embedding/robotics/computer-use lines are excluded. Gemma is included from major version 4 (the first with native function calling).
 - **OpenAI** — every previously admitted Chat Completions model remains available as `openai::<model>`. Models in Saturn's conservative documented Responses allowlist also appear as `openai_resp::<model>`; Responses-only entries are never given a Chat row. The allowlist covers GPT-5/5.1/5.2, GPT-4.1/4o (including documented mini/nano variants), o3/o3-mini/o4-mini, and the explicit GPT-5.1/5.2/5.3 Codex aliases, plus their dated snapshots. It does not infer support for GPT-3.5, classic GPT-4, o1, unknown, or fine-tuned ids because the Models API returns ids rather than endpoint capabilities. Audio/image/embedding/moderation/transcription and tool-less ChatGPT lines remain excluded. OpenAI discovery carries no context window or output cap.
+- **DeepSeek** — fetches the unpaginated `/v1/models` list and exposes every returned id as `deepseek::<model>`. Matching built-ins are deduplicated; new ids extend the catalog. Discovery carries no context window or output cap.
 
 Every other provider keeps the static registry.
 
 ### POST /provider-keys/{provider}/discover
 
-Rerun model discovery for one provider, synchronously — the response waits for the provider's models API. Only discovery-capable providers (`anthropic`, `gemini`, `openai`) accept it.
+Rerun model discovery for one provider, synchronously — the response waits for the provider's models API. Only discovery-capable providers (`anthropic`, `gemini`, `openai`, `deepseek`) accept it. In Settings → Providers & Models, expand a keyed provider and select **View all models** to run this refresh.
 
 **Response:** `{ "changed": bool }` — whether the discovered set changed (a change also emits `models.updated`).
 
