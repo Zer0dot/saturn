@@ -2447,7 +2447,7 @@ async fn deepseek_failure_is_single_request_secret_safe_and_keeps_previous_catal
 #[tokio::test]
 async fn post_deepseek_key_triggers_background_refresh() {
     let (url, hits, _) =
-        spawn_mock(vec![deepseek_page(&["deepseek-nova", "deepseek-v4-flash"])]).await;
+        spawn_mock(vec![deepseek_page(&["deepseek-nova", "deepseek-flash"])]).await;
     let mut cfg = Config::default();
     cfg.discovery.deepseek_models_url = url;
     let (app, state) = crate::common::test_app_with_config_and_state(cfg).await;
@@ -2488,20 +2488,16 @@ async fn post_deepseek_key_triggers_background_refresh() {
     let models = body["models"].as_array().unwrap();
     let builtin_rows: Vec<_> = models
         .iter()
-        .filter(|m| m["id"] == "deepseek-v4-flash")
+        .filter(|m| m["id"] == "deepseek-flash")
         .collect();
     assert_eq!(builtin_rows.len(), 1);
     assert_eq!(builtin_rows[0]["source"], "builtin");
-    assert!(!models
-        .iter()
-        .any(|m| m["id"] == "deepseek::deepseek-v4-flash"));
+    assert!(!models.iter().any(|m| m["id"] == "deepseek::deepseek-flash"));
 
     // Refresh persisted both wire rows for the next process start.
     let persisted = saturn::db::get_discovered_models(&state.pool)
         .await
         .unwrap();
     assert!(persisted.iter().any(|m| m.id == "deepseek::deepseek-nova"));
-    assert!(persisted
-        .iter()
-        .any(|m| m.id == "deepseek::deepseek-v4-flash"));
+    assert!(persisted.iter().any(|m| m.id == "deepseek::deepseek-flash"));
 }

@@ -451,8 +451,11 @@ impl ExecutorContext {
                 "Normalized broken tool rounds in history"
             );
         }
-        let binary_replacements =
-            super::message_builder::normalize_replayed_binaries_for_provider(messages, &self.model);
+        let binary_replacements = super::message_builder::normalize_replayed_binaries_for_provider(
+            messages,
+            &self.model,
+            &self.uploads_dir,
+        );
         if binary_replacements > 0 {
             tracing::warn!(
                 agent_id = %agent_id,

@@ -239,6 +239,18 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
     // Namespaced unlike the bare Anthropic rows: genai's own docs disagree on
     // whether the `deepseek-` prefix is contractual, so pin the adapter.
     BuiltinModel {
+        id: "deepseek-flash",
+        genai_name: "deepseek::deepseek-flash",
+        provider: ProviderName::DeepSeek,
+        label: "DeepSeek V4.1 Flash",
+        endpoint: None,
+        tier_hint: Some("cheap"),
+        recommended: false,
+        supports_thinking_disable: true,
+        max_output_tokens: None,
+        supports_images: true,
+    },
+    BuiltinModel {
         id: "deepseek-v4-flash",
         genai_name: "deepseek::deepseek-v4-flash",
         provider: ProviderName::DeepSeek,
@@ -333,7 +345,7 @@ pub fn model_supports_images(genai_name: &str) -> bool {
     if let Some(m) = BUILTIN_MODELS.iter().find(|m| m.genai_name == genai_name) {
         return m.supports_images;
     }
-    // api.deepseek.com serves no vision model, so the adapter alone settles it.
+    // Only the registry's current Flash row is image-capable on DeepSeek's API.
     if matches!(
         genai::adapter::AdapterKind::from_model(genai_name),
         Ok(genai::adapter::AdapterKind::DeepSeek)
@@ -356,6 +368,15 @@ pub fn model_supports_images(genai_name: &str) -> bool {
         .split(['-', '_', '.'])
         .any(|seg| matches!(seg, "vl" | "vl2" | "ocr"));
     !leaf.starts_with("deepseek") || vision_line
+}
+
+/// Whether a resolved model accepts audio content parts.
+/// Native DeepSeek models reject audio; other routes keep their prior result.
+pub fn model_supports_audio(genai_name: &str) -> bool {
+    !matches!(
+        genai::adapter::AdapterKind::from_model(genai_name),
+        Ok(genai::adapter::AdapterKind::DeepSeek)
+    ) && model_supports_images(genai_name)
 }
 
 /// Whether a model's endpoint speaks DeepSeek's reasoning-echo contract
@@ -493,7 +514,7 @@ mod tests {
         // genai prefix guess: drop the rows and the map lookup misses.
         let cfg = Config::default();
         let map = build_models_overrides(&builtin_models());
-        for id in ["deepseek-v4-flash", "deepseek-v4-pro"] {
+        for id in ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"] {
             let genai_name = cfg.resolve_model(id);
             assert_eq!(genai_name, format!("deepseek::{id}"));
             assert_eq!(
@@ -508,6 +529,20 @@ mod tests {
                 Some(ProviderName::DeepSeek)
             );
         }
+    }
+
+    #[test]
+    fn legacy_deepseek_flash_pins_keep_their_identity() {
+        let cfg = Config::default();
+        let id = "deepseek-v4-flash";
+        let genai_name = "deepseek::deepseek-v4-flash";
+        assert!(BUILTIN_MODELS
+            .iter()
+            .any(|model| model.id == id && model.genai_name == genai_name));
+        assert!(cfg.is_valid_model_value(id));
+        assert!(cfg.is_valid_model_value(genai_name));
+        assert_eq!(cfg.resolve_model(id), genai_name);
+        assert_eq!(cfg.resolve_model(genai_name), genai_name);
     }
 
     #[test]
@@ -773,11 +808,14 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_models_reject_images() {
-        // DeepSeek's API 400s on any non-`text` content part.
-        assert!(!model_supports_images("deepseek::deepseek-v4-flash"));
+    fn deepseek_flash_is_the_only_native_image_model() {
+        assert!(model_supports_images("deepseek::deepseek-flash"));
         assert!(!model_supports_images("deepseek::deepseek-v4-pro"));
-        // Unknown DeepSeek-adapter models inherit the provider-wide limit.
+        // Other exact ids do not inherit the capability.
+        assert!(!model_supports_images("deepseek::deepseek-v4-flash"));
+        assert!(!model_supports_images(
+            "deepseek::deepseek-v4-flash-vision-exp"
+        ));
         assert!(!model_supports_images("deepseek::deepseek-v5"));
         // Custom providers are OpenAI-wire, so DeepSeek arrives namespaced as
         // `openai::` — the leaf name is the only surviving family signal.
@@ -792,9 +830,21 @@ mod tests {
     }
 
     #[test]
+    fn native_deepseek_models_reject_audio() {
+        assert!(!model_supports_audio("deepseek::deepseek-flash"));
+        assert!(!model_supports_audio("deepseek::deepseek-v4-pro"));
+        assert!(!model_supports_audio("deepseek::deepseek-v5"));
+        // Non-native routes retain their existing media capability result.
+        assert!(model_supports_audio("openai::deepseek-vl2"));
+        assert!(model_supports_audio("openai::kimi-k3"));
+        assert!(model_supports_audio("claude-opus-4-8"));
+        assert!(!model_supports_audio("openai::deepseek-chat"));
+    }
+
+    #[test]
     fn deepseek_vision_lines_keep_their_images() {
-        // The carve-out is for self-hosted/gateway endpoints; DeepSeek's own
-        // API serves no vision model, so its adapter stays image-blind.
+        // The carve-out is for self-hosted/gateway endpoints; unknown native
+        // DeepSeek ids stay image-blind.
         assert!(!model_supports_images("deepseek::deepseek-vl2"));
         assert!(!model_supports_images("deepseek-vl2"));
         assert!(model_supports_images("openai::deepseek-vl2"));
@@ -813,6 +863,85 @@ mod tests {
         assert!(model_supports_images("openai::some-custom-model"));
     }
 
+    #[tokio::test]
+    async fn deepseek_flash_uses_openai_image_url_wire_format() {
+        use base64::Engine as _;
+        use genai::chat::{ChatMessage, ChatRequest, ContentPart};
+        use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-deepseek-image",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "deepseek-flash",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{}/", server.uri());
+        let resolver =
+            ServiceTargetResolver::from_resolver_fn(move |mut target: genai::ServiceTarget| {
+                target.endpoint = Endpoint::from_owned(endpoint.clone());
+                target.auth = AuthData::from_single("test-key");
+                Ok(target)
+            });
+        let client = genai::Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+        let model = "deepseek::deepseek-flash";
+        assert!(model_supports_images(model));
+        let image = include_bytes!("../../tests/fixtures/deepseek_image/one_pixel.png");
+        let image_base64 = base64::engine::general_purpose::STANDARD.encode(image);
+        let request = ChatRequest::new(vec![ChatMessage::user(vec![
+            ContentPart::from_text("describe this image"),
+            ContentPart::from_binary_base64(
+                "image/png",
+                image_base64.clone(),
+                Some("one_pixel.png".to_string()),
+            ),
+        ])]);
+
+        client
+            .exec_chat(model, request, None)
+            .await
+            .expect("hermetic DeepSeek image request should succeed");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], "deepseek-flash");
+        assert_eq!(body["messages"][0]["role"], "user");
+        let expected_url = format!("data:image/png;base64,{image_base64}");
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "describe this image"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": expected_url}
+                }
+            ])
+        );
+        let sent_url = body["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let sent_bytes = base64::engine::general_purpose::STANDARD
+            .decode(sent_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(sent_bytes, image);
+        // Hermetic transport proof only; live acceptance requires an API account.
+    }
+
     #[test]
     fn deepseek_reasoning_echo_detection_spans_routes() {
         // Native adapter and OpenAI-wire gateway slugs both count.
@@ -820,13 +949,13 @@ mod tests {
             "deepseek::deepseek-v4-pro"
         ));
         assert!(model_wants_deepseek_reasoning_echo(
-            "deepseek::deepseek-v4-flash"
+            "deepseek::deepseek-flash"
         ));
         assert!(model_wants_deepseek_reasoning_echo(
             "openai::deepseek/deepseek-v4-pro"
         ));
         assert!(model_wants_deepseek_reasoning_echo(
-            "openai::deepseek/deepseek-v4-flash"
+            "openai::deepseek/deepseek-flash"
         ));
         assert!(model_wants_deepseek_reasoning_echo("openai::deepseek-chat"));
         assert!(model_wants_deepseek_reasoning_echo("openai::DeepSeek-V3"));

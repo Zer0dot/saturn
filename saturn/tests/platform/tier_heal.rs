@@ -134,8 +134,8 @@ async fn first_deepseek_key_heals_all_tiers_to_deepseek() {
     assert_eq!(
         tiers(&app, &cookie).await,
         (
-            "deepseek-v4-flash".into(),
-            "deepseek-v4-flash".into(),
+            "deepseek-flash".into(),
+            "deepseek-flash".into(),
             "deepseek-v4-pro".into()
         )
     );

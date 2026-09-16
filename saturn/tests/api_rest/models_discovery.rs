@@ -175,12 +175,17 @@ async fn get_models_lists_deepseek_built_ins() {
         crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
     let models = body["models"].as_array().unwrap();
 
-    let flash = entry(models, "deepseek-v4-flash");
-    assert_eq!(flash["genai_name"], "deepseek::deepseek-v4-flash");
+    let flash = entry(models, "deepseek-flash");
+    assert_eq!(flash["genai_name"], "deepseek::deepseek-flash");
     assert_eq!(flash["provider"], "deepseek");
     assert_eq!(flash["group"], "DeepSeek");
     assert_eq!(flash["source"], "builtin");
     assert_eq!(flash["tier_hint"], "cheap");
+
+    let legacy_flash = entry(models, "deepseek-v4-flash");
+    assert_eq!(legacy_flash["genai_name"], "deepseek::deepseek-v4-flash");
+    assert_eq!(legacy_flash["label"], "DeepSeek V4 Flash");
+    assert_eq!(legacy_flash["tier_hint"], "cheap");
 
     let pro = entry(models, "deepseek-v4-pro");
     assert_eq!(pro["genai_name"], "deepseek::deepseek-v4-pro");
@@ -195,6 +200,7 @@ async fn get_models_reports_supports_images_per_model() {
         crate::common::body_json(get(app, GET_MODELS, &cookie).await).await;
     let models = body["models"].as_array().unwrap();
 
+    assert_eq!(entry(models, "deepseek-flash")["supports_images"], true);
     assert_eq!(entry(models, "deepseek-v4-flash")["supports_images"], false);
     assert_eq!(entry(models, "deepseek-v4-pro")["supports_images"], false);
     assert_eq!(entry(models, "claude-opus-4-8")["supports_images"], true);

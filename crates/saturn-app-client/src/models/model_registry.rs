@@ -636,10 +636,26 @@ mod tests {
         let json = r#"{
             "models": [
                 {
+                    "id": "deepseek-flash",
+                    "genai_name": "deepseek::deepseek-flash",
+                    "provider": "deepseek",
+                    "label": "DeepSeek V4.1 Flash",
+                    "dispatchable": true,
+                    "supports_images": true
+                },
+                {
                     "id": "deepseek-v4-flash",
                     "genai_name": "deepseek::deepseek-v4-flash",
                     "provider": "deepseek",
                     "label": "DeepSeek V4 Flash",
+                    "dispatchable": true,
+                    "supports_images": false
+                },
+                {
+                    "id": "deepseek-v4-pro",
+                    "genai_name": "deepseek::deepseek-v4-pro",
+                    "provider": "deepseek",
+                    "label": "DeepSeek V4 Pro",
                     "dispatchable": true,
                     "supports_images": false
                 }
@@ -649,13 +665,21 @@ mod tests {
             models: serde_json::from_str::<ModelsResponse>(json).unwrap().models,
             loaded: true,
         };
-        assert!(!state.supports_images("deepseek-v4-flash"));
+        assert!(state.supports_images("deepseek-flash"));
         // Agent-spawned agents store the tier's resolved genai name.
+        assert!(state.supports_images("deepseek::deepseek-flash"));
+        assert_eq!(
+            state.label_for("deepseek::deepseek-flash").as_deref(),
+            Some("DeepSeek V4.1 Flash")
+        );
+        assert!(!state.supports_images("deepseek-v4-flash"));
         assert!(!state.supports_images("deepseek::deepseek-v4-flash"));
         assert_eq!(
             state.label_for("deepseek::deepseek-v4-flash").as_deref(),
             Some("DeepSeek V4 Flash")
         );
+        assert!(!state.supports_images("deepseek-v4-pro"));
+        assert!(!state.supports_images("deepseek::deepseek-v4-pro"));
         // Unknown id (operator alias, or registry not loaded) assumes capable.
         assert!(state.supports_images("claude-opus-4-8"));
     }

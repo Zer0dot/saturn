@@ -1010,6 +1010,13 @@ async fn serve_file_success() {
     let (app, _pool) = test_app_with_config(config).await;
     let cookie = make_test_cookie(&app, "test_user").await.unwrap();
 
+    let unauthenticated = app
+        .clone()
+        .oneshot(get_req("/api/v1/files/test.png", ""))
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
     let resp = app
         .oneshot(get_req("/api/v1/files/test.png", &cookie))
         .await
@@ -1028,6 +1035,9 @@ async fn serve_file_success() {
         "expected image/png, got {}",
         content_type
     );
+    assert_eq!(resp.headers()["cache-control"], "private, max-age=86400");
+    assert_eq!(resp.headers()["content-disposition"], "attachment");
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
 
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&bytes[..], b"fake png data");
@@ -1396,6 +1406,80 @@ async fn update_agent_fields() {
     assert_eq!(body["title"], "Updated");
     assert_eq!(body["system_prompt"], "New prompt");
     assert_eq!(body["status"], "idle");
+}
+
+#[tokio::test]
+async fn model_switch_history_exposes_embedded_pdf_through_files_endpoint() {
+    use base64::Engine as _;
+    use genai::chat::{Binary, ChatMessage, ContentPart, MessageContent};
+
+    let uploads = tempfile::tempdir().unwrap();
+    let mut config = test_config();
+    config.uploads.dir = uploads.path().to_string_lossy().into_owned();
+    let (app, pool) = test_app_with_config(config).await;
+    let cookie = make_test_cookie(&app, "model-switch-user").await.unwrap();
+    let agent = create_test_agent(&pool, "Switching", None).await;
+    let pdf = include_bytes!("../fixtures/anthropic_attachments/minimal.pdf");
+    let legacy = ChatMessage::user(MessageContent::from_parts(vec![ContentPart::Binary(
+        Binary::from_base64(
+            "application/octet-stream",
+            base64::engine::general_purpose::STANDARD.encode(pdf),
+            Some("provider-history.bin".to_string()),
+        ),
+    )]));
+    saturn::db::append_history_message(&pool, &agent.id, &legacy, None, Some("self"))
+        .await
+        .unwrap();
+
+    let switched = app
+        .clone()
+        .oneshot(json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", agent.id),
+            &cookie,
+            &serde_json::json!({"model": "claude-opus-4-8"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), StatusCode::OK);
+
+    let history = app
+        .clone()
+        .oneshot(get_req(
+            &format!("/api/v1/agents/{}/history?order=asc", agent.id),
+            &cookie,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body_json(history).await;
+    let marker = history[0]["content"][0]["Text"].as_str().unwrap();
+    assert_eq!(history[0]["from"], "self:delivered");
+    assert!(marker.ends_with(".pdf (application/pdf)]"), "{marker}");
+    assert!(history[0].to_string().find("Base64").is_none());
+    let filename = marker
+        .strip_prefix("[File: ")
+        .unwrap()
+        .split_once(" (")
+        .unwrap()
+        .0;
+
+    let download = app
+        .oneshot(get_req(&format!("/api/v1/files/{filename}"), &cookie))
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(download.headers()["content-type"], "application/pdf");
+    assert_eq!(download.headers()["content-disposition"], "attachment");
+    assert_eq!(download.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        download.headers()["cache-control"],
+        "private, max-age=86400"
+    );
+    assert_eq!(
+        download.into_body().collect().await.unwrap().to_bytes(),
+        &pdf[..]
+    );
 }
 
 #[tokio::test]

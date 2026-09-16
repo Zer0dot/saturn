@@ -43,8 +43,9 @@ fn classify_entry(entry: &HistoryEntry, graph: &GraphState) -> MessageKind {
                 if from.starts_with("user:") || from == "user" {
                     return MessageKind::User;
                 }
-                // "self" → synthetic LLM-context entry (e.g. tool-returned
-                // images); skip, the tool-call row already renders it.
+                if from == "self:delivered" {
+                    return MessageKind::Assistant;
+                }
                 if from == "self" {
                     return MessageKind::SelfInternal;
                 }
@@ -952,6 +953,30 @@ mod tests {
 
     fn label_of(tool: &str, content: &Value, graph: &GraphState) -> Option<String> {
         comm_label(tool, Some(content), graph).map(|m| m.label)
+    }
+
+    #[test]
+    fn self_history_shows_only_supported_delivered_artifacts() {
+        let mut delivered = entry(
+            "User",
+            json!([{"Text": "[File: 0123456789abcdef.pdf (application/pdf)]"}]),
+            1.0,
+        );
+        delivered.from = Some("self:delivered".to_string());
+        let shown = build_display_items(&[delivered], &GraphState::default(), &sender());
+        assert_eq!(shown.len(), 1);
+        assert!(matches!(shown[0].1, DisplayItem::AssistantMsg(_)));
+
+        let mut workspace_only = entry(
+            "User",
+            json!([{"Text": "[File: report.pdf (application/pdf)]"}]),
+            2.0,
+        );
+        workspace_only.from = Some("self".to_string());
+        assert!(
+            build_display_items(&[workspace_only], &GraphState::default(), &sender()).is_empty(),
+            "a bare workspace filename must not become a fabricated download"
+        );
     }
 
     #[test]

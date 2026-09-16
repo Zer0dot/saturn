@@ -93,6 +93,25 @@ async fn post_agent_accepts_namespaced_genai_name() {
 }
 
 #[tokio::test]
+async fn post_agent_keeps_legacy_deepseek_flash_pins() {
+    let (app, _pool, cookie) = test_app_authed().await;
+    for (index, model) in ["deepseek-v4-flash", "deepseek::deepseek-v4-flash"]
+        .into_iter()
+        .enumerate()
+    {
+        let resp = post_agent(
+            &app,
+            &cookie,
+            serde_json::json!({"title": format!("legacy-flash-{index}"), "model": model}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "pin `{model}`");
+        let body = body_json(resp).await;
+        assert_eq!(body["model"], model);
+    }
+}
+
+#[tokio::test]
 async fn post_agent_rejects_removed_floating_aliases() {
     // The alias system is gone — `kimi`/`opus`-style ids must 400, not
     // store-and-misroute (bare `kimi` would reach genai as an Ollama model).

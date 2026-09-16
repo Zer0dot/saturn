@@ -55,7 +55,15 @@ async fn serve_file(State(state): State<AppState>, Path(path): Path<String>) -> 
             (axum::http::header::CONTENT_TYPE, mime),
             (
                 axum::http::header::CACHE_CONTROL,
-                "public, max-age=86400".to_string(),
+                "private, max-age=86400".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment".to_string(),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_string(),
             ),
         ],
         data,

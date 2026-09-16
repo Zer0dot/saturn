@@ -114,6 +114,25 @@ async fn post_tier_models_accepts_namespaced_genai_model() {
 }
 
 #[tokio::test]
+async fn post_tier_models_keeps_legacy_deepseek_flash_pins() {
+    let (app, _pool, cookie) = crate::common::test_app_authed().await;
+    for model in ["deepseek-v4-flash", "deepseek::deepseek-v4-flash"] {
+        let resp = post_json(
+            app.clone(),
+            SETTINGS_TIER_MODELS,
+            &cookie,
+            serde_json::json!({"normal": model}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "pin `{model}`");
+        let body: serde_json::Value =
+            crate::common::body_json(get_uri(app.clone(), SETTINGS_TIER_MODELS, &cookie).await)
+                .await;
+        assert_eq!(body["normal"], model);
+    }
+}
+
+#[tokio::test]
 async fn post_tier_models_accepts_pinned_concrete_version() {
     // Bare concrete model version (no `::`, not a tier alias) must still
     // validate — regression guard for the registry-driven validator.

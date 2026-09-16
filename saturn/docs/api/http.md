@@ -1247,18 +1247,18 @@ For user-asker callbacks, `asker = {kind: "user", id: current_user.id}`. `to_age
   "content": "string | ContentPart[]",
   "created_at": 0,
   "seq": 0,
-  "from": "system | self | user:<user_id>:<display_name> | <agent_id>:<title>"
+  "from": "system | self | self:delivered | user:<user_id>:<display_name> | <agent_id>:<title>"
 }
 ```
 
 - `seq`: monotonic per-agent insertion order — the authoritative ordering key (`created_at` is second-precision and ties). Not dense (gaps are normal); values are never reused: rows re-inserted by compaction get fresh, still-ascending values, and existing values are preserved verbatim across backup/restore. Matches the `seq` on the corresponding `agent.history_updated` SSE entry. Note that compaction *replaces* history (old entries disappear and the surviving tail is re-issued under new seqs) — refetch on `agent.compaction_completed` rather than diffing by seq across it.
-- `from`: identifies the source — `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, or `"<agent_id>:<title>"` for messages from other agents.
+- `from`: identifies the source — `"user:<id>:<name>"` for human messages (e.g. `"user:abc123:Alice"`), `"system"` for system-generated messages, `"self"` for the agent's own responses/tool results, `"self:delivered"` for a legacy embedded artifact materialized behind the authenticated files endpoint, or `"<agent_id>:<title>"` for messages from other agents.
 
 A turn the provider cut short at its output-token ceiling is followed by a `"system"` row telling the agent its reply was truncated, so the next turn continues rather than treating the fragment as finished. The fragment itself is kept as the preceding `"self"` row. An ephemeral fork whose turn was truncated delivers **no** answer — the asker is told instead, rather than receiving half a reply as if complete.
 
 Provider API failures also land as `"system"` rows, whether or not the call is retried. A retried failure (5xx, 429, timeouts, a stream that ends without a completion event) says so and notes that the partial reply already streamed to the live preview was discarded; a failure that ends the turn says that instead. Without these a retry is invisible — the preview keeps the discarded fragment on screen and the turn simply appears to stop mid-sentence.
 
-Content can be a plain string or an array of structured parts (text, tool_call, tool_response). Binary content (images, PDFs) is never stored in history — it is replaced with `[File: filename (mime/type)]` text placeholders at storage time. Use `GET /files/{filename}` to retrieve the actual file. The `created_at`, `seq`, and `from` fields are added at storage time.
+Content can be a plain string or an array of structured parts (text, tool_call, tool_response). New binary content is replaced with `[File: filename (mime/type)]` text placeholders at storage time. On read, a legacy Base64 binary row is materialized under a content-addressed upload filename, projected as the same placeholder, and marked `from: "self:delivered"` when it was internal tool plumbing; URL sources and over-limit bytes are not fetched or exposed. Use `GET /files/{filename}` to retrieve the actual bytes. The `created_at` and `seq` fields are added at storage time; `from` may be projected as described above.
 
 **Status:** 200, 404 (`not_found`), 500
 
@@ -1342,7 +1342,7 @@ Serve an uploaded file by filename. The filename is the content-addressed SHA-25
 
 **Auth:** session-gated like the rest of `/api/v1`. URLs are not capability tokens — a leaked URL alone cannot fetch the file without a valid `__Host-saturn_session` cookie.
 
-**Response:** Raw file bytes with appropriate `Content-Type` and `Cache-Control: public, max-age=86400` headers.
+**Response:** Raw file bytes with extension-derived `Content-Type`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, max-age=86400`. The private cache directive prevents a shared cache from reusing a response authorized by one user's session.
 
 **Status:** 200, 401 (no/invalid session), 403 (`access_denied` — path traversal attempt), 404 (`not_found`), 500
 

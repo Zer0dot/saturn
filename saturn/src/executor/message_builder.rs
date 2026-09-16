@@ -652,7 +652,8 @@ pub(super) fn prepare_binaries_for_provider(
 ) -> Result<Vec<ContentPart>, AttachmentError> {
     use genai::adapter::AdapterKind;
     let adapter = AdapterKind::from_model(model).ok();
-    let media_ok = crate::config::model_supports_images(model);
+    let images_ok = crate::config::model_supports_images(model);
+    let audio_ok = crate::config::model_supports_audio(model);
     let mut bin_idx = 0;
     parts
         .into_iter()
@@ -661,9 +662,16 @@ pub(super) fn prepare_binaries_for_provider(
                 let source = source_paths.get(bin_idx).map(String::as_str);
                 bin_idx += 1;
                 match adapter {
-                    Some(AdapterKind::Anthropic) => prepare_anthropic_binary(binary),
-                    Some(AdapterKind::Gemini) if media_ok => Ok(ContentPart::Binary(binary)),
-                    _ if media_ok && (binary.is_image() || binary.is_audio()) => {
+                    Some(AdapterKind::Anthropic) => {
+                        match prepare_anthropic_binary(binary.clone()) {
+                            Ok(part) => Ok(part),
+                            Err(error) => existing_binary_reference(&binary, uploads_dir, source)
+                                .map(ContentPart::Text)
+                                .ok_or(error),
+                        }
+                    }
+                    Some(AdapterKind::Gemini) if images_ok => Ok(ContentPart::Binary(binary)),
+                    _ if (binary.is_image() && images_ok) || (binary.is_audio() && audio_ok) => {
                         Ok(ContentPart::Binary(binary))
                     }
                     _ => Ok(ContentPart::Text(unsupported_binary_reference(
@@ -739,6 +747,7 @@ fn format_text_attachment(name: &str, text: &str) -> String {
 pub(super) fn normalize_replayed_binaries_for_provider(
     messages: &mut [ChatMessage],
     model: &str,
+    uploads_dir: &str,
 ) -> usize {
     use genai::adapter::AdapterKind;
     if !matches!(AdapterKind::from_model(model), Ok(AdapterKind::Anthropic)) {
@@ -750,11 +759,17 @@ pub(super) fn normalize_replayed_binaries_for_provider(
         let normalized: Vec<ContentPart> = parts
             .into_iter()
             .map(|part| match part {
-                ContentPart::Binary(binary) => match prepare_anthropic_binary(binary) {
+                ContentPart::Binary(binary) => match prepare_anthropic_binary(binary.clone()) {
                     Ok(part) => part,
-                    Err(err) => {
+                    Err(error) => {
                         replaced += 1;
-                        ContentPart::Text(format!("[Historical attachment unavailable: {err}]"))
+                        existing_binary_reference(&binary, uploads_dir, None)
+                            .map(ContentPart::Text)
+                            .unwrap_or_else(|| {
+                                ContentPart::Text(format!(
+                                    "[Historical attachment unavailable: {error}]"
+                                ))
+                            })
                     }
                 },
                 other => other,
@@ -784,15 +799,26 @@ fn unsupported_binary_reference(
     uploads_dir: &str,
     source_path: Option<&str>,
 ) -> String {
+    existing_binary_reference(binary, uploads_dir, source_path).unwrap_or_else(|| {
+        let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
+        binary_reference_at_path(binary, &name)
+    })
+}
+
+fn existing_binary_reference(
+    binary: &genai::chat::Binary,
+    uploads_dir: &str,
+    source_path: Option<&str>,
+) -> Option<String> {
     let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
-    // Absolute path so the hint's shell command works from any cwd. Known
-    // source path wins; else uploads_dir by stored name; both can miss disk
-    // (deleted file, binary minted from bytes) — fall back to bare name.
     let path = source_path
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .or_else(|| std::fs::canonicalize(std::path::Path::new(uploads_dir).join(&name)).ok())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.clone());
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .or_else(|| std::fs::canonicalize(std::path::Path::new(uploads_dir).join(&name)).ok())?;
+    Some(binary_reference_at_path(binary, &path.to_string_lossy()))
+}
+
+fn binary_reference_at_path(binary: &genai::chat::Binary, path: &str) -> String {
+    let name = binary.name.clone().unwrap_or_else(|| "unnamed".to_string());
     let how = if binary.is_image() || binary.is_audio() {
         let (sense, helper) = if binary.is_image() {
             ("see images", "vision-capable")
@@ -807,7 +833,7 @@ fn unsupported_binary_reference(
         format!(
             "extract its text in bash, e.g. `pdftotext {} -`; this model can't \
              read file parts directly",
-            shell_single_quote(&path)
+            shell_single_quote(path)
         )
     } else {
         "read it from that path with your shell tools; this model can't read \
@@ -2208,6 +2234,20 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_flash_keeps_images_but_references_audio() {
+        let parts = vec![
+            binary_part("image/png", "shot.png"),
+            binary_part("audio/mpeg", "clip.mp3"),
+        ];
+        let out = prepare_binaries_for_test(parts, "deepseek::deepseek-flash", "", &[]);
+        assert!(is_binary(&out[0]));
+        let audio = out[1]
+            .as_text()
+            .expect("DeepSeek audio becomes a reference");
+        assert!(audio.contains("can't hear audio"), "{audio}");
+    }
+
+    #[test]
     fn anthropic_and_gemini_pass_pdf_binaries_through() {
         let anthropic =
             prepare_binaries_for_provider(vec![pdf_part("report.pdf")], "claude-opus-4-8", "", &[])
@@ -2325,27 +2365,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_rejects_bundle_and_archive_locally() {
-        let (server, _client) = mock_anthropic_client().await;
+    async fn anthropic_references_unsupported_files_without_document_parts() {
+        let (server, client) = mock_anthropic_client().await;
         for name in ["repository.bundle", "archive.tar.gz"] {
-            let parts = resolve_attachment(&attachment_fixture(name).to_string_lossy()).unwrap();
-            let err =
-                split_binary_message(parts, "claude-opus-4-8", "/unused", &[], &[]).unwrap_err();
-            let detail = err.to_string();
-            assert!(detail.contains(name), "error names attachment: {detail}");
-            assert!(
-                detail.contains("convert the attachment to text or PDF"),
-                "actionable: {detail}"
-            );
-            assert!(
-                !detail.contains("400"),
-                "local error, not provider 400: {detail}"
-            );
+            let path = attachment_fixture(name);
+            let parts = resolve_attachment(&path.to_string_lossy()).unwrap();
+            let (_, outgoing) = split_binary_message(
+                parts,
+                "claude-opus-4-8",
+                "/unused",
+                &[],
+                &[path.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+            send_anthropic_fixture(&client, outgoing).await;
         }
-        assert!(
-            server.received_requests().await.unwrap().is_empty(),
-            "unsupported inputs fail before an Anthropic request"
-        );
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        for (name, request) in ["repository.bundle", "archive.tar.gz"].iter().zip(received) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(text.contains(name), "reference names {name}: {body}");
+            assert!(text.contains("read it from that path"), "{body}");
+            assert!(!body.to_string().contains("\"type\":\"document\""));
+        }
     }
 
     #[test]
@@ -2370,26 +2414,37 @@ mod tests {
     fn anthropic_does_not_trust_pdf_extension_for_binary_bytes() {
         use base64::Engine as _;
         use genai::chat::Binary;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
-            "../../tests/fixtures/anthropic_attachments/archive.tar.gz"
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("not-really.pdf");
+        let bytes = include_bytes!("../../tests/fixtures/anthropic_attachments/archive.tar.gz");
+        std::fs::write(&path, bytes).unwrap();
         let part = ContentPart::Binary(Binary::from_base64(
             "application/pdf",
-            encoded,
+            base64::engine::general_purpose::STANDARD.encode(bytes),
             Some("not-really.pdf".into()),
         ));
-        let err = prepare_binaries_for_provider(vec![part], "claude-opus-4-8", "/unused", &[])
-            .unwrap_err();
-        assert!(err.to_string().contains("genuine PDF"));
+        let prepared = prepare_binaries_for_provider(
+            vec![part],
+            "claude-opus-4-8",
+            "/unused",
+            &[path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let text = prepared[0]
+            .as_text()
+            .expect("invalid PDF becomes reference");
+        assert!(text.contains("not-really.pdf"));
+        assert!(text.contains(&path.to_string_lossy().to_string()));
     }
 
     #[tokio::test]
-    async fn replayed_legacy_binary_cannot_poison_anthropic_request() {
+    async fn replayed_legacy_binary_uses_existing_artifact_reference() {
         use base64::Engine as _;
         use genai::chat::Binary;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
-            "../../tests/fixtures/anthropic_attachments/repository.bundle"
-        ));
+        let uploads = tempfile::tempdir().unwrap();
+        let bytes = include_bytes!("../../tests/fixtures/anthropic_attachments/repository.bundle");
+        std::fs::write(uploads.path().join("repository.bundle"), bytes).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         let mut messages = vec![ChatMessage::user(MessageContent::from_parts(vec![
             ContentPart::Binary(Binary::from_base64(
                 "application/octet-stream",
@@ -2398,7 +2453,11 @@ mod tests {
             )),
         ]))];
 
-        let replaced = normalize_replayed_binaries_for_provider(&mut messages, "claude-opus-4-8");
+        let replaced = normalize_replayed_binaries_for_provider(
+            &mut messages,
+            "claude-opus-4-8",
+            uploads.path().to_str().unwrap(),
+        );
         assert_eq!(replaced, 1);
         let (server, client) = mock_anthropic_client().await;
         send_anthropic_fixture(&client, messages.remove(0)).await;
@@ -2407,8 +2466,9 @@ mod tests {
         assert_eq!(received.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
         let text = body["messages"][0]["content"].as_str().unwrap();
-        assert!(text.contains("Historical attachment unavailable"));
-        assert!(text.contains("repository.bundle"));
+        assert!(text.contains("[File: repository.bundle"));
+        assert!(text.contains(uploads.path().to_str().unwrap()));
+        assert!(!text.contains("Historical attachment unavailable"));
         assert!(!body.to_string().contains("\"type\":\"document\""));
     }
 
