@@ -700,6 +700,23 @@ fn dispatcher_halts_on_compaction_failure() {
     );
 }
 
+#[test]
+fn history_race_halt_does_not_authorize_lossy_retry_truncation() {
+    let msg = halt_message_for_error(&ExecutorError::Compaction(
+        saturn::context::CompactionError::HistoryRaceExhausted {
+            attempts: 3,
+            expected_rows: 10,
+            actual_rows: 11,
+        },
+    ))
+    .expect("exhausted races halt visibly");
+    assert!(msg.contains("retry after concurrent edits settle"), "{msg}");
+    assert!(
+        !msg.contains(saturn::dispatcher::COMPACTION_HALT_MESSAGE),
+        "ordinary retry must not force-truncate race-safe history: {msg}"
+    );
+}
+
 #[tokio::test]
 async fn agent_transitions_to_errored_on_missing_provider_key_halt_round_trip() {
     // Exercises the full BYOK halt chain end-to-end (check_provider_key_required

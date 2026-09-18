@@ -7,8 +7,10 @@ use crate::util::truncate;
 use genai::chat::{ChatMessage, ChatRequest, ChatRole};
 use genai::Client;
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
+
+use crate::interrupt::InterruptCause;
 
 /// Below this size, compaction is skipped; next threshold trip handles it.
 const MIN_PRETAIL_TOKENS: usize = 4_000;
@@ -322,8 +324,8 @@ CONVERSATION HISTORY TO SUMMARIZE:
     )
 }
 
-/// Compact history: summarize prefix, keep tail_tokens verbatim tail; forks
-/// always whole-replace (different agent_id); preloaded skips a DB read.
+/// Compact an authoritative history snapshot and commit only if its revision
+/// is still current; forks with inherited rows always whole-replace.
 ///
 /// `chat_options` must be the same provider options the turn itself uses —
 /// the classifier models decline without their refusal fallback, and the
@@ -332,48 +334,37 @@ CONVERSATION HISTORY TO SUMMARIZE:
 /// Emits only the terminal half of the event pair: production callers go
 /// through `ExecutorContext::compact`, which owns `compaction_started`.
 #[allow(clippy::too_many_arguments)]
-pub async fn compact_history(
+pub(crate) async fn compact_history_with_reconciliation(
     pool: &SqlitePool,
     agent_id: &str,
     model: &str,
     client: &Client,
     events: &broadcast::Sender<SystemEvent>,
     tail_tokens: usize,
-    preloaded: Option<(&[ChatMessage], usize)>,
     chat_options: &genai::chat::ChatOptions,
-) -> Result<Vec<ChatMessage>, CompactionError> {
-    // loaded_storage keeps the fresh-load alive so `history` borrows uniformly.
-    let loaded_storage: Vec<ChatMessage>;
-    let (history, token_count, history_texts): (&[ChatMessage], usize, Vec<String>) =
-        match preloaded {
-            Some((preloaded_history, preloaded_count)) => {
-                // Derive texts once; reused for logging + prompt assembly.
-                let texts: Vec<String> = preloaded_history.iter().map(message_to_text).collect();
-                (preloaded_history, preloaded_count, texts)
-            }
-            None => {
-                loaded_storage = db::get_history_messages(pool, agent_id).await?;
-                let texts: Vec<String> = loaded_storage.iter().map(message_to_text).collect();
-                let count: usize = texts.iter().map(|t| count_tokens(t)).sum();
-                (loaded_storage.as_slice(), count, texts)
-            }
-        };
-
-    // Forks need whole-replace: tail index can't map across inherited/own rows.
-    let (ephemeral_parent_id, snapshot_rowid) = db::get_agent_fork_bounds(pool, agent_id)
+    mut interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
+    interrupt_map: Option<&crate::InterruptMap>,
+) -> Result<(Vec<ChatMessage>, usize), CompactionError> {
+    let snapshot = db::get_history_snapshot(pool, agent_id)
         .await?
         .ok_or(CompactionError::AgentMissing)?;
-    // Only an unresolved snapshot forces whole-replace: the split index can't
-    // map across inherited rows. Once compaction has dropped that bound the
-    // rows are all our own, so the fork can keep a verbatim tail like anyone.
-    let is_fork = ephemeral_parent_id.is_some() && snapshot_rowid.is_some();
+    let history = snapshot.messages.as_slice();
+    let history_texts: Vec<String> = history.iter().map(message_to_text).collect();
+    let token_count: usize = history
+        .iter()
+        .map(|m| count_tokens(&message_to_text(m)) + signature_tokens(m))
+        .sum();
+
+    // Once a fork's inherited bound is gone, every row is its own and a tail
+    // maps normally. A live inherited view must whole-replace.
+    let is_fork = snapshot.revision.has_inherited_history();
 
     let strategy = pick_compaction_strategy(history, tail_tokens, is_fork);
     let split = match strategy {
         CompactionStrategy::Skip => {
             warn!(agent_id = %agent_id, "Nothing to compact");
             emit_attempt_finished(events, agent_id);
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         CompactionStrategy::WholeReplace => history.len(),
         CompactionStrategy::PrefixKeepTail { split } => split,
@@ -447,17 +438,37 @@ pub async fn compact_history(
     let chat_req = ChatRequest::new(messages);
     // Both transports feed the same guards below — the checks are about what
     // the model returned, not how it was delivered.
-    let (summary, stop_reason) = if requires_streaming(model) {
-        stream_summary(client, model, chat_req, chat_options).await?
+    let request = async {
+        if requires_streaming(model) {
+            stream_summary(client, model, chat_req, chat_options).await
+        } else {
+            let response = client
+                .exec_chat(model, chat_req, Some(chat_options))
+                .await?;
+            debug!(agent_id = %agent_id, response = ?response, "Raw compaction response");
+            Ok((
+                response.first_text().map(str::to_string),
+                response.stop_reason,
+            ))
+        }
+    };
+    tokio::pin!(request);
+    let (summary, stop_reason) = if let Some(rx) = interrupt_rx.as_deref_mut() {
+        loop {
+            if let Some(cause) = compaction_interrupt(rx) {
+                return Err(CompactionError::Interrupted { cause });
+            }
+            tokio::select! {
+                result = &mut request => break result?,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break request.await?;
+                    }
+                }
+            }
+        }
     } else {
-        let response = client
-            .exec_chat(model, chat_req, Some(chat_options))
-            .await?;
-        debug!(agent_id = %agent_id, response = ?response, "Raw compaction response");
-        (
-            response.first_text().map(str::to_string),
-            response.stop_reason,
-        )
+        request.await?
     };
 
     debug!(
@@ -516,42 +527,48 @@ pub async fn compact_history(
 
     let summary_message = format_summary_message(pretail_tokens, &summary_text);
 
-    let new_history: Vec<ChatMessage> = match strategy {
-        CompactionStrategy::Skip => unreachable!("Skip returned above"),
-        CompactionStrategy::WholeReplace => {
-            db::replace_history_with_summary(pool, agent_id, &summary_message).await?;
-            vec![summary_message.clone()]
+    let _finalization = match interrupt_map {
+        Some(map) => crate::interrupt::lock_finalization(map, agent_id).await,
+        None => None,
+    };
+    if let Some(rx) = interrupt_rx {
+        if let Some(cause) = compaction_interrupt(rx) {
+            return Err(CompactionError::Interrupted { cause });
         }
+    }
+    let mode = match strategy {
+        CompactionStrategy::Skip => unreachable!("Skip returned above"),
+        CompactionStrategy::WholeReplace => db::HistoryCompactionMode::WholeReplace,
         CompactionStrategy::PrefixKeepTail { split } => {
-            // Split index must map row-for-row onto DB rowids; mismatch means history
-            // changed under us — bail rather than destroy the tail.
-            let own_rowids = db::get_own_history_rowids(pool, agent_id).await?;
-            if own_rowids.len() != history.len() {
-                warn!(
-                    agent_id = %agent_id,
-                    rowid_count = own_rowids.len(),
-                    history_len = history.len(),
-                    "Rowid count mismatched in-memory history; refusing to compact"
-                );
-                return Err(CompactionError::HistoryMismatch {
-                    rowid_count: own_rowids.len(),
-                    history_len: history.len(),
-                });
-            }
-            let tail_start_rowid = own_rowids[split];
-            db::replace_history_prefix_with_summary(
-                pool,
-                agent_id,
-                &summary_message,
-                tail_start_rowid,
-            )
-            .await?;
-            let mut out = Vec::with_capacity(1 + history.len() - split);
-            out.push(summary_message.clone());
-            out.extend_from_slice(&history[split..]);
-            out
+            let tail_start_seq =
+                snapshot
+                    .revision
+                    .own_seq_at(split)
+                    .ok_or(CompactionError::HistoryChanged {
+                        expected_rows: snapshot.revision.row_count(),
+                        actual_rows: snapshot.revision.row_count(),
+                    })?;
+            db::HistoryCompactionMode::PrefixKeepTail { tail_start_seq }
         }
     };
+    let preserved_appends =
+        db::commit_history_compaction(pool, &snapshot.revision, &summary_message, mode)
+            .await
+            .map_err(|error| match error {
+                db::HistoryCommitError::Database(error) => CompactionError::Database(error),
+                db::HistoryCommitError::AgentMissing => CompactionError::AgentMissing,
+                db::HistoryCommitError::Conflict {
+                    expected_rows,
+                    actual_rows,
+                } => CompactionError::HistoryChanged {
+                    expected_rows,
+                    actual_rows,
+                },
+            })?;
+    let new_history = db::get_history_snapshot(pool, agent_id)
+        .await?
+        .ok_or(CompactionError::AgentMissing)?
+        .messages;
 
     events::emit(
         events,
@@ -561,7 +578,35 @@ pub async fn compact_history(
         },
     );
 
-    Ok(new_history)
+    Ok((new_history, preserved_appends))
+}
+
+/// Compact history, hiding append-only reconciliation metadata from direct callers.
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_history(
+    pool: &SqlitePool,
+    agent_id: &str,
+    model: &str,
+    client: &Client,
+    events: &broadcast::Sender<SystemEvent>,
+    tail_tokens: usize,
+    chat_options: &genai::chat::ChatOptions,
+    interrupt_rx: Option<&mut watch::Receiver<Option<InterruptCause>>>,
+    interrupt_map: Option<&crate::InterruptMap>,
+) -> Result<Vec<ChatMessage>, CompactionError> {
+    compact_history_with_reconciliation(
+        pool,
+        agent_id,
+        model,
+        client,
+        events,
+        tail_tokens,
+        chat_options,
+        interrupt_rx,
+        interrupt_map,
+    )
+    .await
+    .map(|(history, _)| history)
 }
 
 /// Ceiling on the marker row this writes, so the truncation it performs can
@@ -667,6 +712,15 @@ fn emit_attempt_finished(events: &broadcast::Sender<SystemEvent>, agent_id: &str
     );
 }
 
+fn compaction_interrupt(
+    rx: &mut watch::Receiver<Option<InterruptCause>>,
+) -> Option<InterruptCause> {
+    match *rx.borrow_and_update() {
+        Some(InterruptCause::PriorityMessage) | None => None,
+        cause => cause,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CompactionError {
     #[error("Database error: {0}")]
@@ -683,11 +737,19 @@ pub enum CompactionError {
     Truncated { reserved: Option<u32> },
     #[error("Agent not found")]
     AgentMissing,
-    #[error("History changed under us: {rowid_count} rows in DB vs {history_len} in memory")]
-    HistoryMismatch {
-        rowid_count: usize,
-        history_len: usize,
+    #[error("history changed during compaction ({expected_rows} rows in snapshot, {actual_rows} rows now)")]
+    HistoryChanged {
+        expected_rows: usize,
+        actual_rows: usize,
     },
+    #[error("history kept changing during compaction; exhausted {attempts} same-turn attempts ({expected_rows} rows in last snapshot, {actual_rows} rows at commit)")]
+    HistoryRaceExhausted {
+        attempts: usize,
+        expected_rows: usize,
+        actual_rows: usize,
+    },
+    #[error("compaction interrupted by {cause:?}")]
+    Interrupted { cause: InterruptCause },
 }
 
 #[cfg(test)]

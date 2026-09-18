@@ -1,5 +1,5 @@
 use crate::db::models::*;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use tracing::warn;
 
 use super::agents::get_agent_fork_bounds;
@@ -12,6 +12,80 @@ use genai::chat::ChatMessage;
 pub struct AppendedHistoryRow {
     pub seq: i64,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryRevisionRow {
+    seq: i64,
+    id: String,
+    message_json: String,
+    message_id: Option<String>,
+    from_label: Option<String>,
+    created_at: i64,
+}
+
+/// Exact database state underlying a compaction input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRevision {
+    agent_id: String,
+    status: String,
+    parent_id: Option<String>,
+    snapshot_seq: Option<i64>,
+    parent_rows: Vec<HistoryRevisionRow>,
+    own_rows: Vec<HistoryRevisionRow>,
+}
+
+impl HistoryRevision {
+    pub fn row_count(&self) -> usize {
+        self.parent_rows.len() + self.own_rows.len()
+    }
+
+    pub fn has_inherited_history(&self) -> bool {
+        self.parent_id.is_some() && self.snapshot_seq.is_some()
+    }
+
+    pub fn own_seq_at(&self, index: usize) -> Option<i64> {
+        self.own_rows.get(index).map(|row| row.seq)
+    }
+
+    fn append_only_suffix_from(&self, expected: &Self) -> Option<&[HistoryRevisionRow]> {
+        if self.agent_id != expected.agent_id
+            || self.status != expected.status
+            || self.parent_id != expected.parent_id
+            || self.snapshot_seq != expected.snapshot_seq
+            || self.parent_rows != expected.parent_rows
+            || !self.own_rows.starts_with(&expected.own_rows)
+        {
+            return None;
+        }
+        Some(&self.own_rows[expected.own_rows.len()..])
+    }
+}
+
+/// Authoritative history view plus the exact rows and fork bound behind it.
+#[derive(Debug, Clone)]
+pub struct HistorySnapshot {
+    pub messages: Vec<ChatMessage>,
+    pub revision: HistoryRevision,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum HistoryCompactionMode {
+    WholeReplace,
+    PrefixKeepTail { tail_start_seq: i64 },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HistoryCommitError {
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("history revision changed ({expected_rows} rows in snapshot, {actual_rows} rows now)")]
+    Conflict {
+        expected_rows: usize,
+        actual_rows: usize,
+    },
+    #[error("agent not found")]
+    AgentMissing,
 }
 
 /// Append a ChatMessage to an agent's history as structured JSON; returns the inserted row's identity.
@@ -162,6 +236,117 @@ fn trim_trailing_non_self(rows: &mut Vec<(String, Option<String>)>) {
     }
 }
 
+async fn load_history_snapshot_on(
+    conn: &mut SqliteConnection,
+    agent_id: &str,
+) -> Result<Option<HistorySnapshot>, sqlx::Error> {
+    let agent: Option<(Option<String>, Option<i64>, String)> = sqlx::query_as(
+        "SELECT ephemeral_parent_id, ephemeral_history_snapshot_rowid, status
+         FROM agents WHERE id = ?",
+    )
+    .bind(agent_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((parent_id, snapshot_seq, status)) = agent else {
+        return Ok(None);
+    };
+
+    let mut parent_rows = Vec::new();
+    if let (Some(parent), Some(bound)) = (parent_id.as_deref(), snapshot_seq) {
+        parent_rows =
+            sqlx::query_as::<_, (i64, String, String, Option<String>, Option<String>, i64)>(
+                "SELECT rowid, id, message_json, message_id, from_label, created_at
+             FROM agent_history WHERE agent_id = ? AND rowid <= ? ORDER BY rowid ASC",
+            )
+            .bind(parent)
+            .bind(bound)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(
+                |(seq, id, message_json, message_id, from_label, created_at)| HistoryRevisionRow {
+                    seq,
+                    id,
+                    message_json,
+                    message_id,
+                    from_label,
+                    created_at,
+                },
+            )
+            .collect();
+    }
+
+    let own_rows = sqlx::query_as::<_, (i64, String, String, Option<String>, Option<String>, i64)>(
+        "SELECT rowid, id, message_json, message_id, from_label, created_at
+         FROM agent_history WHERE agent_id = ? ORDER BY rowid ASC",
+    )
+    .bind(agent_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(
+        |(seq, id, message_json, message_id, from_label, created_at)| HistoryRevisionRow {
+            seq,
+            id,
+            message_json,
+            message_id,
+            from_label,
+            created_at,
+        },
+    )
+    .collect::<Vec<_>>();
+
+    let mut visible_parent = parent_rows.clone();
+    while let Some(row) = visible_parent.last() {
+        match row.from_label.as_deref() {
+            Some("self") | Some("system") => break,
+            _ => {
+                visible_parent.pop();
+            }
+        }
+    }
+    let mut messages = Vec::with_capacity(visible_parent.len() + own_rows.len());
+    for row in visible_parent.iter().chain(own_rows.iter()) {
+        let message = serde_json::from_str(&row.message_json).map_err(|e| {
+            sqlx::Error::Protocol(format!(
+                "Corrupted history entry {} for agent {}: {}",
+                row.id, agent_id, e
+            ))
+        })?;
+        messages.push(message);
+    }
+
+    Ok(Some(HistorySnapshot {
+        messages,
+        revision: HistoryRevision {
+            agent_id: agent_id.to_string(),
+            status,
+            parent_id,
+            snapshot_seq,
+            parent_rows,
+            own_rows,
+        },
+    }))
+}
+
+/// Load a transactionally consistent history view and its commit revision.
+pub async fn get_history_snapshot(
+    pool: &SqlitePool,
+    agent_id: &str,
+) -> Result<Option<HistorySnapshot>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("BEGIN").execute(&mut *conn).await?;
+    let result = load_history_snapshot_on(&mut conn, agent_id).await;
+    let end = sqlx::query(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .execute(&mut *conn)
+        .await;
+    match (result, end) {
+        (Ok(snapshot), Ok(_)) => Ok(snapshot),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
 /// Load all history as ChatMessages in insertion order; ephemeral forks get
 /// parent rows up to the snapshot rowid (trimmed) + the fork's own rows.
 pub async fn get_history_messages(
@@ -286,6 +471,71 @@ async fn remap_fork_snapshots(
         }
     }
     Ok(())
+}
+
+/// Stable UUID for one own history seq, used to survive compaction re-sequencing.
+pub async fn get_history_row_id_by_seq(
+    pool: &SqlitePool,
+    agent_id: &str,
+    seq: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM agent_history WHERE agent_id = ? AND rowid = ?")
+        .bind(agent_id)
+        .bind(seq)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Current seq for a captured row UUID.
+pub async fn get_history_row_seq_by_id(
+    pool: &SqlitePool,
+    agent_id: &str,
+    row_id: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT rowid FROM agent_history WHERE agent_id = ? AND id = ?")
+        .bind(agent_id)
+        .bind(row_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Resolve a captured row UUID and delete from its current seq atomically.
+/// `None` means compaction summarized the anchor; callers must not fall back
+/// to its stale numeric seq.
+pub async fn revert_history_from_row_id(
+    pool: &SqlitePool,
+    agent_id: &str,
+    row_id: &str,
+) -> Result<Option<(u64, i64)>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let result = async {
+        let seq: Option<i64> =
+            sqlx::query_scalar("SELECT rowid FROM agent_history WHERE agent_id = ? AND id = ?")
+                .bind(agent_id)
+                .bind(row_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some(seq) = seq else {
+            return Ok(None);
+        };
+        let deleted = sqlx::query("DELETE FROM agent_history WHERE agent_id = ? AND rowid >= ?")
+            .bind(agent_id)
+            .bind(seq)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        Ok::<_, sqlx::Error>(Some((deleted, seq)))
+    }
+    .await;
+    let finish = sqlx::query(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .execute(&mut *conn)
+        .await;
+    match (result, finish) {
+        (Ok(outcome), Ok(_)) => Ok(outcome),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
 }
 
 /// Delete an agent's own history rows with `seq >= from_seq`; returns the
@@ -446,6 +696,126 @@ pub async fn replace_history_prefix_with_summary(
     tx.commit().await?;
 
     Ok(())
+}
+
+/// Commit a compaction only if every source row and fork bound still matches.
+/// `BEGIN IMMEDIATE` makes validation and replacement one writer-serialized step.
+pub async fn commit_history_compaction(
+    pool: &SqlitePool,
+    revision: &HistoryRevision,
+    summary_message: &ChatMessage,
+    mode: HistoryCompactionMode,
+) -> Result<usize, HistoryCommitError> {
+    let summary_id = new_id();
+    let summary_json = serde_json::to_string(summary_message)
+        .map_err(|e| sqlx::Error::Protocol(format!("ChatMessage serialization failed: {}", e)))?;
+    let mut conn = pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+    let result = async {
+        let current = load_history_snapshot_on(&mut conn, &revision.agent_id)
+            .await?
+            .ok_or(HistoryCommitError::AgentMissing)?;
+        let appended_rows = match current.revision.append_only_suffix_from(revision) {
+            Some(suffix) => suffix.to_vec(),
+            None => {
+                return Err(HistoryCommitError::Conflict {
+                    expected_rows: revision.row_count(),
+                    actual_rows: current.revision.row_count(),
+                })
+            }
+        };
+        let appended_count = appended_rows.len();
+
+        let mut tail_rows = match mode {
+            HistoryCompactionMode::WholeReplace => Vec::new(),
+            HistoryCompactionMode::PrefixKeepTail { tail_start_seq } => {
+                if tail_start_seq <= 0 {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "compaction called with non-positive tail_start_seq {} for agent {}",
+                        tail_start_seq, revision.agent_id
+                    ))
+                    .into());
+                }
+                revision
+                    .own_rows
+                    .iter()
+                    .filter(|row| row.seq >= tail_start_seq)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }
+        };
+        tail_rows.extend(appended_rows);
+        let summary_ts = tail_rows
+            .iter()
+            .map(|row| row.created_at)
+            .min()
+            .map(|earliest| earliest.saturating_sub(1))
+            .unwrap_or_else(now);
+
+        sqlx::query("DELETE FROM agent_history WHERE agent_id = ?")
+            .bind(&revision.agent_id)
+            .execute(&mut *conn)
+            .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO agent_history
+             (id, agent_id, message_json, message_id, from_label, created_at)
+             VALUES (?, ?, ?, NULL, 'system', ?)",
+        )
+        .bind(&summary_id)
+        .bind(&revision.agent_id)
+        .bind(&summary_json)
+        .bind(summary_ts)
+        .execute(&mut *conn)
+        .await?;
+        let summary_seq = inserted.last_insert_rowid();
+
+        let mut seq_map = Vec::with_capacity(tail_rows.len());
+        for row in tail_rows {
+            let inserted = sqlx::query(
+                "INSERT INTO agent_history
+                 (id, agent_id, message_json, message_id, from_label, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&row.id)
+            .bind(&revision.agent_id)
+            .bind(&row.message_json)
+            .bind(&row.message_id)
+            .bind(&row.from_label)
+            .bind(row.created_at)
+            .execute(&mut *conn)
+            .await?;
+            seq_map.push((row.seq, inserted.last_insert_rowid()));
+        }
+
+        remap_fork_snapshots(&mut conn, &revision.agent_id, |old_bound| {
+            seq_map
+                .iter()
+                .take_while(|(old, _)| *old <= old_bound)
+                .last()
+                .map(|(_, new)| *new)
+                .unwrap_or(summary_seq)
+        })
+        .await?;
+
+        if matches!(mode, HistoryCompactionMode::WholeReplace) {
+            sqlx::query("UPDATE agents SET ephemeral_history_snapshot_rowid = NULL WHERE id = ?")
+                .bind(&revision.agent_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok::<usize, HistoryCommitError>(appended_count)
+    }
+    .await;
+
+    let finish = sqlx::query(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .execute(&mut *conn)
+        .await;
+    match (result, finish) {
+        (Ok(appended), Ok(_)) => Ok(appended),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error.into()),
+    }
 }
 
 /// Ascending rowids of the agent's own rows; compaction maps index→tail-start

@@ -9,6 +9,7 @@
 //! place; the carried `InterruptCause` picks the history framing on fire.
 
 use crate::InterruptMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 
@@ -18,6 +19,7 @@ use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 pub struct InterruptEntry {
     sender: watch::Sender<Option<InterruptCause>>,
     finalization: Arc<Mutex<()>>,
+    compactions: Arc<AtomicUsize>,
 }
 
 impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
@@ -25,6 +27,7 @@ impl From<watch::Sender<Option<InterruptCause>>> for InterruptEntry {
         Self {
             sender,
             finalization: Arc::new(Mutex::new(())),
+            compactions: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -37,6 +40,36 @@ pub async fn lock_finalization(map: &InterruptMap, agent_id: &str) -> Option<Own
         .get(agent_id)
         .map(|entry| entry.finalization.clone())?;
     Some(lock.lock_owned().await)
+}
+
+/// Guard exposing active compaction to control-plane model updates.
+pub struct CompactionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub async fn begin_compaction(map: &InterruptMap, agent_id: &str) -> Option<CompactionGuard> {
+    let (boundary, active) = map
+        .lock()
+        .unwrap()
+        .get(agent_id)
+        .map(|entry| (entry.finalization.clone(), entry.compactions.clone()))?;
+    let boundary = boundary.lock_owned().await;
+    active.fetch_add(1, Ordering::AcqRel);
+    drop(boundary);
+    Some(CompactionGuard { active })
+}
+
+pub fn is_compacting(map: &InterruptMap, agent_id: &str) -> bool {
+    map.lock()
+        .unwrap()
+        .get(agent_id)
+        .is_some_and(|entry| entry.compactions.load(Ordering::Acquire) > 0)
 }
 
 /// Why an agent's turn was interrupted. Priority/model-change/operator causes
@@ -132,8 +165,8 @@ pub fn signal(map: &InterruptMap, agent_id: &str, cause: InterruptCause) {
 
 #[cfg(test)]
 mod tests {
-    use super::signal;
     use super::InterruptCause::*;
+    use super::{begin_compaction, is_compacting, lock_finalization, signal};
     use tokio::sync::watch;
 
     #[test]
@@ -162,6 +195,25 @@ mod tests {
             signal(&map, "agent", ModelChanged);
             assert_eq!(*rx.borrow_and_update(), Some(terminal));
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_registration_waits_at_the_finalization_boundary() {
+        let map: crate::InterruptMap = Default::default();
+        let (tx, _rx) = watch::channel(None);
+        map.lock().unwrap().insert("agent".into(), tx.into());
+        let boundary = lock_finalization(&map, "agent").await.unwrap();
+        let registration = tokio::spawn({
+            let map = map.clone();
+            async move { begin_compaction(&map, "agent").await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        assert!(!is_compacting(&map, "agent"));
+        drop(boundary);
+        let guard = registration.await.unwrap();
+        assert!(is_compacting(&map, "agent"));
+        drop(guard);
+        assert!(!is_compacting(&map, "agent"));
     }
 
     #[test]

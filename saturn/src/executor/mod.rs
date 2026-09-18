@@ -277,6 +277,10 @@ pub enum ExecutorError {
     Attachment(String),
     #[error("Compaction error: {0}")]
     Compaction(#[from] context::CompactionError),
+    #[error("Turn interrupted during compaction: {cause:?}")]
+    InterruptedDuringCompaction {
+        cause: crate::interrupt::InterruptCause,
+    },
     /// Pre-LLM gate: no BYOK key; dispatcher flips the agent to `Errored`.
     #[error("No provider key set for '{adapter}' — set one in /settings/provider-keys")]
     MissingProviderKey { adapter: String },
@@ -317,9 +321,25 @@ impl ExecutorContext {
         let (mut history, _) = context::get_history_with_token_count(&self.pool, &agent.id).await?;
         self.normalize_history_for_provider(&agent.id, &mut history);
         let token_count = context::count_history_tokens(&history);
-        let history = self
-            .pre_turn_compaction(&agent.id, history, token_count)
-            .await?;
+        let history = match self
+            .pre_turn_compaction(&agent.id, history, token_count, Some(&mut interrupt_rx))
+            .await
+        {
+            Ok(history) => history,
+            Err(ExecutorError::InterruptedDuringCompaction { cause }) => {
+                let history = db::get_history_messages(&self.pool, &agent.id).await?;
+                let github = self.resolve_github_auth(&agent.id).await;
+                self.build_message_history(&agent, &batch, history, github.as_ref())
+                    .await?;
+                self.emit_interrupt_notice(&agent.id, cause).await?;
+                let mut end = TurnEnd::Interrupted(cause);
+                self.settle_fork_ask(&agent, &end).await?;
+                return self
+                    .post_turn_cleanup(&agent, &batch, &mut end, &mut interrupt_rx)
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
 
         // Re-resolved every turn so connect/disconnect takes effect immediately.
         let github = self.resolve_github_auth(&agent.id).await;
@@ -346,7 +366,9 @@ impl ExecutorContext {
                 // claim makes a second settle a no-op if it didn't.
                 let mut end = TurnEnd::Answered(None);
                 self.settle_fork_ask(&agent, &end).await?;
-                return self.post_turn_cleanup(&agent, &batch, &mut end).await;
+                return self
+                    .post_turn_cleanup(&agent, &batch, &mut end, &mut interrupt_rx)
+                    .await;
             }
         }
 
@@ -355,7 +377,8 @@ impl ExecutorContext {
             .await?;
 
         self.settle_fork_ask(&agent, &end).await?;
-        self.post_turn_cleanup(&agent, &batch, &mut end).await
+        self.post_turn_cleanup(&agent, &batch, &mut end, &mut interrupt_rx)
+            .await
     }
 }
 

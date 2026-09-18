@@ -45,6 +45,7 @@ impl ExecutorContext {
         agent: &Agent,
         batch: &[BatchItem],
         end: &mut TurnEnd,
+        interrupt_rx: &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
     ) -> Result<(), ExecutorError> {
         if matches!(end, TurnEnd::Interrupted(cause) if cause.retries_batch()) {
             info!(agent_id = %agent.id, "Model change left batch queued for re-dispatch");
@@ -89,7 +90,10 @@ impl ExecutorContext {
         let token_count = context::count_history_tokens(&history);
         if token_count >= self.context_config.compact_threshold {
             info!(agent_id = %agent.id, tokens = token_count, "Post-turn compaction triggered");
-            match self.compact(&agent.id, token_count, Some(&history)).await {
+            match self
+                .compact(&agent.id, token_count, Some(interrupt_rx))
+                .await
+            {
                 Ok(_) => {
                     info!(agent_id = %agent.id, "Post-turn compaction successful");
                     // Prefix rewritten — refresh the frozen SKILLS section next turn.

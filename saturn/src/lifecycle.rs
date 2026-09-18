@@ -314,6 +314,27 @@ pub async fn stop_agent(
     interrupt_map: &InterruptMap,
     agent_id: &str,
 ) -> Result<StopOutcome, StopError> {
+    let finalization = crate::interrupt::lock_finalization(interrupt_map, agent_id).await;
+    stop_agent_with_finalization(
+        pool,
+        events_tx,
+        workspace,
+        interrupt_map,
+        agent_id,
+        finalization,
+    )
+    .await
+}
+
+/// Stop after the caller has linearized any pre-stop validation.
+pub(crate) async fn stop_agent_with_finalization(
+    pool: &SqlitePool,
+    events_tx: &broadcast::Sender<SystemEvent>,
+    workspace: &WorkspaceConfig,
+    interrupt_map: &InterruptMap,
+    agent_id: &str,
+    finalization: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Result<StopOutcome, StopError> {
     let agent = match db::get_agent(pool, agent_id).await? {
         Some(a) => a,
         None => return Err(StopError::NotFound),
@@ -322,11 +343,16 @@ pub async fn stop_agent(
         return Err(StopError::AlreadyTerminated);
     }
 
-    // Reconnecting is mid-turn too: the backoff wait yields to the interrupt.
     let was_executing = matches!(
         agent.status,
         AgentStatus::Executing | AgentStatus::Reconnecting
     );
+    crate::interrupt::signal(
+        interrupt_map,
+        agent_id,
+        crate::interrupt::InterruptCause::OperatorStop,
+    );
+    drop(finalization);
 
     let obligations_failed = fail_obligations_and_emit(
         pool,
@@ -337,12 +363,6 @@ pub async fn stop_agent(
         db::ObligationFailReason::Stopped,
     )
     .await?;
-
-    crate::interrupt::signal(
-        interrupt_map,
-        agent_id,
-        crate::interrupt::InterruptCause::OperatorStop,
-    );
 
     events::emit(
         events_tx,

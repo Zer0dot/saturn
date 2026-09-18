@@ -163,6 +163,8 @@ pub fn revert_error_message(e: &str) -> String {
         "Agent no longer exists.".to_string()
     } else if e.contains("invalid_from_seq") {
         "This message can't anchor a reset.".to_string()
+    } else if e.contains("revert_anchor_changed") {
+        "History changed while resetting — refresh and try again.".to_string()
     } else {
         format!("Reset failed: {e}")
     }
@@ -455,6 +457,7 @@ mod tests {
             ("revert_target_is_ephemeral_fork", "can't be reset"),
             ("revert_target_not_found", "no longer exists"),
             ("invalid_from_seq", "can't anchor"),
+            ("revert_anchor_changed", "refresh and try again"),
         ] {
             let msg = revert_error_message(&format!("409: {{\"code\":\"{code}\"}}"));
             assert!(msg.contains(expect), "{code} -> {msg}");

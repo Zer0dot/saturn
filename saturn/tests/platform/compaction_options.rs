@@ -135,8 +135,9 @@ async fn compaction_request_carries_refusal_fallback_and_bounded_max_tokens() {
         &client_for(format!("{}/", server.uri())),
         &tx,
         30_000,
-        None,
         &compaction_options(),
+        None,
+        None,
     )
     .await
     .expect("summary response compacts");
@@ -207,8 +208,9 @@ async fn a_fork_past_its_snapshot_bound_keeps_a_verbatim_tail() {
         &client_for(format!("{}/", server.uri())),
         &tx,
         3_000,
-        None,
         &compaction_options(),
+        None,
+        None,
     )
     .await
     .expect("compacts");
@@ -258,8 +260,9 @@ async fn classifier_decline_reports_refusal_not_empty_summary() {
         &client_for(format!("{}/", server.uri())),
         &tx,
         30_000,
-        None,
         &compaction_options(),
+        None,
+        None,
     )
     .await
     .expect_err("a decline is a failure, not an empty summary");
@@ -285,8 +288,9 @@ async fn every_attempt_emits_exactly_one_terminal_event() {
         &client_for(format!("{}/", ok_server.uri())),
         &tx,
         30_000,
-        None,
         &compaction_options(),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -309,8 +313,9 @@ async fn every_attempt_emits_exactly_one_terminal_event() {
         &client_for(format!("{}/", noop_server.uri())),
         &tx,
         30_000,
-        None,
         &compaction_options(),
+        None,
+        None,
     )
     .await
     .unwrap();
@@ -344,8 +349,9 @@ async fn truncated_summary_is_refused_rather_than_committed() {
         &client_for(format!("{}/", server.uri())),
         &tx,
         30_000,
-        None,
         &compaction_options(),
+        None,
+        None,
     )
     .await
     .expect_err("a truncated summary must not be committed");
@@ -467,8 +473,9 @@ async fn blank_summary_is_refused_rather_than_committed() {
         &client_for(format!("{}/", server.uri())),
         &tx,
         30_000,
-        None,
         &compaction_options(),
+        None,
+        None,
     )
     .await
     .expect_err("a blank summary is not a summary");
@@ -500,9 +507,8 @@ async fn compact_emits_started_then_exactly_one_terminal_event() {
     let server = anthropic_mock(refusal_body()).await;
     let ctx = executor_against(pool.clone(), &server).await;
     let mut rx = ctx.events.subscribe();
-    let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
 
-    ctx.compact(&agent_id, 50_000, Some(&history))
+    ctx.compact(&agent_id, 50_000, None)
         .await
         .expect_err("refusal");
     assert_eq!(
@@ -513,9 +519,8 @@ async fn compact_emits_started_then_exactly_one_terminal_event() {
     let ok_server = anthropic_mock(summary_body()).await;
     let ok_ctx = executor_against(pool.clone(), &ok_server).await;
     let mut ok_rx = ok_ctx.events.subscribe();
-    let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
     ok_ctx
-        .compact(&agent_id, 50_000, Some(&history))
+        .compact(&agent_id, 50_000, None)
         .await
         .expect("summary");
     assert_eq!(
@@ -535,7 +540,7 @@ async fn a_terminal_compaction_failure_halts_the_turn() {
     let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
 
     let err = ctx
-        .pre_turn_compaction(&agent_id, history, 50_000)
+        .pre_turn_compaction(&agent_id, history, 50_000, None)
         .await
         .expect_err("a refusal cannot be retried into success");
     assert!(
@@ -559,7 +564,7 @@ async fn a_transient_compaction_failure_lets_the_turn_proceed() {
     let len = history.len();
 
     let kept = ctx
-        .pre_turn_compaction(&agent_id, history, 50_000)
+        .pre_turn_compaction(&agent_id, history, 50_000, None)
         .await
         .expect("a transient failure must not halt the turn");
     assert_eq!(kept.len(), len, "the turn proceeds on uncompacted history");
@@ -695,4 +700,1341 @@ fn discovered_windows_fund_the_output_ceiling_without_gutting_history() {
         assert!(t < max, "threshold must stay under the window for {max}");
         assert!(t >= max / 2, "never trade away half the window for {max}");
     }
+}
+
+#[derive(Clone)]
+struct RacingSummaryResponder {
+    attempts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    started: tokio::sync::mpsc::UnboundedSender<usize>,
+}
+
+impl wiremock::Respond for RacingSummaryResponder {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body = String::from_utf8_lossy(&request.body).into_owned();
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push(body.clone());
+        let attempt = attempts.len();
+        self.started.send(attempt).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        if parsed["stream"] == true {
+            let message_start = serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "normal-turn", "type": "message", "role": "assistant",
+                    "model": MODEL, "content": [], "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 12, "output_tokens": 1}
+                }
+            });
+            let block_start = serde_json::json!({
+                "type":"content_block_start", "index":0,
+                "content_block":{"type":"text", "text":""}
+            });
+            let block_delta = serde_json::json!({
+                "type":"content_block_delta", "index":0,
+                "delta":{"type":"text_delta", "text":"normal answer"}
+            });
+            let block_stop = serde_json::json!({"type":"content_block_stop", "index":0});
+            let message_delta = serde_json::json!({
+                "type":"message_delta",
+                "delta":{"stop_reason":"end_turn", "stop_sequence":null},
+                "usage":{"output_tokens":2}
+            });
+            let message_stop = serde_json::json!({"type":"message_stop"});
+            let sse = [
+                ("message_start", message_start),
+                ("content_block_start", block_start),
+                ("content_block_delta", block_delta),
+                ("content_block_stop", block_stop),
+                ("message_delta", message_delta),
+                ("message_stop", message_stop),
+            ]
+            .into_iter()
+            .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+            .collect::<String>();
+            return ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(100))
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse);
+        }
+        let seen_append = body.contains("APPENDED-DURING-COMPACTION");
+        let seen_edit = body.contains("EDITED-SAME-ROW-COUNT");
+        let text = format!(
+            "## Context Summary\nappend={seen_append}; edit={seen_edit}; attempt={attempt}"
+        );
+        ResponseTemplate::new(200)
+            .set_delay(std::time::Duration::from_millis(100))
+            .set_body_json(serde_json::json!({
+                "id": format!("msg_{attempt}"),
+                "type": "message",
+                "role": "assistant",
+                "model": MODEL,
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 12, "output_tokens": 8},
+            }))
+    }
+}
+
+async fn racing_server() -> (
+    MockServer,
+    tokio::sync::mpsc::UnboundedReceiver<usize>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let server = MockServer::start().await;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .respond_with(RacingSummaryResponder {
+            attempts: attempts.clone(),
+            started: tx,
+        })
+        .mount(&server)
+        .await;
+    (server, rx, attempts)
+}
+
+#[tokio::test]
+async fn incompatible_history_edits_reload_and_resummarize_in_the_same_call() {
+    let pool = test_pool().await;
+    let agent_id = agent_with_history(&pool).await;
+    let (server, mut started, attempts) = racing_server().await;
+    let mut ctx = executor_against(pool.clone(), &server).await;
+    ctx.context_config.compact_tail_tokens = 30_000;
+    let compact = tokio::spawn({
+        let agent_id = agent_id.clone();
+        async move { ctx.compact(&agent_id, 50_000, None).await }
+    });
+
+    assert_eq!(started.recv().await, Some(1));
+    for (attempt, text) in [(2, "EDITED-SAME-ROW-COUNT"), (3, "EDITED-AGAIN")] {
+        let edited = serde_json::to_string(&genai::chat::ChatMessage::user(text)).unwrap();
+        sqlx::query(
+            "UPDATE agent_history SET message_json = ? WHERE agent_id = ? AND rowid = \
+             (SELECT MIN(rowid) FROM agent_history WHERE agent_id = ?)",
+        )
+        .bind(edited)
+        .bind(&agent_id)
+        .bind(&agent_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(started.recv().await, Some(attempt));
+    }
+
+    let compacted = compact
+        .await
+        .unwrap()
+        .expect("third fresh snapshot commits");
+    let bodies = attempts.lock().unwrap();
+    assert_eq!(bodies.len(), 3, "bounded attempts occur inside one call");
+    assert!(bodies[1].contains("EDITED-SAME-ROW-COUNT"));
+    assert!(bodies[2].contains("EDITED-AGAIN"));
+    let result = format!("{compacted:?}");
+    assert!(result.contains("attempt=3"), "{result}");
+}
+
+#[tokio::test]
+async fn repeated_history_races_exhaust_with_observable_bounded_diagnostic() {
+    let pool = test_pool().await;
+    let agent_id = agent_with_history(&pool).await;
+    let (server, mut started, attempts) = racing_server().await;
+    let ctx = executor_against(pool.clone(), &server).await;
+    let compact = tokio::spawn({
+        let agent_id = agent_id.clone();
+        async move { ctx.compact(&agent_id, 50_000, None).await }
+    });
+
+    for attempt in 1..=3 {
+        assert_eq!(started.recv().await, Some(attempt));
+        let edited =
+            serde_json::to_string(&genai::chat::ChatMessage::user(format!("race-{attempt}")))
+                .unwrap();
+        sqlx::query(
+            "UPDATE agent_history SET message_json = ? WHERE agent_id = ? AND rowid = \
+             (SELECT MIN(rowid) FROM agent_history WHERE agent_id = ?)",
+        )
+        .bind(edited)
+        .bind(&agent_id)
+        .bind(&agent_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let error = compact.await.unwrap().expect_err("three races exhaust");
+    assert!(matches!(
+        error,
+        CompactionError::HistoryRaceExhausted { attempts: 3, .. }
+    ));
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("exhausted 3 same-turn attempts"));
+    assert!(
+        !diagnostic.contains("race-"),
+        "diagnostic leaked history: {diagnostic}"
+    );
+    assert_eq!(attempts.lock().unwrap().len(), 3);
+    let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
+    let rendered = format!("{history:?}");
+    assert!(rendered.contains("race-3"), "{rendered}");
+    assert!(!rendered.contains("race-1"), "{rendered}");
+}
+
+#[tokio::test]
+async fn message_edit_revert_cancels_compaction_before_history_seqs_move() {
+    use axum::http::Method;
+    use saturn::db::AgentStatus;
+    use tower::ServiceExt;
+
+    let (server, mut started, attempts) = racing_server().await;
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "editor")
+        .await
+        .unwrap();
+    let agent_id = agent_with_history(&state.pool).await;
+    let agent = db::get_agent(&state.pool, &agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let entries = db::get_history_entries(&state.pool, &agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    let edit_seq = entries[4]["seq"].as_i64().unwrap();
+    crate::common::create_test_message(&state.pool, &agent_id, "queued turn").await;
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let mut ctx = executor_against(state.pool.clone(), &server).await;
+    ctx.interrupt_map = state.interrupt_map.clone();
+    ctx.events = state.events.clone();
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent_id.clone(), interrupt_tx.into());
+    let turn = tokio::spawn({
+        let pool = state.pool.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            let result = ctx.execute(agent, interrupt_rx).await;
+            db::transition_turn_end_to_idle(&pool, &agent_id)
+                .await
+                .unwrap();
+            result
+        }
+    });
+
+    assert_eq!(started.recv().await, Some(1));
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{agent_id}/revert"),
+            &cookie,
+            &serde_json::json!({"from_seq": edit_seq}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    turn.await
+        .unwrap()
+        .expect("stop is a normal interrupted turn");
+    assert_eq!(
+        attempts.lock().unwrap().len(),
+        1,
+        "only the canceled summarizer ran; no normal provider request followed"
+    );
+
+    let remaining = db::get_history_entries(&state.pool, &agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining.len(),
+        4,
+        "revert cut uses the original stable seq"
+    );
+    let rendered = remaining
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("turn 0"), "{rendered}");
+    assert!(!rendered.contains("turn 4"), "{rendered}");
+    assert!(!rendered.contains("queued turn"), "{rendered}");
+    assert_eq!(
+        db::get_agent(&state.pool, &agent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentStatus::Idle
+    );
+}
+
+#[tokio::test]
+async fn model_change_and_termination_beat_compaction_commit() {
+    for cause in [
+        saturn::interrupt::InterruptCause::ModelChanged,
+        saturn::interrupt::InterruptCause::Terminated,
+    ] {
+        let pool = test_pool().await;
+        let agent_id = agent_with_history(&pool).await;
+        let (server, mut started, attempts) = racing_server().await;
+        let ctx = executor_against(pool.clone(), &server).await;
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        ctx.interrupt_map
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), tx.into());
+        let interrupt_map = ctx.interrupt_map.clone();
+        let task = tokio::spawn({
+            let agent_id = agent_id.clone();
+            async move { ctx.compact(&agent_id, 50_000, Some(&mut rx)).await }
+        });
+
+        assert_eq!(started.recv().await, Some(1));
+        saturn::interrupt::signal(&interrupt_map, &agent_id, cause);
+        let error = task
+            .await
+            .unwrap()
+            .expect_err("interrupt cancels compaction");
+        assert!(matches!(
+            error,
+            CompactionError::Interrupted { cause: got } if got == cause
+        ));
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+        let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
+        assert_eq!(history.len(), 6, "interrupted compaction commits nothing");
+        assert!(!format!("{history:?}").contains("Context Summary"));
+    }
+}
+
+#[tokio::test]
+async fn provider_projection_row_count_is_not_treated_as_a_history_race() {
+    use genai::chat::{ChatMessage, MessageContent, ToolCall};
+
+    let pool = test_pool().await;
+    let agent = db::create_agent(
+        &pool,
+        "projection-count",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    db::append_history_message(
+        &pool,
+        &agent.id,
+        &ChatMessage::user("lorem ".repeat(8_000)),
+        None,
+        Some("user"),
+    )
+    .await
+    .unwrap();
+    let missing_result = ChatMessage::assistant(MessageContent::from_tool_calls(vec![ToolCall {
+        call_id: "missing-result".into(),
+        fn_name: "bash".into(),
+        fn_arguments: serde_json::json!({}),
+        thought_signatures: None,
+    }]));
+    db::append_history_message(&pool, &agent.id, &missing_result, None, Some("self"))
+        .await
+        .unwrap();
+
+    let server = anthropic_mock(summary_body()).await;
+    let mut ctx = executor_against(pool.clone(), &server).await;
+    ctx.context_config.compact_tail_tokens = 30_000;
+    let compacted = ctx
+        .compact(&agent.id, 50_000, None)
+        .await
+        .expect("synthetic provider repair must not alter the DB revision");
+    assert_eq!(compacted.len(), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn executor_retries_incompatible_edit_before_its_normal_provider_request() {
+    let pool = test_pool().await;
+    let agent = db::create_agent(
+        &pool,
+        "same-turn-retry",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for turn in 0..6 {
+        db::append_history_message(
+            &pool,
+            &agent.id,
+            &genai::chat::ChatMessage::user(format!(
+                "{} historical-{turn}",
+                "lorem ".repeat(12_000)
+            )),
+            None,
+            Some("user"),
+        )
+        .await
+        .unwrap();
+    }
+    let message = crate::common::create_test_message(&pool, &agent.id, "ONLY-QUEUED-MESSAGE").await;
+    let (server, mut started, attempts) = racing_server().await;
+    let mut ctx = executor_for(
+        pool.clone(),
+        MODEL,
+        saturn::config::ContextConfig {
+            max_tokens: 100_000,
+            compact_threshold: 50_000,
+            compact_tail_tokens: 5_000,
+        },
+    );
+    ctx.client = client_for(format!("{}/", server.uri()));
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let turn = tokio::spawn(async move { ctx.execute(agent, rx).await });
+
+    assert_eq!(started.recv().await, Some(1));
+    let edited =
+        serde_json::to_string(&genai::chat::ChatMessage::user("EDITED-SAME-ROW-COUNT")).unwrap();
+    sqlx::query(
+        "UPDATE agent_history SET message_json = ? WHERE agent_id = ? AND rowid = \
+         (SELECT MIN(rowid) FROM agent_history WHERE agent_id = ?)",
+    )
+    .bind(edited)
+    .bind(&message.to_agent)
+    .bind(&message.to_agent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        started.recv().await,
+        Some(2),
+        "fresh summary retry is same turn"
+    );
+    assert_eq!(
+        started.recv().await,
+        Some(3),
+        "normal request follows the retry"
+    );
+    turn.await.unwrap().expect("one executor turn succeeds");
+
+    let bodies = attempts.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        3,
+        "one stale summary, one fresh summary, one turn"
+    );
+    assert!(
+        bodies[1].contains("EDITED-SAME-ROW-COUNT") && bodies[2].contains("edit=true; attempt=2"),
+        "normal provider request omitted the incompatible edit: {}",
+        bodies[2]
+    );
+    assert!(bodies[2].contains("ONLY-QUEUED-MESSAGE"));
+    assert!(
+        db::get_message(&pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+}
+
+#[tokio::test]
+async fn priority_during_mid_turn_compaction_prevents_the_old_turn_request() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    let (server, mut started, attempts) = racing_server().await;
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "priority-editor")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&state.pool, "priority-compact", None).await;
+    db::append_history_message(
+        &state.pool,
+        &agent.id,
+        &genai::chat::ChatMessage::user("lorem ".repeat(5_000)),
+        None,
+        Some("user"),
+    )
+    .await
+    .unwrap();
+    let history = db::get_history_messages(&state.pool, &agent.id)
+        .await
+        .unwrap();
+    let history_tokens = saturn::context::count_history_tokens(&history);
+    let original =
+        crate::common::create_test_message(&state.pool, &agent.id, "current ordinary turn").await;
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let mut ctx = executor_for(
+        state.pool.clone(),
+        MODEL,
+        saturn::config::ContextConfig {
+            max_tokens: 100_000,
+            compact_threshold: history_tokens + 1,
+            compact_tail_tokens: 1_000,
+        },
+    );
+    ctx.client = client_for(format!("{}/", server.uri()));
+    ctx.interrupt_map = state.interrupt_map.clone();
+    ctx.events = state.events.clone();
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent.id.clone(), interrupt_tx.into());
+    let turn = tokio::spawn({
+        let pool = state.pool.clone();
+        let agent_id = agent.id.clone();
+        async move {
+            let result = ctx.execute(agent, interrupt_rx).await;
+            db::transition_turn_end_to_idle(&pool, &agent_id)
+                .await
+                .unwrap();
+            result
+        }
+    });
+
+    assert_eq!(started.recv().await, Some(1), "mid-turn summarizer started");
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::POST,
+            &format!("/api/v1/agents/{}/priority", original.to_agent),
+            &cookie,
+            &serde_json::json!({"payload":"urgent next turn"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+    let priority_id = crate::common::body_json(response).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    turn.await
+        .unwrap()
+        .expect("priority interrupt ends normally");
+
+    assert_eq!(
+        attempts.lock().unwrap().len(),
+        1,
+        "summary may commit, but no stale ordinary provider request follows"
+    );
+    assert!(
+        db::get_message(&state.pool, &original.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    assert!(
+        !db::get_message(&state.pool, &priority_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+}
+
+#[tokio::test]
+async fn model_put_during_compaction_cancels_the_old_model_turn() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    let (server, mut started, attempts) = racing_server().await;
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "model-editor")
+        .await
+        .unwrap();
+    let agent_id = agent_with_history(&state.pool).await;
+    let agent = db::get_agent(&state.pool, &agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let message =
+        crate::common::create_test_message(&state.pool, &agent_id, "retry on new model").await;
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let mut ctx = executor_against(state.pool.clone(), &server).await;
+    ctx.interrupt_map = state.interrupt_map.clone();
+    ctx.events = state.events.clone();
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent_id.clone(), interrupt_tx.into());
+    let turn = tokio::spawn({
+        let pool = state.pool.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            let result = ctx.execute(agent, interrupt_rx).await;
+            db::transition_turn_end_to_idle(&pool, &agent_id)
+                .await
+                .unwrap();
+            result
+        }
+    });
+
+    assert_eq!(started.recv().await, Some(1));
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{agent_id}"),
+            &cookie,
+            &serde_json::json!({"model":"claude-sonnet-4-6"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    turn.await
+        .unwrap()
+        .expect("model change is a resumable interrupt");
+
+    assert_eq!(
+        attempts.lock().unwrap().len(),
+        1,
+        "no old-model turn request"
+    );
+    let current = db::get_agent(&state.pool, &agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert!(
+        !db::get_message(&state.pool, &message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    let history = db::get_history_messages(&state.pool, &agent_id)
+        .await
+        .unwrap();
+    assert!(!format!("{history:?}").contains("Context Summary"));
+}
+
+#[tokio::test]
+async fn model_put_queued_first_linearizes_before_compaction_registration() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "boundary-model-editor")
+        .await
+        .unwrap();
+    let agent = crate::common::create_test_agent(&state.pool, "boundary-model", None).await;
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent.id.clone(), interrupt_tx.into());
+
+    let boundary = saturn::interrupt::lock_finalization(&state.interrupt_map, &agent.id)
+        .await
+        .unwrap();
+    let put = tokio::spawn({
+        let app = app.clone();
+        let agent_id = agent.id.clone();
+        async move {
+            app.oneshot(crate::common::json_req(
+                Method::PUT,
+                &format!("/api/v1/agents/{agent_id}"),
+                &cookie,
+                &serde_json::json!({"model":"claude-sonnet-4-6"}),
+            ))
+            .await
+            .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let registration = tokio::spawn({
+        let map = state.interrupt_map.clone();
+        let agent_id = agent.id.clone();
+        async move {
+            saturn::interrupt::begin_compaction(&map, &agent_id)
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!put.is_finished() && !registration.is_finished());
+    drop(boundary);
+
+    let response = put.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let compaction = registration.await.unwrap();
+    assert!(saturn::interrupt::is_compacting(
+        &state.interrupt_map,
+        &agent.id
+    ));
+    assert_eq!(
+        *interrupt_rx.borrow_and_update(),
+        None,
+        "PUT won the shared FIFO boundary before compaction registered"
+    );
+    assert_eq!(
+        db::get_agent(&state.pool, &agent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+    drop(compaction);
+}
+
+#[tokio::test]
+async fn compaction_winning_revert_boundary_remaps_the_captured_anchor() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    let (server, mut started, attempts) = racing_server().await;
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "late-revert-editor")
+        .await
+        .unwrap();
+    let agent_id = agent_with_history(&state.pool).await;
+    let agent = db::get_agent(&state.pool, &agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let entries = db::get_history_entries(&state.pool, &agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    let anchor_seq = entries.last().unwrap()["seq"].as_i64().unwrap();
+    crate::common::create_test_message(&state.pool, &agent_id, "turn being reset").await;
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let mut ctx = executor_against(state.pool.clone(), &server).await;
+    ctx.interrupt_map = state.interrupt_map.clone();
+    ctx.events = state.events.clone();
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent_id.clone(), interrupt_tx.into());
+    let turn = tokio::spawn({
+        let pool = state.pool.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            let result = ctx.execute(agent, interrupt_rx).await;
+            db::transition_turn_end_to_idle(&pool, &agent_id)
+                .await
+                .unwrap();
+            result
+        }
+    });
+
+    assert_eq!(started.recv().await, Some(1));
+    let boundary = saturn::interrupt::lock_finalization(&state.interrupt_map, &agent_id)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let revert = tokio::spawn({
+        let app = app.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            app.oneshot(crate::common::json_req(
+                Method::POST,
+                &format!("/api/v1/agents/{agent_id}/revert"),
+                &cookie,
+                &serde_json::json!({"from_seq": anchor_seq}),
+            ))
+            .await
+            .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !revert.is_finished(),
+        "revert must queue behind compaction commit"
+    );
+    drop(boundary);
+
+    let response = revert.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = crate::common::body_json(response).await;
+    assert!(body["deleted"].as_u64().unwrap() >= 1);
+    turn.await
+        .unwrap()
+        .expect("compaction-first stop ends normally");
+    assert_eq!(
+        attempts.lock().unwrap().len(),
+        1,
+        "no normal request follows stop"
+    );
+
+    let history = db::get_history_messages(&state.pool, &agent_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        history.len(),
+        1,
+        "remapped cut preserves the compacted prefix"
+    );
+    assert!(format!("{history:?}").contains("Context Summary"));
+}
+
+#[tokio::test]
+async fn summarized_anchor_is_rejected_before_stop_or_inbox_side_effects() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    let (server, mut started, _attempts) = racing_server().await;
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "summarized-anchor-editor")
+        .await
+        .unwrap();
+    let agent_id = agent_with_history(&state.pool).await;
+    let entries = db::get_history_entries(&state.pool, &agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    let summarized_seq = entries.first().unwrap()["seq"].as_i64().unwrap();
+    let queued =
+        crate::common::create_test_message(&state.pool, &agent_id, "must remain queued").await;
+    let asker = crate::common::create_test_agent(&state.pool, "anchor-asker", None).await;
+    let callback = db::create_callback(
+        &state.pool,
+        &db::MessageSender::Agent(asker.id),
+        Some(&agent_id),
+        30,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let mut ctx = executor_against(state.pool.clone(), &server).await;
+    ctx.interrupt_map = state.interrupt_map.clone();
+    ctx.events = state.events.clone();
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent_id.clone(), interrupt_tx.into());
+    let mut events = state.events.subscribe();
+    let compact = tokio::spawn({
+        let agent_id = agent_id.clone();
+        async move {
+            ctx.compact(&agent_id, 50_000, Some(&mut interrupt_rx))
+                .await
+        }
+    });
+
+    assert_eq!(started.recv().await, Some(1));
+    let boundary = saturn::interrupt::lock_finalization(&state.interrupt_map, &agent_id)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let revert = tokio::spawn({
+        let app = app.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            app.oneshot(crate::common::json_req(
+                Method::POST,
+                &format!("/api/v1/agents/{agent_id}/revert"),
+                &cookie,
+                &serde_json::json!({"from_seq": summarized_seq}),
+            ))
+            .await
+            .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(boundary);
+
+    let compacted = compact
+        .await
+        .unwrap()
+        .expect("compaction wins the boundary");
+    let response = revert.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(
+        crate::common::body_json(response).await["code"],
+        "revert_anchor_changed"
+    );
+    let persisted = db::get_history_messages(&state.pool, &agent_id)
+        .await
+        .unwrap();
+    assert_eq!(format!("{persisted:?}"), format!("{compacted:?}"));
+    assert!(
+        !db::get_message(&state.pool, &queued.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+    assert_eq!(
+        db::get_callback(&state.pool, &callback.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        db::CallbackStatus::Pending
+    );
+    assert_eq!(
+        db::get_agent(&state.pool, &agent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        db::AgentStatus::Executing
+    );
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            SystemEvent::AgentStopped { .. }
+                | SystemEvent::CallbackFailed { .. }
+                | SystemEvent::MessageDeleted { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn rename_notice_during_summary_is_preserved_without_resummarizing() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    const NOTICE: &str = "[SYSTEM NOTICE] Your name has been changed";
+    let (server, mut started, attempts) = racing_server().await;
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "rename-operator")
+        .await
+        .unwrap();
+    let agent = db::create_agent(
+        &state.pool,
+        "BeforeRename",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for turn in 0..6 {
+        db::append_history_message(
+            &state.pool,
+            &agent.id,
+            &genai::chat::ChatMessage::user(format!(
+                "{} historical-{turn}",
+                "lorem ".repeat(12_000)
+            )),
+            None,
+            Some("user"),
+        )
+        .await
+        .unwrap();
+    }
+    let queued =
+        crate::common::create_test_message(&state.pool, &agent.id, "ONLY-QUEUED-MESSAGE").await;
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let mut ctx = executor_for(
+        state.pool.clone(),
+        MODEL,
+        saturn::config::ContextConfig {
+            max_tokens: 100_000,
+            compact_threshold: 50_000,
+            compact_tail_tokens: 5_000,
+        },
+    );
+    ctx.client = client_for(format!("{}/", server.uri()));
+    ctx.interrupt_map = state.interrupt_map.clone();
+    ctx.events = state.events.clone();
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(None);
+    state
+        .interrupt_map
+        .lock()
+        .unwrap()
+        .insert(agent.id.clone(), interrupt_tx.into());
+    let mut events = state.events.subscribe();
+    let agent_id = agent.id.clone();
+    let turn = tokio::spawn({
+        let pool = state.pool.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            let result = ctx.execute(agent, interrupt_rx).await;
+            db::transition_turn_end_to_idle(&pool, &agent_id)
+                .await
+                .unwrap();
+            result
+        }
+    });
+
+    assert_eq!(started.recv().await, Some(1));
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{agent_id}"),
+            &cookie,
+            &serde_json::json!({"title":"AfterRename"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        started.recv().await,
+        Some(2),
+        "next request is the turn, not a resummary"
+    );
+    turn.await.unwrap().expect("renamed turn succeeds");
+
+    let bodies = attempts.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "one summary and one normal request");
+    let parsed: Vec<serde_json::Value> = bodies
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_eq!(
+        parsed.iter().filter(|body| body["stream"] != true).count(),
+        1,
+        "append-only notice must not repeat the provider summary"
+    );
+    assert_eq!(
+        bodies[1].matches(NOTICE).count(),
+        1,
+        "{body}",
+        body = bodies[1]
+    );
+    assert!(bodies[1].contains("ONLY-QUEUED-MESSAGE"));
+
+    let entries = db::get_history_entries(&state.pool, &agent_id, 100, 0, db::HistoryOrder::Asc)
+        .await
+        .unwrap();
+    let rendered = entries
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(rendered.matches(NOTICE).count(), 1, "{rendered}");
+    let notice_pos = rendered.find(NOTICE).unwrap();
+    let queued_pos = rendered.find("ONLY-QUEUED-MESSAGE").unwrap();
+    assert!(
+        notice_pos < queued_pos,
+        "notice order was not preserved: {rendered}"
+    );
+    assert!(
+        db::get_message(&state.pool, &queued.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .processed
+    );
+
+    let mut notice_events = 0;
+    while let Ok(event) = events.try_recv() {
+        if let SystemEvent::AgentHistoryUpdated {
+            agent_id: id,
+            entry,
+        } = event
+        {
+            if id == agent_id && entry.to_string().contains(NOTICE) {
+                notice_events += 1;
+            }
+        }
+    }
+    assert_eq!(notice_events, 1, "rename notice event duplicated or lost");
+}
+
+#[tokio::test]
+async fn rename_notice_at_commit_boundary_preserves_identity_order_and_fork_bound() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    let (app, state) =
+        crate::common::test_app_with_config_and_state(crate::common::test_config()).await;
+    let cookie = crate::common::make_test_cookie(&app, "boundary-renamer")
+        .await
+        .unwrap();
+    let parent = db::create_agent(
+        &state.pool,
+        "BoundaryBefore",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for turn in 0..4 {
+        db::append_history_message(
+            &state.pool,
+            &parent.id,
+            &genai::chat::ChatMessage::assistant(format!("old-{turn}")),
+            None,
+            Some("self"),
+        )
+        .await
+        .unwrap();
+    }
+    let snapshot = db::get_history_snapshot(&state.pool, &parent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let tail_start_seq = snapshot.revision.own_seq_at(3).unwrap();
+
+    let response = app
+        .oneshot(crate::common::json_req(
+            Method::PUT,
+            &format!("/api/v1/agents/{}", parent.id),
+            &cookie,
+            &serde_json::json!({"title":"BoundaryAfter"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    type StoredRow = (i64, String, String, Option<String>, Option<String>, i64);
+    type ReinsertedRow = (String, String, Option<String>, Option<String>, i64);
+    let mut appended: StoredRow = sqlx::query_as(
+        "SELECT rowid, id, message_json, message_id, from_label, created_at
+         FROM agent_history WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(&parent.id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_history SET message_id = 'notice-link' WHERE rowid = ?")
+        .bind(appended.0)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    appended.3 = Some("notice-link".to_string());
+    let fork = db::create_ephemeral_agent(
+        &state.pool,
+        "boundary-fork",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &parent.id,
+        Some(appended.0),
+    )
+    .await
+    .unwrap();
+
+    let reconciled = db::commit_history_compaction(
+        &state.pool,
+        &snapshot.revision,
+        &genai::chat::ChatMessage::assistant("boundary summary"),
+        db::HistoryCompactionMode::PrefixKeepTail { tail_start_seq },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconciled, 1);
+
+    let after: Vec<ReinsertedRow> = sqlx::query_as(
+        "SELECT id, message_json, message_id, from_label, created_at
+         FROM agent_history WHERE agent_id = ? ORDER BY rowid ASC",
+    )
+    .bind(&parent.id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(after.len(), 3, "summary, original tail, appended notice");
+    assert_eq!(
+        after.last().unwrap(),
+        &(appended.1, appended.2, appended.3, appended.4, appended.5),
+        "append identity, JSON, linkage, label, or timestamp changed"
+    );
+    let fork_view = db::get_history_messages(&state.pool, &fork.id)
+        .await
+        .unwrap();
+    let rendered = format!("{fork_view:?}");
+    assert!(rendered.contains("boundary summary"), "{rendered}");
+    assert!(rendered.contains("old-3"), "{rendered}");
+    assert!(rendered.contains("BoundaryBefore"), "{rendered}");
+    assert!(rendered.contains("BoundaryAfter"), "{rendered}");
+}
+
+#[tokio::test]
+async fn post_commit_oversized_append_reenters_bounded_guard_without_normal_request() {
+    let (server, mut started, attempts) = racing_server().await;
+    let pool = test_pool().await;
+    let agent = db::create_agent(
+        &pool,
+        "oversized-late-suffix",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    db::append_history_message(
+        &pool,
+        &agent.id,
+        &genai::chat::ChatMessage::user("lorem ".repeat(5_000)),
+        None,
+        Some("user"),
+    )
+    .await
+    .unwrap();
+    let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    let threshold = saturn::context::count_history_tokens(&history) + 1;
+    crate::common::create_test_message(&pool, &agent.id, "ordinary turn").await;
+    sqlx::query("UPDATE agents SET status = 'executing' WHERE id = ?")
+        .bind(&agent.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut ctx = executor_for(
+        pool.clone(),
+        MODEL,
+        saturn::config::ContextConfig {
+            max_tokens: 100_000,
+            compact_threshold: threshold,
+            compact_tail_tokens: 1_000,
+        },
+    );
+    ctx.client = client_for(format!("{}/", server.uri()));
+    ctx.provider_keys.write().unwrap().set(
+        saturn::provider_keys::ProviderName::Anthropic,
+        "test-key".into(),
+    );
+    let (_interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(None);
+    let agent_id = agent.id.clone();
+    let turn = tokio::spawn(async move { ctx.execute(agent, interrupt_rx).await });
+
+    assert_eq!(started.recv().await, Some(1));
+    // The in-memory test DB has one pooled connection. Hold it until the first
+    // commit is queued, then queue the append behind commit but ahead of the
+    // authoritative post-commit reload: returned append metadata is zero,
+    // while the actual reloaded history includes this oversized row.
+    let held = pool.acquire().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let append = tokio::spawn({
+        let pool = pool.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            db::append_history_message(
+                &pool,
+                &agent_id,
+                &genai::chat::ChatMessage::user("late ".repeat(threshold + 1_000)),
+                None,
+                Some("system"),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    tokio::task::yield_now().await;
+    drop(held);
+    append.await.unwrap();
+
+    assert_eq!(
+        started.recv().await,
+        Some(2),
+        "post-commit append must re-enter the guard before a normal request"
+    );
+    turn.await
+        .unwrap()
+        .expect("two nonprogressing compactions abort the turn cleanly");
+
+    let bodies = attempts.lock().unwrap().clone();
+    assert!(
+        bodies.len() >= 2,
+        "both bounded mid-turn compactions must run"
+    );
+    assert!(
+        bodies.iter().all(|body| {
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["stream"] != true
+        }),
+        "a normal provider request escaped after oversized reload"
+    );
+    let history = db::get_history_messages(&pool, &agent_id).await.unwrap();
+    assert!(
+        format!("{history:?}").contains("Turn ended early: prompt still"),
+        "second successful but nonprogressing compaction did not hit the bound"
+    );
 }

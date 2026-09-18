@@ -355,3 +355,32 @@ async fn revert_rejects_bad_seq_forks_and_terminated() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(resp).await["code"], "revert_target_terminated");
 }
+
+#[tokio::test]
+async fn stale_precompaction_seq_is_rejected_without_retargeting_new_rows() {
+    let (app, pool, cookie) = crate::common::test_app_authed().await;
+    let agent = crate::common::create_test_agent(&pool, "StaleAnchor", None).await;
+    let old_seqs = seed_conversation(&pool, &agent.id).await;
+    let stale_seq = old_seqs[2];
+    db::replace_history_prefix_with_summary(
+        &pool,
+        &agent.id,
+        &ChatMessage::assistant("compacted prefix"),
+        old_seqs[3],
+    )
+    .await
+    .unwrap();
+    let before = history_texts(&pool, &agent.id).await;
+
+    let response = app
+        .oneshot(revert_req(
+            &agent.id,
+            &cookie,
+            json!({"from_seq": stale_seq}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["code"], "revert_anchor_changed");
+    assert_eq!(history_texts(&pool, &agent.id).await, before);
+}

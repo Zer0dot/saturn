@@ -118,8 +118,9 @@ async fn compaction_summarizer_requests_a_stream() {
         &client_for(base_url),
         &events,
         200,
-        None,
         &genai::chat::ChatOptions::default(),
+        None,
+        None,
     )
     .await
     .expect("compaction must succeed against a streaming provider");

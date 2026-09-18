@@ -124,7 +124,7 @@ impl ExecutorContext {
     /// stream loop. Silent-merge causes (`PriorityMessage`) do nothing — no
     /// framing row/badge, folded into the next turn. Other causes write
     /// their framing entry and emit `AgentInterrupted`.
-    async fn emit_interrupt_notice(
+    pub(super) async fn emit_interrupt_notice(
         &self,
         agent_id: &str,
         cause: InterruptCause,
@@ -276,8 +276,11 @@ impl ExecutorContext {
                     threshold = self.context_config.compact_threshold,
                     "Mid-turn compaction guard tripped; compacting in-line"
                 );
-                match self.compact(&agent.id, prompt_tokens, None).await {
-                    Ok(compacted) => {
+                match self
+                    .compact_with_reconciliation(&agent.id, prompt_tokens, Some(interrupt_rx))
+                    .await
+                {
+                    Ok((compacted, preserved_appends)) => {
                         // Replace `messages` with [system_prompt, ...compacted];
                         // system prompt is always at index 0 (build_message_history).
                         let system_msg = messages.first().cloned();
@@ -299,9 +302,25 @@ impl ExecutorContext {
                         info!(
                             agent_id = %agent.id,
                             new_message_count = messages.len(),
+                            preserved_appends,
                             "Mid-turn compaction successful; continuing turn"
                         );
+                        let rebuilt_prompt_tokens =
+                            context::count_history_tokens(messages) + tools_def_tokens;
+                        if rebuilt_prompt_tokens >= self.context_config.compact_threshold {
+                            warn!(
+                                agent_id = %agent.id,
+                                preserved_appends,
+                                rebuilt_prompt_tokens,
+                                "Reloaded prompt remains above threshold; re-entering the bounded guard"
+                            );
+                            continue;
+                        }
                         // Fall through to the LLM call with the new history.
+                    }
+                    Err(context::CompactionError::Interrupted { cause }) => {
+                        self.emit_interrupt_notice(&agent.id, cause).await?;
+                        return Ok(TurnEnd::Interrupted(cause));
                     }
                     Err(e) => {
                         warn!(
@@ -309,16 +328,34 @@ impl ExecutorContext {
                             error = %e,
                             "Mid-turn compaction failed; ending turn defensively"
                         );
+                        let detail = match &e {
+                            context::CompactionError::HistoryRaceExhausted { .. } => format!(
+                                "history kept changing across the immediate compaction attempts ({}); no normal provider request was sent",
+                                e
+                            ),
+                            _ => format!(
+                                "in-turn compaction failed ({}); the next turn will try again",
+                                e
+                            ),
+                        };
                         let abort_msg = ChatMessage::assistant(format!(
-                            "[Turn ended early: prompt at {}K tokens hit compaction threshold but in-turn compaction failed ({}). \
-                             Will retry compaction before next message.]",
-                            prompt_tokens / 1000, e
+                            "[Turn ended early: prompt at {}K tokens hit the compaction threshold; {}.]",
+                            prompt_tokens / 1000,
+                            detail
                         ));
                         self.history_append_and_emit(&agent.id, &abort_msg, None, "self")
                             .await?;
                         break;
                     }
                 }
+            }
+
+            // Priority can arrive while compaction is in flight. It does not
+            // cancel the summary, but it must prevent the old turn's request.
+            if let Some(cause) = super::llm_retry::latched_interrupt(interrupt_rx) {
+                info!(agent_id = %agent.id, tool_round, cause = ?cause, "Turn interrupted after compaction");
+                self.emit_interrupt_notice(&agent.id, cause).await?;
+                return Ok(TurnEnd::Interrupted(cause));
             }
 
             // Provider hint for effort dialects (Moonshot thinking-disable);

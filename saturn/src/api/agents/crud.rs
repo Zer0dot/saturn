@@ -224,10 +224,22 @@ pub(super) async fn update_agent_handler(
         avatar_transform: body.avatar_transform,
     };
 
-    let update_result = if model_changing && agent.status == AgentStatus::Reconnecting {
+    let was_reconnecting = agent.status == AgentStatus::Reconnecting;
+    let update_result = if model_changing {
         let _finalization = crate::interrupt::lock_finalization(&state.interrupt_map, &id).await;
+        let current_status = match db::get_agent(&state.pool, &id).await {
+            Ok(Some(current)) => current.status,
+            Ok(None) => {
+                return error_response(StatusCode::NOT_FOUND, "not_found", "Agent not found")
+            }
+            Err(error) => return db_error(error),
+        };
+        let interrupts_active_turn = was_reconnecting
+            || current_status == AgentStatus::Reconnecting
+            || (current_status == AgentStatus::Executing
+                && crate::interrupt::is_compacting(&state.interrupt_map, &id));
         let result = db::update_agent(&state.pool, &id, &fields).await;
-        if matches!(result, Ok(Some(_))) {
+        if interrupts_active_turn && matches!(result, Ok(Some(_))) {
             crate::interrupt::signal(
                 &state.interrupt_map,
                 &id,
@@ -1013,10 +1025,10 @@ async fn wait_for_turn_settled(
 }
 
 /// `POST /agents/{id}/revert` — rewind the conversation to just before
-/// `from_seq`: stop any in-flight turn (inbound obligations fail, same as
-/// /stop), wait for it to settle, clear the queued inbox, delete own history
-/// rows `seq >= from_seq`, and clear a lingering errored state. Emits
-/// `agent.history_reverted` so clients drop cached history and refetch.
+/// `from_seq`: capture its row UUID, stop any in-flight turn, wait for it to
+/// settle, clear the queued inbox, resolve any compaction re-sequencing, then
+/// delete from the row's current seq. Emits `agent.history_reverted` so clients
+/// drop cached history and refetch.
 pub(super) async fn revert_agent_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1042,12 +1054,41 @@ pub(super) async fn revert_agent_handler(
         return resp;
     }
 
-    let stop = match crate::lifecycle::stop_agent(
+    let anchor_id = match db::get_history_row_id_by_seq(&state.pool, &id, body.from_seq).await {
+        Ok(Some(row_id)) => Some(row_id),
+        Ok(None) => match db::get_latest_history_rowid(&state.pool, &id).await {
+            Ok(latest) if latest.is_none_or(|seq| body.from_seq > seq) => None,
+            Ok(_) => {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "revert_anchor_changed",
+                    "History changed before the reset could start — refresh and retry",
+                )
+            }
+            Err(error) => return db_error(error),
+        },
+        Err(error) => return db_error(error),
+    };
+
+    let finalization = crate::interrupt::lock_finalization(&state.interrupt_map, &id).await;
+    if let Some(anchor_id) = anchor_id.as_deref() {
+        match db::get_history_row_seq_by_id(&state.pool, &id, anchor_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return error_response(
+                StatusCode::CONFLICT,
+                "revert_anchor_changed",
+                "History was compacted before the reset could stop the turn — refresh and retry",
+            ),
+            Err(error) => return db_error(error),
+        }
+    }
+    let stop = match crate::lifecycle::stop_agent_with_finalization(
         &state.pool,
         &state.events,
         &state.config.workspace,
         &state.interrupt_map,
         &id,
+        finalization,
     )
     .await
     {
@@ -1129,9 +1170,20 @@ pub(super) async fn revert_agent_handler(
         );
     }
 
-    let deleted = match db::revert_history_from_seq(&state.pool, &id, body.from_seq).await {
-        Ok(n) => n,
-        Err(e) => return db_error(e),
+    let (deleted, effective_from_seq) = match anchor_id {
+        Some(anchor_id) => match db::revert_history_from_row_id(&state.pool, &id, &anchor_id).await
+        {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "revert_anchor_changed",
+                    "History was compacted while the turn settled — refresh and retry",
+                )
+            }
+            Err(error) => return db_error(error),
+        },
+        None => (0, body.from_seq),
     };
 
     // The turn that poisoned an errored agent was just deleted — make it
@@ -1154,7 +1206,7 @@ pub(super) async fn revert_agent_handler(
         &state.events,
         SystemEvent::HistoryReverted {
             agent_id: id.clone(),
-            from_seq: body.from_seq,
+            from_seq: effective_from_seq,
             deleted,
         },
     );

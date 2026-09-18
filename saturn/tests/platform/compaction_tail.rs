@@ -1000,3 +1000,91 @@ async fn compaction_reissues_seqs_above_the_precompaction_max() {
          ({max_before_full}); got {after_full:?}"
     );
 }
+
+#[tokio::test]
+async fn compaction_commit_rechecks_revision_after_waiting_for_the_writer_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::create_pool(&saturn::config::DatabaseConfig {
+        path: dir.path().join("race.db").to_string_lossy().into_owned(),
+        max_connections: 4,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    let agent = db::create_agent(
+        &pool,
+        "commit-window",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for text in ["oldest", "middle", "newest"] {
+        db::append_history_message(&pool, &agent.id, &user_msg(text), None, Some("user"))
+            .await
+            .unwrap();
+    }
+    let snapshot = db::get_history_snapshot(&pool, &agent.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut writer = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let changed = serde_json::to_string(&user_msg("same-count edit won")).unwrap();
+    sqlx::query(
+        "UPDATE agent_history SET message_json = ? WHERE agent_id = ? AND rowid = \
+         (SELECT MIN(rowid) FROM agent_history WHERE agent_id = ?)",
+    )
+    .bind(changed)
+    .bind(&agent.id)
+    .bind(&agent.id)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+
+    let commit = tokio::spawn({
+        let pool = pool.clone();
+        let revision = snapshot.revision.clone();
+        async move {
+            db::commit_history_compaction(
+                &pool,
+                &revision,
+                &assistant_text("stale summary"),
+                db::HistoryCompactionMode::WholeReplace,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !commit.is_finished(),
+        "commit must wait behind the active writer"
+    );
+    sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+
+    let error = commit
+        .await
+        .unwrap()
+        .expect_err("fresh validation rejects stale snapshot");
+    assert!(matches!(
+        error,
+        db::HistoryCommitError::Conflict {
+            expected_rows: 3,
+            actual_rows: 3
+        }
+    ));
+    let history = db::get_history_messages(&pool, &agent.id).await.unwrap();
+    let rendered = format!("{history:?}");
+    assert!(rendered.contains("same-count edit won"), "{rendered}");
+    assert!(!rendered.contains("stale summary"), "{rendered}");
+}

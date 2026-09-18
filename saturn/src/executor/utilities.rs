@@ -369,16 +369,27 @@ impl ExecutorContext {
         )
     }
 
-    /// Compact this agent's history, owning the whole event pair. The three
-    /// turn phases differ only in the token count they report and whether
-    /// they already hold the history — nothing else may vary, or a phase
-    /// drifts onto different provider options the way compaction once did.
+    /// Compact from a fresh authoritative snapshot. Revision conflicts retry
+    /// with a new provider summary in this same call, never the stale vector.
     pub async fn compact(
         &self,
         agent_id: &str,
         token_count: usize,
-        preloaded: Option<&[ChatMessage]>,
+        interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
     ) -> Result<Vec<ChatMessage>, crate::context::CompactionError> {
+        self.compact_with_reconciliation(agent_id, token_count, interrupt_rx)
+            .await
+            .map(|(history, _)| history)
+    }
+
+    pub(super) async fn compact_with_reconciliation(
+        &self,
+        agent_id: &str,
+        token_count: usize,
+        mut interrupt_rx: Option<&mut tokio::sync::watch::Receiver<Option<InterruptCause>>>,
+    ) -> Result<(Vec<ChatMessage>, usize), crate::context::CompactionError> {
+        const MAX_HISTORY_RACE_ATTEMPTS: usize = 3;
+        let _compaction = crate::interrupt::begin_compaction(&self.interrupt_map, agent_id).await;
         events::emit(
             &self.events,
             SystemEvent::CompactionStarted {
@@ -386,34 +397,64 @@ impl ExecutorContext {
                 token_count,
             },
         );
-        let mut loaded = None;
-        let prepared = if let Some(history) = preloaded {
-            (history, token_count)
-        } else {
-            let history = loaded.insert(db::get_history_messages(&self.pool, agent_id).await?);
-            self.normalize_history_for_provider(agent_id, history);
-            let normalized_count = crate::context::count_history_tokens(history);
-            (history.as_slice(), normalized_count)
+
+        let mut attempt = 0;
+        let outcome = loop {
+            attempt += 1;
+            let result = crate::context::compact_history_with_reconciliation(
+                &self.pool,
+                agent_id,
+                self.model.as_str(),
+                &self.client,
+                &self.events,
+                self.context_config.compact_tail_tokens,
+                &self.compaction_chat_options(),
+                interrupt_rx.as_deref_mut(),
+                Some(&self.interrupt_map),
+            )
+            .await;
+            match result {
+                Err(crate::context::CompactionError::HistoryChanged {
+                    expected_rows,
+                    actual_rows,
+                }) if attempt < MAX_HISTORY_RACE_ATTEMPTS => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        attempt,
+                        expected_rows,
+                        actual_rows,
+                        "History changed during compaction; retrying fresh snapshot"
+                    );
+                }
+                Err(crate::context::CompactionError::HistoryChanged {
+                    expected_rows,
+                    actual_rows,
+                }) => {
+                    break Err(crate::context::CompactionError::HistoryRaceExhausted {
+                        attempts: attempt,
+                        expected_rows,
+                        actual_rows,
+                    });
+                }
+                other => break other,
+            }
         };
-        let outcome = crate::context::compact_history(
-            &self.pool,
-            agent_id,
-            self.model.as_str(),
-            &self.client,
-            &self.events,
-            self.context_config.compact_tail_tokens,
-            Some(prepared),
-            &self.compaction_chat_options(),
-        )
-        .await;
-        if let Err(e) = &outcome {
-            events::emit(
+        match &outcome {
+            Err(crate::context::CompactionError::Interrupted { .. }) => events::emit(
+                &self.events,
+                SystemEvent::CompactionCompleted {
+                    agent_id: agent_id.to_string(),
+                    summary_len: 0,
+                },
+            ),
+            Err(error) => events::emit(
                 &self.events,
                 SystemEvent::CompactionFailed {
                     agent_id: agent_id.to_string(),
-                    reason: e.to_string(),
+                    reason: error.to_string(),
                 },
-            );
+            ),
+            Ok(_) => {}
         }
         outcome
     }

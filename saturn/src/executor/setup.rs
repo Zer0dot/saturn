@@ -111,26 +111,34 @@ impl ExecutorContext {
         agent_id: &str,
         history: Vec<ChatMessage>,
         token_count: usize,
+        interrupt_rx: Option<
+            &mut tokio::sync::watch::Receiver<Option<crate::interrupt::InterruptCause>>,
+        >,
     ) -> Result<Vec<ChatMessage>, ExecutorError> {
         if token_count < self.context_config.compact_threshold {
             return Ok(history);
         }
 
         info!(agent_id = %agent_id, tokens = token_count, "History exceeds threshold, compacting");
-        match self.compact(agent_id, token_count, Some(&history)).await {
+        match self.compact(agent_id, token_count, interrupt_rx).await {
             Ok(compacted) => {
                 info!(agent_id = %agent_id, "Compaction successful");
                 // Prompt prefix already busting — refresh frozen SKILLS section for free.
                 crate::skills::prompt_cache::invalidate(&self.skills_prompt_cache, agent_id);
                 Ok(compacted)
             }
+            Err(context::CompactionError::Interrupted { cause }) => {
+                Err(ExecutorError::InterruptedDuringCompaction { cause })
+            }
             Err(e) if compaction_failure_is_terminal(&e) => {
                 warn!(agent_id = %agent_id, tokens = token_count, error = %e, "Compaction failed terminally; halting");
                 Err(ExecutorError::Compaction(e))
             }
             Err(e) => {
-                warn!(agent_id = %agent_id, error = %e, "Compaction failed, continuing anyway");
-                Ok(history)
+                warn!(agent_id = %agent_id, error = %e, "Compaction failed, continuing on fresh history");
+                let mut fresh = db::get_history_messages(&self.pool, agent_id).await?;
+                self.normalize_history_for_provider(agent_id, &mut fresh);
+                Ok(fresh)
             }
         }
     }
@@ -143,7 +151,8 @@ impl ExecutorContext {
 fn compaction_failure_is_terminal(err: &context::CompactionError) -> bool {
     use context::CompactionError as E;
     match err {
-        E::Database(_) | E::HistoryMismatch { .. } => false,
+        E::Database(_) | E::HistoryChanged { .. } | E::Interrupted { .. } => false,
+        E::HistoryRaceExhausted { .. } => true,
         E::Llm(e) => matches!(
             super::llm_retry::classify_llm_error(e),
             super::llm_retry::LlmRetryClass::Fatal
@@ -228,9 +237,9 @@ mod tests {
         assert!(!compaction_failure_is_terminal(&E::Database(
             sqlx::Error::RowNotFound
         )));
-        assert!(!compaction_failure_is_terminal(&E::HistoryMismatch {
-            rowid_count: 3,
-            history_len: 4,
+        assert!(!compaction_failure_is_terminal(&E::HistoryChanged {
+            expected_rows: 4,
+            actual_rows: 3,
         }));
     }
 

@@ -40,6 +40,11 @@ pub fn halt_message_for_error(err: &crate::executor::ExecutorError) -> Option<St
         | err @ crate::executor::ExecutorError::Attachment(_) => Some(err.to_string()),
         // Raised only for failures that repeat identically; idling would
         // re-list the agent and re-run the doomed compaction every poll.
+        crate::executor::ExecutorError::Compaction(
+            e @ crate::context::CompactionError::HistoryRaceExhausted { .. },
+        ) => Some(format!(
+            "history compaction could not stabilize; retry after concurrent edits settle: {e}"
+        )),
         crate::executor::ExecutorError::Compaction(e) => {
             Some(format!("{COMPACTION_HALT_MESSAGE}: {e}"))
         }
