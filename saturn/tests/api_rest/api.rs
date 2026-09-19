@@ -1090,7 +1090,7 @@ async fn ask_user_callback_response() {
     let (app, pool, cookie) = test_app_authed().await;
     let agent = create_test_agent(&pool, "Asker", None).await;
 
-    // Create a user-facing callback (to_agent=None)
+    // `to_agent=None` is user-facing; no target user means anyone may answer.
     let callback = create_test_callback(&pool, &agent.id, None, 3600).await;
 
     let body = serde_json::json!({
@@ -1990,7 +1990,6 @@ async fn ask_user_callback_targeted_user_can_answer() {
 
     let agent = create_test_agent(&pool, "Targeted Asker", None).await;
 
-    // Create callback targeting alice specifically
     let callback = saturn::db::create_callback(
         &pool,
         &saturn::db::MessageSender::Agent(agent.id.clone()),
@@ -2035,7 +2034,6 @@ async fn ask_user_callback_wrong_user_rejected() {
 
     let agent = create_test_agent(&pool, "Targeted Asker", None).await;
 
-    // Create callback targeting alice
     let callback = saturn::db::create_callback(
         &pool,
         &saturn::db::MessageSender::Agent(agent.id.clone()),
@@ -2074,7 +2072,6 @@ async fn ask_user_callback_untargeted_any_user_can_answer() {
 
     let agent = create_test_agent(&pool, "Open Asker", None).await;
 
-    // Create callback with no target (any user)
     let callback = create_test_callback(&pool, &agent.id, None, 3600).await;
 
     let body = serde_json::json!({ "payload": "bob answers", "callback_id": callback.id });
@@ -2105,7 +2102,6 @@ async fn terminate_agent_fails_targeted_user_callbacks() {
 
     let agent = create_test_agent(&pool, "Doomed Asker", None).await;
 
-    // Create a targeted user-facing callback
     let callback = saturn::db::create_callback(
         &pool,
         &saturn::db::MessageSender::Agent(agent.id.clone()),
@@ -2186,7 +2182,6 @@ async fn get_pending_callbacks_targeted_for_current_user() {
 
     let agent = create_test_agent(&pool, "Asker", None).await;
 
-    // Create callback targeting alice
     saturn::db::create_callback(
         &pool,
         &saturn::db::MessageSender::Agent(agent.id.clone()),

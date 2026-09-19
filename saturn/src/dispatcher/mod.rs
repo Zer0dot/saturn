@@ -451,14 +451,14 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             continue;
         }
 
-        // Step 0: fire due schedules; ready-agent scan picks up the messages.
+        // Fire schedules before the ready scan that picks up their messages.
         if let Err(e) =
             crate::scheduler::tick(&pool, &events, &interrupt_map, &config.workspace).await
         {
             warn!("Scheduler tick failed: {}", e);
         }
 
-        // Step 0.5: spawn watcher polls per-task; long HTTP calls won't block us.
+        // Spawn watcher polls per task so long HTTP calls do not block this loop.
         if let Err(e) = watcher
             .tick(
                 &pool,
@@ -473,7 +473,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             warn!("Watcher tick failed: {}", e);
         }
 
-        // Step 1: Auto-terminate idle agents
         match db::list_agents_for_termination(&pool, config.dispatcher.idle_timeout_secs).await {
             Ok(agents) if !agents.is_empty() => {
                 for agent in agents {
@@ -504,7 +503,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             _ => {}
         }
 
-        // Step 2: Auto-dissolve idle workstreams
         match db::list_idle_workstreams(&pool).await {
             Ok(workstreams) if !workstreams.is_empty() => {
                 for ws_id in workstreams {
@@ -537,7 +535,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             _ => {}
         }
 
-        // Step 3: ping idle agents with unfulfilled callbacks
         let ping_interval = config.tools.callback_ping_interval_secs;
         match db::list_agents_needing_callback_ping(&pool, ping_interval).await {
             Ok(agents) if !agents.is_empty() => {
@@ -582,7 +579,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             _ => {}
         }
 
-        // Step 4: Find agents ready to execute
         let ready_agents = match db::list_ready_agents(&pool).await {
             Ok(agents) => agents,
             Err(e) => {
@@ -597,7 +593,6 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             continue;
         }
 
-        // Step 5: take a batch respecting max_concurrent
         let currently_executing = match db::count_executing_agents(&pool).await {
             Ok(count) => count as usize,
             Err(e) => {
@@ -636,7 +631,7 @@ pub async fn run_dispatcher(deps: DispatcherDeps) {
             currently_executing
         );
 
-        // Step 6: atomic idle→executing transition prevents double-dispatch.
+        // Atomic idle→executing transition prevents double-dispatch.
         for agent in batch {
             match db::transition_agent_status(
                 &pool,

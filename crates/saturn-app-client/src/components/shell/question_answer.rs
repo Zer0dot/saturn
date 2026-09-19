@@ -1364,8 +1364,6 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
-    // The batch stepper is the surface that showed raw markdown: its body must
-    // render elements and its chips must show flattened text.
     #[test]
     fn batch_stepper_renders_the_question_as_markdown() {
         let html = render_batch(&[("Deploy **now** or `later`?", &[]), ("Region?", &[])]);
@@ -1381,8 +1379,6 @@ mod tests {
         assert!(html.contains("Which region sho..."), "{html}");
     }
 
-    // Question bodies arrive as markdown; the ask surfaces must render it as
-    // elements, not print the source syntax.
     #[test]
     fn question_text_renders_markdown_elements() {
         let html = render_question_text("Deploy **now** or `later`?");
@@ -1401,7 +1397,6 @@ mod tests {
 
     #[test]
     fn chip_label_strips_markdown_before_truncating() {
-        // 16 visible chars of budget, spent on text rather than `**` markers.
         assert_eq!(
             chip_label("**Which region** should we use?"),
             "Which region sho..."
@@ -1431,7 +1426,6 @@ mod tests {
 
     #[test]
     fn advance_steps_to_next_open_question() {
-        // Answered q0; q1 and q2 still open → advance to q1, not done.
         let a = answers(&["x", "", ""]);
         assert_eq!(
             advance_after_answer(&a, 0),
@@ -1444,7 +1438,6 @@ mod tests {
 
     #[test]
     fn advance_signals_done_only_after_last_answer() {
-        // Every slot filled → completion, caller submits; index holds.
         let a = answers(&["x", "y", "z"]);
         assert_eq!(
             advance_after_answer(&a, 2),
@@ -1457,7 +1450,6 @@ mod tests {
 
     #[test]
     fn advance_wraps_back_to_an_earlier_gap() {
-        // On the last question with an earlier one still open: wrap to it.
         let a = answers(&["", "y", "z"]);
         assert_eq!(
             advance_after_answer(&a, 2),
@@ -1479,7 +1471,6 @@ mod tests {
                 all_done: false
             }
         );
-        // Last open gap filled → all_done → the action submits the batch.
         let last = answers(&["x", "y", "z"]);
         assert!(advance_after_answer(&last, 2).all_done);
     }
@@ -1690,11 +1681,9 @@ mod tests {
 
     #[test]
     fn other_slot_advances_only_on_keyboard_with_custom_answer() {
-        // Enter parity with real options: a committed custom answer advances.
+        // Keyboard+custom advances; keyboard without custom and mouse open/edit.
         assert!(other_slot_advances(true, true));
-        // Enter with no custom answer opens the box instead.
         assert!(!other_slot_advances(true, false));
-        // Mouse clicks always open the box to edit, never advance.
         assert!(!other_slot_advances(false, true));
         assert!(!other_slot_advances(false, false));
     }
@@ -1702,7 +1691,7 @@ mod tests {
     #[test]
     fn option_keys_reach_and_clamp_at_the_other_slot() {
         let slots = option_slot_count(2);
-        // Down from the last real option lands on "Other"; Down again clamps.
+        // Down reaches/clamps at "Other"; Enter opens its free-text box.
         assert_eq!(
             option_key_decision("ArrowDown", slots, 1, false, true),
             OptionKeyAction::MoveNext
@@ -1711,7 +1700,6 @@ mod tests {
             option_key_decision("ArrowDown", slots, 2, false, true),
             OptionKeyAction::Ignore
         );
-        // Enter on the "Other" slot selects it (opens the free-text box).
         assert_eq!(
             option_key_decision("Enter", slots, 2, false, true),
             OptionKeyAction::Select
@@ -1720,18 +1708,15 @@ mod tests {
 
     #[test]
     fn free_text_box_gated_behind_other_on_option_questions() {
-        // Text questions always show the box.
+        // Text always shows; options require "Other" open or a saved custom answer.
         assert!(free_text_visible(0, false, false));
-        // Option questions hide it until "Other" opens it…
         assert!(!free_text_visible(3, false, false));
         assert!(free_text_visible(3, true, false));
-        // …or navigating back to a committed custom answer re-opens it.
         assert!(free_text_visible(3, false, true));
     }
 
     #[test]
     fn stepper_keys_gated_on_surface_visibility() {
-        // Hidden surface processes no keys; visible resumes handling.
         assert!(!stepper_keys_enabled(false, true));
         assert!(stepper_keys_enabled(true, true));
         assert!(!stepper_keys_enabled(true, false));
@@ -1766,7 +1751,6 @@ mod tests {
         // still activate natively on Enter, walking the batch out of sight.
         assert!(suppress_default(true, true, false));
         assert!(suppress_default(true, false, true));
-        // Neither focused nor live, or not our key at all → leave it to the page.
         assert!(!suppress_default(true, false, false));
         assert!(!suppress_default(false, true, true));
     }
@@ -1830,7 +1814,6 @@ mod tests {
                 act: true
             }
         );
-        // A key the stepper doesn't own is left entirely to the page.
         let foreign = stepper_key_outcome("a", false, true, true, false, false);
         assert_eq!(
             foreign,
@@ -1956,7 +1939,6 @@ mod tests {
         let mut st = AskUserState::default();
         assert!(st.claim_submit("cb-1"));
         assert!(!st.claim_submit("cb-1"));
-        // A different callback is unaffected.
         assert!(st.claim_submit("cb-2"));
         // After release (send completed/failed), a retry can submit again.
         st.release_submit("cb-1");

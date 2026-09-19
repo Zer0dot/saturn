@@ -561,9 +561,7 @@ mod tests {
 
     #[test]
     fn welcome_seeds_only_on_first_connect() {
-        // First Welcome: node present, not dragged → apply.
         assert!(should_apply_welcome_position(false, true, false));
-        // Once seeded, Welcome never re-applies, even to a live node (anti rubber-band).
         assert!(!should_apply_welcome_position(true, true, false));
     }
 
@@ -589,7 +587,6 @@ mod tests {
         np.insert("a".into(), moving(1.0, 2.0));
         let covered = apply_welcome_positions(&mut np, vec![wire("a", 10.0, 20.0)], |_| true, None);
         assert_eq!(np.xy("a"), Some((1.0, 2.0)));
-        // Reconnects restore nothing, so they also report no coverage.
         assert!(covered.is_empty());
         assert!(np.seeded);
         assert!(np.authoritative);
@@ -624,8 +621,6 @@ mod tests {
     fn reconnect_after_empty_first_welcome_does_not_snap() {
         let mut np = NodePositions::default();
         apply_welcome_positions(&mut np, vec![], |_| true, None);
-        // Mid-session spawn seeds populated the server snapshot; the settled
-        // node must not rubber-band to raw seed coords on reconnect.
         np.insert("a".into(), moving(100.0, 200.0));
         apply_welcome_positions(&mut np, vec![wire("a", 10.0, 20.0)], |_| true, None);
         assert_eq!(np.xy("a"), Some((100.0, 200.0)));
